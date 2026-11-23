@@ -1,6 +1,8 @@
 //! A request answers "not found" for the deepest object it names when that object or one above
 //! it is missing, or when the caller may not see it: the answer does not tell which level failed.
 
+use std::sync::Arc;
+
 use iceberg::NamespaceIdent;
 use iceberg_ext::catalog::rest::ErrorModel;
 use lakekeeper::{
@@ -19,9 +21,15 @@ use lakekeeper::{
         },
     },
     server::{CatalogServer, NAMESPACE_ID_PROPERTY},
-    service::{NamespaceId, State, UserId, authz::tests::HidingAuthorizer},
+    service::{
+        NamespaceId, State, UserId,
+        authz::tests::HidingAuthorizer,
+        events::{AuthorizationFailureReason, EventListener, context::EntityType},
+    },
 };
-use lakekeeper_integration_tests::{create_ns, memory_io_profile, random_request_metadata, setup};
+use lakekeeper_integration_tests::{
+    CapturingAuthzListener, create_ns, memory_io_profile, random_request_metadata, setup,
+};
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -146,5 +154,44 @@ async fn a_missing_or_hidden_parent_answers_like_the_requested_namespace(pool: P
     assert_eq!(
         answer(&by_id_in_missing_warehouse),
         namespace_not_found(&missing.to_string(), &format!("id '{}'", f.ns_id))
+    );
+}
+
+/// Each refused request writes one audit record, on the object it names, with what happened:
+/// "resource not found" for a missing object, "cannot see resource" for a hidden one, and the
+/// type of the object above it that failed. The answers hide the difference; the records keep
+/// it.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_missing_or_hidden_parent_is_recorded_once(pool: PgPool) {
+    let f = fixture(pool).await;
+    let p = f.prefix();
+    let missing = WarehouseId::new_random().to_string();
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    load_namespace(&f, &missing, "ns").await;
+    load_namespace(&f, &p, "missing_ns").await;
+    load_namespace(&f, &p, "hidden_ns").await;
+
+    assert_eq!(listener.settled_counts(0, 3).await, (0, 3));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::CannotSeeResource,
+        ]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::Namespace]; 3]
+    );
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![Some(EntityType::Warehouse), None, None]
     );
 }

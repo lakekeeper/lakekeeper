@@ -1498,6 +1498,7 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
 {
     fn emit_authz_failure_event(&self, error: impl AuthorizationFailureSource) -> ErrorModel {
         let failure_reason = error.to_failure_reason();
+        let failure_entity_type = error.failure_entity_type();
         let mut error = error.into_error_model();
 
         // The audit record carries the same denial in more detail. Suppress the plain error
@@ -1523,6 +1524,7 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
             entities,
             actions,
             failure_reason,
+            failure_entity_type,
             error: Arc::new(AuthorizationError::clone_from_error_model(&error)),
             extra_context: Arc::new(self.extra_context.clone()),
             authorizations,

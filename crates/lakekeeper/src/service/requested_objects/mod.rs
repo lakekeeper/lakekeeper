@@ -20,7 +20,9 @@ use iceberg_ext::catalog::rest::ErrorModel;
 #[cfg(test)]
 pub(crate) use self::decision_scope::test_objects;
 pub use self::{
-    awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
+    awaiting_authorization::{
+        AwaitingAuthorization, FoundOrMissing, MissingObject, MissingObjectLevel,
+    },
     decision_scope::{
         DecisionScope, ListedWarehousesDecisionScope, NamespaceDecisionScope,
         WarehouseDecisionScope,
@@ -75,7 +77,11 @@ pub async fn resolve_warehouse_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     .await?;
     Ok(match warehouse {
         Some(warehouse) => WarehouseDecisionScope::new(warehouse).into(),
-        None => AwaitingAuthorization::missing(warehouse_id, warehouse_id),
+        None => AwaitingAuthorization::missing(
+            MissingObjectLevel::Warehouse,
+            warehouse_id,
+            warehouse_id,
+        ),
     })
 }
 
@@ -127,8 +133,19 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
             state.catalog.clone(),
         ),
     );
-    let (Some(warehouse), Some(namespace)) = (warehouse?, namespace?) else {
-        return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
+    let Some(warehouse) = warehouse? else {
+        return Ok(AwaitingAuthorization::missing(
+            MissingObjectLevel::Warehouse,
+            warehouse_id,
+            requested,
+        ));
+    };
+    let Some(namespace) = namespace? else {
+        return Ok(AwaitingAuthorization::missing(
+            MissingObjectLevel::Namespace,
+            warehouse_id,
+            requested,
+        ));
     };
     Ok(NamespaceDecisionScope::new(warehouse, namespace, requested).into())
 }

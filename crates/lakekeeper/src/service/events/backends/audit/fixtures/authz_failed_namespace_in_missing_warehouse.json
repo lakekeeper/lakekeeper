@@ -1,0 +1,55 @@
+{
+  "event_source": "audit",
+  "audit_format": "1.2",
+  "record_type": "authorization",
+  "emitters": {
+    "lakekeeper": "1.2"
+  },
+  "event_id": "019b76da-a800-7000-8000-000000000000",
+  "request_id": "019684ff-0000-7000-8000-000000000005",
+  "time": "2026-01-01T00:00:00.000000Z",
+  "actions": [
+    {
+      "action_name": "get_metadata"
+    }
+  ],
+  "entities": [
+    {
+      "entity_type": "namespace",
+      "warehouse_id": "019684ff-0000-7000-8000-000000000001",
+      "namespace": "sales"
+    }
+  ],
+  "actor": {
+    "actor_type": "principal",
+    "principal": "oidc~alice"
+  },
+  "privilege_source": "authorizer",
+  "user_agent": "Apache-Spark/3.5.1 (Scala/2.12)",
+  "authorizations": [
+    {
+      "action": {
+        "action_name": "get_metadata"
+      },
+      "entity": {
+        "entity_type": "namespace",
+        "warehouse_id": "019684ff-0000-7000-8000-000000000001",
+        "namespace": "sales"
+      },
+      "allowed": false,
+      "determined_by": []
+    }
+  ],
+  "decision": "denied",
+  "failure_reason": "resource_not_found",
+  "failure_entity_type": "warehouse",
+  "error": {
+    "type": "NoSuchNamespaceException",
+    "code": 404,
+    "message": "Namespace with name 'sales' does not exist in warehouse '019684ff-0000-7000-8000-000000000001'",
+    "stack": [
+      "Namespace not found or access denied"
+    ],
+    "error_id": "019684ff-0000-7000-8000-000000000006"
+  }
+}

@@ -84,13 +84,9 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     // ------------------- AUTHZ -------------------
     let authorizer = &state.v1_state.authz;
     let authz_result = async {
-        let namespace = resolve_namespace_by_name(
-            &state.v1_state,
-            CachePolicy::Use,
-            warehouse_id,
-            provided_ns,
-        )
-        .await?;
+        let namespace =
+            resolve_namespace_by_name(&state.v1_state, CachePolicy::Use, warehouse_id, provided_ns)
+                .await?;
         let namespace = authorizer
             .require_namespace_action(&request_metadata, namespace, action.clone())
             .await?;

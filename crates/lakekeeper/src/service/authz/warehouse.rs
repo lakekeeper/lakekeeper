@@ -559,7 +559,11 @@ mod tests {
             assert_eq!(result.err().map(answer), expected, "case: {case}");
         }
 
-        let missing = AwaitingAuthorization::missing(warehouse_id, warehouse_id);
+        let missing = AwaitingAuthorization::missing(
+            crate::service::requested_objects::MissingObjectLevel::Warehouse,
+            warehouse_id,
+            warehouse_id,
+        );
         let error = HidingAuthorizer::new()
             .require_warehouse_action(&caller(), missing, CatalogWarehouseAction::UpdateStorage)
             .await

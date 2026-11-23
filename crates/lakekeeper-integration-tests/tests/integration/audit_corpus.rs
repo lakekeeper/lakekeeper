@@ -58,7 +58,9 @@ use lakekeeper::{
         RequestMetadata, RequestMetadataTestBuilder,
         iceberg::v1::{
             CommitViewRequest, DataAccess, NamespaceParameters, ViewParameters,
-            namespace::NamespaceService as _, tables::TablesService as _, views::ViewService as _,
+            namespace::{GetNamespacePropertiesQuery, NamespaceService as _},
+            tables::TablesService as _,
+            views::ViewService as _,
         },
         management::v1::{
             check::{
@@ -93,7 +95,7 @@ use lakekeeper_integration_tests::{
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 33;
+const EXPECTED_RECORDS: usize = 34;
 
 /// How long to wait for [`EXPECTED_RECORDS`] before failing.
 ///
@@ -195,6 +197,19 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
         prefix: Some(warehouse.clone().into()),
         namespace: namespace.clone(),
     };
+
+    // A namespace in a warehouse that does not exist: a denied record on the namespace whose
+    // `failure_entity_type` names the warehouse.
+    let _ = CatalogServer::load_namespace_metadata(
+        NamespaceParameters {
+            prefix: Some(lakekeeper::WarehouseId::new_random().to_string().into()),
+            namespace: namespace.clone(),
+        },
+        GetNamespacePropertiesQuery { return_uuid: false },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await;
 
     // A table, which reaches the `create_table` action and its `name` / `table_id` context.
     let created = CatalogServer::create_table(

@@ -136,7 +136,7 @@ Every record carries two kinds of version, and they answer different questions.
 ```json
 {
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "2.1"
@@ -158,7 +158,7 @@ Every record carries two kinds of version, and they answer different questions.
 ```
 
 - `audit_format` governs **the shape of the whole record**: which top-level fields exist, how they nest, and the objects and value sets Lakekeeper defines. Every record carries it, whoever produced the record.
-- `emitters` names **every product that contributed to the record**, with a version for what each one contributed. It is an object with one key per product. The key is the product name in `lower_snake_case`: `lakekeeper`, `lakekeeper_plus`. The value is that product's own format version, a `MAJOR.MINOR` string such as `{"lakekeeper": "1.1"}`. It governs that product's names, its `context` keys, and any record shape it defines, and it follows that product's release cycle.
+- `emitters` names **every product that contributed to the record**, with a version for what each one contributed. It is an object with one key per product. The key is the product name in `lower_snake_case`: `lakekeeper`, `lakekeeper_plus`. The value is that product's own format version, a `MAJOR.MINOR` string such as `{"lakekeeper": "1.2"}`. It governs that product's names, its `context` keys, and any record shape it defines, and it follows that product's release cycle.
 
 In the example above, the record's shape (`record_type`, `actor`, `outcome`, `context`) is governed by `audit_format`. The values of `operation` and `outcome` and the keys in `context` come from Lakekeeper+, so `emitters.lakekeeper_plus` governs them.
 
@@ -235,7 +235,7 @@ Written for every authorization check. Every one carries `actions`, `entities`, 
 | `event_source`         | String          | Always `"audit"`                  |
 | `audit_format`         | String          | Version of the record's shape, `MAJOR.MINOR`. See [Format version and stability](#audit-format). |
 | `record_type`          | String          | Always `"authorization"` for this shape. Route on this field. |
-| `emitters`             | Object          | Every product that contributed to the record, with the version of its contribution: `{"lakekeeper": "1.1"}`. See [Two version numbers](#audit-emitter). |
+| `emitters`             | Object          | Every product that contributed to the record, with the version of its contribution: `{"lakekeeper": "1.2"}`. See [Two version numbers](#audit-emitter). |
 | `event_id`             | String          | This record's id, unique to it. Every copy of the line carries the same `event_id`, so you can use it to remove duplicates. It is a UUIDv7, so ids sort roughly by time. |
 | `request_id`           | String          | The request this record belongs to: the `x-request-id` the caller sent, in whatever form, or the id Lakekeeper generated and returned in that response header. The same value is on the request's other log lines and on the CloudEvents it publishes. |
 | `time`                 | String          | When the request was decided, in UTC, RFC 3339 with microseconds: `2026-02-15T14:20:50.758690Z`. It can be earlier than the subscriber's `timestamp`, which is when the line was written. |
@@ -250,6 +250,7 @@ Written for every authorization check. Every one carries `actions`, `entities`, 
 | `idempotency_key`      | String          | The request's `Idempotency-Key`. Absent when the caller sent none. Use it to link a retry to the request that did the work. See [Idempotent Replay Events](#replay-events). |
 | `context`              | Object          | Optional. Extra facts about the request that are not an action or an entity. Absent when there are none. See [Context fields](#audit-context-fields). |
 | `failure_reason`       | String          | Only on failed records. One of `action_forbidden`, `resource_not_found`, `cannot_see_resource`, `internal_authorization_error`, `internal_catalog_error`, `invalid_request_data`. |
+| `failure_entity_type`  | String          | Only on failed records whose failure is about an entity the record does not name, such as the warehouse of a requested namespace. An `entity_type` value, such as `"warehouse"`. Absent when the failure is about an entity the record names. |
 | `error`                | Object          | Only on failed records. Contains `type`, `message`, `code`, `error_id` and `stack`. `stack` is always present, `[]` when there is nothing to show. |
 
 **`user_agent` is set by the client and not verified.** Any caller can set any value, including one that names a different client. Lakekeeper does not check it against the token. Use it as a hint, for example to see which client libraries call you, or why one client started failing. Never use it as identity, or for authorization or attribution. Who made the request is in `actor` and `privilege_source`. A detection rule on `user_agent` can be avoided by changing one header; a rule on `actor` cannot.
@@ -263,6 +264,7 @@ The header is recorded as sent, not parsed into a client name. Values are free-f
 **What counts as a denial.** A request can be refused by the authorizer, or by a rule outside the authorizer. Both are recorded the same way when the refusal is a *decision about this action on this resource*:
 
 - **Refusals by rule are denials.** For example: a catalog-managed (`system`) or provider-managed role that cannot be changed, a reserved tag definition, or a warehouse whose spec is locked. These are recorded as `decision: "denied"` with `failure_reason: action_forbidden`, like a missing permission. Some of these can never be allowed for anyone; `action_forbidden` still applies, because it means "not permitted", not "missing grant". The role and tag-definition rules are checked together with the authorizer, so the request gets one record. The warehouse spec lock can only be checked later, so the request gets an `"allowed"` record followed by a `"denied"` one. The same holds for a view commit that changes the version of a view with a protected owner property, such as `trino.run-as-owner`, and does not come from the owning trusted engine: an `"allowed"` `commit` record, then a `"denied"` one with error type `ProtectedViewVersionChange` (see [Property Protection](./view-security.md#property-protection)). A call that [skips the soft-deletion window](./concepts.md#skipping-soft-deletion) of a warehouse, such as a drop with `force`, gets an `"allowed"` record for its own action, then a record of its own for `modify_soft_deletion` on the warehouse. That record is `"denied"` if the caller may not change the soft-deletion settings of the warehouse. Both records have the same `request_id`.
+- **A vague answer keeps a precise record.** So that a caller cannot learn whether something exists, some refusals answer "not found". The record keeps what happened: `resource_not_found` for an object that does not exist, `cannot_see_resource` for one the caller may not see, and `action_forbidden` for an action the caller may not take on an object it may see. A request for a namespace in a warehouse that does not exist answers "namespace not found". Its record names the namespace and has `failure_entity_type: "warehouse"`. The record's `error` is the answer the caller got.
 - **Write failures are not denials.** A duplicate name, a tag definition still in use, a backend error: these happen *after* authorization succeeded. The `"allowed"` record stays, and no second authorization record is written. The missing operation record for the change shows that it did not happen.
 
 `decision` alone does not separate refusals from outages. Every failed authorization is marked `"denied"`, including when no verdict was reached; for example, an outage of the catalog or authorizer during the check gives `decision: "denied"` with a `5xx` code. To select real refusals, also filter on the reason:
@@ -508,10 +510,10 @@ A field with no value is left out, never written as `null`. This holds everywher
   "message": "Authorization succeeded event",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "authorization",
   "emitters": {
-    "lakekeeper": "1.1"
+    "lakekeeper": "1.2"
   },
   "event_id": "019c61ac-f4c6-76a7-b37a-334c101c2825",
   "request_id": "019684ff-0000-7000-8000-000000000005",
@@ -564,10 +566,10 @@ A field with no value is left out, never written as `null`. This holds everywher
   "message": "Authorization failed event",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "authorization",
   "emitters": {
-    "lakekeeper": "1.1"
+    "lakekeeper": "1.2"
   },
   "event_id": "019c61ad-406b-7bbc-8c47-af4ede86fefd",
   "request_id": "019684ff-0000-7000-8000-000000000005",
@@ -632,10 +634,10 @@ A single `POST /management/v1/action/batch-check` call from `oidc~94eb1d88-…` 
   "message": "Authorization succeeded event",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "authorization",
   "emitters": {
-    "lakekeeper": "1.1"
+    "lakekeeper": "1.2"
   },
   "event_id": "019d6918-9e76-7ed5-9de7-410622de6b76",
   "request_id": "019684ff-0000-7000-8000-000000000005",
@@ -747,7 +749,7 @@ Written for things the system does for a user that involve no authorization deci
 | `event_source` | String | Always `"audit"`                                   |
 | `audit_format` | String | Version of the record's shape, `MAJOR.MINOR`       |
 | `record_type`  | String | Always `"operation"` for this shape                |
-| `emitters`     | Object | The product that wrote the record, with the version of its contribution. `{"lakekeeper": "1.1"}` for grant and `admission_decided` records; `{"lakekeeper_plus": "1.0"}` for records written by Lakekeeper+, such as role resolution |
+| `emitters`     | Object | The product that wrote the record, with the version of its contribution. `{"lakekeeper": "1.2"}` for grant and `admission_decided` records; `{"lakekeeper_plus": "1.0"}` for records written by Lakekeeper+, such as role resolution |
 | `event_id`     | String | This record's id, unique to it. Every copy of the line carries the same `event_id`, so you can use it to remove duplicates. It is a UUIDv7, so ids sort roughly by time. |
 | `request_id`   | String | The request the operation belongs to, as on authorization records. Absent when no request caused the operation, such as a background role sync |
 | `time`         | String | When the operation happened, in UTC, as on authorization records |
@@ -858,7 +860,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "LDAP role resolution complete",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -891,7 +893,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "LDAP user not found; returning empty role list",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -924,7 +926,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "LDAP search matched multiple entries; cannot resolve principal unambiguously",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -958,7 +960,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "branching DN regex did not match; explicit no-roles outcome",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1006,7 +1008,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "No role provider handled user; user will have no provider-assigned roles",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1039,7 +1041,7 @@ Other context fields: `provider_id`, `role_count` (number of roles resolved), `c
   "message": "Resolved role assignments for user",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"
@@ -1092,7 +1094,7 @@ Many records for one `provider_id` usually mean that the subject claim does not 
   "message": "the directory has no entry for the user; they get none of its groups",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.1"
@@ -1131,7 +1133,7 @@ A `WARN` line without PII is also written to the general log. This outcome point
   "message": "stale provider(s) failed to refresh; serving cached roles",
   "target": "lakekeeper::audit",
   "event_source": "audit",
-  "audit_format": "1.1",
+  "audit_format": "1.2",
   "record_type": "operation",
   "emitters": {
     "lakekeeper_plus": "1.0"

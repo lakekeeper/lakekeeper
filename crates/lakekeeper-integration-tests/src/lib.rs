@@ -358,6 +358,23 @@ impl CapturingAuthzListener {
             .map(|e| e.entities.entities.iter().map(|d| d.entity_type).collect())
             .collect()
     }
+
+    /// The `failure_entity_type` of each failed record, in order: the type of the entity the
+    /// failure is about, when the record names another one.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    #[must_use]
+    pub fn failure_entity_types(
+        &self,
+    ) -> Vec<Option<lakekeeper::service::events::context::EntityType>> {
+        self.events
+            .lock()
+            .unwrap()
+            .failed
+            .iter()
+            .map(|e| e.failure_entity_type)
+            .collect()
+    }
 }
 
 impl CapturingAuthzListener {

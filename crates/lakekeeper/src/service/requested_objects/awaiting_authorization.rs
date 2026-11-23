@@ -2,17 +2,42 @@
 //! open.
 
 use super::DecisionScope;
-use crate::WarehouseId;
+use crate::{WarehouseId, service::events::context::EntityType};
+
+/// The level of a request's objects that is missing. When several levels are missing, the
+/// top one counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingObjectLevel {
+    Warehouse,
+    Namespace,
+}
+
+impl MissingObjectLevel {
+    /// The type of the missing entity, as the audit log names it.
+    #[must_use]
+    pub fn entity_type(self) -> EntityType {
+        match self {
+            Self::Warehouse => EntityType::Warehouse,
+            Self::Namespace => EntityType::Namespace,
+        }
+    }
+}
 
 /// An object a request named that is missing, or whose warehouse is missing, and how the
 /// request named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingObject<R> {
+    level: MissingObjectLevel,
     warehouse_id: WarehouseId,
     requested: R,
 }
 
 impl<R> MissingObject<R> {
+    #[must_use]
+    pub fn level(&self) -> MissingObjectLevel {
+        self.level
+    }
+
     #[must_use]
     pub fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
@@ -45,9 +70,14 @@ pub enum FoundOrMissing<S: DecisionScope> {
 }
 
 impl<S: DecisionScope> AwaitingAuthorization<S> {
-    pub(in crate::service) fn missing(warehouse_id: WarehouseId, requested: S::Requested) -> Self {
+    pub(in crate::service) fn missing(
+        level: MissingObjectLevel,
+        warehouse_id: WarehouseId,
+        requested: S::Requested,
+    ) -> Self {
         Self {
             found_or_missing: FoundOrMissing::Missing(MissingObject {
+                level,
                 warehouse_id,
                 requested,
             }),

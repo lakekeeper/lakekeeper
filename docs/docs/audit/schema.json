@@ -4,7 +4,7 @@
   "$ref": "#/$defs/AuditRecord",
   "x-audit-emitter": {
     "name": "lakekeeper",
-    "format": "1.1"
+    "format": "1.2"
   },
   "$defs": {
     "ActionRecord": {
@@ -953,6 +953,10 @@
         "failure_reason": {
           "description": "Why a denied record was denied, as the vocabulary spells it.",
           "$ref": "#/$defs/AuthorizationFailureReason"
+        },
+        "failure_entity_type": {
+          "description": "The type of the entity a denial is about, when the error names another one, such as the\nwarehouse of a requested namespace that does not exist. The error names the requested\nentity, so that it does not tell the caller which one failed. Absent when the denial is\nabout an entity the record names.",
+          "$ref": "#/$defs/EntityType"
         },
         "error": {
           "description": "The error the caller received. Present only on a denial that produced one.",

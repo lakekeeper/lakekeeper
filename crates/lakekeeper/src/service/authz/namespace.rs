@@ -19,10 +19,12 @@ use crate::{
             hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
         },
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource,
+            AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
-        requested_objects::{AwaitingAuthorization, FoundOrMissing, NamespaceDecisionScope},
+        requested_objects::{
+            AwaitingAuthorization, FoundOrMissing, MissingObjectLevel, NamespaceDecisionScope,
+        },
     },
 };
 
@@ -59,6 +61,8 @@ pub struct AuthZCannotSeeNamespace {
     /// HTTP response is deliberately ambiguous, but audit log should be concrete
     internal_resource_not_found: bool,
     internal_error_stack: Vec<String>,
+    /// The type of the entity above the namespace that failed, if the namespace did not.
+    failure_entity_type: Option<EntityType>,
 }
 impl AuthZCannotSeeNamespace {
     #[must_use]
@@ -73,6 +77,17 @@ impl AuthZCannotSeeNamespace {
             namespace: namespace.into(),
             internal_resource_not_found: resource_not_found,
             internal_error_stack: error_stack,
+            failure_entity_type: None,
+        }
+    }
+
+    /// The same refusal, about the entity of `entity_type` above the namespace: the answer
+    /// names the namespace, and the record names the entity that failed.
+    #[must_use]
+    pub fn with_failure_entity_type(self, entity_type: EntityType) -> Self {
+        Self {
+            failure_entity_type: Some(entity_type),
+            ..self
         }
     }
     #[must_use]
@@ -103,6 +118,7 @@ impl From<NamespaceNotFound> for AuthZCannotSeeNamespace {
             namespace,
             internal_resource_not_found: true, // Resource confirmed not to exist
             internal_error_stack: stack,
+            failure_entity_type: None,
         }
     }
 }
@@ -115,12 +131,17 @@ impl AuthorizationFailureSource for AuthZCannotSeeNamespace {
         }
     }
 
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        self.failure_entity_type
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotSeeNamespace {
             warehouse_id,
             namespace,
             internal_resource_not_found: _,
             internal_error_stack: internal_server_stack,
+            failure_entity_type: _,
         } = self;
         NamespaceNotFound::new(warehouse_id, namespace)
             .append_detail("Namespace not found or access denied")
@@ -324,10 +345,17 @@ pub trait AuthzNamespaceOps: Authorizer {
         let scope = match namespace.open_for_decision() {
             FoundOrMissing::Found(scope) => scope,
             FoundOrMissing::Missing(missing) => {
-                return Err(AuthZCannotSeeNamespace::new_not_found(
+                let level = missing.level();
+                let refusal = AuthZCannotSeeNamespace::new_not_found(
                     missing.warehouse_id(),
                     missing.into_requested(),
-                )
+                );
+                return Err(match level {
+                    MissingObjectLevel::Namespace => refusal,
+                    MissingObjectLevel::Warehouse => {
+                        refusal.with_failure_entity_type(level.entity_type())
+                    }
+                }
                 .into());
             }
         };
@@ -519,19 +547,32 @@ mod tests {
             assert_eq!(result.err().map(answer), expected, "case: {case}");
         }
 
-        let missing = AwaitingAuthorization::missing(warehouse_id, namespace_id.into());
-        let error = HidingAuthorizer::new()
-            .require_namespace_action(&caller(), missing, CatalogNamespaceAction::ListTables)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            answer(error),
-            (
-                404,
-                "NoSuchNamespaceException".to_string(),
-                ResourceNotFound
-            )
-        );
+        // A missing warehouse answers like a missing namespace; the record names the warehouse.
+        let missing_levels = [
+            (MissingObjectLevel::Namespace, None),
+            (MissingObjectLevel::Warehouse, Some(EntityType::Warehouse)),
+        ];
+        for (level, failure_entity_type) in missing_levels {
+            let missing = AwaitingAuthorization::missing(level, warehouse_id, namespace_id.into());
+            let error = HidingAuthorizer::new()
+                .require_namespace_action(&caller(), missing, CatalogNamespaceAction::ListTables)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.failure_entity_type(),
+                failure_entity_type,
+                "{level:?}"
+            );
+            assert_eq!(
+                answer(error),
+                (
+                    404,
+                    "NoSuchNamespaceException".to_string(),
+                    ResourceNotFound
+                ),
+                "{level:?}"
+            );
+        }
     }
 
     /// A refusal names the namespace as the request named it, so an answer never tells the

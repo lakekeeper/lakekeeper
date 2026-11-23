@@ -566,6 +566,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_tabular_move",
     "authz_failed_register_table",
     "authz_failed_cannot_see_registered_table",
+    "authz_failed_namespace_in_missing_warehouse",
     "authz_failed_generic_table_location_with_files",
     "authz_failed_create_view_owner_property",
     "authz_failed_view_commit_owner_property",
@@ -1083,6 +1084,7 @@ fn fixture_authz_failed_single_action_single_entity() {
             entities: Arc::new(EventEntities::one(fixture_table_entity())),
             actions: Arc::new(vec![fixture_read_action()]),
             failure_reason: crate::service::events::AuthorizationFailureReason::ActionForbidden,
+            failure_entity_type: None,
             error: fixture_error(),
             extra_context: fixture_context(&[]),
             authorizations: Arc::new(vec![fixture_detailed_decision(
@@ -1105,6 +1107,7 @@ fn fixture_authz_failed_with_context() {
             entities: Arc::new(EventEntities::one(fixture_table_entity())),
             actions: Arc::new(vec![fixture_read_action()]),
             failure_reason: crate::service::events::AuthorizationFailureReason::CannotSeeResource,
+            failure_entity_type: None,
             error: fixture_error(),
             extra_context: fixture_context(&[HandlerContextKey::SelfRead(false)]),
             authorizations: Arc::new(vec![fixture_decision(
@@ -1156,6 +1159,7 @@ fn fixture_authz_failed_tabular_move() {
             entities,
             actions,
             failure_reason: crate::service::events::AuthorizationFailureReason::ActionForbidden,
+            failure_entity_type: None,
             error: Arc::new(crate::service::events::AuthorizationError {
                 message: "Principal is not allowed to move this table".to_string(),
                 ..fixture_error().as_ref().clone()
@@ -1194,6 +1198,7 @@ fn refusal_record_for(
         Some(false),
     ));
     let failure_reason = refusal.to_failure_reason();
+    let failure_entity_type = refusal.failure_entity_type();
     let error = crate::service::events::AuthorizationError {
         error_id: FIXTURE_ERROR_ID.to_string(),
         ..crate::service::events::AuthorizationError::clone_from_error_model(
@@ -1207,6 +1212,7 @@ fn refusal_record_for(
             entities,
             actions,
             failure_reason,
+            failure_entity_type,
             error: Arc::new(error),
             extra_context: fixture_context(&[]),
             authorizations,
@@ -1400,6 +1406,37 @@ fn fixture_authz_failed_cannot_see_registered_table() {
     );
 }
 
+/// A namespace load in a warehouse that does not exist: recorded on the namespace with the
+/// namespace's error, and `failure_entity_type` names the warehouse.
+#[test]
+fn fixture_authz_failed_namespace_in_missing_warehouse() {
+    let warehouse_id = crate::service::WarehouseId::new(
+        FIXTURE_WAREHOUSE_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let namespace = NamespaceIdent::new("sales".to_string());
+    let refusal = crate::service::authz::AuthZCannotSeeNamespace::new_not_found(
+        warehouse_id,
+        namespace.clone(),
+    )
+    .with_failure_entity_type(EntityType::Warehouse);
+    let record = refusal_record(
+        UserProvidedNamespace {
+            warehouse_id,
+            namespace: namespace.into(),
+        }
+        .event_entities(),
+        CatalogNamespaceAction::GetMetadata.event_actions(),
+        refusal,
+    );
+
+    assert_matches_fixture(
+        "authz_failed_namespace_in_missing_warehouse",
+        &contract_fields(record),
+    );
+}
+
 /// A generic table create refused because its location already holds files and the caller
 /// lacks the register right on the warehouse: recorded on the warehouse, as the handler does.
 #[test]
@@ -1440,6 +1477,7 @@ fn fixture_authz_failed_admission_gate() {
             ])),
             actions: Arc::new(vec![fixture_metadata_action()]),
             failure_reason: crate::service::events::AuthorizationFailureReason::ActionForbidden,
+            failure_entity_type: None,
             error: fixture_error(),
             extra_context: fixture_context(&[]),
             authorizations: Arc::new(vec![
