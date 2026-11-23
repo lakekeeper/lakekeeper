@@ -15,6 +15,7 @@ use crate::{
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzNamespaceOps, AuthzWarehouseOps, BackendUnavailableOrCountMismatch,
             CannotInspectPermissions, CatalogViewAction, IsAllowedActionError, MustUse, UserOrRole,
+            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
             refresh_warehouse_and_namespace_if_needed,
         },
         catalog_store::{
@@ -525,88 +526,60 @@ pub trait AuthZViewOps: Authorizer {
             super::table::validate_namespace_hierarchy(&namespaces, parent_namespaces);
         }
 
-        // Check warehouse matches and determine which actions can be auto-approved
-        // Also collect actions that need authorization check
-        let mut auto_approved: Vec<Option<bool>> = Vec::with_capacity(actions.len());
-        let mut actions_to_check = Vec::new();
-
-        for (ns, action) in actions {
-            let same_warehouse = action.info.warehouse_id() == warehouse.warehouse_id;
-            if !same_warehouse {
-                tracing::warn!(
-                    "View warehouse_id `{}` does not match provided warehouse_id `{}`. Denying access.",
-                    action.info.warehouse_id(),
-                    warehouse.warehouse_id
-                );
-                auto_approved.push(Some(false));
-                continue;
-            }
-
-            // Normalize user: if it's the actor itself, treat as None (acting as self).
-            // See the equivalent block in `are_allowed_table_actions_vec` for why this
-            // is applied to the forwarded action, not just the admin shortcut.
-            let normalized_user = if metadata.actor().to_user_or_role().as_ref() == action.user {
-                None
-            } else {
-                action.user
+        // Each access check decides for one principal: one check per run of actions for the
+        // same principal.
+        let mut decisions = Vec::with_capacity(actions.len());
+        for run in actions.chunk_by(|(_, a), (_, b)| {
+            (a.user, a.is_delegated_execution) == (b.user, b.is_delegated_execution)
+        }) {
+            let principal = ActingPrincipal {
+                user: run[0].1.user.cloned(),
+                is_delegated_execution: run[0].1.is_delegated_execution,
             };
-
-            // `LakekeeperInternal` bypasses all actions including data-plane.
-            // Instance admins bypass only non-data-plane actions — `Select`
-            // must still route through the configured authorizer.
-            let bypass = metadata.bypasses_control_plane_authz(normalized_user)
-                && (metadata.is_lakekeeper_internal() || !action.action.is_data_plane());
-            if bypass {
-                auto_approved.push(Some(true));
-            } else {
-                auto_approved.push(None);
-                let mut normalized_action = action.clone();
-                normalized_action.user = normalized_user;
-                actions_to_check.push((*ns, normalized_action));
-            }
-        }
-
-        // If all actions are auto-decided, return early
-        if actions_to_check.is_empty() {
-            Ok(auto_approved
-                .into_iter()
-                .map(|v| AuthorizationDecision::from(v.unwrap()))
-                .collect())
-        } else {
-            let decisions = self
-                .are_allowed_view_actions_impl(
-                    metadata,
-                    warehouse,
-                    parent_namespaces,
-                    &actions_to_check,
-                )
-                .await?;
-
-            if decisions.len() != actions_to_check.len() {
-                return Err(AuthorizationCountMismatch::new(
-                    actions_to_check.len(),
-                    decisions.len(),
-                    "view",
-                )
-                .into());
-            }
-
-            // Merge auto-approved decisions (warehouse-mismatch / bypass) with the
-            // authorizer's checked decisions, preserving each one's `determined_by`.
-            let mut decision_iter = decisions.into_iter();
-            let final_decisions: Vec<AuthorizationDecision> = auto_approved
-                .into_iter()
-                .map(|auto| {
-                    auto.map_or_else(
-                        || decision_iter.next().unwrap(),
-                        AuthorizationDecision::from,
-                    )
+            let run = run
+                .iter()
+                .map(|(namespace, action)| {
+                    let facts = AccessCheckFacts {
+                        warehouse_id: Some(action.info.warehouse_id()),
+                        data_plane: action.action.is_data_plane(),
+                    };
+                    ((*namespace, action.info, action.action.clone()), facts)
                 })
                 .collect();
-
-            Ok(final_decisions)
+            let run_decisions = are_allowed_actions(
+                metadata,
+                Some(warehouse.warehouse_id),
+                principal,
+                "view",
+                run,
+                |undecided, principal| {
+                    Box::pin(async move {
+                        let undecided: Vec<_> = undecided
+                            .into_iter()
+                            .map(|(namespace, info, action)| {
+                                let action = ActionOnView {
+                                    info,
+                                    action,
+                                    user: principal.user.as_ref(),
+                                    is_delegated_execution: principal.is_delegated_execution,
+                                };
+                                (namespace, action)
+                            })
+                            .collect();
+                        self.are_allowed_view_actions_impl(
+                            metadata,
+                            warehouse,
+                            parent_namespaces,
+                            &undecided,
+                        )
+                        .await
+                    })
+                },
+            )
+            .await?;
+            decisions.extend(run_decisions);
         }
-        .map(MustUse::from)
+        Ok(MustUse::from(decisions))
     }
 }
 

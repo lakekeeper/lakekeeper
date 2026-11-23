@@ -11,6 +11,7 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogWarehouseAction,
             IsAllowedActionError, MustUse, UserOrRole,
+            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -367,39 +368,37 @@ pub trait AuthzWarehouseOps: Authorizer {
     >(
         &self,
         metadata: &RequestMetadata,
-        mut for_user: Option<&UserOrRole>,
+        for_user: Option<&UserOrRole>,
         warehouses_with_actions: &[(&ResolvedWarehouse, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        if metadata.actor().to_user_or_role().as_ref() == for_user {
-            for_user = None;
-        }
-
-        if metadata.bypasses_control_plane_authz(for_user) {
-            Ok(vec![
-                AuthorizationDecision::allow();
-                warehouses_with_actions.len()
-            ])
-        } else {
-            let converted: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> =
-                warehouses_with_actions
-                    .iter()
-                    .map(|(id, action)| (*id, action.clone().into()))
-                    .collect();
-            let decisions = self
-                .are_allowed_warehouse_actions_impl(metadata, for_user, &converted)
-                .await?;
-
-            if decisions.len() != warehouses_with_actions.len() {
-                return Err(AuthorizationCountMismatch::new(
-                    warehouses_with_actions.len(),
-                    decisions.len(),
-                    "warehouse",
-                )
-                .into());
-            }
-
-            Ok(decisions)
-        }
+        let actions: Vec<((&ResolvedWarehouse, Self::WarehouseAction), _)> =
+            warehouses_with_actions
+                .iter()
+                .map(|(warehouse, action)| {
+                    (
+                        (*warehouse, action.clone().into()),
+                        AccessCheckFacts::CONTROL_PLANE,
+                    )
+                })
+                .collect();
+        are_allowed_actions(
+            metadata,
+            None,
+            ActingPrincipal::for_user(for_user),
+            "warehouse",
+            actions,
+            |undecided, principal| {
+                Box::pin(async move {
+                    self.are_allowed_warehouse_actions_impl(
+                        metadata,
+                        principal.user.as_ref(),
+                        &undecided,
+                    )
+                    .await
+                })
+            },
+        )
+        .await
         .map(MustUse::from)
     }
 }

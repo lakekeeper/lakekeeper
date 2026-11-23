@@ -18,6 +18,7 @@ use crate::{
             Authorizer, AuthzBadRequest, AuthzNamespaceOps, AuthzWarehouseOps,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogGenericTableAction,
             IsAllowedActionError, MustUse, UserOrRole,
+            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -291,17 +292,32 @@ pub trait AuthZGenericTableOps: Authorizer {
                 .into_inner();
             is_allowed.then_some(info).ok_or(cant_see_err)
         } else {
-            let [can_see, is_allowed] = self
-                .are_allowed_generic_table_actions_arr(
+            let parent_namespaces = namespace
+                .parents
+                .iter()
+                .map(|ns| (ns.namespace_id(), ns.clone()))
+                .collect();
+            let actions = [CAN_SEE_PERMISSION.into(), action.clone()].map(|action| {
+                let action = ActionOnGenericTable {
+                    info: &info,
+                    action,
+                    user: None,
+                    is_delegated_execution: false,
+                };
+                (&namespace.namespace, action)
+            });
+            let decisions = self
+                .are_allowed_generic_table_actions_vec(
                     metadata,
-                    None,
                     warehouse,
-                    namespace,
-                    &info,
-                    &[CAN_SEE_PERMISSION.into(), action.clone()],
+                    &parent_namespaces,
+                    &actions,
                 )
                 .await?
-                .into_inner();
+                .into_allowed();
+            let [can_see, is_allowed] = decisions[..] else {
+                unreachable!("a batch of two actions has two decisions");
+            };
             if can_see {
                 is_allowed.then_some(info).ok_or_else(|| {
                     AuthZGenericTableActionForbidden::new(warehouse_id, ident.clone(), &action)
@@ -326,64 +342,30 @@ pub trait AuthZGenericTableOps: Authorizer {
         info: &impl AuthZGenericTableInfo,
         action: impl Into<Self::GenericTableAction> + Send,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let [decision] = self
-            .are_allowed_generic_table_actions_arr(
-                metadata,
-                for_user,
-                warehouse,
-                namespace,
-                info,
-                &[action.into()],
-            )
-            .await?
-            .into_inner();
-        Ok(decision.into())
-    }
-
-    async fn are_allowed_generic_table_actions_arr<
-        const N: usize,
-        A: GenericTableAction + Into<Self::GenericTableAction> + Send + Clone + Sync,
-    >(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        warehouse: &ResolvedWarehouse,
-        namespace_hierarchy: &NamespaceHierarchy,
-        info: &impl AuthZGenericTableInfo,
-        actions: &[A; N],
-    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
-        let wrapped = actions
+        let parent_namespaces = namespace
+            .parents
             .iter()
-            .map(|a| {
-                (
-                    &namespace_hierarchy.namespace,
-                    ActionOnGenericTable {
-                        info,
-                        action: a.clone(),
-                        user: for_user,
-                        is_delegated_execution: false,
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        let result = self
+            .map(|ns| (ns.namespace_id(), ns.clone()))
+            .collect();
+        let action = ActionOnGenericTable {
+            info,
+            action: action.into(),
+            user: for_user,
+            is_delegated_execution: false,
+        };
+        let decisions = self
             .are_allowed_generic_table_actions_vec(
                 metadata,
                 warehouse,
-                &namespace_hierarchy
-                    .parents
-                    .iter()
-                    .map(|ns| (ns.namespace_id(), ns.clone()))
-                    .collect(),
-                &wrapped,
+                &parent_namespaces,
+                &[(&namespace.namespace, action)],
             )
             .await?
             .into_allowed();
-        let n_returned = result.len();
-        let arr: [bool; N] = result
-            .try_into()
-            .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "generic_table"))?;
-        Ok(MustUse::from(arr))
+        let [decision] = decisions[..] else {
+            unreachable!("a batch of one action has one decision");
+        };
+        Ok(decision.into())
     }
 
     async fn are_allowed_generic_table_actions_vec<
@@ -404,84 +386,60 @@ pub trait AuthZGenericTableOps: Authorizer {
             super::table::validate_namespace_hierarchy(&namespaces, parent_namespaces);
         }
 
-        let internal = metadata.is_lakekeeper_internal();
-
-        let mut auto_approved: Vec<Option<bool>> = Vec::with_capacity(actions.len());
-        let mut actions_to_check = Vec::new();
-
-        for (ns, action) in actions {
-            let same_warehouse = action.info.warehouse_id() == warehouse.warehouse_id;
-            if !same_warehouse {
-                tracing::warn!(
-                    "Generic table warehouse_id `{}` does not match provided warehouse_id `{}`. Denying access.",
-                    action.info.warehouse_id(),
-                    warehouse.warehouse_id
-                );
-                auto_approved.push(Some(false));
-                continue;
-            }
-
-            // Normalize user: if it's the actor itself, treat as None (acting as self).
-            let normalized_user = if metadata.actor().to_user_or_role().as_ref() == action.user {
-                None
-            } else {
-                action.user
+        // Each access check decides for one principal: one check per run of actions for the
+        // same principal.
+        let mut decisions = Vec::with_capacity(actions.len());
+        for run in actions.chunk_by(|(_, a), (_, b)| {
+            (a.user, a.is_delegated_execution) == (b.user, b.is_delegated_execution)
+        }) {
+            let principal = ActingPrincipal {
+                user: run[0].1.user.cloned(),
+                is_delegated_execution: run[0].1.is_delegated_execution,
             };
-
-            // `LakekeeperInternal` bypasses all actions including data-plane.
-            // Instance admins bypass only non-data-plane actions.
-            let bypass = metadata.bypasses_control_plane_authz(normalized_user)
-                && (internal || !action.action.is_data_plane());
-            if bypass {
-                auto_approved.push(Some(true));
-            } else {
-                auto_approved.push(None);
-                let mut normalized_action = action.clone();
-                normalized_action.user = normalized_user;
-                actions_to_check.push((*ns, normalized_action));
-            }
-        }
-
-        if actions_to_check.is_empty() {
-            Ok(auto_approved
-                .into_iter()
-                .map(|v| AuthorizationDecision::from(v.unwrap()))
-                .collect())
-        } else {
-            let decisions = self
-                .are_allowed_generic_table_actions_impl(
-                    metadata,
-                    warehouse,
-                    parent_namespaces,
-                    &actions_to_check,
-                )
-                .await?;
-
-            if decisions.len() != actions_to_check.len() {
-                return Err(AuthorizationCountMismatch::new(
-                    actions_to_check.len(),
-                    decisions.len(),
-                    "generic_table",
-                )
-                .into());
-            }
-
-            // Merge auto-approved decisions (warehouse-mismatch / bypass) with the
-            // authorizer's checked decisions, preserving each one's `determined_by`.
-            let mut decision_iter = decisions.into_iter();
-            let final_decisions: Vec<AuthorizationDecision> = auto_approved
-                .into_iter()
-                .map(|auto| {
-                    auto.map_or_else(
-                        || decision_iter.next().unwrap(),
-                        AuthorizationDecision::from,
-                    )
+            let run = run
+                .iter()
+                .map(|(namespace, action)| {
+                    let facts = AccessCheckFacts {
+                        warehouse_id: Some(action.info.warehouse_id()),
+                        data_plane: action.action.is_data_plane(),
+                    };
+                    ((*namespace, action.info, action.action.clone()), facts)
                 })
                 .collect();
-
-            Ok(final_decisions)
+            let run_decisions = are_allowed_actions(
+                metadata,
+                Some(warehouse.warehouse_id),
+                principal,
+                "generic_table",
+                run,
+                |undecided, principal| {
+                    Box::pin(async move {
+                        let undecided: Vec<_> = undecided
+                            .into_iter()
+                            .map(|(namespace, info, action)| {
+                                let action = ActionOnGenericTable {
+                                    info,
+                                    action,
+                                    user: principal.user.as_ref(),
+                                    is_delegated_execution: principal.is_delegated_execution,
+                                };
+                                (namespace, action)
+                            })
+                            .collect();
+                        self.are_allowed_generic_table_actions_impl(
+                            metadata,
+                            warehouse,
+                            parent_namespaces,
+                            &undecided,
+                        )
+                        .await
+                    })
+                },
+            )
+            .await?;
+            decisions.extend(run_decisions);
         }
-        .map(MustUse::from)
+        Ok(MustUse::from(decisions))
     }
 
     /// Fetches the warehouse, namespace hierarchy, and generic table, then

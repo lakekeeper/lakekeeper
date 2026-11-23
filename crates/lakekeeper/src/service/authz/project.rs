@@ -12,6 +12,7 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBackendErrorOrBadRequest, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogProjectAction,
             IsAllowedActionError, MustUse, UserOrRole,
+            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -128,37 +129,37 @@ pub trait AuthZProjectOps: Authorizer {
     async fn are_allowed_project_actions_vec<A: Into<Self::ProjectAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
-        mut for_user: Option<&UserOrRole>,
+        for_user: Option<&UserOrRole>,
         projects_with_actions: &[(&ArcProjectId, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        if metadata.actor().to_user_or_role().as_ref() == for_user {
-            for_user = None;
-        }
-
-        Ok(MustUse::from(
-            if metadata.bypasses_control_plane_authz(for_user) {
-                vec![AuthorizationDecision::allow(); projects_with_actions.len()]
-            } else {
-                let converted: Vec<(&ArcProjectId, Self::ProjectAction)> = projects_with_actions
-                    .iter()
-                    .map(|(id, action)| (*id, action.clone().into()))
-                    .collect();
-                let decisions = self
-                    .are_allowed_project_actions_impl(metadata, for_user, &converted)
-                    .await?;
-
-                if decisions.len() != projects_with_actions.len() {
-                    return Err(AuthorizationCountMismatch::new(
-                        projects_with_actions.len(),
-                        decisions.len(),
-                        "project",
+        let actions: Vec<((&ArcProjectId, Self::ProjectAction), _)> = projects_with_actions
+            .iter()
+            .map(|(project_id, action)| {
+                (
+                    (*project_id, action.clone().into()),
+                    AccessCheckFacts::CONTROL_PLANE,
+                )
+            })
+            .collect();
+        are_allowed_actions(
+            metadata,
+            None,
+            ActingPrincipal::for_user(for_user),
+            "project",
+            actions,
+            |undecided, principal| {
+                Box::pin(async move {
+                    self.are_allowed_project_actions_impl(
+                        metadata,
+                        principal.user.as_ref(),
+                        &undecided,
                     )
-                    .into());
-                }
-
-                decisions
+                    .await
+                })
             },
-        ))
+        )
+        .await
+        .map(MustUse::from)
     }
 
     async fn are_projects_included_in_list(
@@ -166,44 +167,25 @@ pub trait AuthZProjectOps: Authorizer {
         metadata: &RequestMetadata,
         projects: &[&ArcProjectId],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        if metadata.bypasses_control_plane_authz(None) {
-            return Ok(MustUse::from(vec![
-                AuthorizationDecision::allow();
-                projects.len()
-            ]));
-        }
-        let decisions = self
-            .are_projects_included_in_list_impl(metadata, projects)
-            .await?;
-        if decisions.len() != projects.len() {
-            return Err(AuthorizationCountMismatch::new(
-                projects.len(),
-                decisions.len(),
-                "project",
-            )
-            .into());
-        }
-        Ok(MustUse::from(decisions))
-    }
-
-    async fn are_allowed_project_actions_arr<
-        const N: usize,
-        A: Into<Self::ProjectAction> + Send + Clone + Sync,
-    >(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        projects_with_actions: &[(&ArcProjectId, A); N],
-    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
-        let result = self
-            .are_allowed_project_actions_vec(metadata, for_user, projects_with_actions)
-            .await?
-            .into_allowed();
-        let n_returned = result.len();
-        let arr: [bool; N] = result
-            .try_into()
-            .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "project"))?;
-        Ok(MustUse::from(arr))
+        let actions = projects
+            .iter()
+            .map(|project_id| (*project_id, AccessCheckFacts::CONTROL_PLANE))
+            .collect();
+        are_allowed_actions(
+            metadata,
+            None,
+            ActingPrincipal::caller(),
+            "project",
+            actions,
+            |undecided, _| {
+                Box::pin(async move {
+                    self.are_projects_included_in_list_impl(metadata, &undecided)
+                        .await
+                })
+            },
+        )
+        .await
+        .map(MustUse::from)
     }
 
     async fn is_allowed_project_action(
@@ -213,10 +195,13 @@ pub trait AuthZProjectOps: Authorizer {
         project_id: &ArcProjectId,
         action: impl Into<Self::ProjectAction> + Send + Sync + Clone,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let [decision] = self
-            .are_allowed_project_actions_arr(metadata, for_user, &[(project_id, action)])
+        let decisions = self
+            .are_allowed_project_actions_vec(metadata, for_user, &[(project_id, action)])
             .await?
-            .into_inner();
+            .into_allowed();
+        let [decision] = decisions[..] else {
+            unreachable!("a batch of one action has one decision");
+        };
         Ok(decision.into())
     }
 
