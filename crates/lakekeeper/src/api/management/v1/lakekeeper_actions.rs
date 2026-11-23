@@ -29,7 +29,6 @@ use crate::{
             RequireProjectActionError, RequireRoleActionError, RequireTagActionError, RoleAssignee,
             UserOrRole, UserOrRoleId, fetch_warehouse_namespace_generic_table_by_id,
             fetch_warehouse_namespace_table_by_id, fetch_warehouse_namespace_view_by_id,
-            refresh_warehouse_and_namespace_if_needed,
         },
         events::{
             APIEventContext,
@@ -833,17 +832,6 @@ async fn authorize_get_table_actions<C: CatalogStore>(
         warehouse_id,
         table_id,
         TabularListFlags::all(),
-        catalog_state.clone(),
-    )
-    .await?;
-
-    // Validate warehouse and namespace ID and version consistency (with TOCTOU protection)
-    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        namespace,
-        &table_info,
-        AuthZCannotSeeTable::new_forbidden(warehouse_id, table_id),
-        &authorizer,
         catalog_state,
     )
     .await?;
@@ -949,17 +937,6 @@ async fn authorize_get_view_actions<C: CatalogStore>(
         warehouse_id,
         view_id,
         TabularListFlags::all(),
-        catalog_state.clone(),
-    )
-    .await?;
-
-    // Validate warehouse and namespace ID and version consistency (with TOCTOU protection)
-    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        namespace,
-        &view_info,
-        AuthZCannotSeeView::new_forbidden(warehouse_id, view_id),
-        &authorizer,
         catalog_state,
     )
     .await?;
@@ -1069,16 +1046,6 @@ async fn authorize_get_generic_table_actions<C: CatalogStore>(
         warehouse_id,
         generic_table_id,
         TabularListFlags::all(),
-        catalog_state.clone(),
-    )
-    .await?;
-
-    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        namespace,
-        &info,
-        AuthZCannotSeeGenericTable::new_forbidden(warehouse_id, generic_table_id),
-        &authorizer,
         catalog_state,
     )
     .await?;

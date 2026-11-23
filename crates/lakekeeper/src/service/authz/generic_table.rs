@@ -586,11 +586,22 @@ where
         warehouse_id,
         namespace_id,
         CachePolicy::RequireMinimumVersion(*info.namespace_version),
-        catalog_state,
+        catalog_state.clone(),
     )
     .await;
     let namespace =
         authorizer.require_namespace_presence(warehouse_id, namespace_id, namespace_result)?;
+
+    let (warehouse, namespace) =
+        super::table::refresh_warehouse_and_namespace_if_needed::<C, _, _>(
+            &warehouse,
+            namespace,
+            &info,
+            AuthZCannotSeeGenericTable::new_not_found(warehouse_id, generic_table_id),
+            authorizer,
+            catalog_state,
+        )
+        .await?;
 
     Ok((warehouse, namespace, info))
 }

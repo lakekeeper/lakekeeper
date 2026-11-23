@@ -29,9 +29,10 @@ use lakekeeper::{
     server::{CatalogServer, tables::create_table::create_table_request_into_table_metadata},
     service::{
         AllowedFormatVersions, CatalogGenericTableOps as _, CatalogNamespaceOps as _, CatalogStore,
-        CatalogTableOps as _, CatalogTabularOps as _, CatalogViewOps as _, GenericTableCreation,
-        GenericTableFormat, GenericTableId, NamespaceId, SecretStore as _, State, TableCreation,
-        TableId, TabularListFlags, Transaction as _,
+        CatalogTableOps as _, CatalogTabularOps as _, CatalogViewOps as _,
+        CatalogWarehouseOps as _, GenericTableCreation, GenericTableFormat, GenericTableId,
+        NamespaceId, SecretStore as _, State, TableCreation, TableId, TabularListFlags,
+        Transaction as _, WarehouseStatus, WriteTransaction,
         authz::{
             AllowAllAuthorizer, Authorizer, CatalogGenericTableAction, CatalogTableAction,
             tests::HidingAuthorizer,
@@ -40,6 +41,7 @@ use lakekeeper::{
             S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
             s3::S3AccessKeyCredential,
         },
+        warehouse_cache::WAREHOUSE_CACHE,
     },
 };
 use lakekeeper_integration_tests::{
@@ -1300,5 +1302,50 @@ mod s3_compat_integration_tests {
             String::from_utf8_lossy(&body)
         );
         assert_eq!(body.as_ref(), &OBJECT[4..8]);
+    }
+}
+
+/// The signer decides on a warehouse at least as new as the signed table or generic table: a
+/// cached warehouse that is older than the tabular needs is loaded again.
+#[lakekeeper_storage_postgres::db_test]
+async fn signer_refreshes_parents_to_the_table_versions(pool: PgPool) {
+    let (ctx, namespace_name, warehouse_id) = setup(pool, AllowAllAuthorizer::default()).await;
+    let (_, table_location) =
+        create_catalog_table(&ctx, &namespace_name, warehouse_id, "my_table").await;
+    let generic_table_location =
+        create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+
+    for (new_name, base_location) in [
+        ("renamed-for-table", table_location.to_string()),
+        ("renamed-for-generic-table", generic_table_location),
+    ] {
+        let cached = PostgresBackend::get_warehouse_by_id(
+            warehouse_id,
+            WarehouseStatus::active(),
+            ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Another instance renames the warehouse; this instance keeps its cached entry.
+        let mut transaction =
+            WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
+                .await
+                .unwrap();
+        let renamed = PostgresBackend::rename_warehouse(warehouse_id, new_name, &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit_as_another_instance().await.unwrap();
+        assert!(renamed.version > cached.version);
+
+        let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
+            .await
+            .unwrap();
+        assert_signed(&response);
+
+        let refreshed = WAREHOUSE_CACHE.get(&warehouse_id).await.unwrap().warehouse;
+        assert_eq!(refreshed.version, renamed.version, "{new_name}");
+        assert_eq!(refreshed.name, new_name);
     }
 }

@@ -627,5 +627,15 @@ where
         namespace_result,
     )?;
 
+    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
+        &warehouse,
+        namespace,
+        &view_info,
+        AuthZCannotSeeView::new_not_found(warehouse_id, user_provided_view),
+        authorizer,
+        catalog_state,
+    )
+    .await?;
+
     Ok((warehouse, namespace, view_info))
 }

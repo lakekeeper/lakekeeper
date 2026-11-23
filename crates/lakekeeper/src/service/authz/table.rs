@@ -1305,6 +1305,16 @@ where
         namespace_result,
     )?;
 
+    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
+        &warehouse,
+        namespace,
+        &table_info,
+        AuthZCannotSeeTable::new_not_found(warehouse_id, user_provided_table),
+        authorizer,
+        catalog_state,
+    )
+    .await?;
+
     Ok((warehouse, namespace, table_info))
 }
 

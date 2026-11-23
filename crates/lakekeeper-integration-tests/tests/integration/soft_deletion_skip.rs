@@ -38,11 +38,13 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        CatalogNamespaceOps as _, CatalogTabularOps as _, ManagedBy, State, TableId,
-        TabularIdentBorrowed, TabularListFlags, UserId,
+        CatalogNamespaceOps as _, CatalogTabularOps as _, CatalogWarehouseOps as _, ManagedBy,
+        State, TableId, TabularIdentBorrowed, TabularListFlags, UserId, WarehouseStatus,
+        WriteTransaction,
         authz::tests::HidingAuthorizer,
         events::{AuthorizationFailureReason, EventListener, context::ActionContextKey},
         tasks::{TaskId, tabular_expiration_queue::QUEUE_NAME as EXPIRATION_QUEUE_NAME},
+        warehouse_cache::WAREHOUSE_CACHE,
     },
 };
 use lakekeeper_integration_tests::{
@@ -816,6 +818,52 @@ async fn register_overwrite_keeps_protection_in_soft_deletion_warehouse(pool: Pg
 #[lakekeeper_storage_postgres::db_test]
 async fn register_overwrite_keeps_protection_in_hard_deletion_warehouse(pool: PgPool) {
     assert_register_overwrite_keeps_protection(pool, TabularDeleteProfile::Hard {}).await;
+}
+
+/// Register with `overwrite` decides the drop of the replaced table on a warehouse at least as
+/// new as that table: a cached warehouse that is older than the table needs is loaded again.
+#[lakekeeper_storage_postgres::db_test]
+async fn register_overwrite_refreshes_parents(pool: PgPool) {
+    let s = Setup::new(pool, TabularDeleteProfile::Hard {}).await;
+    s.table("t").await;
+    let cached = PostgresBackend::get_warehouse_by_id(
+        s.warehouse_id,
+        WarehouseStatus::active(),
+        s.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Another instance renames the warehouse; this instance keeps its cached entry.
+    let mut transaction =
+        WriteTransaction::<PostgresBackend>::begin(s.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    let renamed = PostgresBackend::rename_warehouse(s.warehouse_id, "renamed", &mut transaction)
+        .await
+        .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+    assert!(renamed.version > cached.version);
+    assert_eq!(
+        WAREHOUSE_CACHE
+            .get(&s.warehouse_id)
+            .await
+            .unwrap()
+            .warehouse
+            .version,
+        cached.version
+    );
+
+    s.register_overwrite("t").await.unwrap();
+
+    let refreshed = WAREHOUSE_CACHE
+        .get(&s.warehouse_id)
+        .await
+        .unwrap()
+        .warehouse;
+    assert_eq!(refreshed.version, renamed.version);
+    assert_eq!(refreshed.name, "renamed");
 }
 
 #[track_caller]

@@ -36,14 +36,16 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        CatalogGrantOps as _, CatalogNamespaceOps as _, CatalogStore, RoleId, State, TagScope,
-        TagValueKind, Transaction, UserId, UserUpsertMode,
+        CatalogGrantOps as _, CatalogNamespaceOps as _, CatalogStore, CatalogWarehouseOps as _,
+        RoleId, State, TagScope, TagValueKind, Transaction, UserId, UserUpsertMode,
+        WarehouseStatus, WriteTransaction,
         authn::Actor,
         authz::{
             AllowAllAuthorizer, GrantFilter, GrantResource, GrantSpec, ResourceType, UserOrRoleId,
             tests::HidingAuthorizer,
         },
         events::{EventListener, GrantsChangedEvent},
+        warehouse_cache::WAREHOUSE_CACHE,
     },
 };
 use lakekeeper_integration_tests::{
@@ -3199,4 +3201,58 @@ fn listed_grants(
         .into_iter()
         .map(|grant| (grant.principal, grant.privilege, grant.resource))
         .collect()
+}
+
+/// A grant route that names its table by id decides on a warehouse at least as new as the
+/// table: a cached warehouse that is older than the table needs is loaded again.
+#[lakekeeper_storage_postgres::db_test]
+async fn grant_by_id_refreshes_the_warehouse(pool: PgPool) {
+    let f = setup(pool).await;
+    let table_id = create_table_returning_id(&f.ctx, f.warehouse_id, "ns", "tbl").await;
+    let cached = PostgresBackend::get_warehouse_by_id(
+        f.warehouse_id,
+        WarehouseStatus::active(),
+        f.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Another instance renames the warehouse; this instance keeps its cached entry.
+    let mut transaction =
+        WriteTransaction::<PostgresBackend>::begin(f.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    let renamed = PostgresBackend::rename_warehouse(f.warehouse_id, "renamed", &mut transaction)
+        .await
+        .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+    assert!(renamed.version > cached.version);
+    assert_eq!(
+        WAREHOUSE_CACHE
+            .get(&f.warehouse_id)
+            .await
+            .unwrap()
+            .warehouse
+            .version,
+        cached.version
+    );
+
+    Server::get_table_grantable_privileges(
+        f.warehouse_id,
+        table_id,
+        f.ctx.clone(),
+        f.metadata.clone(),
+        no_principal(),
+    )
+    .await
+    .unwrap();
+
+    let refreshed = WAREHOUSE_CACHE
+        .get(&f.warehouse_id)
+        .await
+        .unwrap()
+        .warehouse;
+    assert_eq!(refreshed.version, renamed.version);
+    assert_eq!(refreshed.name, "renamed");
 }

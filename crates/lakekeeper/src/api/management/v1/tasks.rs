@@ -25,10 +25,12 @@ use crate::{
             AuthZCannotListAllTasks, AuthZCannotSeeGenericTable, AuthZCannotSeeTable,
             AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, AuthZGenericTableOps as _,
             AuthZProjectOps, AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden,
-            Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogGenericTableAction,
-            CatalogProjectAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
+            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction,
+            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
             RequireGenericTableActionError, RequireNamespaceActionError, RequireTableActionError,
             RequireViewActionError, RequireWarehouseActionError,
+            fetch_warehouse_namespace_generic_table_by_id, fetch_warehouse_namespace_table_by_id,
+            fetch_warehouse_namespace_view_by_id,
         },
         events::{
             APIEventContext,
@@ -1358,64 +1360,40 @@ async fn authorize_get_task_details<A: Authorizer, C: CatalogStore>(
     if let Some(sub_entity) = &details.task.entity {
         match sub_entity {
             WarehouseTaskEntityId::Table { table_id } => {
-                let tabular_info = C::get_table_info(
-                    warehouse_id,
-                    *table_id,
-                    TabularListFlags::all(),
-                    catalog_state.clone(),
-                )
-                .await
-                .map_err(RequireTableActionError::from)?
-                .ok_or_else(|| AuthZCannotSeeTable::new_not_found(warehouse_id, *table_id))?;
-
-                let namespace_id = tabular_info.namespace_id;
-                let namespace = C::get_namespace_cache_aware(
-                    warehouse_id,
-                    namespace_id,
-                    CachePolicy::RequireMinimumVersion(*tabular_info.namespace_version),
-                    catalog_state,
-                )
-                .await;
-                let namespace =
-                    authorizer.require_namespace_presence(warehouse_id, namespace_id, namespace)?;
-
+                let (warehouse, namespace, table_info) =
+                    fetch_warehouse_namespace_table_by_id::<C, _>(
+                        authorizer,
+                        warehouse_id,
+                        *table_id,
+                        TabularListFlags::all(),
+                        catalog_state,
+                    )
+                    .await?;
                 authorizer
                     .require_table_action(
                         request_metadata,
-                        warehouse,
+                        &warehouse,
                         &namespace,
                         *table_id,
-                        Ok::<_, RequireTableActionError>(Some(tabular_info)),
+                        Ok::<_, RequireTableActionError>(Some(table_info)),
                         GET_TASK_PERMISSION_TABLE,
                     )
                     .await?;
             }
             WarehouseTaskEntityId::View { view_id } => {
-                let view_info = C::get_view_info(
-                    warehouse_id,
-                    *view_id,
-                    TabularListFlags::all(),
-                    catalog_state.clone(),
-                )
-                .await
-                .map_err(RequireViewActionError::from)?
-                .ok_or_else(|| AuthZCannotSeeView::new_not_found(warehouse_id, *view_id))?;
-
-                let namespace_id = view_info.namespace_id;
-                let namespace = C::get_namespace_cache_aware(
-                    warehouse_id,
-                    view_info.namespace_id,
-                    CachePolicy::RequireMinimumVersion(*view_info.namespace_version),
-                    catalog_state,
-                )
-                .await;
-                let namespace =
-                    authorizer.require_namespace_presence(warehouse_id, namespace_id, namespace)?;
-
+                let (warehouse, namespace, view_info) =
+                    fetch_warehouse_namespace_view_by_id::<C, _>(
+                        authorizer,
+                        warehouse_id,
+                        *view_id,
+                        TabularListFlags::all(),
+                        catalog_state,
+                    )
+                    .await?;
                 authorizer
                     .require_view_action(
                         request_metadata,
-                        warehouse,
+                        &warehouse,
                         &namespace,
                         *view_id,
                         Ok::<_, RequireViewActionError>(Some(view_info)),
@@ -1424,39 +1402,19 @@ async fn authorize_get_task_details<A: Authorizer, C: CatalogStore>(
                     .await?;
             }
             WarehouseTaskEntityId::GenericTable { generic_table_id } => {
-                let infos = C::get_tabular_infos_by_id(
-                    warehouse_id,
-                    &[TabularId::GenericTable(*generic_table_id)],
-                    TabularListFlags::all(),
-                    catalog_state.clone(),
-                )
-                .await
-                .map_err(RequireGenericTableActionError::from)?;
-                let gt_info = infos
-                    .into_iter()
-                    .find_map(|info| match info {
-                        ViewOrTableInfo::GenericTable(g) => Some(g),
-                        _ => None,
-                    })
-                    .ok_or_else(|| {
-                        AuthZCannotSeeGenericTable::new_not_found(warehouse_id, *generic_table_id)
-                    })?;
-
-                let namespace_id = gt_info.namespace_id;
-                let namespace = C::get_namespace_cache_aware(
-                    warehouse_id,
-                    namespace_id,
-                    CachePolicy::RequireMinimumVersion(*gt_info.namespace_version),
-                    catalog_state,
-                )
-                .await;
-                let namespace =
-                    authorizer.require_namespace_presence(warehouse_id, namespace_id, namespace)?;
-
+                let (warehouse, namespace, gt_info) =
+                    fetch_warehouse_namespace_generic_table_by_id::<C, _>(
+                        authorizer,
+                        warehouse_id,
+                        *generic_table_id,
+                        TabularListFlags::all(),
+                        catalog_state,
+                    )
+                    .await?;
                 authorizer
                     .require_generic_table_action(
                         request_metadata,
-                        warehouse,
+                        &warehouse,
                         &namespace,
                         *generic_table_id,
                         Ok::<_, RequireGenericTableActionError>(Some(gt_info)),

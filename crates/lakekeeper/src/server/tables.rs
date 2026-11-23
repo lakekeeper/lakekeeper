@@ -90,7 +90,7 @@ use crate::{
             AuthzNamespaceOps, AuthzWarehouseOps, BackendUnavailableOrCountMismatch,
             CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction, GrantResource,
             RequireNamespaceActionError, RequireTableActionError, emit_bootstrap_grants_async,
-            write_bootstrap_grants,
+            refresh_warehouse_and_namespace_if_needed, write_bootstrap_grants,
         },
         build_namespace_hierarchy,
         contract_verification::{ContractVerification, ContractVerificationOutcome},
@@ -1175,10 +1175,10 @@ async fn authorize_register_overwrite<C: CatalogStore, A: Authorizer>(
         warehouse.warehouse_id,
         table_ident.clone(),
         TabularListFlags::active_and_staged(),
-        catalog_state,
+        catalog_state.clone(),
     )
     .await;
-    let Ok(Some(previous_table)) = &previous_table_info else {
+    let Ok(Some(previous_table)) = previous_table_info else {
         return Ok(None);
     };
     let same_table = previous_table.table_id() == TableId::from(registered_metadata.uuid());
@@ -1198,16 +1198,30 @@ async fn authorize_register_overwrite<C: CatalogStore, A: Authorizer>(
     event_ctx.push_extra_context(HandlerContextKey::InvokedBy(
         InvokingOperation::RegisterTableOverwrite.as_wire(),
     ));
-    let authz_result = authorizer
-        .require_table_action(
-            event_ctx.request_metadata(),
+    let authz_result = async {
+        let user_provided = event_ctx.user_provided_entity().table.clone();
+        let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
             warehouse,
-            namespace,
-            event_ctx.user_provided_entity().table.clone(),
-            previous_table_info,
-            event_ctx.action().clone(),
+            namespace.clone(),
+            &previous_table,
+            AuthZCannotSeeTable::new_not_found(warehouse.warehouse_id, user_provided.clone()),
+            authorizer,
+            catalog_state,
         )
-        .await;
+        .await?;
+        let previous_table = authorizer
+            .require_table_action(
+                event_ctx.request_metadata(),
+                &warehouse,
+                &namespace,
+                user_provided,
+                Ok::<_, RequireTableActionError>(Some(previous_table)),
+                event_ctx.action().clone(),
+            )
+            .await?;
+        Ok::<_, AuthZError>(previous_table)
+    }
+    .await;
     let (event_ctx, previous_table) = event_ctx.emit_authz(authz_result)?;
     if skips_window {
         authorize_soft_deletion_skip(

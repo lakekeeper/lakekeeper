@@ -18,23 +18,25 @@ use lakekeeper::{
             task_queue::{
                 QueueConfig, ScheduleTaskRequest, ScheduleTaskResponse, SetTaskQueueConfigRequest,
             },
-            tasks::{ControlTaskAction, ControlTasksRequest, Service as _},
+            tasks::{ControlTaskAction, ControlTasksRequest, GetTaskDetailsQuery, Service as _},
             warehouse::{Service as _, TabularDeleteProfile},
         },
     },
     server::CatalogServer,
     service::{
-        TableId,
+        CatalogWarehouseOps as _, TableId, WarehouseStatus, WriteTransaction,
         authz::{AllowAllAuthorizer, tests::HidingAuthorizer},
         tasks::{
             QueueRegistration, QueueScope, TaskConfig, TaskData, TaskQueueName, UserScheduling,
             WarehouseTaskEntityId,
         },
+        warehouse_cache::WAREHOUSE_CACHE,
     },
 };
 use lakekeeper_integration_tests::{
     create_ns, memory_io_profile, random_request_metadata, setup_with_registry,
 };
+use lakekeeper_storage_postgres::PostgresBackend;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -899,4 +901,120 @@ async fn scheduling_for_a_hidden_table_is_not_found(pool: PgPool) {
     let err = schedule().await.unwrap_err();
     assert_eq!(err.error.code, 404, "{err:?}");
     assert_eq!(err.error.r#type, "NoSuchTableException");
+}
+
+/// Task details on a table decide on a warehouse at least as new as the table: a cached
+/// warehouse that is older than the table needs is loaded again.
+#[lakekeeper_storage_postgres::db_test]
+async fn task_details_refresh_the_warehouse(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    registry
+        .register_queue::<TestSchedulableConfig, TestSchedulablePayload>(QueueRegistration {
+            queue_name: &TEST_QUEUE_NAME,
+            worker_fn: Arc::new(|_| Box::pin(async {})),
+            num_workers: 0,
+            scope: QueueScope::Warehouse,
+            #[cfg(feature = "open-api")]
+            user_scheduling: UserScheduling::Enabled {
+                payload_schema: None,
+            },
+            #[cfg(not(feature = "open-api"))]
+            user_scheduling: UserScheduling::Enabled,
+        })
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let ns = create_ns(ctx.clone(), warehouse_id.to_string(), "ns1".to_string()).await;
+    let table = CatalogServer::create_table(
+        NamespaceParameters {
+            prefix: Some(Prefix(warehouse_id.to_string())),
+            namespace: ns.namespace.clone(),
+        },
+        CreateTableRequest {
+            name: "tab-1".to_string(),
+            location: None,
+            schema: build_schema(),
+            partition_spec: Some(UnboundPartitionSpec::builder().build()),
+            write_order: None,
+            stage_create: Some(false),
+            properties: None,
+        },
+        DataAccess {
+            vended_credentials: false,
+            remote_signing: false,
+        },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    let task_id = ApiServer::schedule_task(
+        warehouse_id,
+        &TEST_QUEUE_NAME,
+        ScheduleTaskRequest {
+            entity: WarehouseTaskEntityId::Table {
+                table_id: table.metadata.uuid().into(),
+            },
+            scheduled_for: None,
+            payload: None,
+        },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap()
+    .task_id;
+    let cached = PostgresBackend::get_warehouse_by_id(
+        warehouse_id,
+        WarehouseStatus::active(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Another instance renames the warehouse; this instance keeps its cached entry.
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
+        .await
+        .unwrap();
+    let renamed = PostgresBackend::rename_warehouse(warehouse_id, "renamed", &mut transaction)
+        .await
+        .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+    assert!(renamed.version > cached.version);
+    assert_eq!(
+        WAREHOUSE_CACHE
+            .get(&warehouse_id)
+            .await
+            .unwrap()
+            .warehouse
+            .version,
+        cached.version
+    );
+
+    // Without the warehouse-wide permission, the details are decided on the table.
+    authz.block_action("warehouse:GetAllTasks");
+    ApiServer::get_task_details(
+        warehouse_id,
+        task_id,
+        GetTaskDetailsQuery { num_attempts: None },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+
+    let refreshed = WAREHOUSE_CACHE.get(&warehouse_id).await.unwrap().warehouse;
+    assert_eq!(refreshed.version, renamed.version);
+    assert_eq!(refreshed.name, "renamed");
 }

@@ -25,10 +25,11 @@ use crate::{
         GenericTabularInfo, GetTabularInfoByLocationError, ResolvedWarehouse, State, TableInfo,
         TabularListFlags, ViewOrTableInfo,
         authz::{
-            AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
-            Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogGenericTableAction,
-            CatalogTableAction, CatalogWarehouseAction, RequireGenericTableActionError,
-            RequireTableActionError,
+            AuthZCannotSeeGenericTable, AuthZCannotSeeTableLocation, AuthZError,
+            AuthZGenericTableOps, AuthZTableOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
+            CatalogGenericTableAction, CatalogTableAction, CatalogWarehouseAction,
+            RequireGenericTableActionError, RequireTableActionError,
+            refresh_warehouse_and_namespace_if_needed,
         },
         events::{APIEventContext, context::authz_to_error_no_audit},
         secrets::SecretStore,
@@ -756,7 +757,7 @@ async fn authorize_table_action_for_sign<C: CatalogStore, A: Authorizer + Clone>
     let namespace_hierarchy = C::get_namespace(
         warehouse_id,
         table_info.table_ident().namespace.clone(),
-        catalog_state,
+        catalog_state.clone(),
     )
     .await;
     let namespace_hierarchy = authorizer.require_namespace_presence(
@@ -764,10 +765,19 @@ async fn authorize_table_action_for_sign<C: CatalogStore, A: Authorizer + Clone>
         table_info.table_ident().namespace.clone(),
         namespace_hierarchy,
     )?;
+    let (warehouse, namespace_hierarchy) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
+        warehouse,
+        namespace_hierarchy,
+        &table_info,
+        AuthZCannotSeeTableLocation::new_not_found(warehouse_id, table_location),
+        authorizer,
+        catalog_state,
+    )
+    .await?;
     let table_info = authorizer
         .require_table_action(
             request_metadata,
-            warehouse,
+            &warehouse,
             &namespace_hierarchy,
             table_info.table_ident().clone(),
             Ok::<_, RequireTableActionError>(Some(table_info)),
@@ -792,14 +802,23 @@ async fn authorize_generic_table_action_for_sign<C: CatalogStore, A: Authorizer 
 
     // Fail fast if the namespace is not visible.
     let namespace_hierarchy =
-        C::get_namespace(warehouse_id, namespace.clone(), catalog_state).await;
+        C::get_namespace(warehouse_id, namespace.clone(), catalog_state.clone()).await;
     let namespace_hierarchy =
         authorizer.require_namespace_presence(warehouse_id, namespace, namespace_hierarchy)?;
+    let (warehouse, namespace_hierarchy) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
+        warehouse,
+        namespace_hierarchy,
+        &gt_info,
+        AuthZCannotSeeGenericTable::new_not_found(warehouse_id, ident.clone()),
+        authorizer,
+        catalog_state,
+    )
+    .await?;
 
     let gt_info = authorizer
         .require_generic_table_action(
             request_metadata,
-            warehouse,
+            &warehouse,
             &namespace_hierarchy,
             ident,
             Ok::<_, RequireGenericTableActionError>(Some(gt_info)),
