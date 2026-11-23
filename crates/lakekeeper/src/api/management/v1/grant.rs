@@ -91,6 +91,7 @@ use crate::{
                 ManagementAction,
             },
         },
+        requested_objects::resolve_warehouse_by_id,
     },
 };
 
@@ -1806,7 +1807,7 @@ async fn require_subtree_revoke_actions<A: Authorizer>(
                 NamespaceIdentOrId::Id(namespace.namespace_id()),
             )
             .into(),
-            None => AuthZCannotUseWarehouseId::new_access_denied(warehouse.warehouse_id).into(),
+            None => AuthZCannotUseWarehouseId::new_hidden(warehouse.warehouse_id).into(),
         });
     }
     if !revoke.into_inner() {
@@ -1911,8 +1912,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(None)?;
         let principal = query.try_principal()?;
         let is_self = is_self_read(principal.as_ref(), &request_metadata);
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let required = if is_self {
             CatalogWarehouseAction::IncludeInList
@@ -1927,23 +1928,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Use,
-            catalog_state.clone(),
-        )
-        .await;
         let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active_and_inactive(),
+                warehouse_id,
+            )
+            .await?;
             let resolved = authorizer
-                .require_warehouse_action(
-                    event_ctx.request_metadata(),
-                    warehouse_id,
-                    warehouse,
-                    required,
-                )
+                .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)
+            ensure_warehouse_in_project(warehouse_id, &resolved.warehouse().project_id, &project_id)
         }
         .await;
         let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
@@ -2031,8 +2027,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         pagination: PaginationQuery,
     ) -> Result<ListSubtreeGrantsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         require_catalog_grants(&authorizer)?;
         let principal = principal_from_params(query.principal_user.as_ref(), query.principal_role)?;
         let kinds = subtree_kinds(query.include_root_level);
@@ -2053,16 +2049,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // Active only, unlike the warehouse's own grant listing. Deactivating a warehouse
         // is documented to hide its children's grants, and a listing that walks every
         // child would surface exactly those.
-        let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
         let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
+                warehouse_id,
+            )
+            .await?;
             let resolved = authorizer
-                .require_warehouse_action(
-                    event_ctx.request_metadata(),
-                    warehouse_id,
-                    warehouse,
-                    required,
-                )
-                .await?;
+                .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
+                .await?
+                .into_warehouse();
             ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)?;
             require_known_principal::<C>(
                 &project_id,

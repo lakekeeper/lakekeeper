@@ -52,6 +52,11 @@ where
     ///
     /// [`InstanceAdminAuthorizer`]: crate::service::authz::instance_admin::InstanceAdminAuthorizer
     fn is_data_plane(&self) -> bool;
+
+    /// Whether this action reads the view's grants, which also makes the view visible.
+    fn reads_grants(&self) -> bool {
+        *self == CatalogViewAction::ReadGrants.into()
+    }
 }
 
 impl ViewAction for CatalogViewAction {
@@ -331,7 +336,7 @@ pub trait AuthZViewOps: Authorizer {
                 is_allowed.then_some(view).ok_or_else(|| {
                     AuthZViewActionForbidden::new(warehouse_id, view_ident.clone(), &action).into()
                 })
-            } else if is_allowed && action == CatalogViewAction::ReadGrants.into() {
+            } else if is_allowed && action.reads_grants() {
                 // The grant-read action doubles as visibility; see the same arm in
                 // require_warehouse_action.
                 Ok(view)

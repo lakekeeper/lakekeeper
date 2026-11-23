@@ -99,6 +99,7 @@ use crate::{
             context::{ResolvedNamespace, ResolvedTable, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
+        requested_objects::resolve_warehouse_by_id,
         require_namespace_for_tabular,
         secrets::SecretStore,
         storage::StoragePermissions,
@@ -365,7 +366,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             // Preliminary action, updated after Metadata is read
@@ -377,22 +378,31 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         );
 
         let (warehouse, namespace) = tokio::join!(
-            C::get_active_warehouse_by_id(warehouse_id, state.v1_state.catalog.clone()),
+            resolve_warehouse_by_id(
+                &state.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
+                warehouse_id
+            ),
             C::get_namespace(warehouse_id, provided_ns, state.v1_state.catalog.clone())
         );
-        let warehouse = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
-                warehouse_id,
-                warehouse,
-                CatalogWarehouseAction::Use,
-            )
-            .await
-            .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
+        let warehouse = async {
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse?,
+                    CatalogWarehouseAction::Use,
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse)
+        }
+        .await
+        .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
         // Before any storage read. `CreateTable` is checked after the read: its properties
         // and table id are only known from the metadata file.
         register_table::authorize_register_on_warehouse(&authorizer, &event_ctx, &warehouse)
             .await?;
+        let warehouse = warehouse.into_warehouse();
         let namespace = authorizer
             .require_namespace_action(
                 event_ctx.request_metadata(),

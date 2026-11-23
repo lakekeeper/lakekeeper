@@ -21,9 +21,9 @@ use crate::{
     request_metadata::RequestMetadata,
     server::require_warehouse_id,
     service::{
-        AuthZTableInfo, CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
+        AuthZTableInfo, CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps,
         GenericTabularInfo, GetTabularInfoByLocationError, ResolvedWarehouse, State, TableInfo,
-        TabularListFlags, ViewOrTableInfo,
+        TabularListFlags, ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotSeeGenericTable, AuthZCannotSeeTableLocation, AuthZError,
             AuthZGenericTableOps, AuthZTableOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
@@ -32,6 +32,7 @@ use crate::{
             refresh_warehouse_and_namespace_if_needed,
         },
         events::{APIEventContext, context::authz_to_error_no_audit},
+        requested_objects::resolve_warehouse_by_id,
         secrets::SecretStore,
         storage::{S3Credential, S3Profile, StorageProfile, ValidationError},
     },
@@ -154,9 +155,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let warehouse_id = require_warehouse_id(prefix.as_ref())?;
         let authorizer = state.v1_state.authz.clone();
 
-        let warehouse =
-            C::get_active_warehouse_by_id(warehouse_id, state.v1_state.catalog.clone()).await;
-
         let request_metadata = Arc::new(request_metadata);
         let warehouse_event_ctx = APIEventContext::for_warehouse(
             request_metadata.clone(),
@@ -164,16 +162,26 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             warehouse_id,
             CatalogWarehouseAction::Use,
         );
-        let warehouse = authorizer
-            .require_warehouse_action(
-                warehouse_event_ctx.request_metadata(),
+        let warehouse = async {
+            let warehouse = resolve_warehouse_by_id(
+                &state.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
                 warehouse_id,
-                warehouse,
-                warehouse_event_ctx.action().clone(),
             )
-            .await
-            // Too noisy otherwise
-            .map_err(authz_to_error_no_audit)?;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    warehouse_event_ctx.request_metadata(),
+                    warehouse,
+                    warehouse_event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await
+        // Too noisy otherwise
+        .map_err(authz_to_error_no_audit)?;
 
         let StorageProfile::S3(s3_profile) = &warehouse.storage_profile else {
             return Err(IcebergErrorResponse::from(ErrorModel::bad_request(

@@ -46,6 +46,12 @@ where
     /// to metadata or catalog operations). Used to exclude data-plane actions
     /// from the instance-admin bypass.
     fn is_data_plane(&self) -> bool;
+
+    /// Whether this action reads the generic table's grants, which also makes the generic
+    /// table visible.
+    fn reads_grants(&self) -> bool {
+        *self == CatalogGenericTableAction::ReadGrants.into()
+    }
 }
 
 impl GenericTableAction for CatalogGenericTableAction {
@@ -324,7 +330,7 @@ pub trait AuthZGenericTableOps: Authorizer {
                     AuthZGenericTableActionForbidden::new(warehouse_id, ident.clone(), &action)
                         .into()
                 })
-            } else if is_allowed && action == CatalogGenericTableAction::ReadGrants.into() {
+            } else if is_allowed && action.reads_grants() {
                 // The grant-read action doubles as visibility; see the same arm in
                 // require_warehouse_action.
                 Ok(info)

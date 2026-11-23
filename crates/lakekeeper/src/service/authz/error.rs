@@ -424,6 +424,7 @@ pub enum AuthZError {
     GrantActionForbidden(super::grant::AuthZGrantActionForbidden),
     ApplyGrantsStoreError(crate::service::ApplyGrantsStoreError),
     ListGrantsStoreError(crate::service::ListGrantsStoreError),
+    ResolveRequestedObjectsError(crate::service::requested_objects::ResolveRequestedObjectsError),
 }
 impl From<ResolveTasksError> for AuthZError {
     fn from(err: ResolveTasksError) -> Self {
@@ -567,7 +568,8 @@ delegate_authorization_failure_source!(AuthZError => {
     BadRequest,
     IsAllowedActionError,
     ApplyGrantsStoreError,
-    ListGrantsStoreError
+    ListGrantsStoreError,
+    ResolveRequestedObjectsError
 });
 
 #[cfg(test)]

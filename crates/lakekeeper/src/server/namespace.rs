@@ -81,25 +81,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let return_uuids = *return_uuids;
 
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = create_namespace_or_warehouse_event_context(
             parent.clone(),
             request_metadata,
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             CatalogNamespaceAction::ListNamespaces,
             CatalogWarehouseAction::ListNamespaces,
         );
 
-        let authz_result = list::authorize_namespace_list::<C, A>(
-            authorizer.clone(),
+        let authz_result = list::authorize_namespace_list(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             parent.as_ref(),
-            state.v1_state.catalog.clone(),
         )
         .await;
+        let authorizer = state.v1_state.authz;
 
         let (event_ctx, (can_list_everything, warehouse, _parent_namespace)) =
             event_ctx.emit_authz(authz_result)?;
@@ -284,7 +282,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let event_ctx = create_namespace_or_warehouse_event_context(
             namespace.parent().clone(),
             request_metadata,
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             CatalogNamespaceAction::CreateNamespace {
                 name: Some(namespace_name.clone()),
@@ -296,12 +294,11 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             },
         );
 
-        let authz_result = create::authorize_namespace_create::<C, _>(
-            &authorizer,
+        let authz_result = create::authorize_namespace_create(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             namespace,
-            state.v1_state.catalog.clone(),
             properties_btree,
         )
         .await;

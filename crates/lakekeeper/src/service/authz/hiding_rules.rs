@@ -1,0 +1,115 @@
+//! What a decision answers when the caller may not see the object it names, or may not act
+//! on it.
+//!
+//! The rules:
+//!
+//! 1. A request answers "not found" for the object it names when the caller may not see it.
+//! 2. An object the caller may see, with the action refused, answers "forbidden".
+//! 3. The record names the requested object. Its reason is `resource_not_found`,
+//!    `cannot_see_resource` or `action_forbidden`.
+//!
+//! A decision method asks whether the caller can see an object in the same call as its
+//! actions, in the order of [`require_asks`], and turns the decisions into an
+//! [`ObjectAccessOutcome`] with [`conclude_require`], for rules 1 and 2. It turns the outcome
+//! into its kind's error for rule 3.
+
+/// What a decision concluded for one object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ObjectAccessOutcome<A> {
+    /// The caller may perform every action of the decision on the object.
+    Allowed,
+    /// The caller cannot see the object. It answers like a missing one.
+    Hidden,
+    /// The caller can see the object but may not perform this action, the first refused
+    /// one.
+    Forbidden(A),
+}
+
+/// The actions a `require` asks, in this order: `can_see`, then each of `actions` that is
+/// not `can_see`.
+pub(super) fn require_asks<A: Clone + PartialEq>(can_see: &A, actions: &[A]) -> Vec<A> {
+    std::iter::once(can_see)
+        .chain(actions.iter().filter(|action| *action != can_see))
+        .cloned()
+        .collect()
+}
+
+/// The outcome of a `require` for one object that was found, from each action it asked
+/// with its decision, in the order of [`require_asks`]: the first decides whether the
+/// caller can see the object.
+///
+/// The actions that read the object's grants also make the object visible: reading who
+/// holds access discloses more than that the object exists. Without this, a caller who
+/// manages only grants could write grants but never read them back. `reads_grants` tells
+/// those actions.
+pub(super) fn conclude_require<A>(
+    decided: impl IntoIterator<Item = (A, bool)>,
+    reads_grants: impl Fn(&A) -> bool,
+) -> ObjectAccessOutcome<A> {
+    let mut decided = decided.into_iter();
+    let can_see = decided.next().is_some_and(|(_, allowed)| allowed);
+    let decided: Vec<(A, bool)> = decided.collect();
+    let only_reads_grants =
+        !decided.is_empty() && decided.iter().all(|(action, _)| reads_grants(action));
+    match decided.into_iter().find(|(_, allowed)| !allowed) {
+        Some((action, _)) if can_see => ObjectAccessOutcome::Forbidden(action),
+        None if can_see || only_reads_grants => ObjectAccessOutcome::Allowed,
+        _ => ObjectAccessOutcome::Hidden,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ObjectAccessOutcome::{Allowed, Forbidden, Hidden};
+
+    use super::*;
+
+    #[test]
+    fn test_require_asks_can_see_first_and_once() {
+        assert_eq!(
+            require_asks(&"see", &["drop", "see", "rename"]),
+            ["see", "drop", "rename"]
+        );
+        assert_eq!(require_asks(&"see", &[]), ["see"]);
+    }
+
+    #[test]
+    fn test_require_hides_what_the_caller_cannot_see() {
+        use Action::{CanSee, Drop, ReadGrants, Rename};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Action {
+            CanSee,
+            Drop,
+            Rename,
+            ReadGrants,
+        }
+        /// (each action asked with its decision, "can see" first; expected)
+        type Case = (&'static [(Action, bool)], ObjectAccessOutcome<Action>);
+
+        let cases: [Case; 9] = [
+            (&[(CanSee, true)], Allowed),
+            (&[(CanSee, true), (Drop, true), (Rename, true)], Allowed),
+            (
+                &[(CanSee, true), (Drop, false), (Rename, false)],
+                Forbidden(Drop),
+            ),
+            (
+                &[(CanSee, true), (Drop, true), (Rename, false)],
+                Forbidden(Rename),
+            ),
+            (&[(CanSee, false)], Hidden),
+            (&[(CanSee, false), (Drop, true)], Hidden),
+            (&[(CanSee, false), (ReadGrants, true)], Allowed),
+            (&[(CanSee, false), (ReadGrants, false)], Hidden),
+            (&[(CanSee, false), (ReadGrants, true), (Drop, true)], Hidden),
+        ];
+        for (decided, expected) in cases {
+            assert_eq!(
+                conclude_require(decided.iter().copied(), |action| *action == ReadGrants),
+                expected,
+                "decided: {decided:?}"
+            );
+        }
+    }
+}

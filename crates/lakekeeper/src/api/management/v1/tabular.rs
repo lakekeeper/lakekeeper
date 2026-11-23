@@ -10,17 +10,18 @@ use crate::{
     WarehouseId,
     api::{ApiContext, RequestMetadata, Result},
     service::{
-        ArcResolvedWarehouse, CatalogNamespaceOps, CatalogSearchTabularInfo, CatalogStore,
-        CatalogTabularOps, CatalogWarehouseOps, SecretStore, State, TabularId, TabularListFlags,
+        ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogSearchTabularInfo,
+        CatalogStore, CatalogTabularOps, SecretStore, State, TabularId, TabularListFlags,
+        WarehouseStatus,
         authz::{
-            AuthZCannotUseWarehouseId, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, RequireWarehouseActionError,
+            AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
+            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
         },
         events::{
             APIEventContext,
             context::{WarehouseActionSearchTabulars, authz_to_error_no_audit},
         },
+        requested_objects::resolve_warehouse_by_id,
         require_namespace_for_tabular,
     },
 };
@@ -42,8 +43,6 @@ where
         request: SearchTabularRequest,
     ) -> Result<SearchTabularResponse> {
         // -------------------- AUTHZ --------------------
-        let authorizer = context.v1_state.authz;
-
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
@@ -51,13 +50,13 @@ where
             WarehouseActionSearchTabulars {},
         );
 
-        let authz_result = authorize_search_tabular::<C, A>(
+        let authz_result = authorize_search_tabular(
+            &context.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
-            &authorizer,
-            context.v1_state.catalog.clone(),
         )
         .await;
+        let authorizer = context.v1_state.authz;
         let (
             event_ctx,
             AuthorizeSearchTabularResult {
@@ -181,33 +180,35 @@ struct AuthorizeSearchTabularResult {
     authz_list_all: bool,
 }
 
-async fn authorize_search_tabular<C: CatalogStore, A: Authorizer>(
+async fn authorize_search_tabular<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
-    authorizer: &A,
-    state: C::State,
-) -> Result<AuthorizeSearchTabularResult, RequireWarehouseActionError> {
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, state.clone()).await;
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let [authz_can_use, authz_list_all] = authorizer
+) -> Result<AuthorizeSearchTabularResult, AuthZError> {
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = state
+        .authz
+        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
+        .await?;
+    let [authz_list_all] = state
+        .authz
         .are_allowed_warehouse_actions_arr(
             request_metadata,
             None,
-            &[
-                (&warehouse, CatalogWarehouseAction::Use),
-                (&warehouse, CatalogWarehouseAction::ListEverything),
-            ],
+            &warehouse,
+            [CatalogWarehouseAction::ListEverything],
         )
         .await?
         .into_inner();
 
-    if !authz_can_use {
-        return Err(AuthZCannotUseWarehouseId::new_access_denied(warehouse_id).into());
-    }
-
     Ok(AuthorizeSearchTabularResult {
-        warehouse,
+        warehouse: warehouse.into_warehouse(),
         authz_list_all,
     })
 }

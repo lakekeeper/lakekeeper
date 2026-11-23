@@ -13,14 +13,13 @@ use crate::{
     config::IdempotencyConfig,
     request_metadata::RequestMetadata,
     service::{
-        CatalogStore, CatalogWarehouseOps, SecretStore, State, Transaction, UserUpsertMode,
-        UserWrite, WarehouseNameNotFound, WarehouseStatus,
-        authz::{
-            Authorizer, AuthzWarehouseOps, CatalogWarehouseAction, RequireWarehouseActionError,
-        },
+        CachePolicy, CatalogStore, CatalogWarehouseOps, SecretStore, State, Transaction,
+        UserUpsertMode, UserWrite, WarehouseNameNotFound, WarehouseStatus,
+        authz::{AuthZError, Authorizer, AuthzWarehouseOps, CatalogWarehouseAction},
         events::APIEventContext,
         maintenance_mode::MAINTENANCE,
         request_project::parse_warehouse_arg,
+        requested_objects::resolve_warehouse_by_id,
     },
 };
 
@@ -33,7 +32,7 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
         api_context: ApiContext<State<A, C, S>>,
         request_metadata: RequestMetadata,
     ) -> Result<CatalogConfig> {
-        let authorizer = api_context.v1_state.authz;
+        let authorizer = &api_context.v1_state.authz;
 
         // Maintenance mode: the catalog is in a read-only window (typically a
         // Kubernetes operator running a schema migration). Skip the
@@ -80,28 +79,35 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
             return Err(not_found().into());
         };
 
+        let warehouse_id = warehouse.warehouse_id;
         let action = CatalogWarehouseAction::GetConfig;
         let event_ctx = APIEventContext::for_warehouse(
             request_metadata_arc.clone(),
-            api_context.v1_state.events,
-            warehouse.warehouse_id,
+            api_context.v1_state.events.clone(),
+            warehouse_id,
             action.clone(),
         );
 
-        let authz_result = authorizer
-            .require_warehouse_action(
-                &request_metadata_arc,
-                warehouse.warehouse_id,
-                Ok(Some(warehouse)),
-                action,
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &api_context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
+                warehouse_id,
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(&request_metadata_arc, warehouse, action)
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         // Mask "can't see it" as not-found (see above); a forbidden on a warehouse the
         // caller *can* see keeps its native 403, which leaks nothing new.
-        let warehouse_hidden = authz_result
-            .as_ref()
-            .err()
-            .is_some_and(RequireWarehouseActionError::is_warehouse_hidden);
+        let warehouse_hidden = matches!(
+            &authz_result,
+            Err(AuthZError::RequireWarehouseActionError(e)) if e.is_warehouse_hidden()
+        );
         let (_event_ctx, warehouse) = match event_ctx.emit_authz(authz_result) {
             Ok(checked) => checked,
             // emit_authz has already written the full-detail audit event.

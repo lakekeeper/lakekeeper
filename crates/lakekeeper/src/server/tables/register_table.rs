@@ -18,7 +18,7 @@ use crate::{
         load_table::storage_access_for,
     },
     service::{
-        ArcResolvedWarehouse, NamespaceHierarchy, ResolvedWarehouse, TableInfo,
+        NamespaceHierarchy, ResolvedWarehouse, TableInfo,
         authz::{
             ActionOnTable, AuthZCannotSeeTable, AuthZTableOps, Authorizer, AuthzWarehouseOps,
             CatalogTableAction, CatalogWarehouseAction, RequireTableActionError,
@@ -28,6 +28,7 @@ use crate::{
             EventDispatcher,
             context::{APIEventActions, ResolutionState, UserProvidedEntity},
         },
+        requested_objects::WarehouseDecisionScope,
         storage::{StorageCredential, StoragePermissions, credential_revalidate_after_ms},
     },
 };
@@ -38,7 +39,7 @@ use crate::{
 pub(super) async fn authorize_register_on_warehouse<A, P, R, Act>(
     authorizer: &A,
     event_ctx: &APIEventContext<P, R, Act>,
-    warehouse: &ArcResolvedWarehouse,
+    warehouse: &WarehouseDecisionScope,
 ) -> Result<()>
 where
     A: Authorizer,
@@ -50,14 +51,13 @@ where
     let register_ctx = APIEventContext::for_warehouse(
         event_ctx.request_metadata_arc(),
         event_ctx.dispatcher().clone(),
-        warehouse.warehouse_id,
+        warehouse.warehouse().warehouse_id,
         action.clone(),
     );
     let authz_result = authorizer
         .require_warehouse_action(
             register_ctx.request_metadata(),
-            warehouse.warehouse_id,
-            Ok(Some(Arc::clone(warehouse))),
+            warehouse.clone().into(),
             action,
         )
         .await

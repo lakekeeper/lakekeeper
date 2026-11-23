@@ -12,10 +12,15 @@ use crate::{
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogWarehouseAction,
             IsAllowedActionError, MustUse, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
             delegate_authorization_failure_source,
+        },
+        requested_objects::{
+            AwaitingAuthorization, FoundOrMissing, ListedWarehousesDecisionScope,
+            WarehouseDecisionScope,
         },
     },
 };
@@ -34,15 +39,16 @@ where
         + Eq
         + PartialEq,
 {
-    /// Whether this is one of the grant-read actions, which double as visibility.
+    /// Whether this action reads the warehouse's grants, which also makes the warehouse
+    /// visible.
     ///
     /// A method because the subtree actions carry a per-request payload: no single
     /// constructed value equals every form of them.
-    fn is_grant_read(&self) -> bool;
+    fn reads_grants(&self) -> bool;
 }
 
 impl WarehouseAction for CatalogWarehouseAction {
-    fn is_grant_read(&self) -> bool {
+    fn reads_grants(&self) -> bool {
         matches!(self, Self::ReadGrants | Self::ReadSubtreeGrants { .. })
     }
 }
@@ -96,8 +102,9 @@ impl AuthZCannotUseWarehouseId {
         }
     }
 
+    /// The caller may not see the warehouse. It answers like a missing one.
     #[must_use]
-    pub fn new_access_denied(warehouse_id: WarehouseId) -> Self {
+    pub fn new_hidden(warehouse_id: WarehouseId) -> Self {
         Self {
             warehouse_id,
             resource_not_found: false,
@@ -118,7 +125,7 @@ impl AuthorizationFailureSource for AuthZCannotUseWarehouseId {
         if self.resource_not_found {
             AuthorizationFailureReason::ResourceNotFound
         } else {
-            AuthorizationFailureReason::ActionForbidden
+            AuthorizationFailureReason::CannotSeeResource
         }
     }
 }
@@ -262,70 +269,50 @@ pub trait AuthzWarehouseOps: Authorizer {
     async fn require_warehouse_action(
         &self,
         metadata: &RequestMetadata,
-        user_provided_warehouse: WarehouseId,
-        warehouse: Result<Option<ArcResolvedWarehouse>, CatalogGetWarehouseByIdError>,
+        warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
         action: impl Into<Self::WarehouseAction> + Send,
-    ) -> Result<ArcResolvedWarehouse, RequireWarehouseActionError> {
+    ) -> Result<WarehouseDecisionScope, RequireWarehouseActionError> {
         let action: Self::WarehouseAction = action.into();
-        self.require_warehouse_actions(metadata, user_provided_warehouse, warehouse, &[action])
+        self.require_warehouse_actions(metadata, warehouse, &[action])
             .await
     }
 
-    /// Requires every one of `actions` on the warehouse, in one batch. A refusal names the
-    /// first refused action in the order given.
+    /// Requires every one of `actions` on the warehouse, and in the same call whether the
+    /// caller can use it. A refusal names the first refused action in the order given.
     async fn require_warehouse_actions<A: Into<Self::WarehouseAction> + Clone + Send + Sync>(
         &self,
         metadata: &RequestMetadata,
-        user_provided_warehouse: WarehouseId,
-        warehouse: Result<Option<ArcResolvedWarehouse>, CatalogGetWarehouseByIdError>,
+        warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
         actions: &[A],
-    ) -> Result<ArcResolvedWarehouse, RequireWarehouseActionError> {
-        let warehouse = warehouse?;
-        let cant_see_err =
-            AuthZCannotUseWarehouseId::new(user_provided_warehouse, warehouse.is_none()).into();
-        let Some(warehouse) = warehouse else {
-            return Err(cant_see_err);
+    ) -> Result<WarehouseDecisionScope, RequireWarehouseActionError> {
+        let scope = match warehouse.open_for_decision() {
+            FoundOrMissing::Found(scope) => scope,
+            FoundOrMissing::Missing(missing) => {
+                return Err(AuthZCannotUseWarehouseId::new_not_found(*missing.requested()).into());
+            }
         };
-        let can_see_action: Self::WarehouseAction = CAN_SEE_PERMISSION.into();
-        let actions: Vec<Self::WarehouseAction> = actions
+        let actions: Vec<Self::WarehouseAction> = actions.iter().cloned().map(Into::into).collect();
+        let asked = require_asks(&CAN_SEE_PERMISSION.into(), &actions);
+        let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = asked
             .iter()
-            .cloned()
-            .map(Into::into)
-            .filter(|action| *action != can_see_action)
+            .map(|action| (scope.warehouse().as_ref(), action.clone()))
             .collect();
-        let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> =
-            std::iter::once(can_see_action)
-                .chain(actions.iter().cloned())
-                .map(|action| (warehouse.as_ref(), action))
-                .collect();
-        let decisions = self
+        let allowed = self
             .are_allowed_warehouse_actions_vec(metadata, None, &checks)
             .await?
             .into_allowed();
-        let can_see = decisions.first().copied().unwrap_or(false);
-        let refused = actions
-            .iter()
-            .zip(decisions.iter().skip(1))
-            .find_map(|(action, allowed)| (!allowed).then_some(action));
-        if can_see {
-            match refused {
-                None => Ok(warehouse),
-                Some(action) => {
-                    Err(AuthZWarehouseActionForbidden::new(user_provided_warehouse, action).into())
-                }
+        let warehouse_id = scope.warehouse().warehouse_id;
+        match conclude_require(
+            asked.into_iter().zip(allowed),
+            WarehouseAction::reads_grants,
+        ) {
+            ObjectAccessOutcome::Allowed => Ok(scope),
+            ObjectAccessOutcome::Forbidden(action) => {
+                Err(AuthZWarehouseActionForbidden::new(warehouse_id, &action).into())
             }
-        } else if !actions.is_empty()
-            && refused.is_none()
-            && actions.iter().all(WarehouseAction::is_grant_read)
-        {
-            // The grant-read actions double as visibility: reading who holds
-            // access discloses more than existence, so a caller granted one is not
-            // masked. Without this, a principal holding only grant administration
-            // could apply grants but never read them back, and the subtree revoke
-            // would succeed where its own listing is refused.
-            Ok(warehouse)
-        } else {
-            Err(cant_see_err)
+            ObjectAccessOutcome::Hidden => {
+                Err(AuthZCannotUseWarehouseId::new_hidden(warehouse_id).into())
+            }
         }
     }
 
@@ -336,24 +323,34 @@ pub trait AuthzWarehouseOps: Authorizer {
         warehouse: &ResolvedWarehouse,
         action: impl Into<Self::WarehouseAction> + Clone + Send + Sync,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let [decision] = self
-            .are_allowed_warehouse_actions_arr(metadata, for_user, &[(warehouse, action)])
+        let decisions = self
+            .are_allowed_warehouse_actions_vec(metadata, for_user, &[(warehouse, action)])
             .await?
-            .into_inner();
+            .into_allowed();
+        let [decision] = decisions[..] else {
+            unreachable!("a batch of one action has one decision");
+        };
         Ok(decision.into())
     }
 
+    /// Decides each of `actions` on the warehouse for `for_user`, or for the caller if
+    /// `None`.
     async fn are_allowed_warehouse_actions_arr<
         const N: usize,
-        A: Into<Self::WarehouseAction> + Clone + Send + Sync,
+        A: Into<Self::WarehouseAction> + Send,
     >(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        warehouses_with_actions: &[(&ResolvedWarehouse, A); N],
+        warehouse: &WarehouseDecisionScope,
+        actions: [A; N],
     ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
+        let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = actions
+            .into_iter()
+            .map(|action| (warehouse.warehouse().as_ref(), action.into()))
+            .collect();
         let result = self
-            .are_allowed_warehouse_actions_vec(metadata, for_user, warehouses_with_actions)
+            .are_allowed_warehouse_actions_vec(metadata, for_user, &checks)
             .await?
             .into_allowed();
         let n_returned = result.len();
@@ -361,6 +358,28 @@ pub trait AuthzWarehouseOps: Authorizer {
             .try_into()
             .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "warehouse"))?;
         Ok(MustUse::from(arr))
+    }
+
+    /// Decides `action` on each warehouse a listing returned, in the listing's order, for
+    /// `for_user`, or for the caller if `None`.
+    async fn are_allowed_warehouse_actions(
+        &self,
+        metadata: &RequestMetadata,
+        for_user: Option<&UserOrRole>,
+        warehouses: &ListedWarehousesDecisionScope,
+        action: impl Into<Self::WarehouseAction> + Send,
+    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+        let action: Self::WarehouseAction = action.into();
+        let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = warehouses
+            .warehouses()
+            .iter()
+            .map(|warehouse| (warehouse.as_ref(), action.clone()))
+            .collect();
+        let allowed = self
+            .are_allowed_warehouse_actions_vec(metadata, for_user, &checks)
+            .await?
+            .into_allowed();
+        Ok(MustUse::from(allowed))
     }
 
     async fn are_allowed_warehouse_actions_vec<
@@ -467,4 +486,135 @@ pub(crate) fn file_takeover_forbidden(warehouse_id: WarehouseId) -> AuthZWarehou
         .with_reason(
             "The location already holds files. Creating a generic table there brings them into the catalog, and that needs this action.",
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use AuthorizationFailureReason::{ActionForbidden, CannotSeeResource, ResourceNotFound};
+
+    use super::*;
+    use crate::service::{
+        UserId, authz::tests::HidingAuthorizer, requested_objects::test_objects::answer,
+    };
+
+    fn caller() -> RequestMetadata {
+        RequestMetadata::test_user(UserId::new_unchecked("test", "caller"))
+    }
+
+    fn scope(warehouse_id: WarehouseId) -> WarehouseDecisionScope {
+        WarehouseDecisionScope::new(Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)))
+    }
+
+    #[tokio::test]
+    async fn test_require_on_a_warehouse_answers_for_each_outcome() {
+        let warehouse_id = WarehouseId::new_random();
+
+        // (case, hidden, blocked action, action, the answer; `None` if allowed)
+        let cases = [
+            (
+                "allowed",
+                false,
+                None,
+                CatalogWarehouseAction::UpdateStorage,
+                None,
+            ),
+            (
+                "`Use` refused",
+                true,
+                None,
+                CatalogWarehouseAction::UpdateStorage,
+                Some((404, "NoSuchWarehouseException", CannotSeeResource)),
+            ),
+            (
+                "an action refused",
+                false,
+                Some("warehouse:UpdateStorage"),
+                CatalogWarehouseAction::UpdateStorage,
+                Some((403, "WarehouseActionForbidden", ActionForbidden)),
+            ),
+            (
+                "a grant read makes the warehouse visible",
+                false,
+                Some("warehouse:Use"),
+                CatalogWarehouseAction::ReadGrants,
+                None,
+            ),
+        ];
+        for (case, hidden, blocked, action, expected) in cases {
+            let authz = HidingAuthorizer::new();
+            if hidden {
+                authz.hide(&format!("warehouse:{warehouse_id}"));
+            }
+            if let Some(blocked) = blocked {
+                authz.block_action(blocked);
+            }
+            let result = authz
+                .require_warehouse_action(&caller(), scope(warehouse_id).into(), action)
+                .await;
+            let expected = expected.map(|(code, typ, reason)| (code, typ.to_string(), reason));
+            assert_eq!(result.err().map(answer), expected, "case: {case}");
+        }
+
+        let missing = AwaitingAuthorization::missing(warehouse_id);
+        let error = HidingAuthorizer::new()
+            .require_warehouse_action(&caller(), missing, CatalogWarehouseAction::UpdateStorage)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            answer(error),
+            (
+                404,
+                "NoSuchWarehouseException".to_string(),
+                ResourceNotFound
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_is_allowed_decides_for_the_principal_asked_about() {
+        let warehouse = ResolvedWarehouse::new_with_id(WarehouseId::new_random());
+        let other = UserOrRole::User(UserId::new_unchecked("test", "other"));
+        let authz = HidingAuthorizer::new();
+        authz.hide_for_user(&other, &format!("warehouse:{}", warehouse.warehouse_id));
+
+        let mut allowed = Vec::new();
+        for for_user in [None, Some(&other)] {
+            let decision = authz
+                .is_allowed_warehouse_action(
+                    &caller(),
+                    for_user,
+                    &warehouse,
+                    CatalogWarehouseAction::GetMetadata,
+                )
+                .await
+                .unwrap();
+            allowed.push(decision.into_inner());
+        }
+
+        assert_eq!(allowed, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn test_a_listing_is_decided_per_warehouse_in_its_order() {
+        let warehouses: Vec<_> = (0..3)
+            .map(|_| Arc::new(ResolvedWarehouse::new_with_id(WarehouseId::new_random())))
+            .collect();
+        let authz = HidingAuthorizer::new();
+        authz.hide(&format!("warehouse:{}", warehouses[1].warehouse_id));
+        let listed = ListedWarehousesDecisionScope::new(warehouses);
+
+        let allowed = authz
+            .are_allowed_warehouse_actions(
+                &caller(),
+                None,
+                &listed,
+                CatalogWarehouseAction::IncludeInList,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(allowed.into_inner(), [true, false, true]);
+    }
 }

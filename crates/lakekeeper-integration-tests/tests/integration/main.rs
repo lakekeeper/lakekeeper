@@ -57,6 +57,7 @@ mod server_views_load;
 mod server_views_rename;
 mod service_authz_table;
 mod service_post_migration_hooks;
+mod service_requested_objects;
 mod service_tabular_expiration_queue;
 mod soft_deletion;
 mod soft_deletion_skip;

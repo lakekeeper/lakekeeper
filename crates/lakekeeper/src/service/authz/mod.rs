@@ -36,6 +36,7 @@ pub mod implementations;
 pub use error::*;
 mod grant;
 pub use grant::*;
+mod hiding_rules;
 mod instance_admin;
 pub use instance_admin::*;
 mod warehouse;
@@ -5186,7 +5187,7 @@ pub mod tests {
         async fn are_allowed_warehouse_actions_impl(
             &self,
             _metadata: &RequestMetadata,
-            _for_user: Option<&UserOrRole>,
+            for_user: Option<&UserOrRole>,
             warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
@@ -5197,7 +5198,7 @@ pub mod tests {
                         return false;
                     }
                     let warehouse_id = warehouse.warehouse_id;
-                    self.check_available(format!("warehouse:{warehouse_id}").as_str())
+                    self.check_available_for_user(&format!("warehouse:{warehouse_id}"), for_user)
                 })
                 .collect();
             Ok(results

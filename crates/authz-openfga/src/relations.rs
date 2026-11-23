@@ -1051,7 +1051,7 @@ pub enum WarehouseRelation {
     CanRevokeSelect,
 }
 impl WarehouseAction for WarehouseRelation {
-    fn is_grant_read(&self) -> bool {
+    fn reads_grants(&self) -> bool {
         matches!(
             self,
             Self::CanReadAssignments | Self::CanReadSubtreeAssignments
@@ -1454,7 +1454,7 @@ pub enum NamespaceRelation {
 
 impl OpenFgaRelation for NamespaceRelation {}
 impl NamespaceAction for NamespaceRelation {
-    fn is_grant_read(&self) -> bool {
+    fn reads_grants(&self) -> bool {
         matches!(
             self,
             Self::CanReadAssignments | Self::CanReadSubtreeAssignments

@@ -27,8 +27,8 @@ use crate::{
             AuthZViewOps, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzNamespaceOps, AuthzWarehouseOps, BackendUnavailableOrCountMismatch,
-            CannotInspectPermissions, CatalogGenericTableAction, CatalogTableAction,
-            CatalogViewAction, IsAllowedActionError, MustUse, UserOrRole,
+            CannotInspectPermissions, CatalogTableAction, IsAllowedActionError, MustUse,
+            UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         catalog_store::{
@@ -286,6 +286,11 @@ where
     ///
     /// [`InstanceAdminAuthorizer::has_bypass`]: crate::service::authz::instance_admin::InstanceAdminAuthorizer::has_bypass
     fn is_data_plane(&self) -> bool;
+
+    /// Whether this action reads the table's grants, which also makes the table visible.
+    fn reads_grants(&self) -> bool {
+        *self == CatalogTableAction::ReadGrants.into()
+    }
 }
 
 impl TableAction for CatalogTableAction {
@@ -696,7 +701,7 @@ pub trait AuthZTableOps: Authorizer {
                     AuthZTableActionForbidden::new(warehouse_id, table_ident.clone(), &action)
                         .into()
                 })
-            } else if is_allowed && action == CatalogTableAction::ReadGrants.into() {
+            } else if is_allowed && action.reads_grants() {
                 // The grant-read action doubles as visibility; see the same arm in
                 // require_warehouse_action.
                 Ok(table)
@@ -1212,7 +1217,7 @@ pub trait AuthZTableOps: Authorizer {
                         )
                         .into());
                     }
-                    let reads_grants = table.action == AT::from(CatalogTableAction::ReadGrants);
+                    let reads_grants = table.action.reads_grants();
                     if !(can_see || (allowed && reads_grants)) {
                         return Err(
                             AuthZCannotSeeTable::new_forbidden(warehouse_id, table_id).into()
@@ -1227,7 +1232,7 @@ pub trait AuthZTableOps: Authorizer {
                             AuthZViewActionForbidden::new(warehouse_id, view_id, &action).into(),
                         );
                     }
-                    let reads_grants = view.action == AV::from(CatalogViewAction::ReadGrants);
+                    let reads_grants = view.action.reads_grants();
                     if !(can_see || (allowed && reads_grants)) {
                         return Err(AuthZCannotSeeView::new_forbidden(warehouse_id, view_id).into());
                     }
@@ -1244,8 +1249,7 @@ pub trait AuthZTableOps: Authorizer {
                         )
                         .into());
                     }
-                    let reads_grants =
-                        generic_table.action == AG::from(CatalogGenericTableAction::ReadGrants);
+                    let reads_grants = generic_table.action.reads_grants();
                     if !(can_see || (allowed && reads_grants)) {
                         return Err(AuthZCannotSeeGenericTable::new_forbidden(
                             warehouse_id,

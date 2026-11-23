@@ -44,11 +44,11 @@ use crate::{
         TabularListFlags, Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
         WarehouseFormatVersionPolicy, WarehouseSpecLocked, WriteTransaction,
         authz::{
-            AuthZProjectOps, AuthZTableOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
-            CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
-            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, GrantResource,
-            InstanceAdminAction, InstanceAdminAuthorizer, emit_bootstrap_grants_async,
-            write_bootstrap_grants,
+            AuthZError, AuthZProjectOps, AuthZTableOps, Authorizer, AuthzNamespaceOps,
+            AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
+            CatalogProjectAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
+            GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
+            emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         events::{
             APIEventContext,
@@ -57,6 +57,7 @@ use crate::{
                 authz_to_error_no_audit,
             },
         },
+        requested_objects::{resolve_listed_warehouses, resolve_warehouse_by_id},
         require_namespace_for_tabular,
         secrets::SecretStore,
         storage::validation::{
@@ -781,7 +782,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // ------------------- AuthZ -------------------
         // Gated by the same action as the create it stands in for: whoever may not
         // create a warehouse may not use validation to probe storage either.
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
         let event_ctx = APIEventContext::for_project_arc(
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
@@ -1050,23 +1051,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         } else {
             WarehouseStatus::active_and_inactive()
         };
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            status_filter,
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = context
-            .v1_state
-            .authz
-            .require_warehouse_actions(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                status_filter,
                 warehouse_id,
-                warehouse,
-                event_ctx.action(),
             )
-            .await;
+            .await?;
+            let warehouse = context
+                .v1_state
+                .authz
+                .require_warehouse_actions(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
 
         // The mutations refuse an externally managed warehouse before applying
@@ -1129,7 +1133,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Arc::new(CatalogProjectAction::ListWarehouses),
         );
 
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
         let authz_result = authorizer
             .require_project_action(
                 event_ctx.request_metadata(),
@@ -1140,27 +1144,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
 
         // ------------------- Business Logic -------------------
-        let warehouses = C::list_warehouses(
-            event_ctx.user_provided_entity(),
-            request.warehouse_status,
-            context.v1_state.catalog,
-        )
-        .await?;
+        let warehouses = resolve_listed_warehouses(
+            C::list_warehouses(
+                event_ctx.user_provided_entity(),
+                request.warehouse_status,
+                context.v1_state.catalog,
+            )
+            .await?,
+        );
 
         let allowed_warehouses: Vec<_> = authorizer
-            .are_allowed_warehouse_actions_vec(
+            .are_allowed_warehouse_actions(
                 event_ctx.request_metadata(),
                 None,
-                &warehouses
-                    .iter()
-                    .map(|w| (&**w, CatalogWarehouseAction::IncludeInList))
-                    .collect::<Vec<_>>(),
+                &warehouses,
+                CatalogWarehouseAction::IncludeInList,
             )
             .await
             .map_err(authz_to_error_no_audit)?
-            .into_allowed()
+            .into_inner()
             .into_iter()
-            .zip(warehouses)
+            .zip(warehouses.into_warehouses())
             .filter_map(|(allowed, warehouse)| if allowed { Some(warehouse) } else { None })
             .collect();
 
@@ -1189,7 +1193,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         context: ApiContext<State<A, C, S>>,
         request_metadata: RequestMetadata,
     ) -> Result<GetWarehouseResponse> {
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1198,21 +1202,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::GetMetadata,
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Skip,
-            context.v1_state.catalog,
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active_and_inactive(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (_event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
         let credential_type = resolve_credential_type(&warehouse, &context.v1_state.secrets).await;
         Ok(GetWarehouseResponse::from_resolved(
@@ -1228,7 +1235,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<WarehouseStatisticsResponse> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1237,21 +1244,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::GetMetadata,
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Use,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active_and_inactive(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
 
         // ------------------- Business Logic -------------------
@@ -1270,7 +1280,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<()> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1279,21 +1289,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::Delete { force: query.force },
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let warehouse = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let warehouse = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active_and_inactive(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(warehouse)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
@@ -1378,7 +1391,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<ProtectionResponse> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1387,21 +1400,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::SetProtection,
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Use,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active_and_inactive(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
@@ -1481,7 +1497,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<GetWarehouseResponse> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1490,21 +1506,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::Rename,
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Use,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active_and_inactive(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
@@ -1544,7 +1563,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<GetWarehouseResponse> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1553,16 +1572,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::ModifySoftDeletion,
         );
 
-        let warehouse =
-            C::get_active_warehouse_by_id(warehouse_id, context.v1_state.catalog.clone()).await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
@@ -1609,7 +1636,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )?;
 
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1618,21 +1645,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::SetFormatVersionPolicy,
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active_and_inactive(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
@@ -1671,7 +1701,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<()> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1680,21 +1710,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::Deactivate,
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active_and_inactive(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, _) = event_ctx.emit_authz(authz_result)?;
 
         // ------------------- Business Logic -------------------
@@ -1724,7 +1757,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<()> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1733,21 +1766,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::Activate,
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active_and_inactive(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, _) = event_ctx.emit_authz(authz_result)?;
 
         // ------------------- Business Logic -------------------
@@ -1778,7 +1814,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<GetWarehouseResponse> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1787,21 +1823,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             update_storage_actions(),
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active(),
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_actions(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_actions(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
@@ -1888,7 +1927,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<GetWarehouseResponse> {
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1897,21 +1936,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::UpdateStorageCredential,
         );
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active(),
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
@@ -2009,8 +2051,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             return Ok(());
         }
         // ------------------- AuthZ -------------------
-        let authorizer = context.v1_state.authz;
-
         // Initial context on Warehouse level
         let request_metadata = Arc::new(request_metadata);
         let event_ctx = APIEventContext::for_tabulars(
@@ -2025,11 +2065,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             },
         );
 
-        let authz_result = undrop::require_undrop_permissions::<A, C>(
+        let authz_result = undrop::require_undrop_permissions(
+            &context.v1_state,
             warehouse_id,
             &event_ctx.user_provided_entity().tabulars,
-            &authorizer,
-            context.v1_state.catalog.clone(),
             event_ctx.request_metadata(),
         )
         .await;
@@ -2085,8 +2124,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<ListDeletedTabularsResponse> {
         // ------------------- AuthZ -------------------
-        let catalog = context.v1_state.catalog;
-        let authorizer = context.v1_state.authz;
+        let catalog = context.v1_state.catalog.clone();
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -2095,11 +2134,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::ListDeletedTabulars,
         );
 
-        let authz_result = undrop::authorize_list_soft_deleted_tabulars::<C, A>(
+        let authz_result = undrop::authorize_list_soft_deleted_tabulars(
+            &context.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
-            &authorizer,
-            catalog.clone(),
         )
         .await;
         let (event_ctx, authz_response) = event_ctx.emit_authz(authz_result)?;
@@ -2290,16 +2328,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::ModifyTaskQueueConfig,
         );
 
-        let warehouse =
-            C::get_active_warehouse_by_id(warehouse_id, context.v1_state.catalog.clone()).await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
         let project_id = warehouse.project_id.clone();
@@ -2338,16 +2384,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             CatalogWarehouseAction::GetTaskQueueConfig,
         );
 
-        let warehouse =
-            C::get_active_warehouse_by_id(warehouse_id, context.v1_state.catalog.clone()).await;
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
                 warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
             )
-            .await;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
         let _ = event_ctx.emit_authz(authz_result)?;
 
         // ------------------- Business Logic -------------------

@@ -660,7 +660,7 @@ async fn authorize_get_warehouse_actions<C: CatalogStore>(
         .collect();
 
     if !can_see {
-        return Err(AuthZCannotUseWarehouseId::new_access_denied(object).into());
+        return Err(AuthZCannotUseWarehouseId::new_hidden(object).into());
     }
 
     Ok(allowed_actions)

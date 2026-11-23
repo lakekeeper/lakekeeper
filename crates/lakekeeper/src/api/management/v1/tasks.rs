@@ -17,25 +17,25 @@ use crate::{
     server::authorize_soft_deletion_skip,
     service::{
         ArcProjectId, ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogStore,
-        CatalogTabularOps, CatalogTaskOps, CatalogWarehouseOps, GenericTableId, NamedEntity,
-        NoWarehouseTaskError, ResolvedTask, ResolvedWarehouse, Result, SecretStore, State, TableId,
-        TabularId, TabularListFlags, TaskDetails, TaskList, TaskNotFoundError, Transaction, ViewId,
+        CatalogTabularOps, CatalogTaskOps, GenericTableId, NamedEntity, NoWarehouseTaskError,
+        ResolvedTask, ResolvedWarehouse, Result, SecretStore, State, TableId, TabularId,
+        TabularListFlags, TaskDetails, TaskList, TaskNotFoundError, Transaction, ViewId,
         ViewOrTableDeletionInfo, ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotListAllTasks, AuthZCannotSeeGenericTable, AuthZCannotSeeTable,
-            AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, AuthZGenericTableOps as _,
-            AuthZProjectOps, AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden,
-            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction,
-            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
-            RequireGenericTableActionError, RequireNamespaceActionError, RequireTableActionError,
-            RequireViewActionError, RequireWarehouseActionError,
-            fetch_warehouse_namespace_generic_table_by_id, fetch_warehouse_namespace_table_by_id,
-            fetch_warehouse_namespace_view_by_id,
+            AuthZCannotSeeView, AuthZError, AuthZGenericTableOps as _, AuthZProjectOps,
+            AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden, Authorizer,
+            AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction,
+            CatalogViewAction, CatalogWarehouseAction, RequireGenericTableActionError,
+            RequireNamespaceActionError, RequireTableActionError, RequireViewActionError,
+            RequireWarehouseActionError, fetch_warehouse_namespace_generic_table_by_id,
+            fetch_warehouse_namespace_table_by_id, fetch_warehouse_namespace_view_by_id,
         },
         events::{
             APIEventContext,
             context::{GetTaskDetailsAction, HandlerContextKey, Unresolved, UserProvidedTask},
         },
+        requested_objects::resolve_warehouse_by_id,
         require_namespace_for_tabular,
         tasks::{
             CancelTasksFilter, ResolvedTaskEntity, TaskDetailsScope, TaskEntity, TaskFilter,
@@ -729,14 +729,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             }
         }
 
-        let authorizer = context.v1_state.authz;
         // -------------------- AUTHZ --------------------
-        let events = context.v1_state.events;
+        let events = context.v1_state.events.clone();
         let event_ctx =
             APIEventContext::for_warehouse(request_metadata.into(), events, warehouse_id, query);
-        let authz_result = authorize_list_tasks::<A, C>(
-            &authorizer,
-            context.v1_state.catalog.clone(),
+        let authz_result = authorize_list_tasks(
+            &context.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             event_ctx.action().entities.as_ref(),
@@ -767,21 +765,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         context: ApiContext<State<A, C, S>>,
         request_metadata: RequestMetadata,
     ) -> Result<Arc<GetTaskDetailsResponse>> {
-        let authorizer = context.v1_state.authz;
-
         // -------------------- AUTHZ --------------------
         let event_ctx = APIEventContext::for_task(
             request_metadata.clone().into(),
-            context.v1_state.events,
+            context.v1_state.events.clone(),
             warehouse_id,
             task_id,
             GetTaskDetailsAction {},
         );
 
-        let authz_result = check_get_task_details_authorization::<A, C>(
-            &authorizer,
+        let authz_result = check_get_task_details_authorization(
+            &context.v1_state,
             &query,
-            context.v1_state.catalog,
             &event_ctx,
             warehouse_id,
         )
@@ -826,24 +821,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         }
 
         // -------------------- AUTHZ --------------------
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
-
         let event_ctx = APIEventContext::for_warehouse(
             request_metadata.clone().into(),
-            context.v1_state.events,
+            context.v1_state.events.clone(),
             warehouse_id,
             query,
         );
 
-        let authz_result = check_control_tasks_authorization::<A, C>(
-            &authorizer,
-            catalog_state.clone(),
+        let authz_result = check_control_tasks_authorization(
+            &context.v1_state,
             event_ctx.request_metadata(),
             event_ctx.action(),
             *event_ctx.user_provided_entity(),
         )
         .await;
+        let authorizer = context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog;
 
         let (event_ctx, (warehouse, tabular_expiration_entities)) =
             event_ctx.emit_authz(authz_result)?;
@@ -939,9 +932,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         validate_schedule_request_static_checks(&request, chrono::Utc::now())?;
 
         // -------------------- AUTHZ + AUDIT --------------------
-        let authorizer = context.v1_state.authz.clone();
-        let catalog_state = context.v1_state.catalog.clone();
-
         let mut event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
@@ -957,9 +947,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             event_ctx.action().entity.as_uuid().to_string(),
         ));
 
-        let authz_result = check_schedule_task_authorization::<A, C>(
-            &authorizer,
-            catalog_state.clone(),
+        let authz_result = check_schedule_task_authorization(
+            &context.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             event_ctx.action().entity,
@@ -1165,31 +1154,34 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn authorize_list_tasks<A: Authorizer, C: CatalogStore>(
-    authorizer: &A,
-    catalog_state: C::State,
+async fn authorize_list_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     entities: Option<&Vec<WarehouseTaskEntityFilter>>,
 ) -> Result<ArcResolvedWarehouse, AuthZError> {
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let [can_use, can_list_everything] = authorizer
+    let authorizer = &state.authz;
+    let catalog_state = state.catalog.clone();
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = authorizer
+        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
+        .await?;
+    let [can_list_everything] = authorizer
         .are_allowed_warehouse_actions_arr(
             request_metadata,
             None,
-            &[
-                (&warehouse, CatalogWarehouseAction::Use),
-                (&warehouse, CatalogWarehouseAction::ListEverything),
-            ],
+            &warehouse,
+            [CatalogWarehouseAction::ListEverything],
         )
         .await?
         .into_inner();
-
-    if !can_use {
-        return Err(AuthZCannotUseWarehouseId::new_access_denied(warehouse_id).into());
-    }
+    let warehouse = warehouse.into_warehouse();
 
     if can_list_everything {
         return Ok(warehouse);
@@ -1287,31 +1279,42 @@ async fn authorize_list_tasks<A: Authorizer, C: CatalogStore>(
     Ok(warehouse)
 }
 
-async fn check_get_task_details_authorization<A: Authorizer, C: CatalogStore>(
-    authorizer: &A,
+async fn check_get_task_details_authorization<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
     query: &GetTaskDetailsQuery,
-    catalog_state: C::State,
     event_ctx: &APIEventContext<UserProvidedTask, Unresolved, GetTaskDetailsAction>,
     warehouse_id: WarehouseId,
 ) -> Result<Arc<GetTaskDetailsResponse>, AuthZError> {
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let [authz_can_use, authz_get_all_warehouse] = authorizer
+    let authorizer = &state.authz;
+    let catalog_state = state.catalog.clone();
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = authorizer
+        .require_warehouse_action(
+            event_ctx.request_metadata(),
+            warehouse,
+            CatalogWarehouseAction::Use,
+        )
+        .await?;
+    let [authz_get_all_warehouse] = authorizer
         .are_allowed_warehouse_actions_arr(
             event_ctx.request_metadata(),
             None,
-            &[
-                (&warehouse, CatalogWarehouseAction::Use),
-                (&warehouse, CAN_GET_ALL_TASKS_DETAILS_WAREHOUSE_PERMISSION),
-            ],
+            &warehouse,
+            [CAN_GET_ALL_TASKS_DETAILS_WAREHOUSE_PERMISSION],
         )
         .await?
         .into_inner();
-
-    if !authz_can_use {
-        return Err(AuthZCannotUseWarehouseId::new_access_denied(warehouse_id).into());
-    }
+    let warehouse = warehouse.into_warehouse();
     // -------------------- Business Logic --------------------
     let task_id = event_ctx.user_provided_entity().task_id;
     let num_attempts = query.num_attempts.unwrap_or(DEFAULT_ATTEMPTS);
@@ -1532,37 +1535,38 @@ async fn authorize_control_tasks<A: Authorizer, C: CatalogStore>(
     Ok(())
 }
 
-async fn check_control_tasks_authorization<A: Authorizer, C: CatalogStore>(
-    authorizer: &A,
-    catalog_state: C::State,
+async fn check_control_tasks_authorization<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     query: &ControlTasksRequest,
     warehouse_id: WarehouseId,
 ) -> Result<(ArcResolvedWarehouse, Vec<TabularId>), AuthZError> {
-    let warehouse = C::get_warehouse_by_id_cache_aware(
-        warehouse_id,
-        WarehouseStatus::active(),
+    let authorizer = &state.authz;
+    let catalog_state = state.catalog.clone();
+    let warehouse = resolve_warehouse_by_id(
+        state,
         CachePolicy::Skip,
-        catalog_state.clone(),
+        WarehouseStatus::active(),
+        warehouse_id,
     )
-    .await;
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let [authz_can_use, authz_control_all] = authorizer
+    .await?;
+    let warehouse = authorizer
+        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
+        .await?;
+    let [authz_control_all] = authorizer
         .are_allowed_warehouse_actions_arr(
             request_metadata,
             None,
-            &[
-                (&warehouse, CatalogWarehouseAction::Use),
-                (&warehouse, CONTROL_TASK_WAREHOUSE_PERMISSION),
-            ],
+            &warehouse,
+            [CONTROL_TASK_WAREHOUSE_PERMISSION],
         )
         .await?
         .into_inner();
-
-    if !authz_can_use {
-        return Err(AuthZCannotUseWarehouseId::new_access_denied(warehouse_id).into());
-    }
+    let warehouse = warehouse.into_warehouse();
 
     let project_id = warehouse.project_id.clone();
 
@@ -1669,31 +1673,38 @@ fn validate_schedule_request_static_checks(
 ///
 /// Returns `AuthZError` on any failure path; callers convert to a public
 /// response (same pattern as `check_control_tasks_authorization`).
-async fn check_schedule_task_authorization<A: Authorizer, C: CatalogStore>(
-    authorizer: &A,
-    catalog_state: C::State,
+async fn check_schedule_task_authorization<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     entity: WarehouseTaskEntityId,
 ) -> Result<(ArcResolvedWarehouse, ViewOrTableInfo), AuthZError> {
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let [authz_can_use, authz_control_all] = authorizer
+    let authorizer = &state.authz;
+    let catalog_state = state.catalog.clone();
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = authorizer
+        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
+        .await?;
+    let [authz_control_all] = authorizer
         .are_allowed_warehouse_actions_arr(
             request_metadata,
             None,
-            &[
-                (&warehouse, CatalogWarehouseAction::Use),
-                (&warehouse, SCHEDULE_TASK_WAREHOUSE_PERMISSION),
-            ],
+            &warehouse,
+            [SCHEDULE_TASK_WAREHOUSE_PERMISSION],
         )
         .await?
         .into_inner();
-
-    if !authz_can_use {
-        return Err(AuthZCannotUseWarehouseId::new_access_denied(warehouse_id).into());
-    }
+    let warehouse = warehouse.into_warehouse();
 
     // Resolve the entity regardless of authz_control_all so we can build
     // `entity_name` for the task metadata, and so that scheduling for a

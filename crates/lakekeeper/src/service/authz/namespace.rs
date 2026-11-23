@@ -40,12 +40,13 @@ where
         + Eq
         + From<CatalogNamespaceAction>,
 {
-    /// Whether this is one of the grant-read actions; see the warehouse twin.
-    fn is_grant_read(&self) -> bool;
+    /// Whether this action reads the namespace's grants, which also makes the namespace
+    /// visible; see the warehouse twin.
+    fn reads_grants(&self) -> bool;
 }
 
 impl NamespaceAction for CatalogNamespaceAction {
-    fn is_grant_read(&self) -> bool {
+    fn reads_grants(&self) -> bool {
         matches!(self, Self::ReadGrants | Self::ReadSubtreeGrants { .. })
     }
 }
@@ -446,7 +447,7 @@ pub trait AuthzNamespaceOps: Authorizer {
                     )
                     .into()
                 })
-            } else if is_allowed && action.is_grant_read() {
+            } else if is_allowed && action.reads_grants() {
                 // The grant-read actions double as visibility; see the same arm in
                 // require_warehouse_action.
                 Ok(namespace)

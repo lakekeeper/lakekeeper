@@ -11,13 +11,14 @@ use crate::{
     service::{
         ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogNamespaceOps,
         CatalogStore, CatalogWarehouseOps, NamespaceHierarchy, NamespaceId, NamespaceIdent,
-        ResolvedWarehouse, SecretStore, State, WriteTransaction,
+        ResolvedWarehouse, SecretStore, State, WarehouseStatus, WriteTransaction,
         authz::{
             Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
             CatalogWarehouseAction, NamespaceParent,
         },
         events::{APIEventContext, context::ResolvedNamespace},
         is_same_namespace_path_ignoring_ascii_case,
+        requested_objects::resolve_warehouse_by_id,
     },
 };
 
@@ -48,18 +49,19 @@ fn move_namespace_action(destination: &NamespaceIdent, force: bool) -> CatalogNa
 /// and `force` via [`move_namespace_action`], so a caller cannot authorize a move against
 /// some other namespace action, nor pass an action whose `destination` disagrees with the
 /// destination actually being checked.
-async fn authorize_namespace_move<C: CatalogStore, A: Authorizer>(
-    authorizer: &A,
+async fn authorize_namespace_move<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
     destination: &NamespaceIdent,
     force: bool,
-    catalog_state: C::State,
 ) -> std::result::Result<
     (ArcResolvedWarehouse, NamespaceHierarchy),
     crate::service::authz::AuthZError,
 > {
+    let authorizer = &state.authz;
+    let catalog_state = state.catalog.clone();
     let action = move_namespace_action(destination, force);
     let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
     let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
@@ -127,25 +129,26 @@ async fn authorize_namespace_move<C: CatalogStore, A: Authorizer>(
             )
             .await?;
     } else {
+        let destination_warehouse = resolve_warehouse_by_id(
+            state,
+            CachePolicy::Use,
+            WarehouseStatus::active(),
+            warehouse_id,
+        )
+        .await?;
         authorizer
-            .require_warehouse_action(
+            .require_warehouse_actions(
                 request_metadata,
-                warehouse_id,
-                Ok(Some(warehouse.clone())),
-                CatalogWarehouseAction::CreateNamespace {
-                    name: Some(destination_name),
-                    properties: Arc::new(std::collections::BTreeMap::new()),
-                },
-            )
-            .await?;
-        authorizer
-            .require_warehouse_action(
-                request_metadata,
-                warehouse_id,
-                Ok(Some(warehouse.clone())),
-                CatalogWarehouseAction::AcceptMovedNamespace {
-                    source: source_path,
-                },
+                destination_warehouse,
+                &[
+                    CatalogWarehouseAction::CreateNamespace {
+                        name: Some(destination_name),
+                        properties: Arc::new(std::collections::BTreeMap::new()),
+                    },
+                    CatalogWarehouseAction::AcceptMovedNamespace {
+                        source: source_path,
+                    },
+                ],
             )
             .await?;
     }
@@ -423,14 +426,13 @@ where
 
         // Both decisions are produced before emitting, so a denial at *either* end is
         // recorded by the single `emit_authz` below rather than escaping unaudited.
-        let authz_result = authorize_namespace_move::<C, A>(
-            &authorizer,
+        let authz_result = authorize_namespace_move(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             namespace_id,
             &destination,
             force,
-            state_catalog.clone(),
         )
         .await;
         let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;

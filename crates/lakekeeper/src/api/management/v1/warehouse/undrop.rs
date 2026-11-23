@@ -3,46 +3,45 @@ use crate::{
     request_metadata::RequestMetadata,
     service::{
         ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps,
-        CatalogWarehouseOps, ResolvedWarehouse, TabularId, TabularListFlags, ViewOrTableInfo,
+        ResolvedWarehouse, SecretStore, State, TabularId, TabularListFlags, ViewOrTableInfo,
         WarehouseStatus,
         authz::{
-            AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
-            AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, AuthZWarehouseActionForbidden,
-            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
-            CatalogViewAction, CatalogWarehouseAction, RequireTableActionError,
-            RequireWarehouseActionError,
+            AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView, AuthZError,
+            AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
+            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, RequireTableActionError,
         },
+        requested_objects::resolve_warehouse_by_id,
         require_namespace_for_tabular,
     },
 };
 
-pub(crate) async fn require_undrop_permissions<A: Authorizer, C: CatalogStore>(
+pub(crate) async fn require_undrop_permissions<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
     warehouse_id: WarehouseId,
     request: &[TabularId],
-    authorizer: &A,
-    catalog_state: C::State,
     request_metadata: &RequestMetadata,
 ) -> Result<ArcResolvedWarehouse, AuthZError> {
-    let warehouse = C::get_warehouse_by_id_cache_aware(
-        warehouse_id,
-        WarehouseStatus::active(),
+    let warehouse = resolve_warehouse_by_id(
+        state,
         CachePolicy::Skip,
-        catalog_state.clone(),
+        WarehouseStatus::active(),
+        warehouse_id,
     )
-    .await;
-    let warehouse = authorizer
-        .require_warehouse_action(
-            request_metadata,
-            warehouse_id,
-            warehouse,
-            CatalogWarehouseAction::Use,
-        )
-        .await?;
+    .await?;
+    let warehouse = state
+        .authz
+        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
+        .await?
+        .into_warehouse();
     require_undrop_in_warehouse::<A, C>(
         &warehouse,
         request,
-        authorizer,
-        catalog_state,
+        &state.authz,
+        state.catalog.clone(),
         request_metadata,
     )
     .await?;
@@ -137,41 +136,43 @@ pub(super) struct AuthorizeListSoftDeletedTabularsResponse {
     pub(super) can_list_everything: bool,
 }
 
-pub(super) async fn authorize_list_soft_deleted_tabulars<C: CatalogStore, A: Authorizer>(
+pub(super) async fn authorize_list_soft_deleted_tabulars<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
-    authorizer: &A,
-    catalog: C::State,
-) -> Result<AuthorizeListSoftDeletedTabularsResponse, RequireWarehouseActionError> {
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog).await;
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let [can_use, can_list_deleted_tabulars, can_list_everything] = authorizer
+) -> Result<AuthorizeListSoftDeletedTabularsResponse, AuthZError> {
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = state
+        .authz
+        .require_warehouse_action(
+            request_metadata,
+            warehouse,
+            CatalogWarehouseAction::ListDeletedTabulars,
+        )
+        .await?;
+    let [can_list_everything] = state
+        .authz
         .are_allowed_warehouse_actions_arr(
             request_metadata,
             None,
-            &[
-                (&warehouse, CatalogWarehouseAction::Use),
-                (&warehouse, CatalogWarehouseAction::ListDeletedTabulars),
-                (&warehouse, CatalogWarehouseAction::ListEverything),
-            ],
+            &warehouse,
+            [CatalogWarehouseAction::ListEverything],
         )
         .await?
         .into_inner();
 
-    if !can_use {
-        return Err(AuthZCannotUseWarehouseId::new_access_denied(warehouse_id).into());
-    }
-    if !can_list_deleted_tabulars {
-        return Err(AuthZWarehouseActionForbidden::new(
-            warehouse_id,
-            &CatalogWarehouseAction::ListDeletedTabulars,
-        )
-        .into());
-    }
-
     Ok(AuthorizeListSoftDeletedTabularsResponse {
-        warehouse,
+        warehouse: warehouse.into_warehouse(),
         can_list_everything,
     })
 }
