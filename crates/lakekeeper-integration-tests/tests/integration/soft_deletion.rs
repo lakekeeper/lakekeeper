@@ -6,19 +6,22 @@ use iceberg_ext::catalog::rest::CreateNamespaceRequest;
 use lakekeeper::{
     WarehouseId,
     api::{
+        data::v1::generic_tables::{GenericTableParameters, GenericTableService as _},
         iceberg::{
             types::Prefix,
             v1::{
                 DropParams, ListTablesQuery, LoadTableResultOrNotModified, NamespaceParameters,
-                TableParameters,
+                TableParameters, ViewParameters,
                 namespace::NamespaceService,
                 tables::{LoadTableRequest, TablesService},
+                views::ViewService,
             },
         },
         management::v1::{
             ApiServer,
             tasks::{
                 ControlTaskAction, ControlTasksRequest, ListTasksRequest, Service as _, TaskStatus,
+                WarehouseTaskEntityFilter,
             },
             warehouse::{
                 ListDeletedTabularsQuery, Service, TabularDeleteProfile, UndropTabularsRequest,
@@ -27,8 +30,8 @@ use lakekeeper::{
     },
     server::{CatalogServer, NAMESPACE_ID_PROPERTY},
     service::{
-        ArcProjectId, CatalogStore, NamespaceId, State, TableId, TabularId, Transaction as _,
-        UserId,
+        ArcProjectId, CatalogStore, GenericTableId, NamespaceId, State, TableId, TabularId,
+        Transaction as _, UserId, ViewId,
         authz::{AllowAllAuthorizer, tests::HidingAuthorizer},
         events::{EventListener, tabular::UndropTabularEvent},
         tasks::{
@@ -42,7 +45,9 @@ use lakekeeper::{
         },
     },
 };
-use lakekeeper_integration_tests::{create_ns, create_table, random_request_metadata};
+use lakekeeper_integration_tests::{
+    create_generic_table, create_ns, create_table, create_view, random_request_metadata,
+};
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -498,11 +503,19 @@ async fn undrop_tbl(
     warehouse_id: WarehouseId,
     table_id: TableId,
 ) -> lakekeeper::api::Result<()> {
+    undrop(ctx, warehouse_id, TabularId::Table(table_id)).await
+}
+
+async fn undrop(
+    ctx: &HidingCtx,
+    warehouse_id: WarehouseId,
+    target: TabularId,
+) -> lakekeeper::api::Result<()> {
     ApiServer::undrop_tabulars(
         warehouse_id,
         random_request_metadata(),
         UndropTabularsRequest {
-            targets: vec![TabularId::Table(table_id)],
+            targets: vec![target],
         },
         ctx.clone(),
     )
@@ -924,4 +937,161 @@ async fn test_cancel_stale_soft_deletion_task_keeps_a_newer_drop(pool: PgPool) {
         vec![newer_task_id]
     );
     assert_eq!(soft_deleted_names(&ctx, warehouse_id).await, vec!["tbl"]);
+}
+
+/// Lists the tasks of the table `table_id` for a caller who may not list every task.
+async fn list_table_tasks(
+    ctx: &HidingCtx,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+) -> lakekeeper::api::Result<()> {
+    ApiServer::list_tasks(
+        warehouse_id,
+        ListTasksRequest {
+            entities: Some(vec![WarehouseTaskEntityFilter::Table { table_id }]),
+            ..Default::default()
+        },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Listing and controlling the tasks of a table, and undropping it, answer "not found" to a
+/// caller who cannot see the table, and "forbidden" to one who can see it but may not act.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_hidden_tabular_is_not_found_on_task_endpoints_and_undrop(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        warehouse_id,
+        table_id,
+        task_id,
+        ..
+    } = soft_deleted_table_with_task(pool).await;
+    authz.block_action("warehouse:ListEverything");
+    authz.block_action("warehouse:ControlAllTasks");
+    authz.block_action("table:GetTasks");
+    authz.block_action("table:ControlTasks");
+    authz.block_action("table:Undrop");
+
+    let forbidden = [
+        list_table_tasks(&ctx, warehouse_id, table_id).await,
+        cancel_tasks(&ctx, warehouse_id, vec![task_id]).await,
+        undrop_tbl(&ctx, warehouse_id, table_id).await,
+    ];
+    for result in forbidden {
+        let err = result.unwrap_err();
+        assert_eq!(err.error.code, http::StatusCode::FORBIDDEN, "{err:?}");
+        assert_eq!(err.error.r#type, "TableActionForbidden");
+    }
+
+    authz.hide(&format!("table:{warehouse_id}/{table_id}"));
+    let hidden = [
+        list_table_tasks(&ctx, warehouse_id, table_id).await,
+        cancel_tasks(&ctx, warehouse_id, vec![task_id]).await,
+        undrop_tbl(&ctx, warehouse_id, table_id).await,
+    ];
+    for result in hidden {
+        let err = result.unwrap_err();
+        assert_eq!(err.error.code, http::StatusCode::NOT_FOUND, "{err:?}");
+        assert_eq!(err.error.r#type, "NoSuchTableException");
+    }
+
+    authz.unblock_action("warehouse:ListEverything");
+    assert_eq!(
+        scheduled_tasks(&ctx, warehouse_id, &EXPIRATION_QUEUE_NAME).await,
+        vec![task_id]
+    );
+}
+
+/// Undropping a view or a generic table answers "not found" to a caller who cannot see it,
+/// and "forbidden" to one who can see it but may not undrop it.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_hidden_view_or_generic_table_is_not_found_on_undrop(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        warehouse_id,
+        ..
+    } = soft_deleted_table_with_task(pool).await;
+    let prefix = warehouse_id.to_string();
+    let soft_delete = DropParams {
+        purge_requested: false,
+        force: false,
+    };
+    let view_id = ViewId::from(
+        create_view(ctx.clone(), &prefix, "ns", "vw", None)
+            .await
+            .unwrap()
+            .metadata
+            .uuid(),
+    );
+    CatalogServer::drop_view(
+        ViewParameters {
+            prefix: Some(Prefix(prefix.clone())),
+            view: TableIdent::new(NamespaceIdent::new("ns".to_string()), "vw".to_string()),
+        },
+        soft_delete.clone(),
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    create_generic_table(ctx.clone(), prefix.clone(), "ns", "gt")
+        .await
+        .unwrap();
+    CatalogServer::drop_generic_table(
+        GenericTableParameters {
+            prefix: Some(Prefix(prefix.clone())),
+            namespace: NamespaceIdent::new("ns".to_string()),
+            table_name: "gt".to_string(),
+        },
+        soft_delete,
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    let generic_table_id = ApiServer::list_soft_deleted_tabulars(
+        warehouse_id,
+        ListDeletedTabularsQuery::default(),
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap()
+    .tabulars
+    .iter()
+    .find(|tabular| tabular.name == "gt")
+    .map(|tabular| GenericTableId::from(tabular.id))
+    .unwrap();
+    authz.block_action("view:Undrop");
+    authz.block_action("generic_table:Undrop");
+
+    let cases = [
+        (
+            TabularId::View(view_id),
+            format!("view:{warehouse_id}/{view_id}"),
+            "ViewActionForbidden",
+            "NoSuchViewException",
+        ),
+        (
+            TabularId::GenericTable(generic_table_id),
+            format!("generic_table:{warehouse_id}/{generic_table_id}"),
+            "GenericTableActionForbidden",
+            "NoSuchGenericTableException",
+        ),
+    ];
+    for (target, object, forbidden, not_found) in cases {
+        let err = undrop(&ctx, warehouse_id, target).await.unwrap_err();
+        assert_eq!(err.error.code, http::StatusCode::FORBIDDEN, "{err:?}");
+        assert_eq!(err.error.r#type, forbidden);
+
+        authz.hide(&object);
+        let err = undrop(&ctx, warehouse_id, target).await.unwrap_err();
+        assert_eq!(err.error.code, http::StatusCode::NOT_FOUND, "{err:?}");
+        assert_eq!(err.error.r#type, not_found);
+    }
 }

@@ -7,6 +7,10 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use itertools::Itertools as _;
 use lakekeeper_io::s3::S3Location;
 
+use super::{
+    generic_table::CAN_SEE_PERMISSION as GENERIC_TABLE_CAN_SEE_PERMISSION,
+    view::CAN_SEE_PERMISSION as VIEW_CAN_SEE_PERMISSION,
+};
 use crate::{
     WarehouseId,
     api::RequestMetadata,
@@ -18,12 +22,13 @@ use crate::{
         SerializationError, TableId, TableIdentOrId, TableInfo, TabularNotFound, TaskNotFoundError,
         UnexpectedTabularInResponse, WarehouseStatus,
         authz::{
-            AuthZError, AuthZGenericTableActionForbidden, AuthZGenericTableOps,
-            AuthZViewActionForbidden, AuthZViewOps, AuthorizationBackendUnavailable,
-            AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
-            Authorizer, AuthzBadRequest, AuthzNamespaceOps, AuthzWarehouseOps,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTableAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            AuthZCannotSeeGenericTable, AuthZCannotSeeView, AuthZError,
+            AuthZGenericTableActionForbidden, AuthZGenericTableOps, AuthZViewActionForbidden,
+            AuthZViewOps, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
+            AuthzNamespaceOps, AuthzWarehouseOps, BackendUnavailableOrCountMismatch,
+            CannotInspectPermissions, CatalogGenericTableAction, CatalogTableAction,
+            CatalogViewAction, IsAllowedActionError, MustUse, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         catalog_store::{
@@ -533,6 +538,9 @@ delegate_authorization_failure_source!(RequireTableActionError => {
 #[derive(Debug, PartialEq, derive_more::From)]
 pub enum RequireTabularActionsError {
     AuthorizationBackendUnavailable(AuthorizationBackendUnavailable),
+    AuthZCannotSeeTable(AuthZCannotSeeTable),
+    AuthZCannotSeeView(AuthZCannotSeeView),
+    AuthZCannotSeeGenericTable(AuthZCannotSeeGenericTable),
     AuthZViewActionForbidden(AuthZViewActionForbidden),
     AuthZTableActionForbidden(AuthZTableActionForbidden),
     AuthZGenericTableActionForbidden(AuthZGenericTableActionForbidden),
@@ -543,6 +551,9 @@ pub enum RequireTabularActionsError {
 }
 delegate_authorization_failure_source!(RequireTabularActionsError => {
     AuthorizationBackendUnavailable,
+    AuthZCannotSeeTable,
+    AuthZCannotSeeView,
+    AuthZCannotSeeGenericTable,
     AuthZViewActionForbidden,
     AuthZTableActionForbidden,
     AuthZGenericTableActionForbidden,
@@ -1135,6 +1146,10 @@ pub trait AuthZTableOps: Authorizer {
         Ok(ordered_results.into())
     }
 
+    /// Requires the action of each tabular. "Can see" (`GetMetadata`) is asked in the same
+    /// batch: a caller who cannot see a tabular gets its `AuthZCannotSee*` error, one who can
+    /// see it but may not act its `*ActionForbidden` error. The first refused tabular, in the
+    /// order of `tabulars`, decides.
     async fn require_tabular_actions<
         AT: TableAction + Into<Self::TableAction> + Send + Sync + Clone,
         AV: super::view::ViewAction + Into<Self::ViewAction> + Send + Sync + Clone,
@@ -1162,35 +1177,79 @@ pub trait AuthZTableOps: Authorizer {
             >,
         )],
     ) -> Result<(), RequireTabularActionsError> {
+        // Two checks per tabular, in the order of `tabulars`: "can see", then its action.
+        let checks = tabulars
+            .iter()
+            .flat_map(|(namespace, tabular)| {
+                can_see_then_action(tabular).map(|check| (*namespace, check))
+            })
+            .collect_vec();
         let decisions = self
-            .are_allowed_tabular_actions_vec(metadata, warehouse, parent_namespaces, tabulars)
+            .are_allowed_tabular_actions_vec(metadata, warehouse, parent_namespaces, &checks)
             .await?
             .into_allowed();
+        if decisions.len() != checks.len() {
+            return Err(
+                AuthorizationCountMismatch::new(checks.len(), decisions.len(), "tabular").into(),
+            );
+        }
 
-        for ((_ns, t), &allowed) in tabulars.iter().zip(decisions.iter()) {
-            if !allowed {
-                match t {
-                    ActionOnTableOrView::View(view_action) => {
-                        return Err(AuthZViewActionForbidden::new(
-                            view_action.info.warehouse_id(),
-                            view_action.info.view_id(),
-                            &view_action.action.clone().into(),
-                        )
-                        .into());
-                    }
-                    ActionOnTableOrView::Table(table_action) => {
+        // The grant-read actions double as visibility; see the same arm in
+        // require_warehouse_action.
+        for ((_namespace, tabular), &[can_see, allowed]) in
+            tabulars.iter().zip(decisions.as_chunks::<2>().0)
+        {
+            match tabular {
+                ActionOnTableOrView::Table(table) => {
+                    let (warehouse_id, table_id) =
+                        (table.info.warehouse_id(), table.info.table_id());
+                    if can_see && !allowed {
+                        let action = table.action.clone().into();
                         return Err(AuthZTableActionForbidden::new(
-                            table_action.info.warehouse_id(),
-                            table_action.info.table_id(),
-                            &table_action.action.clone().into(),
+                            warehouse_id,
+                            table_id,
+                            &action,
                         )
                         .into());
                     }
-                    ActionOnTableOrView::GenericTable(generic_action) => {
+                    let reads_grants = table.action == AT::from(CatalogTableAction::ReadGrants);
+                    if !(can_see || (allowed && reads_grants)) {
+                        return Err(
+                            AuthZCannotSeeTable::new_forbidden(warehouse_id, table_id).into()
+                        );
+                    }
+                }
+                ActionOnTableOrView::View(view) => {
+                    let (warehouse_id, view_id) = (view.info.warehouse_id(), view.info.view_id());
+                    if can_see && !allowed {
+                        let action = view.action.clone().into();
+                        return Err(
+                            AuthZViewActionForbidden::new(warehouse_id, view_id, &action).into(),
+                        );
+                    }
+                    let reads_grants = view.action == AV::from(CatalogViewAction::ReadGrants);
+                    if !(can_see || (allowed && reads_grants)) {
+                        return Err(AuthZCannotSeeView::new_forbidden(warehouse_id, view_id).into());
+                    }
+                }
+                ActionOnTableOrView::GenericTable(generic_table) => {
+                    let warehouse_id = generic_table.info.warehouse_id();
+                    let generic_table_id = generic_table.info.generic_table_id();
+                    if can_see && !allowed {
+                        let action = generic_table.action.clone().into();
                         return Err(AuthZGenericTableActionForbidden::new(
-                            generic_action.info.warehouse_id(),
-                            generic_action.info.generic_table_id(),
-                            &generic_action.action.clone().into(),
+                            warehouse_id,
+                            generic_table_id,
+                            &action,
+                        )
+                        .into());
+                    }
+                    let reads_grants =
+                        generic_table.action == AG::from(CatalogGenericTableAction::ReadGrants);
+                    if !(can_see || (allowed && reads_grants)) {
+                        return Err(AuthZCannotSeeGenericTable::new_forbidden(
+                            warehouse_id,
+                            generic_table_id,
                         )
                         .into());
                     }
@@ -1355,6 +1414,44 @@ impl<I: AuthZGenericTableInfo, A> std::fmt::Debug for ActionOnGenericTable<'_, '
             .field("user", &self.user)
             .field("is_delegated_execution", &self.is_delegated_execution)
             .finish()
+    }
+}
+
+/// The two checks that decide one tabular in `require_tabular_actions`: "can see"
+/// (`GetMetadata`), then its action.
+fn can_see_then_action<'a, 'u, IT, IV, AT, AV, IG, AG>(
+    tabular: &ActionOnTableOrView<'a, 'u, IT, IV, AT, AV, IG, AG>,
+) -> [ActionOnTableOrView<'a, 'u, IT, IV, AT, AV, IG, AG>; 2]
+where
+    IT: AuthZTableInfo,
+    IV: AuthZViewInfo,
+    IG: AuthZGenericTableInfo,
+    AT: TableAction,
+    AV: super::view::ViewAction,
+    AG: super::generic_table::GenericTableAction,
+{
+    match tabular {
+        ActionOnTableOrView::Table(table) => [
+            ActionOnTableOrView::Table(ActionOnTable {
+                action: CAN_SEE_PERMISSION.into(),
+                ..*table
+            }),
+            ActionOnTableOrView::Table(table.clone()),
+        ],
+        ActionOnTableOrView::View(view) => [
+            ActionOnTableOrView::View(ActionOnView {
+                action: VIEW_CAN_SEE_PERMISSION.into(),
+                ..*view
+            }),
+            ActionOnTableOrView::View(view.clone()),
+        ],
+        ActionOnTableOrView::GenericTable(generic_table) => [
+            ActionOnTableOrView::GenericTable(ActionOnGenericTable {
+                action: GENERIC_TABLE_CAN_SEE_PERMISSION.into(),
+                ..*generic_table
+            }),
+            ActionOnTableOrView::GenericTable(generic_table.clone()),
+        ],
     }
 }
 

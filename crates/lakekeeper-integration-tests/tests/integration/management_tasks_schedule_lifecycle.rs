@@ -25,7 +25,7 @@ use lakekeeper::{
     server::CatalogServer,
     service::{
         TableId,
-        authz::AllowAllAuthorizer,
+        authz::{AllowAllAuthorizer, tests::HidingAuthorizer},
         tasks::{
             QueueRegistration, QueueScope, TaskConfig, TaskData, TaskQueueName, UserScheduling,
             WarehouseTaskEntityId,
@@ -815,4 +815,88 @@ async fn get_config_of_registered_queue_without_config_returns_empty_config(pool
             "{queue_name}"
         );
     }
+}
+
+/// Scheduling a task for a table answers "not found" to a caller who cannot see the table,
+/// and "forbidden" to one who can see it but may not control its tasks.
+#[lakekeeper_storage_postgres::db_test]
+async fn scheduling_for_a_hidden_table_is_not_found(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    registry
+        .register_queue::<TestSchedulableConfig, TestSchedulablePayload>(QueueRegistration {
+            queue_name: &TEST_QUEUE_NAME,
+            worker_fn: Arc::new(|_| Box::pin(async {})),
+            num_workers: 0,
+            scope: QueueScope::Warehouse,
+            #[cfg(feature = "open-api")]
+            user_scheduling: UserScheduling::Enabled {
+                payload_schema: None,
+            },
+            #[cfg(not(feature = "open-api"))]
+            user_scheduling: UserScheduling::Enabled,
+        })
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let ns = create_ns(ctx.clone(), warehouse_id.to_string(), "ns1".to_string()).await;
+    let table = CatalogServer::create_table(
+        NamespaceParameters {
+            prefix: Some(Prefix(warehouse_id.to_string())),
+            namespace: ns.namespace.clone(),
+        },
+        CreateTableRequest {
+            name: "tab-1".to_string(),
+            location: None,
+            schema: build_schema(),
+            partition_spec: Some(UnboundPartitionSpec::builder().build()),
+            write_order: None,
+            stage_create: Some(false),
+            properties: None,
+        },
+        DataAccess {
+            vended_credentials: false,
+            remote_signing: false,
+        },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    let table_id = table.metadata.uuid();
+    let schedule = || {
+        ApiServer::schedule_task(
+            warehouse_id,
+            &TEST_QUEUE_NAME,
+            ScheduleTaskRequest {
+                entity: WarehouseTaskEntityId::Table {
+                    table_id: table_id.into(),
+                },
+                scheduled_for: None,
+                payload: None,
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+    };
+    authz.block_action("warehouse:ControlAllTasks");
+    authz.block_action("table:ControlTasks");
+
+    let err = schedule().await.unwrap_err();
+    assert_eq!(err.error.code, 403, "{err:?}");
+    assert_eq!(err.error.r#type, "TableActionForbidden");
+
+    authz.hide(&format!("table:{warehouse_id}/{table_id}"));
+    let err = schedule().await.unwrap_err();
+    assert_eq!(err.error.code, 404, "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchTableException");
 }

@@ -477,6 +477,15 @@ impl From<RequireTabularActionsError> for AuthZError {
             RequireTabularActionsError::AuthorizationBackendUnavailable(e) => {
                 RequireWarehouseActionError::AuthorizationBackendUnavailable(e).into()
             }
+            RequireTabularActionsError::AuthZCannotSeeTable(e) => {
+                RequireTableActionError::from(e).into()
+            }
+            RequireTabularActionsError::AuthZCannotSeeView(e) => {
+                RequireViewActionError::from(e).into()
+            }
+            RequireTabularActionsError::AuthZCannotSeeGenericTable(e) => {
+                RequireGenericTableActionError::from(e).into()
+            }
             RequireTabularActionsError::AuthZViewActionForbidden(e) => {
                 RequireViewActionError::from(e).into()
             }

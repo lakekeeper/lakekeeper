@@ -27,7 +27,8 @@ use crate::{
     },
 };
 
-const CAN_SEE_PERMISSION: CatalogGenericTableAction = CatalogGenericTableAction::GetMetadata;
+pub(super) const CAN_SEE_PERMISSION: CatalogGenericTableAction =
+    CatalogGenericTableAction::GetMetadata;
 
 pub trait GenericTableAction
 where
