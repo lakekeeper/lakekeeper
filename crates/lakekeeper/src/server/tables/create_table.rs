@@ -34,15 +34,13 @@ use crate::{
         CatalogStore, CatalogTableOps, State, TableCreation, TableId, TabularId, TabularListFlags,
         Transaction,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, GrantResource,
+            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, GrantResource,
             emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
-        events::{
-            APIEventContext,
-            context::{ResolvedNamespace, UserProvidedNamespace},
-        },
+        events::{APIEventContext, context::ResolvedNamespace},
         idempotency::{IdempotencyInfo, IdempotencyKey},
+        requested_objects::resolve_namespace_by_name,
         secrets::SecretStore,
         storage::{StoragePermissions, credential_revalidate_after_ms},
     },
@@ -242,22 +240,27 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
 
     let event_ctx = APIEventContext::for_namespace(
         Arc::new(request_metadata.clone()),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         provided_ns.clone(),
         action.clone(),
     );
 
     let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.emit_authz(
-        authorizer
-            .load_and_authorize_namespace_action::<C>(
-                &request_metadata,
-                UserProvidedNamespace::new(warehouse_id, provided_ns.clone()),
-                action.clone(),
+        async {
+            let namespace = resolve_namespace_by_name(
+                &state.v1_state,
                 CachePolicy::Use,
-                state.v1_state.catalog.clone(),
+                warehouse_id,
+                &provided_ns,
             )
-            .await,
+            .await?;
+            let namespace = authorizer
+                .require_namespace_action(&request_metadata, namespace, action.clone())
+                .await?;
+            Ok::<_, AuthZError>(namespace.into_parts())
+        }
+        .await,
     )?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {

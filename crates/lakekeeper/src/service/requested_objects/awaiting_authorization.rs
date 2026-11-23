@@ -2,18 +2,26 @@
 //! open.
 
 use super::DecisionScope;
+use crate::WarehouseId;
 
-/// An object a request named that is missing, and how the request named it.
+/// An object a request named that is missing, or whose warehouse is missing, and how the
+/// request named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingObject<R> {
+    warehouse_id: WarehouseId,
     requested: R,
 }
 
 impl<R> MissingObject<R> {
+    #[must_use]
+    pub fn warehouse_id(&self) -> WarehouseId {
+        self.warehouse_id
+    }
+
     /// The object as the request named it. An answer names it the same way, so that it
     /// never tells the name of an object the caller named by id.
-    pub fn requested(&self) -> &R {
-        &self.requested
+    pub fn into_requested(self) -> R {
+        self.requested
     }
 }
 
@@ -37,9 +45,12 @@ pub enum FoundOrMissing<S: DecisionScope> {
 }
 
 impl<S: DecisionScope> AwaitingAuthorization<S> {
-    pub(in crate::service) fn missing(requested: S::Requested) -> Self {
+    pub(in crate::service) fn missing(warehouse_id: WarehouseId, requested: S::Requested) -> Self {
         Self {
-            found_or_missing: FoundOrMissing::Missing(MissingObject { requested }),
+            found_or_missing: FoundOrMissing::Missing(MissingObject {
+                warehouse_id,
+                requested,
+            }),
         }
     }
 

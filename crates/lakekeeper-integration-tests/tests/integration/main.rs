@@ -17,6 +17,7 @@ mod generic_table_protection;
 mod grant_ops;
 mod grant_resource_lifecycle;
 mod grant_user_lifecycle;
+mod hidden_parent;
 mod list_read_pool;
 mod management_check;
 mod management_query_arrays;

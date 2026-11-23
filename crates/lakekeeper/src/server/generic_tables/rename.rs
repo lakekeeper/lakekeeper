@@ -29,6 +29,7 @@ use crate::{
             refresh_warehouse_and_namespace_if_needed,
         },
         events::{APIEventContext, context::ResolvedGenericTable},
+        requested_objects::resolve_namespace_by_name,
     },
 };
 
@@ -80,14 +81,13 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
 
     let authorizer = &state.v1_state.authz;
 
-    let authz_result = authorize_rename_generic_table::<C, A>(
+    let authz_result = authorize_rename_generic_table(
         &request_metadata,
         warehouse_id,
         &source,
         &destination,
         move_destination.clone(),
-        authorizer,
-        state.v1_state.catalog.clone(),
+        &state.v1_state,
     )
     .await;
 
@@ -157,15 +157,16 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
     Ok(())
 }
 
-async fn authorize_rename_generic_table<C: CatalogStore, A: Authorizer + Clone>(
+async fn authorize_rename_generic_table<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     source: &TableIdent,
     destination: &TableIdent,
     move_destination: Option<Arc<Vec<String>>>,
-    authorizer: &A,
-    catalog_state: C::State,
+    state: &State<A, C, S>,
 ) -> std::result::Result<(ArcResolvedWarehouse, NamespaceHierarchy, GenericTableInfo), AuthZError> {
+    let authorizer = &state.authz;
+    let catalog_state = state.catalog.clone();
     let (warehouse, destination_namespace, source_namespace) = tokio::join!(
         C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
         // The destination is read uncached: it is the one resolution here with no version
@@ -173,11 +174,11 @@ async fn authorize_rename_generic_table<C: CatalogStore, A: Authorizer + Clone>(
         // invalidated across replicas, so it would outlive the request, fail every retry,
         // and have authorization evaluated against a namespace that is not the destination.
         // `rename_tabular` pins the destination by id regardless.
-        C::get_namespace_cache_aware(
-            warehouse_id,
-            &destination.namespace,
+        resolve_namespace_by_name(
+            state,
             CachePolicy::Skip,
-            catalog_state.clone(),
+            warehouse_id,
+            &destination.namespace
         ),
         // The source is read uncached too: the generic table is loaded within it, so a stale
         // entry would resolve the two ends to different namespaces on every retry.
@@ -231,15 +232,9 @@ async fn authorize_rename_generic_table<C: CatalogStore, A: Authorizer + Clone>(
 
     let create_action = create_at_destination(destination, &source_info);
 
-    let user_provided_namespace = &destination.namespace;
+    let destination_namespace = destination_namespace?;
     let (destination_namespace, source_info) = tokio::join!(
-        authorizer.require_namespace_action(
-            request_metadata,
-            &warehouse,
-            user_provided_namespace.clone(),
-            destination_namespace,
-            create_action,
-        ),
+        authorizer.require_namespace_action(request_metadata, destination_namespace, create_action),
         authorizer.require_generic_table_action(
             request_metadata,
             &warehouse,
@@ -253,7 +248,6 @@ async fn authorize_rename_generic_table<C: CatalogStore, A: Authorizer + Clone>(
     let (destination_namespace, source_info) = authorize_tabular_move(
         authorizer,
         request_metadata,
-        &warehouse,
         TabularRenameEnds {
             source_namespace: &source_namespace,
             destination_namespace: destination_namespace?,

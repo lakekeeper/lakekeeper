@@ -17,13 +17,14 @@ use crate::{
         CachePolicy, CatalogGenericTableOps, CatalogStore, GenericTableId, GenericTableListEntry,
         NamespaceHierarchy, ResolvedWarehouse, Result, SecretStore, State,
         authz::{
-            ActionOnGenericTable, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
+            ActionOnGenericTable, AuthZError, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
             CatalogGenericTableAction, CatalogNamespaceAction,
         },
         events::{
             APIEventContext,
-            context::{ResolvedNamespace, UserProvidedNamespace, authz_to_error_no_audit},
+            context::{ResolvedNamespace, authz_to_error_no_audit},
         },
+        requested_objects::resolve_namespace_by_name,
     },
 };
 
@@ -47,15 +48,24 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
     );
 
     let (event_ctx, (warehouse, ns)) = event_ctx.emit_authz(
-        authorizer
-            .load_and_authorize_namespace_action::<C>(
-                &request_metadata,
-                UserProvidedNamespace::new(warehouse_id, namespace.clone()),
-                CatalogNamespaceAction::ListGenericTables,
+        async {
+            let namespace = resolve_namespace_by_name(
+                &state.v1_state,
                 CachePolicy::Use,
-                state.v1_state.catalog.clone(),
+                warehouse_id,
+                namespace,
             )
-            .await,
+            .await?;
+            let namespace = authorizer
+                .require_namespace_action(
+                    &request_metadata,
+                    namespace,
+                    CatalogNamespaceAction::ListGenericTables,
+                )
+                .await?;
+            Ok::<_, AuthZError>(namespace.into_parts())
+        }
+        .await,
     )?;
 
     let _event_ctx = event_ctx.resolve(ResolvedNamespace {

@@ -4,13 +4,13 @@ use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogStore, NamespaceHierarchy,
-        SecretStore, State, WarehouseStatus,
+        ArcResolvedWarehouse, CachePolicy, CatalogStore, NamespaceHierarchy, SecretStore, State,
+        WarehouseStatus,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
             CatalogWarehouseAction,
         },
-        requested_objects::resolve_warehouse_by_id,
+        requested_objects::{resolve_namespace_by_name, resolve_warehouse_by_id},
     },
 };
 
@@ -25,7 +25,6 @@ pub(super) async fn authorize_namespace_list<
     parent: Option<&NamespaceIdent>,
 ) -> Result<(bool, ArcResolvedWarehouse, Option<NamespaceHierarchy>), AuthZError> {
     let authorizer = &state.authz;
-    let catalog_state = state.catalog.clone();
     let warehouse = resolve_warehouse_by_id(
         state,
         CachePolicy::Use,
@@ -54,17 +53,15 @@ pub(super) async fn authorize_namespace_list<
     let mut can_list_everything = can_list_everything;
     let (warehouse, parent_namespace) = if let Some(parent_ident) = parent {
         let parent_namespace =
-            C::get_namespace(warehouse_id, parent_ident.clone(), catalog_state.clone()).await;
-
-        let parent_namespace = authorizer
+            resolve_namespace_by_name(state, CachePolicy::Use, warehouse_id, parent_ident).await?;
+        let (warehouse, parent_namespace) = authorizer
             .require_namespace_action(
                 request_metadata,
-                &warehouse,
-                parent_ident,
                 parent_namespace,
                 CatalogNamespaceAction::ListNamespaces,
             )
-            .await?;
+            .await?
+            .into_parts();
         // Rely on short-circuit of `||` to query `namespace:can_list_everything` only if not
         // `warehouse:can_list_everything`.
         can_list_everything = can_list_everything

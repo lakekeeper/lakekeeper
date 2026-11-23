@@ -216,6 +216,16 @@ impl NamespaceHierarchy {
         self.parents.len()
     }
 
+    /// The parents of the namespace, keyed by id, as the authorizer's `*_impl` methods take
+    /// them.
+    #[must_use]
+    pub fn parents_by_id(&self) -> HashMap<NamespaceId, NamespaceWithParent> {
+        self.parents
+            .iter()
+            .map(|parent| (parent.namespace_id(), parent.clone()))
+            .collect()
+    }
+
     #[must_use]
     pub fn namespace_ident(&self) -> &NamespaceIdent {
         self.namespace.namespace_ident()

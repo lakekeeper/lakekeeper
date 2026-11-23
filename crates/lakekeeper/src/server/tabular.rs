@@ -13,6 +13,7 @@ use crate::{
         authz::{AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction},
         idempotency::{IdempotencyInfo, IdempotencyKey},
         is_same_namespace_path_ignoring_ascii_case,
+        requested_objects::NamespaceDecisionScope,
         storage::{
             StorageCredential, StorageProfile, ValidationError, is_empty,
             storage_layout::{NamespaceNameContext, NamespacePath, TabularNameContext},
@@ -149,7 +150,7 @@ pub(crate) fn rename_or_move<A>(
 /// The namespaces at both ends of a rename, as [`authorize_tabular_move`] checks them.
 pub(crate) struct TabularRenameEnds<'a> {
     pub(crate) source_namespace: &'a NamespaceHierarchy,
-    pub(crate) destination_namespace: NamespaceHierarchy,
+    pub(crate) destination_namespace: NamespaceDecisionScope,
     /// From [`tabular_move_destination`].
     pub(crate) move_destination: Option<Arc<Vec<String>>>,
 }
@@ -163,7 +164,6 @@ pub(crate) struct TabularRenameEnds<'a> {
 pub(crate) async fn authorize_tabular_move<A, T, E, Fut>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
-    warehouse: &ResolvedWarehouse,
     ends: TabularRenameEnds<'_>,
     tabular: T,
     require_move: impl FnOnce(T, Arc<Vec<String>>) -> Fut,
@@ -179,23 +179,20 @@ where
         move_destination,
     } = ends;
     let Some(destination_path) = move_destination else {
-        return Ok((destination_namespace, tabular));
+        return Ok((destination_namespace.into_parts().1, tabular));
     };
-    let destination_id = destination_namespace.namespace_id();
     let source_path = Arc::new(source_namespace.namespace_ident().as_ref().clone());
     let (destination_namespace, tabular) = tokio::join!(
         authorizer.require_namespace_action(
             request_metadata,
-            warehouse,
-            destination_id,
-            Ok(Some(destination_namespace)),
+            destination_namespace.into(),
             CatalogNamespaceAction::AcceptMovedTabular {
                 source: source_path,
             },
         ),
         require_move(tabular, destination_path),
     );
-    Ok((destination_namespace?, tabular?))
+    Ok((destination_namespace?.into_parts().1, tabular?))
 }
 
 /// Commit a rename, re-pointing the tabular's authorizer hierarchy when it crosses

@@ -7,22 +7,22 @@ use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::{
-        ArcResolvedWarehouse, AuthZNamespaceInfo, CachePolicy, CatalogBackendError,
-        CatalogGetNamespaceError, CatalogNamespaceOps, CatalogStore, CatalogWarehouseOps,
+        AuthZNamespaceInfo, CatalogBackendError, CatalogGetNamespaceError,
         InvalidNamespaceIdentifier, NamespaceHierarchy, NamespaceId, NamespaceIdentOrId,
         NamespaceNotFound, NamespaceWithParent, ResolvedWarehouse, SerializationError,
         authz::{
-            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
-            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            AuthzWarehouseOps as _, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
-            CatalogNamespaceAction, IsAllowedActionError, MustUse, RequireWarehouseActionError,
-            UserOrRole,
+            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
+            AuthorizationInternalError, Authorizer, AuthzBadRequest,
+            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogNamespaceAction,
+            IsAllowedActionError, MustUse, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
+            hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
         },
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource, context::UserProvidedNamespace,
+            AuthorizationFailureReason, AuthorizationFailureSource,
             delegate_authorization_failure_source,
         },
+        requested_objects::{AwaitingAuthorization, FoundOrMissing, NamespaceDecisionScope},
     },
 };
 
@@ -283,25 +283,6 @@ delegate_authorization_failure_source!(RequireNamespaceActionError => {
     SerializationError,
 });
 
-#[derive(Debug, derive_more::From)]
-pub enum LoadAndAuthorizeNamespaceError {
-    RequireWarehouseActionError(RequireWarehouseActionError),
-    RequireNamespaceActionError(RequireNamespaceActionError),
-}
-delegate_authorization_failure_source!(LoadAndAuthorizeNamespaceError => {
-    RequireWarehouseActionError,
-    RequireNamespaceActionError,
-});
-
-impl From<LoadAndAuthorizeNamespaceError> for AuthZError {
-    fn from(err: LoadAndAuthorizeNamespaceError) -> Self {
-        match err {
-            LoadAndAuthorizeNamespaceError::RequireWarehouseActionError(e) => e.into(),
-            LoadAndAuthorizeNamespaceError::RequireNamespaceActionError(e) => e.into(),
-        }
-    }
-}
-
 #[async_trait::async_trait]
 pub trait AuthzNamespaceOps: Authorizer {
     fn require_namespace_presence(
@@ -320,140 +301,70 @@ pub trait AuthzNamespaceOps: Authorizer {
         Ok(namespace)
     }
 
-    async fn load_and_authorize_namespace_action<C: CatalogStore>(
-        &self,
-        request_metadata: &RequestMetadata,
-        namespace: UserProvidedNamespace,
-        action: impl Into<Self::NamespaceAction> + Send,
-        cache_policy: CachePolicy,
-        catalog_state: C::State,
-    ) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy), LoadAndAuthorizeNamespaceError> {
-        let warehouse_id = namespace.warehouse_id;
-        let namespace_ident_or_id = namespace.namespace.clone();
-        let action = action.into();
-
-        let (warehouse, namespace) = tokio::join!(
-            C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-            C::get_namespace_cache_aware(
-                warehouse_id,
-                namespace_ident_or_id.clone(),
-                cache_policy,
-                catalog_state.clone()
-            )
-        );
-        let warehouse = self.require_warehouse_presence(warehouse_id, warehouse)?;
-
-        let namespace = self
-            .require_namespace_action(
-                request_metadata,
-                &warehouse,
-                namespace_ident_or_id,
-                namespace,
-                action,
-            )
-            .await?;
-
-        Ok((warehouse, namespace))
-    }
-
     async fn require_namespace_action(
         &self,
         metadata: &RequestMetadata,
-        warehouse: &ResolvedWarehouse,
-        user_provided_namespace: impl Into<NamespaceIdentOrId> + Send,
-        namespace: Result<Option<NamespaceHierarchy>, CatalogGetNamespaceError>,
+        namespace: AwaitingAuthorization<NamespaceDecisionScope>,
         action: impl Into<Self::NamespaceAction> + Send,
-    ) -> Result<NamespaceHierarchy, RequireNamespaceActionError> {
-        // OK to return because this goes via the Into method
-        // of RequireNamespaceActionError
-        let user_provided_namespace = user_provided_namespace.into();
-        let namespace = self.require_namespace_presence(
-            warehouse.warehouse_id,
-            user_provided_namespace.clone(),
-            namespace,
-        )?;
-        let cant_see_err = AuthZCannotSeeNamespace::new_forbidden(
-            warehouse.warehouse_id,
-            user_provided_namespace.clone(),
-        )
-        .into();
+    ) -> Result<NamespaceDecisionScope, RequireNamespaceActionError> {
+        let action: Self::NamespaceAction = action.into();
+        self.require_namespace_actions(metadata, namespace, &[action])
+            .await
+    }
 
-        let namespace_name = namespace.namespace_ident().clone();
-
-        let action = action.into();
-
-        #[cfg(debug_assertions)]
-        {
-            match &user_provided_namespace {
-                NamespaceIdentOrId::Id(id) => {
-                    assert_eq!(
-                        *id,
-                        namespace.namespace_id(),
-                        "Mismatched namespace ID: user provided {id}, got {namespace:?}"
-                    );
-                }
-                NamespaceIdentOrId::Name(ident) => {
-                    assert_eq!(
-                        ident,
-                        namespace.namespace_ident(),
-                        "Mismatched namespace ident: user provided {ident}, got {namespace:?}"
-                    );
-                }
-            }
-        }
-
-        let namespace_authz_context = namespace.namespace.clone();
-        if action == CAN_SEE_PERMISSION.into() {
-            let is_allowed = self
-                .is_allowed_namespace_action(
-                    metadata,
-                    None,
-                    warehouse,
-                    &namespace.parents,
-                    &namespace_authz_context,
-                    action,
+    /// Requires every one of `actions` on the namespace, and in the same call whether the
+    /// caller can see it. A refusal names the first refused action in the order given, and
+    /// names the namespace as the request named it.
+    async fn require_namespace_actions<A: Into<Self::NamespaceAction> + Clone + Send + Sync>(
+        &self,
+        metadata: &RequestMetadata,
+        namespace: AwaitingAuthorization<NamespaceDecisionScope>,
+        actions: &[A],
+    ) -> Result<NamespaceDecisionScope, RequireNamespaceActionError> {
+        let scope = match namespace.open_for_decision() {
+            FoundOrMissing::Found(scope) => scope,
+            FoundOrMissing::Missing(missing) => {
+                return Err(AuthZCannotSeeNamespace::new_not_found(
+                    missing.warehouse_id(),
+                    missing.into_requested(),
                 )
-                .await?
-                .into_inner();
-            is_allowed.then_some(namespace).ok_or(cant_see_err)
-        } else {
-            let parents_map = namespace
-                .parents
-                .iter()
-                .map(|ns| (ns.namespace_id(), ns.clone()))
-                .collect();
-            let decisions = self
-                .are_allowed_namespace_actions_vec(
-                    metadata,
-                    None,
-                    warehouse,
-                    &parents_map,
-                    &[
-                        (&namespace_authz_context, CAN_SEE_PERMISSION.into()),
-                        (&namespace_authz_context, action.clone()),
-                    ],
-                )
-                .await?
-                .into_allowed();
-            let [can_see_namespace, is_allowed] = decisions[..] else {
-                unreachable!("a batch of two actions has two decisions");
-            };
-            if can_see_namespace {
-                is_allowed.then_some(namespace).ok_or_else(|| {
-                    AuthZNamespaceActionForbidden::new(
-                        warehouse.warehouse_id,
-                        namespace_name.clone(),
-                        &action,
-                    )
-                    .into()
-                })
-            } else if is_allowed && action.reads_grants() {
-                // The grant-read actions double as visibility; see the same arm in
-                // require_warehouse_action.
-                Ok(namespace)
-            } else {
-                return Err(cant_see_err);
+                .into());
             }
+        };
+        let actions: Vec<Self::NamespaceAction> = actions.iter().cloned().map(Into::into).collect();
+        let asked = require_asks(&CAN_SEE_PERMISSION.into(), &actions);
+        let namespace = &scope.namespace().namespace;
+        let checks: Vec<(&NamespaceWithParent, Self::NamespaceAction)> = asked
+            .iter()
+            .map(|action| (namespace, action.clone()))
+            .collect();
+        let allowed = self
+            .are_allowed_namespace_actions_vec(
+                metadata,
+                None,
+                scope.warehouse(),
+                &scope.parent_namespaces(),
+                &checks,
+            )
+            .await?
+            .into_allowed();
+        let warehouse_id = scope.warehouse().warehouse_id;
+        match conclude_require(
+            asked.into_iter().zip(allowed),
+            NamespaceAction::reads_grants,
+        ) {
+            ObjectAccessOutcome::Allowed => Ok(scope),
+            ObjectAccessOutcome::Forbidden(action) => Err(AuthZNamespaceActionForbidden::new(
+                warehouse_id,
+                scope.requested().clone(),
+                &action,
+            )
+            .into()),
+            ObjectAccessOutcome::Hidden => Err(AuthZCannotSeeNamespace::new_forbidden(
+                warehouse_id,
+                scope.requested().clone(),
+            )
+            .into()),
         }
     }
 
@@ -531,3 +442,122 @@ pub trait AuthzNamespaceOps: Authorizer {
 }
 
 impl<T> AuthzNamespaceOps for T where T: Authorizer {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use AuthorizationFailureReason::{ActionForbidden, CannotSeeResource, ResourceNotFound};
+
+    use super::*;
+    use crate::{
+        WarehouseId,
+        service::{
+            UserId, authz::tests::HidingAuthorizer, requested_objects::test_objects::answer,
+        },
+    };
+
+    fn caller() -> RequestMetadata {
+        RequestMetadata::test_user(UserId::new_unchecked("test", "caller"))
+    }
+
+    #[tokio::test]
+    async fn test_require_on_a_namespace_answers_for_each_outcome() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace_id = NamespaceId::new_random();
+        let scope = || {
+            NamespaceDecisionScope::new(
+                Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+                NamespaceHierarchy::new_with_id(warehouse_id, namespace_id),
+                NamespaceIdentOrId::Id(namespace_id),
+            )
+        };
+
+        // (case, hidden, blocked action, action, the answer; `None` if allowed)
+        let cases = [
+            (
+                "allowed",
+                false,
+                None,
+                CatalogNamespaceAction::ListTables,
+                None,
+            ),
+            (
+                "hidden",
+                true,
+                None,
+                CatalogNamespaceAction::ListTables,
+                Some((404, "NoSuchNamespaceException", CannotSeeResource)),
+            ),
+            (
+                "an action refused",
+                false,
+                Some("namespace:ListTables"),
+                CatalogNamespaceAction::ListTables,
+                Some((403, "NamespaceActionForbidden", ActionForbidden)),
+            ),
+            (
+                "a grant read makes the namespace visible",
+                false,
+                Some("namespace:GetMetadata"),
+                CatalogNamespaceAction::ReadGrants,
+                None,
+            ),
+        ];
+        for (case, hidden, blocked, action, expected) in cases {
+            let authz = HidingAuthorizer::new();
+            if hidden {
+                authz.hide(&format!("namespace:{namespace_id}"));
+            }
+            if let Some(blocked) = blocked {
+                authz.block_action(blocked);
+            }
+            let result = authz
+                .require_namespace_action(&caller(), scope().into(), action)
+                .await;
+            let expected = expected.map(|(code, typ, reason)| (code, typ.to_string(), reason));
+            assert_eq!(result.err().map(answer), expected, "case: {case}");
+        }
+
+        let missing = AwaitingAuthorization::missing(warehouse_id, namespace_id.into());
+        let error = HidingAuthorizer::new()
+            .require_namespace_action(&caller(), missing, CatalogNamespaceAction::ListTables)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            answer(error),
+            (
+                404,
+                "NoSuchNamespaceException".to_string(),
+                ResourceNotFound
+            )
+        );
+    }
+
+    /// A refusal names the namespace as the request named it, so an answer never tells the
+    /// name of a namespace the caller named by id.
+    #[tokio::test]
+    async fn test_a_refusal_names_the_namespace_as_requested() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace_id = NamespaceId::new_random();
+        let scope = NamespaceDecisionScope::new(
+            Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+            NamespaceHierarchy::new_with_id(warehouse_id, namespace_id),
+            NamespaceIdentOrId::Id(namespace_id),
+        );
+        let authz = HidingAuthorizer::new();
+        authz.block_action("namespace:ListTables");
+
+        let error = authz
+            .require_namespace_action(&caller(), scope.into(), CatalogNamespaceAction::ListTables)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.into_error_model().message,
+            format!(
+                "Namespace action `list_tables` forbidden on namespace with id '{namespace_id}' in warehouse `{warehouse_id}`"
+            )
+        );
+    }
+}

@@ -22,14 +22,12 @@ use crate::{
         COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogStore, CatalogViewOps, Result,
         SecretStore, State, TabularId, Transaction, ViewId, WarehouseId,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, GrantResource, GrantSpec,
-            emit_bootstrap_grants_async, write_bootstrap_grants,
+            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, GrantResource,
+            GrantSpec, emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
-        events::{
-            APIEventContext,
-            context::{ResolvedNamespace, UserProvidedNamespace},
-        },
+        events::{APIEventContext, context::ResolvedNamespace},
+        requested_objects::resolve_namespace_by_name,
     },
 };
 
@@ -68,7 +66,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     };
     let event_ctx = APIEventContext::for_namespace(
         Arc::new(request_metadata.clone()),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         provided_ns.clone(),
         action.clone(),
@@ -85,15 +83,20 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
     // ------------------- AUTHZ -------------------
     let authorizer = &state.v1_state.authz;
-    let authz_result = authorizer
-        .load_and_authorize_namespace_action::<C>(
-            &request_metadata,
-            UserProvidedNamespace::new(warehouse_id, provided_ns.clone()),
-            action.clone(),
+    let authz_result = async {
+        let namespace = resolve_namespace_by_name(
+            &state.v1_state,
             CachePolicy::Use,
-            state.v1_state.catalog.clone(),
+            warehouse_id,
+            provided_ns,
         )
-        .await;
+        .await?;
+        let namespace = authorizer
+            .require_namespace_action(&request_metadata, namespace, action.clone())
+            .await?;
+        Ok::<_, AuthZError>(namespace.into_parts())
+    }
+    .await;
 
     let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.emit_authz(authz_result)?;
 

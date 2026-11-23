@@ -288,7 +288,9 @@ pub trait AuthzWarehouseOps: Authorizer {
         let scope = match warehouse.open_for_decision() {
             FoundOrMissing::Found(scope) => scope,
             FoundOrMissing::Missing(missing) => {
-                return Err(AuthZCannotUseWarehouseId::new_not_found(*missing.requested()).into());
+                return Err(
+                    AuthZCannotUseWarehouseId::new_not_found(missing.warehouse_id()).into(),
+                );
             }
         };
         let actions: Vec<Self::WarehouseAction> = actions.iter().cloned().map(Into::into).collect();
@@ -557,7 +559,7 @@ mod tests {
             assert_eq!(result.err().map(answer), expected, "case: {case}");
         }
 
-        let missing = AwaitingAuthorization::missing(warehouse_id);
+        let missing = AwaitingAuthorization::missing(warehouse_id, warehouse_id);
         let error = HidingAuthorizer::new()
             .require_warehouse_action(&caller(), missing, CatalogWarehouseAction::UpdateStorage)
             .await

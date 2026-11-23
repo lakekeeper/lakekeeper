@@ -7,7 +7,15 @@
 //! may act on it. Tests outside `service` build scopes with the constructors of the
 //! `test-utils` feature.
 
-use crate::{WarehouseId, service::ArcResolvedWarehouse};
+use std::collections::HashMap;
+
+use crate::{
+    WarehouseId,
+    service::{
+        ArcResolvedWarehouse, NamespaceHierarchy, NamespaceId, NamespaceIdentOrId,
+        NamespaceWithParent,
+    },
+};
 
 /// Implemented by every decision scope that a resolve can return.
 pub trait DecisionScope {
@@ -46,6 +54,74 @@ impl WarehouseDecisionScope {
 
 impl DecisionScope for WarehouseDecisionScope {
     type Requested = WarehouseId;
+}
+
+/// A namespace with its parents and its warehouse, for a decision on the namespace.
+#[derive(Debug, Clone)]
+pub struct NamespaceDecisionScope {
+    warehouse: ArcResolvedWarehouse,
+    namespace: NamespaceHierarchy,
+    requested: NamespaceIdentOrId,
+}
+
+impl NamespaceDecisionScope {
+    pub(in crate::service) fn new(
+        warehouse: ArcResolvedWarehouse,
+        namespace: NamespaceHierarchy,
+        requested: NamespaceIdentOrId,
+    ) -> Self {
+        Self {
+            warehouse,
+            namespace,
+            requested,
+        }
+    }
+
+    /// A scope for `namespace` in `warehouse`, named by its id, for tests outside `service`.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn new_for_tests(warehouse: ArcResolvedWarehouse, namespace: NamespaceHierarchy) -> Self {
+        let requested = NamespaceIdentOrId::Id(namespace.namespace_id());
+        Self::new(warehouse, namespace, requested)
+    }
+
+    #[must_use]
+    pub fn warehouse(&self) -> &ArcResolvedWarehouse {
+        &self.warehouse
+    }
+
+    #[must_use]
+    pub fn namespace(&self) -> &NamespaceHierarchy {
+        &self.namespace
+    }
+
+    /// The namespace as the request named it.
+    #[must_use]
+    pub fn requested(&self) -> &NamespaceIdentOrId {
+        &self.requested
+    }
+
+    /// The parents of the namespace, keyed by id, as the authorizer's `*_impl` methods take
+    /// them.
+    #[must_use]
+    pub fn parent_namespaces(&self) -> HashMap<NamespaceId, NamespaceWithParent> {
+        self.namespace.parents_by_id()
+    }
+
+    /// The scope of the warehouse, for a follow-up question in the same request.
+    #[must_use]
+    pub fn to_warehouse_scope(&self) -> WarehouseDecisionScope {
+        WarehouseDecisionScope::new(self.warehouse.clone())
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (ArcResolvedWarehouse, NamespaceHierarchy) {
+        (self.warehouse, self.namespace)
+    }
+}
+
+impl DecisionScope for NamespaceDecisionScope {
+    type Requested = NamespaceIdentOrId;
 }
 
 /// The warehouses a listing returned, for a decision on each.

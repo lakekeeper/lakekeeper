@@ -12,8 +12,8 @@ use lakekeeper::{
     axum::{Extension, Json, extract::State as AxumState},
     iceberg::TableIdent,
     service::{
-        AuthZGenericTableInfo as _, AuthZTableInfo, AuthZViewInfo as _, CatalogNamespaceOps,
-        CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
+        AuthZGenericTableInfo as _, AuthZTableInfo, AuthZViewInfo as _, CachePolicy,
+        CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
         GenericTableIdentOrId, NamespaceIdentOrId, Result, SecretStore, State, TableId,
         TableIdentOrId, TabularListFlags, ViewId, ViewIdentOrId,
         authz::{
@@ -22,6 +22,7 @@ use lakekeeper::{
             RequireViewActionError,
         },
         events::{APIEventContext, EventDispatcher, context::authz_to_error_no_audit},
+        requested_objects::{resolve_namespace_by_id, resolve_namespace_by_name},
     },
     tokio,
 };
@@ -348,21 +349,21 @@ async fn authorize_check_namespace<C: CatalogStore, S: SecretStore>(
     user_provided_ns: NamespaceIdentOrId,
     action: AllNamespaceRelations,
 ) -> Result<String, AuthZError> {
-    let authorizer = api_context.v1_state.authz.clone();
-    let (warehouse, namespace) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, api_context.v1_state.catalog.clone(),),
-        C::get_namespace(
-            warehouse_id,
-            user_provided_ns.clone(),
-            api_context.v1_state.catalog.clone(),
-        )
-    );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let namespace = authorizer
-        .require_namespace_action(metadata, &warehouse, user_provided_ns, namespace, action)
+    let state = &api_context.v1_state;
+    let namespace = match user_provided_ns {
+        NamespaceIdentOrId::Id(namespace_id) => {
+            resolve_namespace_by_id(state, CachePolicy::Use, warehouse_id, namespace_id).await?
+        }
+        NamespaceIdentOrId::Name(namespace) => {
+            resolve_namespace_by_name(state, CachePolicy::Use, warehouse_id, &namespace).await?
+        }
+    };
+    let namespace = state
+        .authz
+        .require_namespace_action(metadata, namespace, action)
         .await?;
 
-    Ok(namespace.namespace_id().to_openfga())
+    Ok(namespace.namespace().namespace_id().to_openfga())
 }
 
 async fn check_table<C: CatalogStore, S: SecretStore>(

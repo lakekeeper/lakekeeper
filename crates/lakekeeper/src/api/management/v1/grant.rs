@@ -91,7 +91,7 @@ use crate::{
                 ManagementAction,
             },
         },
-        requested_objects::resolve_warehouse_by_id,
+        requested_objects::{resolve_namespace_by_id, resolve_warehouse_by_id},
     },
 };
 
@@ -1968,8 +1968,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         pagination: PaginationQuery,
     ) -> Result<ListSubtreeGrantsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         require_catalog_grants(&authorizer)?;
         let principal = principal_from_params(query.principal_user.as_ref(), query.principal_role)?;
         let kinds = subtree_kinds(false);
@@ -1992,15 +1992,17 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             required.clone(),
         );
         let authz_result = async {
+            let namespace = resolve_namespace_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                warehouse_id,
+                namespace_id,
+            )
+            .await?;
             let (warehouse, _) = authorizer
-                .load_and_authorize_namespace_action::<C>(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity().clone(),
-                    required,
-                    CachePolicy::Use,
-                    catalog_state.clone(),
-                )
-                .await?;
+                .require_namespace_action(event_ctx.request_metadata(), namespace, required)
+                .await?
+                .into_parts();
             ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
             require_known_principal::<C>(
                 &project_id,
@@ -2518,8 +2520,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(None)?;
         let principal = query.try_principal()?;
         let is_self = is_self_read(principal.as_ref(), &request_metadata);
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let required = if is_self {
             CatalogNamespaceAction::IncludeInList
@@ -2536,15 +2538,17 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
+            let namespace = resolve_namespace_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                warehouse_id,
+                namespace_id,
+            )
+            .await?;
             let (warehouse, _) = authorizer
-                .load_and_authorize_namespace_action::<C>(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity().clone(),
-                    required,
-                    CachePolicy::Use,
-                    catalog_state.clone(),
-                )
-                .await?;
+                .require_namespace_action(event_ctx.request_metadata(), namespace, required)
+                .await?
+                .into_parts();
             ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
         }
         .await;

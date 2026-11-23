@@ -27,6 +27,7 @@ use crate::{
         },
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedTable},
+        requested_objects::resolve_namespace_by_name,
         secrets::SecretStore,
     },
 };
@@ -51,7 +52,7 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
     let idempotency_key = request_metadata.idempotency_key().copied();
     let event_ctx = APIEventContext::for_table(
         Arc::new(request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         source.clone(),
         rename_or_move(
@@ -77,18 +78,16 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
     }
 
     // ------------------- AUTHZ + BUSINESS LOGIC -------------------
-    let authorizer = state.v1_state.authz;
-
-    let authz_result = authorize_rename_table::<C, A>(
+    let authz_result = authorize_rename_table(
         event_ctx.request_metadata(),
         warehouse_id,
         &source,
         &destination,
         move_destination.clone(),
-        &authorizer,
-        state.v1_state.catalog.clone(),
+        &state.v1_state,
     )
     .await;
+    let authorizer = state.v1_state.authz;
 
     let (event_ctx, (warehouse, destination_namespace, source_table_info)) =
         event_ctx.emit_authz(authz_result)?;
@@ -164,15 +163,16 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
     Ok(())
 }
 
-async fn authorize_rename_table<C: CatalogStore, A: Authorizer + Clone>(
+async fn authorize_rename_table<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     source: &TableIdent,
     destination: &TableIdent,
     move_destination: Option<Arc<Vec<String>>>,
-    authorizer: &A,
-    catalog_state: C::State,
+    state: &State<A, C, S>,
 ) -> std::result::Result<(ArcResolvedWarehouse, NamespaceHierarchy, TableInfo), AuthZError> {
+    let authorizer = &state.authz;
+    let catalog_state = state.catalog.clone();
     let (warehouse, destination_namespace, source_namespace, source_table_info) = tokio::join!(
         C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
         // The destination is read uncached: it is the one resolution here with no version
@@ -180,11 +180,11 @@ async fn authorize_rename_table<C: CatalogStore, A: Authorizer + Clone>(
         // invalidated across replicas, so it would outlive the request, fail every retry,
         // and have authorization evaluated against a namespace that is not the destination.
         // `rename_tabular` pins the destination by id regardless.
-        C::get_namespace_cache_aware(
-            warehouse_id,
-            &destination.namespace,
+        resolve_namespace_by_name(
+            state,
             CachePolicy::Skip,
-            catalog_state.clone(),
+            warehouse_id,
+            &destination.namespace
         ),
         C::get_namespace(warehouse_id, &source.namespace, catalog_state.clone(),),
         C::get_table_info(
@@ -213,13 +213,11 @@ async fn authorize_rename_table<C: CatalogStore, A: Authorizer + Clone>(
     )
     .await?;
 
-    let user_provided_namespace = &destination.namespace;
+    let destination_namespace = destination_namespace?;
     let (destination_namespace, source_table_info) = tokio::join!(
         // Check 1)
         authorizer.require_namespace_action(
             request_metadata,
-            &warehouse,
-            user_provided_namespace,
             destination_namespace,
             CatalogNamespaceAction::CreateTable {
                 name: Some(destination.name.clone()),
@@ -241,7 +239,6 @@ async fn authorize_rename_table<C: CatalogStore, A: Authorizer + Clone>(
     let (destination_namespace, source_table_info) = authorize_tabular_move(
         authorizer,
         request_metadata,
-        &warehouse,
         TabularRenameEnds {
             source_namespace: &source_namespace,
             destination_namespace: destination_namespace?,

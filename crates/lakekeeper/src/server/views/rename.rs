@@ -28,6 +28,7 @@ use crate::{
         },
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedView},
+        requested_objects::resolve_namespace_by_name,
     },
 };
 
@@ -50,7 +51,7 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     let idempotency_key = request_metadata.idempotency_key().copied();
     let event_ctx = APIEventContext::for_view(
         Arc::new(request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         source.clone(),
         rename_or_move(
@@ -76,18 +77,16 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     }
 
     // ------------------- AUTHZ + BUSINESS LOGIC -------------------
-    let authorizer = state.v1_state.authz;
-
-    let authz_result = authorize_rename_view::<C, _>(
+    let authz_result = authorize_rename_view(
         event_ctx.request_metadata(),
         warehouse_id,
         &source,
         &destination,
         move_destination.clone(),
-        &authorizer,
-        state.v1_state.catalog.clone(),
+        &state.v1_state,
     )
     .await;
+    let authorizer = state.v1_state.authz;
     let (event_ctx, (warehouse, destination_namespace, source_view_info)) =
         event_ctx.emit_authz(authz_result)?;
 
@@ -159,34 +158,35 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     Ok(())
 }
 
-async fn authorize_rename_view<C: CatalogStore, A: Authorizer + Clone>(
+async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     source: &TableIdent,
     destination: &TableIdent,
     move_destination: Option<Arc<Vec<String>>>,
-    authorizer: &A,
-    state: C::State,
+    state: &State<A, C, S>,
 ) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo), AuthZError> {
+    let authorizer = &state.authz;
+    let catalog_state = state.catalog.clone();
     let (warehouse, destination_namespace, source_namespace, source_view_info) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, state.clone(),),
+        C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone(),),
         // The destination is read uncached: it is the one resolution here with no version
         // anchor to detect staleness against, and a stale `ident -> id` entry is not
         // invalidated across replicas, so it would outlive the request, fail every retry,
         // and have authorization evaluated against a namespace that is not the destination.
         // `rename_tabular` pins the destination by id regardless.
-        C::get_namespace_cache_aware(
-            warehouse_id,
-            &destination.namespace,
+        resolve_namespace_by_name(
+            state,
             CachePolicy::Skip,
-            state.clone(),
+            warehouse_id,
+            &destination.namespace
         ),
-        C::get_namespace(warehouse_id, &source.namespace, state.clone(),),
+        C::get_namespace(warehouse_id, &source.namespace, catalog_state.clone(),),
         C::get_view_info(
             warehouse_id,
             source.clone(),
             TabularListFlags::active(),
-            state.clone(),
+            catalog_state.clone(),
         )
     );
     let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
@@ -204,16 +204,15 @@ async fn authorize_rename_view<C: CatalogStore, A: Authorizer + Clone>(
         &source_view_info,
         AuthZCannotSeeView::new_not_found(warehouse_id, source.clone()),
         authorizer,
-        state.clone(),
+        catalog_state,
     )
     .await?;
 
+    let destination_namespace = destination_namespace?;
     let (destination_namespace, source_view_info) = tokio::join!(
         // Check 1)
         authorizer.require_namespace_action(
             request_metadata,
-            &warehouse,
-            &destination.namespace,
             destination_namespace,
             CatalogNamespaceAction::CreateView {
                 name: Some(destination.name.clone()),
@@ -236,7 +235,6 @@ async fn authorize_rename_view<C: CatalogStore, A: Authorizer + Clone>(
     let (destination_namespace, source_view_info) = authorize_tabular_move(
         authorizer,
         request_metadata,
-        &warehouse,
         TabularRenameEnds {
             source_namespace: &source_namespace,
             destination_namespace,

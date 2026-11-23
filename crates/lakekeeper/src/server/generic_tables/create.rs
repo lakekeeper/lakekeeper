@@ -27,15 +27,13 @@ use crate::{
         GenericTableCreation, GenericTableId, ResolvedWarehouse, Result, SecretStore, State,
         TabularId, TabularIdentBorrowed, TabularListFlags, Transaction, WarehouseId,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
-            GrantResource, emit_bootstrap_grants_async, require_file_takeover,
-            write_bootstrap_grants,
+            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            CatalogWarehouseAction, GrantResource, emit_bootstrap_grants_async,
+            require_file_takeover, write_bootstrap_grants,
         },
-        events::{
-            APIEventContext, EventDispatcher,
-            context::{ResolvedNamespace, UserProvidedNamespace},
-        },
+        events::{APIEventContext, EventDispatcher, context::ResolvedNamespace},
         idempotency::IdempotencyInfo,
+        requested_objects::resolve_namespace_by_name,
     },
 };
 
@@ -298,15 +296,20 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
     );
 
     let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.emit_authz(
-        authorizer
-            .load_and_authorize_namespace_action::<C>(
-                request_metadata,
-                UserProvidedNamespace::new(warehouse_id, namespace.clone()),
-                action,
+        async {
+            let namespace = resolve_namespace_by_name(
+                &state.v1_state,
                 CachePolicy::Use,
-                state.v1_state.catalog.clone(),
+                warehouse_id,
+                namespace,
             )
-            .await,
+            .await?;
+            let namespace = authorizer
+                .require_namespace_action(request_metadata, namespace, action)
+                .await?;
+            Ok::<_, AuthZError>(namespace.into_parts())
+        }
+        .await,
     )?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
