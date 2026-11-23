@@ -297,11 +297,13 @@ fn interpret_authz_results_for_load_generic_table(
                 }
             }
             ActionOnTableOrView::Table(_) => {
-                // Unreachable: target is a generic table; chain intermediates are views only.
-                debug_assert!(
-                    false,
-                    "Table action in load_generic_table authorization chain"
-                );
+                // Unreachable: the target is a generic table and every entry before it is
+                // looked up as a view. Fail closed if that breaks: skipping the entry would
+                // skip its decision.
+                return Err(BackendUnavailableOrCountMismatch::from(
+                    AuthorizationCountMismatch::new(0, 0, "table_in_load_generic_table_chain"),
+                )
+                .into());
             }
         }
     }
@@ -323,4 +325,59 @@ fn interpret_authz_results_for_load_generic_table(
     );
 
     Ok((gt_info, storage_permissions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        server::tables::authorize_load::ResolvedTabular,
+        service::{Actor, TableInfo, UserId, ViewOrTableInfo},
+    };
+
+    /// A table in the chain of a generic table fails the load, even if every action is allowed.
+    #[test]
+    fn test_table_in_chain_fails_closed() {
+        let warehouse_id = WarehouseId::new_random();
+        let table = TableInfo::new_random(warehouse_id);
+        let generic_table = GenericTabularInfo::new_random(warehouse_id);
+        let user = Actor::Principal(UserId::new_unchecked("test", "user")).to_user_or_role();
+        let tabulars = vec![
+            ResolvedTabular {
+                namespace: NamespaceHierarchy::new_with_id(warehouse_id, table.namespace_id),
+                tabular: ViewOrTableInfo::Table(table),
+                user: user.clone(),
+                is_delegated_execution: false,
+            },
+            ResolvedTabular {
+                namespace: NamespaceHierarchy::new_with_id(
+                    warehouse_id,
+                    generic_table.namespace_id,
+                ),
+                tabular: ViewOrTableInfo::GenericTable(generic_table.clone()),
+                user,
+                is_delegated_execution: false,
+            },
+        ];
+        let actions = build_actions_from_sorted_tabulars_for_authorize_load_tabular(
+            &tabulars,
+            &generic_table.tabular_ident,
+        );
+        let decisions = LoadChainDecisions::from(vec![true; actions.len()]);
+
+        let result = interpret_authz_results_for_load_generic_table(
+            &actions,
+            &decisions,
+            warehouse_id,
+            &generic_table.tabular_ident,
+        );
+
+        let Err(AuthZError::BackendUnavailableOrCountMismatch(error)) = result else {
+            panic!("expected the load to fail closed, got {result:?}");
+        };
+        assert_eq!(
+            error,
+            AuthorizationCountMismatch::new(0, 0, "table_in_load_generic_table_chain").into()
+        );
+    }
 }
