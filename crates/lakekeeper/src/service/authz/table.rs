@@ -1,16 +1,8 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use iceberg_ext::catalog::rest::ErrorModel;
-use itertools::Itertools as _;
 use lakekeeper_io::s3::S3Location;
 
-use super::{
-    generic_table::CAN_SEE_PERMISSION as GENERIC_TABLE_CAN_SEE_PERMISSION,
-    view::CAN_SEE_PERMISSION as VIEW_CAN_SEE_PERMISSION,
-};
 use crate::{
     WarehouseId,
     api::RequestMetadata,
@@ -22,15 +14,18 @@ use crate::{
         SerializationError, State, TableId, TableIdentOrId, TableInfo, TabularNotFound,
         TaskNotFoundError, UnexpectedTabularInResponse,
         authz::{
-            AuthZCannotSeeGenericTable, AuthZCannotSeeView, AuthZError,
-            AuthZGenericTableActionForbidden, AuthZGenericTableOps, AuthZViewActionForbidden,
-            AuthZViewOps, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
-            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTableAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            AuthZError, AuthZGenericTableOps, AuthZViewOps, AuthorizationBackendUnavailable,
+            AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
+            Authorizer, AuthzBadRequest, BackendUnavailableOrCountMismatch,
+            CannotInspectPermissions, CatalogTableAction, IsAllowedActionError, MustUse,
+            UserOrRole,
             access_check::ActingPrincipal,
             load_chain::decide_load_chain,
-            tabular::{TableKind, are_allowed_tabular_actions, require_actions_on_tabular},
+            tabular::{
+                TableKind, are_allowed_tabular_actions, require_actions_on_named_tabulars,
+                require_actions_on_tabular, require_commits_on_named_tables,
+                require_found_named_tabulars,
+            },
         },
         catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
         events::{
@@ -38,15 +33,13 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject, TableDecisionScope,
-            resolve_table_by_id,
+            AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject,
+            ObjectBatchDecisionScope, TableDecisionScope, resolve_table_by_id,
         },
         secrets::SecretStore,
         storage::StoragePermissions,
     },
 };
-
-const CAN_SEE_PERMISSION: CatalogTableAction = CatalogTableAction::GetMetadata;
 
 /// Validates that the full namespace hierarchy is provided for all namespaces.
 /// This is a debug assertion to ensure data consistency.
@@ -384,53 +377,6 @@ delegate_authorization_failure_source!(RequireTableActionError => {
     AuthorizerValidationFailed
 });
 
-#[derive(Debug, PartialEq, derive_more::From)]
-pub enum RequireTabularActionsError {
-    AuthorizationBackendUnavailable(AuthorizationBackendUnavailable),
-    AuthZCannotSeeTable(AuthZCannotSeeTable),
-    AuthZCannotSeeView(AuthZCannotSeeView),
-    AuthZCannotSeeGenericTable(AuthZCannotSeeGenericTable),
-    AuthZViewActionForbidden(AuthZViewActionForbidden),
-    AuthZTableActionForbidden(AuthZTableActionForbidden),
-    AuthZGenericTableActionForbidden(AuthZGenericTableActionForbidden),
-    AuthorizationCountMismatch(AuthorizationCountMismatch),
-    AuthorizationInternalError(AuthorizationInternalError),
-    CannotInspectPermissions(CannotInspectPermissions),
-    AuthorizerValidationFailed(AuthzBadRequest),
-}
-delegate_authorization_failure_source!(RequireTabularActionsError => {
-    AuthorizationBackendUnavailable,
-    AuthZCannotSeeTable,
-    AuthZCannotSeeView,
-    AuthZCannotSeeGenericTable,
-    AuthZViewActionForbidden,
-    AuthZTableActionForbidden,
-    AuthZGenericTableActionForbidden,
-    AuthorizationCountMismatch,
-    AuthorizationInternalError,
-    CannotInspectPermissions,
-    AuthorizerValidationFailed
-});
-impl From<BackendUnavailableOrCountMismatch> for RequireTabularActionsError {
-    fn from(err: BackendUnavailableOrCountMismatch) -> Self {
-        match err {
-            BackendUnavailableOrCountMismatch::AuthorizationBackendUnavailable(e) => e.into(),
-            BackendUnavailableOrCountMismatch::AuthorizationCountMismatch(e) => e.into(),
-        }
-    }
-}
-impl From<IsAllowedActionError> for RequireTabularActionsError {
-    fn from(err: IsAllowedActionError) -> Self {
-        match err {
-            IsAllowedActionError::AuthorizationBackendUnavailable(e) => e.into(),
-            IsAllowedActionError::CannotInspectPermissions(e) => e.into(),
-            IsAllowedActionError::BadRequest(e) => e.into(),
-            IsAllowedActionError::CountMismatch(e) => e.into(),
-            IsAllowedActionError::InternalError(e) => e.into(),
-        }
-    }
-}
-
 impl AuthorizationFailureSource for TaskNotFoundError {
     fn into_error_model(self) -> ErrorModel {
         self.into()
@@ -470,81 +416,6 @@ pub trait AuthZTableOps: Authorizer {
             &[action.into()],
         )
         .await
-    }
-
-    async fn require_table_actions<T: AuthZTableInfo>(
-        &self,
-        metadata: &RequestMetadata,
-        warehouse: &ResolvedWarehouse,
-        parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        tables_with_actions: &[(
-            &NamespaceWithParent,
-            &T,
-            impl Into<Self::TableAction> + Send + Sync + Clone,
-        )],
-        // OK Output is a sideproduct that caller may use
-    ) -> Result<(), RequireTableActionError> {
-        let tables_with_actions: HashMap<
-            (WarehouseId, TableId),
-            (&NamespaceWithParent, &T, HashSet<Self::TableAction>),
-        > = tables_with_actions
-            .iter()
-            .fold(HashMap::new(), |mut acc, (ns, table, action)| {
-                acc.entry((table.warehouse_id(), table.table_id()))
-                    .or_insert_with(|| (ns, table, HashSet::new()))
-                    .2
-                    .insert(action.clone().into());
-                acc
-            });
-
-        // Prepare batch authorization requests.
-        // Make sure CAN_SEE_PERMISSION comes first for each table.
-        let batch_requests = tables_with_actions
-            .into_iter()
-            .flat_map(|(_id, (ns, table, mut actions))| {
-                actions.remove(&CAN_SEE_PERMISSION.into());
-                itertools::chain(std::iter::once(CAN_SEE_PERMISSION.into()), actions).map(
-                    move |action| {
-                        (
-                            ns,
-                            ActionOnTable {
-                                info: table,
-                                action,
-                                user: None,
-                                is_delegated_execution: false,
-                            },
-                        )
-                    },
-                )
-            })
-            .collect_vec();
-        // Perform batch authorization
-        let decisions = self
-            .are_allowed_table_actions_vec(metadata, warehouse, parent_namespaces, &batch_requests)
-            .await?
-            .into_allowed();
-
-        // Check authorization results.
-        // Due to ordering above, CAN_SEE_PERMISSION is always first for each table.
-        for ((_ns, action), &is_allowed) in batch_requests.iter().zip(decisions.iter()) {
-            if !is_allowed {
-                if action.action == CAN_SEE_PERMISSION.into() {
-                    return Err(AuthZCannotSeeTable::new_forbidden(
-                        action.info.warehouse_id(),
-                        action.info.table_id(),
-                    )
-                    .into());
-                }
-                return Err(AuthZTableActionForbidden::new(
-                    action.info.warehouse_id(),
-                    action.info.table_ident().clone(),
-                    &action.action,
-                )
-                .into());
-            }
-        }
-
-        Ok(())
     }
 
     async fn is_allowed_table_action(
@@ -739,117 +610,49 @@ pub trait AuthZTableOps: Authorizer {
         Ok(ordered_results.into())
     }
 
-    /// Requires the action of each tabular. "Can see" (`GetMetadata`) is asked in the same
-    /// batch: a caller who cannot see a tabular gets its `AuthZCannotSee*` error, one who can
-    /// see it but may not act its `*ActionForbidden` error. The first refused tabular, in the
-    /// order of `tabulars`, decides.
-    async fn require_tabular_actions<
-        AT: TableAction + Into<Self::TableAction> + Send + Sync + Clone,
-        AV: super::view::ViewAction + Into<Self::ViewAction> + Send + Sync + Clone,
-        AG: super::generic_table::GenericTableAction
-            + Into<Self::GenericTableAction>
-            + Send
-            + Clone
-            + Sync,
-    >(
+    /// Requires, for each tabular `batch` names, that the caller can see it and may perform
+    /// the action of its kind: one call of the authorizer per kind. The first missing or
+    /// hidden tabular in request order answers "not found", before any forbidden one.
+    async fn require_tabular_actions(
         &self,
         metadata: &RequestMetadata,
-        warehouse: &ResolvedWarehouse,
-        parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        tabulars: &[(
-            &NamespaceWithParent,
-            ActionOnTableOrView<
-                '_,
-                '_,
-                impl AuthZTableInfo,
-                impl AuthZViewInfo,
-                AT,
-                AV,
-                impl AuthZGenericTableInfo,
-                AG,
-            >,
-        )],
-    ) -> Result<(), RequireTabularActionsError> {
-        // Two checks per tabular, in the order of `tabulars`: "can see", then its action.
-        let checks = tabulars
-            .iter()
-            .flat_map(|(namespace, tabular)| {
-                can_see_then_action(tabular).map(|check| (*namespace, check))
-            })
-            .collect_vec();
-        let decisions = self
-            .are_allowed_tabular_actions_vec(metadata, warehouse, parent_namespaces, &checks)
-            .await?
-            .into_allowed();
-        if decisions.len() != checks.len() {
-            return Err(
-                AuthorizationCountMismatch::new(checks.len(), decisions.len(), "tabular").into(),
-            );
-        }
+        batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+        table_action: impl Into<Self::TableAction> + Send,
+        view_action: impl Into<Self::ViewAction> + Send,
+        generic_table_action: impl Into<Self::GenericTableAction> + Send,
+    ) -> Result<ObjectBatchDecisionScope, AuthZError> {
+        require_actions_on_named_tabulars(
+            self,
+            metadata,
+            batch,
+            &table_action.into(),
+            &view_action.into(),
+            &generic_table_action.into(),
+        )
+        .await
+    }
 
-        // The grant-read actions double as visibility; see the same arm in
-        // require_warehouse_action.
-        for ((_namespace, tabular), &[can_see, allowed]) in
-            tabulars.iter().zip(decisions.as_chunks::<2>().0)
-        {
-            match tabular {
-                ActionOnTableOrView::Table(table) => {
-                    let (warehouse_id, table_id) =
-                        (table.info.warehouse_id(), table.info.table_id());
-                    if can_see && !allowed {
-                        let action = table.action.clone().into();
-                        return Err(AuthZTableActionForbidden::new(
-                            warehouse_id,
-                            table_id,
-                            &action,
-                        )
-                        .into());
-                    }
-                    let reads_grants = table.action.reads_grants();
-                    if !(can_see || (allowed && reads_grants)) {
-                        return Err(
-                            AuthZCannotSeeTable::new_forbidden(warehouse_id, table_id).into()
-                        );
-                    }
-                }
-                ActionOnTableOrView::View(view) => {
-                    let (warehouse_id, view_id) = (view.info.warehouse_id(), view.info.view_id());
-                    if can_see && !allowed {
-                        let action = view.action.clone().into();
-                        return Err(
-                            AuthZViewActionForbidden::new(warehouse_id, view_id, &action).into(),
-                        );
-                    }
-                    let reads_grants = view.action.reads_grants();
-                    if !(can_see || (allowed && reads_grants)) {
-                        return Err(AuthZCannotSeeView::new_forbidden(warehouse_id, view_id).into());
-                    }
-                }
-                ActionOnTableOrView::GenericTable(generic_table) => {
-                    let warehouse_id = generic_table.info.warehouse_id();
-                    let generic_table_id = generic_table.info.generic_table_id();
-                    if can_see && !allowed {
-                        let action = generic_table.action.clone().into();
-                        return Err(AuthZGenericTableActionForbidden::new(
-                            warehouse_id,
-                            generic_table_id,
-                            &action,
-                        )
-                        .into());
-                    }
-                    let reads_grants = generic_table.action.reads_grants();
-                    if !(can_see || (allowed && reads_grants)) {
-                        return Err(AuthZCannotSeeGenericTable::new_forbidden(
-                            warehouse_id,
-                            generic_table_id,
-                        )
-                        .into());
-                    }
-                }
-            }
-        }
+    /// The tabulars `batch` names, for a round whose earlier decision covers every tabular of
+    /// its warehouse, such as a permission on all its tasks: the first missing tabular in
+    /// request order answers "not found".
+    fn require_tabulars_found(
+        &self,
+        batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+    ) -> Result<ObjectBatchDecisionScope, AuthZError> {
+        require_found_named_tabulars(batch)
+    }
 
-        Ok(())
+    /// Requires, for each table of a commit that `batch` names, `actions[i]` on the table at
+    /// position `i`, and that the caller can see it, in one call of the authorizer. The
+    /// first missing or hidden table in request order answers "not found", before any
+    /// forbidden one.
+    async fn require_table_commits(
+        &self,
+        metadata: &RequestMetadata,
+        batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+        actions: &[CatalogTableAction],
+    ) -> Result<ObjectBatchDecisionScope, AuthZError> {
+        require_commits_on_named_tables(self, metadata, batch, actions).await
     }
 }
 
@@ -983,44 +786,6 @@ impl<I: AuthZGenericTableInfo, A> std::fmt::Debug for ActionOnGenericTable<'_, '
             .field("user", &self.user)
             .field("is_delegated_execution", &self.is_delegated_execution)
             .finish()
-    }
-}
-
-/// The two checks that decide one tabular in `require_tabular_actions`: "can see"
-/// (`GetMetadata`), then its action.
-fn can_see_then_action<'a, 'u, IT, IV, AT, AV, IG, AG>(
-    tabular: &ActionOnTableOrView<'a, 'u, IT, IV, AT, AV, IG, AG>,
-) -> [ActionOnTableOrView<'a, 'u, IT, IV, AT, AV, IG, AG>; 2]
-where
-    IT: AuthZTableInfo,
-    IV: AuthZViewInfo,
-    IG: AuthZGenericTableInfo,
-    AT: TableAction,
-    AV: super::view::ViewAction,
-    AG: super::generic_table::GenericTableAction,
-{
-    match tabular {
-        ActionOnTableOrView::Table(table) => [
-            ActionOnTableOrView::Table(ActionOnTable {
-                action: CAN_SEE_PERMISSION.into(),
-                ..*table
-            }),
-            ActionOnTableOrView::Table(table.clone()),
-        ],
-        ActionOnTableOrView::View(view) => [
-            ActionOnTableOrView::View(ActionOnView {
-                action: VIEW_CAN_SEE_PERMISSION.into(),
-                ..*view
-            }),
-            ActionOnTableOrView::View(view.clone()),
-        ],
-        ActionOnTableOrView::GenericTable(generic_table) => [
-            ActionOnTableOrView::GenericTable(ActionOnGenericTable {
-                action: GENERIC_TABLE_CAN_SEE_PERMISSION.into(),
-                ..*generic_table
-            }),
-            ActionOnTableOrView::GenericTable(generic_table.clone()),
-        ],
     }
 }
 

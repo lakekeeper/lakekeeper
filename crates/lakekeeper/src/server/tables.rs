@@ -79,15 +79,14 @@ use crate::{
     service::{
         ArcResolvedWarehouse, AuthZTableInfo, CONCURRENT_UPDATE_ERROR_TYPE, CachePolicy,
         CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTableOps,
-        CatalogTabularOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
-        NamedEntity, ResolvedWarehouse, State, TableCommit, TableCreation, TableId, TableIdentOrId,
-        TableInfo, TabularId, TabularIdentBorrowed, TabularInfo, TabularListFlags, TabularNotFound,
-        Transaction, WarehouseStatus,
+        CatalogTabularOps, LoadTableResponse as CatalogLoadTableResult, NamedEntity,
+        ResolvedWarehouse, State, TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo,
+        TabularId, TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction,
+        WarehouseStatus,
         authz::{
-            AuthZCannotSeeTable, AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer,
-            AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction, CatalogTableAction,
-            CatalogWarehouseAction, GrantResource, RequireNamespaceActionError,
-            RequireTableActionError, emit_bootstrap_grants_async, write_bootstrap_grants,
+            AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
+            AuthzWarehouseOps, CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction,
+            GrantResource, emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
@@ -98,9 +97,8 @@ use crate::{
         requested_objects::{
             RequestedLoadChain, TableDecisionScope, WarehouseDecisionScope,
             resolve_found_tabular_in_warehouse, resolve_load_chain, resolve_namespace_by_name,
-            resolve_table_by_name, resolve_warehouse_by_id,
+            resolve_table_batch_by_name, resolve_table_by_name, resolve_warehouse_by_id,
         },
-        require_namespace_for_tabular,
         secrets::SecretStore,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
@@ -1427,7 +1425,6 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
     commit_tables_validate(&request)?;
 
     // ------------------- AUTHZ (+ parallel idempotency check) -------------------
-    let authorizer = state.v1_state.authz.clone();
     let request_metadata = Arc::new(request_metadata);
 
     let (identifiers, actions): (Vec<_>, Vec<_>) = request
@@ -1450,12 +1447,11 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
 
     // Run authz and idempotency check in parallel.
     let (authz_result, idempotency_check) = tokio::join!(
-        commit_tables_authz::<A, C>(
-            authorizer,
+        commit_tables_authz(
+            &state.v1_state,
             warehouse_id,
             &event_ctx.user_provided_entity().tables,
             &actions,
-            state.v1_state.catalog.clone(),
             event_ctx.request_metadata(),
         ),
         async {
@@ -1481,12 +1477,7 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
     }
 
     let warehouse = authz_result.warehouse;
-    let table_infos = authz_result
-        .table_infos_with_actions
-        .into_iter()
-        .map(|(ident, (info, _action))| (ident, info))
-        .collect::<HashMap<_, _>>();
-    let event_ctx = event_ctx.resolve(table_infos);
+    let event_ctx = event_ctx.resolve(authz_result.table_infos);
 
     // ------------------- BUSINESS LOGIC -------------------
     let commits =
@@ -1494,9 +1485,8 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
     Ok(CommitTablesResult::Committed(commits))
 }
 
-struct CommitAuthorizationResult<'a> {
-    table_infos_with_actions:
-        HashMap<TableIdent, (Arc<TabularInfo<TableId>>, &'a CatalogTableAction)>,
+struct CommitAuthorizationResult {
+    table_infos: HashMap<TableIdent, Arc<TableInfo>>,
     warehouse: ArcResolvedWarehouse,
 }
 
@@ -1529,85 +1519,40 @@ impl CommitTablesResult {
     }
 }
 
-async fn commit_tables_authz<'a, A: Authorizer + Clone, C: CatalogStore>(
-    authorizer: A,
+/// Requires the commit of each table the request names, in request order: the first missing or
+/// hidden table answers "not found", before a table the caller may see but not commit to.
+async fn commit_tables_authz<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     warehouse_id: WarehouseId,
     identifiers: &[TableIdent],
-    actions: &'a Vec<CatalogTableAction>,
-    catalog_state: C::State,
+    actions: &[CatalogTableAction],
     request_metadata: &RequestMetadata,
-) -> Result<CommitAuthorizationResult<'a>, AuthZError> {
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
-    let mut warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let (idents_ref, ns_ref): (Vec<_>, Vec<_>) =
-        identifiers.iter().map(|i| (i, &i.namespace)).unzip();
-
-    let (table_infos, namespaces) = tokio::join!(
-        C::get_table_infos_by_ident(
-            warehouse_id,
-            &idents_ref,
-            TabularListFlags::active_and_staged(),
-            catalog_state.clone(),
-        ),
-        C::get_namespaces_by_ident(warehouse_id, &ns_ref, catalog_state.clone())
-    );
-
-    // Don't map anymore
-    let table_infos = table_infos.map_err(RequireTableActionError::from)?;
-
-    let mut table_ident_to_info = table_infos
-        .into_iter()
-        .map(|ti| (ti.tabular_ident.clone(), Arc::new(ti)))
-        .collect::<HashMap<_, _>>();
-
-    let table_infos_with_actions = identifiers
-        .iter()
-        .zip(actions)
-        .map(|(ti, action)| {
-            let table_info = table_ident_to_info
-                .remove(ti)
-                .ok_or_else(|| AuthZCannotSeeTable::new_not_found(warehouse_id, (*ti).clone()))?;
-            Ok(((*ti).clone(), (table_info, action)))
-        })
-        .collect::<Result<HashMap<_, _>, AuthZCannotSeeTable>>()?;
-
-    drop(table_ident_to_info); // No longer needed
-
-    let namespaces = namespaces.map_err(RequireNamespaceActionError::from)?;
-
-    // Refresh warehouse if required
-    if let Some(required_version) = table_infos_with_actions
-        .values()
-        .map(|ti| ti.0.warehouse_version)
-        .max()
-        && warehouse.version < required_version
-    {
-        let refreshed_warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active(),
-            CachePolicy::RequireMinimumVersion(*required_version),
-            catalog_state.clone(),
-        )
-        .await;
-        warehouse = authorizer.require_warehouse_presence(warehouse_id, refreshed_warehouse)?;
-    }
-
-    let mut required = Vec::with_capacity(table_infos_with_actions.len());
-    for (info, action) in table_infos_with_actions.values() {
-        let namespace = require_namespace_for_tabular(&namespaces, &**info)?;
-        required.push((namespace, &**info, (**action).clone().on_table(info)));
-    }
-    authorizer
-        .require_table_actions(request_metadata, &warehouse, &namespaces, &required)
+) -> Result<CommitAuthorizationResult, AuthZError> {
+    let tables = resolve_table_batch_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        identifiers,
+        TabularListFlags::active_and_staged(),
+    )
+    .await?;
+    let tables = state
+        .authz
+        .require_table_commits(request_metadata, tables, actions)
         .await?;
-
+    let table_infos = identifiers
+        .iter()
+        .zip(tables.named_tabulars())
+        .filter_map(|(ident, named)| {
+            let table = named.found()?.into_table_info()?;
+            Some((ident.clone(), Arc::new(table)))
+        })
+        .collect();
     Ok(CommitAuthorizationResult {
-        table_infos_with_actions,
-        warehouse,
+        table_infos,
+        warehouse: tables.warehouse().clone(),
     })
 }
-
 /// What a commit attempt did to the catalog.
 enum CommitOutcome {
     /// Every table got a new metadata file, which is now current.

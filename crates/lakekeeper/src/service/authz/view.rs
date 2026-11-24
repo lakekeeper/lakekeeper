@@ -32,8 +32,6 @@ use crate::{
     },
 };
 
-pub(super) const CAN_SEE_PERMISSION: CatalogViewAction = CatalogViewAction::GetMetadata;
-
 pub trait ViewAction
 where
     Self: std::fmt::Display

@@ -17,6 +17,7 @@
 //! - They never run inside an open transaction.
 
 mod awaiting_authorization;
+mod batch;
 mod decision_scope;
 mod load_chain;
 
@@ -29,6 +30,10 @@ pub(crate) use self::decision_scope::test_objects;
 pub(in crate::service) use self::load_chain::LoadChainEnd;
 pub use self::{
     awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
+    batch::{
+        NamedTabular, ObjectBatchDecisionScope, resolve_table_batch_by_name,
+        resolve_tabular_batch_by_id_in_warehouse,
+    },
     decision_scope::{
         DecisionScope, GenericTableDecisionScope, ListedWarehousesDecisionScope,
         NamespaceDecisionScope, TableDecisionScope, TabularDecisionScope, ViewDecisionScope,
@@ -471,18 +476,13 @@ where
             requested,
         ));
     };
-    let Some(namespace) = parents
-        .namespaces
-        .get(&namespace_id)
-        .filter(|_| !parents.outdated.contains(&namespace_id))
-    else {
+    let Some(namespace) = parents.hierarchy_of(namespace_id) else {
         return Ok(AwaitingAuthorization::missing_parent(
             EntityType::Namespace,
             warehouse_id,
             requested,
         ));
     };
-    let namespace = build_namespace_hierarchy(namespace, &parents.namespaces);
     Ok(TabularDecisionScope::new(parents.warehouse, namespace, tabular, requested).into())
 }
 
@@ -548,6 +548,60 @@ struct CurrentParents {
     /// that the reload did not find. Their tabulars count as missing; they stay in
     /// `namespaces` as the parents of other namespaces.
     outdated: HashSet<NamespaceId>,
+}
+
+impl CurrentParents {
+    /// The namespace `namespace_id` with its parents; `None` if it was not loaded, or is still
+    /// older than a tabular in it needs.
+    fn hierarchy_of(&self, namespace_id: NamespaceId) -> Option<NamespaceHierarchy> {
+        self.namespaces
+            .get(&namespace_id)
+            .filter(|_| !self.outdated.contains(&namespace_id))
+            .map(|namespace| build_namespace_hierarchy(namespace, &self.namespaces))
+    }
+
+    /// Whether a namespace of the name `namespace` was loaded.
+    fn has_namespace_named(&self, namespace: &NamespaceIdent) -> bool {
+        self.namespaces
+            .values()
+            .any(|loaded| loaded.namespace_ident() == namespace)
+    }
+}
+
+/// The tabular `requested` names, from what was loaded in the warehouse of `parents`: its
+/// decision scope if it was found and its namespace is current, or missing. A tabular that
+/// was not found is missing below `missing_parent`.
+fn found_or_missing<T, I>(
+    parents: &CurrentParents,
+    requested: I,
+    found: Option<T>,
+    missing_parent: Option<EntityType>,
+) -> FoundOrMissing<TabularDecisionScope<T, I>>
+where
+    T: BasicTabularInfo,
+    I: Clone + std::fmt::Debug + Send + Sync,
+{
+    let warehouse_id = parents.warehouse.warehouse_id;
+    let Some(tabular) = found else {
+        return FoundOrMissing::Missing(MissingObject::new(
+            warehouse_id,
+            requested,
+            missing_parent,
+        ));
+    };
+    match parents.hierarchy_of(tabular.namespace_id()) {
+        Some(namespace) => FoundOrMissing::Found(TabularDecisionScope::new(
+            parents.warehouse.clone(),
+            namespace,
+            tabular,
+            requested,
+        )),
+        None => FoundOrMissing::Missing(MissingObject::new(
+            warehouse_id,
+            requested,
+            Some(EntityType::Namespace),
+        )),
+    }
 }
 
 /// `warehouse` and `namespaces` brought up to the versions `tabulars` carry, loading again

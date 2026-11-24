@@ -10,8 +10,8 @@ use lakekeeper::{
     server::NAMESPACE_ID_PROPERTY,
     service::{
         CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, CatalogWarehouseOps as _,
-        NamespaceId, TableId, TabularIdentBorrowed, TabularListFlags, UserId, WarehouseStatus,
-        WriteTransaction,
+        NamespaceId, TableId, TabularId, TabularIdentBorrowed, TabularListFlags, UserId, ViewId,
+        WarehouseStatus, WriteTransaction,
         authz::{
             AllowAllAuthorizer, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthzNamespaceOps as _, AuthzWarehouseOps as _, CatalogGenericTableAction,
@@ -19,10 +19,11 @@ use lakekeeper::{
         },
         events::{AuthorizationFailureSource as _, context::EntityType},
         requested_objects::{
-            AwaitingAuthorization, RequestedLoadChain, TableDecisionScope,
-            resolve_found_tabular_in_warehouse, resolve_generic_table_by_id,
-            resolve_generic_table_by_name, resolve_load_chain, resolve_namespace_by_id,
-            resolve_namespace_by_name, resolve_table_by_id, resolve_table_by_name,
+            AwaitingAuthorization, FoundOrMissing, NamedTabular, ObjectBatchDecisionScope,
+            RequestedLoadChain, TableDecisionScope, resolve_found_tabular_in_warehouse,
+            resolve_generic_table_by_id, resolve_generic_table_by_name, resolve_load_chain,
+            resolve_namespace_by_id, resolve_namespace_by_name, resolve_table_batch_by_name,
+            resolve_table_by_id, resolve_table_by_name, resolve_tabular_batch_by_id_in_warehouse,
             resolve_view_by_id, resolve_view_by_name, resolve_warehouse_by_id,
         },
     },
@@ -720,6 +721,211 @@ async fn a_load_chain_loads_its_outdated_parents_again(pool: PgPool) {
     assert!(after.namespace().version() > before.namespace().version());
     assert_eq!(
         after.namespace().properties().unwrap().get("updated"),
+        Some(&"yes".to_string())
+    );
+}
+
+/// What a decision that allows everything answers for a batch: the ids of its tabulars in
+/// request order, or the refusal's error type and the missing parent it records.
+async fn decide_batch(
+    authz: &AllowAllAuthorizer,
+    batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+) -> Result<Vec<TabularId>, (String, Option<EntityType>)> {
+    authz
+        .require_tabular_actions(
+            &caller(),
+            batch,
+            CatalogTableAction::GetMetadata,
+            CatalogViewAction::GetMetadata,
+            CatalogGenericTableAction::GetMetadata,
+        )
+        .await
+        .map(|batch| {
+            batch
+                .named_tabulars()
+                .iter()
+                .filter_map(NamedTabular::found)
+                .map(|found| found.tabular_id())
+                .collect()
+        })
+        .map_err(|error| {
+            let missing_parent = error.failure_entity_type();
+            (error.into_error_model().r#type, missing_parent)
+        })
+}
+
+/// A batch keeps the request order. A tabular that is missing, or whose namespace is, is
+/// missing in the batch: the first answers, and its record names the missing parent.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_batch_keeps_request_order_and_its_missing_tabulars(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
+    let table_uuid = async |name: &str| {
+        create_table(ctx.clone(), &prefix, "ns", name, false)
+            .await
+            .unwrap()
+            .metadata
+            .uuid()
+    };
+    let first_uuid = table_uuid("t1").await;
+    let first = TabularId::Table(TableId::from(first_uuid));
+    let second = TabularId::Table(TableId::from(table_uuid("t2").await));
+    let view = TabularId::View(ViewId::from(
+        create_view(ctx.clone(), &prefix, "ns", "v", None)
+            .await
+            .unwrap()
+            .metadata
+            .uuid(),
+    ));
+    let state = &ctx.v1_state;
+    let flags = TabularListFlags::active();
+    let by_name = async |tables: &[TableIdent]| {
+        let batch =
+            resolve_table_batch_by_name(state, CachePolicy::Use, warehouse_id, tables, flags)
+                .await
+                .unwrap();
+        decide_batch(&state.authz, batch).await
+    };
+
+    assert_eq!(
+        by_name(&[ident("ns", "t2"), ident("ns", "t1")]).await,
+        Ok(vec![second, first])
+    );
+    assert_eq!(
+        by_name(&[ident("ns", "t1"), ident("missing_ns", "t")]).await,
+        Err((
+            "NoSuchTableException".to_string(),
+            Some(EntityType::Namespace)
+        ))
+    );
+    assert_eq!(
+        by_name(&[ident("ns", "missing_t"), ident("missing_ns", "t")]).await,
+        Err(("NoSuchTableException".to_string(), None))
+    );
+
+    let resolved = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await
+    .unwrap();
+    let warehouse = state
+        .authz
+        .require_warehouse_action(&caller(), resolved, CatalogWarehouseAction::Use)
+        .await
+        .unwrap();
+    let by_id = async |tabulars: &[TabularId]| {
+        let batch = resolve_tabular_batch_by_id_in_warehouse(state, &warehouse, tabulars, flags)
+            .await
+            .unwrap();
+        decide_batch(&state.authz, batch).await
+    };
+    assert_eq!(
+        by_id(&[view, second, first]).await,
+        Ok(vec![view, second, first])
+    );
+    let missing_view = TabularId::View(ViewId::new_random());
+    assert_eq!(
+        by_id(&[first, missing_view]).await,
+        Err(("NoSuchViewException".to_string(), None))
+    );
+    // A table named as a view is a missing view.
+    assert_eq!(
+        by_id(&[TabularId::View(ViewId::from(first_uuid))]).await,
+        Err(("NoSuchViewException".to_string(), None))
+    );
+}
+
+/// A namespace that another instance updated after this instance cached it loads again before
+/// a batch is decided: a table in it carries the newer version.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_batch_loads_its_outdated_namespaces_again(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    let created = create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
+    let namespace_id = NamespaceId::from(
+        uuid::Uuid::parse_str(&created.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY])
+            .unwrap(),
+    );
+    create_table(ctx.clone(), &prefix, "ns", "t", false)
+        .await
+        .unwrap();
+    let state = &ctx.v1_state;
+    let cached = async || {
+        PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            NamespaceIdent::new("ns".to_string()),
+            CachePolicy::Use,
+            state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let before = cached().await;
+
+    // Another instance updates the namespace; this instance keeps its cached entry.
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
+        .await
+        .unwrap();
+    PostgresBackend::update_namespace_properties(
+        warehouse_id,
+        namespace_id,
+        &HashMap::from([("updated".to_string(), "yes".to_string())]),
+        &[],
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+    assert_eq!(cached().await.version(), before.version());
+
+    let batch = resolve_table_batch_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        &[ident("ns", "t")],
+        TabularListFlags::active(),
+    )
+    .await
+    .unwrap();
+    let decided = state
+        .authz
+        .require_tabular_actions(
+            &caller(),
+            batch,
+            CatalogTableAction::GetMetadata,
+            CatalogViewAction::GetMetadata,
+            CatalogGenericTableAction::GetMetadata,
+        )
+        .await
+        .unwrap();
+    let [NamedTabular::Table(FoundOrMissing::Found(table))] = decided.named_tabulars() else {
+        panic!(
+            "expected one found table, got {:?}",
+            decided.named_tabulars()
+        );
+    };
+    assert!(table.namespace().version() > before.version());
+    assert_eq!(
+        table.namespace().properties().unwrap().get("updated"),
         Some(&"yes".to_string())
     );
 }

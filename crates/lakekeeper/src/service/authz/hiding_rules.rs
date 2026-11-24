@@ -5,13 +5,15 @@
 //!
 //! 1. A request answers "not found" for the object it names when the caller may not see it.
 //! 2. An object the caller may see, with the action refused, answers "forbidden".
-//! 3. The record names the requested object. Its reason is `resource_not_found`,
+//! 3. With several objects, the first one in request order that is missing or hidden
+//!    answers, before any forbidden one.
+//! 4. The record names the requested object. Its reason is `resource_not_found`,
 //!    `cannot_see_resource` or `action_forbidden`.
 //!
 //! A decision method asks whether the caller can see an object in the same call as its
 //! actions, in the order of [`require_asks`], and turns the decisions into an
 //! [`ObjectAccessOutcome`] with [`conclude_require`], for rules 1 and 2. It turns the outcome
-//! into its kind's error for rule 3.
+//! into its kind's error for rule 4. [`apply_hiding_rules`] holds rule 3.
 
 /// What a decision concluded for one object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,32 @@ pub(super) fn conclude_require<A>(
         None if can_see || only_reads_grants => ObjectAccessOutcome::Allowed,
         _ => ObjectAccessOutcome::Hidden,
     }
+}
+
+/// The refusal of one object of a request that names several, with the error that answers
+/// for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Refusal<E> {
+    /// The object is missing, or the caller cannot see it.
+    Hides(E),
+    /// The caller can see the object but may not act on it.
+    Forbids(E),
+}
+
+/// The error that answers a request that names several objects, from the refusals of its
+/// refused objects in request order: the first that hides its object, before any forbidden
+/// one. `None` if no object is refused.
+pub(super) fn apply_hiding_rules<E>(refusals: impl IntoIterator<Item = Refusal<E>>) -> Option<E> {
+    let mut first_forbidden = None;
+    for refusal in refusals {
+        match refusal {
+            Refusal::Hides(error) => return Some(error),
+            Refusal::Forbids(error) => {
+                first_forbidden.get_or_insert(error);
+            }
+        }
+    }
+    first_forbidden
 }
 
 #[cfg(test)]
@@ -109,6 +137,26 @@ mod tests {
                 conclude_require(decided.iter().copied(), |action| *action == ReadGrants),
                 expected,
                 "decided: {decided:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_first_hidden_object_answers_before_a_forbidden_one() {
+        use Refusal::{Forbids, Hides};
+
+        // (the refusals in request order, the one that answers)
+        let cases = [
+            (vec![], None),
+            (vec![Forbids("a"), Forbids("b")], Some("a")),
+            (vec![Forbids("a"), Hides("b")], Some("b")),
+            (vec![Hides("a"), Forbids("b"), Hides("c")], Some("a")),
+        ];
+        for (refusals, expected) in cases {
+            assert_eq!(
+                apply_hiding_rules(refusals.clone()),
+                expected,
+                "{refusals:?}"
             );
         }
     }

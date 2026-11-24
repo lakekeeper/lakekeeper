@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use iceberg::{NamespaceIdent, TableIdent};
-use iceberg_ext::catalog::rest::{ErrorModel, RenameTableRequest};
+use iceberg_ext::catalog::rest::{
+    CommitTableRequest, CommitTransactionRequest, ErrorModel, RenameTableRequest,
+};
 use lakekeeper::{
     WarehouseId,
     api::{
@@ -492,4 +494,63 @@ async fn a_rename_answers_for_a_missing_or_hidden_source_first(pool: PgPool) {
             "{source}"
         );
     }
+}
+
+/// Commits the tables `names` of `ns` in one transaction.
+async fn commit_tables(f: &Fixture, names: &[&str]) -> ErrorModel {
+    CatalogServer::commit_transaction(
+        Some(Prefix(f.prefix())),
+        CommitTransactionRequest {
+            table_changes: names
+                .iter()
+                .map(|name| CommitTableRequest {
+                    identifier: Some(tabular("ns", name)),
+                    requirements: vec![],
+                    updates: vec![],
+                })
+                .collect(),
+        },
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
+/// A commit answers for the first of its tables, in request order, that is missing or hidden,
+/// and before a table the caller may see but not commit to.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_commit_answers_for_its_first_missing_or_hidden_table(pool: PgPool) {
+    let f = fixture(pool).await;
+    f.ctx.v1_state.authz.block_action("table:Commit");
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    for names in [
+        ["t", "hidden_t"],
+        ["hidden_t", "t"],
+        ["hidden_t", "missing_t"],
+        ["missing_t", "hidden_t"],
+    ] {
+        assert_eq!(
+            answer(&commit_tables(&f, &names).await),
+            tabular_not_found("NoSuchTableException"),
+            "{names:?}"
+        );
+    }
+    assert_eq!(listener.settled_counts(0, 4).await, (0, 4));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![
+            AuthorizationFailureReason::CannotSeeResource,
+            AuthorizationFailureReason::CannotSeeResource,
+            AuthorizationFailureReason::CannotSeeResource,
+            AuthorizationFailureReason::ResourceNotFound,
+        ]
+    );
 }

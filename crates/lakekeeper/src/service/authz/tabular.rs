@@ -11,22 +11,29 @@ use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::{
-        AuthZGenericTableInfo, AuthZTableInfo, AuthZViewInfo, GenericTableIdentOrId, NamespaceId,
-        NamespaceWithParent, ResolvedWarehouse, TableIdentOrId, ViewIdentOrId,
+        AuthZGenericTableInfo, AuthZTableInfo, AuthZViewInfo, GenericTableIdentOrId,
+        GenericTabularInfo, NamespaceId, NamespaceWithParent, ResolvedWarehouse, TableIdentOrId,
+        TableInfo, TabularId, TabularIdentOrId, TabularIdentOwned, UnexpectedTabularInResponse,
+        ViewIdentOrId, ViewInfo,
         authz::{
             ActionOnGenericTable, ActionOnTable, ActionOnView, AuthZCannotSeeGenericTable,
-            AuthZCannotSeeTable, AuthZCannotSeeView, AuthZGenericTableActionForbidden,
-            AuthZTableActionForbidden, AuthZViewActionForbidden, AuthorizationDecision, Authorizer,
-            CatalogGenericTableAction, CatalogTableAction, CatalogViewAction, GenericTableAction,
-            IsAllowedActionError, RequireGenericTableActionError, RequireTableActionError,
-            RequireViewActionError, TableAction, ViewAction,
+            AuthZCannotSeeTable, AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError,
+            AuthZGenericTableActionForbidden, AuthZTableActionForbidden, AuthZViewActionForbidden,
+            AuthorizationCountMismatch, AuthorizationDecision, Authorizer,
+            BackendUnavailableOrCountMismatch, CatalogGenericTableAction, CatalogTableAction,
+            CatalogViewAction, GenericTableAction, IsAllowedActionError,
+            RequireGenericTableActionError, RequireTableActionError, RequireViewActionError,
+            TableAction, ViewAction,
             access_check::{
                 AccessCheckFacts, ActingPrincipal, AuthorizerDecisions, are_allowed_actions,
             },
-            hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
+            hiding_rules::{
+                ObjectAccessOutcome, Refusal, apply_hiding_rules, conclude_require, require_asks,
+            },
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, MissingObject, TabularDecisionScope,
+            AwaitingAuthorization, FoundOrMissing, MissingObject, NamedTabular,
+            ObjectBatchDecisionScope, TabularDecisionScope,
         },
     },
 };
@@ -415,6 +422,258 @@ where
     Ok(decisions)
 }
 
+/// Requires, for each tabular `batch` names, that the caller can see it and may perform the
+/// action of its kind: `table_action`, `view_action` or `generic_table_action`. One call of
+/// the authorizer per kind. The first missing or hidden tabular in request order answers,
+/// before any forbidden one.
+pub(super) async fn require_actions_on_named_tabulars<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+    table_action: &A::TableAction,
+    view_action: &A::ViewAction,
+    generic_table_action: &A::GenericTableAction,
+) -> Result<ObjectBatchDecisionScope, AuthZError> {
+    let batch = open_batch(batch)?;
+    let mut refusals = Vec::new();
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    let mut generic_tables = Vec::new();
+    for (position, named) in batch.named_tabulars().iter().enumerate() {
+        match named {
+            NamedTabular::Table(FoundOrMissing::Found(table)) => {
+                tables.push(NamedAsk::new(position, table, table_action.clone()));
+            }
+            NamedTabular::View(FoundOrMissing::Found(view)) => {
+                views.push(NamedAsk::new(position, view, view_action.clone()));
+            }
+            NamedTabular::GenericTable(FoundOrMissing::Found(generic_table)) => {
+                let action = generic_table_action.clone();
+                generic_tables.push(NamedAsk::new(position, generic_table, action));
+            }
+            NamedTabular::Table(FoundOrMissing::Missing(_))
+            | NamedTabular::View(FoundOrMissing::Missing(_))
+            | NamedTabular::GenericTable(FoundOrMissing::Missing(_)) => {
+                let refusal = missing_refusal(named);
+                refusals.extend(refusal.map(|refusal| (position, Refusal::Hides(refusal))));
+            }
+        }
+    }
+    let (tables, views, generic_tables) = tokio::try_join!(
+        decide_named_tabulars::<TableKind, A, TableInfo>(authorizer, metadata, &batch, tables),
+        decide_named_tabulars::<ViewKind, A, ViewInfo>(authorizer, metadata, &batch, views),
+        decide_named_tabulars::<GenericTableKind, A, GenericTabularInfo>(
+            authorizer,
+            metadata,
+            &batch,
+            generic_tables,
+        ),
+    )?;
+    refusals.extend(tables.into_iter().chain(views).chain(generic_tables));
+    answer_in_request_order(batch, refusals)
+}
+
+/// Requires, for each table of a commit that `batch` names, `actions[i]` on the table at
+/// position `i`, marked for the table it commits to, and that the caller can see it: one call
+/// of the authorizer. The first missing or hidden table in request order answers, before any
+/// forbidden one.
+pub(super) async fn require_commits_on_named_tables<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+    actions: &[CatalogTableAction],
+) -> Result<ObjectBatchDecisionScope, AuthZError> {
+    let batch = open_batch(batch)?;
+    let named = batch.named_tabulars();
+    if named.len() != actions.len() {
+        let mismatch = AuthorizationCountMismatch::new(named.len(), actions.len(), "table");
+        return Err(BackendUnavailableOrCountMismatch::from(mismatch).into());
+    }
+    let mut refusals = Vec::new();
+    let mut tables = Vec::with_capacity(actions.len());
+    for ((position, named), action) in named.iter().enumerate().zip(actions) {
+        match named {
+            NamedTabular::Table(FoundOrMissing::Found(table)) => {
+                let action = action.clone().on_table(table.tabular()).into();
+                tables.push(NamedAsk::new(position, table, action));
+            }
+            NamedTabular::Table(FoundOrMissing::Missing(missing)) => {
+                let refusal = AuthZCannotSeeTable::new_missing(missing.clone());
+                refusals.push((position, Refusal::Hides(refusal.into())));
+            }
+            NamedTabular::View(_) | NamedTabular::GenericTable(_) => {
+                let unexpected = UnexpectedTabularInResponse::new()
+                    .append_detail("A commit names only tables".to_string());
+                return Err(RequireTableActionError::from(unexpected).into());
+            }
+        }
+    }
+    let tables =
+        decide_named_tabulars::<TableKind, A, TableInfo>(authorizer, metadata, &batch, tables)
+            .await?;
+    refusals.extend(tables);
+    answer_in_request_order(batch, refusals)
+}
+
+/// The batch, for a round whose earlier decision covers every tabular of its warehouse, such
+/// as a permission on all its tasks: the first missing tabular in request order answers "not
+/// found".
+pub(super) fn require_found_named_tabulars(
+    batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+) -> Result<ObjectBatchDecisionScope, AuthZError> {
+    let batch = open_batch(batch)?;
+    match batch.named_tabulars().iter().find_map(missing_refusal) {
+        Some(refusal) => Err(refusal),
+        None => Ok(batch),
+    }
+}
+
+/// "Not found" for `named` if it is missing.
+fn missing_refusal(named: &NamedTabular) -> Option<AuthZError> {
+    match named {
+        NamedTabular::Table(FoundOrMissing::Missing(missing)) => {
+            Some(AuthZCannotSeeTable::new_missing(missing.clone()).into())
+        }
+        NamedTabular::View(FoundOrMissing::Missing(missing)) => {
+            Some(AuthZCannotSeeView::new_missing(missing.clone()).into())
+        }
+        NamedTabular::GenericTable(FoundOrMissing::Missing(missing)) => {
+            Some(AuthZCannotSeeGenericTable::new_missing(missing.clone()).into())
+        }
+        NamedTabular::Table(FoundOrMissing::Found(_))
+        | NamedTabular::View(FoundOrMissing::Found(_))
+        | NamedTabular::GenericTable(FoundOrMissing::Found(_)) => None,
+    }
+}
+
+/// The batch, or "not found" for its first tabular if its warehouse is missing.
+fn open_batch(
+    batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+) -> Result<ObjectBatchDecisionScope, AuthZError> {
+    let missing = match batch.open_for_decision() {
+        FoundOrMissing::Found(batch) => return Ok(batch),
+        FoundOrMissing::Missing(missing) => missing,
+    };
+    let warehouse_id = missing.warehouse_id();
+    let parent = missing.missing_parent();
+    let Some(first) = missing.into_requested().into_iter().next() else {
+        return Err(AuthZCannotUseWarehouseId::new_not_found(warehouse_id).into());
+    };
+    Err(match first {
+        TabularIdentOrId::Id(TabularId::Table(id)) => {
+            AuthZCannotSeeTable::new_missing(MissingObject::new(warehouse_id, id.into(), parent))
+                .into()
+        }
+        TabularIdentOrId::Ident(TabularIdentOwned::Table(ident)) => {
+            let missing = MissingObject::new(warehouse_id, ident.into(), parent);
+            AuthZCannotSeeTable::new_missing(missing).into()
+        }
+        TabularIdentOrId::Id(TabularId::View(id)) => {
+            AuthZCannotSeeView::new_missing(MissingObject::new(warehouse_id, id.into(), parent))
+                .into()
+        }
+        TabularIdentOrId::Ident(TabularIdentOwned::View(ident)) => {
+            let missing = MissingObject::new(warehouse_id, ident.into(), parent);
+            AuthZCannotSeeView::new_missing(missing).into()
+        }
+        TabularIdentOrId::Id(TabularId::GenericTable(id)) => {
+            let missing = MissingObject::new(warehouse_id, id.into(), parent);
+            AuthZCannotSeeGenericTable::new_missing(missing).into()
+        }
+        TabularIdentOrId::Ident(TabularIdentOwned::GenericTable(ident)) => {
+            let missing = MissingObject::new(warehouse_id, ident.into(), parent);
+            AuthZCannotSeeGenericTable::new_missing(missing).into()
+        }
+    })
+}
+
+/// A found tabular of a batch that a decision asks about: its position in the request, its
+/// scope, and the action asked on it.
+struct NamedAsk<'b, T, I, Action> {
+    position: usize,
+    tabular: &'b TabularDecisionScope<T, I>,
+    action: Action,
+}
+
+impl<'b, T, I, Action> NamedAsk<'b, T, I, Action> {
+    fn new(position: usize, tabular: &'b TabularDecisionScope<T, I>, action: Action) -> Self {
+        Self {
+            position,
+            tabular,
+            action,
+        }
+    }
+}
+
+/// The refusals of `tabulars`, found tabulars of kind `K` of `batch`. "Can see", then the
+/// action, is asked on each, in one call of the authorizer.
+async fn decide_named_tabulars<K, A, I>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: &ObjectBatchDecisionScope,
+    tabulars: Vec<NamedAsk<'_, I, K::Requested, K::Action>>,
+) -> Result<Vec<(usize, Refusal<AuthZError>)>, IsAllowedActionError>
+where
+    K: TabularKind<A, I, RequireError: Into<AuthZError>>,
+    A: Authorizer,
+    I: Sync,
+{
+    let checks = tabulars
+        .iter()
+        .flat_map(|ask| {
+            [K::can_see(), ask.action.clone()].map(|action| {
+                let namespace = &ask.tabular.namespace().namespace;
+                let principal = ActingPrincipal::caller();
+                (namespace, ask.tabular.tabular(), action, principal)
+            })
+        })
+        .collect();
+    let decisions = are_allowed_tabular_actions::<K, A, I>(
+        authorizer,
+        metadata,
+        batch.warehouse(),
+        batch.namespaces(),
+        checks,
+    )
+    .await?;
+    let warehouse_id = batch.warehouse().warehouse_id;
+    let refusals = tabulars
+        .into_iter()
+        .zip(decisions.as_chunks::<2>().0)
+        .filter_map(|(ask, [can_see, allowed])| {
+            let decided = [
+                (K::can_see(), can_see.allowed),
+                (ask.action, allowed.allowed),
+            ];
+            let requested = ask.tabular.requested().clone();
+            let refusal = match conclude_require(decided, K::reads_grants) {
+                ObjectAccessOutcome::Allowed => return None,
+                ObjectAccessOutcome::Hidden => {
+                    Refusal::Hides(K::hidden(warehouse_id, requested, false).into())
+                }
+                ObjectAccessOutcome::Forbidden(action) => {
+                    Refusal::Forbids(K::forbidden(warehouse_id, requested, &action).into())
+                }
+            };
+            Some((ask.position, refusal))
+        })
+        .collect();
+    Ok(refusals)
+}
+
+/// The batch, or the refusal that answers for it: the first missing or hidden tabular in
+/// request order, before any forbidden one.
+fn answer_in_request_order(
+    batch: ObjectBatchDecisionScope,
+    mut refusals: Vec<(usize, Refusal<AuthZError>)>,
+) -> Result<ObjectBatchDecisionScope, AuthZError> {
+    refusals.sort_unstable_by_key(|(position, _)| *position);
+    match apply_hiding_rules(refusals.into_iter().map(|(_, refusal)| refusal)) {
+        Some(refusal) => Err(refusal),
+        None => Ok(batch),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, str::FromStr as _, sync::Arc};
@@ -694,5 +953,226 @@ mod tests {
                 ResourceNotFound
             )
         );
+    }
+
+    /// A batch of `named` in `warehouse_id`, with the namespaces of the tabulars found.
+    fn batch_of(
+        warehouse_id: WarehouseId,
+        named: Vec<NamedTabular>,
+    ) -> AwaitingAuthorization<ObjectBatchDecisionScope> {
+        let namespaces = named
+            .iter()
+            .filter_map(|named| match named {
+                NamedTabular::Table(FoundOrMissing::Found(table)) => Some(table.namespace()),
+                NamedTabular::View(FoundOrMissing::Found(view)) => Some(view.namespace()),
+                NamedTabular::GenericTable(FoundOrMissing::Found(generic_table)) => {
+                    Some(generic_table.namespace())
+                }
+                NamedTabular::Table(FoundOrMissing::Missing(_))
+                | NamedTabular::View(FoundOrMissing::Missing(_))
+                | NamedTabular::GenericTable(FoundOrMissing::Missing(_)) => None,
+            })
+            .map(|namespace| (namespace.namespace_id(), namespace.namespace.clone()))
+            .collect();
+        let warehouse = Arc::new(ResolvedWarehouse::new_with_id(warehouse_id));
+        ObjectBatchDecisionScope::new(warehouse, namespaces, named).into()
+    }
+
+    /// The first missing or hidden tabular in request order answers for a batch, before a
+    /// forbidden one, whatever its kind.
+    #[tokio::test]
+    async fn test_the_first_missing_or_hidden_tabular_answers_for_a_batch() {
+        let warehouse_id = WarehouseId::new_random();
+        let table_id = TableId::new_random();
+        let view_id = ViewId::new_random();
+        let generic_table_id = GenericTableId::new_random();
+        let table = || {
+            let table = scope_of(warehouse_id, table_id, TableIdentOrId::from(table_id));
+            NamedTabular::Table(FoundOrMissing::Found(table))
+        };
+        let hidden_view = || {
+            let view = scope_of(warehouse_id, view_id, ViewIdentOrId::from(view_id));
+            NamedTabular::View(FoundOrMissing::Found(view))
+        };
+        let missing_generic_table = || {
+            let requested = GenericTableIdentOrId::from(generic_table_id);
+            let missing = MissingObject::new(warehouse_id, requested, None);
+            NamedTabular::GenericTable(FoundOrMissing::Missing(missing))
+        };
+        let forbidden = (403, "TableActionForbidden", ActionForbidden);
+        let view_hidden = (404, "NoSuchViewException", CannotSeeResource);
+        let generic_table_missing = (404, "NoSuchGenericTableException", ResourceNotFound);
+
+        // (the tabulars in request order, the answer)
+        let cases = [
+            (
+                vec![table(), hidden_view(), missing_generic_table()],
+                view_hidden.clone(),
+            ),
+            (
+                vec![table(), missing_generic_table(), hidden_view()],
+                generic_table_missing,
+            ),
+            (vec![hidden_view(), table()], view_hidden),
+            (vec![table()], forbidden),
+        ];
+        for (i, (named, (code, typ, reason))) in cases.into_iter().enumerate() {
+            let authz = HidingAuthorizer::new();
+            authz.hide(&format!("view:{warehouse_id}/{view_id}"));
+            authz.block_action("table:Undrop");
+            let error = authz
+                .require_tabular_actions(
+                    &caller(),
+                    batch_of(warehouse_id, named),
+                    CatalogTableAction::Undrop,
+                    CatalogViewAction::Undrop,
+                    CatalogGenericTableAction::Undrop,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(answer(error), (code, typ.to_string(), reason), "case {i}");
+        }
+
+        let allowed = HidingAuthorizer::new()
+            .require_tabular_actions(
+                &caller(),
+                batch_of(warehouse_id, vec![table(), hidden_view()]),
+                CatalogTableAction::Undrop,
+                CatalogViewAction::Undrop,
+                CatalogGenericTableAction::Undrop,
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.named_tabulars().len(), 2);
+    }
+
+    /// A batch whose warehouse is missing answers "not found" for its first tabular; the
+    /// record names the warehouse.
+    #[tokio::test]
+    async fn test_a_batch_in_a_missing_warehouse_answers_for_its_first_tabular() {
+        let warehouse_id = WarehouseId::new_random();
+        let requested = vec![
+            TabularIdentOrId::from(ViewId::new_random()),
+            TabularIdentOrId::from(TableId::new_random()),
+        ];
+        let batch = AwaitingAuthorization::<ObjectBatchDecisionScope>::missing_parent(
+            EntityType::Warehouse,
+            warehouse_id,
+            requested,
+        );
+
+        let error = HidingAuthorizer::new()
+            .require_tabular_actions(
+                &caller(),
+                batch,
+                CatalogTableAction::Undrop,
+                CatalogViewAction::Undrop,
+                CatalogGenericTableAction::Undrop,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.failure_entity_type(), Some(EntityType::Warehouse));
+        assert_eq!(
+            answer(error),
+            (404, "NoSuchViewException".to_string(), ResourceNotFound)
+        );
+    }
+
+    /// A batch that an earlier decision on the warehouse covers answers only for its first
+    /// missing tabular.
+    #[test]
+    fn test_a_covered_batch_answers_only_for_a_missing_tabular() {
+        let warehouse_id = WarehouseId::new_random();
+        let table_id = TableId::new_random();
+        let table = || {
+            let table = scope_of(warehouse_id, table_id, TableIdentOrId::from(table_id));
+            NamedTabular::Table(FoundOrMissing::Found(table))
+        };
+        let missing_view = {
+            let missing = MissingObject::new(warehouse_id, ViewId::new_random().into(), None);
+            NamedTabular::View(FoundOrMissing::Missing(missing))
+        };
+        let authz = HidingAuthorizer::new();
+        authz.hide(&format!("table:{warehouse_id}/{table_id}"));
+
+        let error = authz
+            .require_tabulars_found(batch_of(warehouse_id, vec![table(), missing_view]))
+            .unwrap_err();
+        assert_eq!(
+            answer(error),
+            (404, "NoSuchViewException".to_string(), ResourceNotFound)
+        );
+
+        let covered = authz
+            .require_tabulars_found(batch_of(warehouse_id, vec![table()]))
+            .unwrap();
+        assert_eq!(covered.named_tabulars().len(), 1);
+    }
+
+    /// A commit asks each table its own action, in one call.
+    #[tokio::test]
+    async fn test_a_commit_asks_each_table_its_own_action() {
+        let warehouse_id = WarehouseId::new_random();
+        let (first, second) = (TableId::new_random(), TableId::new_random());
+        let named = || {
+            [first, second]
+                .map(|id| {
+                    let table = scope_of(warehouse_id, id, TableIdentOrId::from(id));
+                    NamedTabular::Table(FoundOrMissing::Found(table))
+                })
+                .to_vec()
+        };
+        let authz = HidingAuthorizer::new();
+        authz.block_action("table:Undrop");
+
+        let error = authz
+            .require_table_commits(
+                &caller(),
+                batch_of(warehouse_id, named()),
+                &[CatalogTableAction::Rename, CatalogTableAction::Undrop],
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            answer(error),
+            (403, "TableActionForbidden".to_string(), ActionForbidden)
+        );
+        let check = |id: TableId, action: &str| {
+            let object = format!("table:{warehouse_id}/{id}");
+            (object, action.to_string())
+        };
+        let asked = authz
+            .tabular_checks()
+            .into_iter()
+            .map(|call| {
+                call.into_iter()
+                    .map(|check| (check.object, check.action))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            asked,
+            vec![vec![
+                check(first, "GetMetadata"),
+                check(first, "Rename"),
+                check(second, "GetMetadata"),
+                check(second, "Undrop"),
+            ]]
+        );
+
+        let short = authz
+            .require_table_commits(
+                &caller(),
+                batch_of(warehouse_id, named()),
+                &[CatalogTableAction::Rename],
+            )
+            .await
+            .unwrap_err();
+        let expected = AuthZError::from(BackendUnavailableOrCountMismatch::from(
+            AuthorizationCountMismatch::new(2, 1, "table"),
+        ));
+        assert_eq!(answer(short), answer(expected));
     }
 }

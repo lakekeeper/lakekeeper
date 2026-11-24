@@ -511,12 +511,18 @@ async fn undrop(
     warehouse_id: WarehouseId,
     target: TabularId,
 ) -> lakekeeper::api::Result<()> {
+    undrop_all(ctx, warehouse_id, vec![target]).await
+}
+
+async fn undrop_all(
+    ctx: &HidingCtx,
+    warehouse_id: WarehouseId,
+    targets: Vec<TabularId>,
+) -> lakekeeper::api::Result<()> {
     ApiServer::undrop_tabulars(
         warehouse_id,
         random_request_metadata(),
-        UndropTabularsRequest {
-            targets: vec![target],
-        },
+        UndropTabularsRequest { targets },
         ctx.clone(),
     )
     .await
@@ -1004,6 +1010,111 @@ async fn a_hidden_tabular_is_not_found_on_task_endpoints_and_undrop(pool: PgPool
         scheduled_tasks(&ctx, warehouse_id, &EXPIRATION_QUEUE_NAME).await,
         vec![task_id]
     );
+}
+
+/// Controlling several tasks answers for the first task in request order whose table the caller
+/// cannot see, before a task the caller may see but not control.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_hidden_task_answers_before_a_forbidden_one(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        warehouse_id,
+        task_id: forbidden_task,
+        ..
+    } = soft_deleted_table_with_task(pool).await;
+    // A second soft-deleted table, which the caller cannot see.
+    let prefix = warehouse_id.to_string();
+    let hidden_table = create_table(ctx.clone(), prefix.clone(), "ns", "hidden", false)
+        .await
+        .unwrap();
+    lakekeeper_integration_tests::drop_table(ctx.clone(), &prefix, "ns", "hidden", None, false)
+        .await
+        .unwrap();
+    let hidden_task = scheduled_tasks(&ctx, warehouse_id, &EXPIRATION_QUEUE_NAME)
+        .await
+        .into_iter()
+        .find(|task_id| *task_id != forbidden_task)
+        .unwrap();
+    authz.block_action("warehouse:ControlAllTasks");
+    authz.block_action("table:ControlTasks");
+    let hidden_table_id = hidden_table.metadata.uuid();
+    authz.hide(&format!("table:{warehouse_id}/{hidden_table_id}"));
+
+    for tasks in [
+        vec![forbidden_task, hidden_task],
+        vec![hidden_task, forbidden_task],
+    ] {
+        let error = cancel_tasks(&ctx, warehouse_id, tasks.clone())
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (error.code, error.r#type.as_str()),
+            (http::StatusCode::NOT_FOUND.as_u16(), "NoSuchTableException"),
+            "{tasks:?}"
+        );
+    }
+}
+
+/// Undropping several tabulars answers "not found" for the first tabular of the request that
+/// is missing or hidden, before any refusal of a tabular the caller may see: the answer for a
+/// hidden view does not depend on the other tabulars.
+#[lakekeeper_storage_postgres::db_test]
+async fn undrop_answers_for_the_first_missing_or_hidden_tabular(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        warehouse_id,
+        table_id,
+        ..
+    } = soft_deleted_table_with_task(pool).await;
+    let prefix = warehouse_id.to_string();
+    let view_id = ViewId::from(
+        create_view(ctx.clone(), &prefix, "ns", "vw", None)
+            .await
+            .unwrap()
+            .metadata
+            .uuid(),
+    );
+    CatalogServer::drop_view(
+        ViewParameters {
+            prefix: Some(Prefix(prefix.clone())),
+            view: TableIdent::new(NamespaceIdent::new("ns".to_string()), "vw".to_string()),
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    authz.block_action("table:Undrop");
+    authz.hide(&format!("view:{warehouse_id}/{view_id}"));
+    let visible_table = TabularId::Table(table_id);
+    let hidden_view = TabularId::View(view_id);
+    let missing_view = TabularId::View(ViewId::from(Uuid::now_v7()));
+    let missing_table = TabularId::Table(TableId::from(Uuid::now_v7()));
+
+    for (targets, expected) in [
+        (vec![visible_table, hidden_view], "NoSuchViewException"),
+        (vec![hidden_view, missing_table], "NoSuchViewException"),
+        (vec![missing_view, missing_table], "NoSuchViewException"),
+        (vec![missing_table, hidden_view], "NoSuchTableException"),
+        (vec![missing_table, missing_view], "NoSuchTableException"),
+    ] {
+        let error = undrop_all(&ctx, warehouse_id, targets.clone())
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (error.code, error.r#type.as_str()),
+            (http::StatusCode::NOT_FOUND.as_u16(), expected),
+            "{targets:?}"
+        );
+    }
 }
 
 /// Undropping a view or a generic table answers "not found" to a caller who cannot see it,

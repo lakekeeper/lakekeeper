@@ -2,7 +2,7 @@
 //! views of its `referenced-by` list in chain order, then the target, each with its
 //! namespace. A load without `referenced-by` has no views.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use itertools::Itertools as _;
 
@@ -19,7 +19,7 @@ use crate::{
         GetTabularInfoError, NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceWithParent,
         SecretStore, State, TableIdent, TabularIdentBorrowed, TabularListFlags,
         UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo, authz::Authorizer,
-        build_namespace_hierarchy, events::context::EntityType,
+        events::context::EntityType,
     },
 };
 
@@ -139,35 +139,19 @@ impl LoadChain {
         parents: CurrentParents,
         tabulars: &HashMap<TableIdent, ViewOrTableInfo>,
     ) -> Result<Self, UnexpectedTabularInResponse> {
-        let CurrentParents {
-            warehouse,
-            namespaces,
-            outdated,
-        } = parents;
-        let warehouse_id = warehouse.warehouse_id;
-        let loaded_names: HashSet<&NamespaceIdent> = namespaces
-            .values()
-            .map(NamespaceWithParent::namespace_ident)
-            .collect();
+        let warehouse_id = parents.warehouse.warehouse_id;
         // An entry with its namespace, or the entry as missing, with its missing namespace.
         let entry = |ident: &TableIdent| {
             let missing = |parent| MissingObject::new(warehouse_id, ident.clone(), parent);
             let Some(info) = tabulars.get(ident) else {
-                let namespace_loaded = loaded_names.contains(ident.namespace());
+                let namespace_loaded = parents.has_namespace_named(ident.namespace());
                 return Err(missing(
                     (!namespace_loaded).then_some(EntityType::Namespace),
                 ));
             };
-            let namespace_id = info.namespace_id();
-            namespaces
-                .get(&namespace_id)
-                .filter(|_| !outdated.contains(&namespace_id))
-                .map(|namespace| {
-                    (
-                        info.clone(),
-                        build_namespace_hierarchy(namespace, &namespaces),
-                    )
-                })
+            parents
+                .hierarchy_of(info.namespace_id())
+                .map(|namespace| (info.clone(), namespace))
                 .ok_or_else(|| missing(Some(EntityType::Namespace)))
         };
 
@@ -195,8 +179,8 @@ impl LoadChain {
             Err(missing) => LoadChainEnd::MissingTarget(missing),
         });
         Ok(Self {
-            warehouse,
-            namespaces,
+            warehouse: parents.warehouse,
+            namespaces: parents.namespaces,
             views,
             end,
             requested_target,
@@ -267,7 +251,10 @@ pub async fn resolve_load_chain<A: Authorizer + Clone, C: CatalogStore, S: Secre
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::Arc,
+    };
 
     use iceberg::NamespaceIdent;
 

@@ -33,9 +33,6 @@ use crate::{
     },
 };
 
-pub(super) const CAN_SEE_PERMISSION: CatalogGenericTableAction =
-    CatalogGenericTableAction::GetMetadata;
-
 pub trait GenericTableAction
 where
     Self: std::fmt::Display

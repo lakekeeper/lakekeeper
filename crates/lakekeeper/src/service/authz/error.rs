@@ -23,8 +23,8 @@ use crate::{
             AuthZCannotUseWarehouseId, AuthZTableActionForbidden, AuthZUserActionForbidden,
             AuthZWarehouseActionForbidden, RequireGenericTableActionError,
             RequireNamespaceActionError, RequireProjectActionError, RequireRoleActionError,
-            RequireServerActionError, RequireTableActionError, RequireTabularActionsError,
-            RequireTagActionError, RequireViewActionError, RequireWarehouseActionError,
+            RequireServerActionError, RequireTableActionError, RequireTagActionError,
+            RequireViewActionError, RequireWarehouseActionError,
         },
         error_chain_fmt,
         events::{
@@ -472,45 +472,6 @@ impl From<AuthZTableActionForbidden> for AuthZError {
         RequireTableActionError::AuthZTableActionForbidden(err).into()
     }
 }
-impl From<RequireTabularActionsError> for AuthZError {
-    fn from(err: RequireTabularActionsError) -> Self {
-        match err {
-            RequireTabularActionsError::AuthorizationBackendUnavailable(e) => {
-                RequireWarehouseActionError::AuthorizationBackendUnavailable(e).into()
-            }
-            RequireTabularActionsError::AuthZCannotSeeTable(e) => {
-                RequireTableActionError::from(e).into()
-            }
-            RequireTabularActionsError::AuthZCannotSeeView(e) => {
-                RequireViewActionError::from(e).into()
-            }
-            RequireTabularActionsError::AuthZCannotSeeGenericTable(e) => {
-                RequireGenericTableActionError::from(e).into()
-            }
-            RequireTabularActionsError::AuthZViewActionForbidden(e) => {
-                RequireViewActionError::from(e).into()
-            }
-            RequireTabularActionsError::AuthZTableActionForbidden(e) => {
-                RequireTableActionError::from(e).into()
-            }
-            RequireTabularActionsError::AuthorizationCountMismatch(e) => {
-                RequireWarehouseActionError::AuthorizationCountMismatch(e).into()
-            }
-            RequireTabularActionsError::AuthorizationInternalError(e) => {
-                RequireWarehouseActionError::AuthorizationInternalError(e).into()
-            }
-            RequireTabularActionsError::CannotInspectPermissions(e) => {
-                RequireWarehouseActionError::CannotInspectPermissions(e).into()
-            }
-            RequireTabularActionsError::AuthorizerValidationFailed(e) => {
-                RequireTableActionError::AuthorizerValidationFailed(e).into()
-            }
-            RequireTabularActionsError::AuthZGenericTableActionForbidden(e) => {
-                RequireGenericTableActionError::from(e).into()
-            }
-        }
-    }
-}
 impl From<AuthZCannotSeeNamespace> for AuthZError {
     fn from(err: AuthZCannotSeeNamespace) -> Self {
         Self::RequireNamespaceActionError(err.into())
@@ -619,9 +580,6 @@ mod tests {
             AuthZError::from(AuthzBackendErrorOrBadRequest::from(internal_error())),
             AuthZError::from(IsAllowedActionError::from(internal_error())),
             AuthZError::from(RequireWarehouseActionError::from(
-                IsAllowedActionError::from(internal_error()),
-            )),
-            AuthZError::from(RequireTabularActionsError::from(
                 IsAllowedActionError::from(internal_error()),
             )),
         ];
