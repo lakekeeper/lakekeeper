@@ -457,9 +457,10 @@ fn build_vocabulary(resource_type: ResourceType) -> Vec<PrivilegeDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::super::{AuthZGrantOps, GrantOp, InvalidGrantPrivilege},
+        super::super::{AuthZGrantOps, GrantOp, InvalidGrantPrivilege, RequestedGrantTarget},
         *,
     };
+    use crate::service::requested_objects::WarehouseDecisionScope;
 
     fn privilege_names(resource_type: ResourceType) -> Vec<String> {
         AllowAllAuthorizer::default()
@@ -574,13 +575,15 @@ mod tests {
     async fn grant_authority_is_allowed_for_every_privilege() {
         let authorizer = AllowAllAuthorizer::default();
         let warehouse = ResolvedWarehouse::new_random();
-        let target = GrantTarget::Warehouse(&warehouse);
+        let target = RequestedGrantTarget::Warehouse(
+            WarehouseDecisionScope::new(std::sync::Arc::new(warehouse)).into(),
+        );
         let bob = UserOrRole::User(UserId::new_unchecked("oidc", "bob"));
         let decisions = authorizer
             .are_allowed_grants(
                 &RequestMetadata::new_unauthenticated(),
                 None,
-                &target,
+                target,
                 &[
                     GrantAuthorityCheck::entry("get_metadata", Some(&bob), GrantOp::Grant),
                     GrantAuthorityCheck::grantable("not_a_privilege"),

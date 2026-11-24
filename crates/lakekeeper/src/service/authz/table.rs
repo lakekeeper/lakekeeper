@@ -34,8 +34,8 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject,
-            ObjectBatchDecisionScope, TableDecisionScope, resolve_table_by_id,
+            AwaitingAuthorization, LoadChain, MissingObject, ObjectBatchDecisionScope,
+            TableDecisionScope, resolve_table_by_id,
         },
         secrets::SecretStore,
         storage::StoragePermissions,
@@ -722,10 +722,9 @@ where
 {
     let table =
         resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, table_flags).await?;
-    match table.open_for_decision() {
-        FoundOrMissing::Found(scope) => Ok(scope.into_parts()),
-        FoundOrMissing::Missing(missing) => Err(AuthZCannotSeeTable::new_missing(missing).into()),
-    }
+    Ok(table
+        .open_or(AuthZCannotSeeTable::new_missing)?
+        .into_parts())
 }
 
 /// Represents an action to be performed on a table with authorization context.

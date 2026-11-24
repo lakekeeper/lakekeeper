@@ -3343,7 +3343,7 @@ pub mod tests {
             .are_allowed_grants(
                 &md,
                 None,
-                &GrantTarget::Server,
+                RequestedGrantTarget::Server,
                 &[
                     GrantAuthorityCheck::grantable("admin"),
                     GrantAuthorityCheck::entry("select", Some(&alice), GrantOp::Revoke),

@@ -22,9 +22,7 @@ use crate::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
-        requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, MissingObject, NamespaceDecisionScope,
-        },
+        requested_objects::{AwaitingAuthorization, MissingObject, NamespaceDecisionScope},
     },
 };
 
@@ -359,12 +357,7 @@ pub trait AuthzNamespaceOps: Authorizer {
         namespace: AwaitingAuthorization<NamespaceDecisionScope>,
         actions: &[A],
     ) -> Result<NamespaceDecisionScope, RequireNamespaceActionError> {
-        let scope = match namespace.open_for_decision() {
-            FoundOrMissing::Found(scope) => scope,
-            FoundOrMissing::Missing(missing) => {
-                return Err(AuthZCannotSeeNamespace::new_missing(missing).into());
-            }
-        };
+        let scope = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
         let actions: Vec<Self::NamespaceAction> = actions.iter().cloned().map(Into::into).collect();
         let asked = require_asks(&CAN_SEE_PERMISSION.into(), &actions);
         let namespace = &scope.namespace().namespace;

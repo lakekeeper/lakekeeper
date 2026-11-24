@@ -28,8 +28,8 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject,
-            ObjectBatchDecisionScope, ViewDecisionScope, resolve_view_by_id,
+            AwaitingAuthorization, LoadChain, MissingObject, ObjectBatchDecisionScope,
+            ViewDecisionScope, resolve_view_by_id,
         },
         secrets::SecretStore,
     },
@@ -397,8 +397,5 @@ where
 {
     let view =
         resolve_view_by_id(state, CachePolicy::Use, warehouse_id, view_id, view_flags).await?;
-    match view.open_for_decision() {
-        FoundOrMissing::Found(scope) => Ok(scope.into_parts()),
-        FoundOrMissing::Missing(missing) => Err(AuthZCannotSeeView::new_missing(missing).into()),
-    }
+    Ok(view.open_or(AuthZCannotSeeView::new_missing)?.into_parts())
 }

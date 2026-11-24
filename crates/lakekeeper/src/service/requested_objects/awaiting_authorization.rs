@@ -137,6 +137,17 @@ impl<S: DecisionScope> AwaitingAuthorization<S> {
     pub(in crate::service) fn open_for_decision(self) -> FoundOrMissing<S> {
         self.found_or_missing
     }
+
+    /// Opens it for a decision, or gives `answer` of the missing object.
+    pub(in crate::service) fn open_or<E>(
+        self,
+        answer: impl FnOnce(MissingObject<S::Requested>) -> E,
+    ) -> Result<S, E> {
+        match self.found_or_missing {
+            FoundOrMissing::Found(scope) => Ok(scope),
+            FoundOrMissing::Missing(missing) => Err(answer(missing)),
+        }
+    }
 }
 
 impl<S: DecisionScope> From<S> for AwaitingAuthorization<S> {

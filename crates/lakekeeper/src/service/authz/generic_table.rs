@@ -29,8 +29,8 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, GenericTableDecisionScope, LoadChain,
-            MissingObject, ObjectBatchDecisionScope, resolve_generic_table_by_id,
+            AwaitingAuthorization, GenericTableDecisionScope, LoadChain, MissingObject,
+            ObjectBatchDecisionScope, resolve_generic_table_by_id,
         },
         storage::StoragePermissions,
     },
@@ -411,10 +411,7 @@ where
         table_flags,
     )
     .await?;
-    match generic_table.open_for_decision() {
-        FoundOrMissing::Found(scope) => Ok(scope.into_parts()),
-        FoundOrMissing::Missing(missing) => {
-            Err(AuthZCannotSeeGenericTable::new_missing(missing).into())
-        }
-    }
+    Ok(generic_table
+        .open_or(AuthZCannotSeeGenericTable::new_missing)?
+        .into_parts())
 }

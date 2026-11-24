@@ -19,7 +19,7 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, ListedWarehousesDecisionScope, MissingObject,
+            AwaitingAuthorization, ListedWarehousesDecisionScope, MissingObject,
             WarehouseDecisionScope,
         },
     },
@@ -291,12 +291,8 @@ pub trait AuthzWarehouseOps: Authorizer {
         warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
         actions: &[A],
     ) -> Result<WarehouseDecisionScope, RequireWarehouseActionError> {
-        let scope = match warehouse.open_for_decision() {
-            FoundOrMissing::Found(scope) => scope,
-            FoundOrMissing::Missing(missing) => {
-                return Err(AuthZCannotUseWarehouseId::new_missing(&missing).into());
-            }
-        };
+        let scope =
+            warehouse.open_or(|missing| AuthZCannotUseWarehouseId::new_missing(&missing))?;
         let actions: Vec<Self::WarehouseAction> = actions.iter().cloned().map(Into::into).collect();
         let asked = require_asks(&CAN_SEE_PERMISSION.into(), &actions);
         let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = asked
