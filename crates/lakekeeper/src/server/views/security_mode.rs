@@ -5,7 +5,7 @@
 //! names. Inside the commit transaction, the switches must be the ones that were decided.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     sync::Arc,
 };
 
@@ -151,17 +151,11 @@ async fn is_allowed<A: Authorizer>(
     target: SwitchTarget<'_>,
     user: Option<&UserOrRole>,
 ) -> Result<bool, ChangeSecurityModeError> {
-    let parent_namespaces: HashMap<_, _> = target
-        .namespace
-        .parents
-        .iter()
-        .map(|ns| (ns.namespace_id(), ns.clone()))
-        .collect();
-    let [allowed] = authorizer
-        .are_allowed_view_actions_arr(
+    let decisions = authorizer
+        .are_allowed_view_actions_vec(
             request_metadata,
             target.warehouse,
-            &parent_namespaces,
+            &target.namespace.parents_by_id(),
             &[(
                 &target.namespace.namespace,
                 ActionOnView {
@@ -175,7 +169,10 @@ async fn is_allowed<A: Authorizer>(
         )
         .await
         .map_err(RequireViewActionError::from)?
-        .into_inner();
+        .into_allowed();
+    let [allowed] = decisions[..] else {
+        unreachable!("a batch of one action has one decision");
+    };
     Ok(allowed)
 }
 

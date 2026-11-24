@@ -81,16 +81,16 @@ use crate::{
         ArcResolvedWarehouse, AuthZTableInfo, CONCURRENT_UPDATE_ERROR_TYPE, CachePolicy,
         CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTableOps,
         CatalogTabularOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
-        NamedEntity, NamespaceHierarchy, ResolvedWarehouse, State, TableCommit, TableCreation,
-        TableId, TableIdentOrId, TableInfo, TabularId, TabularIdentBorrowed, TabularInfo,
-        TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
+        NamedEntity, ResolvedWarehouse, State, TableCommit, TableCreation, TableId, TableIdentOrId,
+        TableInfo, TabularId, TabularIdentBorrowed, TabularInfo, TabularListFlags, TabularNotFound,
+        Transaction, WarehouseStatus,
         authz::{
             ActionOnTableOrView, AuthZCannotSeeTable, AuthZCannotSeeView, AuthZError,
             AuthZTableActionForbidden, AuthZTableOps, AuthorizationCountMismatch, Authorizer,
             AuthzNamespaceOps, AuthzWarehouseOps, BackendUnavailableOrCountMismatch,
             CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction, GrantResource,
             RequireNamespaceActionError, RequireTableActionError, emit_bootstrap_grants_async,
-            refresh_warehouse_and_namespace_if_needed, write_bootstrap_grants,
+            write_bootstrap_grants,
         },
         build_namespace_hierarchy,
         contract_verification::{ContractVerification, ContractVerificationOutcome},
@@ -99,7 +99,10 @@ use crate::{
             context::{ResolvedNamespace, ResolvedTable, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
-        requested_objects::{resolve_namespace_by_name, resolve_warehouse_by_id},
+        requested_objects::{
+            TableDecisionScope, WarehouseDecisionScope, resolve_found_tabular_in_warehouse,
+            resolve_namespace_by_name, resolve_table_by_name, resolve_warehouse_by_id,
+        },
         require_namespace_for_tabular,
         secrets::SecretStore,
         storage::StoragePermissions,
@@ -459,6 +462,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .require_namespace_action(event_ctx.request_metadata(), namespace.into(), action)
             .await;
         let (event_ctx, namespace) = event_ctx.emit_authz(authz_result)?;
+        let warehouse_scope = namespace.to_warehouse_scope();
         let (_, namespace) = namespace.into_parts();
 
         let table_location = parse_location(table_metadata.location(), StatusCode::BAD_REQUEST)?;
@@ -491,17 +495,15 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await?;
 
         let previous_table_to_drop = if request.overwrite {
-            authorize_register_overwrite::<C, A>(
-                &authorizer,
+            authorize_register_overwrite(
+                &state.v1_state,
                 event_ctx.request_metadata_arc(),
                 event_ctx.dispatcher().clone(),
                 RegisterOverwriteTarget::builder()
-                    .warehouse(&warehouse)
-                    .namespace(&namespace)
+                    .warehouse(&warehouse_scope)
                     .table_ident(&table_ident)
                     .registered_metadata(&table_metadata)
                     .build(),
-                state.v1_state.catalog.clone(),
             )
             .await?
         } else {
@@ -853,7 +855,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let idempotency_key = request_metadata.idempotency_key().copied();
         let event_ctx = APIEventContext::for_table(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             table.clone(),
             CatalogTableAction::Drop {
@@ -878,18 +880,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
 
         // ------------------- AUTHZ + BUSINESS LOGIC -------------------
+        let authz_result = require_table_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            warehouse_id,
+            table,
+            event_ctx.action().clone(),
+        )
+        .await;
         let authorizer = state.v1_state.authz;
-
-        let authz_result = authorizer
-            .load_and_authorize_table_operation::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity(),
-                TabularListFlags::active(),
-                event_ctx.action().clone(),
-                state.v1_state.catalog.clone(),
-            )
-            .await;
-        let (event_ctx, (warehouse, _ns, table_info)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, table_scope) = event_ctx.emit_authz(authz_result)?;
+        let (warehouse, _ns, table_info) = table_scope.into_parts();
         if force && warehouse.tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
@@ -1026,25 +1027,22 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         validate_table_or_view_ident(&table)?;
 
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = APIEventContext::for_table(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             table.clone(),
             CatalogTableAction::GetMetadata,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_table_operation::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity(),
-                TabularListFlags::active(),
-                event_ctx.action().clone(),
-                state.v1_state.catalog.clone(),
-            )
-            .await;
+        let authz_result = require_table_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            warehouse_id,
+            &table,
+            event_ctx.action().clone(),
+        )
+        .await;
         let _ = event_ctx.emit_authz(authz_result)?;
 
         Ok(())
@@ -1157,11 +1155,33 @@ async fn ensure_registered_uuid_is_free<C: CatalogStore>(
     .into())
 }
 
+/// Requires `action` on the active table `table`.
+async fn require_table_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    request_metadata: &RequestMetadata,
+    warehouse_id: WarehouseId,
+    table: &TableIdent,
+    action: CatalogTableAction,
+) -> std::result::Result<TableDecisionScope, AuthZError> {
+    let table = resolve_table_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        table,
+        TabularListFlags::active(),
+    )
+    .await?;
+    Ok(state
+        .authz
+        .require_table_action(request_metadata, table, action)
+        .await?)
+}
+
 /// Where a register with `overwrite` puts the table.
 #[derive(typed_builder::TypedBuilder)]
 struct RegisterOverwriteTarget<'a> {
-    warehouse: &'a ResolvedWarehouse,
-    namespace: &'a NamespaceHierarchy,
+    /// The warehouse the register was allowed in.
+    warehouse: &'a WarehouseDecisionScope,
     table_ident: &'a TableIdent,
     /// Metadata file being registered.
     registered_metadata: &'a TableMetadata,
@@ -1175,37 +1195,37 @@ struct RegisterOverwriteTarget<'a> {
 /// `ModifySoftDeletion`. Registering a metadata file of the same table keeps the table id; its
 /// drop is recorded with `force: false` and needs no `ModifySoftDeletion`. The caller deletes
 /// the row with `force = false`, so protection still holds.
-async fn authorize_register_overwrite<C: CatalogStore, A: Authorizer>(
-    authorizer: &A,
+async fn authorize_register_overwrite<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: ArcRequestMetadata,
     dispatcher: EventDispatcher,
     target: RegisterOverwriteTarget<'_>,
-    catalog_state: C::State,
 ) -> Result<Option<TableInfo>> {
     let RegisterOverwriteTarget {
         warehouse,
-        namespace,
         table_ident,
         registered_metadata,
     } = target;
+    let warehouse_id = warehouse.warehouse().warehouse_id;
     let previous_table_info = C::get_table_info(
-        warehouse.warehouse_id,
+        warehouse_id,
         table_ident.clone(),
         TabularListFlags::active_and_staged(),
-        catalog_state.clone(),
+        state.catalog.clone(),
     )
     .await;
     let Ok(Some(previous_table)) = previous_table_info else {
         return Ok(None);
     };
     let same_table = previous_table.table_id() == TableId::from(registered_metadata.uuid());
-    let skips_window =
-        warehouse.tabular_delete_profile.is_soft() && !previous_table.is_staged() && !same_table;
+    let skips_window = warehouse.warehouse().tabular_delete_profile.is_soft()
+        && !previous_table.is_staged()
+        && !same_table;
 
     let mut event_ctx = APIEventContext::for_table(
         request_metadata,
         dispatcher,
-        warehouse.warehouse_id,
+        warehouse_id,
         table_ident.clone(),
         CatalogTableAction::Drop {
             force: skips_window,
@@ -1216,43 +1236,35 @@ async fn authorize_register_overwrite<C: CatalogStore, A: Authorizer>(
         InvokingOperation::RegisterTableOverwrite.as_wire(),
     ));
     let authz_result = async {
-        let user_provided = event_ctx.user_provided_entity().table.clone();
-        let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-            warehouse,
-            namespace.clone(),
-            &previous_table,
-            AuthZCannotSeeTable::new_not_found(warehouse.warehouse_id, user_provided.clone()),
-            authorizer,
-            catalog_state,
-        )
-        .await?;
-        let previous_table = authorizer
+        let requested = event_ctx.user_provided_entity().table.clone();
+        let previous_table =
+            resolve_found_tabular_in_warehouse(state, warehouse, requested, previous_table).await?;
+        let previous_table = state
+            .authz
             .require_table_action(
                 event_ctx.request_metadata(),
-                &warehouse,
-                &namespace,
-                user_provided,
-                Ok::<_, RequireTableActionError>(Some(previous_table)),
+                previous_table,
                 event_ctx.action().clone(),
             )
             .await?;
+        let (_, _, previous_table) = previous_table.into_parts();
         Ok::<_, AuthZError>(previous_table)
     }
     .await;
     let (event_ctx, previous_table) = event_ctx.emit_authz(authz_result)?;
     if skips_window {
         authorize_soft_deletion_skip(
-            authorizer,
+            &state.authz,
             event_ctx.request_metadata_arc(),
             event_ctx.dispatcher().clone(),
-            warehouse,
+            warehouse.warehouse(),
         )
         .await?;
     }
 
     tracing::debug!(
         "Register Table: Dropping existing table '{table_ident}' of warehouse '{}' for overwrite operation",
-        warehouse.name
+        warehouse.warehouse().name
     );
     Ok(Some(previous_table))
 }

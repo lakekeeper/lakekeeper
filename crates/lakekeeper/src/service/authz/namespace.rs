@@ -23,7 +23,7 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, MissingObjectLevel, NamespaceDecisionScope,
+            AwaitingAuthorization, FoundOrMissing, MissingObject, NamespaceDecisionScope,
         },
     },
 };
@@ -96,6 +96,17 @@ impl AuthZCannotSeeNamespace {
         namespace: impl Into<NamespaceIdentOrId>,
     ) -> Self {
         Self::new(warehouse_id, namespace, true, vec![])
+    }
+
+    /// "Not found" for a namespace that is missing, or whose warehouse is missing. The
+    /// record names the missing warehouse.
+    #[must_use]
+    pub fn new_missing(missing: MissingObject<NamespaceIdentOrId>) -> Self {
+        let failure_entity_type = missing.missing_parent();
+        Self {
+            failure_entity_type,
+            ..Self::new_not_found(missing.warehouse_id(), missing.into_requested())
+        }
     }
 
     #[must_use]
@@ -345,18 +356,7 @@ pub trait AuthzNamespaceOps: Authorizer {
         let scope = match namespace.open_for_decision() {
             FoundOrMissing::Found(scope) => scope,
             FoundOrMissing::Missing(missing) => {
-                let level = missing.level();
-                let refusal = AuthZCannotSeeNamespace::new_not_found(
-                    missing.warehouse_id(),
-                    missing.into_requested(),
-                );
-                return Err(match level {
-                    MissingObjectLevel::Namespace => refusal,
-                    MissingObjectLevel::Warehouse => {
-                        refusal.with_failure_entity_type(level.entity_type())
-                    }
-                }
-                .into());
+                return Err(AuthZCannotSeeNamespace::new_missing(missing).into());
             }
         };
         let actions: Vec<Self::NamespaceAction> = actions.iter().cloned().map(Into::into).collect();
@@ -548,21 +548,26 @@ mod tests {
         }
 
         // A missing warehouse answers like a missing namespace; the record names the warehouse.
-        let missing_levels = [
-            (MissingObjectLevel::Namespace, None),
-            (MissingObjectLevel::Warehouse, Some(EntityType::Warehouse)),
+        let missing = [
+            (
+                AwaitingAuthorization::missing(warehouse_id, namespace_id.into()),
+                None,
+            ),
+            (
+                AwaitingAuthorization::missing_parent(
+                    EntityType::Warehouse,
+                    warehouse_id,
+                    namespace_id.into(),
+                ),
+                Some(EntityType::Warehouse),
+            ),
         ];
-        for (level, failure_entity_type) in missing_levels {
-            let missing = AwaitingAuthorization::missing(level, warehouse_id, namespace_id.into());
+        for (missing, failure_entity_type) in missing {
             let error = HidingAuthorizer::new()
                 .require_namespace_action(&caller(), missing, CatalogNamespaceAction::ListTables)
                 .await
                 .unwrap_err();
-            assert_eq!(
-                error.failure_entity_type(),
-                failure_entity_type,
-                "{level:?}"
-            );
+            assert_eq!(error.failure_entity_type(), failure_entity_type);
             assert_eq!(
                 answer(error),
                 (
@@ -570,7 +575,7 @@ mod tests {
                     "NoSuchNamespaceException".to_string(),
                     ResourceNotFound
                 ),
-                "{level:?}"
+                "{failure_entity_type:?}"
             );
         }
     }

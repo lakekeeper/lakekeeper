@@ -4,43 +4,26 @@
 use super::DecisionScope;
 use crate::{WarehouseId, service::events::context::EntityType};
 
-/// The level of a request's objects that is missing. When several levels are missing, the
-/// top one counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MissingObjectLevel {
-    Warehouse,
-    Namespace,
-}
-
-impl MissingObjectLevel {
-    /// The type of the missing entity, as the audit log names it.
-    #[must_use]
-    pub fn entity_type(self) -> EntityType {
-        match self {
-            Self::Warehouse => EntityType::Warehouse,
-            Self::Namespace => EntityType::Namespace,
-        }
-    }
-}
-
-/// An object a request named that is missing, or whose warehouse is missing, and how the
-/// request named it.
+/// An object a request named that is missing, or whose warehouse or namespace is missing,
+/// and how the request named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingObject<R> {
-    level: MissingObjectLevel,
     warehouse_id: WarehouseId,
     requested: R,
+    missing_parent: Option<EntityType>,
 }
 
 impl<R> MissingObject<R> {
     #[must_use]
-    pub fn level(&self) -> MissingObjectLevel {
-        self.level
-    }
-
-    #[must_use]
     pub fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
+    }
+
+    /// The type of the missing parent: the warehouse, or the namespace of a tabular. `None`
+    /// if the object itself is missing. When several levels are missing, the top one counts.
+    #[must_use]
+    pub fn missing_parent(&self) -> Option<EntityType> {
+        self.missing_parent
     }
 
     /// The object as the request named it. An answer names it the same way, so that it
@@ -70,16 +53,30 @@ pub enum FoundOrMissing<S: DecisionScope> {
 }
 
 impl<S: DecisionScope> AwaitingAuthorization<S> {
-    pub(in crate::service) fn missing(
-        level: MissingObjectLevel,
+    /// The requested object is missing.
+    pub(in crate::service) fn missing(warehouse_id: WarehouseId, requested: S::Requested) -> Self {
+        Self::new_missing(warehouse_id, requested, None)
+    }
+
+    /// The parent of type `parent` of the requested object is missing.
+    pub(in crate::service) fn missing_parent(
+        parent: EntityType,
         warehouse_id: WarehouseId,
         requested: S::Requested,
     ) -> Self {
+        Self::new_missing(warehouse_id, requested, Some(parent))
+    }
+
+    fn new_missing(
+        warehouse_id: WarehouseId,
+        requested: S::Requested,
+        missing_parent: Option<EntityType>,
+    ) -> Self {
         Self {
             found_or_missing: FoundOrMissing::Missing(MissingObject {
-                level,
                 warehouse_id,
                 requested,
+                missing_parent,
             }),
         }
     }

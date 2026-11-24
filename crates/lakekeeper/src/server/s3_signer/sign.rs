@@ -21,18 +21,18 @@ use crate::{
     request_metadata::RequestMetadata,
     server::require_warehouse_id,
     service::{
-        AuthZTableInfo, CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps,
-        GenericTabularInfo, GetTabularInfoByLocationError, ResolvedWarehouse, State, TableInfo,
+        AuthZTableInfo, CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId,
+        GenericTabularInfo, GetTabularInfoByLocationError, State, TableIdentOrId, TableInfo,
         TabularListFlags, ViewOrTableInfo, WarehouseStatus,
         authz::{
-            AuthZCannotSeeGenericTable, AuthZCannotSeeTableLocation, AuthZError,
-            AuthZGenericTableOps, AuthZTableOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
-            CatalogGenericTableAction, CatalogTableAction, CatalogWarehouseAction,
-            RequireGenericTableActionError, RequireTableActionError,
-            refresh_warehouse_and_namespace_if_needed,
+            AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
+            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
+            CatalogWarehouseAction, RequireTableActionError,
         },
         events::{APIEventContext, context::authz_to_error_no_audit},
-        requested_objects::resolve_warehouse_by_id,
+        requested_objects::{
+            WarehouseDecisionScope, resolve_found_tabular_in_warehouse, resolve_warehouse_by_id,
+        },
         secrets::SecretStore,
         storage::{S3Credential, S3Profile, StorageProfile, ValidationError},
     },
@@ -177,13 +177,13 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     warehouse_event_ctx.action().clone(),
                 )
                 .await?;
-            Ok::<_, AuthZError>(warehouse.into_warehouse())
+            Ok::<_, AuthZError>(warehouse)
         }
         .await
         // Too noisy otherwise
         .map_err(authz_to_error_no_audit)?;
 
-        let StorageProfile::S3(s3_profile) = &warehouse.storage_profile else {
+        let StorageProfile::S3(s3_profile) = &warehouse.warehouse().storage_profile else {
             return Err(IcebergErrorResponse::from(ErrorModel::bad_request(
                 "Remote signing is only supported for S3 storage",
                 "UnsupportedStorageType",
@@ -280,18 +280,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 };
                 let event_ctx = APIEventContext::for_generic_table(
                     request_metadata,
-                    state.v1_state.events,
+                    state.v1_state.events.clone(),
                     warehouse_id,
                     gt_info.tabular_ident.clone(),
                     action,
                 );
-                let authz_result = authorize_generic_table_action_for_sign::<C, _>(
+                let authz_result = authorize_generic_table_action_for_sign(
+                    &state.v1_state,
                     &warehouse,
                     gt_info,
                     event_ctx.request_metadata(),
                     event_ctx.action().clone(),
-                    &authorizer,
-                    state.v1_state.catalog.clone(),
                 )
                 .await;
                 let (_event_ctx, gt_info) = event_ctx.emit_authz(authz_result)?;
@@ -304,19 +303,18 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 };
                 let event_ctx = APIEventContext::for_table_location(
                     request_metadata,
-                    state.v1_state.events,
+                    state.v1_state.events.clone(),
                     warehouse_id,
                     Arc::new(first_location.clone()),
                     action,
                 );
-                let authz_result = authorize_table_action_for_sign::<C, _>(
+                let authz_result = authorize_table_action_for_sign(
+                    &state.v1_state,
                     &warehouse,
                     table_info,
                     event_ctx.user_provided_entity().table_location.clone(),
                     event_ctx.request_metadata(),
                     event_ctx.action().clone(),
-                    &authorizer,
-                    state.v1_state.catalog.clone(),
                 )
                 .await;
                 let (_event_ctx, table_info) = event_ctx.emit_authz(authz_result)?;
@@ -335,6 +333,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         };
 
         let storage_profile = warehouse
+            .warehouse()
             .storage_profile
             .clone()
             .try_into_s3()
@@ -344,25 +343,26 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         validate_uri(&parsed_url, &location).map_err(extend_err)?;
 
         // If all is good, we need the storage secret
-        let storage_secret = if let Some(storage_secret_id) = warehouse.storage_secret_id {
-            Some(
-                state
-                    .v1_state
-                    .secrets
-                    .require_storage_secret_by_id(storage_secret_id)
-                    .await?
-                    .secret,
-            )
-        } else {
-            None
-        }
-        .map(|secret| {
-            secret
-                .try_to_s3()
-                .map_err(|e| extend_err(IcebergErrorResponse::from(e)))
-                .cloned()
-        })
-        .transpose()?;
+        let storage_secret =
+            if let Some(storage_secret_id) = warehouse.warehouse().storage_secret_id {
+                Some(
+                    state
+                        .v1_state
+                        .secrets
+                        .require_storage_secret_by_id(storage_secret_id)
+                        .await?
+                        .secret,
+                )
+            } else {
+                None
+            }
+            .map(|secret| {
+                secret
+                    .try_to_s3()
+                    .map_err(|e| extend_err(IcebergErrorResponse::from(e)))
+                    .cloned()
+            })
+            .transpose()?;
 
         sign(
             &storage_profile,
@@ -742,98 +742,47 @@ async fn resolve_signable_by_location<C: CatalogStore, A: Authorizer + Clone, S:
     .map(|opt| opt.and_then(SignableTabular::from_view_or_table))
 }
 
-async fn authorize_table_action_for_sign<C: CatalogStore, A: Authorizer + Clone>(
-    warehouse: &ResolvedWarehouse,
+async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
     table_info: Result<Option<TableInfo>, RequireTableActionError>,
     table_location: Arc<S3Location>,
     request_metadata: &RequestMetadata,
     action: CatalogTableAction,
-    authorizer: &A,
-    catalog_state: C::State,
 ) -> Result<TableInfo, AuthZError> {
-    let warehouse_id = warehouse.warehouse_id;
-    let table_info = table_info?;
-
-    let Some(table_info) = table_info else {
+    let Some(table_info) = table_info? else {
+        let warehouse_id = warehouse.warehouse().warehouse_id;
         return Err(
             AuthZCannotSeeTableLocation::new_not_found(warehouse_id, table_location).into(),
         );
     };
 
-    // First check - fail fast if requested table is not allowed.
     // We also need to check later if the path matches the table location.
-    let namespace_hierarchy = C::get_namespace(
-        warehouse_id,
-        table_info.table_ident().namespace.clone(),
-        catalog_state.clone(),
-    )
-    .await;
-    let namespace_hierarchy = authorizer.require_namespace_presence(
-        warehouse_id,
-        table_info.table_ident().namespace.clone(),
-        namespace_hierarchy,
-    )?;
-    let (warehouse, namespace_hierarchy) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        warehouse,
-        namespace_hierarchy,
-        &table_info,
-        AuthZCannotSeeTableLocation::new_not_found(warehouse_id, table_location),
-        authorizer,
-        catalog_state,
-    )
-    .await?;
-    let table_info = authorizer
-        .require_table_action(
-            request_metadata,
-            &warehouse,
-            &namespace_hierarchy,
-            table_info.table_ident().clone(),
-            Ok::<_, RequireTableActionError>(Some(table_info)),
-            action,
-        )
+    let requested = TableIdentOrId::from(table_info.table_ident().clone());
+    let table = resolve_found_tabular_in_warehouse(state, warehouse, requested, table_info).await?;
+    let table = state
+        .authz
+        .require_table_action(request_metadata, table, action)
         .await?;
-
+    let (_, _, table_info) = table.into_parts();
     Ok(table_info)
 }
 
-async fn authorize_generic_table_action_for_sign<C: CatalogStore, A: Authorizer + Clone>(
-    warehouse: &ResolvedWarehouse,
+async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
     gt_info: GenericTabularInfo,
     request_metadata: &RequestMetadata,
     action: CatalogGenericTableAction,
-    authorizer: &A,
-    catalog_state: C::State,
 ) -> Result<GenericTabularInfo, AuthZError> {
-    let warehouse_id = warehouse.warehouse_id;
-    let namespace = gt_info.tabular_ident.namespace.clone();
-    let ident = gt_info.tabular_ident.clone();
-
-    // Fail fast if the namespace is not visible.
-    let namespace_hierarchy =
-        C::get_namespace(warehouse_id, namespace.clone(), catalog_state.clone()).await;
-    let namespace_hierarchy =
-        authorizer.require_namespace_presence(warehouse_id, namespace, namespace_hierarchy)?;
-    let (warehouse, namespace_hierarchy) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        warehouse,
-        namespace_hierarchy,
-        &gt_info,
-        AuthZCannotSeeGenericTable::new_not_found(warehouse_id, ident.clone()),
-        authorizer,
-        catalog_state,
-    )
-    .await?;
-
-    let gt_info = authorizer
-        .require_generic_table_action(
-            request_metadata,
-            &warehouse,
-            &namespace_hierarchy,
-            ident,
-            Ok::<_, RequireGenericTableActionError>(Some(gt_info)),
-            action,
-        )
+    let requested = GenericTableIdentOrId::from(gt_info.tabular_ident.clone());
+    let generic_table =
+        resolve_found_tabular_in_warehouse(state, warehouse, requested, gt_info).await?;
+    let generic_table = state
+        .authz
+        .require_generic_table_action(request_metadata, generic_table, action)
         .await?;
-
+    let (_, _, gt_info) = generic_table.into_parts();
     Ok(gt_info)
 }
 

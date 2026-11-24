@@ -26,16 +26,17 @@ use crate::{
             AuthZCannotSeeView, AuthZError, AuthZGenericTableOps as _, AuthZProjectOps,
             AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden, Authorizer,
             AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction,
-            CatalogViewAction, CatalogWarehouseAction, RequireGenericTableActionError,
-            RequireNamespaceActionError, RequireTableActionError, RequireViewActionError,
-            RequireWarehouseActionError, fetch_warehouse_namespace_generic_table_by_id,
-            fetch_warehouse_namespace_table_by_id, fetch_warehouse_namespace_view_by_id,
+            CatalogViewAction, CatalogWarehouseAction, RequireNamespaceActionError,
+            RequireTableActionError, RequireWarehouseActionError,
         },
         events::{
             APIEventContext,
             context::{GetTaskDetailsAction, HandlerContextKey, Unresolved, UserProvidedTask},
         },
-        requested_objects::resolve_warehouse_by_id,
+        requested_objects::{
+            resolve_generic_table_by_id, resolve_table_by_id, resolve_view_by_id,
+            resolve_warehouse_by_id,
+        },
         require_namespace_for_tabular,
         tasks::{
             CancelTasksFilter, ResolvedTaskEntity, TaskDetailsScope, TaskEntity, TaskFilter,
@@ -1337,9 +1338,8 @@ async fn check_get_task_details_authorization<
         .map_err(|_| NoWarehouseTaskError { stack: Vec::new() })?;
 
     if !authz_get_all_warehouse {
-        authorize_get_task_details::<A, C>(
-            catalog_state,
-            authorizer,
+        authorize_get_task_details(
+            state,
             event_ctx.request_metadata(),
             &warehouse,
             &task_details,
@@ -1350,89 +1350,58 @@ async fn check_get_task_details_authorization<
     Ok(task_details.into())
 }
 
-#[allow(clippy::too_many_lines)]
-async fn authorize_get_task_details<A: Authorizer, C: CatalogStore>(
-    catalog_state: C::State,
-    authorizer: &A,
+async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse: &ResolvedWarehouse,
     details: &GetTaskDetailsResponse,
 ) -> Result<(), AuthZError> {
     let warehouse_id = warehouse.warehouse_id;
-
-    if let Some(sub_entity) = &details.task.entity {
-        match sub_entity {
-            WarehouseTaskEntityId::Table { table_id } => {
-                let (warehouse, namespace, table_info) =
-                    fetch_warehouse_namespace_table_by_id::<C, _>(
-                        authorizer,
-                        warehouse_id,
-                        *table_id,
-                        TabularListFlags::all(),
-                        catalog_state,
-                    )
-                    .await?;
-                authorizer
-                    .require_table_action(
-                        request_metadata,
-                        &warehouse,
-                        &namespace,
-                        *table_id,
-                        Ok::<_, RequireTableActionError>(Some(table_info)),
-                        GET_TASK_PERMISSION_TABLE,
-                    )
-                    .await?;
-            }
-            WarehouseTaskEntityId::View { view_id } => {
-                let (warehouse, namespace, view_info) =
-                    fetch_warehouse_namespace_view_by_id::<C, _>(
-                        authorizer,
-                        warehouse_id,
-                        *view_id,
-                        TabularListFlags::all(),
-                        catalog_state,
-                    )
-                    .await?;
-                authorizer
-                    .require_view_action(
-                        request_metadata,
-                        &warehouse,
-                        &namespace,
-                        *view_id,
-                        Ok::<_, RequireViewActionError>(Some(view_info)),
-                        GET_TASK_PERMISSION_VIEW,
-                    )
-                    .await?;
-            }
-            WarehouseTaskEntityId::GenericTable { generic_table_id } => {
-                let (warehouse, namespace, gt_info) =
-                    fetch_warehouse_namespace_generic_table_by_id::<C, _>(
-                        authorizer,
-                        warehouse_id,
-                        *generic_table_id,
-                        TabularListFlags::all(),
-                        catalog_state,
-                    )
-                    .await?;
-                authorizer
-                    .require_generic_table_action(
-                        request_metadata,
-                        &warehouse,
-                        &namespace,
-                        *generic_table_id,
-                        Ok::<_, RequireGenericTableActionError>(Some(gt_info)),
-                        GET_TASK_PERMISSION_GENERIC_TABLE,
-                    )
-                    .await?;
-            }
-        }
-    } else {
+    let Some(sub_entity) = &details.task.entity else {
         // Warehouse permission already checked before calling this function
         return Err(AuthZWarehouseActionForbidden::new(
-            warehouse.warehouse_id,
+            warehouse_id,
             &CAN_GET_ALL_TASKS_DETAILS_WAREHOUSE_PERMISSION,
         )
         .into());
+    };
+    let flags = TabularListFlags::all();
+    match sub_entity {
+        WarehouseTaskEntityId::Table { table_id } => {
+            let table =
+                resolve_table_by_id(state, CachePolicy::Use, warehouse_id, *table_id, flags)
+                    .await?;
+            state
+                .authz
+                .require_table_action(request_metadata, table, GET_TASK_PERMISSION_TABLE)
+                .await?;
+        }
+        WarehouseTaskEntityId::View { view_id } => {
+            let view =
+                resolve_view_by_id(state, CachePolicy::Use, warehouse_id, *view_id, flags).await?;
+            state
+                .authz
+                .require_view_action(request_metadata, view, GET_TASK_PERMISSION_VIEW)
+                .await?;
+        }
+        WarehouseTaskEntityId::GenericTable { generic_table_id } => {
+            let generic_table = resolve_generic_table_by_id(
+                state,
+                CachePolicy::Use,
+                warehouse_id,
+                *generic_table_id,
+                flags,
+            )
+            .await?;
+            state
+                .authz
+                .require_generic_table_action(
+                    request_metadata,
+                    generic_table,
+                    GET_TASK_PERMISSION_GENERIC_TABLE,
+                )
+                .await?;
+        }
     }
     Ok(())
 }

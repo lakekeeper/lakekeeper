@@ -14,8 +14,8 @@ use crate::{
     },
     service::{
         AuthZViewInfo as _, CatalogIdempotencyOps, CatalogStore, CatalogTabularOps, NamedEntity,
-        Result, SecretStore, State, TabularId, TabularListFlags, Transaction,
-        authz::{AuthZViewOps, Authorizer, CatalogViewAction},
+        Result, SecretStore, State, TabularId, Transaction,
+        authz::{Authorizer, CatalogViewAction},
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedView},
         tasks::{
@@ -46,7 +46,7 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     let idempotency_key = request_metadata.idempotency_key().copied();
     let event_ctx = APIEventContext::for_view(
         Arc::new(request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         view.clone(),
         CatalogViewAction::Drop {
@@ -71,18 +71,17 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     }
 
     // ------------------- AUTHZ + BUSINESS LOGIC -------------------
+    let authz_context = super::require_view_by_name(
+        &state.v1_state,
+        event_ctx.request_metadata(),
+        warehouse_id,
+        view,
+        event_ctx.action().clone(),
+    )
+    .await;
     let authorizer = state.v1_state.authz;
-
-    let authz_context = authorizer
-        .load_and_authorize_view_operation::<C>(
-            event_ctx.request_metadata(),
-            event_ctx.user_provided_entity(),
-            TabularListFlags::active(),
-            event_ctx.action().clone(),
-            state.v1_state.catalog.clone(),
-        )
-        .await;
-    let (event_ctx, (warehouse, _namespace, view_info)) = event_ctx.emit_authz(authz_context)?;
+    let (event_ctx, view_scope) = event_ctx.emit_authz(authz_context)?;
+    let (warehouse, _namespace, view_info) = view_scope.into_parts();
     if force && warehouse.tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             &authorizer,

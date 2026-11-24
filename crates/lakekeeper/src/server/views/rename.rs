@@ -17,18 +17,16 @@ use crate::{
         },
     },
     service::{
-        ArcResolvedWarehouse, AuthZViewInfo as _, CachePolicy, CatalogIdempotencyOps,
-        CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
-        NamespaceHierarchy, Result, SecretStore, State, TabularId, TabularListFlags, Transaction,
-        ViewInfo,
+        ArcResolvedWarehouse, AuthZViewInfo as _, CachePolicy, CatalogIdempotencyOps, CatalogStore,
+        CatalogTabularOps, NamespaceHierarchy, Result, SecretStore, State, TabularId,
+        TabularListFlags, Transaction, ViewInfo,
         authz::{
-            AuthZCannotSeeView, AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps,
-            AuthzWarehouseOps, CatalogNamespaceAction, CatalogViewAction, RequireViewActionError,
-            refresh_warehouse_and_namespace_if_needed,
+            AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            CatalogViewAction,
         },
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedView},
-        requested_objects::resolve_namespace_by_name,
+        requested_objects::{resolve_namespace_by_name, resolve_view_by_name},
     },
 };
 
@@ -167,9 +165,7 @@ async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: Secret
     state: &State<A, C, S>,
 ) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo), AuthZError> {
     let authorizer = &state.authz;
-    let catalog_state = state.catalog.clone();
-    let (warehouse, destination_namespace, source_namespace, source_view_info) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone(),),
+    let (destination_namespace, source) = tokio::join!(
         // The destination is read uncached: it is the one resolution here with no version
         // anchor to detect staleness against, and a stale `ident -> id` entry is not
         // invalidated across replicas, so it would outlive the request, fail every retry,
@@ -181,58 +177,31 @@ async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: Secret
             warehouse_id,
             &destination.namespace
         ),
-        C::get_namespace(warehouse_id, &source.namespace, catalog_state.clone(),),
-        C::get_view_info(
+        resolve_view_by_name(
+            state,
+            CachePolicy::Use,
             warehouse_id,
-            source.clone(),
+            source,
             TabularListFlags::active(),
-            catalog_state.clone(),
-        )
+        ),
     );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let source_namespace = authorizer.require_namespace_presence(
-        warehouse_id,
-        source.namespace.clone(),
-        source_namespace,
-    )?;
-    let source_view_info =
-        authorizer.require_view_presence(warehouse_id, source.clone(), source_view_info)?;
-
-    let (warehouse, source_namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        source_namespace,
-        &source_view_info,
-        AuthZCannotSeeView::new_not_found(warehouse_id, source.clone()),
-        authorizer,
-        catalog_state,
-    )
-    .await?;
-
-    let destination_namespace = destination_namespace?;
-    let (destination_namespace, source_view_info) = tokio::join!(
-        // Check 1)
-        authorizer.require_namespace_action(
+    // The source first: the check on the destination names the source view's properties.
+    let source = authorizer
+        .require_view_action(request_metadata, source?, CatalogViewAction::Rename)
+        .await?;
+    let destination_namespace = authorizer
+        .require_namespace_action(
             request_metadata,
-            destination_namespace,
+            destination_namespace?,
             CatalogNamespaceAction::CreateView {
                 name: Some(destination.name.clone()),
-                properties: Arc::new(source_view_info.properties().clone().into_iter().collect()),
+                properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
             },
-        ),
-        // Check 2)
-        authorizer.require_view_action(
-            request_metadata,
-            &warehouse,
-            &source_namespace,
-            source.clone(),
-            Ok::<_, RequireViewActionError>(Some(source_view_info)),
-            CatalogViewAction::Rename,
         )
-    );
-    let source_view_info = source_view_info?;
-    let destination_namespace = destination_namespace?;
+        .await?;
 
-    let (destination_namespace, source_view_info) = authorize_tabular_move(
+    let source_namespace = source.namespace().clone();
+    let (destination_namespace, source) = authorize_tabular_move(
         authorizer,
         request_metadata,
         TabularRenameEnds {
@@ -240,19 +209,17 @@ async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: Secret
             destination_namespace,
             move_destination,
         },
-        source_view_info,
-        |info, destination| {
+        source,
+        |source, destination| {
             authorizer.require_view_action(
                 request_metadata,
-                &warehouse,
-                &source_namespace,
-                source.clone(),
-                Ok::<_, RequireViewActionError>(Some(info)),
+                source.into(),
                 CatalogViewAction::Move { destination },
             )
         },
     )
     .await?;
 
+    let (warehouse, _, source_view_info) = source.into_parts();
     Ok((warehouse, destination_namespace, source_view_info))
 }

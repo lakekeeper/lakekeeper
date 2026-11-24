@@ -8,24 +8,26 @@ use crate::{
     service::{
         ArcResolvedWarehouse, AuthZViewInfo, CatalogBackendError, GetTabularInfoError,
         InternalParseLocationError, InvalidNamespaceIdentifier, NamespaceHierarchy, NamespaceId,
-        NamespaceWithParent, ResolvedWarehouse, SerializationError, TabularNotFound,
+        NamespaceWithParent, ResolvedWarehouse, SerializationError, State, TabularNotFound,
         UnexpectedTabularInResponse, ViewId, ViewIdentOrId, ViewInfo,
         authz::{
             ActionOnView, AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            AuthzNamespaceOps, AuthzWarehouseOps, BackendUnavailableOrCountMismatch,
-            CannotInspectPermissions, CatalogViewAction, IsAllowedActionError, MustUse, UserOrRole,
-            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
-            refresh_warehouse_and_namespace_if_needed,
+            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogViewAction,
+            IsAllowedActionError, MustUse, UserOrRole,
+            access_check::ActingPrincipal,
+            tabular::{ViewKind, are_allowed_tabular_actions, require_actions_on_tabular},
         },
-        catalog_store::{
-            CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
-            TabularListFlags,
-        },
+        catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource, context::UserProvidedView,
+            AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
+        requested_objects::{
+            AwaitingAuthorization, FoundOrMissing, MissingObject, ViewDecisionScope,
+            resolve_view_by_id,
+        },
+        secrets::SecretStore,
     },
 };
 
@@ -75,6 +77,8 @@ pub struct AuthZCannotSeeView {
     internal_resource_not_found: bool,
     /// Set when the view was accessed via a DEFINER referenced-by chain
     is_delegated_execution: Option<bool>,
+    /// The type of the missing parent, if the view itself was not reached.
+    failure_entity_type: Option<EntityType>,
 }
 impl AuthZCannotSeeView {
     #[must_use]
@@ -88,6 +92,7 @@ impl AuthZCannotSeeView {
             view: view.into(),
             internal_resource_not_found: resource_not_found,
             is_delegated_execution: None,
+            failure_entity_type: None,
         }
     }
 
@@ -106,6 +111,17 @@ impl AuthZCannotSeeView {
         self.is_delegated_execution = Some(is_delegated);
         self
     }
+
+    /// "Not found" for a view that is missing, or whose warehouse or namespace is
+    /// missing. The record names the missing parent.
+    #[must_use]
+    pub fn new_missing(missing: MissingObject<ViewIdentOrId>) -> Self {
+        let failure_entity_type = missing.missing_parent();
+        Self {
+            failure_entity_type,
+            ..Self::new_not_found(missing.warehouse_id(), missing.into_requested())
+        }
+    }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeView {
     fn into_error_model(self) -> ErrorModel {
@@ -114,6 +130,7 @@ impl AuthorizationFailureSource for AuthZCannotSeeView {
             view,
             internal_resource_not_found: _,
             is_delegated_execution,
+            failure_entity_type: _,
         } = self;
         let mut err = TabularNotFound::new(warehouse_id, view);
         if is_delegated_execution == Some(true) {
@@ -121,6 +138,10 @@ impl AuthorizationFailureSource for AuthZCannotSeeView {
                 .append_detail("Access denied during delegated execution via DEFINER view chain");
         }
         err.into()
+    }
+
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        self.failure_entity_type
     }
 
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
@@ -250,207 +271,21 @@ pub trait AuthZViewOps: Authorizer {
         Ok(view)
     }
 
-    async fn require_view_action<T: AuthZViewInfo>(
+    /// Requires `action` on the view, and in the same call whether the caller can see it. A
+    /// refusal names the view as the request named it.
+    async fn require_view_action(
         &self,
         metadata: &RequestMetadata,
-        warehouse: &ResolvedWarehouse,
-        namespace: &NamespaceHierarchy,
-        user_provided_view: impl Into<ViewIdentOrId> + Send,
-        view: Result<Option<T>, impl Into<RequireViewActionError> + Send>,
+        view: AwaitingAuthorization<ViewDecisionScope>,
         action: impl Into<Self::ViewAction> + Send,
-    ) -> Result<T, RequireViewActionError> {
-        let warehouse_id = warehouse.warehouse_id;
-        // OK to return because this goes via the Into method
-        // of RequireViewActionError
-        let user_provided_view = user_provided_view.into();
-        let view = self.require_view_presence(warehouse_id, user_provided_view.clone(), view)?;
-        let view_ident = view.view_ident().clone();
-
-        let cant_see_err =
-            AuthZCannotSeeView::new_forbidden(warehouse_id, user_provided_view.clone()).into();
-        let action = action.into();
-
-        #[cfg(debug_assertions)]
-        {
-            match &user_provided_view {
-                ViewIdentOrId::Id(user_id) => {
-                    debug_assert_eq!(
-                        *user_id,
-                        view.view_id(),
-                        "View ID in request ({user_id}) does not match the resolved view ID ({})",
-                        view.view_id()
-                    );
-                }
-                ViewIdentOrId::Ident(user_ident) => {
-                    debug_assert_eq!(
-                        user_ident,
-                        view.view_ident(),
-                        "View identifier in request ({user_ident}) does not match the resolved view identifier ({})",
-                        view.view_ident()
-                    );
-                }
-            }
-        }
-
-        if action == CAN_SEE_PERMISSION.into() {
-            let is_allowed = self
-                .is_allowed_view_action(metadata, None, warehouse, namespace, &view, action)
-                .await?
-                .into_inner();
-            is_allowed.then_some(view).ok_or(cant_see_err)
-        } else {
-            let parent_namespaces: HashMap<_, _> = namespace
-                .parents
-                .iter()
-                .map(|ns| (ns.namespace_id(), ns.clone()))
-                .collect();
-            let [can_see_view, is_allowed] = self
-                .are_allowed_view_actions_arr(
-                    metadata,
-                    warehouse,
-                    &parent_namespaces,
-                    &[
-                        (
-                            &namespace.namespace,
-                            ActionOnView {
-                                info: &view,
-                                action: CAN_SEE_PERMISSION.clone().into(),
-                                user: None,
-                                is_delegated_execution: false,
-                            },
-                        ),
-                        (
-                            &namespace.namespace,
-                            ActionOnView {
-                                info: &view,
-                                action: action.clone(),
-                                user: None,
-                                is_delegated_execution: false,
-                            },
-                        ),
-                    ],
-                )
-                .await?
-                .into_inner();
-            if can_see_view {
-                is_allowed.then_some(view).ok_or_else(|| {
-                    AuthZViewActionForbidden::new(warehouse_id, view_ident.clone(), &action).into()
-                })
-            } else if is_allowed && action.reads_grants() {
-                // The grant-read action doubles as visibility; see the same arm in
-                // require_warehouse_action.
-                Ok(view)
-            } else {
-                return Err(cant_see_err);
-            }
-        }
-    }
-
-    /// Fetches and authorizes a view operation in one call.
-    ///
-    /// This is a convenience method that combines:
-    /// 1. Parallel fetching of warehouse, namespace, and view
-    /// 2. Validation of warehouse and namespace presence
-    /// 3. Namespace ID consistency check (with TOCTOU protection)
-    /// 4. Authorization of the specified action
-    ///
-    /// # Arguments
-    /// * `request_metadata` - The request metadata containing actor information
-    /// * `warehouse_id` - The warehouse ID
-    /// * `view` - Either a `TableIdent` (name-based) or `ViewId` (UUID-based)
-    /// * `view_flags` - Flags to control which views to include (active, staged, deleted)
-    /// * `action` - The action to authorize (e.g., `CanDrop`, `CanReadData`, etc.)
-    /// * `catalog_state` - The catalog state for database operations
-    ///
-    /// # Returns
-    /// A tuple of `(warehouse, namespace, view)` if all checks pass
-    ///
-    /// # Errors
-    /// Returns `ErrorModel` if:
-    /// - Warehouse, namespace, or view not found
-    /// - Namespace ID mismatch (TOCTOU race condition)
-    /// - User not authorized for the action
-    /// - Database or authorization backend errors
-    async fn load_and_authorize_view_operation<C>(
-        &self,
-        request_metadata: &RequestMetadata,
-        user_provided_view: &UserProvidedView,
-        view_flags: TabularListFlags,
-        action: impl Into<Self::ViewAction> + Send,
-        catalog_state: C::State,
-    ) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo), AuthZError>
-    where
-        C: CatalogStore,
-    {
-        let warehouse_id = user_provided_view.warehouse_id;
-
-        // Determine the fetch strategy based on whether we have a ViewId or ViewIdent
-        let (warehouse, namespace, view_info) = match &user_provided_view.view {
-            ViewIdentOrId::Id(view_id) => {
-                fetch_warehouse_namespace_view_by_id::<C, _>(
-                    self,
-                    warehouse_id,
-                    *view_id,
-                    view_flags,
-                    catalog_state.clone(),
-                )
-                .await?
-            }
-            ViewIdentOrId::Ident(view_ident) => {
-                // For ViewIdent: fetch all three in parallel
-                let (warehouse_result, namespace_result, view_result) = tokio::join!(
-                    C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-                    C::get_namespace(
-                        warehouse_id,
-                        view_ident.namespace.clone(),
-                        catalog_state.clone()
-                    ),
-                    C::get_view_info(
-                        warehouse_id,
-                        view_ident.clone(),
-                        view_flags,
-                        catalog_state.clone()
-                    )
-                );
-
-                // Validate presence
-                let warehouse = self.require_warehouse_presence(warehouse_id, warehouse_result)?;
-                let namespace = self.require_namespace_presence(
-                    warehouse_id,
-                    view_ident.namespace.clone(),
-                    namespace_result,
-                )?;
-                let view_info =
-                    self.require_view_presence(warehouse_id, view_ident.clone(), view_result)?;
-
-                (warehouse, namespace, view_info)
-            }
-        };
-
-        // Validate namespace ID consistency and version (with TOCTOU protection)
-        let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-            &warehouse,
-            namespace,
-            &view_info,
-            AuthZCannotSeeView::new_not_found(warehouse_id, user_provided_view.view.clone()),
+    ) -> Result<ViewDecisionScope, RequireViewActionError> {
+        require_actions_on_tabular::<ViewKind, Self, ViewInfo>(
             self,
-            catalog_state,
+            metadata,
+            view,
+            &[action.into()],
         )
-        .await?;
-
-        // Perform authorization check
-        let view_info = self
-            .require_view_action(
-                request_metadata,
-                &warehouse,
-                &namespace,
-                user_provided_view.view.clone(),
-                Ok::<_, RequireViewActionError>(Some(view_info)),
-                action,
-            )
-            .await?;
-
-        Ok((warehouse, namespace, view_info))
+        .await
     }
 
     async fn is_allowed_view_action(
@@ -462,57 +297,25 @@ pub trait AuthZViewOps: Authorizer {
         view: &impl AuthZViewInfo,
         action: impl Into<Self::ViewAction> + Send,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let parent_namespaces: HashMap<_, _> = namespace
-            .parents
-            .iter()
-            .map(|ns| (ns.namespace_id(), ns.clone()))
-            .collect();
-        let [decision] = self
-            .are_allowed_view_actions_arr(
+        let action = ActionOnView {
+            info: view,
+            action: action.into(),
+            user: for_user,
+            is_delegated_execution: false,
+        };
+        let decisions = self
+            .are_allowed_view_actions_vec(
                 metadata,
                 warehouse,
-                &parent_namespaces,
-                &[(
-                    &namespace.namespace,
-                    ActionOnView {
-                        info: view,
-                        action: action.into(),
-                        user: for_user,
-                        is_delegated_execution: false,
-                    },
-                )],
+                &namespace.parents_by_id(),
+                &[(&namespace.namespace, action)],
             )
             .await?
-            .into_inner();
-        Ok(decision.into())
-    }
-
-    async fn are_allowed_view_actions_arr<
-        const N: usize,
-        A: ViewAction + Into<Self::ViewAction> + Send + Sync,
-    >(
-        &self,
-        metadata: &RequestMetadata,
-        warehouse: &ResolvedWarehouse,
-        parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        actions: &[(
-            &NamespaceWithParent,
-            ActionOnView<'_, '_, impl AuthZViewInfo, A>,
-        ); N],
-    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
-        let actions_vec: Vec<_> = actions
-            .iter()
-            .map(|(ns, action)| (*ns, action.clone()))
-            .collect();
-        let result = self
-            .are_allowed_view_actions_vec(metadata, warehouse, parent_namespaces, &actions_vec)
-            .await?
             .into_allowed();
-        let n_returned = result.len();
-        let arr: [bool; N] = result
-            .try_into()
-            .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "view"))?;
-        Ok(MustUse::from(arr))
+        let [decision] = decisions[..] else {
+            unreachable!("a batch of one action has one decision");
+        };
+        Ok(decision.into())
     }
 
     async fn are_allowed_view_actions_vec<A: ViewAction + Into<Self::ViewAction> + Send + Sync>(
@@ -525,122 +328,53 @@ pub trait AuthZViewOps: Authorizer {
             ActionOnView<'_, '_, impl AuthZViewInfo, A>,
         )],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        #[cfg(debug_assertions)]
-        {
-            let namespaces: Vec<&NamespaceWithParent> = actions.iter().map(|(ns, _)| *ns).collect();
-            super::table::validate_namespace_hierarchy(&namespaces, parent_namespaces);
-        }
-
-        // Each access check decides for one principal: one check per run of actions for the
-        // same principal.
-        let mut decisions = Vec::with_capacity(actions.len());
-        for run in actions.chunk_by(|(_, a), (_, b)| {
-            (a.user, a.is_delegated_execution) == (b.user, b.is_delegated_execution)
-        }) {
-            let principal = ActingPrincipal {
-                user: run[0].1.user.cloned(),
-                is_delegated_execution: run[0].1.is_delegated_execution,
-            };
-            let run = run
-                .iter()
-                .map(|(namespace, action)| {
-                    let facts = AccessCheckFacts {
-                        warehouse_id: Some(action.info.warehouse_id()),
-                        data_plane: action.action.is_data_plane(),
-                    };
-                    ((*namespace, action.info, action.action.clone()), facts)
-                })
-                .collect();
-            let run_decisions = are_allowed_actions(
-                metadata,
-                Some(warehouse.warehouse_id),
-                principal,
-                "view",
-                run,
-                |undecided, principal| {
-                    Box::pin(async move {
-                        let undecided: Vec<_> = undecided
-                            .into_iter()
-                            .map(|(namespace, info, action)| {
-                                let action = ActionOnView {
-                                    info,
-                                    action,
-                                    user: principal.user.as_ref(),
-                                    is_delegated_execution: principal.is_delegated_execution,
-                                };
-                                (namespace, action)
-                            })
-                            .collect();
-                        self.are_allowed_view_actions_impl(
-                            metadata,
-                            warehouse,
-                            parent_namespaces,
-                            &undecided,
-                        )
-                        .await
-                    })
-                },
-            )
-            .await?;
-            decisions.extend(run_decisions);
-        }
-        Ok(MustUse::from(decisions))
+        let actions = actions
+            .iter()
+            .map(|(namespace, action)| {
+                let principal = ActingPrincipal {
+                    user: action.user.cloned(),
+                    is_delegated_execution: action.is_delegated_execution,
+                };
+                (
+                    *namespace,
+                    action.info,
+                    action.action.clone().into(),
+                    principal,
+                )
+            })
+            .collect();
+        are_allowed_tabular_actions::<ViewKind, Self, _>(
+            self,
+            metadata,
+            warehouse,
+            parent_namespaces,
+            actions,
+        )
+        .await
+        .map(MustUse::from)
     }
 }
 
 impl<T> AuthZViewOps for T where T: Authorizer {}
 
-pub(crate) async fn fetch_warehouse_namespace_view_by_id<C, A>(
-    authorizer: &A,
+/// The view `view_id` with its namespace and warehouse, loaded as [`resolve_view_by_id`]
+/// loads them, for a route that decides on them with
+/// [`AuthZViewOps::are_allowed_view_actions_vec`].
+pub(crate) async fn fetch_warehouse_namespace_view_by_id<A, C, S>(
+    state: &State<A, C, S>,
     warehouse_id: WarehouseId,
-    user_provided_view: ViewId,
-    table_flags: TabularListFlags,
-    catalog_state: C::State,
+    view_id: ViewId,
+    view_flags: TabularListFlags,
 ) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo), AuthZError>
 where
+    A: Authorizer + Clone,
     C: CatalogStore,
-    A: AuthzWarehouseOps + AuthzNamespaceOps,
+    S: SecretStore,
 {
-    // For TableId: fetch warehouse and table in parallel first
-    let (warehouse_result, table_result) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-        C::get_view_info(
-            warehouse_id,
-            user_provided_view,
-            table_flags,
-            catalog_state.clone()
-        )
-    );
-
-    // Validate warehouse and table presence
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse_result)?;
-    let view_info =
-        authorizer.require_view_presence(warehouse_id, user_provided_view, table_result)?;
-
-    // Fetch namespace with cache policy to ensure it's at least as fresh as the table
-    let namespace_result = C::get_namespace_cache_aware(
-        warehouse_id,
-        view_info.view_ident().namespace.clone(), // Must fetch via name to ensure consistency. Id is checked later
-        CachePolicy::RequireMinimumVersion(*view_info.namespace_version),
-        catalog_state.clone(),
-    )
-    .await;
-
-    let namespace = authorizer.require_namespace_presence(
-        warehouse_id,
-        view_info.namespace_id,
-        namespace_result,
-    )?;
-
-    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        namespace,
-        &view_info,
-        AuthZCannotSeeView::new_not_found(warehouse_id, user_provided_view),
-        authorizer,
-        catalog_state,
-    )
-    .await?;
-
-    Ok((warehouse, namespace, view_info))
+    let view =
+        resolve_view_by_id(state, CachePolicy::Use, warehouse_id, view_id, view_flags).await?;
+    match view.open_for_decision() {
+        FoundOrMissing::Found(scope) => Ok(scope.into_parts()),
+        FoundOrMissing::Missing(missing) => Err(AuthZCannotSeeView::new_missing(missing).into()),
+    }
 }

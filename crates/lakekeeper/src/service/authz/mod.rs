@@ -38,6 +38,7 @@ mod grant;
 pub use grant::*;
 mod hiding_rules;
 mod instance_admin;
+mod tabular;
 pub use instance_admin::*;
 mod warehouse;
 pub use implementations::allow_all::AllowAllAuthorizer;

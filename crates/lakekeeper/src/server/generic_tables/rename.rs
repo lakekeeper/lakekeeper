@@ -18,18 +18,15 @@ use crate::{
         },
     },
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogGenericTableOps, CatalogIdempotencyOps,
-        CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
-        GenericTableInfo, LoadGenericTableError, NamespaceHierarchy, SecretStore, State, TabularId,
+        ArcResolvedWarehouse, CachePolicy, CatalogIdempotencyOps, CatalogStore, CatalogTabularOps,
+        GenericTableInfo, NamespaceHierarchy, SecretStore, State, TabularId, TabularListFlags,
         Transaction,
         authz::{
-            AuthZCannotSeeGenericTable, AuthZError, AuthZGenericTableOps, Authorizer,
-            AuthzNamespaceOps, AuthzWarehouseOps, CatalogGenericTableAction,
-            CatalogNamespaceAction, RequireGenericTableActionError,
-            refresh_warehouse_and_namespace_if_needed,
+            AuthZError, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
+            CatalogGenericTableAction, CatalogNamespaceAction,
         },
         events::{APIEventContext, context::ResolvedGenericTable},
-        requested_objects::resolve_namespace_by_name,
+        requested_objects::{resolve_generic_table_by_name, resolve_namespace_by_name},
     },
 };
 
@@ -166,9 +163,7 @@ async fn authorize_rename_generic_table<A: Authorizer + Clone, C: CatalogStore, 
     state: &State<A, C, S>,
 ) -> std::result::Result<(ArcResolvedWarehouse, NamespaceHierarchy, GenericTableInfo), AuthZError> {
     let authorizer = &state.authz;
-    let catalog_state = state.catalog.clone();
-    let (warehouse, destination_namespace, source_namespace) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
+    let (destination_namespace, source) = tokio::join!(
         // The destination is read uncached: it is the one resolution here with no version
         // anchor to detect staleness against, and a stale `ident -> id` entry is not
         // invalidated across replicas, so it would outlive the request, fail every retry,
@@ -180,93 +175,51 @@ async fn authorize_rename_generic_table<A: Authorizer + Clone, C: CatalogStore, 
             warehouse_id,
             &destination.namespace
         ),
-        // The source is read uncached too: the generic table is loaded within it, so a stale
-        // entry would resolve the two ends to different namespaces on every retry.
-        C::get_namespace_cache_aware(
-            warehouse_id,
-            &source.namespace,
+        // The source is read uncached too: a stale entry for its namespace would answer
+        // "not found" on every retry.
+        resolve_generic_table_by_name(
+            state,
             CachePolicy::Skip,
-            catalog_state.clone(),
+            warehouse_id,
+            source,
+            TabularListFlags::active(),
         ),
     );
-
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let source_namespace = authorizer.require_namespace_presence(
-        warehouse_id,
-        source.namespace.clone(),
-        source_namespace,
-    )?;
-
-    let source_namespace_id = source_namespace.namespace.namespace_id();
-
-    let mut t = C::Transaction::begin_read(catalog_state.clone())
-        .await
-        .map_err(super::iceberg_err_to_authz)?;
-    let source_info = match C::load_generic_table(
-        warehouse_id,
-        source_namespace_id,
-        &source.name,
-        t.transaction(),
-    )
-    .await
-    {
-        Ok(info) => info,
-        Err(LoadGenericTableError::GenericTableNotFound(_)) => {
-            return Err(
-                AuthZCannotSeeGenericTable::new_not_found(warehouse_id, source.clone()).into(),
-            );
-        }
-        Err(e) => return Err(super::iceberg_err_to_authz(e)),
-    };
-    t.commit().await.map_err(super::iceberg_err_to_authz)?;
-
-    let (warehouse, source_namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        source_namespace,
-        &source_info,
-        AuthZCannotSeeGenericTable::new_not_found(warehouse_id, source.clone()),
-        authorizer,
-        catalog_state,
-    )
-    .await?;
-
-    let create_action = create_at_destination(destination, &source_info);
-
-    let destination_namespace = destination_namespace?;
-    let (destination_namespace, source_info) = tokio::join!(
-        authorizer.require_namespace_action(request_metadata, destination_namespace, create_action),
-        authorizer.require_generic_table_action(
+    // The source first: the check on the destination describes the source generic table.
+    let source = authorizer
+        .require_generic_table_action(request_metadata, source?, CatalogGenericTableAction::Rename)
+        .await?;
+    let source_info =
+        super::load_decided_generic_table::<C>(state.catalog.clone(), &source).await?;
+    let destination_namespace = authorizer
+        .require_namespace_action(
             request_metadata,
-            &warehouse,
-            &source_namespace,
-            source.clone(),
-            Ok::<_, RequireGenericTableActionError>(Some(source_info)),
-            CatalogGenericTableAction::Rename,
-        ),
-    );
+            destination_namespace?,
+            create_at_destination(destination, &source_info),
+        )
+        .await?;
 
-    let (destination_namespace, source_info) = authorize_tabular_move(
+    let source_namespace = source.namespace().clone();
+    let (destination_namespace, source) = authorize_tabular_move(
         authorizer,
         request_metadata,
         TabularRenameEnds {
             source_namespace: &source_namespace,
-            destination_namespace: destination_namespace?,
+            destination_namespace,
             move_destination,
         },
-        source_info?,
-        |info, destination| {
+        source,
+        |source, destination| {
             authorizer.require_generic_table_action(
                 request_metadata,
-                &warehouse,
-                &source_namespace,
-                source.clone(),
-                Ok::<_, RequireGenericTableActionError>(Some(info)),
+                source.into(),
                 CatalogGenericTableAction::Move { destination },
             )
         },
     )
     .await?;
 
+    let (warehouse, _, _) = source.into_parts();
     Ok((warehouse, destination_namespace, source_info))
 }
 

@@ -1,25 +1,33 @@
 //! The resolve functions against Postgres. A test outside `service` cannot open what a resolve
 //! returns, so it asks a decision that allows everything and reads the decision scope.
 
-use iceberg::NamespaceIdent;
+use std::collections::HashMap;
+
+use iceberg::{NamespaceIdent, TableIdent};
 use lakekeeper::{
     WarehouseId,
     api::RequestMetadata,
     server::NAMESPACE_ID_PROPERTY,
     service::{
-        CachePolicy, CatalogWarehouseOps as _, NamespaceId, UserId, WarehouseStatus,
-        WriteTransaction,
+        CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, CatalogWarehouseOps as _,
+        NamespaceId, TableId, TabularListFlags, UserId, WarehouseStatus, WriteTransaction,
         authz::{
-            AllowAllAuthorizer, AuthzNamespaceOps as _, AuthzWarehouseOps as _,
-            CatalogNamespaceAction, CatalogWarehouseAction,
+            AllowAllAuthorizer, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
+            AuthzNamespaceOps as _, AuthzWarehouseOps as _, CatalogGenericTableAction,
+            CatalogNamespaceAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
         },
-        events::AuthorizationFailureSource as _,
+        events::{AuthorizationFailureSource as _, context::EntityType},
         requested_objects::{
-            resolve_namespace_by_id, resolve_namespace_by_name, resolve_warehouse_by_id,
+            AwaitingAuthorization, TableDecisionScope, resolve_found_tabular_in_warehouse,
+            resolve_generic_table_by_id, resolve_generic_table_by_name, resolve_namespace_by_id,
+            resolve_namespace_by_name, resolve_table_by_id, resolve_table_by_name,
+            resolve_view_by_id, resolve_view_by_name, resolve_warehouse_by_id,
         },
     },
 };
-use lakekeeper_integration_tests::{SetupTestCatalog, create_ns, memory_io_profile};
+use lakekeeper_integration_tests::{
+    SetupTestCatalog, create_generic_table, create_ns, create_table, create_view, memory_io_profile,
+};
 use lakekeeper_storage_postgres::PostgresBackend;
 use sqlx::PgPool;
 
@@ -135,6 +143,486 @@ async fn resolve_namespace_reads_the_namespace_with_its_warehouse(pool: PgPool) 
         assert_eq!(
             decide(resolved).await,
             Err("NoSuchNamespaceException".to_string())
+        );
+    }
+}
+
+fn caller() -> RequestMetadata {
+    RequestMetadata::test_user(UserId::new_unchecked("test", "caller"))
+}
+
+fn ident(namespace: &str, name: &str) -> TableIdent {
+    TableIdent::new(NamespaceIdent::new(namespace.to_string()), name.to_string())
+}
+
+/// What a decision that allows everything answers: the decided table, or the refusal's
+/// error type and the missing parent it records.
+async fn decide_table(
+    authz: &AllowAllAuthorizer,
+    resolved: AwaitingAuthorization<TableDecisionScope>,
+) -> Result<TableId, (String, Option<EntityType>)> {
+    authz
+        .require_table_action(&caller(), resolved, CatalogTableAction::GetMetadata)
+        .await
+        .map(|scope| scope.tabular().tabular_id)
+        .map_err(|error| {
+            let missing_parent = error.failure_entity_type();
+            (error.into_error_model().r#type, missing_parent)
+        })
+}
+
+/// A missing warehouse, namespace or tabular answers "not found" for the tabular; the record
+/// names the missing parent.
+#[lakekeeper_storage_postgres::db_test]
+async fn resolve_tabular_answers_each_missing_level(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
+    let table = create_table(ctx.clone(), &prefix, "ns", "t", false)
+        .await
+        .unwrap();
+    let table_id = TableId::from(table.metadata.uuid());
+    let state = &ctx.v1_state;
+    let flags = TabularListFlags::active();
+    let missing = WarehouseId::new_random();
+    let not_found = |missing_parent| Err(("NoSuchTableException".to_string(), missing_parent));
+
+    let by_name = [
+        ("by name", warehouse_id, ident("ns", "t"), Ok(table_id)),
+        (
+            "by name in a missing warehouse",
+            missing,
+            ident("ns", "t"),
+            not_found(Some(EntityType::Warehouse)),
+        ),
+        (
+            "by name in a missing namespace",
+            warehouse_id,
+            ident("missing_ns", "t"),
+            not_found(Some(EntityType::Namespace)),
+        ),
+        (
+            "a missing table by name",
+            warehouse_id,
+            ident("ns", "missing"),
+            not_found(None),
+        ),
+    ];
+    for (case, warehouse_id, table, expected) in by_name {
+        let resolved = resolve_table_by_name(state, CachePolicy::Use, warehouse_id, &table, flags)
+            .await
+            .unwrap();
+        assert_eq!(
+            decide_table(&state.authz, resolved).await,
+            expected,
+            "{case}"
+        );
+    }
+    let by_id = [
+        ("by id", warehouse_id, table_id, Ok(table_id)),
+        (
+            "by id in a missing warehouse",
+            missing,
+            table_id,
+            not_found(Some(EntityType::Warehouse)),
+        ),
+        (
+            "a missing table by id",
+            warehouse_id,
+            TableId::new_random(),
+            not_found(None),
+        ),
+    ];
+    for (case, warehouse_id, table_id, expected) in by_id {
+        let resolved = resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, flags)
+            .await
+            .unwrap();
+        assert_eq!(
+            decide_table(&state.authz, resolved).await,
+            expected,
+            "{case}"
+        );
+    }
+}
+
+/// Views and generic tables load like tables.
+#[lakekeeper_storage_postgres::db_test]
+async fn resolve_view_and_generic_table(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
+    create_view(ctx.clone(), &prefix, "ns", "v", None)
+        .await
+        .unwrap();
+    create_generic_table(ctx.clone(), prefix, "ns", "g")
+        .await
+        .unwrap();
+    let state = &ctx.v1_state;
+    let flags = TabularListFlags::active();
+    let view_id = PostgresBackend::get_view_info(
+        warehouse_id,
+        ident("ns", "v"),
+        flags,
+        state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .tabular_id;
+    let generic_table_id = PostgresBackend::get_generic_table_info(
+        warehouse_id,
+        ident("ns", "g"),
+        flags,
+        state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .tabular_id;
+    let metadata = caller();
+
+    for resolved in [
+        resolve_view_by_name(
+            state,
+            CachePolicy::Use,
+            warehouse_id,
+            &ident("ns", "v"),
+            flags,
+        )
+        .await
+        .unwrap(),
+        resolve_view_by_id(state, CachePolicy::Use, warehouse_id, view_id, flags)
+            .await
+            .unwrap(),
+    ] {
+        let decided = state
+            .authz
+            .require_view_action(&metadata, resolved, CatalogViewAction::GetMetadata)
+            .await
+            .unwrap();
+        assert_eq!(decided.tabular().tabular_id, view_id);
+    }
+    for resolved in [
+        resolve_generic_table_by_name(
+            state,
+            CachePolicy::Use,
+            warehouse_id,
+            &ident("ns", "g"),
+            flags,
+        )
+        .await
+        .unwrap(),
+        resolve_generic_table_by_id(
+            state,
+            CachePolicy::Use,
+            warehouse_id,
+            generic_table_id,
+            flags,
+        )
+        .await
+        .unwrap(),
+    ] {
+        let decided = state
+            .authz
+            .require_generic_table_action(
+                &metadata,
+                resolved,
+                CatalogGenericTableAction::GetMetadata,
+            )
+            .await
+            .unwrap();
+        assert_eq!(decided.tabular().tabular_id, generic_table_id);
+    }
+
+    let missing_view = resolve_view_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        &ident("ns", "x"),
+        flags,
+    )
+    .await
+    .unwrap();
+    let error = state
+        .authz
+        .require_view_action(&metadata, missing_view, CatalogViewAction::GetMetadata)
+        .await
+        .unwrap_err();
+    assert_eq!(error.into_error_model().r#type, "NoSuchViewException");
+    let missing_generic_table = resolve_generic_table_by_id(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        lakekeeper::service::GenericTableId::new_random(),
+        flags,
+    )
+    .await
+    .unwrap();
+    let error = state
+        .authz
+        .require_generic_table_action(
+            &metadata,
+            missing_generic_table,
+            CatalogGenericTableAction::GetMetadata,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.into_error_model().r#type,
+        "NoSuchGenericTableException"
+    );
+}
+
+/// A namespace that another instance updated after this instance cached it loads again before
+/// the decision, for a table named by name and by id: the table carries the newer version.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_namespace_older_than_its_table_loads_again(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    let created = create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
+    let namespace_id = NamespaceId::from(
+        uuid::Uuid::parse_str(&created.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY])
+            .unwrap(),
+    );
+    let table = create_table(ctx.clone(), &prefix, "ns", "t", false)
+        .await
+        .unwrap();
+    let table_id = TableId::from(table.metadata.uuid());
+    let state = &ctx.v1_state;
+    let flags = TabularListFlags::active();
+    let cached = |namespace: NamespaceIdent| {
+        PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            namespace,
+            CachePolicy::Use,
+            state.catalog.clone(),
+        )
+    };
+    let before = cached(NamespaceIdent::new("ns".to_string()))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Another instance updates the namespace; this instance keeps its cached entry.
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
+        .await
+        .unwrap();
+    PostgresBackend::update_namespace_properties(
+        warehouse_id,
+        namespace_id,
+        &HashMap::from([("updated".to_string(), "yes".to_string())]),
+        &[],
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+    let still_cached = cached(NamespaceIdent::new("ns".to_string()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_cached.version(), before.version());
+
+    let metadata = caller();
+    for resolved in [
+        resolve_table_by_name(
+            state,
+            CachePolicy::Use,
+            warehouse_id,
+            &ident("ns", "t"),
+            flags,
+        )
+        .await
+        .unwrap(),
+        resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, flags)
+            .await
+            .unwrap(),
+    ] {
+        let decided = state
+            .authz
+            .require_table_action(&metadata, resolved, CatalogTableAction::GetMetadata)
+            .await
+            .unwrap();
+        assert!(decided.namespace().version() > before.version());
+        assert_eq!(
+            decided.namespace().properties().unwrap().get("updated"),
+            Some(&"yes".to_string())
+        );
+    }
+}
+
+/// For a table named by name, a cached namespace of that name with another id loads again by
+/// name, at least at the version the table carries.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_cached_namespace_with_another_id_loads_again(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    let namespace_id = |created: &iceberg_ext::catalog::rest::CreateNamespaceResponse| {
+        NamespaceId::from(
+            uuid::Uuid::parse_str(&created.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY])
+                .unwrap(),
+        )
+    };
+    let first = namespace_id(&create_ns(ctx.clone(), prefix.clone(), "x".to_string()).await);
+    let second = namespace_id(&create_ns(ctx.clone(), prefix.clone(), "z".to_string()).await);
+    let table = create_table(ctx.clone(), &prefix, "z", "t", false)
+        .await
+        .unwrap();
+    let state = &ctx.v1_state;
+    // This instance caches `x` as the first namespace.
+    let cached = PostgresBackend::get_namespace_cache_aware(
+        warehouse_id,
+        NamespaceIdent::new("x".to_string()),
+        CachePolicy::Use,
+        state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cached.namespace_id(), first);
+
+    // Another instance renames the first namespace to `y` and the second, with the table, to
+    // `x`.
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
+        .await
+        .unwrap();
+    for (namespace_id, destination) in [(first, "y"), (second, "x")] {
+        PostgresBackend::move_namespace(
+            warehouse_id,
+            namespace_id,
+            &NamespaceIdent::new(destination.to_string()),
+            false,
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+    }
+    transaction.commit_as_another_instance().await.unwrap();
+
+    let resolved = resolve_table_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        &ident("x", "t"),
+        TabularListFlags::active(),
+    )
+    .await
+    .unwrap();
+    let decided = state
+        .authz
+        .require_table_action(&caller(), resolved, CatalogTableAction::GetMetadata)
+        .await
+        .unwrap();
+    assert_eq!(
+        decided.tabular().tabular_id,
+        TableId::from(table.metadata.uuid())
+    );
+    assert_eq!(decided.namespace().namespace_id(), second);
+}
+
+/// A warehouse or namespace that is still older than a tabular needs after it loads again
+/// answers like a missing one: "not found" for the tabular. A store read returns current
+/// versions, so the test hands in a found table that carries newer ones.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_parent_still_older_after_it_loads_again_answers_like_a_missing_one(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
+    create_table(ctx.clone(), &prefix, "ns", "t", false)
+        .await
+        .unwrap();
+    let state = &ctx.v1_state;
+    let metadata = caller();
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await
+    .unwrap();
+    let warehouse = state
+        .authz
+        .require_warehouse_action(&metadata, warehouse, CatalogWarehouseAction::Use)
+        .await
+        .unwrap();
+    let table = PostgresBackend::get_table_info(
+        warehouse_id,
+        ident("ns", "t"),
+        TabularListFlags::active(),
+        state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let current = resolve_found_tabular_in_warehouse(
+        state,
+        &warehouse,
+        lakekeeper::service::TableIdentOrId::from(ident("ns", "t")),
+        table.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        decide_table(&state.authz, current).await,
+        Ok(table.tabular_id)
+    );
+
+    let mut newer_namespace = table.clone();
+    newer_namespace.namespace_version = (*table.namespace_version + 1).into();
+    let mut newer_warehouse = table.clone();
+    newer_warehouse.warehouse_version = (*table.warehouse_version + 1).into();
+    for (newer, missing_parent) in [
+        (newer_namespace, EntityType::Namespace),
+        (newer_warehouse, EntityType::Warehouse),
+    ] {
+        let resolved = resolve_found_tabular_in_warehouse(
+            state,
+            &warehouse,
+            lakekeeper::service::TableIdentOrId::from(ident("ns", "t")),
+            newer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            decide_table(&state.authz, resolved).await,
+            Err(("NoSuchTableException".to_string(), Some(missing_parent)))
         );
     }
 }

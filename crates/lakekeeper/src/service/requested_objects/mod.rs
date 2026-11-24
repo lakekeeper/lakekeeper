@@ -1,13 +1,17 @@
 //! The objects a request names, loaded before the authorizer decides on them.
 //!
-//! The `resolve_…` functions load what a round of a request names and return it as an
-//! [`AwaitingAuthorization`] that only the decision methods open. A missing object is a
-//! fact that the decision answers; only a failing store is an error. They never ask for a
-//! decision.
+//! The `resolve_…` functions load what a round of a request names, with the parents of each
+//! object, and return it as an [`AwaitingAuthorization`] that only the decision methods
+//! open. A missing object is a fact that the decision answers; only a failing store is an
+//! error. They never ask for a decision.
 //!
 //! The loading rules:
 //!
-//! - The route passes the `CachePolicy` of a warehouse.
+//! - Objects that do not depend on each other load at the same time.
+//! - A tabular named by id loads first, then its namespace.
+//! - A warehouse or namespace loaded with a tabular is brought up to the versions that
+//!   tabular carries. Other loads of a warehouse or namespace take the `CachePolicy` the
+//!   route passes.
 //! - They run inside the block whose result the record call records, so a failing store is
 //!   recorded.
 //! - They never run inside an open transaction.
@@ -15,26 +19,32 @@
 mod awaiting_authorization;
 mod decision_scope;
 
+use std::collections::{HashMap, HashSet};
+
 use iceberg_ext::catalog::rest::ErrorModel;
 
 #[cfg(test)]
 pub(crate) use self::decision_scope::test_objects;
 pub use self::{
-    awaiting_authorization::{
-        AwaitingAuthorization, FoundOrMissing, MissingObject, MissingObjectLevel,
-    },
+    awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
     decision_scope::{
-        DecisionScope, ListedWarehousesDecisionScope, NamespaceDecisionScope,
+        DecisionScope, GenericTableDecisionScope, ListedWarehousesDecisionScope,
+        NamespaceDecisionScope, TableDecisionScope, TabularDecisionScope, ViewDecisionScope,
         WarehouseDecisionScope,
     },
 };
 use crate::{
     WarehouseId,
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogGetNamespaceError, CatalogGetWarehouseByIdError,
-        CatalogNamespaceOps, CatalogStore, CatalogWarehouseOps, NamespaceId, NamespaceIdent,
-        NamespaceIdentOrId, SecretStore, State, WarehouseStatus, authz::Authorizer,
-        events::impl_authorization_failure_source,
+        ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogGetNamespaceError,
+        CatalogGetWarehouseByIdError, CatalogNamespaceOps, CatalogStore, CatalogTabularOps,
+        CatalogWarehouseOps, GenericTableId, GenericTableIdentOrId, GetTabularInfoError,
+        NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceIdentOrId, NamespaceVersion,
+        NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId, TableIdent,
+        TableIdentOrId, TabularListFlags, ViewId, ViewIdentOrId, WarehouseStatus, WarehouseVersion,
+        authz::Authorizer,
+        build_namespace_hierarchy,
+        events::{context::EntityType, impl_authorization_failure_source},
     },
 };
 
@@ -43,6 +53,7 @@ use crate::{
 pub enum ResolveRequestedObjectsError {
     GetWarehouse(CatalogGetWarehouseByIdError),
     GetNamespace(CatalogGetNamespaceError),
+    GetTabular(GetTabularInfoError),
 }
 
 impl From<ResolveRequestedObjectsError> for ErrorModel {
@@ -50,11 +61,14 @@ impl From<ResolveRequestedObjectsError> for ErrorModel {
         match err {
             ResolveRequestedObjectsError::GetWarehouse(e) => e.into(),
             ResolveRequestedObjectsError::GetNamespace(e) => e.into(),
+            ResolveRequestedObjectsError::GetTabular(e) => e.into(),
         }
     }
 }
 
 impl_authorization_failure_source!(ResolveRequestedObjectsError => InternalCatalogError);
+
+type Resolved<S> = Result<AwaitingAuthorization<S>, ResolveRequestedObjectsError>;
 
 /// The warehouse `warehouse_id`, in one of the statuses of `status_filter`: the routes that
 /// manage a warehouse pass `WarehouseStatus::active_and_inactive()`, so that an inactive
@@ -67,7 +81,7 @@ pub async fn resolve_warehouse_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     cache_policy: CachePolicy,
     status_filter: &[WarehouseStatus],
     warehouse_id: WarehouseId,
-) -> Result<AwaitingAuthorization<WarehouseDecisionScope>, ResolveRequestedObjectsError> {
+) -> Resolved<WarehouseDecisionScope> {
     let warehouse = C::get_warehouse_by_id_cache_aware(
         warehouse_id,
         status_filter,
@@ -77,11 +91,7 @@ pub async fn resolve_warehouse_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     .await?;
     Ok(match warehouse {
         Some(warehouse) => WarehouseDecisionScope::new(warehouse).into(),
-        None => AwaitingAuthorization::missing(
-            MissingObjectLevel::Warehouse,
-            warehouse_id,
-            warehouse_id,
-        ),
+        None => AwaitingAuthorization::missing(warehouse_id, warehouse_id),
     })
 }
 
@@ -95,7 +105,7 @@ pub async fn resolve_namespace_by_name<A: Authorizer + Clone, C: CatalogStore, S
     cache_policy: CachePolicy,
     warehouse_id: WarehouseId,
     namespace: &NamespaceIdent,
-) -> Result<AwaitingAuthorization<NamespaceDecisionScope>, ResolveRequestedObjectsError> {
+) -> Resolved<NamespaceDecisionScope> {
     resolve_namespace(state, cache_policy, warehouse_id, namespace.clone().into()).await
 }
 
@@ -109,7 +119,7 @@ pub async fn resolve_namespace_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     cache_policy: CachePolicy,
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
-) -> Result<AwaitingAuthorization<NamespaceDecisionScope>, ResolveRequestedObjectsError> {
+) -> Resolved<NamespaceDecisionScope> {
     resolve_namespace(state, cache_policy, warehouse_id, namespace_id.into()).await
 }
 
@@ -118,14 +128,9 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
     cache_policy: CachePolicy,
     warehouse_id: WarehouseId,
     requested: NamespaceIdentOrId,
-) -> Result<AwaitingAuthorization<NamespaceDecisionScope>, ResolveRequestedObjectsError> {
+) -> Resolved<NamespaceDecisionScope> {
     let (warehouse, namespace) = tokio::join!(
-        C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active(),
-            cache_policy,
-            state.catalog.clone(),
-        ),
+        load_warehouse(state, cache_policy, warehouse_id),
         C::get_namespace_cache_aware(
             warehouse_id,
             requested.clone(),
@@ -134,18 +139,14 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
         ),
     );
     let Some(warehouse) = warehouse? else {
-        return Ok(AwaitingAuthorization::missing(
-            MissingObjectLevel::Warehouse,
+        return Ok(AwaitingAuthorization::missing_parent(
+            EntityType::Warehouse,
             warehouse_id,
             requested,
         ));
     };
     let Some(namespace) = namespace? else {
-        return Ok(AwaitingAuthorization::missing(
-            MissingObjectLevel::Namespace,
-            warehouse_id,
-            requested,
-        ));
+        return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
     };
     Ok(NamespaceDecisionScope::new(warehouse, namespace, requested).into())
 }
@@ -156,4 +157,471 @@ pub fn resolve_listed_warehouses(
     warehouses: Vec<ArcResolvedWarehouse>,
 ) -> ListedWarehousesDecisionScope {
     ListedWarehousesDecisionScope::new(warehouses)
+}
+
+/// The table `table` of the active warehouse `warehouse_id`, with its namespace and the
+/// namespace's parents, in one of the states of `flags`. The warehouse, the namespace and
+/// the table load at the same time.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_table_by_name<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    table: &TableIdent,
+    flags: TabularListFlags,
+) -> Resolved<TableDecisionScope> {
+    let tabular = C::get_table_info(warehouse_id, table.clone(), flags, state.catalog.clone());
+    let requested = TableIdentOrId::from(table.clone());
+    resolve_tabular_by_name(
+        state,
+        cache_policy,
+        warehouse_id,
+        &table.namespace,
+        requested,
+        tabular,
+    )
+    .await
+}
+
+/// The table `table_id` of the active warehouse `warehouse_id`, with its namespace and the
+/// namespace's parents, in one of the states of `flags`. The warehouse and the table load at
+/// the same time, then the namespace.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_table_by_id<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    flags: TabularListFlags,
+) -> Resolved<TableDecisionScope> {
+    let tabular = C::get_table_info(warehouse_id, table_id, flags, state.catalog.clone());
+    let requested = TableIdentOrId::from(table_id);
+    resolve_tabular_by_id(state, cache_policy, warehouse_id, requested, tabular).await
+}
+
+/// The view `view` of the active warehouse `warehouse_id`, as
+/// [`resolve_table_by_name`] loads a table.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_view_by_name<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    view: &TableIdent,
+    flags: TabularListFlags,
+) -> Resolved<ViewDecisionScope> {
+    let tabular = C::get_view_info(warehouse_id, view.clone(), flags, state.catalog.clone());
+    let requested = ViewIdentOrId::from(view.clone());
+    resolve_tabular_by_name(
+        state,
+        cache_policy,
+        warehouse_id,
+        &view.namespace,
+        requested,
+        tabular,
+    )
+    .await
+}
+
+/// The view `view_id` of the active warehouse `warehouse_id`, as [`resolve_table_by_id`]
+/// loads a table.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_view_by_id<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    view_id: ViewId,
+    flags: TabularListFlags,
+) -> Resolved<ViewDecisionScope> {
+    let tabular = C::get_view_info(warehouse_id, view_id, flags, state.catalog.clone());
+    let requested = ViewIdentOrId::from(view_id);
+    resolve_tabular_by_id(state, cache_policy, warehouse_id, requested, tabular).await
+}
+
+/// The generic table `generic_table` of the active warehouse `warehouse_id`, as
+/// [`resolve_table_by_name`] loads a table.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_generic_table_by_name<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    generic_table: &TableIdent,
+    flags: TabularListFlags,
+) -> Resolved<GenericTableDecisionScope> {
+    let tabular = C::get_generic_table_info(
+        warehouse_id,
+        generic_table.clone(),
+        flags,
+        state.catalog.clone(),
+    );
+    let requested = GenericTableIdentOrId::from(generic_table.clone());
+    resolve_tabular_by_name(
+        state,
+        cache_policy,
+        warehouse_id,
+        &generic_table.namespace,
+        requested,
+        tabular,
+    )
+    .await
+}
+
+/// The generic table `generic_table_id` of the active warehouse `warehouse_id`, as
+/// [`resolve_table_by_id`] loads a table.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_generic_table_by_id<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    generic_table_id: GenericTableId,
+    flags: TabularListFlags,
+) -> Resolved<GenericTableDecisionScope> {
+    let tabular =
+        C::get_generic_table_info(warehouse_id, generic_table_id, flags, state.catalog.clone());
+    let requested = GenericTableIdentOrId::from(generic_table_id);
+    resolve_tabular_by_id(state, cache_policy, warehouse_id, requested, tabular).await
+}
+
+/// The namespace of `tabular`, which the request found in the warehouse of `warehouse`
+/// without naming it, such as by its location, and the scope of both. An answer names the
+/// tabular as `requested`.
+///
+/// # Errors
+/// The store's error if it cannot read the namespace, or the warehouse again.
+pub async fn resolve_found_tabular_in_warehouse<A, C, S, T, I>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
+    requested: I,
+    tabular: T,
+) -> Resolved<TabularDecisionScope<T, I>>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+    T: BasicTabularInfo,
+    I: Clone + std::fmt::Debug + Send + Sync,
+{
+    resolve_parents_of_tabular(state, warehouse.warehouse().clone(), requested, tabular).await
+}
+
+/// A tabular named by name: its warehouse, its namespace and the tabular load at the same
+/// time.
+async fn resolve_tabular_by_name<A, C, S, T, I>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    namespace: &NamespaceIdent,
+    requested: I,
+    tabular: impl Future<Output = Result<Option<T>, GetTabularInfoError>> + Send,
+) -> Resolved<TabularDecisionScope<T, I>>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+    T: BasicTabularInfo,
+    I: Clone + std::fmt::Debug + Send + Sync,
+{
+    let (warehouse, namespace, tabular) = tokio::join!(
+        load_warehouse(state, cache_policy, warehouse_id),
+        C::get_namespace_cache_aware(
+            warehouse_id,
+            namespace.clone(),
+            cache_policy,
+            state.catalog.clone(),
+        ),
+        tabular,
+    );
+    let Some(warehouse) = warehouse? else {
+        return Ok(AwaitingAuthorization::missing_parent(
+            EntityType::Warehouse,
+            warehouse_id,
+            requested,
+        ));
+    };
+    let Some(namespace) = namespace? else {
+        return Ok(AwaitingAuthorization::missing_parent(
+            EntityType::Namespace,
+            warehouse_id,
+            requested,
+        ));
+    };
+    let Some(tabular) = tabular? else {
+        return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
+    };
+    if namespace.namespace_id() != tabular.namespace_id() {
+        // The cached namespace of this name can be one that was dropped since: load the
+        // tabular's namespace as for a tabular named by id.
+        return resolve_parents_of_tabular(state, warehouse, requested, tabular).await;
+    }
+    complete_tabular_scope(state, warehouse, namespace, tabular, requested).await
+}
+
+/// A tabular named by id: the warehouse and the tabular load at the same time, then the
+/// tabular's namespace.
+async fn resolve_tabular_by_id<A, C, S, T, I>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    requested: I,
+    tabular: impl Future<Output = Result<Option<T>, GetTabularInfoError>> + Send,
+) -> Resolved<TabularDecisionScope<T, I>>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+    T: BasicTabularInfo,
+    I: Clone + std::fmt::Debug + Send + Sync,
+{
+    let (warehouse, tabular) =
+        tokio::join!(load_warehouse(state, cache_policy, warehouse_id), tabular);
+    let Some(warehouse) = warehouse? else {
+        return Ok(AwaitingAuthorization::missing_parent(
+            EntityType::Warehouse,
+            warehouse_id,
+            requested,
+        ));
+    };
+    let Some(tabular) = tabular? else {
+        return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
+    };
+    resolve_parents_of_tabular(state, warehouse, requested, tabular).await
+}
+
+/// The namespace of `tabular`, loaded in `warehouse` at least at the version the tabular
+/// carries, and the scope of both.
+async fn resolve_parents_of_tabular<A, C, S, T, I>(
+    state: &State<A, C, S>,
+    warehouse: ArcResolvedWarehouse,
+    requested: I,
+    tabular: T,
+) -> Resolved<TabularDecisionScope<T, I>>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+    T: BasicTabularInfo,
+    I: Clone + std::fmt::Debug + Send + Sync,
+{
+    let warehouse_id = warehouse.warehouse_id;
+    // By name, so that the namespace is the one the tabular names; the id is compared when
+    // the scope is completed.
+    let namespace = C::get_namespace_cache_aware(
+        warehouse_id,
+        tabular.namespace_ident().clone(),
+        CachePolicy::RequireMinimumVersion(*tabular.namespace_version()),
+        state.catalog.clone(),
+    )
+    .await?;
+    let Some(namespace) = namespace else {
+        return Ok(AwaitingAuthorization::missing_parent(
+            EntityType::Namespace,
+            warehouse_id,
+            requested,
+        ));
+    };
+    complete_tabular_scope(state, warehouse, namespace, tabular, requested).await
+}
+
+/// The scope of `tabular` in `namespace`, with the warehouse and the namespaces brought up to
+/// the versions the tabular carries.
+async fn complete_tabular_scope<A, C, S, T, I>(
+    state: &State<A, C, S>,
+    warehouse: ArcResolvedWarehouse,
+    namespace: NamespaceHierarchy,
+    tabular: T,
+    requested: I,
+) -> Resolved<TabularDecisionScope<T, I>>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+    T: BasicTabularInfo,
+    I: Clone + std::fmt::Debug + Send + Sync,
+{
+    let warehouse_id = warehouse.warehouse_id;
+    let namespace_id = tabular.namespace_id();
+    let loaded = std::iter::once(namespace.namespace)
+        .chain(namespace.parents)
+        .map(|namespace| (namespace.namespace_id(), namespace))
+        .collect();
+    let Some(parents) =
+        refresh_parents_to_versions_of(state, warehouse, loaded, [&tabular]).await?
+    else {
+        return Ok(AwaitingAuthorization::missing_parent(
+            EntityType::Warehouse,
+            warehouse_id,
+            requested,
+        ));
+    };
+    let Some(namespace) = parents
+        .namespaces
+        .get(&namespace_id)
+        .filter(|_| !parents.outdated.contains(&namespace_id))
+    else {
+        return Ok(AwaitingAuthorization::missing_parent(
+            EntityType::Namespace,
+            warehouse_id,
+            requested,
+        ));
+    };
+    let namespace = build_namespace_hierarchy(namespace, &parents.namespaces);
+    Ok(TabularDecisionScope::new(parents.warehouse, namespace, tabular, requested).into())
+}
+
+/// The active warehouse `warehouse_id`, for a resolve of the objects inside it.
+async fn load_warehouse<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+) -> Result<Option<ArcResolvedWarehouse>, CatalogGetWarehouseByIdError> {
+    C::get_warehouse_by_id_cache_aware(
+        warehouse_id,
+        WarehouseStatus::active(),
+        cache_policy,
+        state.catalog.clone(),
+    )
+    .await
+}
+
+/// What a set of tabulars needs that the loaded warehouse and namespaces do not hold.
+#[derive(Debug, Default, PartialEq)]
+struct OutdatedParents {
+    /// The warehouse version the tabulars need, if the loaded warehouse is older.
+    warehouse: Option<WarehouseVersion>,
+    /// Each loaded namespace that is older than a tabular in it carries: the name the
+    /// tabular gives it, and the version it needs.
+    namespaces: HashMap<NamespaceId, (NamespaceIdent, NamespaceVersion)>,
+}
+
+/// The loaded parents that are older than `tabulars` need. A tabular whose namespace is not
+/// loaded is not listed: it counts as missing.
+fn outdated_parents<'t, T: BasicTabularInfo + 't>(
+    warehouse: &ResolvedWarehouse,
+    namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
+    tabulars: impl IntoIterator<Item = &'t T>,
+) -> OutdatedParents {
+    let mut outdated = OutdatedParents::default();
+    for tabular in tabulars {
+        if warehouse.version < tabular.warehouse_version() {
+            outdated.warehouse = outdated.warehouse.max(Some(tabular.warehouse_version()));
+        }
+        let namespace_id = tabular.namespace_id();
+        let is_older = namespaces
+            .get(&namespace_id)
+            .is_some_and(|namespace| namespace.version() < tabular.namespace_version());
+        if is_older {
+            let needed = outdated.namespaces.entry(namespace_id).or_insert_with(|| {
+                (
+                    tabular.namespace_ident().clone(),
+                    tabular.namespace_version(),
+                )
+            });
+            needed.1 = needed.1.max(tabular.namespace_version());
+        }
+    }
+    outdated
+}
+
+/// The parents of several tabulars, at least at the versions the tabulars carry.
+struct CurrentParents {
+    warehouse: ArcResolvedWarehouse,
+    namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+    /// The namespaces that are still older than a tabular in them needs after a reload, or
+    /// that the reload did not find. Their tabulars count as missing; they stay in
+    /// `namespaces` as the parents of other namespaces.
+    outdated: HashSet<NamespaceId>,
+}
+
+/// `warehouse` and `namespaces` brought up to the versions `tabulars` carry, loading again
+/// only what is older. A namespace loads again by the name its tabular gives it. A tabular
+/// whose namespace is not in `namespaces` counts as missing.
+///
+/// `None` if the warehouse is missing or still older after the reload. A reload that still
+/// sees an older version means replication lag or a concurrent change, and answers like a
+/// missing object.
+async fn refresh_parents_to_versions_of<'t, A, C, S, T>(
+    state: &State<A, C, S>,
+    warehouse: ArcResolvedWarehouse,
+    mut namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+    tabulars: impl IntoIterator<Item = &'t T>,
+) -> Result<Option<CurrentParents>, ResolveRequestedObjectsError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+    T: BasicTabularInfo + 't,
+{
+    let warehouse_id = warehouse.warehouse_id;
+    let outdated_parents = outdated_parents(&warehouse, &namespaces, tabulars);
+    let reload_warehouse = async {
+        match outdated_parents.warehouse {
+            None => Ok(Some(warehouse)),
+            Some(version) => C::get_warehouse_by_id_cache_aware(
+                warehouse_id,
+                WarehouseStatus::active(),
+                CachePolicy::RequireMinimumVersion(*version),
+                state.catalog.clone(),
+            )
+            .await
+            .map(|reloaded| reloaded.filter(|reloaded| reloaded.version >= version)),
+        }
+    };
+    let reload_namespaces = futures::future::try_join_all(
+        outdated_parents.namespaces.values().map(|(name, version)| {
+            C::get_namespace_cache_aware(
+                warehouse_id,
+                name.clone(),
+                CachePolicy::RequireMinimumVersion(**version),
+                state.catalog.clone(),
+            )
+        }),
+    );
+    let (warehouse, reloaded) = tokio::join!(reload_warehouse, reload_namespaces);
+    let Some(warehouse) = warehouse? else {
+        tracing::warn!(
+            warehouse_id = %warehouse_id,
+            "Warehouse missing, or still older than its tabulars need, after a reload. Answering as missing."
+        );
+        return Ok(None);
+    };
+    let mut outdated = HashSet::new();
+    for ((namespace_id, (_, version)), namespace) in
+        outdated_parents.namespaces.iter().zip(reloaded?)
+    {
+        let current = namespace.filter(|namespace| {
+            namespace.namespace_id() == *namespace_id && namespace.version() >= *version
+        });
+        let Some(namespace) = current else {
+            tracing::warn!(
+                warehouse_id = %warehouse_id,
+                namespace_id = %namespace_id,
+                "Namespace still older than its tabulars need, or another one, after a reload. Answering as missing."
+            );
+            outdated.insert(*namespace_id);
+            continue;
+        };
+        for namespace in std::iter::once(namespace.namespace).chain(namespace.parents) {
+            namespaces.insert(namespace.namespace_id(), namespace);
+        }
+    }
+    Ok(Some(CurrentParents {
+        warehouse,
+        namespaces,
+        outdated,
+    }))
 }

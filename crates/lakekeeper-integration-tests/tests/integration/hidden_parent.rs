@@ -3,17 +3,20 @@
 
 use std::sync::Arc;
 
-use iceberg::NamespaceIdent;
-use iceberg_ext::catalog::rest::ErrorModel;
+use iceberg::{NamespaceIdent, TableIdent};
+use iceberg_ext::catalog::rest::{ErrorModel, RenameTableRequest};
 use lakekeeper::{
     WarehouseId,
     api::{
         ApiContext,
+        data::v1::generic_tables::{GenericTableParameters, GenericTableService as _},
         iceberg::{
-            types::Prefix,
+            types::{DropParams, Prefix},
             v1::{
-                NamespaceParameters,
+                NamespaceParameters, ViewParameters,
                 namespace::{GetNamespacePropertiesQuery, NamespaceService},
+                tables::TablesService as _,
+                views::ViewService as _,
             },
         },
         management::v1::{
@@ -22,13 +25,14 @@ use lakekeeper::{
     },
     server::{CatalogServer, NAMESPACE_ID_PROPERTY},
     service::{
-        NamespaceId, State, UserId,
+        CatalogTabularOps as _, NamespaceId, State, TabularListFlags, UserId,
         authz::tests::HidingAuthorizer,
         events::{AuthorizationFailureReason, EventListener, context::EntityType},
     },
 };
 use lakekeeper_integration_tests::{
-    CapturingAuthzListener, create_ns, memory_io_profile, random_request_metadata, setup,
+    CapturingAuthzListener, create_generic_table, create_ns, create_table, create_view,
+    memory_io_profile, random_request_metadata, setup,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -59,7 +63,9 @@ impl Fixture {
     }
 }
 
-/// A warehouse with namespace `ns` (visible) and `hidden_ns` (hidden).
+/// A warehouse with namespace `ns` (visible) and `hidden_ns` (hidden). In `ns`, table `t`,
+/// view `v` and generic table `g` (visible), and `hidden_t`, `hidden_v` and `hidden_g`
+/// (hidden).
 async fn fixture(pool: PgPool) -> Fixture {
     let authz = HidingAuthorizer::new();
     let (ctx, warehouse) = setup(
@@ -76,9 +82,43 @@ async fn fixture(pool: PgPool) -> Fixture {
     let warehouse_id = warehouse.warehouse_id;
     let prefix = warehouse_id.to_string();
     let ns = create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
-    let hidden_ns = create_ns(ctx.clone(), prefix, "hidden_ns".to_string()).await;
+    let hidden_ns = create_ns(ctx.clone(), prefix.clone(), "hidden_ns".to_string()).await;
     let hidden_ns_id = &hidden_ns.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY];
     authz.hide(&format!("namespace:{hidden_ns_id}"));
+    for name in ["t", "hidden_t"] {
+        let table = create_table(ctx.clone(), &prefix, "ns", name, false)
+            .await
+            .unwrap();
+        if name.starts_with("hidden") {
+            authz.hide(&format!("table:{warehouse_id}/{}", table.metadata.uuid()));
+        }
+    }
+    for name in ["v", "hidden_v"] {
+        let view = create_view(ctx.clone(), &prefix, "ns", name, None)
+            .await
+            .unwrap();
+        if name.starts_with("hidden") {
+            authz.hide(&format!("view:{warehouse_id}/{}", view.metadata.uuid()));
+        }
+    }
+    for name in ["g", "hidden_g"] {
+        create_generic_table(ctx.clone(), prefix.clone(), "ns", name)
+            .await
+            .unwrap();
+        if name.starts_with("hidden") {
+            let generic_table_id = PostgresBackend::get_generic_table_info(
+                warehouse_id,
+                tabular("ns", name),
+                TabularListFlags::active(),
+                ctx.v1_state.catalog.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .tabular_id;
+            authz.hide(&format!("generic_table:{warehouse_id}/{generic_table_id}"));
+        }
+    }
     let ns_id = Uuid::parse_str(&ns.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY])
         .unwrap()
         .into();
@@ -194,4 +234,182 @@ async fn a_missing_or_hidden_parent_is_recorded_once(pool: PgPool) {
         listener.failure_entity_types(),
         vec![Some(EntityType::Warehouse), None, None]
     );
+}
+
+fn tabular(namespace: &str, name: &str) -> TableIdent {
+    TableIdent::new(NamespaceIdent::new(namespace.to_string()), name.to_string())
+}
+
+const DROP: DropParams = DropParams {
+    purge_requested: false,
+    force: false,
+};
+
+async fn drop_table(f: &Fixture, prefix: &str, namespace: &str, name: &str) -> ErrorModel {
+    lakekeeper_integration_tests::drop_table(f.ctx.clone(), prefix, namespace, name, None, false)
+        .await
+        .unwrap_err()
+        .error
+}
+
+async fn drop_view(f: &Fixture, prefix: &str, namespace: &str, name: &str) -> ErrorModel {
+    CatalogServer::drop_view(
+        ViewParameters {
+            prefix: Some(Prefix(prefix.to_string())),
+            view: tabular(namespace, name),
+        },
+        DROP,
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
+async fn drop_generic_table(f: &Fixture, prefix: &str, namespace: &str, name: &str) -> ErrorModel {
+    CatalogServer::drop_generic_table(
+        GenericTableParameters {
+            prefix: Some(Prefix(prefix.to_string())),
+            namespace: NamespaceIdent::new(namespace.to_string()),
+            table_name: name.to_string(),
+        },
+        DROP,
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
+/// The answer for a tabular of the kind `error_type` names that is missing or hidden.
+fn tabular_not_found(error_type: &str) -> (u16, String, String, Vec<String>) {
+    (
+        404,
+        error_type.to_string(),
+        "Error getting tabular from catalog".to_string(),
+        vec![],
+    )
+}
+
+/// A tabular request answers like a missing tabular when its warehouse or namespace is
+/// missing, when the tabular is missing, and when the caller may not see it.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_missing_or_hidden_parent_answers_like_the_requested_tabular(pool: PgPool) {
+    let f = fixture(pool).await;
+    let p = f.prefix();
+    let missing = WarehouseId::new_random().to_string();
+
+    let cases = [
+        (
+            [
+                drop_table(&f, &missing, "ns", "t").await,
+                drop_table(&f, &p, "missing_ns", "t").await,
+                drop_table(&f, &p, "ns", "missing_t").await,
+                drop_table(&f, &p, "ns", "hidden_t").await,
+            ],
+            "NoSuchTableException",
+        ),
+        (
+            [
+                drop_view(&f, &missing, "ns", "v").await,
+                drop_view(&f, &p, "missing_ns", "v").await,
+                drop_view(&f, &p, "ns", "missing_v").await,
+                drop_view(&f, &p, "ns", "hidden_v").await,
+            ],
+            "NoSuchViewException",
+        ),
+        (
+            [
+                drop_generic_table(&f, &missing, "ns", "g").await,
+                drop_generic_table(&f, &p, "missing_ns", "g").await,
+                drop_generic_table(&f, &p, "ns", "missing_g").await,
+                drop_generic_table(&f, &p, "ns", "hidden_g").await,
+            ],
+            "NoSuchGenericTableException",
+        ),
+    ];
+    for (answers, error_type) in cases {
+        for (i, error) in answers.iter().enumerate() {
+            assert_eq!(
+                answer(error),
+                tabular_not_found(error_type),
+                "{error_type}, case {i}"
+            );
+        }
+    }
+}
+
+/// Each refused tabular request writes one record, on the tabular it names, with the missing
+/// parent it did not reach.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_missing_or_hidden_tabular_is_recorded_once(pool: PgPool) {
+    let f = fixture(pool).await;
+    let p = f.prefix();
+    let missing = WarehouseId::new_random().to_string();
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    drop_table(&f, &missing, "ns", "t").await;
+    drop_table(&f, &p, "missing_ns", "t").await;
+    drop_table(&f, &p, "ns", "missing_t").await;
+    drop_table(&f, &p, "ns", "hidden_t").await;
+
+    assert_eq!(listener.settled_counts(0, 4).await, (0, 4));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::CannotSeeResource,
+        ]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::Table]; 4]
+    );
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![
+            Some(EntityType::Warehouse),
+            Some(EntityType::Namespace),
+            None,
+            None
+        ]
+    );
+}
+
+/// A rename decides its source before its destination: a missing or hidden source answers
+/// like a missing table, whatever the destination is.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_rename_answers_for_a_missing_or_hidden_source_first(pool: PgPool) {
+    let f = fixture(pool).await;
+    let rename = async |source: TableIdent| {
+        CatalogServer::rename_table(
+            Some(Prefix(f.prefix())),
+            RenameTableRequest {
+                source,
+                destination: tabular("missing_ns", "renamed"),
+            },
+            f.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap_err()
+        .error
+    };
+
+    for source in [tabular("ns", "missing_t"), tabular("ns", "hidden_t")] {
+        assert_eq!(
+            answer(&rename(source.clone()).await),
+            tabular_not_found("NoSuchTableException"),
+            "{source}"
+        );
+    }
 }

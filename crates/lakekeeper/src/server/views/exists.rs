@@ -5,8 +5,8 @@ use crate::{
     request_metadata::RequestMetadata,
     server::{require_warehouse_id, tables::validate_table_or_view_ident},
     service::{
-        CatalogStore, Result, SecretStore, State, TabularListFlags,
-        authz::{AuthZViewOps, Authorizer, CatalogViewAction},
+        CatalogStore, Result, SecretStore, State,
+        authz::{Authorizer, CatalogViewAction},
         events::APIEventContext,
     },
 };
@@ -22,25 +22,22 @@ pub async fn view_exists<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     validate_table_or_view_ident(&view)?;
 
     // ------------------- BUSINESS LOGIC -------------------
-    let authorizer = state.v1_state.authz;
-
     let event_ctx = APIEventContext::for_view(
         Arc::new(request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         view.clone(),
         CatalogViewAction::GetMetadata,
     );
 
-    let authz_result = authorizer
-        .load_and_authorize_view_operation::<C>(
-            event_ctx.request_metadata(),
-            event_ctx.user_provided_entity(),
-            TabularListFlags::active(),
-            event_ctx.action().clone(),
-            state.v1_state.catalog.clone(),
-        )
-        .await;
+    let authz_result = super::require_view_by_name(
+        &state.v1_state,
+        event_ctx.request_metadata(),
+        warehouse_id,
+        &view,
+        event_ctx.action().clone(),
+    )
+    .await;
     event_ctx.emit_authz(authz_result)?;
 
     Ok(())

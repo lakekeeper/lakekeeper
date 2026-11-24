@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use crate::{
     WarehouseId,
     service::{
-        ArcResolvedWarehouse, NamespaceHierarchy, NamespaceId, NamespaceIdentOrId,
-        NamespaceWithParent,
+        ArcResolvedWarehouse, GenericTableIdentOrId, GenericTabularInfo, NamespaceHierarchy,
+        NamespaceId, NamespaceIdentOrId, NamespaceWithParent, TableIdentOrId, TableInfo,
+        ViewIdentOrId, ViewInfo,
     },
 };
 
@@ -122,6 +123,90 @@ impl NamespaceDecisionScope {
 
 impl DecisionScope for NamespaceDecisionScope {
     type Requested = NamespaceIdentOrId;
+}
+
+/// A table, view or generic table with its namespace, the namespace's parents and its
+/// warehouse, for a decision on the tabular.
+#[derive(Debug, Clone)]
+pub struct TabularDecisionScope<T, I> {
+    warehouse: ArcResolvedWarehouse,
+    namespace: NamespaceHierarchy,
+    tabular: T,
+    requested: I,
+}
+
+/// The decision scope of a table.
+pub type TableDecisionScope = TabularDecisionScope<TableInfo, TableIdentOrId>;
+/// The decision scope of a view.
+pub type ViewDecisionScope = TabularDecisionScope<ViewInfo, ViewIdentOrId>;
+/// The decision scope of a generic table.
+pub type GenericTableDecisionScope =
+    TabularDecisionScope<GenericTabularInfo, GenericTableIdentOrId>;
+
+impl<T, I> TabularDecisionScope<T, I> {
+    pub(in crate::service) fn new(
+        warehouse: ArcResolvedWarehouse,
+        namespace: NamespaceHierarchy,
+        tabular: T,
+        requested: I,
+    ) -> Self {
+        Self {
+            warehouse,
+            namespace,
+            tabular,
+            requested,
+        }
+    }
+
+    /// A scope for `tabular` in `namespace` and `warehouse`, named as `requested`, for tests
+    /// outside `service`.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn new_for_tests(
+        warehouse: ArcResolvedWarehouse,
+        namespace: NamespaceHierarchy,
+        tabular: T,
+        requested: I,
+    ) -> Self {
+        Self::new(warehouse, namespace, tabular, requested)
+    }
+
+    #[must_use]
+    pub fn warehouse(&self) -> &ArcResolvedWarehouse {
+        &self.warehouse
+    }
+
+    #[must_use]
+    pub fn namespace(&self) -> &NamespaceHierarchy {
+        &self.namespace
+    }
+
+    #[must_use]
+    pub fn tabular(&self) -> &T {
+        &self.tabular
+    }
+
+    /// The tabular as the request named it.
+    #[must_use]
+    pub fn requested(&self) -> &I {
+        &self.requested
+    }
+
+    /// The parents of the namespace, keyed by id, as the authorizer's `*_impl` methods take
+    /// them.
+    #[must_use]
+    pub fn parent_namespaces(&self) -> HashMap<NamespaceId, NamespaceWithParent> {
+        self.namespace.parents_by_id()
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (ArcResolvedWarehouse, NamespaceHierarchy, T) {
+        (self.warehouse, self.namespace, self.tabular)
+    }
+}
+
+impl<T, I: Clone + std::fmt::Debug + Send + Sync> DecisionScope for TabularDecisionScope<T, I> {
+    type Requested = I;
 }
 
 /// The warehouses a listing returned, for a decision on each.

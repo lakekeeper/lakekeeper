@@ -18,16 +18,15 @@ use crate::{
     },
     service::{
         ArcResolvedWarehouse, AuthZTableInfo as _, CachePolicy, CatalogIdempotencyOps,
-        CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
-        NamespaceHierarchy, State, TableInfo, TabularId, TabularListFlags, Transaction,
+        CatalogStore, CatalogTabularOps, NamespaceHierarchy, State, TableInfo, TabularId,
+        TabularListFlags, Transaction,
         authz::{
-            AuthZCannotSeeTable, AuthZError, AuthZTableOps, Authorizer, AuthzNamespaceOps,
-            AuthzWarehouseOps, CatalogNamespaceAction, CatalogTableAction, RequireTableActionError,
-            refresh_warehouse_and_namespace_if_needed,
+            AuthZError, AuthZTableOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            CatalogTableAction,
         },
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedTable},
-        requested_objects::resolve_namespace_by_name,
+        requested_objects::{resolve_namespace_by_name, resolve_table_by_name},
         secrets::SecretStore,
     },
 };
@@ -172,9 +171,7 @@ async fn authorize_rename_table<A: Authorizer + Clone, C: CatalogStore, S: Secre
     state: &State<A, C, S>,
 ) -> std::result::Result<(ArcResolvedWarehouse, NamespaceHierarchy, TableInfo), AuthZError> {
     let authorizer = &state.authz;
-    let catalog_state = state.catalog.clone();
-    let (warehouse, destination_namespace, source_namespace, source_table_info) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
+    let (destination_namespace, source) = tokio::join!(
         // The destination is read uncached: it is the one resolution here with no version
         // anchor to detect staleness against, and a stale `ident -> id` entry is not
         // invalidated across replicas, so it would outlive the request, fail every retry,
@@ -186,77 +183,50 @@ async fn authorize_rename_table<A: Authorizer + Clone, C: CatalogStore, S: Secre
             warehouse_id,
             &destination.namespace
         ),
-        C::get_namespace(warehouse_id, &source.namespace, catalog_state.clone(),),
-        C::get_table_info(
+        resolve_table_by_name(
+            state,
+            CachePolicy::Use,
             warehouse_id,
-            source.clone(),
+            source,
             TabularListFlags::active(),
-            catalog_state.clone(),
-        )
+        ),
     );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let source_namespace = authorizer.require_namespace_presence(
-        warehouse_id,
-        source.namespace.clone(),
-        source_namespace,
-    )?;
-    let source_table_info =
-        authorizer.require_table_presence(warehouse_id, source.clone(), source_table_info)?;
-
-    let (warehouse, source_namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        source_namespace,
-        &source_table_info,
-        AuthZCannotSeeTable::new_not_found(warehouse_id, source.clone()),
-        authorizer,
-        catalog_state,
-    )
-    .await?;
-
-    let destination_namespace = destination_namespace?;
-    let (destination_namespace, source_table_info) = tokio::join!(
-        // Check 1)
-        authorizer.require_namespace_action(
+    // The source first: the check on the destination names the source table.
+    let source = authorizer
+        .require_table_action(request_metadata, source?, CatalogTableAction::Rename)
+        .await?;
+    let destination_namespace = authorizer
+        .require_namespace_action(
             request_metadata,
-            destination_namespace,
+            destination_namespace?,
             CatalogNamespaceAction::CreateTable {
                 name: Some(destination.name.clone()),
-                table_id: Some(source_table_info.table_id()),
-                properties: Arc::new(source_table_info.properties().clone().into_iter().collect()),
+                table_id: Some(source.tabular().table_id()),
+                properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
             },
-        ),
-        // Check 2)
-        authorizer.require_table_action(
-            request_metadata,
-            &warehouse,
-            &source_namespace,
-            source.clone(),
-            Ok::<_, RequireTableActionError>(Some(source_table_info)),
-            CatalogTableAction::Rename,
         )
-    );
+        .await?;
 
-    let (destination_namespace, source_table_info) = authorize_tabular_move(
+    let source_namespace = source.namespace().clone();
+    let (destination_namespace, source) = authorize_tabular_move(
         authorizer,
         request_metadata,
         TabularRenameEnds {
             source_namespace: &source_namespace,
-            destination_namespace: destination_namespace?,
+            destination_namespace,
             move_destination,
         },
-        source_table_info?,
-        |info, destination| {
+        source,
+        |source, destination| {
             authorizer.require_table_action(
                 request_metadata,
-                &warehouse,
-                &source_namespace,
-                source.clone(),
-                Ok::<_, RequireTableActionError>(Some(info)),
+                source.into(),
                 CatalogTableAction::Move { destination },
             )
         },
     )
     .await?;
 
+    let (warehouse, _, source_table_info) = source.into_parts();
     Ok((warehouse, destination_namespace, source_table_info))
 }

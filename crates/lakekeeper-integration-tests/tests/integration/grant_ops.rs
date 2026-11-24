@@ -2024,7 +2024,8 @@ async fn deactivating_a_warehouse_hides_child_grants_but_not_its_own(pool: PgPoo
     .await
     .unwrap_err();
     assert_eq!(err.error.code, 404);
-    assert_eq!(err.error.r#type, "NoSuchWarehouseException");
+    assert_eq!(err.error.r#type, "NoSuchTableException");
+    assert_eq!(err.error.message, "Error getting tabular from catalog");
 
     // The roll-up still reports the table grant, which is how an administrator can
     // see that it survives the deactivation.

@@ -6,12 +6,15 @@ A refusal that answers the caller with "not found" for another entity now says w
 
 New field on failed authorization records:
 
-- `failure_entity_type`: the `entity_type` of the entity the failure is about, when the record does not name it. A request for a namespace in a warehouse that does not exist is recorded on the namespace with `failure_entity_type: "warehouse"`. Absent when the failure is about an entity the record names.
+- `failure_entity_type`: the `entity_type` of the entity the failure is about, when the record does not name it. A request for a namespace in a warehouse that does not exist is recorded on the namespace with `failure_entity_type: "warehouse"`. A request for a table, view or generic table whose warehouse or namespace does not exist is recorded on the tabular with `failure_entity_type: "warehouse"` or `"namespace"`. Absent when the failure is about an entity the record names.
 
 Changed answers and values:
 
 - A warehouse the caller may not see: the record carries `cannot_see_resource` in place of `action_forbidden`. The response does not change.
 - A namespace request in a warehouse that does not exist: the caller gets "namespace not found" in place of "warehouse not found", and the record's error is `NoSuchNamespaceException`. The `failure_reason` stays `resource_not_found`.
+- A table, view or generic-table request whose warehouse or namespace does not exist: the caller gets "not found" for the tabular in place of "warehouse not found" or "namespace not found", and the record's error is `NoSuchTableException`, `NoSuchViewException` or `NoSuchGenericTableException`. The `failure_reason` stays `resource_not_found`.
+- A refused action on a table, view or generic table that the request named by id: the record's error names it by id, not by name.
+- A rename of a table or generic table that is refused on both ends: the caller gets the refusal of the source, and the record carries it.
 - Listing, controlling or scheduling the tasks of a table, view or generic table the caller may not see, and undropping one: the caller gets "not found", and the record carries `cannot_see_resource` in place of `action_forbidden`. A caller who may see it but not act still gets "forbidden", recorded as `action_forbidden`.
 
 **What to do:** To tell a refused entity from the entity above it, read `failure_entity_type`. If you alert on `action_forbidden` for warehouses the caller cannot see, or for these task and undrop requests, also match `cannot_see_resource`.

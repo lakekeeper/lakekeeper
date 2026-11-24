@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use iceberg::spec::TableMetadata;
 use lakekeeper_io::Location;
@@ -171,12 +171,6 @@ pub(super) async fn registered_table_result<A: Authorizer>(
 async fn storage_permissions_on_registered_table<A: Authorizer>(
     table: &RegisteredTable<'_, A>,
 ) -> Result<Option<StoragePermissions>> {
-    let parent_namespaces: HashMap<_, _> = table
-        .namespace
-        .parents
-        .iter()
-        .map(|ns| (ns.namespace_id(), ns.clone()))
-        .collect();
     let on_table = |action| {
         (
             &table.namespace.namespace,
@@ -191,10 +185,10 @@ async fn storage_permissions_on_registered_table<A: Authorizer>(
     let table_ident = &table.table_info.tabular_ident;
     let decision = table
         .authorizer
-        .are_allowed_table_actions_arr(
+        .are_allowed_table_actions_vec(
             table.request_metadata,
             table.warehouse,
-            &parent_namespaces,
+            &table.namespace.parents_by_id(),
             &[
                 on_table(CatalogTableAction::GetMetadata),
                 on_table(CatalogTableAction::ReadData),
@@ -203,8 +197,10 @@ async fn storage_permissions_on_registered_table<A: Authorizer>(
         )
         .await
         .map_err(RequireTableActionError::from)
-        .and_then(|allowed| {
-            let [can_get_metadata, can_read, can_write] = allowed.into_inner();
+        .and_then(|decisions| {
+            let [can_get_metadata, can_read, can_write] = decisions.into_allowed()[..] else {
+                unreachable!("a batch of three actions has three decisions");
+            };
             if can_get_metadata {
                 Ok(StoragePermissions::from_data_privileges(
                     can_read, can_write,
