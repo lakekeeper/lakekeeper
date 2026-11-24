@@ -84,8 +84,8 @@ use crate::{
         TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
-            AuthzWarehouseOps, CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction,
-            GrantResource, emit_bootstrap_grants_async, write_bootstrap_grants,
+            CatalogNamespaceAction, CatalogTableAction, GrantResource, emit_bootstrap_grants_async,
+            write_bootstrap_grants,
         },
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
@@ -392,23 +392,19 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             ),
             resolve_namespace_by_name(&state.v1_state, CachePolicy::Use, warehouse_id, provided_ns)
         );
-        let warehouse = async {
-            let warehouse = authorizer
-                .require_warehouse_action(
-                    event_ctx.request_metadata(),
-                    warehouse?,
-                    CatalogWarehouseAction::Use,
-                )
-                .await?;
-            Ok::<_, AuthZError>(warehouse)
-        }
-        .await
-        .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
+        let warehouse =
+            warehouse.map_err(|e| event_ctx.emit_early_authz_failure(AuthZError::from(e)))?;
         // Before any storage read. `CreateTable` is checked after the read: its properties
         // and table id are only known from the metadata file.
-        register_table::authorize_register_on_warehouse(&authorizer, &event_ctx, &warehouse)
-            .await?;
-        let warehouse = warehouse.into_warehouse();
+        let warehouse = register_table::authorize_register_on_warehouse(
+            &authorizer,
+            &event_ctx,
+            warehouse_id,
+            warehouse,
+            provided_ns,
+        )
+        .await?
+        .into_warehouse();
         let namespace = async {
             let namespace = authorizer
                 .require_namespace_action(

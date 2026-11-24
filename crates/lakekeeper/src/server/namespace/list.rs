@@ -32,13 +32,25 @@ pub(super) async fn authorize_namespace_list<
         warehouse_id,
     )
     .await?;
-    let warehouse = authorizer
-        .require_warehouse_action(
-            request_metadata,
-            warehouse,
-            CatalogWarehouseAction::ListNamespaces,
-        )
-        .await?;
+    let action = CatalogWarehouseAction::ListNamespaces;
+    // With a parent, the parent is the deepest object the request names.
+    let warehouse = match parent {
+        Some(parent) => {
+            authorizer
+                .require_warehouse_actions_for_namespace(
+                    request_metadata,
+                    warehouse,
+                    parent.into(),
+                    &[action],
+                )
+                .await?
+        }
+        None => {
+            authorizer
+                .require_warehouse_action(request_metadata, warehouse, action)
+                .await?
+        }
+    };
     let [can_list_everything] = authorizer
         .are_allowed_warehouse_actions_arr(
             request_metadata,

@@ -5,17 +5,18 @@ use crate::{
     api::RequestMetadata,
     service::{
         ArcResolvedWarehouse, CatalogBackendError, CatalogGetWarehouseByIdError,
-        DatabaseIntegrityError, ResolvedWarehouse, WarehouseIdNotFound,
+        DatabaseIntegrityError, NamespaceIdentOrId, ResolvedWarehouse, WarehouseIdNotFound,
         authz::{
-            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
-            AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogWarehouseAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            AuthZCannotSeeNamespace, AuthZError, AuthorizationBackendUnavailable,
+            AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
+            Authorizer, AuthzBadRequest, BackendUnavailableOrCountMismatch,
+            CannotInspectPermissions, CatalogWarehouseAction, IsAllowedActionError, MustUse,
+            UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
             hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
         },
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource,
+            AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
         requested_objects::{
@@ -316,6 +317,36 @@ pub trait AuthzWarehouseOps: Authorizer {
                 Err(AuthZCannotUseWarehouseId::new_hidden(warehouse_id).into())
             }
         }
+    }
+
+    /// Requires every one of `actions` on the warehouse of a request that names `namespace`
+    /// in it, as [`Self::require_warehouse_actions`] does. A missing warehouse, or one the
+    /// caller cannot use, answers like the namespace, the deepest object the request names;
+    /// the record names the warehouse as the entity that failed.
+    async fn require_warehouse_actions_for_namespace<
+        A: Into<Self::WarehouseAction> + Clone + Send + Sync,
+    >(
+        &self,
+        metadata: &RequestMetadata,
+        warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
+        namespace: NamespaceIdentOrId,
+        actions: &[A],
+    ) -> Result<WarehouseDecisionScope, AuthZError> {
+        self.require_warehouse_actions(metadata, warehouse, actions)
+            .await
+            .map_err(|refusal| match refusal {
+                RequireWarehouseActionError::AuthZCannotUseWarehouseId(warehouse) => {
+                    AuthZCannotSeeNamespace::new(
+                        warehouse.warehouse_id,
+                        namespace,
+                        warehouse.resource_not_found,
+                        vec![],
+                    )
+                    .with_failure_entity_type(EntityType::Warehouse)
+                    .into()
+                }
+                refusal => refusal.into(),
+            })
     }
 
     async fn is_allowed_warehouse_action(

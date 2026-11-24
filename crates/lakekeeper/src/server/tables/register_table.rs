@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use iceberg::spec::TableMetadata;
+use iceberg::{NamespaceIdent, spec::TableMetadata};
 use lakekeeper_io::Location;
 
 use crate::{
+    WarehouseId,
     api::{
         ErrorModel,
         iceberg::v1::{
@@ -28,7 +29,7 @@ use crate::{
             EventDispatcher,
             context::{APIEventActions, ResolutionState, UserProvidedEntity},
         },
-        requested_objects::WarehouseDecisionScope,
+        requested_objects::{AwaitingAuthorization, WarehouseDecisionScope},
         storage::{StorageCredential, StoragePermissions, credential_revalidate_after_ms},
     },
 };
@@ -36,11 +37,15 @@ use crate::{
 /// Registering adopts files that are already in storage, so it needs `RegisterTable` on the
 /// warehouse as well as `CreateTable` on the namespace. Asked before the metadata file is read,
 /// and recorded on its own. A refusal also refuses the call's `CreateTable`, recorded as well.
+/// A missing warehouse, or one the caller cannot use, answers like `namespace`, the deepest
+/// object a register names.
 pub(super) async fn authorize_register_on_warehouse<A, P, R, Act>(
     authorizer: &A,
     event_ctx: &APIEventContext<P, R, Act>,
-    warehouse: &WarehouseDecisionScope,
-) -> Result<()>
+    warehouse_id: WarehouseId,
+    warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
+    namespace: &NamespaceIdent,
+) -> Result<WarehouseDecisionScope>
 where
     A: Authorizer,
     P: UserProvidedEntity,
@@ -51,14 +56,15 @@ where
     let register_ctx = APIEventContext::for_warehouse(
         event_ctx.request_metadata_arc(),
         event_ctx.dispatcher().clone(),
-        warehouse.warehouse().warehouse_id,
+        warehouse_id,
         action.clone(),
     );
     let authz_result = authorizer
-        .require_warehouse_action(
+        .require_warehouse_actions_for_namespace(
             register_ctx.request_metadata(),
-            warehouse.clone().into(),
-            action,
+            warehouse,
+            namespace.into(),
+            &[action],
         )
         .await
         .map_err(|refusal| {
@@ -69,8 +75,8 @@ where
                 error,
             }
         });
-    let (_register_ctx, _) = register_ctx.emit_authz(authz_result)?;
-    Ok(())
+    let (_register_ctx, warehouse) = register_ctx.emit_authz(authz_result)?;
+    Ok(warehouse)
 }
 
 /// A failure already recorded on one context, to record it on another.

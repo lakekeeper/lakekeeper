@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_ext::catalog::rest::{
-    CommitTableRequest, CommitTransactionRequest, ErrorModel, RenameTableRequest,
+    CommitTableRequest, CommitTransactionRequest, CreateNamespaceRequest, ErrorModel,
+    RegisterTableRequest, RenameTableRequest,
 };
 use lakekeeper::{
     WarehouseId,
@@ -13,7 +14,7 @@ use lakekeeper::{
         ApiContext,
         data::v1::generic_tables::{GenericTableParameters, GenericTableService as _},
         iceberg::{
-            types::{DropParams, Prefix},
+            types::{DropParams, PageToken, Prefix},
             v1::{
                 DataAccessMode, NamespaceParameters, TableParameters, ViewParameters,
                 namespace::{GetNamespacePropertiesQuery, NamespaceService},
@@ -22,12 +23,14 @@ use lakekeeper::{
             },
         },
         management::v1::{
-            ApiServer, namespace::NamespaceManagementService as _, warehouse::TabularDeleteProfile,
+            ApiServer,
+            namespace::{MoveNamespaceRequest, NamespaceManagementService as _},
+            warehouse::TabularDeleteProfile,
         },
     },
     server::{CatalogServer, NAMESPACE_ID_PROPERTY},
     service::{
-        CatalogTabularOps as _, NamespaceId, State, TabularListFlags, UserId,
+        CatalogTabularOps as _, ListNamespacesQuery, NamespaceId, State, TabularListFlags, UserId,
         authz::tests::HidingAuthorizer,
         events::{AuthorizationFailureReason, EventListener, context::EntityType},
     },
@@ -235,6 +238,170 @@ async fn a_missing_or_hidden_parent_is_recorded_once(pool: PgPool) {
     assert_eq!(
         listener.failure_entity_types(),
         vec![Some(EntityType::Warehouse), None, None]
+    );
+}
+
+async fn register_in_ns(f: &Fixture, prefix: String) -> ErrorModel {
+    CatalogServer::register_table(
+        NamespaceParameters {
+            prefix: Some(Prefix(prefix)),
+            namespace: NamespaceIdent::new("ns".to_string()),
+        },
+        RegisterTableRequest::builder()
+            .name("registered".to_string())
+            .metadata_location("s3://tests/registered/metadata/0.metadata.json".to_string())
+            .build(),
+        DataAccessMode::default(),
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
+/// Routes that ask the warehouse, or load it with a namespace, answer a missing warehouse, and
+/// a warehouse the caller may not use, like the deepest object the request names: a register
+/// names the namespace it registers into, a create or a list with a parent the parent, and a
+/// move the namespace it moves.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_missing_or_unusable_warehouse_answers_like_the_requested_object(pool: PgPool) {
+    let f = fixture(pool).await;
+    f.ctx
+        .v1_state
+        .authz
+        .hide(&format!("warehouse:{}", f.warehouse_id));
+    let p = f.prefix();
+    let missing_id = WarehouseId::new_random();
+    let missing = missing_id.to_string();
+
+    let create_child = |prefix: String, parent: &str| {
+        let ctx = f.ctx.clone();
+        let namespace = NamespaceIdent::from_vec(vec![parent.to_string(), "child".to_string()]);
+        async move {
+            CatalogServer::create_namespace(
+                Some(Prefix(prefix)),
+                CreateNamespaceRequest {
+                    namespace: namespace.unwrap(),
+                    properties: None,
+                },
+                ctx,
+                random_request_metadata(),
+            )
+            .await
+            .unwrap_err()
+            .error
+        }
+    };
+    let list_children = |prefix: String| {
+        let ctx = f.ctx.clone();
+        async move {
+            CatalogServer::list_namespaces(
+                Some(Prefix(prefix)),
+                ListNamespacesQuery {
+                    page_token: PageToken::NotSpecified,
+                    page_size: None,
+                    parent: Some(NamespaceIdent::new("ns".to_string())),
+                    return_uuids: false,
+                    return_protection_status: false,
+                },
+                ctx,
+                random_request_metadata(),
+            )
+            .await
+            .unwrap_err()
+            .error
+        }
+    };
+    let cases = [
+        (&missing, "ns", register_in_ns(&f, missing.clone()).await),
+        (&p, "ns", register_in_ns(&f, p.clone()).await),
+        (&missing, "ns", create_child(missing.clone(), "ns").await),
+        (
+            &p,
+            "missing_ns",
+            create_child(p.clone(), "missing_ns").await,
+        ),
+        (&missing, "ns", list_children(missing.clone()).await),
+        (&p, "ns", list_children(p.clone()).await),
+    ];
+    for (i, (prefix, namespace, error)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            answer(&error),
+            namespace_not_found(prefix, &format!("name '{namespace}'")),
+            "case {i}"
+        );
+    }
+
+    let move_namespace = |namespace_id: NamespaceId, warehouse_id: WarehouseId| {
+        let ctx = f.ctx.clone();
+        async move {
+            ApiServer::move_namespace(
+                namespace_id,
+                warehouse_id,
+                MoveNamespaceRequest {
+                    destination: NamespaceIdent::new("moved".to_string()),
+                    force: false,
+                },
+                ctx,
+                random_request_metadata(),
+            )
+            .await
+            .unwrap_err()
+            .error
+        }
+    };
+    let missing_ns_id = NamespaceId::from(Uuid::now_v7());
+    assert_eq!(
+        answer(&move_namespace(f.ns_id, missing_id).await),
+        namespace_not_found(&missing, &format!("id '{}'", f.ns_id))
+    );
+    assert_eq!(
+        answer(&move_namespace(missing_ns_id, f.warehouse_id).await),
+        namespace_not_found(&p, &format!("id '{missing_ns_id}'"))
+    );
+}
+
+/// A register asks whether the caller may use the warehouse once, together with
+/// `RegisterTable`. In a warehouse the caller may not use, it answers like a missing namespace
+/// and records the refusal on the warehouse and on the namespace, as a refused `RegisterTable`
+/// does. The namespace's record names the warehouse as the entity that failed.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_register_in_a_hidden_warehouse_is_recorded_like_a_refused_register(pool: PgPool) {
+    let f = fixture(pool).await;
+    f.ctx
+        .v1_state
+        .authz
+        .hide(&format!("warehouse:{}", f.warehouse_id));
+    let p = f.prefix();
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let error = register_in_ns(&f, p.clone()).await;
+
+    assert_eq!(answer(&error), namespace_not_found(&p, "name 'ns'"));
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::CannotSeeResource; 2]
+    );
+    // The two records are written concurrently.
+    let mut records: Vec<_> = listener
+        .failed_entity_types()
+        .into_iter()
+        .zip(listener.failure_entity_types())
+        .collect();
+    records.sort();
+    assert_eq!(
+        records,
+        vec![
+            (vec![EntityType::Warehouse], None),
+            (vec![EntityType::Namespace], Some(EntityType::Warehouse)),
+        ]
     );
 }
 
