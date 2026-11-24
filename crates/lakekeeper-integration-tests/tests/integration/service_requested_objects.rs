@@ -10,7 +10,8 @@ use lakekeeper::{
     server::NAMESPACE_ID_PROPERTY,
     service::{
         CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, CatalogWarehouseOps as _,
-        NamespaceId, TableId, TabularListFlags, UserId, WarehouseStatus, WriteTransaction,
+        NamespaceId, TableId, TabularIdentBorrowed, TabularListFlags, UserId, WarehouseStatus,
+        WriteTransaction,
         authz::{
             AllowAllAuthorizer, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthzNamespaceOps as _, AuthzWarehouseOps as _, CatalogGenericTableAction,
@@ -18,8 +19,9 @@ use lakekeeper::{
         },
         events::{AuthorizationFailureSource as _, context::EntityType},
         requested_objects::{
-            AwaitingAuthorization, TableDecisionScope, resolve_found_tabular_in_warehouse,
-            resolve_generic_table_by_id, resolve_generic_table_by_name, resolve_namespace_by_id,
+            AwaitingAuthorization, RequestedLoadChain, TableDecisionScope,
+            resolve_found_tabular_in_warehouse, resolve_generic_table_by_id,
+            resolve_generic_table_by_name, resolve_load_chain, resolve_namespace_by_id,
             resolve_namespace_by_name, resolve_table_by_id, resolve_table_by_name,
             resolve_view_by_id, resolve_view_by_name, resolve_warehouse_by_id,
         },
@@ -625,4 +627,99 @@ async fn a_parent_still_older_after_it_loads_again_answers_like_a_missing_one(po
             Err(("NoSuchTableException".to_string(), Some(missing_parent)))
         );
     }
+}
+
+/// A warehouse and a namespace that another instance updated after this instance cached them
+/// load again before a load chain is decided: the table the chain ends at carries the newer
+/// versions.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_load_chain_loads_its_outdated_parents_again(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    let created = create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
+    let namespace_id = NamespaceId::from(
+        uuid::Uuid::parse_str(&created.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY])
+            .unwrap(),
+    );
+    create_table(ctx.clone(), &prefix, "ns", "t", false)
+        .await
+        .unwrap();
+    let state = &ctx.v1_state;
+    let metadata = caller();
+    let target = ident("ns", "t");
+    let requested = RequestedLoadChain::new(
+        &metadata,
+        warehouse_id,
+        TabularIdentBorrowed::Table(&target),
+        None,
+    )
+    .unwrap();
+    let load = async || {
+        let flags = TabularListFlags::active();
+        let chain = resolve_load_chain(state, CachePolicy::Use, &requested, flags)
+            .await
+            .unwrap();
+        let (table, _) = state
+            .authz
+            .require_table_load(&metadata, chain)
+            .await
+            .unwrap();
+        table
+    };
+    // The first load caches the warehouse and the namespace.
+    let before = load().await;
+
+    // Another instance renames the warehouse and updates the namespace; this instance keeps
+    // its cached entries.
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
+        .await
+        .unwrap();
+    PostgresBackend::rename_warehouse(warehouse_id, "renamed", &mut transaction)
+        .await
+        .unwrap();
+    PostgresBackend::update_namespace_properties(
+        warehouse_id,
+        namespace_id,
+        &HashMap::from([("updated".to_string(), "yes".to_string())]),
+        &[],
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+    let cached_warehouse = PostgresBackend::get_warehouse_by_id_cache_aware(
+        warehouse_id,
+        WarehouseStatus::active(),
+        CachePolicy::Use,
+        state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cached_warehouse.name, before.warehouse().name);
+    let cached_namespace = PostgresBackend::get_namespace_cache_aware(
+        warehouse_id,
+        NamespaceIdent::new("ns".to_string()),
+        CachePolicy::Use,
+        state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cached_namespace.version(), before.namespace().version());
+
+    let after = load().await;
+    assert_eq!(after.warehouse().name, "renamed");
+    assert!(after.namespace().version() > before.namespace().version());
+    assert_eq!(
+        after.namespace().properties().unwrap().get("updated"),
+        Some(&"yes".to_string())
+    );
 }

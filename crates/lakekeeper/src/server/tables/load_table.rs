@@ -5,7 +5,7 @@ use iceberg_ext::catalog::rest::{ETag, Labels};
 use lakekeeper_io::Location;
 
 use crate::{
-    CONFIG, WarehouseId,
+    WarehouseId,
     api::iceberg::v1::{
         ApiContext, LoadTableResult, LoadTableResultOrNotModified, Result, TableIdent,
         TableParameters,
@@ -16,22 +16,21 @@ use crate::{
         labels::{load_labels, retain_schema_fields},
         maybe_get_secret, require_warehouse_id,
         tables::{
-            authorize_load_table,
             etag::{StorageAccess, TableETag, TableResponseShape},
-            load_response_config, parse_location, validate_referenced_by,
-            validate_table_or_view_ident,
+            load_response_config, parse_location, validate_table_or_view_ident,
         },
     },
     service::{
         ArcResolvedWarehouse, AuthZTableInfo as _, BasicTabularInfo, CachePolicy, CatalogStore,
         CatalogTableOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
-        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularId, TabularListFlags,
-        TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
-        authz::{Authorizer, AuthzWarehouseOps, CatalogTableAction},
+        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularId, TabularIdentBorrowed,
+        TabularListFlags, TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
+        authz::{AuthZTableOps as _, Authorizer, AuthzWarehouseOps, CatalogTableAction},
         events::{
             APIEventContext,
             context::{ResolvedTable, authz_to_error_no_audit},
         },
+        requested_objects::{RequestedLoadChain, resolve_load_chain},
         secrets::SecretStore,
         storage::{StoragePermissions, TableConfig, credential_revalidate_after_ms, now_epoch_ms},
     },
@@ -99,36 +98,35 @@ pub(crate) async fn load_table_with_flags<
         }
         return Err(e);
     }
-    validate_referenced_by(
+    let chain = RequestedLoadChain::new(
+        &request_metadata,
+        warehouse_id,
+        TabularIdentBorrowed::Table(&table),
         referenced_by.as_deref(),
-        &table,
-        CONFIG.referenced_by.max_nesting_depth,
     )?;
 
     // ------------------- AUTHZ -------------------
-    let authorizer = state.v1_state.authz;
-    let catalog_state = state.v1_state.catalog;
-
     let event_ctx = APIEventContext::for_table(
         Arc::new(request_metadata.clone()),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         table.clone(),
         CatalogTableAction::GetMetadata,
     );
-
-    let (event_ctx, (warehouse, table_info, storage_permissions)) = event_ctx.emit_authz(
-        authorize_load_table::<C, A>(
-            &request_metadata,
-            table,
-            warehouse_id,
-            list_flags,
-            authorizer.clone(),
-            catalog_state.clone(),
-            referenced_by.as_deref(),
-        )
-        .await,
-    )?;
+    let authz_result = async {
+        let chain =
+            resolve_load_chain(&state.v1_state, CachePolicy::Use, &chain, list_flags).await?;
+        state
+            .v1_state
+            .authz
+            .require_table_load(&request_metadata, chain)
+            .await
+    }
+    .await;
+    let (event_ctx, (table_scope, storage_permissions)) = event_ctx.emit_authz(authz_result)?;
+    let (warehouse, _, table_info) = table_scope.into_parts();
+    let authorizer = state.v1_state.authz;
+    let catalog_state = state.v1_state.catalog;
 
     let mut event_ctx = event_ctx.resolve(ResolvedTable {
         warehouse,

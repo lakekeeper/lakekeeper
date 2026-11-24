@@ -18,6 +18,7 @@
 
 mod awaiting_authorization;
 mod decision_scope;
+mod load_chain;
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +26,7 @@ use iceberg_ext::catalog::rest::ErrorModel;
 
 #[cfg(test)]
 pub(crate) use self::decision_scope::test_objects;
+pub(in crate::service) use self::load_chain::LoadChainEnd;
 pub use self::{
     awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
     decision_scope::{
@@ -32,6 +34,7 @@ pub use self::{
         NamespaceDecisionScope, TableDecisionScope, TabularDecisionScope, ViewDecisionScope,
         WarehouseDecisionScope,
     },
+    load_chain::{LoadChain, RequestedLoadChain, resolve_load_chain},
 };
 use crate::{
     WarehouseId,

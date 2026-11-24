@@ -16,6 +16,7 @@ use crate::{
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogViewAction,
             IsAllowedActionError, MustUse, UserOrRole,
             access_check::ActingPrincipal,
+            load_chain::decide_load_chain,
             tabular::{ViewKind, are_allowed_tabular_actions, require_actions_on_tabular},
         },
         catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
@@ -24,7 +25,7 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, MissingObject, ViewDecisionScope,
+            AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject, ViewDecisionScope,
             resolve_view_by_id,
         },
         secrets::SecretStore,
@@ -258,17 +259,17 @@ delegate_authorization_failure_source!(RequireViewActionError => {
 
 #[async_trait::async_trait]
 pub trait AuthZViewOps: Authorizer {
-    fn require_view_presence<T: AuthZViewInfo>(
+    /// Decides a load of a view through `chain`: the view's scope. The first refused view of
+    /// the chain answers "view not found"; a missing entry, or a view the principal cannot
+    /// see, answers "not found".
+    async fn require_view_load(
         &self,
-        warehouse_id: WarehouseId,
-        user_provided_view: impl Into<ViewIdentOrId> + Send,
-        view: Result<Option<T>, impl Into<RequireViewActionError> + Send>,
-    ) -> Result<T, RequireViewActionError> {
-        let view = view.map_err(Into::into)?;
-        let Some(view) = view else {
-            return Err(AuthZCannotSeeView::new_not_found(warehouse_id, user_provided_view).into());
-        };
-        Ok(view)
+        metadata: &RequestMetadata,
+        chain: AwaitingAuthorization<LoadChain>,
+    ) -> Result<ViewDecisionScope, AuthZError> {
+        decide_load_chain::<ViewKind, Self, ViewInfo>(self, metadata, chain)
+            .await
+            .map(|(view, ())| view)
     }
 
     /// Requires `action` on the view, and in the same call whether the caller can see it. A

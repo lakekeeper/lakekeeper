@@ -18,6 +18,7 @@ use crate::{
             CannotInspectPermissions, CatalogGenericTableAction, IsAllowedActionError, MustUse,
             UserOrRole,
             access_check::ActingPrincipal,
+            load_chain::decide_load_chain,
             tabular::{GenericTableKind, are_allowed_tabular_actions, require_actions_on_tabular},
         },
         events::{
@@ -25,9 +26,10 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, GenericTableDecisionScope, MissingObject,
-            resolve_generic_table_by_id,
+            AwaitingAuthorization, FoundOrMissing, GenericTableDecisionScope, LoadChain,
+            MissingObject, resolve_generic_table_by_id,
         },
+        storage::StoragePermissions,
     },
 };
 
@@ -257,6 +259,18 @@ delegate_authorization_failure_source!(RequireGenericTableActionError => {
 
 #[async_trait::async_trait]
 pub trait AuthZGenericTableOps: Authorizer {
+    /// Decides a load of a generic table through `chain`: the generic table's scope, and the
+    /// storage permissions its read and write decisions give. The first refused view of the
+    /// chain answers "view not found"; a missing entry, or a generic table the principal
+    /// cannot see, answers "not found".
+    async fn require_generic_table_load(
+        &self,
+        metadata: &RequestMetadata,
+        chain: AwaitingAuthorization<LoadChain>,
+    ) -> Result<(GenericTableDecisionScope, Option<StoragePermissions>), AuthZError> {
+        decide_load_chain::<GenericTableKind, Self, GenericTabularInfo>(self, metadata, chain).await
+    }
+
     /// Requires `action` on the generic table, and in the same call whether the caller can
     /// see it. A refusal names the generic table as the request named it.
     async fn require_generic_table_action(

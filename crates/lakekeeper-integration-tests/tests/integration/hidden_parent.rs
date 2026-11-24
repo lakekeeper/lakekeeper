@@ -13,10 +13,10 @@ use lakekeeper::{
         iceberg::{
             types::{DropParams, Prefix},
             v1::{
-                NamespaceParameters, ViewParameters,
+                DataAccessMode, NamespaceParameters, TableParameters, ViewParameters,
                 namespace::{GetNamespacePropertiesQuery, NamespaceService},
-                tables::TablesService as _,
-                views::ViewService as _,
+                tables::{LoadTableRequest, TablesService as _},
+                views::{LoadViewRequest, ViewService as _},
             },
         },
         management::v1::{
@@ -283,6 +283,52 @@ async fn drop_generic_table(f: &Fixture, prefix: &str, namespace: &str, name: &s
     .error
 }
 
+async fn load_table(f: &Fixture, prefix: &str, namespace: &str, name: &str) -> ErrorModel {
+    CatalogServer::load_table(
+        TableParameters {
+            prefix: Some(Prefix(prefix.to_string())),
+            table: tabular(namespace, name),
+        },
+        LoadTableRequest::builder().build(),
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
+async fn load_view(f: &Fixture, prefix: &str, namespace: &str, name: &str) -> ErrorModel {
+    CatalogServer::load_view(
+        ViewParameters {
+            prefix: Some(Prefix(prefix.to_string())),
+            view: tabular(namespace, name),
+        },
+        LoadViewRequest::default(),
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
+async fn load_generic_table(f: &Fixture, prefix: &str, namespace: &str, name: &str) -> ErrorModel {
+    CatalogServer::load_generic_table(
+        GenericTableParameters {
+            prefix: Some(Prefix(prefix.to_string())),
+            namespace: NamespaceIdent::new(namespace.to_string()),
+            table_name: name.to_string(),
+        },
+        f.ctx.clone(),
+        DataAccessMode::default(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
 /// The answer for a tabular of the kind `error_type` names that is missing or hidden.
 fn tabular_not_found(error_type: &str) -> (u16, String, String, Vec<String>) {
     (
@@ -313,6 +359,15 @@ async fn a_missing_or_hidden_parent_answers_like_the_requested_tabular(pool: PgP
         ),
         (
             [
+                load_table(&f, &missing, "ns", "t").await,
+                load_table(&f, &p, "missing_ns", "t").await,
+                load_table(&f, &p, "ns", "missing_t").await,
+                load_table(&f, &p, "ns", "hidden_t").await,
+            ],
+            "NoSuchTableException",
+        ),
+        (
+            [
                 drop_view(&f, &missing, "ns", "v").await,
                 drop_view(&f, &p, "missing_ns", "v").await,
                 drop_view(&f, &p, "ns", "missing_v").await,
@@ -322,10 +377,28 @@ async fn a_missing_or_hidden_parent_answers_like_the_requested_tabular(pool: PgP
         ),
         (
             [
+                load_view(&f, &missing, "ns", "v").await,
+                load_view(&f, &p, "missing_ns", "v").await,
+                load_view(&f, &p, "ns", "missing_v").await,
+                load_view(&f, &p, "ns", "hidden_v").await,
+            ],
+            "NoSuchViewException",
+        ),
+        (
+            [
                 drop_generic_table(&f, &missing, "ns", "g").await,
                 drop_generic_table(&f, &p, "missing_ns", "g").await,
                 drop_generic_table(&f, &p, "ns", "missing_g").await,
                 drop_generic_table(&f, &p, "ns", "hidden_g").await,
+            ],
+            "NoSuchGenericTableException",
+        ),
+        (
+            [
+                load_generic_table(&f, &missing, "ns", "g").await,
+                load_generic_table(&f, &p, "missing_ns", "g").await,
+                load_generic_table(&f, &p, "ns", "missing_g").await,
+                load_generic_table(&f, &p, "ns", "hidden_g").await,
             ],
             "NoSuchGenericTableException",
         ),
@@ -341,8 +414,8 @@ async fn a_missing_or_hidden_parent_answers_like_the_requested_tabular(pool: PgP
     }
 }
 
-/// Each refused tabular request writes one record, on the tabular it names, with the missing
-/// parent it did not reach.
+/// Each refused tabular request, a drop or a load, writes one record, on the tabular it names,
+/// with the missing parent it did not reach.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_missing_or_hidden_tabular_is_recorded_once(pool: PgPool) {
     let f = fixture(pool).await;
@@ -359,29 +432,36 @@ async fn a_missing_or_hidden_tabular_is_recorded_once(pool: PgPool) {
     drop_table(&f, &p, "missing_ns", "t").await;
     drop_table(&f, &p, "ns", "missing_t").await;
     drop_table(&f, &p, "ns", "hidden_t").await;
+    load_table(&f, &missing, "ns", "t").await;
+    load_table(&f, &p, "missing_ns", "t").await;
+    load_table(&f, &p, "ns", "missing_t").await;
+    load_table(&f, &p, "ns", "hidden_t").await;
 
-    assert_eq!(listener.settled_counts(0, 4).await, (0, 4));
+    assert_eq!(listener.settled_counts(0, 8).await, (0, 8));
+    // The same four records for the drops and for the loads.
+    let reasons = [
+        AuthorizationFailureReason::ResourceNotFound,
+        AuthorizationFailureReason::ResourceNotFound,
+        AuthorizationFailureReason::ResourceNotFound,
+        AuthorizationFailureReason::CannotSeeResource,
+    ];
+    let missing_parents = [
+        Some(EntityType::Warehouse),
+        Some(EntityType::Namespace),
+        None,
+        None,
+    ];
     assert_eq!(
         listener.failure_reasons(),
-        vec![
-            AuthorizationFailureReason::ResourceNotFound,
-            AuthorizationFailureReason::ResourceNotFound,
-            AuthorizationFailureReason::ResourceNotFound,
-            AuthorizationFailureReason::CannotSeeResource,
-        ]
+        [reasons.clone(), reasons].concat()
     );
     assert_eq!(
         listener.failed_entity_types(),
-        vec![vec![EntityType::Table]; 4]
+        vec![vec![EntityType::Table]; 8]
     );
     assert_eq!(
         listener.failure_entity_types(),
-        vec![
-            Some(EntityType::Warehouse),
-            Some(EntityType::Namespace),
-            None,
-            None
-        ]
+        [missing_parents; 2].concat()
     );
 }
 

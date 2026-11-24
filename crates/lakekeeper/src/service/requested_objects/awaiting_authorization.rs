@@ -14,6 +14,32 @@ pub struct MissingObject<R> {
 }
 
 impl<R> MissingObject<R> {
+    /// `requested` in `warehouse_id`, missing itself, or below a missing parent of type
+    /// `missing_parent`.
+    pub(in crate::service) fn new(
+        warehouse_id: WarehouseId,
+        requested: R,
+        missing_parent: Option<EntityType>,
+    ) -> Self {
+        Self {
+            warehouse_id,
+            requested,
+            missing_parent,
+        }
+    }
+
+    /// The same missing object, named as `name` names it.
+    pub(in crate::service) fn map_requested<T>(
+        self,
+        name: impl FnOnce(R) -> T,
+    ) -> MissingObject<T> {
+        MissingObject {
+            warehouse_id: self.warehouse_id,
+            requested: name(self.requested),
+            missing_parent: self.missing_parent,
+        }
+    }
+
     #[must_use]
     pub fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
@@ -73,11 +99,11 @@ impl<S: DecisionScope> AwaitingAuthorization<S> {
         missing_parent: Option<EntityType>,
     ) -> Self {
         Self {
-            found_or_missing: FoundOrMissing::Missing(MissingObject {
+            found_or_missing: FoundOrMissing::Missing(MissingObject::new(
                 warehouse_id,
                 requested,
                 missing_parent,
-            }),
+            )),
         }
     }
 

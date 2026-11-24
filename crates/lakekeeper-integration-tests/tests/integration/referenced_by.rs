@@ -1318,6 +1318,43 @@ async fn load_table_through(
     .map(|_| ())
 }
 
+/// A chain is decided in chain order: a view the caller may not see answers before a missing
+/// table behind it. With the view allowed, the missing table answers.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_load_table_refused_view_answers_before_a_missing_table(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, wh) = SetupTestCatalog::builder()
+        .pool(pool)
+        .authorizer(authz.clone())
+        .build()
+        .setup()
+        .await;
+    setup_ns_and_table(&ctx, &wh).await;
+    create_invoker_view(&ctx, &wh, "invoker_view").await;
+    let view_key = view_object_key(&ctx, wh.warehouse_id, &table_ident("ns", "invoker_view")).await;
+    let load_missing = || {
+        Server::load_table(
+            TableParameters {
+                prefix: Some(prefix(&wh)),
+                table: table_ident("ns", "missing_table"),
+            },
+            LoadTableRequest::builder()
+                .referenced_by(Some(referenced_by(&[table_ident("ns", "invoker_view")])))
+                .build(),
+            ctx.clone(),
+            request_as_user("user_a"),
+        )
+    };
+
+    let err = load_missing().await.unwrap_err();
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND.as_u16(), "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchTableException", "{err:?}");
+
+    authz.hide(&view_key);
+    let err = load_missing().await.unwrap_err();
+    assert_view_not_found(&err);
+}
+
 /// A caller refused on the DEFINER entry view never makes the authorizer
 /// decide anything for the view's owner.
 #[lakekeeper_storage_postgres::db_test]
@@ -1464,9 +1501,10 @@ async fn test_load_table_failing_owner_lookup_surfaces_when_caller_allowed(pool:
     );
 }
 
-/// An INVOKER-only chain is decided in one call, which asks about tables before views.
+/// An INVOKER-only chain is decided in one round: one call for the views and one for the table,
+/// at the same time.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_load_table_invoker_chain_is_one_call(pool: PgPool) {
+async fn test_load_table_invoker_chain_is_one_round(pool: PgPool) {
     let authz = HidingAuthorizer::new();
     let (ctx, wh) = SetupTestCatalog::builder()
         .pool(pool)
@@ -1493,12 +1531,12 @@ async fn test_load_table_invoker_chain_is_one_call(pool: PgPool) {
     assert_eq!(
         tabular_checks_since(&authz, since),
         vec![
+            intermediate_view_checks(&view_key, None),
             vec![
                 tabular_check(&table_key, "GetMetadata", None),
                 tabular_check(&table_key, "ReadData", None),
                 tabular_check(&table_key, "WriteData", None),
             ],
-            intermediate_view_checks(&view_key, None),
         ]
     );
 }

@@ -29,6 +29,7 @@ use crate::{
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTableAction,
             IsAllowedActionError, MustUse, UserOrRole,
             access_check::ActingPrincipal,
+            load_chain::decide_load_chain,
             tabular::{TableKind, are_allowed_tabular_actions, require_actions_on_tabular},
         },
         catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
@@ -37,10 +38,11 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, MissingObject, TableDecisionScope,
+            AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject, TableDecisionScope,
             resolve_table_by_id,
         },
         secrets::SecretStore,
+        storage::StoragePermissions,
     },
 };
 
@@ -441,19 +443,16 @@ impl AuthorizationFailureSource for TaskNotFoundError {
 
 #[async_trait::async_trait]
 pub trait AuthZTableOps: Authorizer {
-    fn require_table_presence<T: AuthZTableInfo>(
+    /// Decides a load of a table through `chain`: the table's scope, and the storage
+    /// permissions its read and write decisions give. The first refused view of the chain
+    /// answers "view not found"; a missing entry, or a table the principal cannot see,
+    /// answers "not found".
+    async fn require_table_load(
         &self,
-        warehouse_id: WarehouseId,
-        user_provided_table: impl Into<TableIdentOrId> + Send,
-        table: Result<Option<T>, impl Into<RequireTableActionError> + Send>,
-    ) -> Result<T, RequireTableActionError> {
-        let table = table.map_err(Into::into)?;
-        let Some(table) = table else {
-            return Err(
-                AuthZCannotSeeTable::new_not_found(warehouse_id, user_provided_table).into(),
-            );
-        };
-        Ok(table)
+        metadata: &RequestMetadata,
+        chain: AwaitingAuthorization<LoadChain>,
+    ) -> Result<(TableDecisionScope, Option<StoragePermissions>), AuthZError> {
+        decide_load_chain::<TableKind, Self, TableInfo>(self, metadata, chain).await
     }
 
     /// Requires `action` on the table, and in the same call whether the caller can see it.

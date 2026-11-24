@@ -54,8 +54,13 @@ pub(super) trait TabularKind<A: Authorizer, I> {
     /// "Not found" for a tabular that is missing, or whose warehouse or namespace is
     /// missing.
     fn not_found(missing: MissingObject<Self::Requested>) -> Self::RequireError;
-    /// "Not found" for a tabular the caller cannot see.
-    fn hidden(warehouse_id: WarehouseId, requested: Self::Requested) -> Self::RequireError;
+    /// "Not found" for a tabular the principal cannot see. `is_delegated_execution` is set
+    /// for the owner of a DEFINER view.
+    fn hidden(
+        warehouse_id: WarehouseId,
+        requested: Self::Requested,
+        is_delegated_execution: bool,
+    ) -> Self::RequireError;
     /// "Forbidden" for `action` on a tabular the caller can see.
     fn forbidden(
         warehouse_id: WarehouseId,
@@ -108,8 +113,14 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
         AuthZCannotSeeTable::new_missing(missing).into()
     }
 
-    fn hidden(warehouse_id: WarehouseId, requested: TableIdentOrId) -> RequireTableActionError {
-        AuthZCannotSeeTable::new_forbidden(warehouse_id, requested).into()
+    fn hidden(
+        warehouse_id: WarehouseId,
+        requested: TableIdentOrId,
+        is_delegated_execution: bool,
+    ) -> RequireTableActionError {
+        AuthZCannotSeeTable::new_forbidden(warehouse_id, requested)
+            .with_delegated_execution(is_delegated_execution)
+            .into()
     }
 
     fn forbidden(
@@ -174,8 +185,14 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
         AuthZCannotSeeView::new_missing(missing).into()
     }
 
-    fn hidden(warehouse_id: WarehouseId, requested: ViewIdentOrId) -> RequireViewActionError {
-        AuthZCannotSeeView::new_forbidden(warehouse_id, requested).into()
+    fn hidden(
+        warehouse_id: WarehouseId,
+        requested: ViewIdentOrId,
+        is_delegated_execution: bool,
+    ) -> RequireViewActionError {
+        AuthZCannotSeeView::new_forbidden(warehouse_id, requested)
+            .with_delegated_execution(is_delegated_execution)
+            .into()
     }
 
     fn forbidden(
@@ -243,8 +260,11 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
     fn hidden(
         warehouse_id: WarehouseId,
         requested: GenericTableIdentOrId,
+        is_delegated_execution: bool,
     ) -> RequireGenericTableActionError {
-        AuthZCannotSeeGenericTable::new_forbidden(warehouse_id, requested).into()
+        AuthZCannotSeeGenericTable::new_forbidden(warehouse_id, requested)
+            .with_delegated_execution(is_delegated_execution)
+            .into()
     }
 
     fn forbidden(
@@ -332,7 +352,9 @@ where
             scope.requested().clone(),
             &action,
         )),
-        ObjectAccessOutcome::Hidden => Err(K::hidden(warehouse_id, scope.requested().clone())),
+        ObjectAccessOutcome::Hidden => {
+            Err(K::hidden(warehouse_id, scope.requested().clone(), false))
+        }
     }
 }
 

@@ -15,6 +15,7 @@ Changed answers and values:
 - A table, view or generic-table request whose warehouse or namespace does not exist: the caller gets "not found" for the tabular in place of "warehouse not found" or "namespace not found", and the record's error is `NoSuchTableException`, `NoSuchViewException` or `NoSuchGenericTableException`. The `failure_reason` stays `resource_not_found`.
 - A refused action on a table, view or generic table that the request named by id: the record's error names it by id, not by name.
 - A rename of a table or generic table that is refused on both ends: the caller gets the refusal of the source, and the record carries it.
+- A load through a `referenced-by` chain: a view the caller may not see answers before a missing entry behind it. The caller gets "view not found", and the record carries `cannot_see_resource` in place of `resource_not_found`. A load of a generic table answered this way already.
 - Listing, controlling or scheduling the tasks of a table, view or generic table the caller may not see, and undropping one: the caller gets "not found", and the record carries `cannot_see_resource` in place of `action_forbidden`. A caller who may see it but not act still gets "forbidden", recorded as `action_forbidden`.
 
 **What to do:** To tell a refused entity from the entity above it, read `failure_entity_type`. If you alert on `action_forbidden` for warehouses the caller cannot see, or for these task and undrop requests, also match `cannot_see_resource`.
