@@ -64,6 +64,12 @@ impl<R> MissingObject<R> {
         self.hidden
     }
 
+    /// The object as the request named it.
+    #[must_use]
+    pub fn requested(&self) -> &R {
+        &self.requested
+    }
+
     /// The object as the request named it. An answer names it the same way, so that it
     /// never tells the name of an object the caller named by id.
     pub fn into_requested(self) -> R {

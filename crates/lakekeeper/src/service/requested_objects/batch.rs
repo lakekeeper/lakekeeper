@@ -42,6 +42,23 @@ impl NamedTabular {
             | Self::GenericTable(FoundOrMissing::Missing(_)) => None,
         }
     }
+
+    /// The tabular as the request named it.
+    #[must_use]
+    pub fn requested(&self) -> TabularIdentOrId {
+        match self {
+            Self::Table(FoundOrMissing::Found(table)) => table.requested().clone().into(),
+            Self::Table(FoundOrMissing::Missing(missing)) => missing.requested().clone().into(),
+            Self::View(FoundOrMissing::Found(view)) => view.requested().clone().into(),
+            Self::View(FoundOrMissing::Missing(missing)) => missing.requested().clone().into(),
+            Self::GenericTable(FoundOrMissing::Found(generic_table)) => {
+                generic_table.requested().clone().into()
+            }
+            Self::GenericTable(FoundOrMissing::Missing(missing)) => {
+                missing.requested().clone().into()
+            }
+        }
+    }
 }
 
 /// The tabulars one request names, in request order, with their warehouse and the namespaces
@@ -160,6 +177,33 @@ where
         })
         .collect();
     Ok(ObjectBatchDecisionScope::new(parents.warehouse, parents.namespaces, named).into())
+}
+
+/// The tabulars `tabulars` of the active warehouse `warehouse_id`, named by id, such as those
+/// of an undrop, in request order and in one of the states of `flags`. The warehouse loads
+/// first; the tabulars below it load as [`resolve_tabular_batch_by_id_in_warehouse`] loads
+/// them.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_tabular_batch_by_id<A, C, S>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    tabulars: &[TabularId],
+    flags: TabularListFlags,
+) -> Resolved<ObjectBatchDecisionScope>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let Some(warehouse) = load_warehouse(state, cache_policy, warehouse_id).await? else {
+        let requested = tabulars.iter().copied().map(TabularIdentOrId::Id).collect();
+        return Ok(missing_warehouse(warehouse_id, requested));
+    };
+    let warehouse = WarehouseDecisionScope::new(warehouse);
+    resolve_tabular_batch_by_id_in_warehouse(state, &warehouse, tabulars, flags).await
 }
 
 /// The tables `tables` of the active warehouse `warehouse_id`, named by name, such as those

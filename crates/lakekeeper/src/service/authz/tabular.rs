@@ -19,9 +19,9 @@ use crate::{
             ActionOnGenericTable, ActionOnTable, ActionOnView, AuthZCannotSeeGenericTable,
             AuthZCannotSeeTable, AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError,
             AuthZGenericTableActionForbidden, AuthZTableActionForbidden, AuthZViewActionForbidden,
-            AuthorizationCountMismatch, AuthorizationDecision, Authorizer,
+            AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzWarehouseOps,
             BackendUnavailableOrCountMismatch, CatalogGenericTableAction, CatalogTableAction,
-            CatalogViewAction, GenericTableAction, IsAllowedActionError,
+            CatalogViewAction, CatalogWarehouseAction, GenericTableAction, IsAllowedActionError,
             RequireGenericTableActionError, RequireTableActionError, RequireViewActionError,
             TableAction, ViewAction,
             access_check::{
@@ -31,9 +31,10 @@ use crate::{
                 ObjectAccessOutcome, Refusal, apply_hiding_rules, conclude_require, require_asks,
             },
         },
+        events::context::EntityType,
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, MissingObject, NamedTabular,
-            ObjectBatchDecisionScope, TabularDecisionScope,
+            ObjectBatchDecisionScope, TabularDecisionScope, WarehouseDecisionScope,
         },
     },
 };
@@ -578,6 +579,53 @@ pub(super) async fn require_actions_on_named_tabulars<A: Authorizer>(
     answer_in_request_order(batch, refusals)
 }
 
+/// As [`require_actions_on_named_tabulars`], and asks in the same round whether the caller can
+/// use the warehouse of `batch`. A warehouse the caller cannot use hides every tabular of the
+/// batch, so the first answers "not found".
+pub(super) async fn require_actions_on_named_tabulars_in_usable_warehouse<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+    table_action: &A::TableAction,
+    view_action: &A::ViewAction,
+    generic_table_action: &A::GenericTableAction,
+) -> Result<ObjectBatchDecisionScope, AuthZError> {
+    let batch = open_batch(batch)?;
+    let warehouse = WarehouseDecisionScope::new(batch.warehouse().clone());
+    let requested = batch
+        .named_tabulars()
+        .iter()
+        .map(NamedTabular::requested)
+        .collect();
+    let hidden_batch = AwaitingAuthorization::hidden(
+        Some(EntityType::Warehouse),
+        warehouse.warehouse().warehouse_id,
+        requested,
+    );
+    let (can_use, decided) = tokio::join!(
+        authorizer.are_allowed_warehouse_actions_arr(
+            metadata,
+            None,
+            &warehouse,
+            [CatalogWarehouseAction::Use],
+        ),
+        require_actions_on_named_tabulars(
+            authorizer,
+            metadata,
+            batch.into(),
+            table_action,
+            view_action,
+            generic_table_action,
+        ),
+    );
+    let [can_use] = can_use?.into_inner();
+    if can_use {
+        decided
+    } else {
+        open_batch(hidden_batch)
+    }
+}
+
 /// Requires, for each table of a commit that `batch` names, `actions[i]` on the table at
 /// position `i`, marked for the table it commits to, and that the caller can see it: one call
 /// of the authorizer. The first missing or hidden table in request order answers, before any
@@ -651,7 +699,7 @@ fn missing_refusal(named: &NamedTabular) -> Option<AuthZError> {
     }
 }
 
-/// The batch, or "not found" for its first tabular if its warehouse is missing.
+/// The batch, or "not found" for its first tabular if its warehouse is missing or hidden.
 fn open_batch(
     batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
 ) -> Result<ObjectBatchDecisionScope, AuthZError> {
@@ -659,35 +707,29 @@ fn open_batch(
         FoundOrMissing::Found(batch) => return Ok(batch),
         FoundOrMissing::Missing(missing) => missing,
     };
-    let warehouse_id = missing.warehouse_id();
-    let parent = missing.missing_parent();
-    let Some(first) = missing.into_requested().into_iter().next() else {
-        return Err(AuthZCannotUseWarehouseId::new_not_found(warehouse_id).into());
+    let Some(first) = missing.requested().first().cloned() else {
+        let warehouse_id = missing.warehouse_id();
+        let missing = missing.map_requested(|_| warehouse_id);
+        return Err(AuthZCannotUseWarehouseId::new_missing(&missing).into());
     };
     Err(match first {
         TabularIdentOrId::Id(TabularId::Table(id)) => {
-            AuthZCannotSeeTable::new_missing(MissingObject::new(warehouse_id, id.into(), parent))
-                .into()
+            AuthZCannotSeeTable::new_missing(missing.map_requested(|_| id.into())).into()
         }
         TabularIdentOrId::Ident(TabularIdentOwned::Table(ident)) => {
-            let missing = MissingObject::new(warehouse_id, ident.into(), parent);
-            AuthZCannotSeeTable::new_missing(missing).into()
+            AuthZCannotSeeTable::new_missing(missing.map_requested(|_| ident.into())).into()
         }
         TabularIdentOrId::Id(TabularId::View(id)) => {
-            AuthZCannotSeeView::new_missing(MissingObject::new(warehouse_id, id.into(), parent))
-                .into()
+            AuthZCannotSeeView::new_missing(missing.map_requested(|_| id.into())).into()
         }
         TabularIdentOrId::Ident(TabularIdentOwned::View(ident)) => {
-            let missing = MissingObject::new(warehouse_id, ident.into(), parent);
-            AuthZCannotSeeView::new_missing(missing).into()
+            AuthZCannotSeeView::new_missing(missing.map_requested(|_| ident.into())).into()
         }
         TabularIdentOrId::Id(TabularId::GenericTable(id)) => {
-            let missing = MissingObject::new(warehouse_id, id.into(), parent);
-            AuthZCannotSeeGenericTable::new_missing(missing).into()
+            AuthZCannotSeeGenericTable::new_missing(missing.map_requested(|_| id.into())).into()
         }
         TabularIdentOrId::Ident(TabularIdentOwned::GenericTable(ident)) => {
-            let missing = MissingObject::new(warehouse_id, ident.into(), parent);
-            AuthZCannotSeeGenericTable::new_missing(missing).into()
+            AuthZCannotSeeGenericTable::new_missing(missing.map_requested(|_| ident.into())).into()
         }
     })
 }
@@ -1182,6 +1224,68 @@ mod tests {
             answer(error),
             (404, "NoSuchViewException".to_string(), ResourceNotFound)
         );
+    }
+
+    /// A warehouse the caller cannot use hides every tabular of a batch: the first tabular
+    /// answers "not found", found or missing, and the record names the warehouse as the entity
+    /// that failed.
+    #[tokio::test]
+    async fn test_a_warehouse_without_use_hides_every_tabular_of_a_batch() {
+        let warehouse_id = WarehouseId::new_random();
+        let table_id = TableId::new_random();
+        let table = || {
+            let table = scope_of(warehouse_id, table_id, TableIdentOrId::from(table_id));
+            NamedTabular::Table(FoundOrMissing::Found(table))
+        };
+        let missing_view = || {
+            let missing = MissingObject::new(warehouse_id, ViewId::new_random().into(), None);
+            NamedTabular::View(FoundOrMissing::Missing(missing))
+        };
+        let hidden_by_warehouse = |typ: &str| (404, typ.to_string(), CannotSeeResource);
+        let authz = HidingAuthorizer::new();
+        authz.hide(&format!("warehouse:{warehouse_id}"));
+
+        // (the tabulars in request order, the answer)
+        let cases = [
+            (
+                vec![table(), missing_view()],
+                hidden_by_warehouse("NoSuchTableException"),
+            ),
+            (
+                vec![missing_view(), table()],
+                hidden_by_warehouse("NoSuchViewException"),
+            ),
+        ];
+        for (i, (named, expected)) in cases.into_iter().enumerate() {
+            let error = authz
+                .require_tabular_actions_in_usable_warehouse(
+                    &caller(),
+                    batch_of(warehouse_id, named),
+                    CatalogTableAction::Undrop,
+                    CatalogViewAction::Undrop,
+                    CatalogGenericTableAction::Undrop,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.failure_entity_type(),
+                Some(EntityType::Warehouse),
+                "case {i}"
+            );
+            assert_eq!(answer(error), expected, "case {i}");
+        }
+
+        let allowed = HidingAuthorizer::new()
+            .require_tabular_actions_in_usable_warehouse(
+                &caller(),
+                batch_of(warehouse_id, vec![table()]),
+                CatalogTableAction::Undrop,
+                CatalogViewAction::Undrop,
+                CatalogGenericTableAction::Undrop,
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.named_tabulars().len(), 1);
     }
 
     /// A batch that an earlier decision on the warehouse covers answers only for its first

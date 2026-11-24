@@ -24,8 +24,8 @@ use crate::{
             tabular::{
                 TableKind, are_allowed_actions_in_batch, are_allowed_actions_on_listed_tabulars,
                 are_allowed_tabular_actions, require_actions_on_named_tabulars,
-                require_actions_on_tabular, require_commits_on_named_tables,
-                require_found_named_tabulars,
+                require_actions_on_named_tabulars_in_usable_warehouse, require_actions_on_tabular,
+                require_commits_on_named_tables, require_found_named_tabulars,
             },
         },
         catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
@@ -628,6 +628,28 @@ pub trait AuthZTableOps: Authorizer {
         generic_table_action: impl Into<Self::GenericTableAction> + Send,
     ) -> Result<ObjectBatchDecisionScope, AuthZError> {
         require_actions_on_named_tabulars(
+            self,
+            metadata,
+            batch,
+            &table_action.into(),
+            &view_action.into(),
+            &generic_table_action.into(),
+        )
+        .await
+    }
+
+    /// As [`Self::require_tabular_actions`], and asks in the same round whether the caller
+    /// can use the warehouse of `batch`: a warehouse the caller cannot use hides every tabular
+    /// of the batch.
+    async fn require_tabular_actions_in_usable_warehouse(
+        &self,
+        metadata: &RequestMetadata,
+        batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+        table_action: impl Into<Self::TableAction> + Send,
+        view_action: impl Into<Self::ViewAction> + Send,
+        generic_table_action: impl Into<Self::GenericTableAction> + Send,
+    ) -> Result<ObjectBatchDecisionScope, AuthZError> {
+        require_actions_on_named_tabulars_in_usable_warehouse(
             self,
             metadata,
             batch,

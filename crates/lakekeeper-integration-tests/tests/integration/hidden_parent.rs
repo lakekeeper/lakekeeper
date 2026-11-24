@@ -25,12 +25,13 @@ use lakekeeper::{
         management::v1::{
             ApiServer,
             namespace::{MoveNamespaceRequest, NamespaceManagementService as _},
-            warehouse::TabularDeleteProfile,
+            warehouse::{Service as _, TabularDeleteProfile, UndropTabularsRequest},
         },
     },
     server::{CatalogServer, NAMESPACE_ID_PROPERTY},
     service::{
-        CatalogTabularOps as _, ListNamespacesQuery, NamespaceId, State, TabularListFlags, UserId,
+        CatalogTabularOps as _, ListNamespacesQuery, NamespaceId, State, TableId, TabularId,
+        TabularListFlags, UserId,
         authz::tests::HidingAuthorizer,
         events::{AuthorizationFailureReason, EventListener, context::EntityType},
     },
@@ -60,6 +61,8 @@ struct Fixture {
     warehouse_id: WarehouseId,
     /// The id of `ns`.
     ns_id: NamespaceId,
+    /// The id of `t`.
+    t_id: TableId,
 }
 
 impl Fixture {
@@ -90,12 +93,15 @@ async fn fixture(pool: PgPool) -> Fixture {
     let hidden_ns = create_ns(ctx.clone(), prefix.clone(), "hidden_ns".to_string()).await;
     let hidden_ns_id = &hidden_ns.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY];
     authz.hide(&format!("namespace:{hidden_ns_id}"));
+    let mut t_id = None;
     for name in ["t", "hidden_t"] {
         let table = create_table(ctx.clone(), &prefix, "ns", name, false)
             .await
             .unwrap();
         if name.starts_with("hidden") {
             authz.hide(&format!("table:{warehouse_id}/{}", table.metadata.uuid()));
+        } else {
+            t_id = Some(TableId::from(table.metadata.uuid()));
         }
     }
     for name in ["v", "hidden_v"] {
@@ -131,6 +137,7 @@ async fn fixture(pool: PgPool) -> Fixture {
         ctx,
         warehouse_id,
         ns_id,
+        t_id: t_id.unwrap(),
     }
 }
 
@@ -360,6 +367,39 @@ async fn a_missing_or_unusable_warehouse_answers_like_the_requested_object(pool:
         answer(&move_namespace(missing_ns_id, f.warehouse_id).await),
         namespace_not_found(&p, &format!("id '{missing_ns_id}'"))
     );
+
+    // An undrop names tables.
+    let undrop = |warehouse_id: WarehouseId, table_id: TableId| {
+        let ctx = f.ctx.clone();
+        async move {
+            ApiServer::undrop_tabulars(
+                warehouse_id,
+                random_request_metadata(),
+                UndropTabularsRequest {
+                    targets: vec![TabularId::Table(table_id)],
+                },
+                ctx,
+            )
+            .await
+            .unwrap_err()
+            .error
+        }
+    };
+    let missing_table_id = TableId::from(Uuid::now_v7());
+    for (i, error) in [
+        undrop(missing_id, f.t_id).await,
+        undrop(f.warehouse_id, f.t_id).await,
+        undrop(f.warehouse_id, missing_table_id).await,
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            answer(error),
+            tabular_not_found("NoSuchTableException"),
+            "undrop {i}"
+        );
+    }
 }
 
 /// A register asks whether the caller may use the warehouse once, together with
