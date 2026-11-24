@@ -103,9 +103,15 @@ impl AuthZCannotSeeNamespace {
     #[must_use]
     pub fn new_missing(missing: MissingObject<NamespaceIdentOrId>) -> Self {
         let failure_entity_type = missing.missing_parent();
+        let resource_not_found = !missing.is_hidden();
         Self {
             failure_entity_type,
-            ..Self::new_not_found(missing.warehouse_id(), missing.into_requested())
+            ..Self::new(
+                missing.warehouse_id(),
+                missing.into_requested(),
+                resource_not_found,
+                vec![],
+            )
         }
     }
 

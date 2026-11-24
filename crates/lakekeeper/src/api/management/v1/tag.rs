@@ -41,8 +41,9 @@ use crate::{
         },
         is_reserved_tag_name,
         requested_objects::{
-            resolve_generic_table_by_id, resolve_namespace_by_id, resolve_table_by_id,
-            resolve_view_by_id, resolve_warehouse_by_id,
+            resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
+            resolve_table_by_id_in_project, resolve_view_by_id_in_project,
+            resolve_warehouse_in_project,
         },
         validate_scope_widening, validate_tag_name, validate_tag_scope, validate_tag_value,
         validate_tag_value_chars,
@@ -1859,34 +1860,21 @@ struct AppliedTagResult {
 // target (proving existence) and authorizes the context's action on it,
 // then yields the `TagTarget` for the tag-side flow.
 
-/// Reject when the addressed target lives in a different project than the
-/// request's project context. Tags are project-scoped vocabulary, so a target
-/// outside the caller's project must not go on to resolve a definition — hidden
-/// as not-found to avoid cross-project probing.
-fn ensure_target_in_project(
-    target_project: &ProjectId,
-    request_project: &ProjectId,
-) -> Result<(), AuthZError> {
-    if target_project != request_project {
-        return Err(AuthZError::TagTargetNotFound(TagTargetNotFound::new()));
-    }
-    Ok(())
-}
-
 async fn authorize_warehouse_tag_target<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
     event_ctx: &APIEventContext<WarehouseId, Unresolved, CatalogWarehouseAction>,
     request_project_id: &ProjectId,
 ) -> Result<TagTarget, AuthZError> {
     let warehouse_id = *event_ctx.user_provided_entity();
-    let warehouse = resolve_warehouse_by_id(
+    let warehouse = resolve_warehouse_in_project(
         state,
         CachePolicy::Use,
         WarehouseStatus::active_and_inactive(),
+        request_project_id,
         warehouse_id,
     )
     .await?;
-    let resolved = state
+    state
         .authz
         .require_warehouse_action(
             event_ctx.request_metadata(),
@@ -1894,7 +1882,6 @@ async fn authorize_warehouse_tag_target<A: Authorizer + Clone, C: CatalogStore, 
             event_ctx.action().clone(),
         )
         .await?;
-    ensure_target_in_project(resolved.warehouse().project_id.as_ref(), request_project_id)?;
     Ok(TagTarget::Warehouse(warehouse_id))
 }
 
@@ -1905,9 +1892,15 @@ async fn authorize_namespace_tag_target<A: Authorizer + Clone, C: CatalogStore, 
     request_project_id: &ProjectId,
 ) -> Result<TagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
-    let namespace =
-        resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id).await?;
-    let namespace = state
+    let namespace = resolve_namespace_by_id_in_project(
+        state,
+        CachePolicy::Skip,
+        request_project_id,
+        warehouse_id,
+        namespace_id,
+    )
+    .await?;
+    state
         .authz
         .require_namespace_action(
             event_ctx.request_metadata(),
@@ -1915,10 +1908,6 @@ async fn authorize_namespace_tag_target<A: Authorizer + Clone, C: CatalogStore, 
             event_ctx.action().clone(),
         )
         .await?;
-    ensure_target_in_project(
-        namespace.warehouse().project_id.as_ref(),
-        request_project_id,
-    )?;
     Ok(TagTarget::Namespace {
         warehouse_id,
         namespace_id,
@@ -1932,15 +1921,16 @@ async fn authorize_table_tag_target<A: Authorizer + Clone, C: CatalogStore, S: S
     request_project_id: &ProjectId,
 ) -> Result<TagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
-    let table = resolve_table_by_id(
+    let table = resolve_table_by_id_in_project(
         state,
         CachePolicy::Use,
+        request_project_id,
         warehouse_id,
         table_id,
         TabularListFlags::all(),
     )
     .await?;
-    let table = state
+    state
         .authz
         .require_table_action(
             event_ctx.request_metadata(),
@@ -1948,7 +1938,6 @@ async fn authorize_table_tag_target<A: Authorizer + Clone, C: CatalogStore, S: S
             event_ctx.action().clone(),
         )
         .await?;
-    ensure_target_in_project(table.warehouse().project_id.as_ref(), request_project_id)?;
     Ok(TagTarget::Tabular {
         warehouse_id,
         tabular_id: TabularId::Table(table_id),
@@ -1967,15 +1956,16 @@ async fn authorize_table_column_tag_target<
     request_project_id: &ProjectId,
 ) -> Result<TagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
-    let table = resolve_table_by_id(
+    let table = resolve_table_by_id_in_project(
         state,
         CachePolicy::Use,
+        request_project_id,
         warehouse_id,
         table_id,
         TabularListFlags::all(),
     )
     .await?;
-    let table = state
+    state
         .authz
         .require_table_action(
             event_ctx.request_metadata(),
@@ -1983,7 +1973,6 @@ async fn authorize_table_column_tag_target<
             event_ctx.action().clone(),
         )
         .await?;
-    ensure_target_in_project(table.warehouse().project_id.as_ref(), request_project_id)?;
     let field_id =
         resolve_column_field_id::<C>(warehouse_id, table_id, column_name, state.catalog.clone())
             .await?;
@@ -2001,15 +1990,16 @@ async fn authorize_view_tag_target<A: Authorizer + Clone, C: CatalogStore, S: Se
     request_project_id: &ProjectId,
 ) -> Result<TagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
-    let view = resolve_view_by_id(
+    let view = resolve_view_by_id_in_project(
         state,
         CachePolicy::Use,
+        request_project_id,
         warehouse_id,
         view_id,
         TabularListFlags::all(),
     )
     .await?;
-    let view = state
+    state
         .authz
         .require_view_action(
             event_ctx.request_metadata(),
@@ -2017,7 +2007,6 @@ async fn authorize_view_tag_target<A: Authorizer + Clone, C: CatalogStore, S: Se
             event_ctx.action().clone(),
         )
         .await?;
-    ensure_target_in_project(view.warehouse().project_id.as_ref(), request_project_id)?;
     Ok(TagTarget::Tabular {
         warehouse_id,
         tabular_id: TabularId::View(view_id),
@@ -2035,15 +2024,16 @@ async fn authorize_generic_table_tag_target<
     request_project_id: &ProjectId,
 ) -> Result<TagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
-    let generic_table = resolve_generic_table_by_id(
+    let generic_table = resolve_generic_table_by_id_in_project(
         state,
         CachePolicy::Use,
+        request_project_id,
         warehouse_id,
         generic_table_id,
         TabularListFlags::all(),
     )
     .await?;
-    let generic_table = state
+    state
         .authz
         .require_generic_table_action(
             event_ctx.request_metadata(),
@@ -2051,10 +2041,6 @@ async fn authorize_generic_table_tag_target<
             event_ctx.action().clone(),
         )
         .await?;
-    ensure_target_in_project(
-        generic_table.warehouse().project_id.as_ref(),
-        request_project_id,
-    )?;
     Ok(TagTarget::Tabular {
         warehouse_id,
         tabular_id: TabularId::GenericTable(generic_table_id),

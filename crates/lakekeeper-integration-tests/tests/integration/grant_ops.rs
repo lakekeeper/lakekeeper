@@ -1277,6 +1277,48 @@ async fn a_warehouse_in_another_project_is_not_found(pool: PgPool) {
     assert_eq!(err.error.code, 404);
 }
 
+/// In another project, a table reads as absent the same way whether it exists or not: the
+/// warehouse is checked against the project before the table is looked up, and a warehouse
+/// in another project answers like a missing table. The records say the caller cannot see it.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_table_in_another_project_reads_like_a_missing_one(pool: PgPool) {
+    let f = setup(pool).await;
+    let other_project = RequestMetadataTestBuilder::builder()
+        .project_id(Some(std::sync::Arc::new(ProjectId::new_random())))
+        .build();
+    let existing = create_table_returning_id(&f.ctx, f.warehouse_id, "other_ns", "other_tbl").await;
+    let missing = lakekeeper::service::TableId::new_random();
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    for table_id in [existing, missing] {
+        let err = Server::list_table_grants(
+            f.warehouse_id,
+            table_id,
+            f.ctx.clone(),
+            other_project.clone(),
+            ListGrantsQuery::default(),
+            no_pagination(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (404, "NoSuchTableException")
+        );
+    }
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::CannotSeeResource; 2]
+    );
+}
+
 /// A per-resource listing narrowed to one principal returns that principal's grants and
 /// no one else's, for a user and for a role. Narrowing has to happen in the store rather
 /// than after paging, or a page could come back empty while a continuation token still

@@ -19,6 +19,7 @@
 mod awaiting_authorization;
 mod batch;
 mod decision_scope;
+mod in_project;
 mod load_chain;
 
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,11 @@ pub use self::{
         DecisionScope, GenericTableDecisionScope, ListedWarehousesDecisionScope,
         NamespaceDecisionScope, TableDecisionScope, TabularDecisionScope, ViewDecisionScope,
         WarehouseDecisionScope,
+    },
+    in_project::{
+        resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
+        resolve_table_by_id_in_project, resolve_view_by_id_in_project,
+        resolve_warehouse_in_project,
     },
     load_chain::{LoadChain, RequestedLoadChain, resolve_load_chain},
 };

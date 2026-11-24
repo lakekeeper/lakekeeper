@@ -92,8 +92,9 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_generic_table_by_id, resolve_namespace_by_id, resolve_table_by_id,
-            resolve_view_by_id, resolve_warehouse_by_id,
+            resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
+            resolve_table_by_id_in_project, resolve_view_by_id_in_project,
+            resolve_warehouse_in_project,
         },
     },
 };
@@ -1932,17 +1933,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let warehouse = resolve_warehouse_by_id(
+            let warehouse = resolve_warehouse_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
                 WarehouseStatus::active_and_inactive(),
+                &project_id,
                 warehouse_id,
             )
             .await?;
-            let resolved = authorizer
+            authorizer
                 .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &resolved.warehouse().project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
         let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
@@ -1995,28 +1997,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             required.clone(),
         );
         let authz_result = async {
-            let namespace = resolve_namespace_by_id(
+            let namespace = resolve_namespace_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
+                &project_id,
                 warehouse_id,
                 namespace_id,
             )
             .await?;
-            let (warehouse, _) = authorizer
+            authorizer
                 .require_namespace_action(event_ctx.request_metadata(), namespace, required)
-                .await?
-                .into_parts();
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+                .await?;
             require_known_principal::<C>(
                 &project_id,
                 filter.principal.as_ref(),
                 catalog_state.clone(),
             )
             .await?;
-            Ok::<_, AuthZError>(warehouse)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
+        event_ctx.emit_authz(authz_result)?;
         require_bounded_subtree::<C>(warehouse_id, namespace_id, catalog_state.clone()).await?;
 
         list_subtree_and_render::<A, C>(&authorizer, catalog_state, root, &filter, pagination).await
@@ -2055,28 +2056,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // is documented to hide its children's grants, and a listing that walks every
         // child would surface exactly those.
         let authz_result = async {
-            let warehouse = resolve_warehouse_by_id(
+            let warehouse = resolve_warehouse_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
                 WarehouseStatus::active(),
+                &project_id,
                 warehouse_id,
             )
             .await?;
-            let resolved = authorizer
+            authorizer
                 .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
-                .await?
-                .into_warehouse();
-            ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)?;
+                .await?;
             require_known_principal::<C>(
                 &project_id,
                 filter.principal.as_ref(),
                 catalog_state.clone(),
             )
             .await?;
-            Ok::<_, AuthZError>(resolved)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
+        event_ctx.emit_authz(authz_result)?;
 
         list_subtree_and_render::<A, C>(&authorizer, catalog_state, root, &filter, pagination).await
     }
@@ -2541,18 +2541,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let namespace = resolve_namespace_by_id(
+            let namespace = resolve_namespace_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
+                &project_id,
                 warehouse_id,
                 namespace_id,
             )
             .await?;
-            let (warehouse, _) = authorizer
+            authorizer
                 .require_namespace_action(event_ctx.request_metadata(), namespace, required)
-                .await?
-                .into_parts();
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
+                .await?;
+            Ok::<_, AuthZError>(())
         }
         .await;
         let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
@@ -2813,19 +2813,19 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let table = resolve_table_by_id(
+            let table = resolve_table_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
+                &project_id,
                 warehouse_id,
                 table_id,
                 TABULAR_FLAGS,
             )
             .await?;
-            let table = authorizer
+            authorizer
                 .require_table_action(event_ctx.request_metadata(), table, required)
                 .await?;
-            let warehouse = table.warehouse();
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
         let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
@@ -2949,19 +2949,19 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let view = resolve_view_by_id(
+            let view = resolve_view_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
+                &project_id,
                 warehouse_id,
                 view_id,
                 TABULAR_FLAGS,
             )
             .await?;
-            let view = authorizer
+            authorizer
                 .require_view_action(event_ctx.request_metadata(), view, required)
                 .await?;
-            let warehouse = view.warehouse();
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
         let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
@@ -3083,19 +3083,19 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let generic_table = resolve_generic_table_by_id(
+            let generic_table = resolve_generic_table_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
+                &project_id,
                 warehouse_id,
                 generic_table_id,
                 TABULAR_FLAGS,
             )
             .await?;
-            let generic_table = authorizer
+            authorizer
                 .require_generic_table_action(event_ctx.request_metadata(), generic_table, required)
                 .await?;
-            let warehouse = generic_table.warehouse();
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
         let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;

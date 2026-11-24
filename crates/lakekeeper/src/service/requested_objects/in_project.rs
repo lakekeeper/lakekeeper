@@ -1,0 +1,268 @@
+//! The objects a request names inside the request's project, such as the target of a grant
+//! or of a tag.
+//!
+//! The warehouse loads first and must belong to the request's project. Only then does the
+//! object below it load. A warehouse of another project hides what the request names: it
+//! answers like a missing object, whether the object exists or not, and the record says the
+//! caller cannot see it.
+
+use super::{
+    AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, NamespaceDecisionScope,
+    Resolved, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
+    resolve_parents_of_tabular,
+};
+use crate::{
+    WarehouseId,
+    service::{
+        ArcResolvedWarehouse, CachePolicy, CatalogGetWarehouseByIdError, CatalogNamespaceOps,
+        CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
+        GenericTableIdentOrId, NamespaceId, NamespaceIdentOrId, ProjectId, SecretStore, State,
+        TableId, TableIdentOrId, TabularListFlags, ViewId, ViewIdentOrId, WarehouseStatus,
+        authz::Authorizer, events::context::EntityType,
+    },
+};
+
+/// The warehouse a request names inside its project, as it was found.
+enum WarehouseInProject {
+    Found(ArcResolvedWarehouse),
+    Missing,
+    OtherProject,
+}
+
+impl WarehouseInProject {
+    /// The warehouse, or how `requested`, an object below it, answers.
+    fn or_answer<S: DecisionScope>(
+        self,
+        warehouse_id: WarehouseId,
+        requested: &S::Requested,
+    ) -> Result<ArcResolvedWarehouse, AwaitingAuthorization<S>> {
+        match self {
+            Self::Found(warehouse) => Ok(warehouse),
+            Self::Missing => Err(AwaitingAuthorization::missing_parent(
+                EntityType::Warehouse,
+                warehouse_id,
+                requested.clone(),
+            )),
+            Self::OtherProject => Err(AwaitingAuthorization::hidden(
+                Some(EntityType::Warehouse),
+                warehouse_id,
+                requested.clone(),
+            )),
+        }
+    }
+}
+
+async fn load_warehouse_in_project<A, C, S>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    status_filter: &[WarehouseStatus],
+    project_id: &ProjectId,
+    warehouse_id: WarehouseId,
+) -> Result<WarehouseInProject, CatalogGetWarehouseByIdError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let warehouse = C::get_warehouse_by_id_cache_aware(
+        warehouse_id,
+        status_filter,
+        cache_policy,
+        state.catalog.clone(),
+    )
+    .await?;
+    Ok(match warehouse {
+        None => WarehouseInProject::Missing,
+        Some(warehouse) if *warehouse.project_id != *project_id => WarehouseInProject::OtherProject,
+        Some(warehouse) => WarehouseInProject::Found(warehouse),
+    })
+}
+
+/// The warehouse `warehouse_id` of the request's project `project_id`, in one of the
+/// statuses of `status_filter`. A warehouse of another project is hidden.
+///
+/// # Errors
+/// The store's error if it cannot read the warehouse.
+pub async fn resolve_warehouse_in_project<A, C, S>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    status_filter: &[WarehouseStatus],
+    project_id: &ProjectId,
+    warehouse_id: WarehouseId,
+) -> Resolved<WarehouseDecisionScope>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let warehouse =
+        load_warehouse_in_project(state, cache_policy, status_filter, project_id, warehouse_id)
+            .await?;
+    Ok(match warehouse {
+        WarehouseInProject::Found(warehouse) => WarehouseDecisionScope::new(warehouse).into(),
+        WarehouseInProject::Missing => AwaitingAuthorization::missing(warehouse_id, warehouse_id),
+        WarehouseInProject::OtherProject => {
+            AwaitingAuthorization::hidden(None, warehouse_id, warehouse_id)
+        }
+    })
+}
+
+/// The namespace `namespace_id` of the active warehouse `warehouse_id` of the request's
+/// project `project_id`, with its parents. The warehouse loads first.
+///
+/// # Errors
+/// The store's error if it cannot read the warehouse or the namespace.
+pub async fn resolve_namespace_by_id_in_project<A, C, S>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    project_id: &ProjectId,
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+) -> Resolved<NamespaceDecisionScope>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let requested = NamespaceIdentOrId::Id(namespace_id);
+    let warehouse = load_warehouse_in_project(
+        state,
+        cache_policy,
+        WarehouseStatus::active(),
+        project_id,
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = match warehouse.or_answer(warehouse_id, &requested) {
+        Ok(warehouse) => warehouse,
+        Err(answer) => return Ok(answer),
+    };
+    let namespace = C::get_namespace_cache_aware(
+        warehouse_id,
+        requested.clone(),
+        cache_policy,
+        state.catalog.clone(),
+    )
+    .await?;
+    Ok(match namespace {
+        Some(namespace) => NamespaceDecisionScope::new(warehouse, namespace, requested).into(),
+        None => AwaitingAuthorization::missing(warehouse_id, requested),
+    })
+}
+
+/// The table `table_id` of the active warehouse `warehouse_id` of the request's project
+/// `project_id`, in one of the states of `flags`, with its namespace and the namespace's
+/// parents. The warehouse loads first, then the table, then its namespace.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_table_by_id_in_project<A, C, S>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    project_id: &ProjectId,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    flags: TabularListFlags,
+) -> Resolved<TableDecisionScope>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let requested = TableIdentOrId::from(table_id);
+    let warehouse = load_warehouse_in_project(
+        state,
+        cache_policy,
+        WarehouseStatus::active(),
+        project_id,
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = match warehouse.or_answer(warehouse_id, &requested) {
+        Ok(warehouse) => warehouse,
+        Err(answer) => return Ok(answer),
+    };
+    match C::get_table_info(warehouse_id, table_id, flags, state.catalog.clone()).await? {
+        Some(table) => resolve_parents_of_tabular(state, warehouse, requested, table).await,
+        None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
+    }
+}
+
+/// The view `view_id` of the request's project, as [`resolve_table_by_id_in_project`]
+/// loads a table.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_view_by_id_in_project<A, C, S>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    project_id: &ProjectId,
+    warehouse_id: WarehouseId,
+    view_id: ViewId,
+    flags: TabularListFlags,
+) -> Resolved<ViewDecisionScope>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let requested = ViewIdentOrId::from(view_id);
+    let warehouse = load_warehouse_in_project(
+        state,
+        cache_policy,
+        WarehouseStatus::active(),
+        project_id,
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = match warehouse.or_answer(warehouse_id, &requested) {
+        Ok(warehouse) => warehouse,
+        Err(answer) => return Ok(answer),
+    };
+    match C::get_view_info(warehouse_id, view_id, flags, state.catalog.clone()).await? {
+        Some(view) => resolve_parents_of_tabular(state, warehouse, requested, view).await,
+        None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
+    }
+}
+
+/// The generic table `generic_table_id` of the request's project, as
+/// [`resolve_table_by_id_in_project`] loads a table.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_generic_table_by_id_in_project<A, C, S>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    project_id: &ProjectId,
+    warehouse_id: WarehouseId,
+    generic_table_id: GenericTableId,
+    flags: TabularListFlags,
+) -> Resolved<GenericTableDecisionScope>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let requested = GenericTableIdentOrId::from(generic_table_id);
+    let warehouse = load_warehouse_in_project(
+        state,
+        cache_policy,
+        WarehouseStatus::active(),
+        project_id,
+        warehouse_id,
+    )
+    .await?;
+    let warehouse = match warehouse.or_answer(warehouse_id, &requested) {
+        Ok(warehouse) => warehouse,
+        Err(answer) => return Ok(answer),
+    };
+    let generic_table =
+        C::get_generic_table_info(warehouse_id, generic_table_id, flags, state.catalog.clone())
+            .await?;
+    match generic_table {
+        Some(generic_table) => {
+            resolve_parents_of_tabular(state, warehouse, requested, generic_table).await
+        }
+        None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
+    }
+}

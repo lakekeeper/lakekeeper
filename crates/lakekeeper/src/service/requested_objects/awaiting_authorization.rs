@@ -5,12 +5,14 @@ use super::DecisionScope;
 use crate::{WarehouseId, service::events::context::EntityType};
 
 /// An object a request named that is missing, or whose warehouse or namespace is missing,
-/// and how the request named it.
+/// and how the request named it. An object the request may not reach, such as one in a
+/// warehouse of another project, counts as missing too: it is hidden.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingObject<R> {
     warehouse_id: WarehouseId,
     requested: R,
     missing_parent: Option<EntityType>,
+    hidden: bool,
 }
 
 impl<R> MissingObject<R> {
@@ -25,6 +27,7 @@ impl<R> MissingObject<R> {
             warehouse_id,
             requested,
             missing_parent,
+            hidden: false,
         }
     }
 
@@ -37,6 +40,7 @@ impl<R> MissingObject<R> {
             warehouse_id: self.warehouse_id,
             requested: name(self.requested),
             missing_parent: self.missing_parent,
+            hidden: self.hidden,
         }
     }
 
@@ -50,6 +54,14 @@ impl<R> MissingObject<R> {
     #[must_use]
     pub fn missing_parent(&self) -> Option<EntityType> {
         self.missing_parent
+    }
+
+    /// Whether the object, or its missing parent, exists but the request may not reach it,
+    /// such as a warehouse of another project. It answers like a missing object; the record
+    /// says the caller cannot see it.
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
     }
 
     /// The object as the request named it. An answer names it the same way, so that it
@@ -91,6 +103,20 @@ impl<S: DecisionScope> AwaitingAuthorization<S> {
         requested: S::Requested,
     ) -> Self {
         Self::new_missing(warehouse_id, requested, Some(parent))
+    }
+
+    /// The requested object, or its parent of type `parent`, exists but the request may not
+    /// reach it, such as a warehouse of another project.
+    pub(in crate::service) fn hidden(
+        parent: Option<EntityType>,
+        warehouse_id: WarehouseId,
+        requested: S::Requested,
+    ) -> Self {
+        let mut missing = MissingObject::new(warehouse_id, requested, parent);
+        missing.hidden = true;
+        Self {
+            found_or_missing: FoundOrMissing::Missing(missing),
+        }
     }
 
     fn new_missing(
