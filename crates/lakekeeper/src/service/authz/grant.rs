@@ -29,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
     AuthZCannotUseWarehouseId, AuthZError, AuthorizationBackendUnavailable,
-    AuthorizationCountMismatch, AuthorizationDecision, Authorizer, UserOrRole, UserOrRoleId,
+    AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzNamespaceOps,
+    AuthzWarehouseOps, CatalogNamespaceAction, CatalogWarehouseAction, RefusalAnsweredAsNotFound,
+    SubtreeGrantScope, UserOrRole, UserOrRoleId,
 };
 use crate::{
     api::{ArcRequestMetadata, RequestMetadata, iceberg::v1::PaginationQuery},
@@ -237,6 +239,13 @@ impl<'a> RequestedGrantTarget<'a> {
             Self::Tag(definition) => GrantTarget::Tag(definition),
         })
     }
+}
+
+/// The root of a subtree revoke as the handler resolved it, before the decision opens it.
+#[derive(Debug)]
+pub enum RequestedSubtreeRoot {
+    Warehouse(AwaitingAuthorization<WarehouseDecisionScope>),
+    Namespace(AwaitingAuthorization<NamespaceDecisionScope>),
 }
 
 /// A grant's resource together with the ancestry needed to decide authority on it.
@@ -1057,6 +1066,114 @@ pub trait AuthZGrantOps: Authorizer {
             );
         }
         Ok(decisions)
+    }
+
+    /// Gates a subtree revoke at its root, before any candidate is read. A missing root, or
+    /// one the request may not reach, answers "not found" first.
+    ///
+    /// `ReadSubtreeGrants` first: reading the batch is a read, and without it the refusal
+    /// itself would report whether the subtree holds a matching grant — so a caller who may
+    /// not read is answered as if the root did not exist, and the record says the read was
+    /// forbidden. `RevokeSubtreeGrants` then covers the whole batch with one
+    /// content-independent question, which an authorizer must answer as authority over
+    /// everything beneath the root (see the action docs). Both are asked bare, in one call,
+    /// without the level's can-see action, so an authority holder passes without needing
+    /// `describe`.
+    async fn require_subtree_revoke(
+        &self,
+        metadata: &RequestMetadata,
+        root: RequestedSubtreeRoot,
+        scope: &SubtreeGrantScope,
+    ) -> std::result::Result<(), AuthZError> {
+        let (read, revoke, unreachable_root, resource) = match root {
+            RequestedSubtreeRoot::Warehouse(warehouse) => {
+                let warehouse = warehouse
+                    .open_or(|missing| AuthZCannotUseWarehouseId::new_missing(&missing))?;
+                let [read, revoke] = self
+                    .are_allowed_warehouse_actions_arr(
+                        metadata,
+                        None,
+                        &warehouse,
+                        [
+                            CatalogWarehouseAction::ReadSubtreeGrants {
+                                scope: Some(scope.clone()),
+                            },
+                            CatalogWarehouseAction::RevokeSubtreeGrants {
+                                scope: Some(scope.clone()),
+                            },
+                        ],
+                    )
+                    .await?
+                    .into_inner();
+                let warehouse_id = warehouse.warehouse().warehouse_id;
+                (
+                    read,
+                    revoke,
+                    AuthZError::from(AuthZCannotUseWarehouseId::new_hidden(warehouse_id)),
+                    GrantResource::Warehouse(warehouse_id),
+                )
+            }
+            RequestedSubtreeRoot::Namespace(namespace) => {
+                let namespace = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
+                let info = &namespace.namespace().namespace;
+                let decisions = self
+                    .are_allowed_namespace_actions_vec(
+                        metadata,
+                        None,
+                        namespace.warehouse(),
+                        &namespace.parent_namespaces(),
+                        &[
+                            (
+                                info,
+                                CatalogNamespaceAction::ReadSubtreeGrants {
+                                    scope: Some(scope.clone()),
+                                },
+                            ),
+                            (
+                                info,
+                                CatalogNamespaceAction::RevokeSubtreeGrants {
+                                    scope: Some(scope.clone()),
+                                },
+                            ),
+                        ],
+                    )
+                    .await?
+                    .into_allowed();
+                let [read, revoke] = decisions[..] else {
+                    unreachable!("a batch of two actions has two decisions");
+                };
+                let warehouse_id = namespace.warehouse().warehouse_id;
+                (
+                    read,
+                    revoke,
+                    AuthZCannotSeeNamespace::new_forbidden(
+                        warehouse_id,
+                        namespace.requested().clone(),
+                    )
+                    .into(),
+                    GrantResource::Namespace {
+                        warehouse_id,
+                        namespace_id: info.namespace_id(),
+                    },
+                )
+            }
+        };
+        if !read {
+            // The answer a root the caller cannot reach gives, so a caller without authority
+            // cannot tell a subtree holding nothing from one they may not look into.
+            return Err(RefusalAnsweredAsNotFound::new(
+                unreachable_root,
+                AuthorizationFailureReason::ActionForbidden,
+            )
+            .into());
+        }
+        if !revoke {
+            // A reader already sees the subtree, so this refusal masks nothing. No privilege
+            // names: the refused action is the whole operation, not any pair in the batch.
+            let refused: Vec<(GrantOp, &str)> = Vec::new();
+            return Err(AuthZGrantActionForbidden::new(&resource, refused).into());
+        }
+        Ok(())
     }
 }
 

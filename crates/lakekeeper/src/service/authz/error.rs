@@ -28,7 +28,7 @@ use crate::{
         },
         error_chain_fmt,
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource,
+            AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
         impl_error_stack_methods,
@@ -375,6 +375,36 @@ impl AuthorizationFailureSource for AuthorizationInternalError {
     }
 }
 
+/// A refusal that answers like a missing object, though the caller may see the object, so
+/// that the refusal tells nothing about what the object holds. The caller gets the answer;
+/// the record gets the reason.
+#[derive(Debug)]
+pub struct RefusalAnsweredAsNotFound {
+    answer: Box<AuthZError>,
+    reason: AuthorizationFailureReason,
+}
+
+impl RefusalAnsweredAsNotFound {
+    pub(crate) fn new(answer: impl Into<AuthZError>, reason: AuthorizationFailureReason) -> Self {
+        Self {
+            answer: Box::new(answer.into()),
+            reason,
+        }
+    }
+}
+
+impl AuthorizationFailureSource for RefusalAnsweredAsNotFound {
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        self.reason.clone()
+    }
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        self.answer.failure_entity_type()
+    }
+    fn into_error_model(self) -> ErrorModel {
+        self.answer.into_error_model()
+    }
+}
+
 #[derive(Debug, derive_more::From)]
 pub enum AuthZError {
     RequireWarehouseActionError(RequireWarehouseActionError),
@@ -425,6 +455,7 @@ pub enum AuthZError {
     ApplyGrantsStoreError(crate::service::ApplyGrantsStoreError),
     ListGrantsStoreError(crate::service::ListGrantsStoreError),
     ResolveRequestedObjectsError(crate::service::requested_objects::ResolveRequestedObjectsError),
+    RefusalAnsweredAsNotFound(RefusalAnsweredAsNotFound),
 }
 impl From<ResolveTasksError> for AuthZError {
     fn from(err: ResolveTasksError) -> Self {
@@ -530,7 +561,8 @@ delegate_authorization_failure_source!(AuthZError => {
     IsAllowedActionError,
     ApplyGrantsStoreError,
     ListGrantsStoreError,
-    ResolveRequestedObjectsError
+    ResolveRequestedObjectsError,
+    RefusalAnsweredAsNotFound
 });
 
 #[cfg(test)]

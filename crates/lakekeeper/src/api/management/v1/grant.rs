@@ -62,22 +62,21 @@ use crate::{
         },
     },
     service::{
-        ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogNamespaceOps, CatalogRoleOps,
-        CatalogStore, CatalogTagOps, CatalogWarehouseOps, GenericTableId, GrantRevokeBatchTooLarge,
-        ListGrantsStoreError, ListRolesError, NamespaceHierarchy, NamespaceId, NamespaceIdentOrId,
-        ProjectId, ResolvedWarehouse, RoleId, SecretStore, State, SubtreeGrantTooLarge, TableId,
-        TabularListFlags, TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
+        ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogRoleOps, CatalogStore,
+        CatalogTagOps, GenericTableId, GrantRevokeBatchTooLarge, ListGrantsStoreError,
+        ListRolesError, NamespaceId, ProjectId, RoleId, SecretStore, State, SubtreeGrantTooLarge,
+        TableId, TabularListFlags, TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
-            ActionDescriptor, AuthZCannotSeeNamespace, AuthZCannotSeeTag,
-            AuthZCannotUseWarehouseId, AuthZError, AuthZGenericTableOps, AuthZGrantActionForbidden,
-            AuthZGrantOps, AuthZProjectOps, AuthZServerOps, AuthZTableOps, AuthZTagActionForbidden,
-            AuthZTagOps, AuthZViewOps, AuthorizationDecision, Authorizer, AuthzNamespaceOps,
-            AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogTagAction,
-            CatalogViewAction, CatalogWarehouseAction, GrantAuthorityCheck, GrantFilter, GrantOp,
-            GrantResource, GrantRevokeCandidates, GrantRow, GrantSpec, PrivilegeDescriptor,
-            RequestedGrantTarget, RequireTagActionError, ResourceType,
+            ActionDescriptor, AuthZCannotSeeTag, AuthZError, AuthZGenericTableOps,
+            AuthZGrantActionForbidden, AuthZGrantOps, AuthZProjectOps, AuthZServerOps,
+            AuthZTableOps, AuthZTagActionForbidden, AuthZTagOps, AuthZViewOps,
+            AuthorizationDecision, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
+            CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
+            CatalogServerAction, CatalogTableAction, CatalogTagAction, CatalogViewAction,
+            CatalogWarehouseAction, GrantAuthorityCheck, GrantFilter, GrantOp, GrantResource,
+            GrantRevokeCandidates, GrantRow, GrantSpec, PrivilegeDescriptor, RequestedGrantTarget,
+            RequestedSubtreeRoot, RequireTagActionError, ResourceType,
             RoleAssignee as AuthzRoleAssignee, RootLevelGrants, SubtreeGrantFilter,
             SubtreeGrantPrincipal, SubtreeGrantPrivileges, SubtreeGrantRoot, SubtreeGrantScope,
             SubtreePrivilegeNames, SubtreeResourceTypes, UserOrRole as AuthzUserOrRole,
@@ -1515,19 +1514,6 @@ fn render_grant<A: Authorizer>(authorizer: &A, row: GrantRow) -> GrantResponse {
     }
 }
 
-/// A resource id from another project must read as absent, not as a denial: the
-/// caller has no business learning that it exists.
-fn ensure_warehouse_in_project(
-    warehouse_id: WarehouseId,
-    resource_project: &ProjectId,
-    request_project: &ProjectId,
-) -> std::result::Result<(), AuthZError> {
-    if resource_project == request_project {
-        return Ok(());
-    }
-    Err(AuthZCannotUseWarehouseId::new_not_found(warehouse_id).into())
-}
-
 /// Tabulars are addressed by id here, and soft-deleted ones stay addressable: their
 /// grants are intact and an undrop restores them, so the recycle bin must not make a
 /// tabular's grants unreachable. Matches how tag management resolves the same ids.
@@ -1742,93 +1728,6 @@ fn validate_filter_resource_types(
         "SubtreeGrantScopeMismatch",
     )
     .into())
-}
-
-/// Gate a subtree revoke at its root, before any candidate is read.
-///
-/// `ReadSubtreeGrants` first: reading the batch is a read, and without it the refusal
-/// itself would report whether the subtree holds a matching grant — so a caller who may
-/// not read is answered as if the root did not exist. `RevokeSubtreeGrants` then covers
-/// the whole batch with one content-independent question, which an authorizer must
-/// answer as authority over everything beneath the root (see the action docs). Both are
-/// asked bare, without the level's can-see action, so an authority holder passes without
-/// needing `describe`.
-async fn require_subtree_revoke_actions<A: Authorizer>(
-    authorizer: &A,
-    metadata: &RequestMetadata,
-    warehouse: &ResolvedWarehouse,
-    namespace: Option<&NamespaceHierarchy>,
-    scope: &SubtreeGrantScope,
-) -> std::result::Result<(), AuthZError> {
-    let (read, revoke) = if let Some(namespace) = namespace {
-        tokio::try_join!(
-            authorizer.is_allowed_namespace_action(
-                metadata,
-                None,
-                warehouse,
-                &namespace.parents,
-                &namespace.namespace,
-                CatalogNamespaceAction::ReadSubtreeGrants {
-                    scope: Some(scope.clone())
-                },
-            ),
-            authorizer.is_allowed_namespace_action(
-                metadata,
-                None,
-                warehouse,
-                &namespace.parents,
-                &namespace.namespace,
-                CatalogNamespaceAction::RevokeSubtreeGrants {
-                    scope: Some(scope.clone())
-                },
-            ),
-        )?
-    } else {
-        tokio::try_join!(
-            authorizer.is_allowed_warehouse_action(
-                metadata,
-                None,
-                warehouse,
-                CatalogWarehouseAction::ReadSubtreeGrants {
-                    scope: Some(scope.clone())
-                },
-            ),
-            authorizer.is_allowed_warehouse_action(
-                metadata,
-                None,
-                warehouse,
-                CatalogWarehouseAction::RevokeSubtreeGrants {
-                    scope: Some(scope.clone())
-                },
-            ),
-        )?
-    };
-    if !read.into_inner() {
-        // The refusal an unreachable root gives, so a caller without authority cannot
-        // tell a subtree holding nothing from one they may not look into.
-        return Err(match namespace {
-            Some(namespace) => AuthZCannotSeeNamespace::new_forbidden(
-                warehouse.warehouse_id,
-                NamespaceIdentOrId::Id(namespace.namespace_id()),
-            )
-            .into(),
-            None => AuthZCannotUseWarehouseId::new_hidden(warehouse.warehouse_id).into(),
-        });
-    }
-    if !revoke.into_inner() {
-        // A reader already sees the subtree, so this refusal masks nothing. No privilege
-        // names: the refused action is the whole operation, not any pair in the batch.
-        let resource = match namespace {
-            Some(namespace) => GrantResource::Namespace {
-                warehouse_id: warehouse.warehouse_id,
-                namespace_id: namespace.namespace_id(),
-            },
-            None => GrantResource::Warehouse(warehouse.warehouse_id),
-        };
-        let refused: Vec<(GrantOp, &str)> = Vec::new();
-        return Err(AuthZGrantActionForbidden::new(&resource, refused).into());
-    }
-    Ok(())
 }
 
 /// Event-action marker for a subtree revoke.
@@ -2091,8 +1990,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: RevokeSubtreeGrantsRequest,
     ) -> Result<RevokeSubtreeGrantsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         require_catalog_grants(&authorizer)?;
         let kinds = subtree_kinds(false);
@@ -2116,27 +2015,21 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             // Presence, then the root's subtree actions. Both before anything else, so a
             // root the caller may not reach is a 404 rather than a query, and neither the
             // refusal nor the work done to reach it reports what the subtree holds.
-            let (warehouse, namespace) = tokio::join!(
-                C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-                C::get_namespace_cache_aware(
-                    warehouse_id,
-                    NamespaceIdentOrId::Id(namespace_id),
-                    CachePolicy::Skip,
-                    catalog_state.clone()
-                )
-            );
-            let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-            let namespace =
-                authorizer.require_namespace_presence(warehouse_id, namespace_id, namespace)?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
-            require_subtree_revoke_actions(
-                &authorizer,
-                event_ctx.request_metadata(),
-                &warehouse,
-                Some(&namespace),
-                &scope,
+            let namespace = resolve_namespace_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Skip,
+                &project_id,
+                warehouse_id,
+                namespace_id,
             )
             .await?;
+            authorizer
+                .require_subtree_revoke(
+                    event_ctx.request_metadata(),
+                    RequestedSubtreeRoot::Namespace(namespace),
+                    &scope,
+                )
+                .await?;
             require_known_principal::<C>(
                 &project_id,
                 filter.principal.as_ref(),
@@ -2182,8 +2075,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: RevokeSubtreeGrantsRequest,
     ) -> Result<RevokeSubtreeGrantsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         require_catalog_grants(&authorizer)?;
         let kinds = subtree_kinds(request.include_root_level);
@@ -2199,28 +2092,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             warehouse_id,
             RevokeSubtreeGrants::of(&request, &scope),
         );
-        // As `apply_warehouse_grants` resolves it: inactive included, because stripping
-        // access from a deactivated warehouse is the point of the operation, and uncached,
-        // because both the project scope and the gate are decided from this row.
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Skip,
-            catalog_state.clone(),
-        )
-        .await;
         let authz_result = async {
-            // Presence, then the root's subtree actions; see the namespace-rooted twin.
-            let resolved = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-            ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)?;
-            require_subtree_revoke_actions(
-                &authorizer,
-                event_ctx.request_metadata(),
-                &resolved,
-                None,
-                &scope,
+            // Presence, then the root's subtree actions; see the namespace-rooted twin. As
+            // `apply_warehouse_grants` resolves it: inactive included, because stripping
+            // access from a deactivated warehouse is the point of the operation, and
+            // uncached, because both the project scope and the gate are decided from this
+            // row.
+            let warehouse = resolve_warehouse_in_project(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active_and_inactive(),
+                &project_id,
+                warehouse_id,
             )
             .await?;
+            authorizer
+                .require_subtree_revoke(
+                    event_ctx.request_metadata(),
+                    RequestedSubtreeRoot::Warehouse(warehouse),
+                    &scope,
+                )
+                .await?;
             require_known_principal::<C>(
                 &project_id,
                 filter.principal.as_ref(),

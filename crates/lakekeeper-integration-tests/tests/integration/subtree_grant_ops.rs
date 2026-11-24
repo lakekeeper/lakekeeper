@@ -2029,6 +2029,73 @@ async fn subtree_read_at_the_root_covers_members_the_caller_cannot_see(pool: PgP
     assert_eq!(err.error.code, 404);
 }
 
+/// A root in another project reads as absent, whether the caller could revoke there or not:
+/// its warehouse is checked against the request's project before the gate asks anything.
+/// The records say the caller cannot see the root, and nothing is revoked.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_root_in_another_project_reads_like_a_missing_one(pool: PgPool) {
+    let (ctx, metadata, warehouse_id, parent, child) =
+        denying_tree(pool, &[GrantOp::Grant, GrantOp::Revoke]).await;
+    let other_project = RequestMetadataTestBuilder::builder()
+        .actor(metadata.actor().clone())
+        .project_id(Some(Arc::new(lakekeeper::ProjectId::new_random())))
+        .build();
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let on_warehouse = DenyServer::revoke_warehouse_subtree_grants(
+        warehouse_id,
+        ctx.clone(),
+        other_project.clone(),
+        RevokeSubtreeGrantsRequest { ..revoke_all() },
+    )
+    .await
+    .unwrap_err();
+    let on_namespace = DenyServer::revoke_namespace_subtree_grants(
+        warehouse_id,
+        parent,
+        ctx.clone(),
+        other_project,
+        RevokeSubtreeGrantsRequest { ..revoke_all() },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        [
+            (on_warehouse.error.code, on_warehouse.error.r#type.as_str()),
+            (on_namespace.error.code, on_namespace.error.r#type.as_str()),
+        ],
+        [
+            (404, "NoSuchWarehouseException"),
+            (404, "NoSuchNamespaceException")
+        ]
+    );
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::CannotSeeResource; 2]
+    );
+
+    let page = PostgresBackend::list_grants(
+        &lakekeeper::service::authz::GrantFilter::on(
+            GrantResource::Namespace {
+                warehouse_id,
+                namespace_id: child,
+            },
+            None,
+        ),
+        no_pagination(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.grants.len(), 1);
+}
+
 /// A subtree under a denying authorizer, with a grant on the root and one on its child.
 async fn denying_tree(
     pool: PgPool,
@@ -2135,6 +2202,12 @@ async fn a_warehouse_revoke_without_subtree_read_is_refused(pool: PgPool) {
     ctx.v1_state
         .authz
         .block_action("warehouse:ReadSubtreeGrants");
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
 
     let err = DenyServer::revoke_warehouse_subtree_grants(
         warehouse_id,
@@ -2146,6 +2219,12 @@ async fn a_warehouse_revoke_without_subtree_read_is_refused(pool: PgPool) {
     .unwrap_err();
     assert_eq!(err.error.code, 404);
     assert_eq!(err.error.r#type, "NoSuchWarehouseException");
+    // The answer hides the root; the record keeps that reading the subtree was forbidden.
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::ActionForbidden]
+    );
 
     let page = PostgresBackend::list_grants(
         &lakekeeper::service::authz::GrantFilter::on(
@@ -2299,6 +2378,12 @@ async fn a_revoke_without_grant_read_on_the_root_is_refused(pool: PgPool) {
     ctx.v1_state
         .authz
         .block_action("namespace:ReadSubtreeGrants");
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
 
     let err = DenyServer::revoke_namespace_subtree_grants(
         warehouse_id,
@@ -2313,6 +2398,12 @@ async fn a_revoke_without_grant_read_on_the_root_is_refused(pool: PgPool) {
     // contents nor whether anything matched.
     assert_eq!(err.error.code, 404);
     assert_eq!(err.error.r#type, "NoSuchNamespaceException");
+    // The answer hides the root; the record keeps that reading the subtree was forbidden.
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::ActionForbidden]
+    );
 
     let page = PostgresBackend::list_grants(
         &lakekeeper::service::authz::GrantFilter::on(
