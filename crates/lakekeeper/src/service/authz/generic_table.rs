@@ -19,7 +19,10 @@ use crate::{
             UserOrRole,
             access_check::ActingPrincipal,
             load_chain::decide_load_chain,
-            tabular::{GenericTableKind, are_allowed_tabular_actions, require_actions_on_tabular},
+            tabular::{
+                GenericTableKind, are_allowed_actions_in_batch, are_allowed_tabular_actions,
+                require_actions_on_tabular,
+            },
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
@@ -27,7 +30,7 @@ use crate::{
         },
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, GenericTableDecisionScope, LoadChain,
-            MissingObject, resolve_generic_table_by_id,
+            MissingObject, ObjectBatchDecisionScope, resolve_generic_table_by_id,
         },
         storage::StoragePermissions,
     },
@@ -266,6 +269,31 @@ pub trait AuthZGenericTableOps: Authorizer {
         chain: AwaitingAuthorization<LoadChain>,
     ) -> Result<(GenericTableDecisionScope, Option<StoragePermissions>), AuthZError> {
         decide_load_chain::<GenericTableKind, Self, GenericTabularInfo>(self, metadata, chain).await
+    }
+
+    /// Decides, for the caller, `action` on each of `generic_tables`, all of them in the
+    /// warehouse of `batch`, such as the generic tables of a page of a listing: one call of
+    /// the authorizer. A generic table whose namespace is not in `batch` is refused.
+    async fn are_allowed_generic_table_actions_in_batch<T: AuthZGenericTableInfo>(
+        &self,
+        metadata: &RequestMetadata,
+        batch: &ObjectBatchDecisionScope,
+        generic_tables: &[T],
+        action: impl Into<Self::GenericTableAction> + Send,
+    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+        let action = action.into();
+        let generic_tables: Vec<_> = generic_tables
+            .iter()
+            .map(|generic_table| (generic_table, action.clone()))
+            .collect();
+        are_allowed_actions_in_batch::<GenericTableKind, Self, T>(
+            self,
+            metadata,
+            batch,
+            &generic_tables,
+        )
+        .await
+        .map(MustUse::from)
     }
 
     /// Requires `action` on the generic table, and in the same call whether the caller can

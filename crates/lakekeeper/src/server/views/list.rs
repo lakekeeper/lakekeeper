@@ -15,7 +15,7 @@ use crate::{
         tabular::{authorize_entities, fetch_entities},
     },
     service::{
-        CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps, SecretStore, State,
+        CachePolicy, CatalogStore, CatalogTabularOps, SecretStore, State,
         authz::{
             AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
             CatalogViewAction,
@@ -68,12 +68,12 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
                 CatalogNamespaceAction::ListViews,
             )
             .await?;
-        Ok::<_, AuthZError>(namespace.into_parts())
+        Ok::<_, AuthZError>((namespace.to_batch(), namespace.into_parts()))
     }
     .await;
     let authorizer = state.v1_state.authz;
 
-    let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (batch, (warehouse, namespace))) = event_ctx.emit_authz(authz_result)?;
 
     let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),
@@ -98,8 +98,8 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
             query.page_size,
             query.page_token,
             state.v1_state.catalog,
-            fetch_entities!(list_views, namespace, can_list_everything),
-            authorize_entities!(View, warehouse, authorizer, event_ctx),
+            fetch_entities!(list_views, namespace),
+            authorize_entities!(View, batch, can_list_everything, authorizer, event_ctx),
         )
         .await?;
 

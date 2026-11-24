@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use super::ObjectBatchDecisionScope;
 use crate::{
     WarehouseId,
     service::{
@@ -113,6 +114,17 @@ impl NamespaceDecisionScope {
     #[must_use]
     pub fn to_warehouse_scope(&self) -> WarehouseDecisionScope {
         WarehouseDecisionScope::new(self.warehouse.clone())
+    }
+
+    /// The scope of a page of the tabulars in the namespace, such as a page of a listing: the
+    /// warehouse, and the namespace with its parents.
+    #[must_use]
+    pub fn to_batch(&self) -> ObjectBatchDecisionScope {
+        let namespaces = std::iter::once(&self.namespace.namespace)
+            .chain(&self.namespace.parents)
+            .map(|namespace| (namespace.namespace_id(), namespace.clone()))
+            .collect();
+        ObjectBatchDecisionScope::new(self.warehouse.clone(), namespaces, Vec::new())
     }
 
     #[must_use]

@@ -408,15 +408,14 @@ fn location_check_error(error: ValidationError) -> ErrorModel {
     }
 }
 
-/// Reads a page of tabulars, with their namespaces unless `$can_list_everything`.
+/// Reads a page of the tabulars of a namespace.
 macro_rules! fetch_entities {
-    ($list_fn:ident, $namespace_response:ident, $can_list_everything:ident) => {
+    ($list_fn:ident, $namespace_response:ident) => {
         |ps, page_token, trx: &mut _| {
-            use crate::service::{BasicTabularInfo, TabularListFlags};
+            use crate::service::TabularListFlags;
 
             let warehouse_id = $namespace_response.warehouse_id();
             let namespace_id = $namespace_response.namespace_id();
-            let can_list_everything = $can_list_everything;
 
             async move {
                 let query = crate::api::iceberg::v1::PaginationQuery {
@@ -434,77 +433,46 @@ macro_rules! fetch_entities {
 
                 let (ids, idents, tokens): (Vec<_>, Vec<_>, Vec<_>) =
                     entities.into_iter_with_page_tokens().multiunzip();
-
-                let namespaces = if can_list_everything {
-                    // No need to check individual permissions if everything in namespace can
-                    // be listed.
-                    None
-                } else {
-                    let requested_namespace_ids = idents
-                        .iter()
-                        .map(|id| BasicTabularInfo::namespace_id(&id.tabular))
-                        .collect::<Vec<_>>();
-                    Some(
-                        C::get_namespaces_by_id(
-                            warehouse_id,
-                            &requested_namespace_ids,
-                            trx.committed_reads(),
-                        )
-                        .await?,
-                    )
-                };
-                Ok((ids, idents, tokens, namespaces))
+                Ok((ids, idents, tokens))
             }
             .boxed()
         }
     };
 }
 
-/// Authorizes a page read by `fetch_entities!`.
+/// Authorizes a page read by `fetch_entities!` on `$batch`, the batch of the namespace; every
+/// entry unless `$can_list_everything`.
 macro_rules! authorize_entities {
-    ($entity:ident, $resolved_warehouse:ident, $authorizer:ident, $event_ctx:ident) => {
-        |ps, (ids, idents, tokens, namespaces)| {
+    ($entity:ident, $batch:ident, $can_list_everything:ident, $authorizer:ident, $event_ctx:ident) => {
+        |ps, (ids, idents, tokens)| {
             use ::pastey::paste;
 
             #[allow(unused)]
             use crate::{
-                server::UnfilteredPage,
-                service::{
-                    require_namespace_for_tabular,
-                    authz::ActionOnTable,
-                    authz::ActionOnView,
-                    events::context::authz_to_error_no_audit,
-                },
+                server::UnfilteredPage, service::events::context::authz_to_error_no_audit,
             };
 
             let authorizer = $authorizer.clone();
             let request_metadata = $event_ctx.request_metadata().clone();
-            let resolved_warehouse = $resolved_warehouse.clone();
+            let batch = $batch.clone();
+            let can_list_everything = $can_list_everything;
 
             async move {
-                let masks = if let Some(namespaces) = namespaces {
-                    paste! {
-                        authorizer.[<are_allowed_ $entity:lower _actions_vec>](
-                            &request_metadata,
-                            &resolved_warehouse,
-                            &namespaces,
-                            &idents.iter().map(|t| Ok::<_, crate::service::authz::AuthZCannotSeeNamespace>((
-                                require_namespace_for_tabular(&namespaces, &t.tabular)?,
-                                [<ActionOn $entity>] {
-                                    info: t,
-                                    action: [<Catalog $entity Action>]::IncludeInList,
-                                    user: None,
-                                    is_delegated_execution: false,
-                                }
-                            )
-                            )).collect::<Result<Vec<_>, _>>()
-                            .map_err(authz_to_error_no_audit)?,
-                        ).await
-                        .map_err(authz_to_error_no_audit)?
-                        .into_allowed()
-                    }
-                } else {
+                let masks = if can_list_everything {
                     vec![true; ids.len()]
+                } else {
+                    paste! {
+                        authorizer
+                            .[<are_allowed_ $entity:lower _actions_in_batch>](
+                                &request_metadata,
+                                &batch,
+                                &idents,
+                                [<Catalog $entity Action>]::IncludeInList,
+                            )
+                            .await
+                            .map_err(authz_to_error_no_audit)?
+                            .into_inner()
+                    }
                 };
 
                 let (next_idents, next_uuids, next_page_tokens, mask): (

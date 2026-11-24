@@ -31,8 +31,8 @@ pub(in crate::service) use self::load_chain::LoadChainEnd;
 pub use self::{
     awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
     batch::{
-        NamedTabular, ObjectBatchDecisionScope, resolve_table_batch_by_name,
-        resolve_tabular_batch_by_id_in_warehouse,
+        NamedTabular, ObjectBatchDecisionScope, resolve_parents_of_tabulars,
+        resolve_table_batch_by_name, resolve_tabular_batch_by_id_in_warehouse,
     },
     decision_scope::{
         DecisionScope, GenericTableDecisionScope, ListedWarehousesDecisionScope,

@@ -12,7 +12,7 @@ use crate::{
         GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier,
         NamespaceHierarchy, NamespaceId, NamespaceWithParent, ResolvedWarehouse,
         SerializationError, State, TableId, TableIdentOrId, TableInfo, TabularNotFound,
-        TaskNotFoundError, UnexpectedTabularInResponse,
+        TaskNotFoundError, UnexpectedTabularInResponse, ViewOrTableInfo,
         authz::{
             AuthZError, AuthZGenericTableOps, AuthZViewOps, AuthorizationBackendUnavailable,
             AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
@@ -22,7 +22,8 @@ use crate::{
             access_check::ActingPrincipal,
             load_chain::decide_load_chain,
             tabular::{
-                TableKind, are_allowed_tabular_actions, require_actions_on_named_tabulars,
+                TableKind, are_allowed_actions_in_batch, are_allowed_actions_on_listed_tabulars,
+                are_allowed_tabular_actions, require_actions_on_named_tabulars,
                 require_actions_on_tabular, require_commits_on_named_tables,
                 require_found_named_tabulars,
             },
@@ -630,6 +631,48 @@ pub trait AuthZTableOps: Authorizer {
             &generic_table_action.into(),
         )
         .await
+    }
+
+    /// Decides, for the caller, `action` on each of `tables`, all of them in the warehouse of
+    /// `batch`, such as the tables of a page of a listing: one call of the authorizer. A
+    /// table whose namespace is not in `batch` is refused.
+    async fn are_allowed_table_actions_in_batch<T: AuthZTableInfo>(
+        &self,
+        metadata: &RequestMetadata,
+        batch: &ObjectBatchDecisionScope,
+        tables: &[T],
+        action: impl Into<Self::TableAction> + Send,
+    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+        let action = action.into();
+        let tables: Vec<_> = tables.iter().map(|table| (table, action.clone())).collect();
+        are_allowed_actions_in_batch::<TableKind, Self, T>(self, metadata, batch, &tables)
+            .await
+            .map(MustUse::from)
+    }
+
+    /// Decides, for the caller, the action of its kind on each of `tabulars`, all of them in
+    /// the warehouse of `batch`, such as those of a search: one call of the authorizer per
+    /// kind. A tabular whose namespace is not in `batch` is refused.
+    async fn are_allowed_tabular_actions_in_batch(
+        &self,
+        metadata: &RequestMetadata,
+        batch: &ObjectBatchDecisionScope,
+        tabulars: &[ViewOrTableInfo],
+        table_action: impl Into<Self::TableAction> + Send,
+        view_action: impl Into<Self::ViewAction> + Send,
+        generic_table_action: impl Into<Self::GenericTableAction> + Send,
+    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+        are_allowed_actions_on_listed_tabulars(
+            self,
+            metadata,
+            batch,
+            tabulars,
+            &table_action.into(),
+            &view_action.into(),
+            &generic_table_action.into(),
+        )
+        .await
+        .map(MustUse::from)
     }
 
     /// The tabulars `batch` names, for a round whose earlier decision covers every tabular of

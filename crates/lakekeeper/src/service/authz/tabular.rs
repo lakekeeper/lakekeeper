@@ -14,7 +14,7 @@ use crate::{
         AuthZGenericTableInfo, AuthZTableInfo, AuthZViewInfo, GenericTableIdentOrId,
         GenericTabularInfo, NamespaceId, NamespaceWithParent, ResolvedWarehouse, TableIdentOrId,
         TableInfo, TabularId, TabularIdentOrId, TabularIdentOwned, UnexpectedTabularInResponse,
-        ViewIdentOrId, ViewInfo,
+        ViewIdentOrId, ViewInfo, ViewOrTableInfo,
         authz::{
             ActionOnGenericTable, ActionOnTable, ActionOnView, AuthZCannotSeeGenericTable,
             AuthZCannotSeeTable, AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError,
@@ -58,6 +58,7 @@ pub(super) trait TabularKind<A: Authorizer, I> {
     /// Whether `action` reads or writes data.
     fn is_data_plane(action: &Self::Action) -> bool;
     fn warehouse_id(info: &I) -> WarehouseId;
+    fn namespace_id(info: &I) -> NamespaceId;
     /// "Not found" for a tabular that is missing, or whose warehouse or namespace is
     /// missing.
     fn not_found(missing: MissingObject<Self::Requested>) -> Self::RequireError;
@@ -114,6 +115,10 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
 
     fn warehouse_id(info: &I) -> WarehouseId {
         info.warehouse_id()
+    }
+
+    fn namespace_id(info: &I) -> NamespaceId {
+        info.namespace_id()
     }
 
     fn not_found(missing: MissingObject<TableIdentOrId>) -> RequireTableActionError {
@@ -188,6 +193,10 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
         info.warehouse_id()
     }
 
+    fn namespace_id(info: &I) -> NamespaceId {
+        info.namespace_id()
+    }
+
     fn not_found(missing: MissingObject<ViewIdentOrId>) -> RequireViewActionError {
         AuthZCannotSeeView::new_missing(missing).into()
     }
@@ -258,6 +267,10 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
 
     fn warehouse_id(info: &I) -> WarehouseId {
         info.warehouse_id()
+    }
+
+    fn namespace_id(info: &I) -> NamespaceId {
+        info.namespace_id()
     }
 
     fn not_found(missing: MissingObject<GenericTableIdentOrId>) -> RequireGenericTableActionError {
@@ -420,6 +433,98 @@ where
         decisions.extend(run_decisions);
     }
     Ok(decisions)
+}
+
+/// Decides, for the caller, each action on its tabular of kind `K`, all of them in the
+/// warehouse of `batch`, such as the tabulars of a page of a listing: one call of the
+/// authorizer. A tabular whose namespace is not in `batch` is refused.
+pub(super) async fn are_allowed_actions_in_batch<K, A, I>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: &ObjectBatchDecisionScope,
+    tabulars: &[(&I, K::Action)],
+) -> Result<Vec<bool>, IsAllowedActionError>
+where
+    K: TabularKind<A, I>,
+    A: Authorizer,
+    I: Sync,
+{
+    let namespaces = batch.namespaces();
+    let mut positions = Vec::with_capacity(tabulars.len());
+    let mut checks = Vec::with_capacity(tabulars.len());
+    for (position, (info, action)) in tabulars.iter().enumerate() {
+        if let Some(namespace) = namespaces.get(&K::namespace_id(info)) {
+            positions.push(position);
+            checks.push((namespace, *info, action.clone(), ActingPrincipal::caller()));
+        }
+    }
+    let decisions = are_allowed_tabular_actions::<K, A, I>(
+        authorizer,
+        metadata,
+        batch.warehouse(),
+        namespaces,
+        checks,
+    )
+    .await?;
+    let mut allowed = vec![false; tabulars.len()];
+    for (position, decision) in positions.into_iter().zip(decisions) {
+        allowed[position] = decision.allowed;
+    }
+    Ok(allowed)
+}
+
+/// Decides, for the caller, the action of its kind on each of `tabulars`: `table_action`,
+/// `view_action` or `generic_table_action`, all of them in the warehouse of `batch`. One call
+/// of the authorizer per kind. A tabular whose namespace is not in `batch` is refused.
+pub(super) async fn are_allowed_actions_on_listed_tabulars<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: &ObjectBatchDecisionScope,
+    tabulars: &[ViewOrTableInfo],
+    table_action: &A::TableAction,
+    view_action: &A::ViewAction,
+    generic_table_action: &A::GenericTableAction,
+) -> Result<Vec<bool>, IsAllowedActionError> {
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    let mut generic_tables = Vec::new();
+    for tabular in tabulars {
+        match tabular {
+            ViewOrTableInfo::Table(info) => tables.push((info, table_action.clone())),
+            ViewOrTableInfo::View(info) => views.push((info, view_action.clone())),
+            ViewOrTableInfo::GenericTable(info) => {
+                generic_tables.push((info, generic_table_action.clone()));
+            }
+        }
+    }
+    let (tables, views, generic_tables) = tokio::try_join!(
+        are_allowed_actions_in_batch::<TableKind, A, TableInfo>(
+            authorizer, metadata, batch, &tables
+        ),
+        are_allowed_actions_in_batch::<ViewKind, A, ViewInfo>(authorizer, metadata, batch, &views),
+        are_allowed_actions_in_batch::<GenericTableKind, A, GenericTabularInfo>(
+            authorizer,
+            metadata,
+            batch,
+            &generic_tables,
+        ),
+    )?;
+    let (mut tables, mut views, mut generic_tables) = (
+        tables.into_iter(),
+        views.into_iter(),
+        generic_tables.into_iter(),
+    );
+    Ok(tabulars
+        .iter()
+        .map(|tabular| {
+            let allowed = match tabular {
+                ViewOrTableInfo::Table(_) => tables.next(),
+                ViewOrTableInfo::View(_) => views.next(),
+                ViewOrTableInfo::GenericTable(_) => generic_tables.next(),
+            };
+            allowed.unwrap_or(false)
+        })
+        .collect())
 }
 
 /// Requires, for each tabular `batch` names, that the caller can see it and may perform the
@@ -1174,5 +1279,63 @@ mod tests {
             AuthorizationCountMismatch::new(2, 1, "table"),
         ));
         assert_eq!(answer(short), answer(expected));
+    }
+
+    /// A page of a listing decides each tabular in its batch; one whose namespace is not in
+    /// the batch is refused. A page of several kinds keeps the order of the page.
+    #[tokio::test]
+    async fn test_a_page_decides_each_tabular_in_its_batch() {
+        let warehouse_id = WarehouseId::new_random();
+        let listed = scope_of(warehouse_id, TableId::new_random(), ());
+        let elsewhere = scope_of(warehouse_id, TableId::new_random(), ());
+        let view = scope_of(warehouse_id, ViewId::new_random(), ());
+        let generic_table = scope_of(warehouse_id, GenericTableId::new_random(), ());
+        let namespaces = [
+            listed.namespace(),
+            view.namespace(),
+            generic_table.namespace(),
+        ]
+        .into_iter()
+        .map(|namespace| (namespace.namespace_id(), namespace.namespace.clone()))
+        .collect();
+        let warehouse = Arc::new(ResolvedWarehouse::new_with_id(warehouse_id));
+        let batch = ObjectBatchDecisionScope::new(warehouse, namespaces, Vec::new());
+        let authz = HidingAuthorizer::new();
+
+        let allowed = authz
+            .are_allowed_table_actions_in_batch(
+                &caller(),
+                &batch,
+                &[listed.tabular().clone(), elsewhere.tabular().clone()],
+                CatalogTableAction::IncludeInList,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(allowed, vec![true, false]);
+
+        authz.hide(&format!(
+            "view:{warehouse_id}/{}",
+            view.tabular().tabular_id
+        ));
+        let page = [
+            ViewOrTableInfo::Table(listed.tabular().clone()),
+            ViewOrTableInfo::View(view.tabular().clone()),
+            ViewOrTableInfo::GenericTable(generic_table.tabular().clone()),
+            ViewOrTableInfo::Table(elsewhere.tabular().clone()),
+        ];
+        let allowed = authz
+            .are_allowed_tabular_actions_in_batch(
+                &caller(),
+                &batch,
+                &page,
+                CatalogTableAction::IncludeInList,
+                CatalogViewAction::IncludeInList,
+                CatalogGenericTableAction::IncludeInList,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(allowed, vec![true, false, true, false]);
     }
 }

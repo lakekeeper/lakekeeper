@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use itertools::Itertools as _;
 
 use super::{
-    AwaitingAuthorization, DecisionScope, FoundOrMissing, GenericTableDecisionScope, Resolved,
-    TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope, found_or_missing,
-    load_warehouse, refresh_parents_to_versions_of,
+    AwaitingAuthorization, DecisionScope, FoundOrMissing, GenericTableDecisionScope,
+    ResolveRequestedObjectsError, Resolved, TableDecisionScope, ViewDecisionScope,
+    WarehouseDecisionScope, found_or_missing, load_warehouse, refresh_parents_to_versions_of,
 };
 use crate::{
     WarehouseId,
@@ -45,7 +45,8 @@ impl NamedTabular {
 }
 
 /// The tabulars one request names, in request order, with their warehouse and the namespaces
-/// of the tabulars found, for a decision on all of them in one round.
+/// of the tabulars found, for a decision on all of them in one round. The batch of a page of a
+/// listing names no tabulars: it holds the namespaces of the tabulars the listing found.
 #[derive(Debug, Clone)]
 pub struct ObjectBatchDecisionScope {
     warehouse: ArcResolvedWarehouse,
@@ -222,6 +223,39 @@ where
         })
         .collect();
     Ok(ObjectBatchDecisionScope::new(parents.warehouse, parents.namespaces, named).into())
+}
+
+/// The batch of a page of `tabulars` that a listing of the warehouse of `warehouse` found, such
+/// as a search: their namespaces with their parents. A listing only filters what the store
+/// found, so the batch awaits no decision.
+///
+/// # Errors
+/// The store's error if it cannot read the namespaces.
+pub async fn resolve_parents_of_tabulars<A, C, S, T>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
+    tabulars: &[T],
+) -> Result<ObjectBatchDecisionScope, ResolveRequestedObjectsError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+    T: BasicTabularInfo,
+{
+    let warehouse_id = warehouse.warehouse().warehouse_id;
+    let namespace_ids = tabulars
+        .iter()
+        .map(BasicTabularInfo::namespace_id)
+        .unique()
+        .collect_vec();
+    let namespaces =
+        C::get_namespaces_by_id(warehouse_id, &namespace_ids, state.catalog.clone()).await?;
+    let warehouse = warehouse.warehouse().clone();
+    Ok(ObjectBatchDecisionScope::new(
+        warehouse,
+        namespaces,
+        Vec::new(),
+    ))
 }
 
 /// A batch whose warehouse is missing, or still older than its tabulars need after a reload.

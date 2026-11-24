@@ -57,8 +57,9 @@ use crate::{
                 authz_to_error_no_audit,
             },
         },
-        requested_objects::{resolve_listed_warehouses, resolve_warehouse_by_id},
-        require_namespace_for_tabular,
+        requested_objects::{
+            resolve_listed_warehouses, resolve_parents_of_tabulars, resolve_warehouse_by_id,
+        },
         secrets::SecretStore,
         storage::validation::{
             ReportBuilder, SKIPPED_PREREQUISITE, STORAGE_CHECKS, ValidationReport, elapsed_ms,
@@ -2156,7 +2157,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 .is_allowed_namespace_action(
                     event_ctx.request_metadata(),
                     None,
-                    &warehouse,
+                    warehouse.warehouse(),
                     &namespace.parents,
                     &namespace.namespace,
                     CatalogNamespaceAction::ListEverything,
@@ -2172,6 +2173,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let pagination_query = query.pagination_query();
         let namespace_id = query.namespace_id;
         let request_metadata = event_ctx.request_metadata().clone();
+        let v1_state = &context.v1_state;
         let (tabulars, ids, next_page_token) = crate::server::fetch_until_full_page::<_, _, _, C>(
             pagination_query.page_size,
             pagination_query.page_token,
@@ -2194,60 +2196,36 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     .await?;
                     let (ids, items, tokens): (Vec<_>, Vec<_>, Vec<_>) =
                         page.into_iter_with_page_tokens().multiunzip();
-
-                    let namespaces = if can_list_everything {
-                        None
-                    } else {
-                        Some(
-                            C::get_namespaces_by_id(
-                                warehouse_id,
-                                &items
-                                    .iter()
-                                    .map(ViewOrTableDeletionInfo::namespace_id)
-                                    .collect_vec(),
-                                t.committed_reads(),
-                            )
-                            .await?,
-                        )
-                    };
-                    Ok((ids, items, tokens, namespaces))
+                    Ok((ids, items, tokens))
                 }
                 .boxed()
             },
-            |page_size, (ids, items, tokens, namespaces)| {
-                let authorizer = authorizer.clone();
+            |page_size, (ids, items, tokens): (Vec<_>, Vec<ViewOrTableDeletionInfo>, Vec<_>)| {
                 let request_metadata = request_metadata.clone();
-                let warehouse = warehouse.clone();
+                let warehouse = &warehouse;
                 async move {
-                    let authz_decisions = if let Some(namespaces) = namespaces {
-                        let actions = items
+                    let authz_decisions = if can_list_everything {
+                        vec![true; ids.len()]
+                    } else {
+                        let tabulars = items
                             .iter()
-                            .map(|t| {
-                                Ok::<_, ErrorModel>((
-                                    require_namespace_for_tabular(&namespaces, t)
-                                        .map_err(authz_to_error_no_audit)?,
-                                    t.as_action_request(
-                                        CatalogViewAction::IncludeInList,
-                                        CatalogTableAction::IncludeInList,
-                                        CatalogGenericTableAction::IncludeInList,
-                                        None,
-                                    ),
-                                ))
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-
+                            .map(ViewOrTableDeletionInfo::to_table_or_view_info)
+                            .collect_vec();
+                        let batch = resolve_parents_of_tabulars(v1_state, warehouse, &tabulars)
+                            .await
+                            .map_err(ErrorModel::from)?;
                         authorizer
-                            .are_allowed_tabular_actions_vec(
+                            .are_allowed_tabular_actions_in_batch(
                                 &request_metadata,
-                                &warehouse,
-                                &namespaces,
-                                &actions,
+                                &batch,
+                                &tabulars,
+                                CatalogTableAction::IncludeInList,
+                                CatalogViewAction::IncludeInList,
+                                CatalogGenericTableAction::IncludeInList,
                             )
                             .await
                             .map_err(authz_to_error_no_audit)?
-                            .into_allowed()
-                    } else {
-                        vec![true; ids.len()]
+                            .into_inner()
                     };
 
                     let (next_idents, next_uuids, next_page_tokens, mask): (

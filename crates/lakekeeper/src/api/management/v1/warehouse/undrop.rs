@@ -75,7 +75,7 @@ pub(crate) async fn require_undrop_in_warehouse<
 
 #[derive(Debug)]
 pub(super) struct AuthorizeListSoftDeletedTabularsResponse {
-    pub(super) warehouse: ArcResolvedWarehouse,
+    pub(super) warehouse: WarehouseDecisionScope,
     pub(super) can_list_everything: bool,
 }
 
@@ -115,7 +115,7 @@ pub(super) async fn authorize_list_soft_deleted_tabulars<
         .into_inner();
 
     Ok(AuthorizeListSoftDeletedTabularsResponse {
-        warehouse: warehouse.into_warehouse(),
+        warehouse,
         can_list_everything,
     })
 }

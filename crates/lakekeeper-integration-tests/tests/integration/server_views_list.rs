@@ -365,6 +365,35 @@ async fn test_list_views(pool: sqlx::PgPool) {
     assert_eq!(all.identifiers.len(), 10);
 }
 
+/// A list page is decided in one call of the authorizer, not one call per view.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_list_page_asks_the_authorizer_once(pool: sqlx::PgPool) {
+    let (ctx, ns_params) = pagination_test_setup(pool, 5, &[]).await;
+    let since = ctx.v1_state.authz.tabular_checks().len();
+
+    let page = CatalogServer::list_views(
+        ns_params,
+        ListTablesQuery {
+            page_token: PageToken::NotSpecified,
+            page_size: Some(5),
+            return_uuids: true,
+            return_protection_status: true,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.identifiers.len(), 5);
+
+    let batches = ctx.v1_state.authz.tabular_checks()[since..].to_vec();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0].iter().map(|c| c.action.as_str()).collect_vec(),
+        vec!["IncludeInList"; 5]
+    );
+}
+
 /// Regression test: paginated list must not return duplicate views across pages.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_view_pagination_no_duplicates(pool: sqlx::PgPool) {

@@ -12,11 +12,10 @@ use crate::{
     WarehouseId,
     api::iceberg::v1::{PaginatedMapping, namespace::NamespaceDropFlags},
     service::{
-        BasicTabularInfo, CachePolicy, CatalogBackendError, CatalogStore, CommittedReads,
-        InternalParseLocationError, InvalidPaginationToken, ListNamespacesQuery, NamespaceId,
-        SerializationError, StateOrTransaction, StateOrTransactionEnum, TableIdent, TabularId,
-        Transaction, WarehouseIdNotFound, WriteTransaction,
-        authz::AuthZCannotSeeNamespace,
+        CachePolicy, CatalogBackendError, CatalogStore, CommittedReads, InternalParseLocationError,
+        InvalidPaginationToken, ListNamespacesQuery, NamespaceId, SerializationError,
+        StateOrTransaction, StateOrTransactionEnum, TableIdent, TabularId, Transaction,
+        WarehouseIdNotFound, WriteTransaction,
         cache_invalidation::{CacheDomain, CacheKey},
         define_transparent_error, define_version_newtype,
         events::impl_authorization_failure_source,
@@ -1024,18 +1023,6 @@ where
     };
 
     Ok(final_namespaces)
-}
-
-pub(crate) fn require_namespace_for_tabular<'a>(
-    namespaces: &'a std::collections::HashMap<NamespaceId, NamespaceWithParent>,
-    tabular: &impl BasicTabularInfo,
-) -> Result<&'a NamespaceWithParent, AuthZCannotSeeNamespace> {
-    namespaces.get(&tabular.namespace_id()).ok_or_else(|| {
-        AuthZCannotSeeNamespace::new_not_found(
-            tabular.warehouse_id(),
-            tabular.tabular_ident().namespace.clone(),
-        )
-    })
 }
 
 #[async_trait::async_trait]

@@ -10,9 +10,8 @@ use crate::{
     WarehouseId,
     api::{ApiContext, RequestMetadata, Result},
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogSearchTabularInfo,
-        CatalogStore, CatalogTabularOps, SecretStore, State, TabularId, TabularListFlags,
-        WarehouseStatus,
+        CachePolicy, CatalogSearchTabularInfo, CatalogStore, CatalogTabularOps, SecretStore, State,
+        TabularId, TabularListFlags, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
             CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
@@ -21,8 +20,9 @@ use crate::{
             APIEventContext,
             context::{WarehouseActionSearchTabulars, authz_to_error_no_audit},
         },
-        requested_objects::resolve_warehouse_by_id,
-        require_namespace_for_tabular,
+        requested_objects::{
+            WarehouseDecisionScope, resolve_parents_of_tabulars, resolve_warehouse_by_id,
+        },
     },
 };
 
@@ -56,7 +56,6 @@ where
             warehouse_id,
         )
         .await;
-        let authorizer = context.v1_state.authz;
         let (
             event_ctx,
             AuthorizeSearchTabularResult {
@@ -67,7 +66,10 @@ where
 
         // -------------------- Business Logic & Tabular level AuthZ filters --------------------
         let all_matches = if let Ok(location) = Location::from_str(&request.search)
-            && warehouse.storage_profile.is_allowed_location(&location)
+            && warehouse
+                .warehouse()
+                .storage_profile
+                .is_allowed_location(&location)
         {
             search_tabular_by_location::<C>(warehouse_id, location, &context.v1_state.catalog)
                 .await?
@@ -75,42 +77,28 @@ where
             search_tabular_by_string::<C>(warehouse_id, request.search, &context.v1_state.catalog)
                 .await?
         };
-        let namespace_ids = all_matches
-            .iter()
-            .map(|t| t.tabular.namespace_id())
-            .collect_vec();
-        let namespaces =
-            C::get_namespaces_by_id(warehouse_id, &namespace_ids, context.v1_state.catalog).await?;
-
-        let actions = all_matches
-            .iter()
-            .map(|t| {
-                Ok::<_, ErrorModel>((
-                    require_namespace_for_tabular(&namespaces, t)
-                        .map_err(authz_to_error_no_audit)?,
-                    t.tabular.as_action_request(
-                        CatalogViewAction::IncludeInList,
-                        CatalogTableAction::IncludeInList,
-                        CatalogGenericTableAction::IncludeInList,
-                        None,
-                    ),
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
 
         let authz_decisions = if authz_list_all {
-            vec![true; actions.len()]
+            vec![true; all_matches.len()]
         } else {
-            authorizer
-                .are_allowed_tabular_actions_vec(
+            let tabulars = all_matches.iter().map(|t| t.tabular.clone()).collect_vec();
+            let batch = resolve_parents_of_tabulars(&context.v1_state, &warehouse, &tabulars)
+                .await
+                .map_err(ErrorModel::from)?;
+            context
+                .v1_state
+                .authz
+                .are_allowed_tabular_actions_in_batch(
                     event_ctx.request_metadata(),
-                    &warehouse,
-                    &namespaces,
-                    &actions,
+                    &batch,
+                    &tabulars,
+                    CatalogTableAction::IncludeInList,
+                    CatalogViewAction::IncludeInList,
+                    CatalogGenericTableAction::IncludeInList,
                 )
                 .await
                 .map_err(authz_to_error_no_audit)?
-                .into_allowed()
+                .into_inner()
         };
 
         // Merge authorized tables and views and show best matches first.
@@ -176,7 +164,7 @@ async fn search_tabular_by_string<C: CatalogStore>(
 }
 
 struct AuthorizeSearchTabularResult {
-    warehouse: ArcResolvedWarehouse,
+    warehouse: WarehouseDecisionScope,
     authz_list_all: bool,
 }
 
@@ -208,7 +196,7 @@ async fn authorize_search_tabular<A: Authorizer + Clone, C: CatalogStore, S: Sec
         .into_inner();
 
     Ok(AuthorizeSearchTabularResult {
-        warehouse: warehouse.into_warehouse(),
+        warehouse,
         authz_list_all,
     })
 }

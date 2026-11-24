@@ -17,7 +17,10 @@ use crate::{
             IsAllowedActionError, MustUse, UserOrRole,
             access_check::ActingPrincipal,
             load_chain::decide_load_chain,
-            tabular::{ViewKind, are_allowed_tabular_actions, require_actions_on_tabular},
+            tabular::{
+                ViewKind, are_allowed_actions_in_batch, are_allowed_tabular_actions,
+                require_actions_on_tabular,
+            },
         },
         catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
         events::{
@@ -25,8 +28,8 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject, ViewDecisionScope,
-            resolve_view_by_id,
+            AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject,
+            ObjectBatchDecisionScope, ViewDecisionScope, resolve_view_by_id,
         },
         secrets::SecretStore,
     },
@@ -268,6 +271,23 @@ pub trait AuthZViewOps: Authorizer {
         decide_load_chain::<ViewKind, Self, ViewInfo>(self, metadata, chain)
             .await
             .map(|(view, ())| view)
+    }
+
+    /// Decides, for the caller, `action` on each of `views`, all of them in the warehouse of
+    /// `batch`, such as the views of a page of a listing: one call of the authorizer. A view
+    /// whose namespace is not in `batch` is refused.
+    async fn are_allowed_view_actions_in_batch<T: AuthZViewInfo>(
+        &self,
+        metadata: &RequestMetadata,
+        batch: &ObjectBatchDecisionScope,
+        views: &[T],
+        action: impl Into<Self::ViewAction> + Send,
+    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+        let action = action.into();
+        let views: Vec<_> = views.iter().map(|view| (view, action.clone())).collect();
+        are_allowed_actions_in_batch::<ViewKind, Self, T>(self, metadata, batch, &views)
+            .await
+            .map(MustUse::from)
     }
 
     /// Requires `action` on the view, and in the same call whether the caller can see it. A

@@ -78,11 +78,10 @@ use crate::{
     },
     service::{
         ArcResolvedWarehouse, AuthZTableInfo, CONCURRENT_UPDATE_ERROR_TYPE, CachePolicy,
-        CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTableOps,
-        CatalogTabularOps, LoadTableResponse as CatalogLoadTableResult, NamedEntity,
-        ResolvedWarehouse, State, TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo,
-        TabularId, TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction,
-        WarehouseStatus,
+        CatalogIdempotencyOps, CatalogStore, CatalogTableOps, CatalogTabularOps,
+        LoadTableResponse as CatalogLoadTableResult, NamedEntity, ResolvedWarehouse, State,
+        TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo, TabularId,
+        TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
             AuthzWarehouseOps, CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction,
@@ -259,12 +258,12 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     event_ctx.action().clone(),
                 )
                 .await?;
-            Ok::<_, AuthZError>(namespace.into_parts())
+            Ok::<_, AuthZError>((namespace.to_batch(), namespace.into_parts()))
         }
         .await;
         let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (batch, (warehouse, namespace))) = event_ctx.emit_authz(authz_result)?;
 
         let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
             warehouse: warehouse.clone(),
@@ -289,8 +288,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 query.page_size,
                 query.page_token,
                 state.v1_state.catalog,
-                fetch_entities!(list_tables, namespace, can_list_everything),
-                authorize_entities!(Table, warehouse, authorizer, event_ctx),
+                fetch_entities!(list_tables, namespace),
+                authorize_entities!(Table, batch, can_list_everything, authorizer, event_ctx),
             )
             .await?;
         let mut identifiers = Vec::with_capacity(table_infos.len());

@@ -839,6 +839,16 @@ pub type ViewDeletionInfo = TabularDeletionInfo<ViewId>;
 pub type GenericTableDeletionInfo = TabularDeletionInfo<GenericTableId>;
 
 impl ViewOrTableDeletionInfo {
+    /// The tabular, without its deletion details.
+    #[must_use]
+    pub fn to_table_or_view_info(&self) -> ViewOrTableInfo {
+        match self {
+            Self::Table(info) => ViewOrTableInfo::Table(info.tabular.clone()),
+            Self::View(info) => ViewOrTableInfo::View(info.tabular.clone()),
+            Self::GenericTable(info) => ViewOrTableInfo::GenericTable(info.tabular.clone()),
+        }
+    }
+
     #[must_use]
     pub fn into_table_or_view_info(self) -> ViewOrTableInfo {
         match self {
