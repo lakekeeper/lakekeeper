@@ -750,6 +750,8 @@ pub enum ManagementAction {
                    principal_scope, privilege_scope, privileges, resource_types, root_level"
     )]
     RevokeSubtreeGrants,
+    /// Bootstrap the server: the caller becomes its first administrator.
+    Bootstrap,
 }
 
 /// The actions the authentication layer checks.
@@ -768,6 +770,18 @@ impl APIEventActions for ServerActionSearchUsers {
         vec![
             ActionDescriptor::builder()
                 .action_name(ManagementAction::SearchUsers.as_wire())
+                .build(),
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerActionBootstrap {}
+impl APIEventActions for ServerActionBootstrap {
+    fn event_actions(&self) -> Vec<ActionDescriptor> {
+        vec![
+            ActionDescriptor::builder()
+                .action_name(ManagementAction::Bootstrap.as_wire())
                 .build(),
         ]
     }

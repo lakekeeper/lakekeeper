@@ -39,6 +39,7 @@ mod referenced_by;
 mod referenced_by_generic_table;
 mod role_membership_ops;
 mod role_ops;
+mod server_bootstrap;
 mod server_config;
 mod server_generic_table_signing;
 mod server_generic_tables;

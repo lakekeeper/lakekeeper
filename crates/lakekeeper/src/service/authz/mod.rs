@@ -5066,7 +5066,16 @@ pub mod tests {
             Ok(true)
         }
 
+        /// Refused when `server:Bootstrap` is blocked.
         async fn can_bootstrap(&self, _metadata: &RequestMetadata) -> Result<()> {
+            if self.action_is_blocked("server:Bootstrap") {
+                return Err(iceberg_ext::catalog::rest::ErrorModel::forbidden(
+                    "The caller may not bootstrap the catalog",
+                    "BootstrapForbidden",
+                    None,
+                )
+                .into());
+            }
             Ok(())
         }
 

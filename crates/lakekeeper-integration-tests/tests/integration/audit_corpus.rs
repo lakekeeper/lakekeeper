@@ -70,6 +70,7 @@ use lakekeeper::{
             },
             grant::{ApplyGrantsRequest, GrantEntry, ListGrantsQuery, Service as _},
             role::Service as _,
+            server::{BootstrapRequest, Service as _},
             warehouse::{
                 Service as _, UpdateWarehouseCredentialRequest, UpdateWarehouseStorageRequest,
             },
@@ -95,7 +96,7 @@ use lakekeeper_integration_tests::{
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 34;
+const EXPECTED_RECORDS: usize = 35;
 
 /// How long to wait for [`EXPECTED_RECORDS`] before failing.
 ///
@@ -570,6 +571,15 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
         },
         ctx.clone(),
         random_request_metadata(),
+    )
+    .await;
+
+    // A bootstrap of a server that is already bootstrapped: its decision is recorded before the
+    // catalog refuses it.
+    let _ = lakekeeper::api::management::v1::ApiServer::bootstrap(
+        ctx.clone(),
+        random_request_metadata(),
+        BootstrapRequest::builder().accept_terms_of_use().build(),
     )
     .await;
 

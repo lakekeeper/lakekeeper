@@ -150,6 +150,7 @@ const FIXTURE_NAMESPACE_ID: &str = "019684ff-0000-7000-8000-000000000003";
 const FIXTURE_REQUEST_ID: &str = "019684ff-0000-7000-8000-000000000005";
 const FIXTURE_ERROR_ID: &str = "019684ff-0000-7000-8000-000000000006";
 const FIXTURE_ROLE_ID: &str = "019684ff-0000-7000-8000-000000000007";
+const FIXTURE_SERVER_ID: &str = "019684ff-0000-7000-8000-000000000008";
 const FIXTURE_IDEMPOTENCY_KEY: &str = "019684ff-0000-7000-8000-000000000004";
 const FIXTURE_CREATED_BEFORE: &str = "2026-01-01T00:00:00Z";
 
@@ -578,6 +579,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_revoke_subtree_grants",
     "authz_succeeded_project_subtree_grants",
     "authz_succeeded_apply_grants",
+    "authz_succeeded_bootstrap",
     "authz_succeeded_update_storage",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
@@ -907,6 +909,26 @@ fn fixture_authz_succeeded_apply_grants() {
     });
 
     assert_matches_fixture("authz_succeeded_apply_grants", &contract_fields(record));
+}
+
+/// A bootstrap, recorded on the server it bootstraps, as the handler builds it.
+#[test]
+fn fixture_authz_succeeded_bootstrap() {
+    let server_id = crate::service::ServerId::new(
+        FIXTURE_SERVER_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            server_id.event_entities(),
+            crate::service::events::context::ServerActionBootstrap {}.event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture("authz_succeeded_bootstrap", &contract_fields(record));
 }
 
 /// A storage profile change, which asks two warehouse actions because it also replaces the
