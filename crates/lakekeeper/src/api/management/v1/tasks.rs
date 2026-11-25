@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{Json, response::IntoResponse};
 use iceberg_ext::catalog::rest::ErrorModel;
@@ -26,11 +29,14 @@ use crate::{
             AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden, Authorizer,
             AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction,
             CatalogViewAction, CatalogWarehouseAction, ObjectBelowWarehouse,
-            RequireTableActionError, RequireWarehouseActionError,
+            RefusalAnsweredAsNotFound, RequestedTask, RequireTableActionError,
+            RequireWarehouseActionError, answer_for_task,
         },
         events::{
-            APIEventContext,
-            context::{GetTaskDetailsAction, HandlerContextKey, Unresolved, UserProvidedTask},
+            APIEventContext, AuthorizationFailureReason,
+            context::{
+                EntityType, GetTaskDetailsAction, HandlerContextKey, Unresolved, UserProvidedTask,
+            },
         },
         requested_objects::{
             NamedTabular, WarehouseDecisionScope, resolve_generic_table_by_id, resolve_table_by_id,
@@ -1254,6 +1260,7 @@ async fn check_get_task_details_authorization<
 ) -> Result<Arc<GetTaskDetailsResponse>, AuthZError> {
     let authorizer = &state.authz;
     let catalog_state = state.catalog.clone();
+    let task_id = event_ctx.user_provided_entity().task_id;
     let warehouse = resolve_warehouse_by_id(
         state,
         CachePolicy::Use,
@@ -1261,11 +1268,13 @@ async fn check_get_task_details_authorization<
         warehouse_id,
     )
     .await?;
+    // The task is the deepest object the request names.
     let warehouse = authorizer
-        .require_warehouse_action(
+        .require_warehouse_actions_below(
             event_ctx.request_metadata(),
             warehouse,
-            CatalogWarehouseAction::Use,
+            ObjectBelowWarehouse::Task(task_id),
+            &[CatalogWarehouseAction::Use],
         )
         .await?;
     let [authz_get_all_warehouse] = authorizer
@@ -1279,7 +1288,6 @@ async fn check_get_task_details_authorization<
         .into_inner();
     let warehouse = warehouse.into_warehouse();
     // -------------------- Business Logic --------------------
-    let task_id = event_ctx.user_provided_entity().task_id;
     let num_attempts = query.num_attempts.unwrap_or(DEFAULT_ATTEMPTS);
     let r = C::get_task_details(
         task_id,
@@ -1304,6 +1312,7 @@ async fn check_get_task_details_authorization<
             state,
             event_ctx.request_metadata(),
             &warehouse,
+            task_id,
             &task_details,
         )
         .await?;
@@ -1312,10 +1321,13 @@ async fn check_get_task_details_authorization<
     Ok(task_details.into())
 }
 
+/// Requires the get-task permission on the tabular of the task `task_id`. A tabular that is
+/// missing or hidden answers "task not found".
 async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse: &ResolvedWarehouse,
+    task_id: TaskId,
     details: &GetTaskDetailsResponse,
 ) -> Result<(), AuthZError> {
     let warehouse_id = warehouse.warehouse_id;
@@ -1336,7 +1348,8 @@ async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: S
             state
                 .authz
                 .require_table_action(request_metadata, table, GET_TASK_PERMISSION_TABLE)
-                .await?;
+                .await
+                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::Table))?;
         }
         WarehouseTaskEntityId::View { view_id } => {
             let view =
@@ -1344,7 +1357,8 @@ async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: S
             state
                 .authz
                 .require_view_action(request_metadata, view, GET_TASK_PERMISSION_VIEW)
-                .await?;
+                .await
+                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::View))?;
         }
         WarehouseTaskEntityId::GenericTable { generic_table_id } => {
             let generic_table = resolve_generic_table_by_id(
@@ -1362,35 +1376,52 @@ async fn authorize_get_task_details<A: Authorizer + Clone, C: CatalogStore, S: S
                     generic_table,
                     GET_TASK_PERMISSION_GENERIC_TABLE,
                 )
-                .await?;
+                .await
+                .map_err(|e| answer_for_task(task_id, e.into(), EntityType::GenericTable))?;
         }
     }
     Ok(())
 }
 
-/// Requires `ControlTasks` on the tabular of each of `tasks`, in the order of the request.
+/// Requires `ControlTasks` on the tabular of each of `task_ids`, in the order of the request.
+/// The first task that is missing, or whose tabular is missing or hidden, answers "task not
+/// found", before any refused one. A task of the warehouse itself needs the permission on the
+/// warehouse.
 async fn authorize_control_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse: &WarehouseDecisionScope,
-    tasks: &[&Arc<ResolvedTask>],
+    task_ids: &[TaskId],
+    resolved_tasks: &HashMap<TaskId, Arc<ResolvedTask>>,
 ) -> Result<(), AuthZError> {
-    let tabular_ids = tasks
-        .iter()
-        .map(|t| match &t.entity {
-            ResolvedTaskEntity::Table(tabular) => Ok(TabularId::Table(tabular.table_id)),
-            ResolvedTaskEntity::View(tabular) => Ok(TabularId::View(tabular.view_id)),
-            ResolvedTaskEntity::GenericTable(tabular) => {
-                Ok(TabularId::GenericTable(tabular.generic_table_id))
+    let mut tabular_ids = Vec::new();
+    let mut tasks = Vec::with_capacity(task_ids.len());
+    for task_id in task_ids {
+        let tabular_id = match resolved_tasks.get(task_id).map(|task| &task.entity) {
+            None => {
+                tasks.push(RequestedTask::Missing(*task_id));
+                continue;
             }
-            ResolvedTaskEntity::Warehouse(warehouse_id) => Err(AuthZWarehouseActionForbidden::new(
-                *warehouse_id,
-                &CONTROL_TASK_WAREHOUSE_PERMISSION,
-            )
-            .into()),
-            ResolvedTaskEntity::Project => Err(AuthZError::ProjectIdMissing(ProjectIdMissing)),
-        })
-        .collect::<Result<Vec<_>, AuthZError>>()?;
+            Some(ResolvedTaskEntity::Table(tabular)) => TabularId::Table(tabular.table_id),
+            Some(ResolvedTaskEntity::View(tabular)) => TabularId::View(tabular.view_id),
+            Some(ResolvedTaskEntity::GenericTable(tabular)) => {
+                TabularId::GenericTable(tabular.generic_table_id)
+            }
+            Some(ResolvedTaskEntity::Warehouse(warehouse_id)) => {
+                let refusal = AuthZWarehouseActionForbidden::new(
+                    *warehouse_id,
+                    &CONTROL_TASK_WAREHOUSE_PERMISSION,
+                );
+                tasks.push(RequestedTask::Refused(refusal.into()));
+                continue;
+            }
+            Some(ResolvedTaskEntity::Project) => {
+                return Err(AuthZError::ProjectIdMissing(ProjectIdMissing));
+            }
+        };
+        tabular_ids.push(tabular_id);
+        tasks.push(RequestedTask::OfTabular(*task_id));
+    }
 
     let tabulars = resolve_tabular_batch_by_id_in_warehouse(
         state,
@@ -1401,16 +1432,15 @@ async fn authorize_control_tasks<A: Authorizer + Clone, C: CatalogStore, S: Secr
     .await?;
     state
         .authz
-        .require_tabular_actions(
+        .require_tabular_actions_for_tasks(
             request_metadata,
             tabulars,
+            tasks,
             CONTROL_TASK_PERMISSION_TABLE,
             CONTROL_TASK_PERMISSION_VIEW,
             CONTROL_TASK_PERMISSION_GENERIC_TABLE,
         )
-        .await?;
-
-    Ok(())
+        .await
 }
 async fn check_control_tasks_authorization<
     A: Authorizer + Clone,
@@ -1430,9 +1460,22 @@ async fn check_control_tasks_authorization<
         warehouse_id,
     )
     .await?;
-    let warehouse = authorizer
-        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
-        .await?;
+    // The tasks are the deepest objects the request names: the first answers for the
+    // warehouse.
+    let action = CatalogWarehouseAction::Use;
+    let warehouse = match query.task_ids.first() {
+        Some(task_id) => {
+            let below = ObjectBelowWarehouse::Task(*task_id);
+            authorizer
+                .require_warehouse_actions_below(request_metadata, warehouse, below, &[action])
+                .await?
+        }
+        None => {
+            authorizer
+                .require_warehouse_action(request_metadata, warehouse, action)
+                .await?
+        }
+    };
     let [authz_control_all] = authorizer
         .are_allowed_warehouse_actions_arr(
             request_metadata,
@@ -1445,8 +1488,8 @@ async fn check_control_tasks_authorization<
 
     let project_id = warehouse.warehouse().project_id.clone();
 
-    // If some tasks are not part of this warehouse, this will return an error.
-    let resolved_tasks = C::resolve_required_tasks(
+    // A task that is not part of this warehouse is missing from the map.
+    let resolved_tasks = C::resolve_tasks(
         TaskResolveScope::Warehouse {
             project_id,
             warehouse_id: Some(warehouse_id),
@@ -1484,8 +1527,27 @@ async fn check_control_tasks_authorization<
             }
         })
         .collect_vec();
-    if !authz_control_all {
-        authorize_control_tasks(state, request_metadata, &warehouse, &tasks).await?;
+    if authz_control_all {
+        // A permission on every task of the warehouse: only a missing task answers.
+        let missing = query
+            .task_ids
+            .iter()
+            .find(|id| !resolved_tasks.contains_key(id));
+        if let Some(task_id) = missing {
+            let reason = AuthorizationFailureReason::ResourceNotFound;
+            let refusal =
+                RefusalAnsweredAsNotFound::task_not_found(*task_id, reason, EntityType::Task);
+            return Err(refusal.into());
+        }
+    } else {
+        authorize_control_tasks(
+            state,
+            request_metadata,
+            &warehouse,
+            &query.task_ids,
+            &resolved_tasks,
+        )
+        .await?;
     }
     // Cancelling a soft-deletion task undrops its tabular, so it needs `undrop` on it,
     // whatever task permissions the caller holds.

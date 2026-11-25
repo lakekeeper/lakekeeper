@@ -22,20 +22,22 @@ use crate::{
             AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzWarehouseOps,
             BackendUnavailableOrCountMismatch, CatalogGenericTableAction, CatalogTableAction,
             CatalogViewAction, CatalogWarehouseAction, GenericTableAction, IsAllowedActionError,
-            RequireGenericTableActionError, RequireTableActionError, RequireViewActionError,
-            TableAction, ViewAction,
+            RefusalAnsweredAsNotFound, RequestedTask, RequireGenericTableActionError,
+            RequireTableActionError, RequireViewActionError, TableAction, ViewAction,
             access_check::{
                 AccessCheckFacts, ActingPrincipal, AuthorizerDecisions, are_allowed_actions,
             },
+            answer_for_task,
             hiding_rules::{
                 ObjectAccessOutcome, Refusal, apply_hiding_rules, conclude_require, require_asks,
             },
         },
-        events::context::EntityType,
+        events::{AuthorizationFailureReason, context::EntityType},
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, MissingObject, NamedTabular,
             ObjectBatchDecisionScope, TabularDecisionScope, WarehouseDecisionScope,
         },
+        tasks::TaskId,
     },
 };
 
@@ -541,6 +543,105 @@ pub(super) async fn require_actions_on_named_tabulars<A: Authorizer>(
     generic_table_action: &A::GenericTableAction,
 ) -> Result<ObjectBatchDecisionScope, AuthZError> {
     let batch = open_batch(batch)?;
+    let refusals = refusals_on_named_tabulars(
+        authorizer,
+        metadata,
+        &batch,
+        table_action,
+        view_action,
+        generic_table_action,
+    )
+    .await?;
+    answer_in_request_order(batch, refusals)
+}
+
+/// Requires the action of its kind on the tabular of each of `tasks`, whose tabulars `batch`
+/// names in the order of the tasks. A task that is missing, or whose tabular is missing or
+/// hidden, answers "task not found"; the first such task in request order answers, before any
+/// refused one.
+pub(super) async fn require_actions_on_tasks<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+    tasks: Vec<RequestedTask>,
+    table_action: &A::TableAction,
+    view_action: &A::ViewAction,
+    generic_table_action: &A::GenericTableAction,
+) -> Result<(), AuthZError> {
+    // The position in the request and the id of each task of a tabular, in batch order.
+    let tasks_of_tabulars: Vec<(usize, TaskId)> = tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(position, task)| match task {
+            RequestedTask::OfTabular(task_id) => Some((position, *task_id)),
+            RequestedTask::Missing(_) | RequestedTask::Refused(_) => None,
+        })
+        .collect();
+    let batch = match open_batch(batch) {
+        Ok(batch) => batch,
+        // The warehouse of the batch is still out of date after a reload.
+        Err(refusal) => {
+            return Err(match tasks_of_tabulars.first() {
+                Some((_, task_id)) => answer_for_task(*task_id, refusal, EntityType::Warehouse),
+                None => refusal,
+            });
+        }
+    };
+    let decided = refusals_on_named_tabulars(
+        authorizer,
+        metadata,
+        &batch,
+        table_action,
+        view_action,
+        generic_table_action,
+    )
+    .await?;
+    let mut refusals = Vec::with_capacity(tasks.len());
+    for (position, task) in tasks.into_iter().enumerate() {
+        match task {
+            RequestedTask::Missing(task_id) => {
+                let reason = AuthorizationFailureReason::ResourceNotFound;
+                let missing =
+                    RefusalAnsweredAsNotFound::task_not_found(task_id, reason, EntityType::Task);
+                refusals.push((position, Refusal::Hides(missing.into())));
+            }
+            RequestedTask::Refused(refusal) => refusals.push((position, Refusal::Forbids(refusal))),
+            RequestedTask::OfTabular(_) => {}
+        }
+    }
+    for (batch_position, refusal) in decided {
+        let (position, task_id) = tasks_of_tabulars[batch_position];
+        let tabular = entity_type_of(&batch.named_tabulars()[batch_position]);
+        let refusal = match refusal {
+            Refusal::Hides(refusal) => Refusal::Hides(answer_for_task(task_id, refusal, tabular)),
+            Refusal::Forbids(refusal) => Refusal::Forbids(refusal),
+        };
+        refusals.push((position, refusal));
+    }
+    refusals.sort_unstable_by_key(|(position, _)| *position);
+    apply_hiding_rules(refusals.into_iter().map(|(_, refusal)| refusal)).map_or(Ok(()), Err)
+}
+
+/// The entity type of `named`.
+fn entity_type_of(named: &NamedTabular) -> EntityType {
+    match named {
+        NamedTabular::Table(_) => EntityType::Table,
+        NamedTabular::View(_) => EntityType::View,
+        NamedTabular::GenericTable(_) => EntityType::GenericTable,
+    }
+}
+
+/// The refusals of the tabulars `batch` names, with their positions in request order: a missing
+/// tabular hides, and each found one is asked whether the caller can see it and the action of
+/// its kind, in one call of the authorizer per kind.
+async fn refusals_on_named_tabulars<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: &ObjectBatchDecisionScope,
+    table_action: &A::TableAction,
+    view_action: &A::ViewAction,
+    generic_table_action: &A::GenericTableAction,
+) -> Result<Vec<(usize, Refusal<AuthZError>)>, IsAllowedActionError> {
     let mut refusals = Vec::new();
     let mut tables = Vec::new();
     let mut views = Vec::new();
@@ -566,17 +667,17 @@ pub(super) async fn require_actions_on_named_tabulars<A: Authorizer>(
         }
     }
     let (tables, views, generic_tables) = tokio::try_join!(
-        decide_named_tabulars::<TableKind, A, TableInfo>(authorizer, metadata, &batch, tables),
-        decide_named_tabulars::<ViewKind, A, ViewInfo>(authorizer, metadata, &batch, views),
+        decide_named_tabulars::<TableKind, A, TableInfo>(authorizer, metadata, batch, tables),
+        decide_named_tabulars::<ViewKind, A, ViewInfo>(authorizer, metadata, batch, views),
         decide_named_tabulars::<GenericTableKind, A, GenericTabularInfo>(
             authorizer,
             metadata,
-            &batch,
+            batch,
             generic_tables,
         ),
     )?;
     refusals.extend(tables.into_iter().chain(views).chain(generic_tables));
-    answer_in_request_order(batch, refusals)
+    Ok(refusals)
 }
 
 /// As [`require_actions_on_named_tabulars`], and asks in the same round whether the caller can

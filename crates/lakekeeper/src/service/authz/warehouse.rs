@@ -12,19 +12,20 @@ use crate::{
             AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
             Authorizer, AuthzBadRequest, BackendUnavailableOrCountMismatch,
             CannotInspectPermissions, CatalogWarehouseAction, IsAllowedActionError, MustUse,
-            UserOrRole,
+            RefusalAnsweredAsNotFound, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
             hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
             tabular::missing_tabular_answer,
         },
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource,
+            AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
         requested_objects::{
             AwaitingAuthorization, ListedWarehousesDecisionScope, MissingObject,
             WarehouseDecisionScope,
         },
+        tasks::TaskId,
     },
 };
 
@@ -62,6 +63,7 @@ impl WarehouseAction for CatalogWarehouseAction {
 pub enum ObjectBelowWarehouse {
     Namespace(NamespaceIdentOrId),
     Tabular(TabularIdentOrId),
+    Task(TaskId),
 }
 
 // --------------------------- Errors ---------------------------
@@ -346,6 +348,7 @@ pub trait AuthzWarehouseOps: Authorizer {
             .await
             .map_err(|refusal| match refusal {
                 RequireWarehouseActionError::AuthZCannotUseWarehouseId(warehouse) => {
+                    let reason = warehouse.to_failure_reason();
                     let (warehouse_id, hidden) =
                         (warehouse.warehouse_id, !warehouse.resource_not_found);
                     match below {
@@ -357,6 +360,11 @@ pub trait AuthzWarehouseOps: Authorizer {
                         ObjectBelowWarehouse::Tabular(tabular) => missing_tabular_answer(
                             MissingObject::below_warehouse(warehouse_id, tabular, hidden),
                         ),
+                        ObjectBelowWarehouse::Task(task_id) => {
+                            let warehouse = EntityType::Warehouse;
+                            RefusalAnsweredAsNotFound::task_not_found(task_id, reason, warehouse)
+                                .into()
+                        }
                     }
                 }
                 refusal => refusal.into(),

@@ -25,7 +25,8 @@ use crate::{
                 TableKind, are_allowed_actions_in_batch, are_allowed_actions_on_listed_tabulars,
                 are_allowed_tabular_actions, require_actions_on_named_tabulars,
                 require_actions_on_named_tabulars_in_usable_warehouse, require_actions_on_tabular,
-                require_commits_on_named_tables, require_found_named_tabulars,
+                require_actions_on_tasks, require_commits_on_named_tables,
+                require_found_named_tabulars,
             },
         },
         catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
@@ -39,6 +40,7 @@ use crate::{
         },
         secrets::SecretStore,
         storage::StoragePermissions,
+        tasks::TaskId,
     },
 };
 
@@ -638,6 +640,31 @@ pub trait AuthZTableOps: Authorizer {
         .await
     }
 
+    /// Requires the action of its kind on the tabular of each of `tasks`, whose tabulars
+    /// `batch` names in the order of the tasks: one call of the authorizer per kind. A task
+    /// that is missing, or whose tabular is missing or hidden, answers "task not found"; the
+    /// first such task in request order answers, before any refused one.
+    async fn require_tabular_actions_for_tasks(
+        &self,
+        metadata: &RequestMetadata,
+        batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+        tasks: Vec<RequestedTask>,
+        table_action: impl Into<Self::TableAction> + Send,
+        view_action: impl Into<Self::ViewAction> + Send,
+        generic_table_action: impl Into<Self::GenericTableAction> + Send,
+    ) -> Result<(), AuthZError> {
+        require_actions_on_tasks(
+            self,
+            metadata,
+            batch,
+            tasks,
+            &table_action.into(),
+            &view_action.into(),
+            &generic_table_action.into(),
+        )
+        .await
+    }
+
     /// As [`Self::require_tabular_actions`], and asks in the same round whether the caller
     /// can use the warehouse of `batch`: a warehouse the caller cannot use hides every tabular
     /// of the batch.
@@ -727,6 +754,18 @@ pub trait AuthZTableOps: Authorizer {
 }
 
 impl<T> AuthZTableOps for T where T: Authorizer {}
+
+/// A task a request names, by what decides on it.
+#[derive(Debug)]
+pub enum RequestedTask {
+    /// The task does not exist in the warehouse.
+    Missing(TaskId),
+    /// A task of a table, view or generic table: the next tabular of the batch.
+    OfTabular(TaskId),
+    /// A task the caller may see but not act on, with its refusal, such as a task of the
+    /// warehouse itself that only a permission on the warehouse covers.
+    Refused(AuthZError),
+}
 
 /// The table `table_id` with its namespace and warehouse, loaded as
 /// [`resolve_table_by_id`] loads them, for a route that decides on them with

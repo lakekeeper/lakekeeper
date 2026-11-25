@@ -1164,6 +1164,7 @@ pub trait AuthZGrantOps: Authorizer {
             return Err(RefusalAnsweredAsNotFound::new(
                 unreachable_root,
                 AuthorizationFailureReason::ActionForbidden,
+                None,
             )
             .into());
         }

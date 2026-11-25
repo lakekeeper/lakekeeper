@@ -20,8 +20,8 @@ use lakekeeper::{
         management::v1::{
             ApiServer,
             tasks::{
-                ControlTaskAction, ControlTasksRequest, ListTasksRequest, Service as _, TaskStatus,
-                WarehouseTaskEntityFilter,
+                ControlTaskAction, ControlTasksRequest, GetTaskDetailsQuery, ListTasksRequest,
+                Service as _, TaskStatus, WarehouseTaskEntityFilter,
             },
             warehouse::{
                 ListDeletedTabularsQuery, Service, TabularDeleteProfile, UndropTabularsRequest,
@@ -33,7 +33,10 @@ use lakekeeper::{
         ArcProjectId, CatalogStore, GenericTableId, NamespaceId, State, TableId, TabularId,
         Transaction as _, UserId, ViewId,
         authz::{AllowAllAuthorizer, tests::HidingAuthorizer},
-        events::{EventListener, tabular::UndropTabularEvent},
+        events::{
+            AuthorizationFailureReason, EventListener, context::EntityType,
+            tabular::UndropTabularEvent,
+        },
         tasks::{
             ScheduleTaskMetadata, TaskEntity, TaskId, WarehouseTaskEntityId,
             tabular_expiration_queue::{
@@ -46,7 +49,8 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    create_generic_table, create_ns, create_table, create_view, random_request_metadata,
+    CapturingAuthzListener, create_generic_table, create_ns, create_table, create_view,
+    random_request_metadata,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -964,8 +968,35 @@ async fn list_table_tasks(
     .map(|_| ())
 }
 
+/// The answer for the task `task_id` that is missing, or that the caller may not see.
+fn task_not_found(task_id: TaskId) -> (u16, String, String) {
+    (
+        http::StatusCode::NOT_FOUND.as_u16(),
+        "TaskNotFoundError".to_string(),
+        format!("Task with id `{task_id}` not found"),
+    )
+}
+
+async fn task_details(
+    ctx: &HidingCtx,
+    warehouse_id: WarehouseId,
+    task_id: TaskId,
+) -> lakekeeper::api::Result<()> {
+    ApiServer::get_task_details(
+        warehouse_id,
+        task_id,
+        GetTaskDetailsQuery { num_attempts: None },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Listing and controlling the tasks of a table, and undropping it, answer "not found" to a
-/// caller who cannot see the table, and "forbidden" to one who can see it but may not act.
+/// caller who cannot see the table, and "forbidden" to one who can see it but may not act. A
+/// route that names the task answers like a missing task; one that names the table, like a
+/// missing table.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_hidden_tabular_is_not_found_on_task_endpoints_and_undrop(pool: PgPool) {
     let SoftDeletedTable {
@@ -978,6 +1009,7 @@ async fn a_hidden_tabular_is_not_found_on_task_endpoints_and_undrop(pool: PgPool
     } = soft_deleted_table_with_task(pool).await;
     authz.block_action("warehouse:ListEverything");
     authz.block_action("warehouse:ControlAllTasks");
+    authz.block_action("warehouse:GetAllTasks");
     authz.block_action("table:GetTasks");
     authz.block_action("table:ControlTasks");
     authz.block_action("table:Undrop");
@@ -996,13 +1028,23 @@ async fn a_hidden_tabular_is_not_found_on_task_endpoints_and_undrop(pool: PgPool
     authz.hide(&format!("table:{warehouse_id}/{table_id}"));
     let hidden = [
         list_table_tasks(&ctx, warehouse_id, table_id).await,
-        cancel_tasks(&ctx, warehouse_id, vec![task_id]).await,
         undrop_tbl(&ctx, warehouse_id, table_id).await,
     ];
     for result in hidden {
         let err = result.unwrap_err();
         assert_eq!(err.error.code, http::StatusCode::NOT_FOUND, "{err:?}");
         assert_eq!(err.error.r#type, "NoSuchTableException");
+    }
+    for result in [
+        cancel_tasks(&ctx, warehouse_id, vec![task_id]).await,
+        task_details(&ctx, warehouse_id, task_id).await,
+        cancel_tasks(&ctx, WarehouseId::new_random(), vec![task_id]).await,
+    ] {
+        let error = result.unwrap_err().error;
+        assert_eq!(
+            (error.code, error.r#type, error.message),
+            task_not_found(task_id)
+        );
     }
 
     authz.unblock_action("warehouse:ListEverything");
@@ -1012,8 +1054,11 @@ async fn a_hidden_tabular_is_not_found_on_task_endpoints_and_undrop(pool: PgPool
     );
 }
 
-/// Controlling several tasks answers for the first task in request order whose table the caller
-/// cannot see, before a task the caller may see but not control.
+/// Controlling several tasks answers "task not found" for the first task in request order that
+/// is missing or whose table the caller cannot see, before a task the caller may see but not
+/// control: the answer for a hidden task does not depend on the other tasks. Task details
+/// answer the same way, and so does a missing warehouse. The records keep what happened and
+/// name the entity that failed where they do not name it.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_hidden_task_answers_before_a_forbidden_one(pool: PgPool) {
     let SoftDeletedTable {
@@ -1036,25 +1081,76 @@ async fn a_hidden_task_answers_before_a_forbidden_one(pool: PgPool) {
         .into_iter()
         .find(|task_id| *task_id != forbidden_task)
         .unwrap();
+    let missing_task = TaskId::from(Uuid::now_v7());
     authz.block_action("warehouse:ControlAllTasks");
+    authz.block_action("warehouse:GetAllTasks");
     authz.block_action("table:ControlTasks");
     let hidden_table_id = hidden_table.metadata.uuid();
     authz.hide(&format!("table:{warehouse_id}/{hidden_table_id}"));
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
 
-    for tasks in [
-        vec![forbidden_task, hidden_task],
-        vec![hidden_task, forbidden_task],
-    ] {
-        let error = cancel_tasks(&ctx, warehouse_id, tasks.clone())
-            .await
-            .unwrap_err()
-            .error;
-        assert_eq!(
-            (error.code, error.r#type.as_str()),
-            (http::StatusCode::NOT_FOUND.as_u16(), "NoSuchTableException"),
-            "{tasks:?}"
-        );
+    let answer = |result: lakekeeper::api::Result<()>| {
+        let error = result.unwrap_err().error;
+        (error.code, error.r#type, error.message)
+    };
+    let cases = [
+        (
+            cancel_tasks(&ctx, warehouse_id, vec![forbidden_task, hidden_task]).await,
+            hidden_task,
+        ),
+        (
+            cancel_tasks(&ctx, warehouse_id, vec![hidden_task, forbidden_task]).await,
+            hidden_task,
+        ),
+        (
+            cancel_tasks(&ctx, warehouse_id, vec![forbidden_task, missing_task]).await,
+            missing_task,
+        ),
+        (
+            cancel_tasks(&ctx, warehouse_id, vec![hidden_task, missing_task]).await,
+            hidden_task,
+        ),
+        (
+            task_details(&ctx, warehouse_id, hidden_task).await,
+            hidden_task,
+        ),
+        (
+            cancel_tasks(&ctx, WarehouseId::new_random(), vec![hidden_task]).await,
+            hidden_task,
+        ),
+    ];
+    for (i, (result, task_id)) in cases.into_iter().enumerate() {
+        assert_eq!(answer(result), task_not_found(task_id), "case {i}");
     }
+
+    assert_eq!(listener.settled_counts(0, 6).await, (0, 6));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![
+            AuthorizationFailureReason::CannotSeeResource,
+            AuthorizationFailureReason::CannotSeeResource,
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::CannotSeeResource,
+            AuthorizationFailureReason::CannotSeeResource,
+            AuthorizationFailureReason::ResourceNotFound,
+        ]
+    );
+    // Control tasks record on the warehouse, task details on the task.
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![
+            Some(EntityType::Table),
+            Some(EntityType::Table),
+            Some(EntityType::Task),
+            Some(EntityType::Table),
+            Some(EntityType::Table),
+            None,
+        ]
+    );
 }
 
 /// Undropping several tabulars answers "not found" for the first tabular of the request that

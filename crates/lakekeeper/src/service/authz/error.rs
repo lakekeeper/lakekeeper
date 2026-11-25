@@ -32,6 +32,7 @@ use crate::{
             delegate_authorization_failure_source,
         },
         impl_error_stack_methods,
+        tasks::TaskId,
     },
 };
 
@@ -375,21 +376,45 @@ impl AuthorizationFailureSource for AuthorizationInternalError {
     }
 }
 
-/// A refusal that answers like a missing object, though the caller may see the object, so
-/// that the refusal tells nothing about what the object holds. The caller gets the answer;
-/// the record gets the reason.
+/// A refusal that answers like another missing object: a task, for a refusal on its warehouse
+/// or tabular, or the object itself, so that the refusal tells nothing about what the object
+/// holds. The caller gets the answer; the record gets the reason and the type of the entity
+/// that failed.
 #[derive(Debug)]
 pub struct RefusalAnsweredAsNotFound {
     answer: Box<AuthZError>,
     reason: AuthorizationFailureReason,
+    failure_entity_type: Option<EntityType>,
 }
 
 impl RefusalAnsweredAsNotFound {
-    pub(crate) fn new(answer: impl Into<AuthZError>, reason: AuthorizationFailureReason) -> Self {
+    /// A refusal for `reason` on an entity of type `failure_entity_type`, or on the entity
+    /// `answer` names if `None`, answered with what `answer` answers.
+    pub(crate) fn new(
+        answer: impl Into<AuthZError>,
+        reason: AuthorizationFailureReason,
+        failure_entity_type: Option<EntityType>,
+    ) -> Self {
         Self {
             answer: Box::new(answer.into()),
             reason,
+            failure_entity_type,
         }
+    }
+
+    /// "Task not found" for the task `task_id`, refused for `reason` on an entity of type
+    /// `failure_entity_type` that decides on the task: the task itself, its warehouse or its
+    /// tabular.
+    pub(crate) fn task_not_found(
+        task_id: TaskId,
+        reason: AuthorizationFailureReason,
+        failure_entity_type: EntityType,
+    ) -> Self {
+        let answer = TaskNotFoundError {
+            task_id,
+            stack: Vec::new(),
+        };
+        Self::new(answer, reason, Some(failure_entity_type))
     }
 }
 
@@ -398,10 +423,28 @@ impl AuthorizationFailureSource for RefusalAnsweredAsNotFound {
         self.reason.clone()
     }
     fn failure_entity_type(&self) -> Option<EntityType> {
-        self.answer.failure_entity_type()
+        self.failure_entity_type
     }
     fn into_error_model(self) -> ErrorModel {
         self.answer.into_error_model()
+    }
+}
+
+/// The answer of a refusal on the tabular, of type `tabular`, of the task `task_id`: a tabular
+/// that is missing or hidden answers "task not found", recorded with what happened; any other
+/// refusal answers as it is.
+pub(crate) fn answer_for_task(
+    task_id: TaskId,
+    refusal: AuthZError,
+    tabular: EntityType,
+) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let failure_entity_type = refusal.failure_entity_type().unwrap_or(tabular);
+            RefusalAnsweredAsNotFound::task_not_found(task_id, reason, failure_entity_type).into()
+        }
+        _ => refusal,
     }
 }
 
