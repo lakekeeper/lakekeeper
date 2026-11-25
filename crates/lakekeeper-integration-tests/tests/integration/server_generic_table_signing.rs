@@ -6,7 +6,7 @@
 //! (issue #1908). The warehouse here is STS-disabled and S3-compatible, as with
 //! Scaleway / MinIO without STS, where signing is the only credential mechanism.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use http::{Method, StatusCode};
 use iceberg::{NamespaceIdent, TableIdent, spec::ViewMetadata};
@@ -37,6 +37,7 @@ use lakekeeper::{
             AllowAllAuthorizer, Authorizer, CatalogGenericTableAction, CatalogTableAction,
             tests::HidingAuthorizer,
         },
+        events::EventListener,
         storage::{
             S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
             s3::S3AccessKeyCredential,
@@ -45,8 +46,8 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    assert_view_response_without_storage_access, create_table_request, get_api_context,
-    random_request_metadata,
+    CapturingAuthzListener, assert_view_response_without_storage_access, create_table_request,
+    get_api_context, random_request_metadata,
 };
 use lakekeeper_io::Location;
 use lakekeeper_storage_postgres::{
@@ -408,6 +409,24 @@ fn assert_forbidden(err: &IcebergErrorResponse) {
     assert_eq!(err.error.r#type, "GenericTableActionForbidden", "{err:?}");
 }
 
+#[track_caller]
+fn assert_warehouse_not_found(err: &IcebergErrorResponse, warehouse_id: WarehouseId) {
+    assert_eq!(
+        (
+            err.error.code,
+            err.error.r#type.as_str(),
+            err.error.message.clone(),
+            err.error.stack.clone(),
+        ),
+        (
+            StatusCode::NOT_FOUND.as_u16(),
+            "NoSuchWarehouseException",
+            format!("A warehouse with id '{warehouse_id}' does not exist"),
+            vec!["Warehouse not found or access denied".to_string()],
+        ),
+    );
+}
+
 /// Warehouse-scoped signer for every method the signer maps to an operation: `GET` and
 /// `HEAD` (read), `PUT` (write) and `DELETE`.
 #[lakekeeper_storage_postgres::db_test]
@@ -539,6 +558,42 @@ async fn test_sign_generic_table_requires_read_data(pool: PgPool) {
         .await
         .expect("write_data is still granted");
     assert_signed(&response);
+}
+
+/// The signer asks warehouse `Use` for every S3 request, so a refusal there writes no audit
+/// record. It answers like a missing warehouse. The decision on the tabular of an allowed
+/// request is recorded.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_sign_refused_warehouse_check_writes_no_record(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, namespace_name, warehouse_id) = setup(pool, authz.clone()).await;
+    let base_location =
+        create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
+        .await
+        .expect("the caller may use the warehouse and read the generic table");
+    assert_signed(&response);
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+
+    let missing = WarehouseId::new_random();
+    let err = sign_warehouse_scoped(&ctx, missing, &base_location, Method::GET)
+        .await
+        .expect_err("a missing warehouse must be refused");
+    assert_warehouse_not_found(&err, missing);
+
+    authz.hide(&format!("warehouse:{warehouse_id}"));
+    let err = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
+        .await
+        .expect_err("a warehouse the caller may not use must be refused");
+    assert_warehouse_not_found(&err, warehouse_id);
+
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
 }
 
 /// Bulk deletes reach the signer as `POST /{bucket}?delete` rather than as `DELETE`,

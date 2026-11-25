@@ -25,8 +25,8 @@ use crate::{
             AuthZCannotListAllTasks, AuthZError, AuthZGenericTableOps as _, AuthZProjectOps,
             AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden, Authorizer,
             AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction,
-            CatalogViewAction, CatalogWarehouseAction, RequireTableActionError,
-            RequireWarehouseActionError,
+            CatalogViewAction, CatalogWarehouseAction, ObjectBelowWarehouse,
+            RequireTableActionError, RequireWarehouseActionError,
         },
         events::{
             APIEventContext,
@@ -1166,9 +1166,29 @@ async fn authorize_list_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretS
         warehouse_id,
     )
     .await?;
-    let warehouse = authorizer
-        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
-        .await?;
+    // With a filter, its first tabular is the deepest object the request names.
+    let first_tabular = entities.and_then(|entities| match entities.first()? {
+        WarehouseTaskEntityFilter::Table { table_id } => Some(TabularId::from(*table_id)),
+        WarehouseTaskEntityFilter::View { view_id } => Some(TabularId::from(*view_id)),
+        WarehouseTaskEntityFilter::GenericTable { generic_table_id } => {
+            Some(TabularId::GenericTable(*generic_table_id))
+        }
+        WarehouseTaskEntityFilter::Warehouse => None,
+    });
+    let action = CatalogWarehouseAction::Use;
+    let warehouse = match first_tabular {
+        Some(tabular) => {
+            let below = ObjectBelowWarehouse::Tabular(tabular.into());
+            authorizer
+                .require_warehouse_actions_below(request_metadata, warehouse, below, &[action])
+                .await?
+        }
+        None => {
+            authorizer
+                .require_warehouse_action(request_metadata, warehouse, action)
+                .await?
+        }
+    };
     let [can_list_everything] = authorizer
         .are_allowed_warehouse_actions_arr(
             request_metadata,
@@ -1536,6 +1556,13 @@ async fn check_schedule_task_authorization<
     entity: WarehouseTaskEntityId,
 ) -> Result<(ArcResolvedWarehouse, ViewOrTableInfo), AuthZError> {
     let authorizer = &state.authz;
+    let tabular_id = match entity {
+        WarehouseTaskEntityId::Table { table_id } => TabularId::Table(table_id),
+        WarehouseTaskEntityId::View { view_id } => TabularId::View(view_id),
+        WarehouseTaskEntityId::GenericTable { generic_table_id } => {
+            TabularId::GenericTable(generic_table_id)
+        }
+    };
     let warehouse = resolve_warehouse_by_id(
         state,
         CachePolicy::Use,
@@ -1543,8 +1570,14 @@ async fn check_schedule_task_authorization<
         warehouse_id,
     )
     .await?;
+    // The tabular is the deepest object the request names.
     let warehouse = authorizer
-        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
+        .require_warehouse_actions_below(
+            request_metadata,
+            warehouse,
+            ObjectBelowWarehouse::Tabular(tabular_id.into()),
+            &[CatalogWarehouseAction::Use],
+        )
         .await?;
     let [authz_control_all] = authorizer
         .are_allowed_warehouse_actions_arr(
@@ -1560,13 +1593,6 @@ async fn check_schedule_task_authorization<
     // `entity_name` for the task metadata, and so that scheduling for a
     // non-existent table returns 404 (via AuthZCannotSee*) instead of
     // creating an orphaned task row.
-    let tabular_id = match entity {
-        WarehouseTaskEntityId::Table { table_id } => TabularId::Table(table_id),
-        WarehouseTaskEntityId::View { view_id } => TabularId::View(view_id),
-        WarehouseTaskEntityId::GenericTable { generic_table_id } => {
-            TabularId::GenericTable(generic_table_id)
-        }
-    };
     // Restrict to active entities only. Soft-deleted or staged tabulars
     // can't be a meaningful schedule target — the worker would either skip
     // or fail at pickup. Returning "not found" here matches what the

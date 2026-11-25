@@ -1508,6 +1508,13 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
         }
 
         let entities = Arc::new(self.user_provided_entity.event_entities());
+        // The entity that failed is worth naming only when the record does not name it.
+        let failure_entity_type = failure_entity_type.filter(|failed| {
+            !entities
+                .entities
+                .iter()
+                .any(|entity| entity.entity_type == *failed)
+        });
         let actions = Arc::new(self.action.event_actions());
         let synthesised_allowed = synthesised_allowed_for_failure(&failure_reason);
         let authorizations = Arc::new(self.authorizations_override.clone().unwrap_or_else(|| {

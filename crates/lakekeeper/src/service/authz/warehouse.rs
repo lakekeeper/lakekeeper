@@ -5,7 +5,8 @@ use crate::{
     api::RequestMetadata,
     service::{
         ArcResolvedWarehouse, CatalogBackendError, CatalogGetWarehouseByIdError,
-        DatabaseIntegrityError, NamespaceIdentOrId, ResolvedWarehouse, WarehouseIdNotFound,
+        DatabaseIntegrityError, NamespaceIdentOrId, ResolvedWarehouse, TabularIdentOrId,
+        WarehouseIdNotFound,
         authz::{
             AuthZCannotSeeNamespace, AuthZError, AuthorizationBackendUnavailable,
             AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
@@ -14,9 +15,10 @@ use crate::{
             UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
             hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
+            tabular::missing_tabular_answer,
         },
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
+            AuthorizationFailureReason, AuthorizationFailureSource,
             delegate_authorization_failure_source,
         },
         requested_objects::{
@@ -52,6 +54,14 @@ impl WarehouseAction for CatalogWarehouseAction {
     fn reads_grants(&self) -> bool {
         matches!(self, Self::ReadGrants | Self::ReadSubtreeGrants { .. })
     }
+}
+
+/// The object a request names below its warehouse. A decision on the warehouse for the request
+/// answers like this object when the warehouse is missing or the caller cannot use it.
+#[derive(Debug, Clone)]
+pub enum ObjectBelowWarehouse {
+    Namespace(NamespaceIdentOrId),
+    Tabular(TabularIdentOrId),
 }
 
 // --------------------------- Errors ---------------------------
@@ -319,31 +329,35 @@ pub trait AuthzWarehouseOps: Authorizer {
         }
     }
 
-    /// Requires every one of `actions` on the warehouse of a request that names `namespace`
-    /// in it, as [`Self::require_warehouse_actions`] does. A missing warehouse, or one the
-    /// caller cannot use, answers like the namespace, the deepest object the request names;
-    /// the record names the warehouse as the entity that failed.
-    async fn require_warehouse_actions_for_namespace<
+    /// Requires every one of `actions` on the warehouse of a request that names `below` in
+    /// it, as [`Self::require_warehouse_actions`] does. A missing warehouse, or one the caller
+    /// cannot use, answers like `below`, the deepest object the request names; the warehouse is
+    /// the entity that failed.
+    async fn require_warehouse_actions_below<
         A: Into<Self::WarehouseAction> + Clone + Send + Sync,
     >(
         &self,
         metadata: &RequestMetadata,
         warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
-        namespace: NamespaceIdentOrId,
+        below: ObjectBelowWarehouse,
         actions: &[A],
     ) -> Result<WarehouseDecisionScope, AuthZError> {
         self.require_warehouse_actions(metadata, warehouse, actions)
             .await
             .map_err(|refusal| match refusal {
                 RequireWarehouseActionError::AuthZCannotUseWarehouseId(warehouse) => {
-                    AuthZCannotSeeNamespace::new(
-                        warehouse.warehouse_id,
-                        namespace,
-                        warehouse.resource_not_found,
-                        vec![],
-                    )
-                    .with_failure_entity_type(EntityType::Warehouse)
-                    .into()
+                    let (warehouse_id, hidden) =
+                        (warehouse.warehouse_id, !warehouse.resource_not_found);
+                    match below {
+                        ObjectBelowWarehouse::Namespace(namespace) => {
+                            let missing =
+                                MissingObject::below_warehouse(warehouse_id, namespace, hidden);
+                            AuthZCannotSeeNamespace::new_missing(missing).into()
+                        }
+                        ObjectBelowWarehouse::Tabular(tabular) => missing_tabular_answer(
+                            MissingObject::below_warehouse(warehouse_id, tabular, hidden),
+                        ),
+                    }
                 }
                 refusal => refusal.into(),
             })

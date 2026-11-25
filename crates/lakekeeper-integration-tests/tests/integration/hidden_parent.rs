@@ -25,6 +25,8 @@ use lakekeeper::{
         management::v1::{
             ApiServer,
             namespace::{MoveNamespaceRequest, NamespaceManagementService as _},
+            task_queue::ScheduleTaskRequest,
+            tasks::{ListTasksRequest, Service as _, WarehouseTaskEntityFilter},
             warehouse::{Service as _, TabularDeleteProfile, UndropTabularsRequest},
         },
     },
@@ -34,6 +36,7 @@ use lakekeeper::{
         TabularListFlags, UserId,
         authz::tests::HidingAuthorizer,
         events::{AuthorizationFailureReason, EventListener, context::EntityType},
+        tasks::{WarehouseTaskEntityId, tabular_expiration_queue::QUEUE_NAME},
     },
 };
 use lakekeeper_integration_tests::{
@@ -368,7 +371,7 @@ async fn a_missing_or_unusable_warehouse_answers_like_the_requested_object(pool:
         namespace_not_found(&p, &format!("id '{missing_ns_id}'"))
     );
 
-    // An undrop names tables.
+    // An undrop, a schedule and a task list filtered by a table name tables.
     let undrop = |warehouse_id: WarehouseId, table_id: TableId| {
         let ctx = f.ctx.clone();
         async move {
@@ -390,6 +393,11 @@ async fn a_missing_or_unusable_warehouse_answers_like_the_requested_object(pool:
         undrop(missing_id, f.t_id).await,
         undrop(f.warehouse_id, f.t_id).await,
         undrop(f.warehouse_id, missing_table_id).await,
+        schedule(&f, missing_id, f.t_id).await,
+        schedule(&f, f.warehouse_id, f.t_id).await,
+        schedule(&f, f.warehouse_id, missing_table_id).await,
+        list_table_tasks(&f, missing_id, f.t_id).await,
+        list_table_tasks(&f, f.warehouse_id, f.t_id).await,
     ]
     .iter()
     .enumerate()
@@ -397,9 +405,84 @@ async fn a_missing_or_unusable_warehouse_answers_like_the_requested_object(pool:
         assert_eq!(
             answer(error),
             tabular_not_found("NoSuchTableException"),
-            "undrop {i}"
+            "table case {i}"
         );
     }
+}
+
+async fn schedule(f: &Fixture, warehouse_id: WarehouseId, table_id: TableId) -> ErrorModel {
+    ApiServer::schedule_task(
+        warehouse_id,
+        &QUEUE_NAME,
+        ScheduleTaskRequest {
+            entity: WarehouseTaskEntityId::Table { table_id },
+            scheduled_for: None,
+            payload: None,
+        },
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
+async fn list_table_tasks(f: &Fixture, warehouse_id: WarehouseId, table_id: TableId) -> ErrorModel {
+    ApiServer::list_tasks(
+        warehouse_id,
+        ListTasksRequest {
+            entities: Some(vec![WarehouseTaskEntityFilter::Table { table_id }]),
+            ..Default::default()
+        },
+        f.ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
+/// A record names the warehouse as the entity that failed only when it does not name the
+/// warehouse itself: an undrop's record names its tables, a schedule's names the warehouse.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failed_warehouse_is_named_where_the_record_does_not_name_it(pool: PgPool) {
+    let f = fixture(pool).await;
+    f.ctx
+        .v1_state
+        .authz
+        .hide(&format!("warehouse:{}", f.warehouse_id));
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    ApiServer::undrop_tabulars(
+        f.warehouse_id,
+        random_request_metadata(),
+        UndropTabularsRequest {
+            targets: vec![TabularId::Table(f.t_id)],
+        },
+        f.ctx.clone(),
+    )
+    .await
+    .unwrap_err();
+    schedule(&f, f.warehouse_id, f.t_id).await;
+
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::CannotSeeResource; 2]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::Table], vec![EntityType::Warehouse]]
+    );
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![Some(EntityType::Warehouse), None]
+    );
 }
 
 /// A register asks whether the caller may use the warehouse once, together with

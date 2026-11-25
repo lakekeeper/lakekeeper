@@ -22,7 +22,8 @@ use crate::{
         NamespaceHierarchy, ResolvedWarehouse, TableInfo,
         authz::{
             ActionOnTable, AuthZCannotSeeTable, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogTableAction, CatalogWarehouseAction, RequireTableActionError,
+            CatalogTableAction, CatalogWarehouseAction, ObjectBelowWarehouse,
+            RequireTableActionError,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
@@ -60,10 +61,10 @@ where
         action.clone(),
     );
     let authz_result = authorizer
-        .require_warehouse_actions_for_namespace(
+        .require_warehouse_actions_below(
             register_ctx.request_metadata(),
             warehouse,
-            namespace.into(),
+            ObjectBelowWarehouse::Namespace(namespace.into()),
             &[action],
         )
         .await

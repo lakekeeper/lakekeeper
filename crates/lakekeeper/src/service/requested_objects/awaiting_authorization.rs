@@ -31,6 +31,21 @@ impl<R> MissingObject<R> {
         }
     }
 
+    /// `requested` below the warehouse `warehouse_id`, which is missing, or, if `hidden`, which
+    /// the request may not reach.
+    pub(in crate::service) fn below_warehouse(
+        warehouse_id: WarehouseId,
+        requested: R,
+        hidden: bool,
+    ) -> Self {
+        Self {
+            warehouse_id,
+            requested,
+            missing_parent: Some(EntityType::Warehouse),
+            hidden,
+        }
+    }
+
     /// The same missing object, named as `name` names it.
     pub(in crate::service) fn map_requested<T>(
         self,

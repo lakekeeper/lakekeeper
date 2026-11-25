@@ -712,7 +712,12 @@ fn open_batch(
         let missing = missing.map_requested(|_| warehouse_id);
         return Err(AuthZCannotUseWarehouseId::new_missing(&missing).into());
     };
-    Err(match first {
+    Err(missing_tabular_answer(missing.map_requested(|_| first)))
+}
+
+/// "Not found" for the tabular that `missing` names, as its kind answers it.
+pub(super) fn missing_tabular_answer(missing: MissingObject<TabularIdentOrId>) -> AuthZError {
+    match missing.requested().clone() {
         TabularIdentOrId::Id(TabularId::Table(id)) => {
             AuthZCannotSeeTable::new_missing(missing.map_requested(|_| id.into())).into()
         }
@@ -731,7 +736,7 @@ fn open_batch(
         TabularIdentOrId::Ident(TabularIdentOwned::GenericTable(ident)) => {
             AuthZCannotSeeGenericTable::new_missing(missing.map_requested(|_| ident.into())).into()
         }
-    })
+    }
 }
 
 /// A found tabular of a batch that a decision asks about: its position in the request, its

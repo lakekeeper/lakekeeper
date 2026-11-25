@@ -8,7 +8,7 @@ use crate::{
         WarehouseStatus,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction,
+            CatalogWarehouseAction, ObjectBelowWarehouse,
         },
         requested_objects::{resolve_namespace_by_name, resolve_warehouse_by_id},
     },
@@ -37,10 +37,10 @@ pub(super) async fn authorize_namespace_list<
     let warehouse = match parent {
         Some(parent) => {
             authorizer
-                .require_warehouse_actions_for_namespace(
+                .require_warehouse_actions_below(
                     request_metadata,
                     warehouse,
-                    parent.into(),
+                    ObjectBelowWarehouse::Namespace(parent.into()),
                     &[action],
                 )
                 .await?
