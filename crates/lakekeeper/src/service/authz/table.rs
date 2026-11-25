@@ -7,12 +7,11 @@ use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::{
-        ArcResolvedWarehouse, AuthZGenericTableInfo, AuthZTableInfo, AuthZViewInfo,
-        CatalogBackendError, CatalogGetNamespaceError, GetTabularInfoByLocationError,
-        GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier,
-        NamespaceHierarchy, NamespaceId, NamespaceWithParent, ResolvedWarehouse,
-        SerializationError, State, TableId, TableIdentOrId, TableInfo, TabularNotFound,
-        TaskNotFoundError, UnexpectedTabularInResponse, ViewOrTableInfo,
+        AuthZGenericTableInfo, AuthZTableInfo, AuthZViewInfo, CatalogBackendError,
+        CatalogGetNamespaceError, GetTabularInfoByLocationError, GetTabularInfoError,
+        InternalParseLocationError, InvalidNamespaceIdentifier, NamespaceHierarchy, NamespaceId,
+        NamespaceWithParent, ResolvedWarehouse, SerializationError, TableIdentOrId, TableInfo,
+        TabularNotFound, TaskNotFoundError, UnexpectedTabularInResponse, ViewOrTableInfo,
         authz::{
             AuthZError, AuthZGenericTableOps, AuthZViewOps, AuthorizationBackendUnavailable,
             AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
@@ -29,16 +28,14 @@ use crate::{
                 require_found_named_tabulars,
             },
         },
-        catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
         requested_objects::{
             AwaitingAuthorization, LoadChain, MissingObject, ObjectBatchDecisionScope,
-            TableDecisionScope, resolve_table_by_id,
+            TableDecisionScope,
         },
-        secrets::SecretStore,
         storage::StoragePermissions,
         tasks::TaskId,
     },
@@ -765,27 +762,6 @@ pub enum RequestedTask {
     /// A task the caller may see but not act on, with its refusal, such as a task of the
     /// warehouse itself that only a permission on the warehouse covers.
     Refused(AuthZError),
-}
-
-/// The table `table_id` with its namespace and warehouse, loaded as
-/// [`resolve_table_by_id`] loads them, for a route that decides on them with
-/// [`AuthZTableOps::are_allowed_table_actions_vec`].
-pub(crate) async fn fetch_warehouse_namespace_table_by_id<A, C, S>(
-    state: &State<A, C, S>,
-    warehouse_id: WarehouseId,
-    table_id: TableId,
-    table_flags: TabularListFlags,
-) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy, TableInfo), AuthZError>
-where
-    A: Authorizer + Clone,
-    C: CatalogStore,
-    S: SecretStore,
-{
-    let table =
-        resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, table_flags).await?;
-    Ok(table
-        .open_or(AuthZCannotSeeTable::new_missing)?
-        .into_parts())
 }
 
 /// Represents an action to be performed on a table with authorization context.

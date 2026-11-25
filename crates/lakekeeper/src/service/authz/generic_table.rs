@@ -6,11 +6,10 @@ use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::{
-        ArcResolvedWarehouse, AuthZGenericTableInfo, CachePolicy, CatalogBackendError,
-        CatalogStore, GenericTableId, GenericTableIdentOrId, GenericTabularInfo,
+        AuthZGenericTableInfo, CatalogBackendError, GenericTableIdentOrId, GenericTabularInfo,
         GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier,
-        NamespaceHierarchy, NamespaceId, NamespaceWithParent, ResolvedWarehouse, SecretStore,
-        SerializationError, State, TabularListFlags, TabularNotFound, UnexpectedTabularInResponse,
+        NamespaceHierarchy, NamespaceId, NamespaceWithParent, ResolvedWarehouse,
+        SerializationError, TabularNotFound, UnexpectedTabularInResponse,
         authz::{
             ActionOnGenericTable, AuthZError, AuthorizationBackendUnavailable,
             AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
@@ -30,7 +29,7 @@ use crate::{
         },
         requested_objects::{
             AwaitingAuthorization, GenericTableDecisionScope, LoadChain, MissingObject,
-            ObjectBatchDecisionScope, resolve_generic_table_by_id,
+            ObjectBatchDecisionScope,
         },
         storage::StoragePermissions,
     },
@@ -388,30 +387,3 @@ pub trait AuthZGenericTableOps: Authorizer {
 }
 
 impl<T> AuthZGenericTableOps for T where T: Authorizer {}
-
-/// The generic table `generic_table_id` with its namespace and warehouse, loaded as
-/// [`resolve_generic_table_by_id`] loads them, for a route that decides on them with
-/// [`AuthZGenericTableOps::are_allowed_generic_table_actions_vec`].
-pub(crate) async fn fetch_warehouse_namespace_generic_table_by_id<A, C, S>(
-    state: &State<A, C, S>,
-    warehouse_id: WarehouseId,
-    generic_table_id: GenericTableId,
-    table_flags: TabularListFlags,
-) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy, GenericTabularInfo), AuthZError>
-where
-    A: Authorizer + Clone,
-    C: CatalogStore,
-    S: SecretStore,
-{
-    let generic_table = resolve_generic_table_by_id(
-        state,
-        CachePolicy::Use,
-        warehouse_id,
-        generic_table_id,
-        table_flags,
-    )
-    .await?;
-    Ok(generic_table
-        .open_or(AuthZCannotSeeGenericTable::new_missing)?
-        .into_parts())
-}

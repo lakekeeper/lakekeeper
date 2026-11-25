@@ -4,6 +4,7 @@
 //! A test that changes process-wide state, such as audit settings or extension endpoints,
 //! goes in a file of its own directly under `tests/`.
 
+mod action_introspection;
 mod audit_corpus;
 mod audit_schema;
 mod cache_invalidation;

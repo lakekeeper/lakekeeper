@@ -38,6 +38,8 @@ mod grant;
 pub use grant::*;
 mod hiding_rules;
 mod instance_admin;
+mod introspection;
+pub(crate) use introspection::allowed_actions;
 mod load_chain;
 mod tabular;
 pub use instance_admin::*;
@@ -5202,6 +5204,7 @@ pub mod tests {
             warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
+            self.require_inspect_permissions("warehouse", for_user.is_some())?;
             let results: Vec<bool> = warehouses_with_actions
                 .iter()
                 .map(|(warehouse, action)| {
@@ -5221,12 +5224,13 @@ pub mod tests {
         async fn are_allowed_namespace_actions_impl(
             &self,
             _metadata: &RequestMetadata,
-            _for_user: Option<&UserOrRole>,
+            for_user: Option<&UserOrRole>,
             _warehouse: &ResolvedWarehouse,
             _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
+            self.require_inspect_permissions("namespace", for_user.is_some())?;
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(namespace, action)| {
@@ -5234,7 +5238,7 @@ pub mod tests {
                         return false;
                     }
                     let namespace_id = namespace.namespace().namespace_id;
-                    self.check_available(format!("namespace:{namespace_id}").as_str())
+                    self.check_available_for_user(&format!("namespace:{namespace_id}"), for_user)
                 })
                 .collect();
             Ok(results

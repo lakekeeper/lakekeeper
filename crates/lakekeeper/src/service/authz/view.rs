@@ -6,10 +6,10 @@ use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::{
-        ArcResolvedWarehouse, AuthZViewInfo, CatalogBackendError, GetTabularInfoError,
-        InternalParseLocationError, InvalidNamespaceIdentifier, NamespaceHierarchy, NamespaceId,
-        NamespaceWithParent, ResolvedWarehouse, SerializationError, State, TabularNotFound,
-        UnexpectedTabularInResponse, ViewId, ViewIdentOrId, ViewInfo,
+        AuthZViewInfo, CatalogBackendError, GetTabularInfoError, InternalParseLocationError,
+        InvalidNamespaceIdentifier, NamespaceHierarchy, NamespaceId, NamespaceWithParent,
+        ResolvedWarehouse, SerializationError, TabularNotFound, UnexpectedTabularInResponse,
+        ViewIdentOrId, ViewInfo,
         authz::{
             ActionOnView, AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
@@ -22,16 +22,14 @@ use crate::{
                 require_actions_on_tabular,
             },
         },
-        catalog_store::{CachePolicy, CatalogStore, TabularListFlags},
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
         requested_objects::{
             AwaitingAuthorization, LoadChain, MissingObject, ObjectBatchDecisionScope,
-            ViewDecisionScope, resolve_view_by_id,
+            ViewDecisionScope,
         },
-        secrets::SecretStore,
     },
 };
 
@@ -380,22 +378,3 @@ pub trait AuthZViewOps: Authorizer {
 }
 
 impl<T> AuthZViewOps for T where T: Authorizer {}
-
-/// The view `view_id` with its namespace and warehouse, loaded as [`resolve_view_by_id`]
-/// loads them, for a route that decides on them with
-/// [`AuthZViewOps::are_allowed_view_actions_vec`].
-pub(crate) async fn fetch_warehouse_namespace_view_by_id<A, C, S>(
-    state: &State<A, C, S>,
-    warehouse_id: WarehouseId,
-    view_id: ViewId,
-    view_flags: TabularListFlags,
-) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy, ViewInfo), AuthZError>
-where
-    A: Authorizer + Clone,
-    C: CatalogStore,
-    S: SecretStore,
-{
-    let view =
-        resolve_view_by_id(state, CachePolicy::Use, warehouse_id, view_id, view_flags).await?;
-    Ok(view.open_or(AuthZCannotSeeView::new_missing)?.into_parts())
-}
