@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use itertools::Itertools as _;
 
 use super::{
-    AwaitingAuthorization, CurrentParents, DecisionScope, MissingObject, Resolved, load_warehouse,
-    refresh_parents_to_versions_of,
+    ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope, MissingObject,
+    Resolved, load_warehouse, refresh_parents_to_versions_of,
 };
 use crate::{
     CONFIG, WarehouseId,
@@ -74,6 +74,8 @@ pub struct LoadChain {
     end: LoadChainEnd,
     /// The target as the request named it.
     requested_target: TableIdent,
+    /// The tags the round read.
+    tags: ArcTagsOfRequestedObjects,
 }
 
 /// How a load chain ends.
@@ -98,6 +100,7 @@ pub(in crate::service) type LoadChainParts = (
     Vec<(ViewInfo, NamespaceHierarchy)>,
     LoadChainEnd,
     TableIdent,
+    ArcTagsOfRequestedObjects,
 );
 
 impl LoadChain {
@@ -116,6 +119,7 @@ impl LoadChain {
             views,
             end,
             requested_target,
+            tags: ArcTagsOfRequestedObjects::default(),
         }
     }
 
@@ -126,6 +130,7 @@ impl LoadChain {
             self.views,
             self.end,
             self.requested_target,
+            self.tags,
         )
     }
 
@@ -184,6 +189,7 @@ impl LoadChain {
             views,
             end,
             requested_target,
+            tags: ArcTagsOfRequestedObjects::default(),
         })
     }
 }

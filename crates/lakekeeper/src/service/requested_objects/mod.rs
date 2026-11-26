@@ -22,6 +22,7 @@ mod checked_objects;
 mod decision_scope;
 mod in_project;
 mod load_chain;
+mod tags;
 
 use std::collections::{HashMap, HashSet};
 
@@ -29,7 +30,6 @@ use iceberg_ext::catalog::rest::ErrorModel;
 
 #[cfg(test)]
 pub(crate) use self::decision_scope::test_objects;
-pub(in crate::service) use self::load_chain::LoadChainEnd;
 pub use self::{
     awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
     batch::{
@@ -49,6 +49,11 @@ pub use self::{
         resolve_warehouse_in_project,
     },
     load_chain::{LoadChain, RequestedLoadChain, resolve_load_chain},
+    tags::{ArcTagsOfRequestedObjects, TagTargetNotRead, TagsOfRequestedObjects, tag_ancestors},
+};
+pub(in crate::service) use self::{
+    load_chain::LoadChainEnd,
+    tags::{namespace_tag_targets, require_decision_tags, tabular_tag_targets},
 };
 use crate::{
     WarehouseId,

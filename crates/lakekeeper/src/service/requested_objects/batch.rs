@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use itertools::Itertools as _;
 
 use super::{
-    AwaitingAuthorization, CurrentParents, DecisionScope, FoundOrMissing,
-    GenericTableDecisionScope, ResolveRequestedObjectsError, Resolved, TableDecisionScope,
-    ViewDecisionScope, WarehouseDecisionScope, found_or_missing, load_warehouse,
-    refresh_parents_to_versions_of,
+    ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope,
+    FoundOrMissing, GenericTableDecisionScope, ResolveRequestedObjectsError, Resolved,
+    TableDecisionScope, TagsOfRequestedObjects, ViewDecisionScope, WarehouseDecisionScope,
+    found_or_missing, load_warehouse, refresh_parents_to_versions_of,
 };
 use crate::{
     WarehouseId,
@@ -73,6 +73,8 @@ pub struct ObjectBatchDecisionScope {
     /// The namespaces of the batch and their parents, keyed by id.
     namespaces: HashMap<NamespaceId, NamespaceWithParent>,
     named_tabulars: Vec<NamedTabular>,
+    /// The tags the round read, shared by the scopes of the round.
+    tags: ArcTagsOfRequestedObjects,
 }
 
 impl ObjectBatchDecisionScope {
@@ -85,7 +87,20 @@ impl ObjectBatchDecisionScope {
             warehouse,
             namespaces,
             named_tabulars,
+            tags: ArcTagsOfRequestedObjects::default(),
         }
+    }
+
+    /// The same batch, with the tags `tags` of its round.
+    #[must_use]
+    pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
+        Self { tags, ..self }
+    }
+
+    /// The tags its round read.
+    #[must_use]
+    pub fn tags(&self) -> &TagsOfRequestedObjects {
+        &self.tags
     }
 
     #[must_use]

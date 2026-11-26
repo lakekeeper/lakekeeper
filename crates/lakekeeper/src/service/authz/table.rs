@@ -607,6 +607,7 @@ pub(crate) async fn storage_permissions_on_created_table<A: Authorizer>(
             on_table(CatalogTableAction::ReadData),
             on_table(CatalogTableAction::WriteData),
         ],
+        namespace.tags(),
     )
     .await?;
     let [can_get_metadata, can_read, can_write] = &decisions[..] else {

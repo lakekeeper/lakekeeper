@@ -20,7 +20,7 @@
 //! grant on a parent resource is a grant on the parent. Resolving what a principal
 //! may *effectively* do is a separate question answered by the action-check API.
 
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::LazyLock};
 
 use chrono::{DateTime, Utc};
 use iceberg_ext::catalog::rest::ErrorModel;
@@ -30,14 +30,15 @@ use super::{
     AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
     AuthZCannotUseWarehouseId, AuthZError, AuthorizationBackendUnavailable,
     AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzWarehouseOps,
-    CatalogNamespaceAction, CatalogWarehouseAction, RefusalAnsweredAsNotFound, SubtreeGrantScope,
-    UserOrRole, UserOrRoleId, namespace::are_allowed_actions_on_namespaces,
+    CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError,
+    RefusalAnsweredAsNotFound, SubtreeGrantScope, UserOrRole, UserOrRoleId,
+    namespace::are_allowed_actions_on_namespaces,
 };
 use crate::{
     api::{ArcRequestMetadata, RequestMetadata, iceberg::v1::PaginationQuery},
     service::{
         ApplyGrantsStoreError, CatalogStore, GenericTableId, NamespaceId, ProjectId, TableId,
-        TagDefinition, TagDefinitionId, Transaction, ViewId, WarehouseId,
+        TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId, WarehouseId,
         authn::Actor,
         events::{
             EventDispatcher, GrantsChangedEvent,
@@ -45,7 +46,8 @@ use crate::{
         },
         requested_objects::{
             AwaitingAuthorization, GenericTableDecisionScope, NamespaceDecisionScope,
-            TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
+            TableDecisionScope, TagsOfRequestedObjects, ViewDecisionScope, WarehouseDecisionScope,
+            namespace_tag_targets, require_decision_tags, tabular_tag_targets,
         },
     },
 };
@@ -273,6 +275,53 @@ pub enum GrantTarget<'a> {
 }
 
 impl GrantTarget<'_> {
+    /// The tags its round read; none for a target outside every warehouse.
+    fn tags(&self) -> &TagsOfRequestedObjects {
+        static NO_TAGS: LazyLock<TagsOfRequestedObjects> =
+            LazyLock::new(TagsOfRequestedObjects::default);
+        match self {
+            GrantTarget::Warehouse(warehouse) => warehouse.tags(),
+            GrantTarget::Namespace(namespace) => namespace.tags(),
+            GrantTarget::Table(table) => table.tags(),
+            GrantTarget::View(view) => view.tags(),
+            GrantTarget::GenericTable(generic_table) => generic_table.tags(),
+            GrantTarget::Server | GrantTarget::Project(_) | GrantTarget::Tag(_) => &NO_TAGS,
+        }
+    }
+
+    /// The objects whose tags a decision on this target needs.
+    fn tag_targets(&self) -> Vec<TagTarget> {
+        match self {
+            GrantTarget::Warehouse(warehouse) => {
+                vec![TagTarget::Warehouse(warehouse.warehouse().warehouse_id)]
+            }
+            GrantTarget::Namespace(namespace) => namespace_tag_targets(
+                namespace.warehouse().warehouse_id,
+                &namespace.namespace().namespace,
+                &namespace.parent_namespaces(),
+            ),
+            GrantTarget::Table(table) => tabular_tag_targets(
+                table.warehouse().warehouse_id,
+                &table.namespace().namespace,
+                &table.parent_namespaces(),
+                TabularId::Table(table.tabular().tabular_id),
+            ),
+            GrantTarget::View(view) => tabular_tag_targets(
+                view.warehouse().warehouse_id,
+                &view.namespace().namespace,
+                &view.parent_namespaces(),
+                TabularId::View(view.tabular().tabular_id),
+            ),
+            GrantTarget::GenericTable(generic_table) => tabular_tag_targets(
+                generic_table.warehouse().warehouse_id,
+                &generic_table.namespace().namespace,
+                &generic_table.parent_namespaces(),
+                TabularId::GenericTable(generic_table.tabular().tabular_id),
+            ),
+            GrantTarget::Server | GrantTarget::Project(_) | GrantTarget::Tag(_) => Vec::new(),
+        }
+    }
+
     /// The resource a grant on this target is held on: what gets stored, listed and
     /// announced. Derived rather than passed alongside, so the placed and named forms
     /// cannot disagree.
@@ -1055,8 +1104,11 @@ pub trait AuthZGrantOps: Authorizer {
         // escalate any principal to admin — under an authorizer that owns its grants,
         // by writing the very records its own permission API refuses them. Instance
         // admins provision; they do not administer permissions.
+        let tags = target.tags();
+        require_decision_tags(self, tags, target.tag_targets())
+            .map_err(IsAllowedActionError::from)?;
         let decisions = self
-            .are_allowed_grants_impl(metadata, for_user, &target, checks)
+            .are_allowed_grants_impl(metadata, for_user, &target, checks, tags)
             .await?;
         // Callers zip decisions against the checks, and `zip` stops at the shorter side —
         // a short vector would silently authorize the tail rather than deny it.
@@ -1136,6 +1188,7 @@ pub trait AuthZGrantOps: Authorizer {
                             },
                         ),
                     ],
+                    namespace.tags(),
                 )
                 .await?
                 .into_allowed();

@@ -26,6 +26,7 @@ use lakekeeper::{
         },
         events::context::authz_to_error_no_audit,
         health::Health,
+        requested_objects::TagsOfRequestedObjects,
     },
     tokio::sync::RwLock,
 };
@@ -515,6 +516,7 @@ impl Authorizer for OpenFGAAuthorizer {
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
         warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+        _tags: &TagsOfRequestedObjects,
     ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let user = for_user.map_or_else(
             || metadata.actor().to_openfga(),
@@ -560,6 +562,7 @@ impl Authorizer for OpenFGAAuthorizer {
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         let user = for_user.map_or_else(
             || metadata.actor().to_openfga(),
@@ -607,6 +610,7 @@ impl Authorizer for OpenFGAAuthorizer {
             &NamespaceWithParent,
             ActionOnTable<'_, '_, impl AuthZTableInfo, A>,
         )],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         // Build check requests with per-action user handling
         let items: Vec<_> = actions
@@ -654,6 +658,7 @@ impl Authorizer for OpenFGAAuthorizer {
             &NamespaceWithParent,
             ActionOnView<'_, '_, impl AuthZViewInfo, A>,
         )],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         // Build check requests with per-action user handling
         let items: Vec<_> = actions
@@ -703,6 +708,7 @@ impl Authorizer for OpenFGAAuthorizer {
             &NamespaceWithParent,
             ActionOnGenericTable<'_, '_, impl AuthZGenericTableInfo, A>,
         )],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         // Build check requests with per-action user handling
         let items: Vec<_> = actions
@@ -1133,6 +1139,7 @@ impl Authorizer for OpenFGAAuthorizer {
         for_user: Option<&UserOrRole>,
         target: &GrantTarget<'_>,
         checks: &[GrantAuthorityCheck<'_>],
+        _tags: &TagsOfRequestedObjects,
     ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         // Only the ids are used: the resolved ancestry the target carries is for
         // authorizers that resolve inheritance themselves, and this one reads it from its
@@ -3328,6 +3335,7 @@ pub(crate) mod tests {
                         make(GenericTableRelation::CanUndrop),
                         make(GenericTableRelation::CanIncludeInList),
                     ],
+                    &TagsOfRequestedObjects::default(),
                 )
                 .await
                 .unwrap();
@@ -3353,6 +3361,7 @@ pub(crate) mod tests {
                         make(GenericTableRelation::CanUndrop),
                         make(GenericTableRelation::CanIncludeInList),
                     ],
+                    &TagsOfRequestedObjects::default(),
                 )
                 .await
                 .unwrap();
@@ -3374,6 +3383,7 @@ pub(crate) mod tests {
                         make(GenericTableRelation::CanGetMetadata),
                         make(GenericTableRelation::CanDrop),
                     ],
+                    &TagsOfRequestedObjects::default(),
                 )
                 .await
                 .unwrap();

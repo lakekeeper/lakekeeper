@@ -333,10 +333,15 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                 .into_iter()
                 .map(|(index, action)| (index, (&**objects.warehouse(), action)))
                 .unzip();
-            let decisions =
-                are_allowed_actions_on_warehouses(authorizer, metadata, for_user, &actions)
-                    .await?
-                    .into_inner();
+            let decisions = are_allowed_actions_on_warehouses(
+                authorizer,
+                metadata,
+                for_user,
+                &actions,
+                objects.tags(),
+            )
+            .await?
+            .into_inner();
             with_positions(indices, decisions, "warehouse")
         };
         let namespaces = async {
@@ -355,6 +360,7 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                 objects.warehouse(),
                 objects.namespaces(),
                 &actions,
+                objects.tags(),
             )
             .await?
             .into_inner();
@@ -418,6 +424,7 @@ where
         batch.warehouse(),
         batch.namespaces(),
         actions,
+        batch.tags(),
     )
     .await?;
     with_positions(indices, decisions, K::NAME)

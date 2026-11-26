@@ -24,6 +24,7 @@ use crate::{
         },
         requested_objects::{
             AwaitingAuthorization, MissingObject, NamespaceDecisionScope, ObjectBatchDecisionScope,
+            TagsOfRequestedObjects, namespace_tag_targets, require_decision_tags,
         },
     },
 };
@@ -358,6 +359,7 @@ pub trait AuthzNamespaceOps: Authorizer {
             scope.warehouse(),
             &scope.parent_namespaces(),
             &checks,
+            scope.tags(),
         )
         .await?
         .into_allowed();
@@ -405,6 +407,7 @@ pub trait AuthzNamespaceOps: Authorizer {
             namespace.warehouse(),
             &namespace.parent_namespaces(),
             &checks,
+            namespace.tags(),
         )
         .await?
         .into_allowed();
@@ -439,6 +442,7 @@ pub trait AuthzNamespaceOps: Authorizer {
             batch.warehouse(),
             batch.namespaces(),
             &checks,
+            batch.tags(),
         )
         .await?
         .into_allowed()
@@ -466,6 +470,7 @@ pub(super) async fn are_allowed_actions_on_namespaces<
     warehouse: &ResolvedWarehouse,
     parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
     actions: &[(&impl AuthZNamespaceInfo, A)],
+    tags: &TagsOfRequestedObjects,
 ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
     let actions: Vec<((_, Z::NamespaceAction), _)> = actions
         .iter()
@@ -485,6 +490,10 @@ pub(super) async fn are_allowed_actions_on_namespaces<
         actions,
         |undecided, principal| {
             Box::pin(async move {
+                let targets = undecided.iter().flat_map(|(namespace, _)| {
+                    namespace_tag_targets(warehouse.warehouse_id, *namespace, parent_namespaces)
+                });
+                require_decision_tags(authorizer, tags, targets)?;
                 authorizer
                     .are_allowed_namespace_actions_impl(
                         metadata,
@@ -492,6 +501,7 @@ pub(super) async fn are_allowed_actions_on_namespaces<
                         warehouse,
                         parent_namespaces,
                         &undecided,
+                        tags,
                     )
                     .await
             })
@@ -534,10 +544,14 @@ mod tests {
     use crate::{
         WarehouseId,
         service::{
-            NamespaceHierarchy, UserId,
-            authz::tests::HidingAuthorizer,
+            NamespaceHierarchy, Tag, TagDefinitionId, TagId, TagSource, TagTarget, TagWithName,
+            TagsToRead, UserId,
+            authz::{
+                AuthZError, AuthzWarehouseOps as _, CatalogWarehouseAction, tests::HidingAuthorizer,
+            },
             requested_objects::{
-                WarehouseDecisionScope, namespace_page_batch, test_objects::answer,
+                TagsOfRequestedObjects, WarehouseDecisionScope, namespace_page_batch,
+                test_objects::answer,
             },
         },
     };
@@ -690,6 +704,81 @@ mod tests {
             error.into_error_model().message,
             format!(
                 "Namespace action `list_tables` forbidden on namespace with id '{namespace_id}' in warehouse `{warehouse_id}`"
+            )
+        );
+    }
+
+    /// An authorizer that decides on tags receives those of the warehouse and the namespace:
+    /// a tag on the warehouse reaches the namespace decision, and the warehouse scope of the
+    /// round shares them. A decision on an object whose tags were not read fails.
+    #[tokio::test]
+    async fn test_a_warehouse_tag_reaches_the_namespace_decision() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace_id = NamespaceId::new_random();
+        let warehouse = TagTarget::Warehouse(warehouse_id);
+        let namespace = TagTarget::Namespace {
+            warehouse_id,
+            namespace_id,
+        };
+        let deny = TagWithName {
+            tag: Tag {
+                tag_id: TagId::new_random(),
+                tag_definition_id: TagDefinitionId::new_random(),
+                target: warehouse,
+                value: None,
+                source: TagSource::Manual,
+                created_at: chrono::Utc::now(),
+                updated_at: None,
+            },
+            definition_name: "deny".to_string(),
+        };
+        let scope = |targets: &[TagTarget], rows: Vec<TagWithName>| {
+            let reads: Vec<TagsToRead> = targets.iter().copied().map(TagsToRead::Target).collect();
+            NamespaceDecisionScope::new(
+                Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+                NamespaceHierarchy::new_with_id(warehouse_id, namespace_id),
+                NamespaceIdentOrId::Id(namespace_id),
+            )
+            .with_tags(Arc::new(TagsOfRequestedObjects::from_rows(&reads, rows)))
+        };
+        let authz = HidingAuthorizer::new();
+        authz.deny_when_tag("deny");
+        let metadata = caller();
+        let decide = |scope: NamespaceDecisionScope| {
+            let (authz, metadata) = (authz.clone(), metadata.clone());
+            async move {
+                let action = [CatalogNamespaceAction::ListTables];
+                let on_namespace = authz
+                    .are_allowed_namespace_actions_arr(&metadata, None, &scope, action)
+                    .await?
+                    .into_inner();
+                let on_warehouse = authz
+                    .are_allowed_warehouse_actions_arr(
+                        &metadata,
+                        None,
+                        &scope.to_warehouse_scope(),
+                        [CatalogWarehouseAction::Use],
+                    )
+                    .await?
+                    .into_inner();
+                Ok::<_, IsAllowedActionError>((on_namespace, on_warehouse))
+            }
+        };
+
+        let untagged = scope(&[warehouse, namespace], Vec::new());
+        assert_eq!(decide(untagged).await.unwrap(), ([true], [true]));
+
+        let tagged = scope(&[warehouse, namespace], vec![deny]);
+        assert_eq!(decide(tagged).await.unwrap(), ([false], [false]));
+
+        let without_warehouse = scope(&[namespace], Vec::new());
+        let error = decide(without_warehouse).await.unwrap_err();
+        assert_eq!(
+            answer(AuthZError::from(error)),
+            (
+                500,
+                "AuthorizationInternalError".to_string(),
+                AuthorizationFailureReason::InternalAuthorizationError
             )
         );
     }

@@ -3025,7 +3025,9 @@ async fn set_managed_access<T: OpenFgaEntity>(
 mod tests {
     use std::str::FromStr;
 
-    use lakekeeper::service::{NamespaceHierarchy, UserId};
+    use lakekeeper::service::{
+        NamespaceHierarchy, UserId, requested_objects::TagsOfRequestedObjects,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -3252,6 +3254,7 @@ mod tests {
                         .iter()
                         .map(|ns| (&ns.namespace, AllNamespaceRelations::CanDelete))
                         .collect::<Vec<_>>(),
+                    &TagsOfRequestedObjects::default(),
                 )
                 .await
                 .unwrap();
@@ -3276,6 +3279,7 @@ mod tests {
                         .iter()
                         .map(|ns| (&ns.namespace, AllNamespaceRelations::CanDelete))
                         .collect::<Vec<_>>(),
+                    &TagsOfRequestedObjects::default(),
                 )
                 .await
                 .unwrap();
@@ -3726,7 +3730,12 @@ mod tests {
                 .collect();
 
             let results = authorizer
-                .are_allowed_warehouse_actions_impl(&metadata, None, &actions)
+                .are_allowed_warehouse_actions_impl(
+                    &metadata,
+                    None,
+                    &actions,
+                    &TagsOfRequestedObjects::default(),
+                )
                 .await
                 .unwrap();
 
@@ -3787,6 +3796,7 @@ mod tests {
                     &warehouse,
                     &HashMap::new(),
                     &actions,
+                    &TagsOfRequestedObjects::default(),
                 )
                 .await
                 .unwrap();
@@ -3877,6 +3887,7 @@ mod tests {
                     &warehouse,
                     &HashMap::new(),
                     &actions,
+                    &TagsOfRequestedObjects::default(),
                 )
                 .await
                 .unwrap();
@@ -3934,6 +3945,7 @@ mod tests {
                     &warehouse,
                     &HashMap::new(),
                     &actions,
+                    &TagsOfRequestedObjects::default(),
                 )
                 .await
                 .unwrap();

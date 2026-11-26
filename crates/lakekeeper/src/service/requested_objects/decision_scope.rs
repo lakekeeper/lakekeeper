@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use super::ObjectBatchDecisionScope;
+use super::{ArcTagsOfRequestedObjects, ObjectBatchDecisionScope, TagsOfRequestedObjects};
 use crate::{
     WarehouseId,
     service::{
@@ -29,11 +29,22 @@ pub trait DecisionScope {
 #[derive(Debug, Clone)]
 pub struct WarehouseDecisionScope {
     warehouse: ArcResolvedWarehouse,
+    /// The tags the round read, shared by the scopes of the round.
+    tags: ArcTagsOfRequestedObjects,
 }
 
 impl WarehouseDecisionScope {
     pub(in crate::service) fn new(warehouse: ArcResolvedWarehouse) -> Self {
-        Self { warehouse }
+        Self {
+            warehouse,
+            tags: ArcTagsOfRequestedObjects::default(),
+        }
+    }
+
+    /// The same scope, with the tags `tags` of its round.
+    #[must_use]
+    pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
+        Self { tags, ..self }
     }
 
     /// A scope for `warehouse`, for tests outside `service`.
@@ -46,6 +57,12 @@ impl WarehouseDecisionScope {
     #[must_use]
     pub fn warehouse(&self) -> &ArcResolvedWarehouse {
         &self.warehouse
+    }
+
+    /// The tags its round read.
+    #[must_use]
+    pub fn tags(&self) -> &TagsOfRequestedObjects {
+        &self.tags
     }
 
     #[must_use]
@@ -64,6 +81,8 @@ pub struct NamespaceDecisionScope {
     warehouse: ArcResolvedWarehouse,
     namespace: NamespaceHierarchy,
     requested: NamespaceIdentOrId,
+    /// The tags the round read, shared by the scopes of the round.
+    tags: ArcTagsOfRequestedObjects,
 }
 
 impl NamespaceDecisionScope {
@@ -76,7 +95,15 @@ impl NamespaceDecisionScope {
             warehouse,
             namespace,
             requested,
+            tags: ArcTagsOfRequestedObjects::default(),
         }
+    }
+
+    /// The same scope, with the tags `tags` of its round.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
+        Self { tags, ..self }
     }
 
     /// A scope for `namespace` in `warehouse`, named by its id, for tests outside `service`.
@@ -110,10 +137,16 @@ impl NamespaceDecisionScope {
         self.namespace.parents_by_id()
     }
 
+    /// The tags its round read.
+    #[must_use]
+    pub fn tags(&self) -> &TagsOfRequestedObjects {
+        &self.tags
+    }
+
     /// The scope of the warehouse, for a follow-up question in the same request.
     #[must_use]
     pub fn to_warehouse_scope(&self) -> WarehouseDecisionScope {
-        WarehouseDecisionScope::new(self.warehouse.clone())
+        WarehouseDecisionScope::new(self.warehouse.clone()).with_tags(self.tags.clone())
     }
 
     /// The scope of a page of the tabulars in the namespace, such as a page of a listing: the
@@ -125,6 +158,7 @@ impl NamespaceDecisionScope {
             .map(|namespace| (namespace.namespace_id(), namespace.clone()))
             .collect();
         ObjectBatchDecisionScope::new(self.warehouse.clone(), namespaces, Vec::new())
+            .with_tags(self.tags.clone())
     }
 
     #[must_use]
@@ -145,6 +179,8 @@ pub struct TabularDecisionScope<T, I> {
     namespace: NamespaceHierarchy,
     tabular: T,
     requested: I,
+    /// The tags the round read, shared by the scopes of the round.
+    tags: ArcTagsOfRequestedObjects,
 }
 
 /// The decision scope of a table.
@@ -167,7 +203,15 @@ impl<T, I> TabularDecisionScope<T, I> {
             namespace,
             tabular,
             requested,
+            tags: ArcTagsOfRequestedObjects::default(),
         }
+    }
+
+    /// The same scope, with the tags `tags` of its round.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
+        Self { tags, ..self }
     }
 
     /// A scope for `tabular` in `namespace` and `warehouse`, named as `requested`, for tests
@@ -211,10 +255,16 @@ impl<T, I> TabularDecisionScope<T, I> {
         self.namespace.parents_by_id()
     }
 
+    /// The tags its round read.
+    #[must_use]
+    pub fn tags(&self) -> &TagsOfRequestedObjects {
+        &self.tags
+    }
+
     /// The scope of the warehouse, for a follow-up question in the same request.
     #[must_use]
     pub fn to_warehouse_scope(&self) -> WarehouseDecisionScope {
-        WarehouseDecisionScope::new(self.warehouse.clone())
+        WarehouseDecisionScope::new(self.warehouse.clone()).with_tags(self.tags.clone())
     }
 
     #[must_use]
@@ -231,11 +281,22 @@ impl<T, I: Clone + std::fmt::Debug + Send + Sync> DecisionScope for TabularDecis
 #[derive(Debug, Clone)]
 pub struct ListedWarehousesDecisionScope {
     warehouses: Vec<ArcResolvedWarehouse>,
+    /// The tags the round read.
+    tags: ArcTagsOfRequestedObjects,
 }
 
 impl ListedWarehousesDecisionScope {
     pub(in crate::service) fn new(warehouses: Vec<ArcResolvedWarehouse>) -> Self {
-        Self { warehouses }
+        Self {
+            warehouses,
+            tags: ArcTagsOfRequestedObjects::default(),
+        }
+    }
+
+    /// The tags its round read.
+    #[must_use]
+    pub fn tags(&self) -> &TagsOfRequestedObjects {
+        &self.tags
     }
 
     #[must_use]

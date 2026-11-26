@@ -35,7 +35,8 @@ use crate::{
         events::{AuthorizationFailureReason, context::EntityType},
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, MissingObject, NamedTabular,
-            ObjectBatchDecisionScope, TabularDecisionScope, WarehouseDecisionScope,
+            ObjectBatchDecisionScope, TabularDecisionScope, TagsOfRequestedObjects,
+            WarehouseDecisionScope, require_decision_tags, tabular_tag_targets,
         },
         tasks::TaskId,
     },
@@ -62,6 +63,7 @@ pub(super) trait TabularKind<A: Authorizer, I> {
     fn is_data_plane(action: &Self::Action) -> bool;
     fn warehouse_id(info: &I) -> WarehouseId;
     fn namespace_id(info: &I) -> NamespaceId;
+    fn tabular_id(info: &I) -> TabularId;
     /// "Not found" for a tabular that is missing, or whose warehouse or namespace is
     /// missing.
     fn not_found(missing: MissingObject<Self::Requested>) -> Self::RequireError;
@@ -86,6 +88,7 @@ pub(super) trait TabularKind<A: Authorizer, I> {
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
         actions: Vec<(&'a NamespaceWithParent, &'a I, Self::Action)>,
         principal: ActingPrincipal,
+        tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a>;
 }
 
@@ -124,6 +127,10 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
         info.namespace_id()
     }
 
+    fn tabular_id(info: &I) -> TabularId {
+        TabularId::Table(info.table_id())
+    }
+
     fn not_found(missing: MissingObject<TableIdentOrId>) -> RequireTableActionError {
         AuthZCannotSeeTable::new_missing(missing).into()
     }
@@ -153,6 +160,7 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
         actions: Vec<(&'a NamespaceWithParent, &'a I, A::TableAction)>,
         principal: ActingPrincipal,
+        tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
             let actions: Vec<_> = actions
@@ -168,7 +176,13 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
                 })
                 .collect();
             authorizer
-                .are_allowed_table_actions_impl(metadata, warehouse, parent_namespaces, &actions)
+                .are_allowed_table_actions_impl(
+                    metadata,
+                    warehouse,
+                    parent_namespaces,
+                    &actions,
+                    tags,
+                )
                 .await
         })
     }
@@ -200,6 +214,10 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
         info.namespace_id()
     }
 
+    fn tabular_id(info: &I) -> TabularId {
+        TabularId::View(info.view_id())
+    }
+
     fn not_found(missing: MissingObject<ViewIdentOrId>) -> RequireViewActionError {
         AuthZCannotSeeView::new_missing(missing).into()
     }
@@ -229,6 +247,7 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
         actions: Vec<(&'a NamespaceWithParent, &'a I, A::ViewAction)>,
         principal: ActingPrincipal,
+        tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
             let actions: Vec<_> = actions
@@ -244,7 +263,13 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
                 })
                 .collect();
             authorizer
-                .are_allowed_view_actions_impl(metadata, warehouse, parent_namespaces, &actions)
+                .are_allowed_view_actions_impl(
+                    metadata,
+                    warehouse,
+                    parent_namespaces,
+                    &actions,
+                    tags,
+                )
                 .await
         })
     }
@@ -276,6 +301,10 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
         info.namespace_id()
     }
 
+    fn tabular_id(info: &I) -> TabularId {
+        TabularId::GenericTable(info.generic_table_id())
+    }
+
     fn not_found(missing: MissingObject<GenericTableIdentOrId>) -> RequireGenericTableActionError {
         AuthZCannotSeeGenericTable::new_missing(missing).into()
     }
@@ -305,6 +334,7 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
         parent_namespaces: &'a HashMap<NamespaceId, NamespaceWithParent>,
         actions: Vec<(&'a NamespaceWithParent, &'a I, A::GenericTableAction)>,
         principal: ActingPrincipal,
+        tags: &'a TagsOfRequestedObjects,
     ) -> AuthorizerDecisions<'a> {
         Box::pin(async move {
             let actions: Vec<_> = actions
@@ -325,6 +355,7 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
                     warehouse,
                     parent_namespaces,
                     &actions,
+                    tags,
                 )
                 .await
         })
@@ -364,6 +395,7 @@ where
         scope.warehouse(),
         &scope.parent_namespaces(),
         checks,
+        scope.tags(),
     )
     .await?;
     let allowed = decisions.into_iter().map(|decision| decision.allowed);
@@ -390,6 +422,7 @@ pub(super) async fn are_allowed_tabular_actions<K, A, I>(
     warehouse: &ResolvedWarehouse,
     parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
     actions: Vec<(&NamespaceWithParent, &I, K::Action, ActingPrincipal)>,
+    tags: &TagsOfRequestedObjects,
 ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>
 where
     K: TabularKind<A, I>,
@@ -422,6 +455,14 @@ where
             K::NAME,
             run,
             |undecided, principal| {
+                let targets = undecided.iter().flat_map(|(namespace, info, _)| {
+                    let warehouse_id = K::warehouse_id(info);
+                    let tabular_id = K::tabular_id(info);
+                    tabular_tag_targets(warehouse_id, *namespace, parent_namespaces, tabular_id)
+                });
+                if let Err(not_read) = require_decision_tags(authorizer, tags, targets) {
+                    return Box::pin(async move { Err(not_read.into()) });
+                }
                 K::ask_authorizer(
                     authorizer,
                     metadata,
@@ -429,6 +470,7 @@ where
                     parent_namespaces,
                     undecided,
                     principal,
+                    tags,
                 )
             },
         )
@@ -470,6 +512,7 @@ where
         scope.warehouse(),
         &scope.parent_namespaces(),
         checks,
+        scope.tags(),
     )
     .await?;
     Ok(decisions
@@ -533,6 +576,7 @@ where
         batch.warehouse(),
         namespaces,
         checks,
+        batch.tags(),
     )
     .await?;
     let mut allowed = vec![false; tabulars.len()];
@@ -953,6 +997,7 @@ where
         batch.warehouse(),
         batch.namespaces(),
         checks,
+        batch.tags(),
     )
     .await?;
     let warehouse_id = batch.warehouse().warehouse_id;
@@ -1002,7 +1047,8 @@ mod tests {
 
     use super::*;
     use crate::service::{
-        GenericTableId, Location, NamespaceHierarchy, TableId, TabularInfo, UserId, ViewId,
+        GenericTableId, Location, NamespaceHierarchy, TableId, TabularInfo, Tag, TagDefinitionId,
+        TagId, TagSource, TagTarget, TagWithName, TagsToRead, UserId, ViewId,
         authz::{
             AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             tests::HidingAuthorizer,
@@ -1010,8 +1056,30 @@ mod tests {
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource as _, context::EntityType,
         },
-        requested_objects::test_objects::answer,
+        requested_objects::{ArcTagsOfRequestedObjects, test_objects::answer},
     };
+
+    /// One tag named `name` on `target`.
+    fn tag(target: TagTarget, name: &str) -> TagWithName {
+        TagWithName {
+            tag: Tag {
+                tag_id: TagId::new_random(),
+                tag_definition_id: TagDefinitionId::new_random(),
+                target,
+                value: None,
+                source: TagSource::Manual,
+                created_at: chrono::Utc::now(),
+                updated_at: None,
+            },
+            definition_name: name.to_string(),
+        }
+    }
+
+    /// The tags of `targets`, read with `rows` on them.
+    fn read(targets: &[TagTarget], rows: Vec<TagWithName>) -> ArcTagsOfRequestedObjects {
+        let reads: Vec<TagsToRead> = targets.iter().copied().map(TagsToRead::Target).collect();
+        Arc::new(TagsOfRequestedObjects::from_rows(&reads, rows))
+    }
 
     fn caller() -> RequestMetadata {
         RequestMetadata::test_user(UserId::new_unchecked("test", "caller"))
@@ -1613,5 +1681,60 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(allowed, vec![true, false, true, false]);
+    }
+
+    /// An authorizer that decides on tags receives those of the table's warehouse,
+    /// namespace and table: a tag on the namespace reaches the table decision. A decision
+    /// whose tags were not all read fails before the authorizer is asked.
+    #[tokio::test]
+    async fn test_an_authorizer_that_decides_on_tags_receives_the_tags_of_the_decision() {
+        let warehouse_id = WarehouseId::new_random();
+        let table_id = TableId::new_random();
+        let scope = scope_of(warehouse_id, table_id, TableIdentOrId::from(table_id));
+        let warehouse = TagTarget::Warehouse(warehouse_id);
+        let namespace = TagTarget::Namespace {
+            warehouse_id,
+            namespace_id: scope.namespace().namespace_id(),
+        };
+        let table = TagTarget::Tabular {
+            warehouse_id,
+            tabular_id: TabularId::Table(table_id),
+        };
+        let authz = HidingAuthorizer::new();
+        authz.deny_when_tag("deny");
+        let decide = |tags: ArcTagsOfRequestedObjects| {
+            let scope = scope.clone().with_tags(tags);
+            let authz = authz.clone();
+            async move {
+                authz
+                    .are_allowed_table_actions_arr(
+                        &caller(),
+                        None,
+                        &scope,
+                        [CatalogTableAction::GetMetadata],
+                    )
+                    .await
+                    .map(MustUse::into_inner)
+            }
+        };
+
+        let untagged = read(&[warehouse, namespace, table], Vec::new());
+        assert_eq!(decide(untagged).await.unwrap(), [true]);
+
+        let tagged = read(&[warehouse, namespace, table], vec![tag(namespace, "deny")]);
+        assert_eq!(decide(tagged).await.unwrap(), [false]);
+
+        let asked = authz.tabular_checks().len();
+        let without_namespace = read(&[warehouse, table], Vec::new());
+        let error = decide(without_namespace).await.unwrap_err();
+        assert_eq!(
+            answer(AuthZError::from(error)),
+            (
+                500,
+                "AuthorizationInternalError".to_string(),
+                AuthorizationFailureReason::InternalAuthorizationError
+            )
+        );
+        assert_eq!(authz.tabular_checks().len(), asked);
     }
 }

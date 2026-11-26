@@ -187,6 +187,7 @@ impl IntrospectedScope for NamespaceDecisionScope {
             self.warehouse(),
             &self.parent_namespaces(),
             &checks,
+            self.tags(),
         )
         .await?
         .into_allowed())

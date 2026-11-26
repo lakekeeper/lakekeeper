@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use itertools::Itertools as _;
 
 use super::{
-    AwaitingAuthorization, DecisionScope, FoundOrMissing, ObjectBatchDecisionScope, Resolved,
-    WarehouseDecisionScope, resolve_tabular_batch_in_warehouse, resolve_warehouse_by_id,
+    ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing,
+    ObjectBatchDecisionScope, Resolved, TagsOfRequestedObjects, WarehouseDecisionScope,
+    resolve_tabular_batch_in_warehouse, resolve_warehouse_by_id,
 };
 use crate::{
     WarehouseId,
@@ -30,9 +31,17 @@ pub struct CheckedObjectsDecisionScope {
     /// The tabulars the checks name, or the fact that the warehouse is still older than they
     /// need after a reload.
     tabulars: FoundOrMissing<ObjectBatchDecisionScope>,
+    /// The tags the round read of the warehouse and its namespaces.
+    tags: ArcTagsOfRequestedObjects,
 }
 
 impl CheckedObjectsDecisionScope {
+    /// The tags the round read of the warehouse and its namespaces.
+    #[must_use]
+    pub fn tags(&self) -> &TagsOfRequestedObjects {
+        &self.tags
+    }
+
     #[must_use]
     pub fn warehouse(&self) -> &ArcResolvedWarehouse {
         &self.warehouse
@@ -122,6 +131,7 @@ where
         warehouse: warehouse.into_warehouse(),
         namespaces: namespaces?,
         tabulars: tabulars?.open_for_decision(),
+        tags: ArcTagsOfRequestedObjects::default(),
     }
     .into())
 }

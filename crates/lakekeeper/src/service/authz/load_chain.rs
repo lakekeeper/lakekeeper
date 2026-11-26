@@ -30,6 +30,7 @@ use crate::{
         },
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, LoadChain, LoadChainEnd, TabularDecisionScope,
+            TagsOfRequestedObjects,
         },
         storage::StoragePermissions,
     },
@@ -165,7 +166,7 @@ where
             return Err(K::not_found(missing.map_requested(Into::into)).into());
         }
     };
-    let (warehouse, namespaces, views, end, requested_target) = chain.into_parts();
+    let (warehouse, namespaces, views, end, requested_target, tags) = chain.into_parts();
     let warehouse_id = warehouse.warehouse_id;
     let (views, target_principal) = with_acting_principals(views, metadata)?;
     // The target, or the answer for the missing entry the chain ends at.
@@ -198,6 +199,7 @@ where
         &namespaces,
         &views,
         target.as_ref().ok(),
+        &tags,
     )
     .await?;
     if let Some(refusal) = first_view_refusal(warehouse_id, &views, &decisions.views) {
@@ -312,6 +314,7 @@ async fn are_allowed_load_chain_actions<K, A, I>(
     namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
     views: &[LoadChainEntry<ViewInfo>],
     target: Option<&LoadChainEntry<I>>,
+    tags: &TagsOfRequestedObjects,
 ) -> Result<LoadChainDecisions<K::Action>, IsAllowedActionError>
 where
     K: LoadChainTarget<A, I>,
@@ -359,13 +362,14 @@ where
             })
             .unwrap_or_default();
         let (view_decisions, target_allowed) = tokio::try_join!(
-            are_allowed_referencing_views(authorizer, metadata, warehouse, namespaces, views),
+            are_allowed_referencing_views(authorizer, metadata, warehouse, namespaces, views, tags),
             are_allowed_tabular_actions::<K, A, I>(
                 authorizer,
                 metadata,
                 warehouse,
                 namespaces,
                 target_checks,
+                tags,
             ),
         )?;
         let refused = view_decisions
@@ -394,6 +398,7 @@ async fn are_allowed_referencing_views<A: Authorizer>(
     warehouse: &ResolvedWarehouse,
     namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
     views: &[LoadChainEntry<ViewInfo>],
+    tags: &TagsOfRequestedObjects,
 ) -> Result<Vec<ReferencingViewDecisions>, IsAllowedActionError> {
     let checks = views
         .iter()
@@ -409,7 +414,7 @@ async fn are_allowed_referencing_views<A: Authorizer>(
         })
         .collect();
     let decisions = are_allowed_tabular_actions::<ViewKind, A, ViewInfo>(
-        authorizer, metadata, warehouse, namespaces, checks,
+        authorizer, metadata, warehouse, namespaces, checks, tags,
     )
     .await?;
     Ok(decisions

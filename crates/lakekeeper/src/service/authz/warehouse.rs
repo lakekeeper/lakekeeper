@@ -5,7 +5,7 @@ use crate::{
     api::RequestMetadata,
     service::{
         ArcResolvedWarehouse, CatalogBackendError, CatalogGetWarehouseByIdError,
-        DatabaseIntegrityError, NamespaceIdentOrId, ResolvedWarehouse, TabularIdentOrId,
+        DatabaseIntegrityError, NamespaceIdentOrId, ResolvedWarehouse, TabularIdentOrId, TagTarget,
         WarehouseIdNotFound,
         authz::{
             AuthZCannotSeeNamespace, AuthZError, AuthorizationBackendUnavailable,
@@ -23,7 +23,7 @@ use crate::{
         },
         requested_objects::{
             AwaitingAuthorization, ListedWarehousesDecisionScope, MissingObject,
-            WarehouseDecisionScope,
+            TagsOfRequestedObjects, WarehouseDecisionScope, require_decision_tags,
         },
         tasks::TaskId,
     },
@@ -407,9 +407,10 @@ pub trait AuthzWarehouseOps: Authorizer {
             .iter()
             .map(|action| (warehouse.warehouse().as_ref(), action.clone().into()))
             .collect();
-        let allowed = are_allowed_actions_on_warehouses(self, metadata, for_user, &checks)
-            .await?
-            .into_allowed();
+        let allowed =
+            are_allowed_actions_on_warehouses(self, metadata, for_user, &checks, warehouse.tags())
+                .await?
+                .into_allowed();
         Ok(MustUse::from(allowed))
     }
 
@@ -428,9 +429,10 @@ pub trait AuthzWarehouseOps: Authorizer {
             .iter()
             .map(|warehouse| (warehouse.as_ref(), action.clone()))
             .collect();
-        let allowed = are_allowed_actions_on_warehouses(self, metadata, for_user, &checks)
-            .await?
-            .into_allowed();
+        let allowed =
+            are_allowed_actions_on_warehouses(self, metadata, for_user, &checks, warehouses.tags())
+                .await?
+                .into_allowed();
         Ok(MustUse::from(allowed))
     }
 }
@@ -448,6 +450,7 @@ pub(super) async fn are_allowed_actions_on_warehouses<
     metadata: &RequestMetadata,
     for_user: Option<&UserOrRole>,
     warehouses_with_actions: &[(&ResolvedWarehouse, A)],
+    tags: &TagsOfRequestedObjects,
 ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
     let actions: Vec<((&ResolvedWarehouse, Z::WarehouseAction), _)> = warehouses_with_actions
         .iter()
@@ -466,11 +469,16 @@ pub(super) async fn are_allowed_actions_on_warehouses<
         actions,
         |undecided, principal| {
             Box::pin(async move {
+                let targets = undecided
+                    .iter()
+                    .map(|(warehouse, _)| TagTarget::Warehouse(warehouse.warehouse_id));
+                require_decision_tags(authorizer, tags, targets)?;
                 authorizer
                     .are_allowed_warehouse_actions_impl(
                         metadata,
                         principal.user.as_ref(),
                         &undecided,
+                        tags,
                     )
                     .await
             })
