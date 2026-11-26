@@ -6,7 +6,7 @@ use std::sync::Arc;
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_ext::catalog::rest::{
     CommitTableRequest, CommitTransactionRequest, CreateNamespaceRequest, ErrorModel,
-    RegisterTableRequest, RenameTableRequest,
+    RegisterTableRequest, RegisterViewRequest, RenameTableRequest,
 };
 use lakekeeper::{
     WarehouseId,
@@ -270,6 +270,25 @@ async fn register_in_ns(f: &Fixture, prefix: String) -> ErrorModel {
     .error
 }
 
+async fn register_view_in_ns(f: &Fixture, prefix: String) -> ErrorModel {
+    CatalogServer::register_view(
+        NamespaceParameters {
+            prefix: Some(Prefix(prefix)),
+            namespace: NamespaceIdent::new("ns".to_string()),
+        },
+        RegisterViewRequest::builder()
+            .name("registered".to_string())
+            .metadata_location("s3://tests/registered/metadata/0.metadata.json".to_string())
+            .build(),
+        f.ctx.clone(),
+        DataAccessMode::default(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err()
+    .error
+}
+
 /// Routes that ask the warehouse, or load it with a namespace, answer a missing warehouse, and
 /// a warehouse the caller may not use, like the deepest object the request names: a register
 /// names the namespace it registers into, a create or a list with a parent the parent, and a
@@ -326,6 +345,12 @@ async fn a_missing_or_unusable_warehouse_answers_like_the_requested_object(pool:
     let cases = [
         (&missing, "ns", register_in_ns(&f, missing.clone()).await),
         (&p, "ns", register_in_ns(&f, p.clone()).await),
+        (
+            &missing,
+            "ns",
+            register_view_in_ns(&f, missing.clone()).await,
+        ),
+        (&p, "ns", register_view_in_ns(&f, p.clone()).await),
         (&missing, "ns", create_child(missing.clone(), "ns").await),
         (
             &p,
@@ -486,9 +511,9 @@ async fn a_failed_warehouse_is_named_where_the_record_does_not_name_it(pool: PgP
 }
 
 /// A register asks whether the caller may use the warehouse once, together with
-/// `RegisterTable`. In a warehouse the caller may not use, it answers like a missing namespace
-/// and records the refusal on the warehouse and on the namespace, as a refused `RegisterTable`
-/// does. The namespace's record names the warehouse as the entity that failed.
+/// `RegisterTable` or `RegisterView`. In a warehouse the caller may not use, it answers like a
+/// missing namespace and records the refusal on the warehouse and on the namespace, as a refused
+/// register does. The namespace's record names the warehouse as the entity that failed.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_register_in_a_hidden_warehouse_is_recorded_like_a_refused_register(pool: PgPool) {
     let f = fixture(pool).await;
@@ -504,15 +529,20 @@ async fn a_register_in_a_hidden_warehouse_is_recorded_like_a_refused_register(po
         .append(listener.clone() as Arc<dyn EventListener>)
         .await;
 
-    let error = register_in_ns(&f, p.clone()).await;
+    let errors = [
+        register_in_ns(&f, p.clone()).await,
+        register_view_in_ns(&f, p.clone()).await,
+    ];
 
-    assert_eq!(answer(&error), namespace_not_found(&p, "name 'ns'"));
-    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    for error in &errors {
+        assert_eq!(answer(error), namespace_not_found(&p, "name 'ns'"));
+    }
+    assert_eq!(listener.settled_counts(0, 4).await, (0, 4));
     assert_eq!(
         listener.failure_reasons(),
-        vec![AuthorizationFailureReason::CannotSeeResource; 2]
+        vec![AuthorizationFailureReason::CannotSeeResource; 4]
     );
-    // The two records are written concurrently.
+    // The two records of a register are written concurrently.
     let mut records: Vec<_> = listener
         .failed_entity_types()
         .into_iter()
@@ -523,6 +553,8 @@ async fn a_register_in_a_hidden_warehouse_is_recorded_like_a_refused_register(po
         records,
         vec![
             (vec![EntityType::Warehouse], None),
+            (vec![EntityType::Warehouse], None),
+            (vec![EntityType::Namespace], Some(EntityType::Warehouse)),
             (vec![EntityType::Namespace], Some(EntityType::Warehouse)),
         ]
     );

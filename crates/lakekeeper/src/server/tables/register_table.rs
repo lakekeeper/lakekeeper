@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use iceberg::{NamespaceIdent, TableIdent, spec::TableMetadata};
+use iceberg::{TableIdent, spec::TableMetadata};
 use lakekeeper_io::Location;
 
 use crate::{
@@ -20,80 +20,12 @@ use crate::{
     },
     service::{
         ResolvedWarehouse,
-        authz::{
-            Authorizer, AuthzWarehouseOps, CatalogTableAction, CatalogWarehouseAction,
-            ObjectBelowWarehouse, storage_permissions_on_created_table,
-        },
-        events::{
-            APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
-            EventDispatcher,
-            context::{APIEventActions, ResolutionState, UserProvidedEntity},
-        },
-        requested_objects::{AwaitingAuthorization, TableDecisionScope, WarehouseDecisionScope},
+        authz::{Authorizer, CatalogTableAction, storage_permissions_on_created_table},
+        events::{APIEventContext, AuthorizationFailureSource, EventDispatcher},
+        requested_objects::TableDecisionScope,
         storage::{StorageCredential, StoragePermissions, credential_revalidate_after_ms},
     },
 };
-
-/// Registering adopts files that are already in storage, so it needs `RegisterTable` on the
-/// warehouse as well as `CreateTable` on the namespace. Asked before the metadata file is read,
-/// and recorded on its own. A refusal also refuses the call's `CreateTable`, recorded as well.
-/// A missing warehouse, or one the caller cannot use, answers like `namespace`, the deepest
-/// object a register names.
-pub(super) async fn authorize_register_on_warehouse<A, P, R, Act>(
-    authorizer: &A,
-    event_ctx: &APIEventContext<P, R, Act>,
-    warehouse_id: WarehouseId,
-    warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
-    namespace: &NamespaceIdent,
-) -> Result<WarehouseDecisionScope>
-where
-    A: Authorizer,
-    P: UserProvidedEntity,
-    R: ResolutionState,
-    Act: APIEventActions,
-{
-    let action = CatalogWarehouseAction::RegisterTable;
-    let register_ctx = APIEventContext::for_warehouse(
-        event_ctx.request_metadata_arc(),
-        event_ctx.dispatcher().clone(),
-        warehouse_id,
-        action.clone(),
-    );
-    let authz_result = authorizer
-        .require_warehouse_actions_below(
-            register_ctx.request_metadata(),
-            warehouse,
-            ObjectBelowWarehouse::Namespace(namespace.into()),
-            &[action],
-        )
-        .await
-        .map_err(|refusal| {
-            let failure_reason = refusal.to_failure_reason();
-            let error = event_ctx.record_early_authorization_failure(refusal);
-            RecordedFailure {
-                failure_reason,
-                error,
-            }
-        });
-    let (_register_ctx, warehouse) = register_ctx.record_authorization_result(authz_result)?;
-    Ok(warehouse)
-}
-
-/// A failure already recorded on one context, to record it on another.
-struct RecordedFailure {
-    failure_reason: AuthorizationFailureReason,
-    error: ErrorModel,
-}
-
-impl AuthorizationFailureSource for RecordedFailure {
-    fn to_failure_reason(&self) -> AuthorizationFailureReason {
-        self.failure_reason.clone()
-    }
-
-    fn into_error_model(self) -> ErrorModel {
-        self.error
-    }
-}
 
 /// A table that a register has committed, and what its response is built from.
 #[derive(typed_builder::TypedBuilder)]

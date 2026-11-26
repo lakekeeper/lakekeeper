@@ -195,6 +195,7 @@ async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: Secret
             destination_namespace?,
             CatalogNamespaceAction::CreateView {
                 name: Some(destination.name.clone()),
+                view_id: None,
                 properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
             },
         )

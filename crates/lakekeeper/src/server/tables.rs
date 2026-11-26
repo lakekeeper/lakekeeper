@@ -44,7 +44,7 @@ pub(crate) use authorize_load::*;
 use super::{
     CatalogServer,
     commit_tables::{apply_commit, commit_action, ensure_format_version_upgrades_allowed},
-    io::{cleanup_in_background, delete_files, delete_on_failure, read_metadata_file, write_file},
+    io::{cleanup_in_background, delete_files, delete_on_failure, write_file},
     maybe_get_secret,
     namespace::validate_namespace_ident,
     require_warehouse_id,
@@ -72,8 +72,8 @@ use crate::{
         self, authorize_soft_deletion_skip,
         compression_codec::{CompressionCodec, PROPERTY_METADATA_COMPRESSION_CODEC},
         tabular::{
-            authorize_entities, claim_idempotency_key, claim_no_content_idempotency_key,
-            fetch_entities,
+            authorize_entities, authorize_register_on_warehouse, claim_idempotency_key,
+            claim_no_content_idempotency_key, fetch_entities, read_registered_metadata,
         },
     },
     service::{
@@ -84,8 +84,8 @@ use crate::{
         TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogNamespaceAction, CatalogTableAction, GrantResource, emit_bootstrap_grants_async,
-            write_bootstrap_grants,
+            CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction, GrantResource,
+            emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
@@ -405,12 +405,13 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .map_err(|e| event_ctx.record_early_authorization_failure(AuthZError::from(e)))?;
         // Before any storage read. `CreateTable` is checked after the read: its properties
         // and table id are only known from the metadata file.
-        let warehouse = register_table::authorize_register_on_warehouse(
+        let warehouse = authorize_register_on_warehouse(
             &authorizer,
             &event_ctx,
             warehouse_id,
             warehouse,
             provided_ns,
+            CatalogWarehouseAction::RegisterTable,
         )
         .await?
         .into_warehouse();
@@ -431,13 +432,10 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let storage_profile = &warehouse.storage_profile;
 
         require_active_warehouse(warehouse.status)?;
-        storage_profile.require_allowed_location(&metadata_location)?;
-
-        let storage_secret =
-            maybe_get_secret(warehouse.storage_secret_id, &state.v1_state.secrets).await?;
+        let (table_metadata, storage_secret): (TableMetadata, _) =
+            read_registered_metadata(&warehouse, &metadata_location, &state.v1_state.secrets)
+                .await?;
         let storage_secret_ref = storage_secret.as_deref();
-        let file_io = storage_profile.file_io(storage_secret_ref).await?;
-        let table_metadata = read_metadata_file(&file_io, &metadata_location).await?;
 
         // Checked before the file's contents are validated, so a caller who may not create
         // here learns only that the file exists and parses.

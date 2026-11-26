@@ -378,6 +378,7 @@ When a field appears:
 | `removed_properties`    | Array  | The property keys being removed                         |
 | `table_id`              | String | The table id the client asked for                       |
 | `generic_table_id`      | String | The generic-table id the client asked for               |
+| `view_id`               | String | Register only. The view id from the metadata file the view is registered from |
 | `format`                | String | The requested table format                              |
 | `base_location`         | String | The requested storage location                          |
 | `project_id`            | String | The project id the client asked for                     |
@@ -732,7 +733,7 @@ A replay record also carries `actions`, `entities`, `privilege_source` and `user
 
 **Only seven endpoints write replay records:** `dropTable`, `dropView`, `dropNamespace` (recorded as `action_name = "delete"`), `dropGenericTable`, `renameTable`, `renameView`, `renameGenericTable`. They answer 204 and return the stored result before authorization, so no `decision` is recorded. The change already happened, and denying the retry would report a failure for a completed operation. `renameTable`, `renameView` and `renameGenericTable` record a rename into another namespace as `action_name = "move"`, on replays as on their authorization records.
 
-**Retries on the other idempotent endpoints are not marked, and look different from the original.** `createTable`, `registerTable`, `createNamespace`, `updateNamespaceProperties`, `replaceView` and `createGenericTable` build their response by loading the entity. A retry therefore writes the authorization record of that *load* (`action_name = "get_metadata"` on the entity) and no record for the create or update. `updateTable` writes both `commit` and `get_metadata`. Use `idempotency_key` to link these to the original.
+**Retries on the other idempotent endpoints are not marked, and look different from the original.** `createTable`, `registerTable`, `createNamespace`, `updateNamespaceProperties`, `replaceView`, `registerView` and `createGenericTable` build their response by loading the entity. A retry therefore writes the authorization record of that *load* (`action_name = "get_metadata"` on the entity) and no record for the create or update. `updateTable` writes both `commit` and `get_metadata`. Use `idempotency_key` to link these to the original.
 
 **`commitTransaction` retries are not marked at all.** It authorizes before it detects the retry, so the retry writes the same `commit` record as the first run, with the same `idempotency_key`. Only two records sharing a key show that a retry happened.
 
