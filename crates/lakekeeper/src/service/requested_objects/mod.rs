@@ -50,14 +50,14 @@ pub use self::{
         resolve_table_by_id_in_project, resolve_view_by_id_in_project,
         resolve_warehouse_in_project,
     },
-    load_chain::{LoadChain, RequestedLoadChain, resolve_load_chain},
+    load_chain::{LoadChain, RequestedLoadChain, TargetTags, resolve_load_chain},
     tags::{ArcTagsOfRequestedObjects, TagTargetNotRead, TagsOfRequestedObjects, tag_ancestors},
 };
 pub(in crate::service) use self::{
     load_chain::LoadChainEnd,
     tags::{
-        hierarchy_tag_targets, namespace_tag_targets, read_decision_tags, require_decision_tags,
-        tabular_tag_targets,
+        hierarchy_tag_targets, namespace_tag_targets, read_decision_tags, read_tags,
+        require_decision_tags, tabular_tag_targets,
     },
 };
 use crate::{

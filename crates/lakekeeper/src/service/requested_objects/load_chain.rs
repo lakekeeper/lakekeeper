@@ -8,7 +8,7 @@ use itertools::Itertools as _;
 
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope, MissingObject,
-    Resolved, load_warehouse, read_decision_tags, refresh_parents_to_versions_of,
+    Resolved, hierarchy_tag_targets, load_warehouse, read_tags, refresh_parents_to_versions_of,
 };
 use crate::{
     CONFIG, WarehouseId,
@@ -18,8 +18,8 @@ use crate::{
         ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps,
         GetTabularInfoError, NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceWithParent,
         SecretStore, State, TableIdent, TabularId, TabularIdentBorrowed, TabularListFlags,
-        TagTarget, UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo, authz::Authorizer,
-        events::context::EntityType,
+        TagTarget, TagsToRead, UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo,
+        authz::Authorizer, events::context::EntityType,
     },
 };
 
@@ -153,6 +153,32 @@ impl LoadChain {
             .collect()
     }
 
+    /// The tags its target's response needs with `target_tags`: those of the target, of what
+    /// it inherits tags from and, for a table, of its columns.
+    fn target_tag_reads(&self, target_tags: TargetTags) -> Vec<TagsToRead> {
+        let (TargetTags::Read, LoadChainEnd::Target { target, namespace }) =
+            (target_tags, &self.end)
+        else {
+            return Vec::new();
+        };
+        let warehouse_id = self.warehouse.warehouse_id;
+        let tabular_id = target.tabular_id();
+        let mut reads: Vec<TagsToRead> = hierarchy_tag_targets(warehouse_id, namespace)
+            .chain([TagTarget::Tabular {
+                warehouse_id,
+                tabular_id,
+            }])
+            .map(TagsToRead::Target)
+            .collect();
+        if matches!(tabular_id, TabularId::Table(_)) {
+            reads.push(TagsToRead::AllColumnsOf {
+                warehouse_id,
+                tabular_id,
+            });
+        }
+        reads
+    }
+
     pub(in crate::service) fn into_parts(self) -> LoadChainParts {
         (
             self.warehouse,
@@ -228,9 +254,21 @@ impl DecisionScope for LoadChain {
     type Requested = TableIdent;
 }
 
+/// Whether a load reads the tags of its target, for what its response carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetTags {
+    /// Read the target's own tags, those it inherits and a table's column tags: `loadTable`
+    /// and `loadView`, whose labels they are.
+    Read,
+    /// Read none for the response: a load whose response carries no labels.
+    Skip,
+}
+
 /// The load chain `chain` names: its referencing views in chain order, then the target. The
 /// warehouse, the namespaces and the tabulars load at the same time, the warehouse with
-/// `cache_policy`, the tabulars in one of the states of `flags`.
+/// `cache_policy`, the tabulars in one of the states of `flags`. With
+/// [`TargetTags::Read`], the target's tags are read in the same statement as the tags of the
+/// decision.
 ///
 /// The chain ends at its first entry that is missing, or whose namespace is missing or still
 /// older than the entry needs after a reload.
@@ -243,6 +281,7 @@ pub async fn resolve_load_chain<A: Authorizer + Clone, C: CatalogStore, S: Secre
     cache_policy: CachePolicy,
     chain: &RequestedLoadChain<'_>,
     flags: TabularListFlags,
+    target_tags: TargetTags,
 ) -> Resolved<LoadChain> {
     let warehouse_id = chain.warehouse_id;
     let target = chain.target.as_table_ident();
@@ -282,7 +321,8 @@ pub async fn resolve_load_chain<A: Authorizer + Clone, C: CatalogStore, S: Secre
     };
     let chain =
         LoadChain::from_loaded(chain, parents, &tabulars).map_err(GetTabularInfoError::from)?;
-    let tags = read_decision_tags(state, None, chain.tag_targets()).await?;
+    let response_reads = chain.target_tag_reads(target_tags);
+    let tags = read_tags(state, None, chain.tag_targets(), response_reads).await?;
     Ok(LoadChain { tags, ..chain }.into())
 }
 

@@ -5,57 +5,41 @@ use std::collections::BTreeMap;
 use iceberg::spec::TableMetadata;
 use iceberg_ext::catalog::rest::Labels;
 
-use crate::{
-    WarehouseId,
-    api::{ErrorModel, Result},
-    service::{
-        CatalogStore, CatalogTagOps, EffectiveTagCandidate, TabularId, TagTarget, TagWithName,
-        resolve_effective_tags,
-    },
+use crate::service::{
+    EffectiveTagCandidate, NamespaceHierarchy, TabularId, TagTarget, TagWithName,
+    requested_objects::{TagTargetNotRead, TagsOfRequestedObjects, tag_ancestors},
 };
 
 /// Label value for a marker tag, which has no value of its own.
 const MARKER_VALUE: &str = "true";
 
-/// The labels of a table or view, in the canonical form of [`Labels::from_maps`].
+/// The labels of the table or view `tabular_id` in `namespace`, in the canonical form of
+/// [`Labels::from_maps`], from the tags its load read.
 ///
-/// Object labels are the object's effective tags: the set the Management API lists
-/// with `effective=true`, inherited from its namespaces and warehouse with the
-/// nearest attachment winning. Like that endpoint, they are visible to anyone who
-/// may load the object. A table also has field labels: its direct column tags,
-/// keyed by field id; columns inherit nothing. A view has none.
+/// Object labels are the object's effective tags: its own and those it inherits from the
+/// namespaces of `namespace` and its warehouse, the nearest attachment winning. Like the
+/// Management API's effective tags, they are visible to anyone who may load the object. A
+/// table also has field labels: its direct column tags, keyed by field id; columns inherit
+/// nothing. A view has none.
 ///
-/// Two queries, run concurrently on the catalog state, so callers must not hold a
-/// transaction. A failed read fails the load: a response without its labels could
-/// leave unmasked what they classify.
-pub(crate) async fn load_labels<C: CatalogStore>(
-    warehouse_id: WarehouseId,
+/// # Errors
+/// [`TagTargetNotRead`] if `tags` miss the object, one of its ancestors or, for a table, its
+/// column tags: a response without its labels could leave unmasked what they classify.
+pub(crate) fn build_labels_from_tags(
+    tags: &TagsOfRequestedObjects,
+    namespace: &NamespaceHierarchy,
     tabular_id: TabularId,
-    catalog_state: C::State,
-) -> Result<Option<Labels>> {
+) -> Result<Option<Labels>, TagTargetNotRead> {
     let target = TagTarget::Tabular {
-        warehouse_id,
+        warehouse_id: namespace.namespace.warehouse_id(),
         tabular_id,
     };
-    // Column tags exist only on tables.
-    let column_tags_read = async {
-        match tabular_id {
-            TabularId::Table(_) => {
-                C::list_column_tags_for_tabular(warehouse_id, tabular_id, catalog_state.clone())
-                    .await
-            }
-            TabularId::View(_) | TabularId::GenericTable(_) => Ok(Vec::new()),
-        }
+    let effective = tags.effective_tags(target, &tag_ancestors(namespace))?;
+    let column_tags = match tabular_id {
+        TabularId::Table(_) => tags.column_tags(target)?,
+        TabularId::View(_) | TabularId::GenericTable(_) => Vec::new(),
     };
-    let (candidates, column_tags) = tokio::try_join!(
-        C::list_effective_tag_candidates(target, catalog_state.clone()),
-        column_tags_read
-    )
-    .map_err(ErrorModel::from)?;
-    Ok(governance_tags_to_labels(
-        resolve_effective_tags(candidates),
-        column_tags,
-    ))
+    Ok(governance_tags_to_labels(effective, &column_tags))
 }
 
 /// Project resolved effective tags and direct column tags onto [`Labels`].
@@ -65,7 +49,7 @@ pub(crate) async fn load_labels<C: CatalogStore>(
 /// field labels and are skipped.
 fn governance_tags_to_labels(
     effective_object_tags: Vec<EffectiveTagCandidate>,
-    column_tags: Vec<TagWithName>,
+    column_tags: &[&TagWithName],
 ) -> Option<Labels> {
     let object_labels = effective_object_tags
         .into_iter()
@@ -76,10 +60,10 @@ fn governance_tags_to_labels(
         let TagTarget::Column { field_id, .. } = row.tag.target else {
             continue;
         };
-        fields
-            .entry(field_id)
-            .or_default()
-            .insert(row.definition_name, label_value(row.tag.value));
+        fields.entry(field_id).or_default().insert(
+            row.definition_name.clone(),
+            label_value(row.tag.value.clone()),
+        );
     }
     Labels::from_maps(object_labels, fields)
 }
@@ -126,8 +110,12 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::service::{
-        EffectiveTagSource, NamespaceId, TableId, Tag, TagDefinitionId, TagId, TagSource,
+    use crate::{
+        WarehouseId,
+        service::{
+            EffectiveTagSource, NamespaceId, TableId, Tag, TagDefinitionId, TagId, TagSource,
+            TagsToRead, ViewId,
+        },
     };
 
     fn wh() -> WarehouseId {
@@ -182,6 +170,12 @@ mod tests {
         }
     }
 
+    /// The labels of `effective` object tags and the column tags `columns`.
+    fn labels_of(effective: Vec<EffectiveTagCandidate>, columns: &[TagWithName]) -> Option<Labels> {
+        let columns: Vec<&TagWithName> = columns.iter().collect();
+        governance_tags_to_labels(effective, &columns)
+    }
+
     fn field(field_id: i32, pairs: &[(&str, &str)]) -> FieldLabels {
         FieldLabels::builder()
             .field_id(field_id)
@@ -191,13 +185,13 @@ mod tests {
 
     #[test]
     fn test_value_kinds_map_to_label_values() {
-        let labels = governance_tags_to_labels(
+        let labels = labels_of(
             vec![
                 effective("pii", None),
                 effective("owner", Some("team-payments")),
                 effective("classification", Some("restricted")),
             ],
-            vec![],
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -213,9 +207,9 @@ mod tests {
 
     #[test]
     fn test_column_tags_group_per_field_in_id_order() {
-        let labels = governance_tags_to_labels(
+        let labels = labels_of(
             vec![],
-            vec![
+            &[
                 column_tag(9, "pii-type", Some("email")),
                 column_tag(2, "pii", None),
                 column_tag(9, "classification", Some("restricted")),
@@ -237,22 +231,22 @@ mod tests {
 
     #[test]
     fn test_input_order_does_not_change_labels() {
-        let forward = governance_tags_to_labels(
+        let forward = labels_of(
             vec![effective("a", Some("1")), effective("b", Some("2"))],
-            vec![column_tag(1, "x", None), column_tag(5, "y", Some("v"))],
+            &[column_tag(1, "x", None), column_tag(5, "y", Some("v"))],
         );
-        let reversed = governance_tags_to_labels(
+        let reversed = labels_of(
             vec![effective("b", Some("2")), effective("a", Some("1"))],
-            vec![column_tag(5, "y", Some("v")), column_tag(1, "x", None)],
+            &[column_tag(5, "y", Some("v")), column_tag(1, "x", None)],
         );
         assert_eq!(forward, reversed);
     }
 
     #[test]
     fn test_rows_that_are_not_column_tags_are_skipped() {
-        let labels = governance_tags_to_labels(
+        let labels = labels_of(
             vec![],
-            vec![row(
+            &[row(
                 TagTarget::Tabular {
                     warehouse_id: wh(),
                     tabular_id: table(),
@@ -266,7 +260,7 @@ mod tests {
 
     #[test]
     fn test_no_tags_give_no_labels() {
-        assert_eq!(governance_tags_to_labels(vec![], vec![]), None);
+        assert_eq!(labels_of(vec![], &[]), None);
     }
 
     /// Metadata whose first schema has fields 1 and 2 and whose current schema has
@@ -334,6 +328,77 @@ mod tests {
         assert_eq!(
             retain_schema_fields(labels, &metadata_with_dropped_field()),
             None
+        );
+    }
+
+    /// The labels from a load's tag set: a table's effective tags, the nearest attachment
+    /// winning, and its column tags; a view has no field labels. A set that misses an
+    /// ancestor or a table's columns gives no labels but an error.
+    #[test]
+    fn test_labels_come_from_the_tags_the_load_read() {
+        let namespace = NamespaceHierarchy::new_with_id(wh(), NamespaceId::new(Uuid::from_u128(3)));
+        let namespace_target = TagTarget::Namespace {
+            warehouse_id: wh(),
+            namespace_id: namespace.namespace_id(),
+        };
+        let table_target = TagTarget::Tabular {
+            warehouse_id: wh(),
+            tabular_id: table(),
+        };
+        let view = TabularId::View(ViewId::from(Uuid::from_u128(4)));
+        let view_target = TagTarget::Tabular {
+            warehouse_id: wh(),
+            tabular_id: view,
+        };
+        let chain = [TagTarget::Warehouse(wh()), namespace_target];
+        let reads = |target: TagTarget, columns: bool| -> Vec<TagsToRead> {
+            let mut reads: Vec<TagsToRead> = chain
+                .iter()
+                .copied()
+                .chain([target])
+                .map(TagsToRead::Target)
+                .collect();
+            if columns {
+                reads.push(TagsToRead::AllColumnsOf {
+                    warehouse_id: wh(),
+                    tabular_id: table(),
+                });
+            }
+            reads
+        };
+        let mut near = row(namespace_target, "sensitivity", Some("near"));
+        let far = row(TagTarget::Warehouse(wh()), "sensitivity", Some("far"));
+        near.tag.tag_definition_id = far.tag.tag_definition_id;
+        let rows = vec![near, far, column_tag(7, "pii", None)];
+
+        let tags = TagsOfRequestedObjects::from_rows(&reads(table_target, true), rows.clone());
+        assert_eq!(
+            build_labels_from_tags(&tags, &namespace, table()).unwrap(),
+            Labels::from_maps(
+                label_map(&[("sensitivity", "near")]),
+                [(7, label_map(&[("pii", "true")]))].into_iter().collect(),
+            )
+        );
+
+        let tags = TagsOfRequestedObjects::from_rows(&reads(view_target, false), rows.clone());
+        assert_eq!(
+            build_labels_from_tags(&tags, &namespace, view).unwrap(),
+            Labels::from_maps(label_map(&[("sensitivity", "near")]), BTreeMap::new())
+        );
+
+        let tags = TagsOfRequestedObjects::from_rows(&reads(table_target, false), rows.clone());
+        assert_eq!(
+            build_labels_from_tags(&tags, &namespace, table()),
+            Err(TagTargetNotRead::ColumnTags(table_target))
+        );
+        let without_namespace: Vec<TagsToRead> = [TagTarget::Warehouse(wh()), table_target]
+            .map(TagsToRead::Target)
+            .into_iter()
+            .collect();
+        let tags = TagsOfRequestedObjects::from_rows(&without_namespace, rows);
+        assert_eq!(
+            build_labels_from_tags(&tags, &namespace, table()),
+            Err(TagTargetNotRead::Tags(namespace_target))
         );
     }
 }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use iceberg_ext::catalog::rest::LoadViewResult;
+use iceberg_ext::catalog::rest::{ErrorModel, LoadViewResult};
 
 use crate::{
     api::{
@@ -8,13 +8,15 @@ use crate::{
         iceberg::v1::{ViewParameters, views::LoadViewRequest},
     },
     request_metadata::RequestMetadata,
-    server::{labels::load_labels, require_warehouse_id, tables::validate_table_or_view_ident},
+    server::{
+        labels::build_labels_from_tags, require_warehouse_id, tables::validate_table_or_view_ident,
+    },
     service::{
         AuthZViewInfo as _, CachePolicy, CatalogStore, CatalogViewOps, Result, SecretStore, State,
         TabularId, TabularIdentBorrowed, TabularListFlags, Transaction,
         authz::{AuthZViewOps as _, Authorizer, CatalogViewAction},
         events::{APIEventContext, context::ResolvedView},
-        requested_objects::{RequestedLoadChain, resolve_load_chain},
+        requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
     },
 };
 
@@ -53,7 +55,14 @@ pub async fn load_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
 
     let authz_result = async {
         let flags = TabularListFlags::active();
-        let chain = resolve_load_chain(&state.v1_state, CachePolicy::Use, &chain, flags).await?;
+        let chain = resolve_load_chain(
+            &state.v1_state,
+            CachePolicy::Use,
+            &chain,
+            flags,
+            TargetTags::Read,
+        )
+        .await?;
         state
             .v1_state
             .authz
@@ -62,6 +71,9 @@ pub async fn load_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     }
     .await;
     let (event_ctx, view_scope) = event_ctx.emit_authz(authz_result)?;
+    let view_id = TabularId::View(view_scope.tabular().view_id());
+    let labels = build_labels_from_tags(view_scope.tags(), view_scope.namespace(), view_id)
+        .map_err(ErrorModel::from)?;
     let (warehouse, _, view_info) = view_scope.into_parts();
     let catalog_state = state.v1_state.catalog;
 
@@ -72,14 +84,6 @@ pub async fn load_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
 
     let view_id = event_ctx.resolved().view.view_id();
     // ------------------- BUSINESS LOGIC -------------------
-    // Read before the view transaction opens, so no second connection is held
-    // alongside it.
-    let labels = load_labels::<C>(
-        warehouse_id,
-        TabularId::View(view_id),
-        catalog_state.clone(),
-    )
-    .await?;
     let mut t = C::Transaction::begin_read(catalog_state).await?;
     let view = C::load_view(warehouse_id, view_id, false, t.transaction()).await?;
     t.commit().await?;

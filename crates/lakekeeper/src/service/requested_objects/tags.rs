@@ -150,6 +150,20 @@ impl TagsOfRequestedObjects {
         }
     }
 
+    /// Whether `read` was read: the tags of its target, or every column tag of its tabular.
+    fn covers(&self, read: &TagsToRead) -> bool {
+        match *read {
+            TagsToRead::Target(target) => self.contains_tags_of(target),
+            TagsToRead::AllColumnsOf {
+                warehouse_id,
+                tabular_id,
+            } => self.columns_read.contains(&TagTarget::Tabular {
+                warehouse_id,
+                tabular_id,
+            }),
+        }
+    }
+
     /// These tags together with `later`, which a later round of the same request read.
     #[must_use]
     fn merged_with(mut self, later: TagsOfRequestedObjects) -> Self {
@@ -311,15 +325,37 @@ where
     C: CatalogStore,
     S: SecretStore,
 {
+    read_tags(state, earlier, targets, []).await
+}
+
+/// The tags of a round: [`read_decision_tags`] for `decision_targets`, and in the same
+/// statement `response_reads`, which the response needs whether or not the authorizer
+/// decides on tags, such as the labels of a load. Nothing `earlier` covers is read again.
+///
+/// # Errors
+/// The store's error if the read fails. Never an empty set in its place.
+pub(in crate::service) async fn read_tags<A, C, S>(
+    state: &State<A, C, S>,
+    earlier: Option<&ArcTagsOfRequestedObjects>,
+    decision_targets: impl IntoIterator<Item = TagTarget>,
+    response_reads: impl IntoIterator<Item = TagsToRead>,
+) -> Result<ArcTagsOfRequestedObjects, CatalogBackendError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
     let earlier = earlier.cloned().unwrap_or_default();
-    if !state.authz.needs_tags_for_decisions() {
-        return Ok(earlier);
-    }
-    let mut asked = HashSet::new();
-    let reads: Vec<TagsToRead> = targets
+    let decision_reads = state
+        .authz
+        .needs_tags_for_decisions()
+        .then_some(decision_targets.into_iter().map(TagsToRead::Target))
         .into_iter()
-        .filter(|target| !earlier.contains_tags_of(*target) && asked.insert(*target))
-        .map(TagsToRead::Target)
+        .flatten();
+    let mut asked = HashSet::new();
+    let reads: Vec<TagsToRead> = decision_reads
+        .chain(response_reads)
+        .filter(|read| !earlier.covers(read) && asked.insert(*read))
         .collect();
     if reads.is_empty() {
         return Ok(earlier);

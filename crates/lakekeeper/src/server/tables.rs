@@ -94,9 +94,10 @@ use crate::{
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
         requested_objects::{
-            RequestedLoadChain, TableDecisionScope, WarehouseDecisionScope, resolve_created_table,
-            resolve_found_tabular_in_warehouse, resolve_load_chain, resolve_namespace_by_name,
-            resolve_table_batch_by_name, resolve_table_by_name, resolve_warehouse_by_id,
+            RequestedLoadChain, TableDecisionScope, TargetTags, WarehouseDecisionScope,
+            resolve_created_table, resolve_found_tabular_in_warehouse, resolve_load_chain,
+            resolve_namespace_by_name, resolve_table_batch_by_name, resolve_table_by_name,
+            resolve_warehouse_by_id,
         },
         secrets::SecretStore,
         tasks::{
@@ -148,7 +149,7 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
         state,
         request_metadata,
         list_flags,
-        load_table::TableLabels::Omit,
+        TargetTags::Skip,
     )
     .await
     // Keep the load's own status. Wrapping everything as internal turned the two
@@ -709,8 +710,14 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         let authz_result = async {
             let flags = TabularListFlags::active_and_staged();
-            let chain =
-                resolve_load_chain(&state.v1_state, CachePolicy::Use, &chain, flags).await?;
+            let chain = resolve_load_chain(
+                &state.v1_state,
+                CachePolicy::Use,
+                &chain,
+                flags,
+                TargetTags::Skip,
+            )
+            .await?;
             let metadata = event_ctx.request_metadata();
             let (table_scope, storage_permissions) = state
                 .v1_state

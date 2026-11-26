@@ -20,7 +20,7 @@ use lakekeeper::{
         events::{AuthorizationFailureSource as _, context::EntityType},
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, NamedTabular, ObjectBatchDecisionScope,
-            RequestedLoadChain, TableDecisionScope, resolve_found_tabular_in_warehouse,
+            RequestedLoadChain, TableDecisionScope, TargetTags, resolve_found_tabular_in_warehouse,
             resolve_generic_table_by_id, resolve_generic_table_by_name, resolve_load_chain,
             resolve_namespace_by_id, resolve_namespace_by_name, resolve_table_batch_by_name,
             resolve_table_by_id, resolve_table_by_name, resolve_tabular_batch_by_id_in_warehouse,
@@ -664,9 +664,10 @@ async fn a_load_chain_loads_its_outdated_parents_again(pool: PgPool) {
     .unwrap();
     let load = async || {
         let flags = TabularListFlags::active();
-        let chain = resolve_load_chain(state, CachePolicy::Use, &requested, flags)
-            .await
-            .unwrap();
+        let chain =
+            resolve_load_chain(state, CachePolicy::Use, &requested, flags, TargetTags::Skip)
+                .await
+                .unwrap();
         let (table, _) = state
             .authz
             .require_table_load(&metadata, chain)

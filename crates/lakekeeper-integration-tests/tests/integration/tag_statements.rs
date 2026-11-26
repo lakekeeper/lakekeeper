@@ -19,7 +19,7 @@ use lakekeeper::{
                 DataAccessMode, ListTablesQuery, NamespaceParameters, PageToken, TableParameters,
                 ViewParameters,
                 namespace::{GetNamespacePropertiesQuery, NamespaceService as _},
-                tables::{LoadTableRequest, TablesService as _},
+                tables::{LoadTableRequest, LoadTableResultOrNotModified, TablesService as _},
                 views::{LoadViewRequest, ViewService as _},
             },
         },
@@ -34,11 +34,12 @@ use lakekeeper::{
     server::CatalogServer,
     service::{
         CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, ListNamespacesQuery,
-        NamespaceIdentOrId, State, TabularId, TabularIdentOrId, TabularListFlags, TagScope,
-        TagValueKind, WarehouseId,
-        authz::tests::HidingAuthorizer,
+        NamespaceIdentOrId, State, TabularId, TabularIdentBorrowed, TabularIdentOrId,
+        TabularListFlags, TagScope, TagTarget, TagValueKind, WarehouseId,
+        authz::{AuthZGenericTableOps as _, AuthZTableOps as _, tests::HidingAuthorizer},
         requested_objects::{
-            count_tag_statements, resolve_checked_objects, resolve_table_batch_by_name,
+            RequestedLoadChain, TagTargetNotRead, TargetTags, count_tag_statements,
+            resolve_checked_objects, resolve_load_chain, resolve_table_batch_by_name,
             resolve_tabular_batch_by_id,
         },
     },
@@ -276,11 +277,22 @@ async fn two_rounds_read_tags_in_two_statements(pool: PgPool) {
     assert_eq!(statements, 2, "rename to another namespace");
 }
 
+/// An authorizer that decides on no tags causes no read for its decisions. A table load still
+/// reads the tags of its labels, in one statement.
 #[lakekeeper_storage_postgres::db_test]
-async fn an_authorizer_that_decides_on_no_tags_reads_none(pool: PgPool) {
+async fn an_authorizer_that_decides_on_no_tags_reads_none_for_its_decisions(pool: PgPool) {
     let fixture = Fixture::new(pool).await;
 
-    assert_eq!(fixture.load_table("ns").await, (Ok(()), 0));
+    let (loaded, statements) = count_tag_statements(CatalogServer::load_namespace_metadata(
+        fixture.namespace_parameters("ns"),
+        GetNamespacePropertiesQuery { return_uuid: false },
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    loaded.unwrap();
+    assert_eq!(statements, 0, "load namespace");
+    assert_eq!(fixture.load_table("ns").await, (Ok(()), 1), "load table");
 }
 
 /// A tag on the namespace reaches the decision on the table in it: the authorizer refuses
@@ -549,4 +561,118 @@ async fn a_batch_reads_its_tags_in_one_statement(pool: PgPool) {
     .await;
     let _awaiting = objects.unwrap();
     assert_eq!(statements, 3, "the objects of a batch check");
+}
+
+/// With an authorizer that decides on tags, a table load reads the tags of its decision and of
+/// its labels in one statement, and the labels come from that read.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_table_load_reads_its_decision_and_its_labels_in_one_statement(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.tag_namespace("ns", "domain").await;
+    fixture.authz.deny_when_tag("deny");
+
+    let (loaded, statements) = count_tag_statements(CatalogServer::load_table(
+        TableParameters {
+            prefix: Some(fixture.prefix()),
+            table: TableIdent::new(ns(&["ns"]), "t".to_string()),
+        },
+        LoadTableRequest::builder().build(),
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    let LoadTableResultOrNotModified::LoadTableResult(loaded) = loaded.unwrap() else {
+        panic!("a load without an ETag returns the table");
+    };
+    assert_eq!(statements, 1);
+    let labels = loaded.labels.unwrap();
+    assert_eq!(
+        labels.object_labels.get("domain").map(String::as_str),
+        Some("true")
+    );
+}
+
+/// With [`TargetTags::Read`], a load chain reads the tags of its target, of the namespaces up
+/// to the warehouse and of a table's columns; a generic table has no column tags read. With
+/// [`TargetTags::Skip`] and an authorizer that decides on no tags, it reads none.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_load_chain_reads_the_tags_of_its_target_only_when_asked(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let state = &fixture.ctx.v1_state;
+    let metadata = random_request_metadata();
+    let warehouse_id = fixture.warehouse_id;
+    let flags = TabularListFlags::active();
+    let table = TableIdent::new(ns(&["ns"]), "t".to_string());
+    let generic_table = TableIdent::new(ns(&["ns"]), "g".to_string());
+    let chain = |target| RequestedLoadChain::new(&metadata, warehouse_id, target, None).unwrap();
+
+    let table_chain = chain(TabularIdentBorrowed::Table(&table));
+    let resolved = resolve_load_chain(
+        state,
+        CachePolicy::Use,
+        &table_chain,
+        flags,
+        TargetTags::Read,
+    );
+    let (scope, _) = state
+        .authz
+        .require_table_load(&metadata, resolved.await.unwrap())
+        .await
+        .unwrap();
+    let table_target = TagTarget::Tabular {
+        warehouse_id,
+        tabular_id: TabularId::Table(scope.tabular().tabular_id),
+    };
+    let namespace_target = TagTarget::Namespace {
+        warehouse_id,
+        namespace_id: scope.namespace().namespace_id(),
+    };
+    let tags = scope.tags();
+    for target in [
+        TagTarget::Warehouse(warehouse_id),
+        namespace_target,
+        table_target,
+    ] {
+        assert!(tags.contains_tags_of(target), "{target:?}");
+    }
+    assert_eq!(tags.column_tags(table_target), Ok(Vec::new()));
+
+    let generic_table_chain = chain(TabularIdentBorrowed::GenericTable(&generic_table));
+    let resolved = resolve_load_chain(
+        state,
+        CachePolicy::Use,
+        &generic_table_chain,
+        flags,
+        TargetTags::Read,
+    );
+    let (scope, _) = state
+        .authz
+        .require_generic_table_load(&metadata, resolved.await.unwrap())
+        .await
+        .unwrap();
+    let generic_table_target = TagTarget::Tabular {
+        warehouse_id,
+        tabular_id: TabularId::GenericTable(scope.tabular().tabular_id),
+    };
+    assert!(scope.tags().contains_tags_of(generic_table_target));
+    assert_eq!(
+        scope.tags().column_tags(generic_table_target),
+        Err(TagTargetNotRead::ColumnTags(generic_table_target))
+    );
+
+    let resolved = resolve_load_chain(
+        state,
+        CachePolicy::Use,
+        &table_chain,
+        flags,
+        TargetTags::Skip,
+    );
+    let (resolved, statements) = count_tag_statements(resolved).await;
+    let (scope, _) = state
+        .authz
+        .require_table_load(&metadata, resolved.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(statements, 0);
+    assert!(!scope.tags().contains_tags_of(table_target));
 }

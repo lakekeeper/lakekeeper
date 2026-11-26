@@ -17,7 +17,7 @@ use crate::{
         TabularIdentBorrowed, TabularListFlags, Transaction,
         authz::{AuthZGenericTableOps as _, Authorizer, CatalogGenericTableAction},
         events::{APIEventContext, context::ResolvedGenericTable},
-        requested_objects::{RequestedLoadChain, resolve_load_chain},
+        requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
     },
 };
 
@@ -55,7 +55,14 @@ pub(super) async fn load_generic_table<C: CatalogStore, A: Authorizer + Clone, S
     )?;
     let authz_result = async {
         let flags = TabularListFlags::active();
-        let chain = resolve_load_chain(&state.v1_state, CachePolicy::Use, &chain, flags).await?;
+        let chain = resolve_load_chain(
+            &state.v1_state,
+            CachePolicy::Use,
+            &chain,
+            flags,
+            TargetTags::Skip,
+        )
+        .await?;
         state
             .v1_state
             .authz
