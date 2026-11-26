@@ -14,8 +14,9 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use crate::{
     WarehouseId,
     service::{
-        AuthZNamespaceInfo, EffectiveTagCandidate, NamespaceHierarchy, NamespaceId,
-        NamespaceWithParent, TabularId, TagTarget, TagWithName, TagsToRead,
+        AuthZNamespaceInfo, CatalogBackendError, CatalogStore, EffectiveTagCandidate,
+        NamespaceHierarchy, NamespaceId, NamespaceWithParent, SecretStore, State, TabularId,
+        TagTarget, TagWithName, TagsToRead,
         authz::{AuthorizationInternalError, Authorizer, IsAllowedActionError},
         resolve_effective_tags_from_chain,
     },
@@ -149,6 +150,16 @@ impl TagsOfRequestedObjects {
         }
     }
 
+    /// These tags together with `later`, which a later round of the same request read.
+    #[must_use]
+    fn merged_with(mut self, later: TagsOfRequestedObjects) -> Self {
+        for (target, rows) in later.objects {
+            self.objects.entry(target).or_insert(rows);
+        }
+        self.columns_read.extend(later.columns_read);
+        self
+    }
+
     fn contains_column_tags_of_tabular_of(&self, target: TagTarget) -> bool {
         tabular_of_column(target).is_some_and(|tabular| self.columns_read.contains(&tabular))
     }
@@ -174,11 +185,11 @@ fn tabular_of_column(target: TagTarget) -> Option<TagTarget> {
 #[must_use]
 pub fn tag_ancestors(namespace: &NamespaceHierarchy) -> Vec<TagTarget> {
     let warehouse_id = namespace.namespace.warehouse_id();
-    std::iter::once(&namespace.namespace)
-        .chain(&namespace.parents)
-        .map(|namespace| TagTarget::Namespace {
+    namespace
+        .namespace_ids()
+        .map(|namespace_id| TagTarget::Namespace {
             warehouse_id,
-            namespace_id: namespace.namespace_id(),
+            namespace_id,
         })
         .chain(std::iter::once(TagTarget::Warehouse(warehouse_id)))
         .collect()
@@ -236,6 +247,20 @@ pub(crate) fn namespace_tag_targets(
     targets
 }
 
+/// The objects whose tags a decision on an object in `namespace` needs, or on the namespace
+/// itself: the warehouse, the namespace and each of its parents up to the root.
+pub(in crate::service) fn hierarchy_tag_targets(
+    warehouse_id: WarehouseId,
+    namespace: &NamespaceHierarchy,
+) -> impl Iterator<Item = TagTarget> + '_ {
+    std::iter::once(TagTarget::Warehouse(warehouse_id)).chain(namespace.namespace_ids().map(
+        move |namespace_id| TagTarget::Namespace {
+            warehouse_id,
+            namespace_id,
+        },
+    ))
+}
+
 /// The objects whose tags a decision on the tabular `tabular_id` in `namespace` needs: those
 /// of [`namespace_tag_targets`], and the tabular.
 pub(crate) fn tabular_tag_targets(
@@ -267,6 +292,60 @@ pub(crate) fn require_decision_tags<A: Authorizer>(
         return Ok(());
     }
     tags.require_tags_of(targets)
+}
+
+/// The tags a decision on `targets` needs, when the authorizer decides on tags: those of
+/// `earlier`, which an earlier round of the same request read, and those of the targets it
+/// does not cover, read in one statement. An authorizer that decides on no tags causes no
+/// read: the set is `earlier`, or empty.
+///
+/// # Errors
+/// The store's error if the read fails. Never an empty set in its place.
+pub(in crate::service) async fn read_decision_tags<A, C, S>(
+    state: &State<A, C, S>,
+    earlier: Option<&ArcTagsOfRequestedObjects>,
+    targets: impl IntoIterator<Item = TagTarget>,
+) -> Result<ArcTagsOfRequestedObjects, CatalogBackendError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let earlier = earlier.cloned().unwrap_or_default();
+    if !state.authz.needs_tags_for_decisions() {
+        return Ok(earlier);
+    }
+    let mut asked = HashSet::new();
+    let reads: Vec<TagsToRead> = targets
+        .into_iter()
+        .filter(|target| !earlier.contains_tags_of(*target) && asked.insert(*target))
+        .map(TagsToRead::Target)
+        .collect();
+    if reads.is_empty() {
+        return Ok(earlier);
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    let _ = TAG_STATEMENTS.try_with(|sent| sent.set(sent.get() + 1));
+    let rows = C::list_tags_on_targets_impl(&reads, state.catalog.clone()).await?;
+    let read = TagsOfRequestedObjects::from_rows(&reads, rows);
+    Ok(Arc::new(earlier.as_ref().clone().merged_with(read)))
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+tokio::task_local! {
+    static TAG_STATEMENTS: std::cell::Cell<usize>;
+}
+
+/// Runs `future` and counts the statements that read tags for its decisions, on its own
+/// task. Tasks it spawns are not counted.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn count_tag_statements<F: std::future::Future>(future: F) -> (F::Output, usize) {
+    TAG_STATEMENTS
+        .scope(std::cell::Cell::new(0), async {
+            let output = future.await;
+            (output, TAG_STATEMENTS.with(std::cell::Cell::get))
+        })
+        .await
 }
 
 #[cfg(test)]

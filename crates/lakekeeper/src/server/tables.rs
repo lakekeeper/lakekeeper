@@ -94,7 +94,7 @@ use crate::{
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
         requested_objects::{
-            RequestedLoadChain, TableDecisionScope, WarehouseDecisionScope,
+            RequestedLoadChain, TableDecisionScope, WarehouseDecisionScope, resolve_created_table,
             resolve_found_tabular_in_warehouse, resolve_load_chain, resolve_namespace_by_name,
             resolve_table_batch_by_name, resolve_table_by_name, resolve_warehouse_by_id,
         },
@@ -497,7 +497,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         } else {
             None
         };
-        let mut t_write = C::Transaction::begin_write(state.v1_state.catalog).await?;
+        let mut t_write = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
         if let Some(previous_table_to_drop) = &previous_table_to_drop {
             // `force = false` even where the drop was authorized as forced: protection holds.
             let _previous_table_location = C::drop_tabular(
@@ -633,14 +633,24 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             bootstrap_grants,
         );
 
+        let table = resolve_created_table(&state.v1_state, &namespace_scope, table_info).await;
+        let table = table.map_err(|error| {
+            let refusal = AuthZError::from(error);
+            register_table::record_refused_load(
+                &grant_request_metadata,
+                &grant_dispatcher,
+                warehouse_id,
+                &table_ident,
+                refusal,
+            )
+        })?;
         register_table::registered_table_result(
             register_table::RegisteredTable::builder()
                 .authorizer(&authorizer)
                 .request_metadata(&grant_request_metadata)
                 .dispatcher(&grant_dispatcher)
                 .warehouse(&warehouse)
-                .namespace(&namespace_scope)
-                .table_info(&table_info)
+                .table(&table)
                 .table_metadata(table_metadata)
                 .metadata_location(metadata_location_str)
                 .table_location(&table_location)

@@ -802,7 +802,8 @@ pub(super) async fn require_actions_on_named_tabulars_in_usable_warehouse<A: Aut
     generic_table_action: &A::GenericTableAction,
 ) -> Result<ObjectBatchDecisionScope, AuthZError> {
     let batch = open_batch(batch)?;
-    let warehouse = WarehouseDecisionScope::new(batch.warehouse().clone());
+    let warehouse =
+        WarehouseDecisionScope::new(batch.warehouse().clone()).with_tags(batch.tags().clone());
     let requested = batch
         .named_tabulars()
         .iter()

@@ -67,6 +67,7 @@ mod soft_deletion_skip;
 mod stats;
 mod subtree_grant_ops;
 mod tag_ops;
+mod tag_statements;
 mod task_schedules;
 mod tasks;
 mod user_cache;

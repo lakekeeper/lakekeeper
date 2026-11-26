@@ -21,7 +21,7 @@ use crate::{
             load_chain::decide_load_chain,
             tabular::{
                 TableKind, are_allowed_actions_in_batch, are_allowed_actions_on_listed_tabulars,
-                are_allowed_actions_on_scope_arr, are_allowed_tabular_actions,
+                are_allowed_actions_on_scope, are_allowed_actions_on_scope_arr,
                 require_actions_on_named_tabulars,
                 require_actions_on_named_tabulars_in_usable_warehouse, require_actions_on_tabular,
                 require_actions_on_tasks, require_commits_on_named_tables,
@@ -33,8 +33,8 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, LoadChain, MissingObject, NamespaceDecisionScope,
-            ObjectBatchDecisionScope, TableDecisionScope,
+            AwaitingAuthorization, LoadChain, MissingObject, ObjectBatchDecisionScope,
+            TableDecisionScope,
         },
         storage::StoragePermissions,
         tasks::TaskId,
@@ -576,52 +576,41 @@ pub trait AuthZTableOps: Authorizer {
 
 impl<T> AuthZTableOps for T where T: Authorizer {}
 
-/// What the caller may do with the storage of `table`, which the request has just created in
-/// the namespace of `namespace`. As on a load, `GetMetadata` decides access, and `ReadData`
-/// and `WriteData` decide the credentials.
+/// What the caller may do with the storage of `table`, which the request has just created.
+/// As on a load, `GetMetadata` decides access, and `ReadData` and `WriteData` decide the
+/// credentials.
 ///
 /// # Errors
 /// "Not found" for the table when the caller may not see it, or the authorizer's error.
 pub(crate) async fn storage_permissions_on_created_table<A: Authorizer>(
     authorizer: &A,
     metadata: &RequestMetadata,
-    namespace: &NamespaceDecisionScope,
-    table: &TableInfo,
+    table: &TableDecisionScope,
 ) -> Result<Option<StoragePermissions>, RequireTableActionError> {
-    let on_table = |action: CatalogTableAction| {
-        let principal = ActingPrincipal::caller();
-        (
-            &namespace.namespace().namespace,
-            table,
-            action.into(),
-            principal,
-        )
-    };
-    let decisions = are_allowed_tabular_actions::<TableKind, A, TableInfo>(
+    let actions = [
+        CatalogTableAction::GetMetadata,
+        CatalogTableAction::ReadData,
+        CatalogTableAction::WriteData,
+    ]
+    .map(Into::into);
+    let allowed = are_allowed_actions_on_scope::<TableKind, A, TableInfo, _>(
         authorizer,
         metadata,
-        namespace.warehouse(),
-        &namespace.parent_namespaces(),
-        vec![
-            on_table(CatalogTableAction::GetMetadata),
-            on_table(CatalogTableAction::ReadData),
-            on_table(CatalogTableAction::WriteData),
-        ],
-        namespace.tags(),
+        table,
+        &ActingPrincipal::caller(),
+        &actions,
     )
     .await?;
-    let [can_get_metadata, can_read, can_write] = &decisions[..] else {
+    let [can_get_metadata, can_read, can_write] = allowed[..] else {
         unreachable!("a batch of three actions has three decisions");
     };
-    if !can_get_metadata.allowed {
-        let warehouse_id = namespace.warehouse().warehouse_id;
-        return Err(
-            AuthZCannotSeeTable::new_forbidden(warehouse_id, table.tabular_ident.clone()).into(),
-        );
+    if !can_get_metadata {
+        let warehouse_id = table.warehouse().warehouse_id;
+        let table_ident = table.tabular().tabular_ident.clone();
+        return Err(AuthZCannotSeeTable::new_forbidden(warehouse_id, table_ident).into());
     }
     Ok(StoragePermissions::from_data_privileges(
-        can_read.allowed,
-        can_write.allowed,
+        can_read, can_write,
     ))
 }
 

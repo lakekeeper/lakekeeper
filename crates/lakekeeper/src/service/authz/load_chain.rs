@@ -220,7 +220,8 @@ where
         target.namespace,
         target.info,
         requested_target.into(),
-    );
+    )
+    .with_tags(tags);
     Ok((scope, output))
 }
 

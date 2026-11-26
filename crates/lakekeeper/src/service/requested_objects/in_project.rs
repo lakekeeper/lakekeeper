@@ -8,8 +8,8 @@
 
 use super::{
     AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, NamespaceDecisionScope,
-    Resolved, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
-    resolve_parents_of_tabular,
+    Resolved, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope, hierarchy_tag_targets,
+    read_decision_tags, resolve_parents_of_tabular,
 };
 use crate::{
     WarehouseId,
@@ -17,8 +17,8 @@ use crate::{
         ArcResolvedWarehouse, CachePolicy, CatalogGetWarehouseByIdError, CatalogNamespaceOps,
         CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
         GenericTableIdentOrId, NamespaceId, NamespaceIdentOrId, ProjectId, SecretStore, State,
-        TableId, TableIdentOrId, TabularListFlags, ViewId, ViewIdentOrId, WarehouseStatus,
-        authz::Authorizer, events::context::EntityType,
+        TableId, TableIdentOrId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId,
+        WarehouseStatus, authz::Authorizer, events::context::EntityType,
     },
 };
 
@@ -99,7 +99,13 @@ where
         load_warehouse_in_project(state, cache_policy, status_filter, project_id, warehouse_id)
             .await?;
     Ok(match warehouse {
-        WarehouseInProject::Found(warehouse) => WarehouseDecisionScope::new(warehouse).into(),
+        WarehouseInProject::Found(warehouse) => {
+            let tags =
+                read_decision_tags(state, None, [TagTarget::Warehouse(warehouse_id)]).await?;
+            WarehouseDecisionScope::new(warehouse)
+                .with_tags(tags)
+                .into()
+        }
         WarehouseInProject::Missing => AwaitingAuthorization::missing(warehouse_id, warehouse_id),
         WarehouseInProject::OtherProject => {
             AwaitingAuthorization::hidden(None, warehouse_id, warehouse_id)
@@ -144,10 +150,14 @@ where
         state.catalog.clone(),
     )
     .await?;
-    Ok(match namespace {
-        Some(namespace) => NamespaceDecisionScope::new(warehouse, namespace, requested).into(),
-        None => AwaitingAuthorization::missing(warehouse_id, requested),
-    })
+    let Some(namespace) = namespace else {
+        return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
+    };
+    let tags =
+        read_decision_tags(state, None, hierarchy_tag_targets(warehouse_id, &namespace)).await?;
+    Ok(NamespaceDecisionScope::new(warehouse, namespace, requested)
+        .with_tags(tags)
+        .into())
 }
 
 /// The table `table_id` of the active warehouse `warehouse_id` of the request's project
@@ -183,7 +193,7 @@ where
         Err(answer) => return Ok(answer),
     };
     match C::get_table_info(warehouse_id, table_id, flags, state.catalog.clone()).await? {
-        Some(table) => resolve_parents_of_tabular(state, warehouse, requested, table).await,
+        Some(table) => resolve_parents_of_tabular(state, warehouse, requested, table, None).await,
         None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
     }
 }
@@ -220,7 +230,7 @@ where
         Err(answer) => return Ok(answer),
     };
     match C::get_view_info(warehouse_id, view_id, flags, state.catalog.clone()).await? {
-        Some(view) => resolve_parents_of_tabular(state, warehouse, requested, view).await,
+        Some(view) => resolve_parents_of_tabular(state, warehouse, requested, view, None).await,
         None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
     }
 }
@@ -261,7 +271,7 @@ where
             .await?;
     match generic_table {
         Some(generic_table) => {
-            resolve_parents_of_tabular(state, warehouse, requested, generic_table).await
+            resolve_parents_of_tabular(state, warehouse, requested, generic_table, None).await
         }
         None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
     }

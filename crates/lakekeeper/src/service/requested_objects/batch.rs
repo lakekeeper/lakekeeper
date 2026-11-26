@@ -7,8 +7,8 @@ use itertools::Itertools as _;
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope,
     FoundOrMissing, GenericTableDecisionScope, ResolveRequestedObjectsError, Resolved,
-    TableDecisionScope, TagsOfRequestedObjects, ViewDecisionScope, WarehouseDecisionScope,
-    found_or_missing, load_warehouse, refresh_parents_to_versions_of,
+    TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope, found_or_missing,
+    load_warehouse, refresh_parents_to_versions_of,
 };
 use crate::{
     WarehouseId,
@@ -99,7 +99,7 @@ impl ObjectBatchDecisionScope {
 
     /// The tags its round read.
     #[must_use]
-    pub fn tags(&self) -> &TagsOfRequestedObjects {
+    pub fn tags(&self) -> &ArcTagsOfRequestedObjects {
         &self.tags
     }
 

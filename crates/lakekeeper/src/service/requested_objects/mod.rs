@@ -30,6 +30,8 @@ use iceberg_ext::catalog::rest::ErrorModel;
 
 #[cfg(test)]
 pub(crate) use self::decision_scope::test_objects;
+#[cfg(any(test, feature = "test-utils"))]
+pub use self::tags::count_tag_statements;
 pub use self::{
     awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
     batch::{
@@ -53,17 +55,21 @@ pub use self::{
 };
 pub(in crate::service) use self::{
     load_chain::LoadChainEnd,
-    tags::{namespace_tag_targets, require_decision_tags, tabular_tag_targets},
+    tags::{
+        hierarchy_tag_targets, namespace_tag_targets, read_decision_tags, require_decision_tags,
+        tabular_tag_targets,
+    },
 };
 use crate::{
     WarehouseId,
     service::{
-        ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogGetNamespaceError,
-        CatalogGetWarehouseByIdError, CatalogNamespaceOps, CatalogStore, CatalogTabularOps,
-        CatalogWarehouseOps, GenericTableId, GenericTableIdentOrId, GetTabularInfoError,
-        NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceIdentOrId, NamespaceVersion,
-        NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId, TableIdent,
-        TableIdentOrId, TabularListFlags, ViewId, ViewIdentOrId, WarehouseStatus, WarehouseVersion,
+        ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogBackendError,
+        CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps, CatalogStore,
+        CatalogTabularOps, CatalogWarehouseOps, GenericTableId, GenericTableIdentOrId,
+        GetTabularInfoError, NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceIdentOrId,
+        NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId,
+        TableIdent, TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, ViewId,
+        ViewIdentOrId, WarehouseStatus, WarehouseVersion,
         authz::Authorizer,
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
@@ -76,6 +82,7 @@ pub enum ResolveRequestedObjectsError {
     GetWarehouse(CatalogGetWarehouseByIdError),
     GetNamespace(CatalogGetNamespaceError),
     GetTabular(GetTabularInfoError),
+    ReadTags(CatalogBackendError),
 }
 
 impl From<ResolveRequestedObjectsError> for ErrorModel {
@@ -84,6 +91,7 @@ impl From<ResolveRequestedObjectsError> for ErrorModel {
             ResolveRequestedObjectsError::GetWarehouse(e) => e.into(),
             ResolveRequestedObjectsError::GetNamespace(e) => e.into(),
             ResolveRequestedObjectsError::GetTabular(e) => e.into(),
+            ResolveRequestedObjectsError::ReadTags(e) => e.into(),
         }
     }
 }
@@ -111,10 +119,13 @@ pub async fn resolve_warehouse_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
         state.catalog.clone(),
     )
     .await?;
-    Ok(match warehouse {
-        Some(warehouse) => WarehouseDecisionScope::new(warehouse).into(),
-        None => AwaitingAuthorization::missing(warehouse_id, warehouse_id),
-    })
+    let Some(warehouse) = warehouse else {
+        return Ok(AwaitingAuthorization::missing(warehouse_id, warehouse_id));
+    };
+    let tags = read_decision_tags(state, None, [TagTarget::Warehouse(warehouse_id)]).await?;
+    Ok(WarehouseDecisionScope::new(warehouse)
+        .with_tags(tags)
+        .into())
 }
 
 /// The namespace `namespace` of the active warehouse `warehouse_id`, with its parents. The
@@ -170,7 +181,11 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
     let Some(namespace) = namespace? else {
         return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
     };
-    Ok(NamespaceDecisionScope::new(warehouse, namespace, requested).into())
+    let tags =
+        read_decision_tags(state, None, hierarchy_tag_targets(warehouse_id, &namespace)).await?;
+    Ok(NamespaceDecisionScope::new(warehouse, namespace, requested)
+        .with_tags(tags)
+        .into())
 }
 
 /// The warehouses a listing returned, for a decision on each.
@@ -338,7 +353,9 @@ where
     T: BasicTabularInfo,
     I: Clone + std::fmt::Debug + Send + Sync,
 {
-    resolve_parents_of_tabular(state, warehouse.warehouse().clone(), requested, tabular).await
+    let earlier = Some(warehouse.tags());
+    let warehouse = warehouse.warehouse().clone();
+    resolve_parents_of_tabular(state, warehouse, requested, tabular, earlier).await
 }
 
 /// A tabular named by name: its warehouse, its namespace and the tabular load at the same
@@ -388,9 +405,9 @@ where
     if namespace.namespace_id() != tabular.namespace_id() {
         // The cached namespace of this name can be one that was dropped since: load the
         // tabular's namespace as for a tabular named by id.
-        return resolve_parents_of_tabular(state, warehouse, requested, tabular).await;
+        return resolve_parents_of_tabular(state, warehouse, requested, tabular, None).await;
     }
-    complete_tabular_scope(state, warehouse, namespace, tabular, requested).await
+    complete_tabular_scope(state, warehouse, namespace, tabular, requested, None).await
 }
 
 /// A tabular named by id: the warehouse and the tabular load at the same time, then the
@@ -421,16 +438,18 @@ where
     let Some(tabular) = tabular? else {
         return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
     };
-    resolve_parents_of_tabular(state, warehouse, requested, tabular).await
+    resolve_parents_of_tabular(state, warehouse, requested, tabular, None).await
 }
 
 /// The namespace of `tabular`, loaded in `warehouse` at least at the version the tabular
-/// carries, and the scope of both.
-async fn resolve_parents_of_tabular<A, C, S, T, I>(
+/// carries, and the scope of both. `earlier` holds the tags an earlier round of the request
+/// read.
+pub(super) async fn resolve_parents_of_tabular<A, C, S, T, I>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
     requested: I,
     tabular: T,
+    earlier: Option<&ArcTagsOfRequestedObjects>,
 ) -> Resolved<TabularDecisionScope<T, I>>
 where
     A: Authorizer + Clone,
@@ -456,17 +475,19 @@ where
             requested,
         ));
     };
-    complete_tabular_scope(state, warehouse, namespace, tabular, requested).await
+    complete_tabular_scope(state, warehouse, namespace, tabular, requested, earlier).await
 }
 
 /// The scope of `tabular` in `namespace`, with the warehouse and the namespaces brought up to
-/// the versions the tabular carries.
+/// the versions the tabular carries, and the tags of all three after that refresh. `earlier`
+/// holds the tags an earlier round of the request read.
 async fn complete_tabular_scope<A, C, S, T, I>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
     namespace: NamespaceHierarchy,
     tabular: T,
     requested: I,
+    earlier: Option<&ArcTagsOfRequestedObjects>,
 ) -> Resolved<TabularDecisionScope<T, I>>
 where
     A: Authorizer + Clone,
@@ -497,7 +518,47 @@ where
             requested,
         ));
     };
-    Ok(TabularDecisionScope::new(parents.warehouse, namespace, tabular, requested).into())
+    let tabular_target = TagTarget::Tabular {
+        warehouse_id,
+        tabular_id: tabular.tabular_id(),
+    };
+    let targets = hierarchy_tag_targets(warehouse_id, &namespace).chain([tabular_target]);
+    let tags = read_decision_tags(state, earlier, targets).await?;
+    Ok(
+        TabularDecisionScope::new(parents.warehouse, namespace, tabular, requested)
+            .with_tags(tags)
+            .into(),
+    )
+}
+
+/// The scope of `table`, which the request has just created in the namespace of `namespace`,
+/// with the tags a decision on it needs.
+///
+/// # Errors
+/// The store's error if it cannot read the tags.
+pub async fn resolve_created_table<A, C, S>(
+    state: &State<A, C, S>,
+    namespace: &NamespaceDecisionScope,
+    table: TableInfo,
+) -> Result<TableDecisionScope, ResolveRequestedObjectsError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let warehouse_id = namespace.warehouse().warehouse_id;
+    let table_target = TagTarget::Tabular {
+        warehouse_id,
+        tabular_id: TabularId::Table(table.tabular_id),
+    };
+    let targets = hierarchy_tag_targets(warehouse_id, namespace.namespace()).chain([table_target]);
+    let tags = read_decision_tags(state, Some(namespace.tags()), targets).await?;
+    let requested = TableIdentOrId::from(table.tabular_ident.clone());
+    let warehouse = namespace.warehouse().clone();
+    Ok(
+        TableDecisionScope::new(warehouse, namespace.namespace().clone(), table, requested)
+            .with_tags(tags),
+    )
 }
 
 /// The active warehouse `warehouse_id`, for a resolve of the objects inside it.

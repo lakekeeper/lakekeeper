@@ -1,0 +1,376 @@
+//! The statements a request sends to read the tags its decisions need. A round reads the tags
+//! of the objects it resolved in one statement, and an authorizer that decides on no tags
+//! causes none.
+
+use iceberg::{NamespaceIdent, TableIdent};
+use iceberg_ext::catalog::rest::{
+    CreateNamespaceRequest, RegisterTableRequest, RenameTableRequest,
+};
+use lakekeeper::{
+    ProjectId,
+    api::{
+        ApiContext, RequestMetadataTestBuilder,
+        data::v1::generic_tables::{GenericTableParameters, GenericTableService as _},
+        iceberg::{
+            types::Prefix,
+            v1::{
+                DataAccessMode, NamespaceParameters, TableParameters, ViewParameters,
+                namespace::{GetNamespacePropertiesQuery, NamespaceService as _},
+                tables::{LoadTableRequest, TablesService as _},
+                views::{LoadViewRequest, ViewService as _},
+            },
+        },
+        management::v1::{
+            ApiServer,
+            grant::{GetGrantAccessQuery, Service as _},
+            tag::{CreateTagDefinitionRequest, Service as _, SetTagRequest},
+        },
+    },
+    server::CatalogServer,
+    service::{
+        CatalogNamespaceOps as _, CatalogTabularOps as _, State, TabularListFlags, TagScope,
+        TagValueKind, WarehouseId, authz::tests::HidingAuthorizer,
+        requested_objects::count_tag_statements,
+    },
+};
+use lakekeeper_integration_tests::{
+    SetupTestCatalog, create_generic_table, create_ns, create_table, create_view,
+    memory_io_profile, random_request_metadata,
+};
+use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
+use sqlx::PgPool;
+
+type Ctx = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
+type Server = ApiServer<PostgresBackend, HidingAuthorizer, SecretsState>;
+
+/// A warehouse with namespace `ns` and, in it, table `t`, view `v` and generic table `g`.
+struct Fixture {
+    ctx: Ctx,
+    authz: HidingAuthorizer,
+    warehouse_id: WarehouseId,
+    project_id: ProjectId,
+}
+
+impl Fixture {
+    async fn new(pool: PgPool) -> Self {
+        let authz = HidingAuthorizer::new();
+        let (ctx, warehouse) = SetupTestCatalog::builder()
+            .pool(pool)
+            .authorizer(authz.clone())
+            .storage_profile(memory_io_profile())
+            .build()
+            .setup()
+            .await;
+        let prefix = warehouse.warehouse_id.to_string();
+        create_ns(ctx.clone(), prefix.clone(), "ns".to_string()).await;
+        create_table(ctx.clone(), &prefix, "ns", "t", false)
+            .await
+            .unwrap();
+        create_view(ctx.clone(), &prefix, "ns", "v", None)
+            .await
+            .unwrap();
+        create_generic_table(ctx.clone(), prefix, "ns", "g")
+            .await
+            .unwrap();
+        Self {
+            ctx,
+            authz,
+            warehouse_id: warehouse.warehouse_id,
+            project_id: (*warehouse.project_id).clone(),
+        }
+    }
+
+    fn prefix(&self) -> Prefix {
+        Prefix(self.warehouse_id.to_string())
+    }
+
+    fn namespace_parameters(&self, namespace: &str) -> NamespaceParameters {
+        NamespaceParameters {
+            prefix: Some(self.prefix()),
+            namespace: ns(&[namespace]),
+        }
+    }
+
+    async fn load_table(&self, namespace: &str) -> (Result<(), u16>, usize) {
+        let (loaded, statements) = count_tag_statements(CatalogServer::load_table(
+            TableParameters {
+                prefix: Some(self.prefix()),
+                table: TableIdent::new(ns(&[namespace]), "t".to_string()),
+            },
+            LoadTableRequest::builder().build(),
+            self.ctx.clone(),
+            random_request_metadata(),
+        ))
+        .await;
+        (loaded.map(|_| ()).map_err(|e| e.error.code), statements)
+    }
+
+    async fn create_namespace(&self, path: &[&str]) -> usize {
+        let (created, statements) = count_tag_statements(CatalogServer::create_namespace(
+            Some(self.prefix()),
+            CreateNamespaceRequest {
+                namespace: ns(path),
+                properties: None,
+            },
+            self.ctx.clone(),
+            random_request_metadata(),
+        ))
+        .await;
+        created.unwrap();
+        statements
+    }
+
+    /// Tags namespace `namespace` with a tag named `name`, through the management API.
+    async fn tag_namespace(&self, namespace: &str, name: &str) {
+        let metadata = RequestMetadataTestBuilder::builder()
+            .project_id(Some(self.project_id.clone().into()))
+            .build();
+        Server::create_tag_definition(
+            CreateTagDefinitionRequest::builder()
+                .name(name.to_string())
+                .scope(vec![TagScope::Namespace])
+                .value_kind(TagValueKind::Marker)
+                .build(),
+            self.ctx.clone(),
+            metadata.clone(),
+        )
+        .await
+        .unwrap();
+        let namespace_id = PostgresBackend::get_namespace(
+            self.warehouse_id,
+            ns(&[namespace]),
+            self.ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .namespace_id();
+        Server::set_namespace_tag(
+            self.warehouse_id,
+            namespace_id,
+            name.to_string(),
+            SetTagRequest { value: None },
+            self.ctx.clone(),
+            metadata,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn ns(path: &[&str]) -> NamespaceIdent {
+    NamespaceIdent::from_vec(path.iter().map(ToString::to_string).collect()).unwrap()
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn a_decision_on_one_object_reads_its_tags_in_one_statement(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.authz.deny_when_tag("deny");
+
+    let (loaded, statements) = fixture.load_table("ns").await;
+    assert_eq!((loaded, statements), (Ok(()), 1), "load table");
+
+    let (loaded, statements) = count_tag_statements(CatalogServer::load_view(
+        ViewParameters {
+            prefix: Some(fixture.prefix()),
+            view: TableIdent::new(ns(&["ns"]), "v".to_string()),
+        },
+        LoadViewRequest::default(),
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    loaded.unwrap();
+    assert_eq!(statements, 1, "load view");
+
+    let (loaded, statements) = count_tag_statements(CatalogServer::load_generic_table(
+        GenericTableParameters {
+            prefix: Some(fixture.prefix()),
+            namespace: ns(&["ns"]),
+            table_name: "g".to_string(),
+        },
+        fixture.ctx.clone(),
+        DataAccessMode::default(),
+        random_request_metadata(),
+    ))
+    .await;
+    loaded.unwrap();
+    assert_eq!(statements, 1, "load generic table");
+
+    let (loaded, statements) = count_tag_statements(CatalogServer::load_namespace_metadata(
+        fixture.namespace_parameters("ns"),
+        GetNamespacePropertiesQuery { return_uuid: false },
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    loaded.unwrap();
+    assert_eq!(statements, 1, "load namespace");
+
+    assert_eq!(
+        fixture.create_namespace(&["ns", "child"]).await,
+        1,
+        "create a namespace in a namespace"
+    );
+    assert_eq!(
+        fixture.create_namespace(&["top"]).await,
+        1,
+        "create a namespace in the warehouse"
+    );
+}
+
+/// Register asks the warehouse before the namespace, and a rename decides the source before
+/// it reads the destination: two rounds, each with its own statement.
+#[lakekeeper_storage_postgres::db_test]
+async fn two_rounds_read_tags_in_two_statements(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    create_ns(
+        fixture.ctx.clone(),
+        fixture.warehouse_id.to_string(),
+        "other".to_string(),
+    )
+    .await;
+    fixture.authz.deny_when_tag("deny");
+
+    // The metadata file does not exist: the register fails after it was authorized.
+    let (registered, statements) = count_tag_statements(CatalogServer::register_table(
+        fixture.namespace_parameters("ns"),
+        RegisterTableRequest::builder()
+            .name("registered".to_string())
+            .metadata_location("memory://registered/metadata/0.metadata.json".to_string())
+            .build(),
+        DataAccessMode::default(),
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    registered.unwrap_err();
+    assert_eq!(statements, 2, "register");
+
+    let (renamed, statements) = count_tag_statements(CatalogServer::rename_table(
+        Some(fixture.prefix()),
+        RenameTableRequest {
+            source: TableIdent::new(ns(&["ns"]), "t".to_string()),
+            destination: TableIdent::new(ns(&["other"]), "t".to_string()),
+        },
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    renamed.unwrap();
+    assert_eq!(statements, 2, "rename to another namespace");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn an_authorizer_that_decides_on_no_tags_reads_none(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    assert_eq!(fixture.load_table("ns").await, (Ok(()), 0));
+}
+
+/// A tag on the namespace reaches the decision on the table in it: the authorizer refuses
+/// every check on an object below a namespace it tags, so the table is hidden.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_namespace_tag_reaches_the_table_decision(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    create_ns(
+        fixture.ctx.clone(),
+        fixture.warehouse_id.to_string(),
+        "untagged".to_string(),
+    )
+    .await;
+    create_table(
+        fixture.ctx.clone(),
+        fixture.warehouse_id.to_string(),
+        "untagged",
+        "t",
+        false,
+    )
+    .await
+    .unwrap();
+    fixture.tag_namespace("ns", "deny").await;
+    fixture.authz.deny_when_tag("deny");
+
+    assert_eq!(fixture.load_table("ns").await.0, Err(404));
+    assert_eq!(fixture.load_table("untagged").await.0, Ok(()));
+}
+
+/// Each grant target reads its tags with the warehouse and its namespaces, in one statement.
+#[lakekeeper_storage_postgres::db_test]
+async fn each_grant_target_reads_its_tags_in_one_statement(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.authz.deny_when_tag("deny");
+    let catalog = fixture.ctx.v1_state.catalog.clone();
+    let warehouse_id = fixture.warehouse_id;
+    let ident = |name: &str| TableIdent::new(ns(&["ns"]), name.to_string());
+    let flags = TabularListFlags::active();
+    let namespace_id = PostgresBackend::get_namespace(warehouse_id, ns(&["ns"]), catalog.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .namespace_id();
+    let table = PostgresBackend::get_table_info(warehouse_id, ident("t"), flags, catalog.clone());
+    let view = PostgresBackend::get_view_info(warehouse_id, ident("v"), flags, catalog.clone());
+    let generic_table =
+        PostgresBackend::get_generic_table_info(warehouse_id, ident("g"), flags, catalog);
+    let table_id = table.await.unwrap().unwrap().tabular_id;
+    let view_id = view.await.unwrap().unwrap().tabular_id;
+    let generic_table_id = generic_table.await.unwrap().unwrap().tabular_id;
+    let ctx = || fixture.ctx.clone();
+    let metadata = || {
+        RequestMetadataTestBuilder::builder()
+            .project_id(Some(fixture.project_id.clone().into()))
+            .build()
+    };
+    let query = GetGrantAccessQuery::default;
+
+    let (asked, statements) = count_tag_statements(Server::get_warehouse_grantable_privileges(
+        warehouse_id,
+        ctx(),
+        metadata(),
+        query(),
+    ))
+    .await;
+    asked.unwrap();
+    assert_eq!(statements, 1, "warehouse");
+    let (asked, statements) = count_tag_statements(Server::get_namespace_grantable_privileges(
+        warehouse_id,
+        namespace_id,
+        ctx(),
+        metadata(),
+        query(),
+    ))
+    .await;
+    asked.unwrap();
+    assert_eq!(statements, 1, "namespace");
+    let (asked, statements) = count_tag_statements(Server::get_table_grantable_privileges(
+        warehouse_id,
+        table_id,
+        ctx(),
+        metadata(),
+        query(),
+    ))
+    .await;
+    asked.unwrap();
+    assert_eq!(statements, 1, "table");
+    let (asked, statements) = count_tag_statements(Server::get_view_grantable_privileges(
+        warehouse_id,
+        view_id,
+        ctx(),
+        metadata(),
+        query(),
+    ))
+    .await;
+    asked.unwrap();
+    assert_eq!(statements, 1, "view");
+    let (asked, statements) = count_tag_statements(Server::get_generic_table_grantable_privileges(
+        warehouse_id,
+        generic_table_id,
+        ctx(),
+        metadata(),
+        query(),
+    ))
+    .await;
+    asked.unwrap();
+    assert_eq!(statements, 1, "generic table");
+}

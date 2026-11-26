@@ -8,7 +8,7 @@ use itertools::Itertools as _;
 
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope, MissingObject,
-    Resolved, load_warehouse, refresh_parents_to_versions_of,
+    Resolved, load_warehouse, read_decision_tags, refresh_parents_to_versions_of,
 };
 use crate::{
     CONFIG, WarehouseId,
@@ -17,8 +17,8 @@ use crate::{
     service::{
         ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps,
         GetTabularInfoError, NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceWithParent,
-        SecretStore, State, TableIdent, TabularIdentBorrowed, TabularListFlags,
-        UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo, authz::Authorizer,
+        SecretStore, State, TableIdent, TabularId, TabularIdentBorrowed, TabularListFlags,
+        TagTarget, UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo, authz::Authorizer,
         events::context::EntityType,
     },
 };
@@ -121,6 +121,36 @@ impl LoadChain {
             requested_target,
             tags: ArcTagsOfRequestedObjects::default(),
         }
+    }
+
+    /// The objects whose tags its decisions need: the warehouse, every namespace it holds,
+    /// each view and the target.
+    fn tag_targets(&self) -> Vec<TagTarget> {
+        let warehouse_id = self.warehouse.warehouse_id;
+        let tabular = |tabular_id| TagTarget::Tabular {
+            warehouse_id,
+            tabular_id,
+        };
+        let namespaces = self
+            .namespaces
+            .keys()
+            .map(|namespace_id| TagTarget::Namespace {
+                warehouse_id,
+                namespace_id: *namespace_id,
+            });
+        let views = self
+            .views
+            .iter()
+            .map(|(view, _)| tabular(TabularId::View(view.tabular_id)));
+        let target = match &self.end {
+            LoadChainEnd::Target { target, .. } => Some(tabular(target.tabular_id())),
+            LoadChainEnd::MissingView(_) | LoadChainEnd::MissingTarget(_) => None,
+        };
+        std::iter::once(TagTarget::Warehouse(warehouse_id))
+            .chain(namespaces)
+            .chain(views)
+            .chain(target)
+            .collect()
     }
 
     pub(in crate::service) fn into_parts(self) -> LoadChainParts {
@@ -252,7 +282,8 @@ pub async fn resolve_load_chain<A: Authorizer + Clone, C: CatalogStore, S: Secre
     };
     let chain =
         LoadChain::from_loaded(chain, parents, &tabulars).map_err(GetTabularInfoError::from)?;
-    Ok(chain.into())
+    let tags = read_decision_tags(state, None, chain.tag_targets()).await?;
+    Ok(LoadChain { tags, ..chain }.into())
 }
 
 #[cfg(test)]

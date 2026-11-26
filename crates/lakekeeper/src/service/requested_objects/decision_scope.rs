@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use super::{ArcTagsOfRequestedObjects, ObjectBatchDecisionScope, TagsOfRequestedObjects};
+use super::{ArcTagsOfRequestedObjects, ObjectBatchDecisionScope};
 use crate::{
     WarehouseId,
     service::{
@@ -61,7 +61,7 @@ impl WarehouseDecisionScope {
 
     /// The tags its round read.
     #[must_use]
-    pub fn tags(&self) -> &TagsOfRequestedObjects {
+    pub fn tags(&self) -> &ArcTagsOfRequestedObjects {
         &self.tags
     }
 
@@ -100,7 +100,6 @@ impl NamespaceDecisionScope {
     }
 
     /// The same scope, with the tags `tags` of its round.
-    #[cfg(test)]
     #[must_use]
     pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
         Self { tags, ..self }
@@ -139,7 +138,7 @@ impl NamespaceDecisionScope {
 
     /// The tags its round read.
     #[must_use]
-    pub fn tags(&self) -> &TagsOfRequestedObjects {
+    pub fn tags(&self) -> &ArcTagsOfRequestedObjects {
         &self.tags
     }
 
@@ -208,7 +207,6 @@ impl<T, I> TabularDecisionScope<T, I> {
     }
 
     /// The same scope, with the tags `tags` of its round.
-    #[cfg(test)]
     #[must_use]
     pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
         Self { tags, ..self }
@@ -257,7 +255,7 @@ impl<T, I> TabularDecisionScope<T, I> {
 
     /// The tags its round read.
     #[must_use]
-    pub fn tags(&self) -> &TagsOfRequestedObjects {
+    pub fn tags(&self) -> &ArcTagsOfRequestedObjects {
         &self.tags
     }
 
@@ -295,7 +293,7 @@ impl ListedWarehousesDecisionScope {
 
     /// The tags its round read.
     #[must_use]
-    pub fn tags(&self) -> &TagsOfRequestedObjects {
+    pub fn tags(&self) -> &ArcTagsOfRequestedObjects {
         &self.tags
     }
 

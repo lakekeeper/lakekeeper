@@ -10,8 +10,8 @@ use itertools::Itertools as _;
 
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing,
-    ObjectBatchDecisionScope, Resolved, TagsOfRequestedObjects, WarehouseDecisionScope,
-    resolve_tabular_batch_in_warehouse, resolve_warehouse_by_id,
+    ObjectBatchDecisionScope, Resolved, WarehouseDecisionScope, resolve_tabular_batch_in_warehouse,
+    resolve_warehouse_by_id,
 };
 use crate::{
     WarehouseId,
@@ -38,7 +38,7 @@ pub struct CheckedObjectsDecisionScope {
 impl CheckedObjectsDecisionScope {
     /// The tags the round read of the warehouse and its namespaces.
     #[must_use]
-    pub fn tags(&self) -> &TagsOfRequestedObjects {
+    pub fn tags(&self) -> &ArcTagsOfRequestedObjects {
         &self.tags
     }
 

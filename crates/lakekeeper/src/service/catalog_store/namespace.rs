@@ -185,6 +185,13 @@ pub struct NamespaceHierarchy {
 }
 
 impl NamespaceHierarchy {
+    /// The ids of the namespace and of each of its parents up to the root, nearest first.
+    pub fn namespace_ids(&self) -> impl Iterator<Item = NamespaceId> + '_ {
+        std::iter::once(&self.namespace)
+            .chain(&self.parents)
+            .map(NamespaceWithParent::namespace_id)
+    }
+
     /// Get the immediate parent namespace, if any.
     /// Returns None if this is a root namespace (directly in the warehouse).
     #[must_use]
