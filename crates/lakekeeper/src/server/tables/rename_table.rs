@@ -89,7 +89,7 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
     let authorizer = state.v1_state.authz;
 
     let (event_ctx, (warehouse, destination_namespace, source_table_info)) =
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
     let source_table_id = source_table_info.table_id();
     let source_namespace_id = source_table_info.namespace_id();

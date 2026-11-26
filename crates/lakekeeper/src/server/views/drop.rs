@@ -80,7 +80,7 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     )
     .await;
     let authorizer = state.v1_state.authz;
-    let (event_ctx, view_scope) = event_ctx.emit_authz(authz_context)?;
+    let (event_ctx, view_scope) = event_ctx.record_authorization_result(authz_context)?;
     if force && view_scope.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             &authorizer,

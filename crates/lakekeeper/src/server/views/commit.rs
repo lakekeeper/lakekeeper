@@ -131,7 +131,7 @@ pub async fn commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         rules.protected_properties,
         rules.engines,
     )
-    .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
+    .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
 
     let (event_ctx, warehouse, view_info, security_mode_switches) = authorize_commit(
         &state.v1_state,
@@ -201,7 +201,7 @@ async fn authorize_commit<A: Authorizer, C: CatalogStore, S: SecretStore>(
         Err(e) => Err(e),
     };
 
-    let (event_ctx, (view, switches)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (view, switches)) = event_ctx.record_authorization_result(authz_result)?;
     security_mode::authorize_security_mode_switches(
         &state.authz,
         SwitchRecords {
@@ -425,7 +425,7 @@ fn build_committed_metadata(
     previous_metadata: &ViewMetadata,
 ) -> Result<CommittedMetadata> {
     let committed = apply_owner_property_rules(ctx.request, previous_metadata, ctx.rules, |e| {
-        ctx.event_ctx.emit_late_authz_failure(e)
+        ctx.event_ctx.record_late_authorization_failure(e)
     })?;
     if let Some(protected_properties) = ctx.rules.protected_properties {
         let switches = security_mode::security_mode_switches(

@@ -265,7 +265,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let v1_state = state.v1_state.clone();
         let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (batch, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (batch, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
             warehouse: namespace.warehouse().clone(),
@@ -400,8 +401,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             ),
             resolve_namespace_by_name(&state.v1_state, CachePolicy::Use, warehouse_id, provided_ns)
         );
-        let warehouse =
-            warehouse.map_err(|e| event_ctx.emit_early_authz_failure(AuthZError::from(e)))?;
+        let warehouse = warehouse
+            .map_err(|e| event_ctx.record_early_authorization_failure(AuthZError::from(e)))?;
         // Before any storage read. `CreateTable` is checked after the read: its properties
         // and table id are only known from the metadata file.
         let warehouse = register_table::authorize_register_on_warehouse(
@@ -424,7 +425,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             Ok::<_, AuthZError>(namespace)
         }
         .await
-        .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
+        .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let storage_profile = &warehouse.storage_profile;
@@ -458,7 +459,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let authz_result = authorizer
             .require_namespace_action(event_ctx.request_metadata(), namespace.into(), action)
             .await;
-        let (event_ctx, namespace_scope) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(authz_result)?;
         let warehouse_scope = namespace_scope.to_warehouse_scope();
         let namespace = namespace_scope.namespace();
 
@@ -736,7 +737,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await;
 
         let (event_ctx, ((warehouse, _, tabular_info), storage_permissions)) =
-            event_ctx.emit_authz(authz_result)?;
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = event_ctx.resolve(ResolvedTable {
             warehouse,
@@ -903,7 +904,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
         let authorizer = state.v1_state.authz;
-        let (event_ctx, table_scope) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, table_scope) = event_ctx.record_authorization_result(authz_result)?;
         if force && table_scope.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
@@ -1057,7 +1058,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             event_ctx.action().clone(),
         )
         .await;
-        let _ = event_ctx.emit_authz(authz_result)?;
+        let _ = event_ctx.record_authorization_result(authz_result)?;
 
         Ok(())
     }
@@ -1265,7 +1266,7 @@ async fn authorize_register_overwrite<A: Authorizer, C: CatalogStore, S: SecretS
         Ok::<_, AuthZError>(previous_table)
     }
     .await;
-    let (event_ctx, previous_table) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, previous_table) = event_ctx.record_authorization_result(authz_result)?;
     if skips_window {
         authorize_soft_deletion_skip(
             &state.authz,
@@ -1488,7 +1489,7 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
         }
     );
     let idempotency_check = idempotency_check?;
-    let (event_ctx, authz_result) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, authz_result) = event_ctx.record_authorization_result(authz_result)?;
 
     // If the idempotency check determined this is a replay, return early.
     if idempotency_check.is_replay() {

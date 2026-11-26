@@ -226,7 +226,7 @@ async fn check_warehouse(
         )
         .await;
 
-    let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok((
         action.to_openfga().to_string(),
@@ -264,7 +264,7 @@ async fn check_project(
             &project_id_openfga,
         )
         .await;
-    let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
     Ok((action.to_openfga().to_string(), project_id_openfga))
 }
 
@@ -292,7 +292,7 @@ async fn check_server(
                 &openfga_server,
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
     }
 
     Ok((action.to_openfga().to_string(), openfga_server))
@@ -337,7 +337,7 @@ async fn check_namespace<C: CatalogStore, S: SecretStore>(
         action,
     )
     .await;
-    let (_, ns_openfga) = event_ctx.emit_authz(authz_result)?;
+    let (_, ns_openfga) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(ns_openfga)
 }
@@ -412,7 +412,7 @@ async fn check_table<C: CatalogStore, S: SecretStore>(
         action,
     )
     .await;
-    let (_, table_openfga) = event_ctx.emit_authz(authz_result)?;
+    let (_, table_openfga) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(table_openfga)
 }
@@ -488,7 +488,7 @@ async fn check_view<C: CatalogStore, S: SecretStore>(
         action,
     )
     .await;
-    let (_, view_openfga) = event_ctx.emit_authz(authz_result)?;
+    let (_, view_openfga) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(view_openfga)
 }
@@ -567,7 +567,7 @@ async fn check_generic_table<C: CatalogStore, S: SecretStore>(
         action,
     )
     .await;
-    let (_, gt_openfga) = event_ctx.emit_authz(authz_result)?;
+    let (_, gt_openfga) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(gt_openfga)
 }

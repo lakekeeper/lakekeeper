@@ -95,7 +95,7 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
                 RefusedIdentity::Sender(sender),
             )
         });
-    records.record(None).emit_authz(decision)?;
+    records.record(None).record_authorization_result(decision)?;
 
     let token_idp_id = request_metadata
         .authentication()
@@ -131,7 +131,9 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
             // An owner that names no valid user may not switch the mode.
             Err(e) => (None, Err(e.into())),
         };
-        records.record(for_principal).emit_authz(decision)?;
+        records
+            .record(for_principal)
+            .record_authorization_result(decision)?;
     }
     Ok(())
 }

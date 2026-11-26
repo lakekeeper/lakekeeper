@@ -521,7 +521,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // -------------------- Business Logic --------------------
         let role = apply_create_role::<A, C>(
@@ -557,7 +557,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let catalog_state = context.v1_state.catalog;
         let authz_result =
             authorize_list_roles::<A, C>(authorizer, catalog_state, &event_ctx, query).await;
-        let (_event_ctx, roles) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, roles) = event_ctx.record_authorization_result(authz_result)?;
         Ok(roles.into())
     }
 
@@ -586,7 +586,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .require_role_action(event_ctx.request_metadata(), role, CatalogRoleAction::Read)
             .await;
 
-        let (event_ctx, role) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(role);
 
         Ok((**event_ctx.resolved()).clone().into())
@@ -608,7 +608,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let catalog_state = context.v1_state.catalog;
         let authz_result =
             authorize_get_role_metadata::<A, C>(authorizer, catalog_state, &event_ctx).await;
-        let (event_ctx, role_metadata) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, role_metadata) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(role_metadata);
         Ok(event_ctx.resolved().clone())
     }
@@ -631,7 +631,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let catalog_state = context.v1_state.catalog;
         let authz_result =
             authorize_search_role::<A, C>(authorizer, catalog_state, &event_ctx, request).await;
-        let (_event_ctx, response) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, response) = event_ctx.record_authorization_result(authz_result)?;
         Ok(response.into())
     }
 
@@ -661,7 +661,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &project_id,
         )
         .await;
-        let (event_ctx, role) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
 
         // -------------------- Business Logic --------------------
         apply_delete_role::<A, C>(
@@ -709,7 +709,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authz_result =
             check_role_action::<A, C>(&authorizer, catalog_state.clone(), &event_ctx, &project_id)
                 .await;
-        let (event_ctx, role) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
 
         // -------------------- Business Logic --------------------
         let role = apply_update_role::<C>(catalog_state, &project_id, &role, request)
@@ -751,7 +751,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &request.provider_id,
         )
         .await;
-        let (event_ctx, role) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
 
         // -------------------- Business Logic --------------------
         let role = apply_update_role_source_system::<C>(catalog_state, &project_id, &role, request)

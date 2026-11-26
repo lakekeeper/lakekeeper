@@ -14,9 +14,9 @@
 //! 1. **Validate the request** — size, duplicates, and (for writes only) that the
 //!    privilege is in the authorizer's vocabulary. A bad request is a 400 and must
 //!    not be reported as an authorization failure.
-//! 2. **Authorize**, inside the single `Result` handed to `emit_authz`, so the audit
-//!    event records exactly what was checked.
-//! 3. **Write**, after `emit_authz` — folding the write into the authorization
+//! 2. **Authorize**, inside the single `Result` handed to `record_authorization_result`, so the
+//!    audit event records exactly what was checked.
+//! 3. **Write**, after `record_authorization_result` — folding the write into the authorization
 //!    result would mislabel a storage failure as a denial.
 //! 4. **Emit** one event per grant that actually changed.
 //!
@@ -1151,7 +1151,7 @@ fn to_specs(entries: &[GrantEntry], resource: &GrantResource) -> Vec<GrantSpec> 
 
 /// Persist the diff and emit one event per grant that actually changed.
 ///
-/// Runs after `emit_authz`: a storage failure here is a storage failure, not a
+/// Runs after `record_authorization_result`: a storage failure here is a storage failure, not a
 /// denial.
 async fn apply_and_emit<A: Authorizer, C: CatalogStore>(
     authorizer: &A,
@@ -1391,8 +1391,8 @@ async fn list_subtree_and_render<A: Authorizer, C: CatalogStore>(
 /// its `grant_revoked` record is the only remaining evidence that the access ever
 /// existed, and a summary cannot answer when a given principal lost a given privilege.
 ///
-/// Runs after `emit_authz` and after the transaction commits, like every other grant
-/// write: emitting before the commit would record removals a rollback then undid.
+/// Runs after `record_authorization_result` and after the transaction commits, like every other
+/// grant write: emitting before the commit would record removals a rollback then undid.
 async fn revoke_and_emit<C: CatalogStore>(
     catalog_state: C::State,
     events: &crate::service::events::EventDispatcher,
@@ -1847,7 +1847,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -1917,7 +1917,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
         require_bounded_subtree::<C>(warehouse_id, namespace_id, catalog_state.clone()).await?;
 
         list_subtree_and_render::<A, C>(&authorizer, catalog_state, root, &filter, pagination).await
@@ -1976,7 +1976,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         list_subtree_and_render::<A, C>(&authorizer, catalog_state, root, &filter, pagination).await
     }
@@ -2049,7 +2049,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(candidates)
         }
         .await;
-        let (event_ctx, candidates) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, candidates) = event_ctx.record_authorization_result(authz_result)?;
         if request.dry_run {
             return Ok(preview_response(&authorizer, candidates));
         }
@@ -2129,7 +2129,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(candidates)
         }
         .await;
-        let (event_ctx, candidates) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, candidates) = event_ctx.record_authorization_result(authz_result)?;
         if request.dry_run {
             return Ok(preview_response(&authorizer, candidates));
         }
@@ -2199,7 +2199,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .require_project_action(event_ctx.request_metadata(), &project_id, required)
             .await
             .map_err(AuthZError::from);
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         let filter = GrantFilter::ByPrincipal {
             principal,
@@ -2256,7 +2256,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 .map_err(AuthZError::from)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2301,7 +2301,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &grantee_roles,
         )
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         apply_and_emit::<A, C>(
             &authorizer,
@@ -2344,7 +2344,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .require_project_action(event_ctx.request_metadata(), &project_id, required)
             .await
             .map_err(AuthZError::from);
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2388,7 +2388,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &grantee_roles,
         )
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2450,7 +2450,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2518,7 +2518,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2603,7 +2603,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2654,7 +2654,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2717,7 +2717,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2787,7 +2787,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2850,7 +2850,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2918,7 +2918,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2981,7 +2981,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -3049,7 +3049,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3119,7 +3119,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3168,7 +3168,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3205,7 +3205,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3252,7 +3252,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3300,7 +3300,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3349,7 +3349,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3398,7 +3398,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3447,7 +3447,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3488,7 +3488,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })

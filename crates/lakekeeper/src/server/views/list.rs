@@ -74,7 +74,7 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
     let v1_state = state.v1_state.clone();
     let authorizer = state.v1_state.authz;
 
-    let (event_ctx, (batch, namespace)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (batch, namespace)) = event_ctx.record_authorization_result(authz_result)?;
 
     let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
         warehouse: namespace.warehouse().clone(),

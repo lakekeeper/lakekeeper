@@ -42,8 +42,8 @@ fn move_namespace_action(destination: &NamespaceIdent, force: bool) -> CatalogNa
 /// Authorize a namespace move: `Move` on the namespace, plus `CreateNamespace` **and**
 /// `AcceptMovedNamespace` on the destination parent.
 ///
-/// Both checks live in one function so a single `emit_authz` covers them — the destination
-/// decision is as much a part of the audit trail as the source one.
+/// Both checks live in one function so a single `record_authorization_result` covers them — the
+/// destination decision is as much a part of the audit trail as the source one.
 ///
 /// Deliberately does not accept the action as a parameter: it derives it from `destination`
 /// and `force` via [`move_namespace_action`], so a caller cannot authorize a move against
@@ -305,7 +305,8 @@ where
             Ok::<_, AuthZError>(namespace.into_parts())
         }
         .await;
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,
@@ -402,7 +403,8 @@ where
         );
 
         // Both decisions are produced before emitting, so a denial at *either* end is
-        // recorded by the single `emit_authz` below rather than escaping unaudited.
+        // recorded by the single `record_authorization_result` below rather than escaping
+        // unaudited.
         let authz_result = authorize_namespace_move(
             &state.v1_state,
             event_ctx.request_metadata(),
@@ -412,7 +414,8 @@ where
             force,
         )
         .await;
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- STORAGE LAYOUT -------------------
         // `canonical_ident`, not `namespace_ident`: the latter carries the casing of whichever
@@ -546,7 +549,8 @@ where
             Ok::<_, AuthZError>(namespace.into_parts())
         }
         .await;
-        let (_event_ctx, (_warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, (_warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         Ok(ProtectionResponse {
             protected: namespace.is_protected(),

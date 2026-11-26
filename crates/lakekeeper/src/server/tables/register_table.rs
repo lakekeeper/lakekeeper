@@ -69,13 +69,13 @@ where
         .await
         .map_err(|refusal| {
             let failure_reason = refusal.to_failure_reason();
-            let error = event_ctx.emit_early_authz_failure(refusal);
+            let error = event_ctx.record_early_authorization_failure(refusal);
             RecordedFailure {
                 failure_reason,
                 error,
             }
         });
-    let (_register_ctx, warehouse) = register_ctx.emit_authz(authz_result)?;
+    let (_register_ctx, warehouse) = register_ctx.record_authorization_result(authz_result)?;
     Ok(warehouse)
 }
 
@@ -207,5 +207,5 @@ pub(super) fn record_refused_load(
         table_ident.clone(),
         CatalogTableAction::GetMetadata,
     )
-    .emit_early_authz_failure(refusal)
+    .record_early_authorization_failure(refusal)
 }

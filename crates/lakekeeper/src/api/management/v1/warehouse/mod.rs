@@ -598,7 +598,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await;
 
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
         let request_metadata = event_ctx.request_metadata();
         let project_id = event_ctx.user_provided_entity();
 
@@ -611,7 +611,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             && !request_metadata.bypasses_control_plane_authz(None)
         {
             return Err(event_ctx
-                .emit_late_authz_failure(WarehouseSpecLocked::new(managed_by))
+                .record_late_authorization_failure(WarehouseSpecLocked::new(managed_by))
                 .into());
         }
 
@@ -799,7 +799,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 event_ctx.action().clone(),
             )
             .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
         let request_metadata = event_ctx.request_metadata();
         let project_id = event_ctx.user_provided_entity();
 
@@ -1072,7 +1072,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
 
         // The mutations refuse an externally managed warehouse before applying
         // anything; report that as a check rather than a rejection, so a locked
@@ -1142,7 +1142,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 event_ctx.action().clone(),
             )
             .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let warehouses = C::list_warehouses(
@@ -1222,7 +1222,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (_event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let credential_type = resolve_credential_type(&warehouse, &context.v1_state.secrets).await;
         Ok(GetWarehouseResponse::from_resolved(
             (*warehouse).clone(),
@@ -1264,7 +1264,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, _warehouse) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         C::get_warehouse_stats(
@@ -1309,7 +1309,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(warehouse)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(warehouse)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
@@ -1420,7 +1420,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
@@ -1474,7 +1474,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             event_ctx.request_metadata(),
             InstanceAdminAction::SetWarehouseManagedBy,
         );
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
@@ -1526,7 +1526,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
@@ -1592,7 +1592,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
@@ -1665,7 +1665,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
@@ -1730,7 +1730,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, _) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, _) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
@@ -1786,7 +1786,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, _) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, _) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
@@ -1843,7 +1843,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // ------------------- Business Logic -------------------
@@ -1956,7 +1956,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // ------------------- Business Logic -------------------
@@ -2074,7 +2074,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             event_ctx.request_metadata(),
         )
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // ------------------- Business Logic -------------------
@@ -2142,7 +2142,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             warehouse_id,
         )
         .await;
-        let (event_ctx, authz_response) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, authz_response) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(());
         let warehouse = authz_response.warehouse;
         let can_list_everything = authz_response.can_list_everything;
@@ -2157,10 +2157,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 namespace_id,
             )
             .await
-            .map_err(|e| event_ctx.emit_late_authz_failure(AuthZError::from(e)))?;
+            .map_err(|e| event_ctx.record_late_authorization_failure(AuthZError::from(e)))?;
             may_list_everything_in(authorizer, event_ctx.request_metadata(), namespace)
                 .await
-                .map_err(|e| event_ctx.emit_late_authz_failure(e))?
+                .map_err(|e| event_ctx.record_late_authorization_failure(e))?
                 .map_err(authz_to_error_no_audit)?
         } else {
             can_list_everything
@@ -2321,7 +2321,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
         let project_id = warehouse.project_id.clone();
 
@@ -2377,7 +2377,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let _ = event_ctx.emit_authz(authz_result)?;
+        let _ = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let filter = TaskQueueConfigFilter::WarehouseId { warehouse_id };
@@ -2470,7 +2470,7 @@ where
 {
     match err {
         EnsureWarehouseSpecMutableError::WarehouseSpecLocked(locked) => {
-            event_ctx.emit_late_authz_failure(locked)
+            event_ctx.record_late_authorization_failure(locked)
         }
         other => other.into(),
     }

@@ -83,7 +83,7 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
         event_ctx.action().clone(),
     )
     .await;
-    let (event_ctx, (warehouse, info)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (warehouse, info)) = event_ctx.record_authorization_result(authz_result)?;
     if force && warehouse.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             authorizer,

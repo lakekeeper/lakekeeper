@@ -153,7 +153,7 @@ impl<RW: ResolutionState, RN: ResolutionState, Z: AuthzState>
 impl<RW: ResolutionState, RN: ResolutionState>
     NamespaceOrWarehouseAPIContext<RW, RN, AuthzUnchecked>
 {
-    pub fn emit_authz<T, E>(
+    pub fn record_authorization_result<T, E>(
         self,
         result: Result<T, E>,
     ) -> Result<(NamespaceOrWarehouseAPIContext<RW, RN, AuthzChecked>, T), ErrorModel>
@@ -162,11 +162,11 @@ impl<RW: ResolutionState, RN: ResolutionState>
     {
         match self {
             NamespaceOrWarehouseAPIContext::Warehouse(ctx) => {
-                let (ctx, val) = ctx.emit_authz(result)?;
+                let (ctx, val) = ctx.record_authorization_result(result)?;
                 Ok((NamespaceOrWarehouseAPIContext::Warehouse(ctx), val))
             }
             NamespaceOrWarehouseAPIContext::Namespace(ctx) => {
-                let (ctx, val) = ctx.emit_authz(result)?;
+                let (ctx, val) = ctx.record_authorization_result(result)?;
                 Ok((NamespaceOrWarehouseAPIContext::Namespace(ctx), val))
             }
         }

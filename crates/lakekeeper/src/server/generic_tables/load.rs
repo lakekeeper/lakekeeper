@@ -70,7 +70,8 @@ pub(super) async fn load_generic_table<C: CatalogStore, A: Authorizer + Clone, S
             .await
     }
     .await;
-    let (event_ctx, (generic_table, storage_permissions)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (generic_table, storage_permissions)) =
+        event_ctx.record_authorization_result(authz_result)?;
     let (warehouse, _, gt_tabular) = generic_table.into_parts();
 
     // Load by the authz-resolved id, not by (namespace_id, name). Closes the

@@ -70,7 +70,7 @@ pub async fn load_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
             .await
     }
     .await;
-    let (event_ctx, view_scope) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, view_scope) = event_ctx.record_authorization_result(authz_result)?;
     let view_id = TabularId::View(view_scope.tabular().view_id());
     let labels = build_labels_from_tags(view_scope.tags(), view_scope.namespace(), view_id)
         .map_err(ErrorModel::from)?;

@@ -62,7 +62,7 @@ where
                 warehouse,
                 authz_list_all,
             },
-        ) = event_ctx.emit_authz(authz_result)?;
+        ) = event_ctx.record_authorization_result(authz_result)?;
 
         // -------------------- Business Logic & Tabular level AuthZ filters --------------------
         let all_matches = if let Ok(location) = Location::from_str(&request.search)

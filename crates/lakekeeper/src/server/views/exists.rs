@@ -38,7 +38,7 @@ pub async fn view_exists<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         event_ctx.action().clone(),
     )
     .await;
-    event_ctx.emit_authz(authz_result)?;
+    event_ctx.record_authorization_result(authz_result)?;
 
     Ok(())
 }

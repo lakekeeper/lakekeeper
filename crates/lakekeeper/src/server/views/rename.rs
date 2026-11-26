@@ -86,7 +86,7 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     .await;
     let authorizer = state.v1_state.authz;
     let (event_ctx, (warehouse, destination_namespace, source_view_info)) =
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
     let source_id = source_view_info.view_id();
     let source_namespace_id = source_view_info.namespace_id();

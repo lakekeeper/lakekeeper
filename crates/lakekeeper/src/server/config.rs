@@ -108,9 +108,9 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
             &authz_result,
             Err(AuthZError::RequireWarehouseActionError(e)) if e.is_warehouse_hidden()
         );
-        let (_event_ctx, warehouse) = match event_ctx.emit_authz(authz_result) {
+        let (_event_ctx, warehouse) = match event_ctx.record_authorization_result(authz_result) {
             Ok(checked) => checked,
-            // emit_authz has already written the full-detail audit event.
+            // record_authorization_result has already written the full-detail audit event.
             Err(masked) => {
                 return Err(if warehouse_hidden {
                     not_found()

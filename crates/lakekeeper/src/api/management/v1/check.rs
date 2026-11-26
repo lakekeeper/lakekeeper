@@ -920,7 +920,7 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
     // succeeded and checked nothing.
     event_ctx.set_authorizations(authorizations);
 
-    let (_event_ctx, results) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, results) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(CatalogActionsBatchCheckResponse { results })
 }

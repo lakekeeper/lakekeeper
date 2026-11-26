@@ -60,7 +60,7 @@ where
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, _view) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, _view) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
@@ -114,7 +114,7 @@ where
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, view) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, view) = event_ctx.record_authorization_result(authz_result)?;
         let (_, _, view) = view.into_parts();
 
         Ok(ProtectionResponse {

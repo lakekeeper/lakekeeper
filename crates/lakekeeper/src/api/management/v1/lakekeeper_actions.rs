@@ -171,7 +171,7 @@ pub(super) async fn get_allowed_tag_actions<A: Authorizer, C: CatalogStore, S: S
         context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions)
 }
@@ -287,7 +287,7 @@ pub(super) async fn get_allowed_server_actions<C: CatalogStore, A: Authorizer, S
             .into_allowed())
     }
     .await;
-    let (_event_ctx, results) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, results) = event_ctx.record_authorization_result(authz_result)?;
 
     let allowed_actions = results
         .iter()
@@ -329,7 +329,7 @@ pub(super) async fn get_allowed_user_actions<C: CatalogStore, A: Authorizer, S: 
     )
     .await;
 
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(allowed_actions)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(allowed_actions)?;
 
     Ok(allowed_actions)
 }
@@ -407,7 +407,7 @@ pub(super) async fn get_allowed_role_actions<A: Authorizer, C: CatalogStore, S: 
         context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
@@ -500,7 +500,7 @@ pub(super) async fn get_allowed_project_actions<C: CatalogStore, A: Authorizer, 
         state.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
@@ -589,7 +589,7 @@ pub(super) async fn get_allowed_warehouse_actions<
         object,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
@@ -641,7 +641,7 @@ pub(super) async fn get_allowed_namespace_actions<
         provided_namespace_id,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
@@ -685,7 +685,7 @@ pub(super) async fn get_allowed_table_actions<A: Authorizer, C: CatalogStore, S:
         table_id,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
@@ -735,7 +735,7 @@ pub(super) async fn get_allowed_view_actions<A: Authorizer, C: CatalogStore, S: 
         view_id,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
@@ -789,7 +789,7 @@ pub(super) async fn get_allowed_generic_table_actions<
         generic_table_id,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions)
 }

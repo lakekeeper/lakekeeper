@@ -130,7 +130,8 @@ pub(crate) async fn load_table_with_flags<
             .await
     }
     .await;
-    let (event_ctx, (table_scope, storage_permissions)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (table_scope, storage_permissions)) =
+        event_ctx.record_authorization_result(authz_result)?;
     // Read with the decision, so the 304 check below covers them: a tag change on the table, a
     // column or an ancestor changes the body while the metadata stays.
     let labels = match target_tags {

@@ -79,7 +79,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         owner_property::protected_properties(state.v1_state.authentication),
         request_metadata.engines(),
     )
-    .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
+    .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
 
     // ------------------- AUTHZ -------------------
     let authorizer = &state.v1_state.authz;
@@ -94,7 +94,8 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     }
     .await;
 
-    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (warehouse, ns_hierarchy)) =
+        event_ctx.record_authorization_result(authz_result)?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),

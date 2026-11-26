@@ -47,7 +47,7 @@ where
             event_ctx.action().clone(),
         )
         .await;
-        let (_event_ctx, _info) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, _info) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
@@ -88,7 +88,7 @@ where
             event_ctx.action().clone(),
         )
         .await;
-        let (_event_ctx, info) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, info) = event_ctx.record_authorization_result(authz_result)?;
 
         Ok(ProtectionResponse {
             protected: info.protected,

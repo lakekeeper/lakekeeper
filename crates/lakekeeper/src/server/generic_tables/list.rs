@@ -49,7 +49,7 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
         CatalogNamespaceAction::ListGenericTables,
     );
 
-    let (event_ctx, namespace_scope) = event_ctx.emit_authz(
+    let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
         async {
             let namespace = resolve_namespace_by_name(
                 &state.v1_state,

@@ -81,7 +81,7 @@ pub(super) async fn load_generic_table_credentials<
     .await;
 
     let (event_ctx, ((warehouse, ns_hierarchy, gt_info), storage_permissions)) =
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
     let _event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),

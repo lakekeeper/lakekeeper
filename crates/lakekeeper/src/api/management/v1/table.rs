@@ -60,7 +60,7 @@ where
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, _table) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, _table) = event_ctx.record_authorization_result(authz_result)?;
         // ------------------- BUSINESS LOGIC -------------------
         let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
         let status = C::set_tabular_protected(
@@ -113,7 +113,7 @@ where
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, table) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, table) = event_ctx.record_authorization_result(authz_result)?;
         let (_, _, table) = table.into_parts();
 
         Ok(ProtectionResponse {

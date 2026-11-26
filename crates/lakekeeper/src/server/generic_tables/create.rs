@@ -237,7 +237,7 @@ async fn authorize_location_with_files<C: CatalogStore, A: Authorizer, S: Secret
         warehouse_scope,
     )
     .await;
-    let Err(refusal) = event_ctx.emit_authz(authz_result) else {
+    let Err(refusal) = event_ctx.record_authorization_result(authz_result) else {
         return Ok(());
     };
     // The insert refuses a name in use with 409 whatever the decision, so a re-create gets that.
@@ -296,7 +296,7 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
         action.clone(),
     );
 
-    let (event_ctx, namespace_scope) = event_ctx.emit_authz(
+    let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
         async {
             let namespace = resolve_namespace_by_name(
                 &state.v1_state,

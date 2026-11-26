@@ -132,7 +132,7 @@ pub(crate) async fn authorize_soft_deletion_skip<A: Authorizer>(
     );
     let result =
         require_soft_deletion_skip(authorizer, event_ctx.request_metadata(), warehouse).await;
-    event_ctx.emit_authz(result)?;
+    event_ctx.record_authorization_result(result)?;
     Ok(())
 }
 

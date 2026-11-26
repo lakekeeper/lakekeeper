@@ -293,7 +293,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     event_ctx.action().clone(),
                 )
                 .await;
-                let (_event_ctx, gt_info) = event_ctx.emit_authz(authz_result)?;
+                let (_event_ctx, gt_info) = event_ctx.record_authorization_result(authz_result)?;
                 (gt_info.location, gt_info.tabular_id.to_string())
             }
             ResolvedSignable::Iceberg(table_info) => {
@@ -317,7 +317,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     event_ctx.action().clone(),
                 )
                 .await;
-                let (_event_ctx, table_info) = event_ctx.emit_authz(authz_result)?;
+                let (_event_ctx, table_info) =
+                    event_ctx.record_authorization_result(authz_result)?;
                 (table_info.location, table_info.tabular_id.to_string())
             }
         };

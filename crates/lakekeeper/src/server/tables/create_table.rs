@@ -246,7 +246,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         action.clone(),
     );
 
-    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.emit_authz(
+    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.record_authorization_result(
         async {
             let namespace = resolve_namespace_by_name(
                 &state.v1_state,

@@ -100,7 +100,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let v1_state = state.v1_state.clone();
         let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (can_list_everything, warehouse)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (can_list_everything, warehouse)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let (idents, ids, next_page_token) = server::fetch_until_full_page::<_, _, _, C>(
@@ -308,7 +309,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
 
-        let (event_ctx, (warehouse, parent_namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, parent_namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = match (&parent_namespace, event_ctx) {
             (Some(parent_namespace), NamespaceOrWarehouseAPIContext::Namespace(ctx)) => NamespaceOrWarehouseAPIContext::Namespace(ctx
@@ -452,7 +454,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
         .await;
 
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
@@ -513,7 +516,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
         .await;
 
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         Ok(())
     }
@@ -593,7 +596,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             Ok::<_, AuthZError>(namespace)
         }
         .await;
-        let (event_ctx, namespace) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, namespace) = event_ctx.record_authorization_result(authz_result)?;
         let authorizer = state.v1_state.authz;
         // Namespaces have no soft-deleted state, so a recursive delete hard-deletes every
         // tabular below, dropped ones included.
@@ -750,7 +753,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
         .await;
 
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,

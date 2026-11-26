@@ -292,7 +292,7 @@ async fn authorize_bootstrap<A: Authorizer>(
         .can_bootstrap(event_ctx.request_metadata())
         .await
         .map_err(BootstrapRefused);
-    event_ctx.emit_authz(authz_result)?;
+    event_ctx.record_authorization_result(authz_result)?;
     Ok(())
 }
 
@@ -531,7 +531,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             state.v1_state.authz.server_id(),
         );
         let authz_result = InstanceAdminAuthorizer::require(event_ctx.request_metadata(), action);
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mode = MAINTENANCE.set(request.mode).map_err(ErrorModel::from)?;
