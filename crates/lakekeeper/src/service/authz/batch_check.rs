@@ -9,11 +9,12 @@ use itertools::Itertools as _;
 use super::{
     AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
     AuthZCannotUseWarehouseId, AuthZError, AuthorizationCountMismatch, AuthorizationDecision,
-    Authorizer, AuthzNamespaceOps as _, AuthzWarehouseOps as _, CatalogGenericTableAction,
-    CatalogNamespaceAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
-    UserOrRole,
+    Authorizer, CatalogGenericTableAction, CatalogNamespaceAction, CatalogTableAction,
+    CatalogViewAction, CatalogWarehouseAction, UserOrRole,
     access_check::ActingPrincipal,
+    namespace::are_allowed_actions_on_namespaces,
     tabular::{GenericTableKind, TableKind, TabularKind, ViewKind, are_allowed_tabular_actions},
+    warehouse::are_allowed_actions_on_warehouses,
 };
 use crate::{
     api::RequestMetadata,
@@ -332,10 +333,10 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                 .into_iter()
                 .map(|(index, action)| (index, (&**objects.warehouse(), action)))
                 .unzip();
-            let decisions = authorizer
-                .are_allowed_warehouse_actions_vec(metadata, for_user, &actions)
-                .await?
-                .into_inner();
+            let decisions =
+                are_allowed_actions_on_warehouses(authorizer, metadata, for_user, &actions)
+                    .await?
+                    .into_inner();
             with_positions(indices, decisions, "warehouse")
         };
         let namespaces = async {
@@ -347,16 +348,16 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                 .into_iter()
                 .map(|(index, namespace, action)| (index, (namespace, action)))
                 .unzip();
-            let decisions = authorizer
-                .are_allowed_namespace_actions_vec(
-                    metadata,
-                    for_user,
-                    objects.warehouse(),
-                    objects.namespaces(),
-                    &actions,
-                )
-                .await?
-                .into_inner();
+            let decisions = are_allowed_actions_on_namespaces(
+                authorizer,
+                metadata,
+                for_user,
+                objects.warehouse(),
+                objects.namespaces(),
+                &actions,
+            )
+            .await?
+            .into_inner();
             with_positions(indices, decisions, "namespace")
         };
         let tabulars = async {

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use iceberg_ext::catalog::rest::ErrorModel;
 
 use crate::{
@@ -8,18 +6,15 @@ use crate::{
     service::{
         AuthZGenericTableInfo, CatalogBackendError, GenericTableIdentOrId, GenericTabularInfo,
         GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier,
-        NamespaceHierarchy, NamespaceId, NamespaceWithParent, ResolvedWarehouse,
         SerializationError, TabularNotFound, UnexpectedTabularInResponse,
         authz::{
-            ActionOnGenericTable, AuthZError, AuthorizationBackendUnavailable,
-            AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
-            Authorizer, AuthzBadRequest, BackendUnavailableOrCountMismatch,
-            CannotInspectPermissions, CatalogGenericTableAction, IsAllowedActionError, MustUse,
-            UserOrRole,
-            access_check::ActingPrincipal,
+            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AuthorizationInternalError, Authorizer, AuthzBadRequest,
+            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogGenericTableAction,
+            IsAllowedActionError, MustUse, UserOrRole,
             load_chain::decide_load_chain,
             tabular::{
-                GenericTableKind, are_allowed_actions_in_batch, are_allowed_tabular_actions,
+                GenericTableKind, are_allowed_actions_in_batch, are_allowed_actions_on_scope_arr,
                 require_actions_on_tabular,
             },
         },
@@ -317,72 +312,27 @@ pub trait AuthZGenericTableOps: Authorizer {
         .await
     }
 
-    async fn is_allowed_generic_table_action(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        warehouse: &ResolvedWarehouse,
-        namespace: &NamespaceHierarchy,
-        info: &impl AuthZGenericTableInfo,
-        action: impl Into<Self::GenericTableAction> + Send,
-    ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let action = ActionOnGenericTable {
-            info,
-            action: action.into(),
-            user: for_user,
-            is_delegated_execution: false,
-        };
-        let decisions = self
-            .are_allowed_generic_table_actions_vec(
-                metadata,
-                warehouse,
-                &namespace.parents_by_id(),
-                &[(&namespace.namespace, action)],
-            )
-            .await?
-            .into_allowed();
-        let [decision] = decisions[..] else {
-            unreachable!("a batch of one action has one decision");
-        };
-        Ok(decision.into())
-    }
-
-    async fn are_allowed_generic_table_actions_vec<
-        A: GenericTableAction + Into<Self::GenericTableAction> + Send + Clone + Sync,
+    /// Decides each of `actions` on the generic table for `for_user`, or for the caller if
+    /// `None`, and requires none of them.
+    async fn are_allowed_generic_table_actions_arr<
+        const N: usize,
+        A: Into<Self::GenericTableAction> + Send,
     >(
         &self,
         metadata: &RequestMetadata,
-        warehouse: &ResolvedWarehouse,
-        parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        actions: &[(
-            &NamespaceWithParent,
-            ActionOnGenericTable<'_, '_, impl AuthZGenericTableInfo, A>,
-        )],
-    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions = actions
-            .iter()
-            .map(|(namespace, action)| {
-                let principal = ActingPrincipal {
-                    user: action.user.cloned(),
-                    is_delegated_execution: action.is_delegated_execution,
-                };
-                (
-                    *namespace,
-                    action.info,
-                    action.action.clone().into(),
-                    principal,
-                )
-            })
-            .collect();
-        are_allowed_tabular_actions::<GenericTableKind, Self, _>(
+        for_user: Option<&UserOrRole>,
+        generic_table: &GenericTableDecisionScope,
+        actions: [A; N],
+    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
+        let actions = actions.map(Into::into);
+        are_allowed_actions_on_scope_arr::<GenericTableKind, Self, GenericTabularInfo, _, N>(
             self,
             metadata,
-            warehouse,
-            parent_namespaces,
+            generic_table,
+            for_user,
             actions,
         )
         .await
-        .map(MustUse::from)
     }
 }
 

@@ -308,14 +308,10 @@ pub trait AuthzWarehouseOps: Authorizer {
             warehouse.open_or(|missing| AuthZCannotUseWarehouseId::new_missing(&missing))?;
         let actions: Vec<Self::WarehouseAction> = actions.iter().cloned().map(Into::into).collect();
         let asked = require_asks(&CAN_SEE_PERMISSION.into(), &actions);
-        let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = asked
-            .iter()
-            .map(|action| (scope.warehouse().as_ref(), action.clone()))
-            .collect();
         let allowed = self
-            .are_allowed_warehouse_actions_vec(metadata, None, &checks)
+            .are_allowed_warehouse_actions_vec(metadata, None, &scope, &asked)
             .await?
-            .into_allowed();
+            .into_inner();
         let warehouse_id = scope.warehouse().warehouse_id;
         match conclude_require(
             asked.into_iter().zip(allowed),
@@ -371,25 +367,8 @@ pub trait AuthzWarehouseOps: Authorizer {
             })
     }
 
-    async fn is_allowed_warehouse_action(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        warehouse: &ResolvedWarehouse,
-        action: impl Into<Self::WarehouseAction> + Clone + Send + Sync,
-    ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let decisions = self
-            .are_allowed_warehouse_actions_vec(metadata, for_user, &[(warehouse, action)])
-            .await?
-            .into_allowed();
-        let [decision] = decisions[..] else {
-            unreachable!("a batch of one action has one decision");
-        };
-        Ok(decision.into())
-    }
-
     /// Decides each of `actions` on the warehouse for `for_user`, or for the caller if
-    /// `None`.
+    /// `None`, and requires none of them.
     async fn are_allowed_warehouse_actions_arr<
         const N: usize,
         A: Into<Self::WarehouseAction> + Send,
@@ -400,19 +379,38 @@ pub trait AuthzWarehouseOps: Authorizer {
         warehouse: &WarehouseDecisionScope,
         actions: [A; N],
     ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
-        let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = actions
-            .into_iter()
-            .map(|action| (warehouse.warehouse().as_ref(), action.into()))
-            .collect();
+        let actions = actions.map(Into::into);
         let result = self
-            .are_allowed_warehouse_actions_vec(metadata, for_user, &checks)
+            .are_allowed_warehouse_actions_vec(metadata, for_user, warehouse, &actions)
             .await?
-            .into_allowed();
+            .into_inner();
         let n_returned = result.len();
         let arr: [bool; N] = result
             .try_into()
             .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "warehouse"))?;
         Ok(MustUse::from(arr))
+    }
+
+    /// Decides each of `actions` on the warehouse for `for_user`, or for the caller if
+    /// `None`, in order, and requires none of them. For a number of actions known only at
+    /// run time; [`Self::are_allowed_warehouse_actions_arr`] answers a fixed number.
+    async fn are_allowed_warehouse_actions_vec<
+        A: Into<Self::WarehouseAction> + Clone + Send + Sync,
+    >(
+        &self,
+        metadata: &RequestMetadata,
+        for_user: Option<&UserOrRole>,
+        warehouse: &WarehouseDecisionScope,
+        actions: &[A],
+    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+        let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = actions
+            .iter()
+            .map(|action| (warehouse.warehouse().as_ref(), action.clone().into()))
+            .collect();
+        let allowed = are_allowed_actions_on_warehouses(self, metadata, for_user, &checks)
+            .await?
+            .into_allowed();
+        Ok(MustUse::from(allowed))
     }
 
     /// Decides `action` on each warehouse a listing returned, in the listing's order, for
@@ -430,54 +428,57 @@ pub trait AuthzWarehouseOps: Authorizer {
             .iter()
             .map(|warehouse| (warehouse.as_ref(), action.clone()))
             .collect();
-        let allowed = self
-            .are_allowed_warehouse_actions_vec(metadata, for_user, &checks)
+        let allowed = are_allowed_actions_on_warehouses(self, metadata, for_user, &checks)
             .await?
             .into_allowed();
         Ok(MustUse::from(allowed))
     }
+}
 
-    async fn are_allowed_warehouse_actions_vec<
-        A: Into<Self::WarehouseAction> + Clone + Send + Sync,
-    >(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        warehouses_with_actions: &[(&ResolvedWarehouse, A)],
-    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<((&ResolvedWarehouse, Self::WarehouseAction), _)> =
-            warehouses_with_actions
-                .iter()
-                .map(|(warehouse, action)| {
-                    (
-                        (*warehouse, action.clone().into()),
-                        AccessCheckFacts::CONTROL_PLANE,
-                    )
-                })
-                .collect();
-        are_allowed_actions(
-            metadata,
-            None,
-            ActingPrincipal::for_user(for_user),
-            "warehouse",
-            actions,
-            |undecided, principal| {
-                Box::pin(async move {
-                    self.are_allowed_warehouse_actions_impl(
+impl<T> AuthzWarehouseOps for T where T: Authorizer {}
+
+/// The authorizer's decision on each action of `warehouses_with_actions`, for `for_user`, or
+/// for the caller if `None`, in order. Handlers decide on decision scopes, through the methods
+/// of [`AuthzWarehouseOps`].
+pub(super) async fn are_allowed_actions_on_warehouses<
+    Z: Authorizer,
+    A: Into<Z::WarehouseAction> + Clone + Send + Sync,
+>(
+    authorizer: &Z,
+    metadata: &RequestMetadata,
+    for_user: Option<&UserOrRole>,
+    warehouses_with_actions: &[(&ResolvedWarehouse, A)],
+) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
+    let actions: Vec<((&ResolvedWarehouse, Z::WarehouseAction), _)> = warehouses_with_actions
+        .iter()
+        .map(|(warehouse, action)| {
+            (
+                (*warehouse, action.clone().into()),
+                AccessCheckFacts::CONTROL_PLANE,
+            )
+        })
+        .collect();
+    are_allowed_actions(
+        metadata,
+        None,
+        ActingPrincipal::for_user(for_user),
+        "warehouse",
+        actions,
+        |undecided, principal| {
+            Box::pin(async move {
+                authorizer
+                    .are_allowed_warehouse_actions_impl(
                         metadata,
                         principal.user.as_ref(),
                         &undecided,
                     )
                     .await
-                })
-            },
-        )
-        .await
-        .map(MustUse::from)
-    }
+            })
+        },
+    )
+    .await
+    .map(MustUse::from)
 }
-
-impl<T> AuthzWarehouseOps for T where T: Authorizer {}
 
 /// Requires `ModifySoftDeletion` on `warehouse`, for a call that skips its soft-deletion
 /// window: only who may configure the window may skip it.
@@ -628,24 +629,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_is_allowed_decides_for_the_principal_asked_about() {
-        let warehouse = ResolvedWarehouse::new_with_id(WarehouseId::new_random());
+    async fn test_a_decision_is_for_the_principal_asked_about() {
+        let warehouse_id = WarehouseId::new_random();
+        let warehouse =
+            WarehouseDecisionScope::new(Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)));
         let other = UserOrRole::User(UserId::new_unchecked("test", "other"));
         let authz = HidingAuthorizer::new();
-        authz.hide_for_user(&other, &format!("warehouse:{}", warehouse.warehouse_id));
+        authz.hide_for_user(&other, &format!("warehouse:{warehouse_id}"));
 
         let mut allowed = Vec::new();
         for for_user in [None, Some(&other)] {
-            let decision = authz
-                .is_allowed_warehouse_action(
+            let [decision] = authz
+                .are_allowed_warehouse_actions_arr(
                     &caller(),
                     for_user,
                     &warehouse,
-                    CatalogWarehouseAction::GetMetadata,
+                    [CatalogWarehouseAction::GetMetadata],
                 )
                 .await
-                .unwrap();
-            allowed.push(decision.into_inner());
+                .unwrap()
+                .into_inner();
+            allowed.push(decision);
         }
 
         assert_eq!(allowed, [true, false]);

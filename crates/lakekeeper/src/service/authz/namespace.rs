@@ -8,8 +8,8 @@ use crate::{
     api::RequestMetadata,
     service::{
         AuthZNamespaceInfo, CatalogBackendError, CatalogGetNamespaceError,
-        InvalidNamespaceIdentifier, NamespaceHierarchy, NamespaceId, NamespaceIdentOrId,
-        NamespaceNotFound, NamespaceWithParent, ResolvedWarehouse, SerializationError,
+        InvalidNamespaceIdentifier, NamespaceId, NamespaceIdentOrId, NamespaceNotFound,
+        NamespaceWithParent, ResolvedWarehouse, SerializationError,
         authz::{
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
@@ -323,22 +323,6 @@ delegate_authorization_failure_source!(RequireNamespaceActionError => {
 
 #[async_trait::async_trait]
 pub trait AuthzNamespaceOps: Authorizer {
-    fn require_namespace_presence(
-        &self,
-        warehouse_id: WarehouseId,
-        user_provided_namespace: impl Into<NamespaceIdentOrId> + Send,
-        namespace: Result<Option<NamespaceHierarchy>, CatalogGetNamespaceError>,
-    ) -> Result<NamespaceHierarchy, RequireNamespaceActionError> {
-        let namespace = namespace?;
-        let user_provided_namespace = user_provided_namespace.into();
-        let cant_see_err =
-            AuthZCannotSeeNamespace::new_not_found(warehouse_id, user_provided_namespace).into();
-        let Some(namespace) = namespace else {
-            return Err(cant_see_err);
-        };
-        Ok(namespace)
-    }
-
     async fn require_namespace_action(
         &self,
         metadata: &RequestMetadata,
@@ -367,16 +351,16 @@ pub trait AuthzNamespaceOps: Authorizer {
             .iter()
             .map(|action| (namespace, action.clone()))
             .collect();
-        let allowed = self
-            .are_allowed_namespace_actions_vec(
-                metadata,
-                None,
-                scope.warehouse(),
-                &scope.parent_namespaces(),
-                &checks,
-            )
-            .await?
-            .into_allowed();
+        let allowed = are_allowed_actions_on_namespaces(
+            self,
+            metadata,
+            None,
+            scope.warehouse(),
+            &scope.parent_namespaces(),
+            &checks,
+        )
+        .await?
+        .into_allowed();
         let warehouse_id = scope.warehouse().warehouse_id;
         match conclude_require(
             asked.into_iter().zip(allowed),
@@ -414,16 +398,16 @@ pub trait AuthzNamespaceOps: Authorizer {
             .into_iter()
             .map(|action| (info, action.into()))
             .collect();
-        let allowed = self
-            .are_allowed_namespace_actions_vec(
-                metadata,
-                for_user,
-                namespace.warehouse(),
-                &namespace.parent_namespaces(),
-                &checks,
-            )
-            .await?
-            .into_allowed();
+        let allowed = are_allowed_actions_on_namespaces(
+            self,
+            metadata,
+            for_user,
+            namespace.warehouse(),
+            &namespace.parent_namespaces(),
+            &checks,
+        )
+        .await?
+        .into_allowed();
         let n_returned = allowed.len();
         let allowed: [bool; N] = allowed
             .try_into()
@@ -448,82 +432,61 @@ pub trait AuthzNamespaceOps: Authorizer {
             .filter(|namespace| in_batch(namespace))
             .map(|namespace| (namespace, action.clone()))
             .collect();
-        let mut decided = self
-            .are_allowed_namespace_actions_vec(
-                metadata,
-                None,
-                batch.warehouse(),
-                batch.namespaces(),
-                &checks,
-            )
-            .await?
-            .into_allowed()
-            .into_iter();
+        let mut decided = are_allowed_actions_on_namespaces(
+            self,
+            metadata,
+            None,
+            batch.warehouse(),
+            batch.namespaces(),
+            &checks,
+        )
+        .await?
+        .into_allowed()
+        .into_iter();
         let allowed: Vec<bool> = namespaces
             .iter()
             .map(|namespace| in_batch(namespace) && decided.next().unwrap_or(false))
             .collect();
         Ok(MustUse::from(allowed))
     }
+}
 
-    async fn is_allowed_namespace_action(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        warehouse: &ResolvedWarehouse,
-        parent_namespaces: &[NamespaceWithParent],
-        namespace: &impl AuthZNamespaceInfo,
-        action: impl Into<Self::NamespaceAction> + Send + Sync + Clone,
-    ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let namespace_parents_map = parent_namespaces
-            .iter()
-            .map(|ns| (ns.namespace_id(), ns.clone()))
-            .collect();
-        let decisions = self
-            .are_allowed_namespace_actions_vec(
-                metadata,
-                for_user,
-                warehouse,
-                &namespace_parents_map,
-                &[(namespace, action)],
-            )
-            .await?
-            .into_allowed();
-        let [decision] = decisions[..] else {
-            unreachable!("a batch of one action has one decision");
-        };
-        Ok(MustUse::from(decision))
-    }
+impl<T> AuthzNamespaceOps for T where T: Authorizer {}
 
-    async fn are_allowed_namespace_actions_vec<
-        A: Into<Self::NamespaceAction> + Send + Clone + Sync,
-    >(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        warehouse: &ResolvedWarehouse,
-        parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        actions: &[(&impl AuthZNamespaceInfo, A)],
-    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions: Vec<((_, Self::NamespaceAction), _)> = actions
-            .iter()
-            .map(|(namespace, action)| {
-                let facts = AccessCheckFacts {
-                    warehouse_id: Some(namespace.warehouse_id()),
-                    data_plane: false,
-                };
-                ((*namespace, action.clone().into()), facts)
-            })
-            .collect();
-        are_allowed_actions(
-            metadata,
-            Some(warehouse.warehouse_id),
-            ActingPrincipal::for_user(for_user),
-            "namespace",
-            actions,
-            |undecided, principal| {
-                Box::pin(async move {
-                    self.are_allowed_namespace_actions_impl(
+/// The authorizer's decision on each action of `actions` on its namespace, all of them in
+/// `warehouse`, for `for_user`, or for the caller if `None`, in order. Handlers decide on
+/// decision scopes, through the methods of [`AuthzNamespaceOps`].
+pub(super) async fn are_allowed_actions_on_namespaces<
+    Z: Authorizer,
+    A: Into<Z::NamespaceAction> + Send + Clone + Sync,
+>(
+    authorizer: &Z,
+    metadata: &RequestMetadata,
+    for_user: Option<&UserOrRole>,
+    warehouse: &ResolvedWarehouse,
+    parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
+    actions: &[(&impl AuthZNamespaceInfo, A)],
+) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
+    let actions: Vec<((_, Z::NamespaceAction), _)> = actions
+        .iter()
+        .map(|(namespace, action)| {
+            let facts = AccessCheckFacts {
+                warehouse_id: Some(namespace.warehouse_id()),
+                data_plane: false,
+            };
+            ((*namespace, action.clone().into()), facts)
+        })
+        .collect();
+    are_allowed_actions(
+        metadata,
+        Some(warehouse.warehouse_id),
+        ActingPrincipal::for_user(for_user),
+        "namespace",
+        actions,
+        |undecided, principal| {
+            Box::pin(async move {
+                authorizer
+                    .are_allowed_namespace_actions_impl(
                         metadata,
                         principal.user.as_ref(),
                         warehouse,
@@ -531,15 +494,12 @@ pub trait AuthzNamespaceOps: Authorizer {
                         &undecided,
                     )
                     .await
-                })
-            },
-        )
-        .await
-        .map(MustUse::from)
-    }
+            })
+        },
+    )
+    .await
+    .map(MustUse::from)
 }
-
-impl<T> AuthzNamespaceOps for T where T: Authorizer {}
 
 /// Whether the caller may list everything in the namespace of `namespace`, for a listing that
 /// a request narrows to that namespace. "Not found" for a missing namespace is the outer
@@ -574,7 +534,7 @@ mod tests {
     use crate::{
         WarehouseId,
         service::{
-            UserId,
+            NamespaceHierarchy, UserId,
             authz::tests::HidingAuthorizer,
             requested_objects::{
                 WarehouseDecisionScope, namespace_page_batch, test_objects::answer,

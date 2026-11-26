@@ -3294,6 +3294,11 @@ pub mod tests {
 
     #[allow(clippy::wildcard_imports)]
     use super::*;
+    #[cfg(test)]
+    use crate::service::{
+        BasicTabularInfo, TableIdent,
+        requested_objects::{NamespaceDecisionScope, TabularDecisionScope, WarehouseDecisionScope},
+    };
     #[allow(unused_imports)]
     use crate::service::{Namespace, NamespaceHierarchy, health::Health};
 
@@ -5587,6 +5592,55 @@ pub mod tests {
             }
         };
     }
+    macro_rules! test_block_scope_action {
+        ($entity:ident, $action:expr, $scope:expr) => {
+            paste! {
+                #[tokio::test]
+                async fn [<test_block_ $entity _action>]() {
+                    let authz = HidingAuthorizer::new();
+                    let scope = $scope;
+                    let allowed = || async {
+                        let [allowed] = authz
+                            .[<are_allowed_ $entity _actions_arr>](
+                                &RequestMetadata::new_unauthenticated(),
+                                None,
+                                &scope,
+                                [$action],
+                            )
+                            .await
+                            .unwrap()
+                            .into_inner();
+                        allowed
+                    };
+
+                    // Nothing is hidden, so the action is allowed.
+                    assert!(allowed().await);
+
+                    authz.block_action(format!("{}:{:?}", stringify!($entity), $action).as_str());
+
+                    // After blocking the action it must not be allowed anymore.
+                    assert!(!allowed().await);
+                }
+            }
+        };
+    }
+
+    /// The scope of `tabular` in `namespace` and `warehouse`, named by name.
+    #[cfg(test)]
+    fn tabular_scope<T: BasicTabularInfo + Clone, I: From<TableIdent>>(
+        warehouse: &ResolvedWarehouse,
+        namespace: &NamespaceHierarchy,
+        tabular: &T,
+    ) -> TabularDecisionScope<T, I> {
+        let requested = tabular.tabular_ident().clone().into();
+        TabularDecisionScope::new(
+            Arc::new(warehouse.clone()),
+            namespace.clone(),
+            tabular.clone(),
+            requested,
+        )
+    }
+
     test_block_action!(
         role,
         CatalogRoleAction::Delete { force: false },
@@ -5597,112 +5651,108 @@ pub mod tests {
         CatalogProjectAction::Rename,
         &Arc::new(ProjectId::new_random())
     );
-    test_block_action!(
+    test_block_scope_action!(
         warehouse,
         CatalogWarehouseAction::CreateNamespace {
             name: None,
             properties: Arc::new(BTreeMap::new())
         },
-        &ResolvedWarehouse::new_random()
+        WarehouseDecisionScope::new(Arc::new(ResolvedWarehouse::new_random()))
     );
-    test_block_action!(
-        namespace,
-        CatalogNamespaceAction::ListViews,
-        &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
-        &[],
-        &NamespaceWithParent {
-            namespace: Arc::new(Namespace {
-                namespace_ident: NamespaceIdent::new("test".to_string()),
-                namespace_id: NamespaceId::new_random(),
-                warehouse_id: Uuid::nil().into(),
-                protected: false,
-                properties: None,
-                created_at: chrono::Utc::now(),
-                updated_at: Some(chrono::Utc::now()),
-                version: 0.into(),
-            }),
-            parent: None,
-            requested_ident: None,
-        }
-    );
-    test_block_action!(
+    test_block_scope_action!(namespace, CatalogNamespaceAction::ListViews, {
+        let warehouse_id = WarehouseId::from(Uuid::nil());
+        let namespace = NamespaceHierarchy::new_with_id(warehouse_id, NamespaceId::new_random());
+        let requested = namespace.namespace_id().into();
+        NamespaceDecisionScope::new(
+            Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+            namespace,
+            requested,
+        )
+    });
+    test_block_scope_action!(
         table,
         CatalogTableAction::Drop {
             force: false,
             purge: false,
         },
-        &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
-        &NamespaceHierarchy {
-            namespace: NamespaceWithParent {
-                namespace: Arc::new(Namespace {
-                    namespace_ident: NamespaceIdent::new("test".to_string()),
-                    namespace_id: NamespaceId::new_random(),
-                    warehouse_id: Uuid::nil().into(),
-                    protected: false,
-                    properties: None,
-                    created_at: chrono::Utc::now(),
-                    updated_at: Some(chrono::Utc::now()),
-                    version: 0.into(),
-                }),
-                parent: None,
-                requested_ident: None,
+        tabular_scope(
+            &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
+            &NamespaceHierarchy {
+                namespace: NamespaceWithParent {
+                    namespace: Arc::new(Namespace {
+                        namespace_ident: NamespaceIdent::new("test".to_string()),
+                        namespace_id: NamespaceId::new_random(),
+                        warehouse_id: Uuid::nil().into(),
+                        protected: false,
+                        properties: None,
+                        created_at: chrono::Utc::now(),
+                        updated_at: Some(chrono::Utc::now()),
+                        version: 0.into(),
+                    }),
+                    parent: None,
+                    requested_ident: None,
+                },
+                parents: vec![]
             },
-            parents: vec![]
-        },
-        &crate::service::TableInfo::new_random(Uuid::nil().into())
+            &crate::service::TableInfo::new_random(Uuid::nil().into())
+        )
     );
-    test_block_action!(
+    test_block_scope_action!(
         view,
         CatalogViewAction::Drop {
             force: false,
             purge: false,
         },
-        &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
-        &NamespaceHierarchy {
-            namespace: NamespaceWithParent {
-                namespace: Arc::new(Namespace {
-                    namespace_ident: NamespaceIdent::new("test".to_string()),
-                    namespace_id: NamespaceId::new_random(),
-                    warehouse_id: Uuid::nil().into(),
-                    protected: false,
-                    properties: None,
-                    created_at: chrono::Utc::now(),
-                    updated_at: Some(chrono::Utc::now()),
-                    version: 0.into(),
-                }),
-                parent: None,
-                requested_ident: None,
+        tabular_scope(
+            &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
+            &NamespaceHierarchy {
+                namespace: NamespaceWithParent {
+                    namespace: Arc::new(Namespace {
+                        namespace_ident: NamespaceIdent::new("test".to_string()),
+                        namespace_id: NamespaceId::new_random(),
+                        warehouse_id: Uuid::nil().into(),
+                        protected: false,
+                        properties: None,
+                        created_at: chrono::Utc::now(),
+                        updated_at: Some(chrono::Utc::now()),
+                        version: 0.into(),
+                    }),
+                    parent: None,
+                    requested_ident: None,
+                },
+                parents: vec![]
             },
-            parents: vec![]
-        },
-        &crate::service::ViewInfo::new_random(Uuid::nil().into())
+            &crate::service::ViewInfo::new_random(Uuid::nil().into())
+        )
     );
 
-    test_block_action!(
+    test_block_scope_action!(
         generic_table,
         CatalogGenericTableAction::Drop {
             force: false,
             purge: false
         },
-        &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
-        &NamespaceHierarchy {
-            namespace: NamespaceWithParent {
-                namespace: Arc::new(Namespace {
-                    namespace_ident: NamespaceIdent::new("test".to_string()),
-                    namespace_id: NamespaceId::new_random(),
-                    warehouse_id: Uuid::nil().into(),
-                    protected: false,
-                    properties: None,
-                    created_at: chrono::Utc::now(),
-                    updated_at: Some(chrono::Utc::now()),
-                    version: 0.into(),
-                }),
-                parent: None,
-                requested_ident: None,
+        tabular_scope(
+            &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
+            &NamespaceHierarchy {
+                namespace: NamespaceWithParent {
+                    namespace: Arc::new(Namespace {
+                        namespace_ident: NamespaceIdent::new("test".to_string()),
+                        namespace_id: NamespaceId::new_random(),
+                        warehouse_id: Uuid::nil().into(),
+                        protected: false,
+                        properties: None,
+                        created_at: chrono::Utc::now(),
+                        updated_at: Some(chrono::Utc::now()),
+                        version: 0.into(),
+                    }),
+                    parent: None,
+                    requested_ident: None,
+                },
+                parents: vec![]
             },
-            parents: vec![]
-        },
-        &crate::service::GenericTabularInfo::new_random(Uuid::nil().into())
+            &crate::service::GenericTabularInfo::new_random(Uuid::nil().into())
+        )
     );
 
     /// Instance admins must bypass the configured authorizer entirely for
@@ -5785,14 +5835,12 @@ pub mod tests {
         let table_info = crate::service::TableInfo::new_random(Uuid::nil().into());
 
         // WriteData is blocked → instance admin gets denied (data-plane is NOT bypassed).
-        let allowed = authz
-            .is_allowed_table_action(
+        let [allowed] = authz
+            .are_allowed_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &table_info,
-                CatalogTableAction::WriteData,
+                &tabular_scope(&warehouse, &hierarchy, &table_info),
+                [CatalogTableAction::WriteData],
             )
             .await
             .unwrap()
@@ -5803,14 +5851,12 @@ pub mod tests {
         );
 
         // ReadData same.
-        let allowed = authz
-            .is_allowed_table_action(
+        let [allowed] = authz
+            .are_allowed_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &table_info,
-                CatalogTableAction::ReadData,
+                &tabular_scope(&warehouse, &hierarchy, &table_info),
+                [CatalogTableAction::ReadData],
             )
             .await
             .unwrap()
@@ -5833,17 +5879,15 @@ pub mod tests {
             )
             .as_str(),
         );
-        let allowed = authz
-            .is_allowed_table_action(
+        let [allowed] = authz
+            .are_allowed_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &table_info,
-                CatalogTableAction::Drop {
+                &tabular_scope(&warehouse, &hierarchy, &table_info),
+                [CatalogTableAction::Drop {
                     force: false,
                     purge: false,
-                },
+                }],
             )
             .await
             .unwrap()
@@ -5887,14 +5931,12 @@ pub mod tests {
         let view_info = crate::service::ViewInfo::new_random(Uuid::nil().into());
 
         // Select is blocked → instance admin gets denied (data-plane is NOT bypassed).
-        let allowed = authz
-            .is_allowed_view_action(
+        let [allowed] = authz
+            .are_allowed_view_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &view_info,
-                CatalogViewAction::Select,
+                &tabular_scope(&warehouse, &hierarchy, &view_info),
+                [CatalogViewAction::Select],
             )
             .await
             .unwrap()
@@ -5907,14 +5949,12 @@ pub mod tests {
         // GetMetadata (control-plane) — also block it, and verify instance admin
         // STILL bypasses it.
         authz.block_action(format!("view:{:?}", CatalogViewAction::GetMetadata).as_str());
-        let allowed = authz
-            .is_allowed_view_action(
+        let [allowed] = authz
+            .are_allowed_view_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &view_info,
-                CatalogViewAction::GetMetadata,
+                &tabular_scope(&warehouse, &hierarchy, &view_info),
+                [CatalogViewAction::GetMetadata],
             )
             .await
             .unwrap()
@@ -5962,14 +6002,12 @@ pub mod tests {
         let gt_info = crate::service::GenericTabularInfo::new_random(Uuid::nil().into());
 
         // WriteData is blocked → instance admin gets denied (data-plane is NOT bypassed).
-        let allowed = authz
-            .is_allowed_generic_table_action(
+        let [allowed] = authz
+            .are_allowed_generic_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &gt_info,
-                CatalogGenericTableAction::WriteData,
+                &tabular_scope(&warehouse, &hierarchy, &gt_info),
+                [CatalogGenericTableAction::WriteData],
             )
             .await
             .unwrap()
@@ -5980,14 +6018,12 @@ pub mod tests {
         );
 
         // ReadData same.
-        let allowed = authz
-            .is_allowed_generic_table_action(
+        let [allowed] = authz
+            .are_allowed_generic_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &gt_info,
-                CatalogGenericTableAction::ReadData,
+                &tabular_scope(&warehouse, &hierarchy, &gt_info),
+                [CatalogGenericTableAction::ReadData],
             )
             .await
             .unwrap()
@@ -6009,17 +6045,15 @@ pub mod tests {
             )
             .as_str(),
         );
-        let allowed = authz
-            .is_allowed_generic_table_action(
+        let [allowed] = authz
+            .are_allowed_generic_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &gt_info,
-                CatalogGenericTableAction::Drop {
+                &tabular_scope(&warehouse, &hierarchy, &gt_info),
+                [CatalogGenericTableAction::Drop {
                     force: false,
                     purge: false,
-                },
+                }],
             )
             .await
             .unwrap()
@@ -6060,14 +6094,12 @@ pub mod tests {
         };
         let gt_info = crate::service::GenericTabularInfo::new_random(Uuid::nil().into());
 
-        let allowed = authz
-            .is_allowed_generic_table_action(
+        let [allowed] = authz
+            .are_allowed_generic_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &gt_info,
-                CatalogGenericTableAction::WriteData,
+                &tabular_scope(&warehouse, &hierarchy, &gt_info),
+                [CatalogGenericTableAction::WriteData],
             )
             .await
             .unwrap()
@@ -6106,14 +6138,12 @@ pub mod tests {
         };
         let view_info = crate::service::ViewInfo::new_random(Uuid::nil().into());
 
-        let allowed = authz
-            .is_allowed_view_action(
+        let [allowed] = authz
+            .are_allowed_view_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &view_info,
-                CatalogViewAction::Select,
+                &tabular_scope(&warehouse, &hierarchy, &view_info),
+                [CatalogViewAction::Select],
             )
             .await
             .unwrap()
@@ -6152,14 +6182,12 @@ pub mod tests {
         };
         let table_info = crate::service::TableInfo::new_random(Uuid::nil().into());
 
-        let allowed = authz
-            .is_allowed_table_action(
+        let [allowed] = authz
+            .are_allowed_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &table_info,
-                CatalogTableAction::WriteData,
+                &tabular_scope(&warehouse, &hierarchy, &table_info),
+                [CatalogTableAction::WriteData],
             )
             .await
             .unwrap()

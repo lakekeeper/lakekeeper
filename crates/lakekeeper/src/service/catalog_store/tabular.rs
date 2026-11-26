@@ -15,13 +15,8 @@ use crate::{
         CatalogBackendError, CatalogStore, GenericTableId, InvalidNamespaceIdentifier,
         InvalidPaginationToken, NamespaceId, NamespaceVersion, Result, TableId, TabularId,
         TabularIdentBorrowed, TabularIdentOwned, Transaction, ViewId, WarehouseVersion,
-        authz::{
-            ActionOnGenericTable, ActionOnTable, ActionOnTableOrView, ActionOnView, UserOrRole,
-        },
-        define_simple_error, define_transparent_error,
-        events::impl_authorization_failure_source,
-        impl_error_stack_methods, impl_from_with_detail,
-        tasks::TaskId,
+        define_simple_error, define_transparent_error, events::impl_authorization_failure_source,
+        impl_error_stack_methods, impl_from_with_detail, tasks::TaskId,
     },
 };
 
@@ -299,35 +294,6 @@ impl ViewOrTableInfo {
             Self::Table(info) => info.updated_at,
             Self::View(info) => info.updated_at,
             Self::GenericTable(info) => info.updated_at,
-        }
-    }
-
-    pub fn as_action_request<'u, AV, AT, AG>(
-        &self,
-        view_action: AV,
-        table_action: AT,
-        generic_table_action: AG,
-        user: Option<&'u UserOrRole>,
-    ) -> ActionOnTableOrView<'_, 'u, TableInfo, ViewInfo, AT, AV, GenericTabularInfo, AG> {
-        match self {
-            Self::View(view) => ActionOnTableOrView::View(ActionOnView {
-                info: view,
-                action: view_action,
-                user,
-                is_delegated_execution: false,
-            }),
-            Self::Table(table) => ActionOnTableOrView::Table(ActionOnTable {
-                info: table,
-                action: table_action,
-                user,
-                is_delegated_execution: false,
-            }),
-            Self::GenericTable(gt) => ActionOnTableOrView::GenericTable(ActionOnGenericTable {
-                info: gt,
-                action: generic_table_action,
-                user,
-                is_delegated_execution: false,
-            }),
         }
     }
 
@@ -925,44 +891,6 @@ impl ViewOrTableDeletionInfo {
         match self {
             Self::View(info) => Some(info),
             Self::Table(_) | Self::GenericTable(_) => None,
-        }
-    }
-
-    pub fn as_action_request<'u, AV, AT, AG>(
-        &self,
-        view_action: AV,
-        table_action: AT,
-        generic_table_action: AG,
-        user: Option<&'u UserOrRole>,
-    ) -> ActionOnTableOrView<
-        '_,
-        'u,
-        TableDeletionInfo,
-        ViewDeletionInfo,
-        AT,
-        AV,
-        GenericTableDeletionInfo,
-        AG,
-    > {
-        match self {
-            Self::View(view) => ActionOnTableOrView::View(ActionOnView {
-                info: view,
-                action: view_action,
-                user,
-                is_delegated_execution: false,
-            }),
-            Self::Table(table) => ActionOnTableOrView::Table(ActionOnTable {
-                info: table,
-                action: table_action,
-                user,
-                is_delegated_execution: false,
-            }),
-            Self::GenericTable(gt) => ActionOnTableOrView::GenericTable(ActionOnGenericTable {
-                info: gt,
-                action: generic_table_action,
-                user,
-                is_delegated_execution: false,
-            }),
         }
     }
 }

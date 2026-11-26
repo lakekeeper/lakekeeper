@@ -22,8 +22,8 @@ use crate::{
             AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzWarehouseOps,
             BackendUnavailableOrCountMismatch, CatalogGenericTableAction, CatalogTableAction,
             CatalogViewAction, CatalogWarehouseAction, GenericTableAction, IsAllowedActionError,
-            RefusalAnsweredAsNotFound, RequestedTask, RequireGenericTableActionError,
-            RequireTableActionError, RequireViewActionError, TableAction, ViewAction,
+            MustUse, RefusalAnsweredAsNotFound, RequestedTask, RequireGenericTableActionError,
+            RequireTableActionError, RequireViewActionError, TableAction, UserOrRole, ViewAction,
             access_check::{
                 AccessCheckFacts, ActingPrincipal, AuthorizerDecisions, are_allowed_actions,
             },
@@ -436,6 +436,72 @@ where
         decisions.extend(run_decisions);
     }
     Ok(decisions)
+}
+
+/// The authorizer's answer to each of `actions` on the tabular of `scope`, for `principal`,
+/// in order: one call of the authorizer.
+pub(super) async fn are_allowed_actions_on_scope<K, A, I, R>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    scope: &TabularDecisionScope<I, R>,
+    principal: &ActingPrincipal,
+    actions: &[K::Action],
+) -> Result<Vec<bool>, IsAllowedActionError>
+where
+    K: TabularKind<A, I>,
+    A: Authorizer,
+    I: Sync,
+{
+    let namespace = &scope.namespace().namespace;
+    let checks = actions
+        .iter()
+        .map(|action| {
+            (
+                namespace,
+                scope.tabular(),
+                action.clone(),
+                principal.clone(),
+            )
+        })
+        .collect();
+    let decisions = are_allowed_tabular_actions::<K, A, I>(
+        authorizer,
+        metadata,
+        scope.warehouse(),
+        &scope.parent_namespaces(),
+        checks,
+    )
+    .await?;
+    Ok(decisions
+        .into_iter()
+        .map(|decision| decision.allowed)
+        .collect())
+}
+
+/// [`are_allowed_actions_on_scope`] for `for_user`, or for the caller if `None`, with one
+/// answer for each of `actions`.
+pub(super) async fn are_allowed_actions_on_scope_arr<K, A, I, R, const N: usize>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    scope: &TabularDecisionScope<I, R>,
+    for_user: Option<&UserOrRole>,
+    actions: [K::Action; N],
+) -> Result<MustUse<[bool; N]>, IsAllowedActionError>
+where
+    K: TabularKind<A, I>,
+    A: Authorizer,
+    I: Sync,
+{
+    let principal = ActingPrincipal::for_user(for_user);
+    let allowed = are_allowed_actions_on_scope::<K, A, I, R>(
+        authorizer, metadata, scope, &principal, &actions,
+    )
+    .await?;
+    let n_returned = allowed.len();
+    let allowed: [bool; N] = allowed
+        .try_into()
+        .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, K::NAME))?;
+    Ok(MustUse::from(allowed))
 }
 
 /// Decides, for the caller, each action on its tabular of kind `K`, all of them in the

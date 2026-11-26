@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
     AuthZCannotUseWarehouseId, AuthZError, AuthorizationBackendUnavailable,
-    AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzNamespaceOps,
-    AuthzWarehouseOps, CatalogNamespaceAction, CatalogWarehouseAction, RefusalAnsweredAsNotFound,
-    SubtreeGrantScope, UserOrRole, UserOrRoleId,
+    AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzWarehouseOps,
+    CatalogNamespaceAction, CatalogWarehouseAction, RefusalAnsweredAsNotFound, SubtreeGrantScope,
+    UserOrRole, UserOrRoleId, namespace::are_allowed_actions_on_namespaces,
 };
 use crate::{
     api::{ArcRequestMetadata, RequestMetadata, iceberg::v1::PaginationQuery},
@@ -1116,29 +1116,29 @@ pub trait AuthZGrantOps: Authorizer {
             RequestedSubtreeRoot::Namespace(namespace) => {
                 let namespace = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
                 let info = &namespace.namespace().namespace;
-                let decisions = self
-                    .are_allowed_namespace_actions_vec(
-                        metadata,
-                        None,
-                        namespace.warehouse(),
-                        &namespace.parent_namespaces(),
-                        &[
-                            (
-                                info,
-                                CatalogNamespaceAction::ReadSubtreeGrants {
-                                    scope: Some(scope.clone()),
-                                },
-                            ),
-                            (
-                                info,
-                                CatalogNamespaceAction::RevokeSubtreeGrants {
-                                    scope: Some(scope.clone()),
-                                },
-                            ),
-                        ],
-                    )
-                    .await?
-                    .into_allowed();
+                let decisions = are_allowed_actions_on_namespaces(
+                    self,
+                    metadata,
+                    None,
+                    namespace.warehouse(),
+                    &namespace.parent_namespaces(),
+                    &[
+                        (
+                            info,
+                            CatalogNamespaceAction::ReadSubtreeGrants {
+                                scope: Some(scope.clone()),
+                            },
+                        ),
+                        (
+                            info,
+                            CatalogNamespaceAction::RevokeSubtreeGrants {
+                                scope: Some(scope.clone()),
+                            },
+                        ),
+                    ],
+                )
+                .await?
+                .into_allowed();
                 let [read, revoke] = decisions[..] else {
                     unreachable!("a batch of two actions has two decisions");
                 };

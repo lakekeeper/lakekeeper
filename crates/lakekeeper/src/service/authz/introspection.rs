@@ -9,14 +9,17 @@ use std::future::Future;
 use crate::{
     api::RequestMetadata,
     service::{
-        GenericTableIdentOrId, NamespaceIdentOrId, TableIdentOrId, ViewIdentOrId, WarehouseId,
+        GenericTableIdentOrId, GenericTabularInfo, NamespaceIdentOrId, TableIdentOrId, TableInfo,
+        ViewIdentOrId, ViewInfo, WarehouseId,
         authz::{
-            ActionOnGenericTable, ActionOnTable, ActionOnView, AuthZCannotSeeGenericTable,
-            AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
-            AuthZCannotUseWarehouseId, AuthZError, AuthZGenericTableOps, AuthZTableOps,
-            AuthZViewOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
-            CatalogGenericTableAction, CatalogNamespaceAction, CatalogTableAction,
-            CatalogViewAction, CatalogWarehouseAction, IsAllowedActionError, UserOrRole,
+            AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable,
+            AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, Authorizer,
+            AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
+            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, IsAllowedActionError,
+            UserOrRole,
+            access_check::ActingPrincipal,
+            namespace::are_allowed_actions_on_namespaces,
+            tabular::{GenericTableKind, TableKind, ViewKind, are_allowed_actions_on_scope},
         },
         requested_objects::{
             AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, MissingObject,
@@ -123,14 +126,10 @@ impl IntrospectedScope for WarehouseDecisionScope {
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogWarehouseAction],
     ) -> Result<Vec<bool>, IsAllowedActionError> {
-        let checks: Vec<_> = actions
-            .iter()
-            .map(|action| (&**self.warehouse(), action.clone()))
-            .collect();
         Ok(authorizer
-            .are_allowed_warehouse_actions_vec(metadata, principal, &checks)
+            .are_allowed_warehouse_actions_vec(metadata, principal, self, actions)
             .await?
-            .into_allowed())
+            .into_inner())
     }
 }
 
@@ -181,16 +180,16 @@ impl IntrospectedScope for NamespaceDecisionScope {
             .iter()
             .map(|action| (namespace, action.clone()))
             .collect();
-        Ok(authorizer
-            .are_allowed_namespace_actions_vec(
-                metadata,
-                principal,
-                self.warehouse(),
-                &self.parent_namespaces(),
-                &checks,
-            )
-            .await?
-            .into_allowed())
+        Ok(are_allowed_actions_on_namespaces(
+            authorizer,
+            metadata,
+            principal,
+            self.warehouse(),
+            &self.parent_namespaces(),
+            &checks,
+        )
+        .await?
+        .into_allowed())
     }
 }
 
@@ -221,28 +220,12 @@ impl IntrospectedScope for TableDecisionScope {
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogTableAction],
     ) -> Result<Vec<bool>, IsAllowedActionError> {
-        let namespace = &self.namespace().namespace;
-        let checks: Vec<_> = actions
-            .iter()
-            .map(|action| {
-                let check = ActionOnTable {
-                    info: self.tabular(),
-                    action: action.clone(),
-                    user: principal,
-                    is_delegated_execution: false,
-                };
-                (namespace, check)
-            })
-            .collect();
-        Ok(authorizer
-            .are_allowed_table_actions_vec(
-                metadata,
-                self.warehouse(),
-                &self.parent_namespaces(),
-                &checks,
-            )
-            .await?
-            .into_allowed())
+        let actions: Vec<A::TableAction> = actions.iter().cloned().map(Into::into).collect();
+        let principal = ActingPrincipal::for_user(principal);
+        are_allowed_actions_on_scope::<TableKind, A, TableInfo, _>(
+            authorizer, metadata, self, &principal, &actions,
+        )
+        .await
     }
 }
 
@@ -273,28 +256,12 @@ impl IntrospectedScope for ViewDecisionScope {
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogViewAction],
     ) -> Result<Vec<bool>, IsAllowedActionError> {
-        let namespace = &self.namespace().namespace;
-        let checks: Vec<_> = actions
-            .iter()
-            .map(|action| {
-                let check = ActionOnView {
-                    info: self.tabular(),
-                    action: action.clone(),
-                    user: principal,
-                    is_delegated_execution: false,
-                };
-                (namespace, check)
-            })
-            .collect();
-        Ok(authorizer
-            .are_allowed_view_actions_vec(
-                metadata,
-                self.warehouse(),
-                &self.parent_namespaces(),
-                &checks,
-            )
-            .await?
-            .into_allowed())
+        let actions: Vec<A::ViewAction> = actions.iter().cloned().map(Into::into).collect();
+        let principal = ActingPrincipal::for_user(principal);
+        are_allowed_actions_on_scope::<ViewKind, A, ViewInfo, _>(
+            authorizer, metadata, self, &principal, &actions,
+        )
+        .await
     }
 }
 
@@ -328,27 +295,11 @@ impl IntrospectedScope for GenericTableDecisionScope {
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogGenericTableAction],
     ) -> Result<Vec<bool>, IsAllowedActionError> {
-        let namespace = &self.namespace().namespace;
-        let checks: Vec<_> = actions
-            .iter()
-            .map(|action| {
-                let check = ActionOnGenericTable {
-                    info: self.tabular(),
-                    action: action.clone(),
-                    user: principal,
-                    is_delegated_execution: false,
-                };
-                (namespace, check)
-            })
-            .collect();
-        Ok(authorizer
-            .are_allowed_generic_table_actions_vec(
-                metadata,
-                self.warehouse(),
-                &self.parent_namespaces(),
-                &checks,
-            )
-            .await?
-            .into_allowed())
+        let actions: Vec<A::GenericTableAction> = actions.iter().cloned().map(Into::into).collect();
+        let principal = ActingPrincipal::for_user(principal);
+        are_allowed_actions_on_scope::<GenericTableKind, A, GenericTabularInfo, _>(
+            authorizer, metadata, self, &principal, &actions,
+        )
+        .await
     }
 }

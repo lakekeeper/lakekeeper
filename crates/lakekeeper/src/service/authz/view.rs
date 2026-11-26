@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use iceberg_ext::catalog::rest::ErrorModel;
 
 use crate::{
@@ -7,19 +5,18 @@ use crate::{
     api::RequestMetadata,
     service::{
         AuthZViewInfo, CatalogBackendError, GetTabularInfoError, InternalParseLocationError,
-        InvalidNamespaceIdentifier, NamespaceHierarchy, NamespaceId, NamespaceWithParent,
-        ResolvedWarehouse, SerializationError, TabularNotFound, UnexpectedTabularInResponse,
-        ViewIdentOrId, ViewInfo,
+        InvalidNamespaceIdentifier, SerializationError, TabularNotFound,
+        UnexpectedTabularInResponse, ViewIdentOrId, ViewInfo,
         authz::{
-            ActionOnView, AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
-            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
+            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
+            AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogViewAction,
             IsAllowedActionError, MustUse, UserOrRole,
             access_check::ActingPrincipal,
             load_chain::decide_load_chain,
             tabular::{
-                ViewKind, are_allowed_actions_in_batch, are_allowed_tabular_actions,
-                require_actions_on_tabular,
+                ViewKind, are_allowed_actions_in_batch, are_allowed_actions_on_scope,
+                are_allowed_actions_on_scope_arr, require_actions_on_tabular,
             },
         },
         events::{
@@ -310,70 +307,20 @@ pub trait AuthZViewOps: Authorizer {
         .await
     }
 
-    async fn is_allowed_view_action(
+    /// Decides each of `actions` on the view for `for_user`, or for the caller if `None`,
+    /// and requires none of them.
+    async fn are_allowed_view_actions_arr<const N: usize, A: Into<Self::ViewAction> + Send>(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        warehouse: &ResolvedWarehouse,
-        namespace: &NamespaceHierarchy,
-        view: &impl AuthZViewInfo,
-        action: impl Into<Self::ViewAction> + Send,
-    ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let action = ActionOnView {
-            info: view,
-            action: action.into(),
-            user: for_user,
-            is_delegated_execution: false,
-        };
-        let decisions = self
-            .are_allowed_view_actions_vec(
-                metadata,
-                warehouse,
-                &namespace.parents_by_id(),
-                &[(&namespace.namespace, action)],
-            )
-            .await?
-            .into_allowed();
-        let [decision] = decisions[..] else {
-            unreachable!("a batch of one action has one decision");
-        };
-        Ok(decision.into())
-    }
-
-    async fn are_allowed_view_actions_vec<A: ViewAction + Into<Self::ViewAction> + Send + Sync>(
-        &self,
-        metadata: &RequestMetadata,
-        warehouse: &ResolvedWarehouse,
-        parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-        actions: &[(
-            &NamespaceWithParent,
-            ActionOnView<'_, '_, impl AuthZViewInfo, A>,
-        )],
-    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        let actions = actions
-            .iter()
-            .map(|(namespace, action)| {
-                let principal = ActingPrincipal {
-                    user: action.user.cloned(),
-                    is_delegated_execution: action.is_delegated_execution,
-                };
-                (
-                    *namespace,
-                    action.info,
-                    action.action.clone().into(),
-                    principal,
-                )
-            })
-            .collect();
-        are_allowed_tabular_actions::<ViewKind, Self, _>(
-            self,
-            metadata,
-            warehouse,
-            parent_namespaces,
-            actions,
+        view: &ViewDecisionScope,
+        actions: [A; N],
+    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
+        let actions = actions.map(Into::into);
+        are_allowed_actions_on_scope_arr::<ViewKind, Self, ViewInfo, _, N>(
+            self, metadata, view, for_user, actions,
         )
         .await
-        .map(MustUse::from)
     }
 }
 
@@ -394,21 +341,16 @@ pub(crate) async fn may_change_security_mode<A: Authorizer>(
         user: owner.cloned(),
         is_delegated_execution: owner.is_some(),
     };
-    let decisions = are_allowed_tabular_actions::<ViewKind, A, ViewInfo>(
+    let allowed = are_allowed_actions_on_scope::<ViewKind, A, ViewInfo, _>(
         authorizer,
         metadata,
-        view.warehouse(),
-        &view.parent_namespaces(),
-        vec![(
-            &view.namespace().namespace,
-            view.tabular(),
-            CatalogViewAction::ChangeSecurityMode.into(),
-            principal,
-        )],
+        view,
+        &principal,
+        &[CatalogViewAction::ChangeSecurityMode.into()],
     )
     .await?;
-    let [decision] = &decisions[..] else {
+    let [allowed] = allowed[..] else {
         unreachable!("a batch of one action has one decision");
     };
-    Ok(decision.allowed)
+    Ok(allowed)
 }
