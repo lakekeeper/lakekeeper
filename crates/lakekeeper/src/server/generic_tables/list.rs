@@ -68,24 +68,21 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
         .await,
     )?;
     let batch = namespace_scope.to_batch();
-    let (warehouse, ns) = namespace_scope.into_parts();
 
     let _event_ctx = event_ctx.resolve(ResolvedNamespace {
-        warehouse: warehouse.clone(),
-        namespace: ns.namespace.clone(),
+        warehouse: namespace_scope.warehouse().clone(),
+        namespace: namespace_scope.namespace().namespace.clone(),
     });
 
-    let namespace_id = ns.namespace.namespace_id();
+    let namespace_id = namespace_scope.namespace().namespace.namespace_id();
 
     // ------------------- AUTHZ: per-entry IncludeInList filtering -------------------
-    let can_list_everything = authorizer
-        .is_allowed_namespace_action(
+    let [can_list_everything] = authorizer
+        .are_allowed_namespace_actions_arr(
             &request_metadata,
             None,
-            &warehouse,
-            &ns.parents,
-            &ns.namespace,
-            CatalogNamespaceAction::ListEverything,
+            &namespace_scope,
+            [CatalogNamespaceAction::ListEverything],
         )
         .await
         .map_err(authz_to_error_no_audit)?

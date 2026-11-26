@@ -18,16 +18,17 @@ use crate::{
     request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::tables::authorize_load::definer_owner_user_id,
     service::{
-        NamespaceHierarchy, ResolvedWarehouse, UserId, ViewInfo,
+        UserId,
         authz::{
-            ActionOnView, AuthZViewOps, Authorizer, AuthzBadRequest, CatalogViewAction,
-            RequireViewActionError, UserOrRole, UserOrRoleId,
+            Authorizer, AuthzBadRequest, CatalogViewAction, RequireViewActionError, UserOrRole,
+            UserOrRoleId, may_change_security_mode,
         },
         events::{
             APIEventContext, EventDispatcher,
             context::{Unresolved, UserProvidedView},
             delegate_authorization_failure_source, impl_authorization_failure_source,
         },
+        requested_objects::ViewDecisionScope,
     },
 };
 
@@ -75,7 +76,7 @@ pub(super) fn security_mode_switches(
 pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
     authorizer: &A,
     records: SwitchRecords<'_>,
-    target: SwitchTarget<'_>,
+    target: &ViewDecisionScope,
     switches: &SecurityModeSwitches,
 ) -> Result<(), ErrorModel> {
     let Some((first_property, first_switch)) = switches.iter().next() else {
@@ -135,45 +136,17 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
     Ok(())
 }
 
-/// The view whose security mode a commit switches.
-#[derive(Clone, Copy)]
-pub(super) struct SwitchTarget<'a> {
-    pub(super) warehouse: &'a ResolvedWarehouse,
-    pub(super) namespace: &'a NamespaceHierarchy,
-    pub(super) view: &'a ViewInfo,
-}
-
-/// Whether `user`, or the request's principal if `None`, may switch the security mode of the
-/// view.
+/// Whether `user`, checked as the view will run, or the request's principal if `None`, may
+/// switch the security mode of the view.
 async fn is_allowed<A: Authorizer>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
-    target: SwitchTarget<'_>,
+    target: &ViewDecisionScope,
     user: Option<&UserOrRole>,
 ) -> Result<bool, ChangeSecurityModeError> {
-    let decisions = authorizer
-        .are_allowed_view_actions_vec(
-            request_metadata,
-            target.warehouse,
-            &target.namespace.parents_by_id(),
-            &[(
-                &target.namespace.namespace,
-                ActionOnView {
-                    info: target.view,
-                    action: CatalogViewAction::ChangeSecurityMode,
-                    user,
-                    // The owner's rights are checked as the view will run, as in a DEFINER chain.
-                    is_delegated_execution: user.is_some(),
-                },
-            )],
-        )
+    may_change_security_mode(authorizer, request_metadata, target, user)
         .await
-        .map_err(RequireViewActionError::from)?
-        .into_allowed();
-    let [allowed] = decisions[..] else {
-        unreachable!("a batch of one action has one decision");
-    };
-    Ok(allowed)
+        .map_err(|e| RequireViewActionError::from(e).into())
 }
 
 fn refuse_unless(

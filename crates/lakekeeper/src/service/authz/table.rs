@@ -33,8 +33,8 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, LoadChain, MissingObject, ObjectBatchDecisionScope,
-            TableDecisionScope,
+            AwaitingAuthorization, LoadChain, MissingObject, NamespaceDecisionScope,
+            ObjectBatchDecisionScope, TableDecisionScope,
         },
         storage::StoragePermissions,
         tasks::TaskId,
@@ -751,6 +751,54 @@ pub trait AuthZTableOps: Authorizer {
 }
 
 impl<T> AuthZTableOps for T where T: Authorizer {}
+
+/// What the caller may do with the storage of `table`, which the request has just created in
+/// the namespace of `namespace`. As on a load, `GetMetadata` decides access, and `ReadData`
+/// and `WriteData` decide the credentials.
+///
+/// # Errors
+/// "Not found" for the table when the caller may not see it, or the authorizer's error.
+pub(crate) async fn storage_permissions_on_created_table<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    namespace: &NamespaceDecisionScope,
+    table: &TableInfo,
+) -> Result<Option<StoragePermissions>, RequireTableActionError> {
+    let on_table = |action: CatalogTableAction| {
+        let principal = ActingPrincipal::caller();
+        (
+            &namespace.namespace().namespace,
+            table,
+            action.into(),
+            principal,
+        )
+    };
+    let decisions = are_allowed_tabular_actions::<TableKind, A, TableInfo>(
+        authorizer,
+        metadata,
+        namespace.warehouse(),
+        &namespace.parent_namespaces(),
+        vec![
+            on_table(CatalogTableAction::GetMetadata),
+            on_table(CatalogTableAction::ReadData),
+            on_table(CatalogTableAction::WriteData),
+        ],
+    )
+    .await?;
+    let [can_get_metadata, can_read, can_write] = &decisions[..] else {
+        unreachable!("a batch of three actions has three decisions");
+    };
+    if !can_get_metadata.allowed {
+        let warehouse_id = namespace.warehouse().warehouse_id;
+        return Err(
+            AuthZCannotSeeTable::new_forbidden(warehouse_id, table.tabular_ident.clone()).into(),
+        );
+    }
+    Ok(StoragePermissions::from_data_privileges(
+        can_read.allowed,
+        can_write.allowed,
+    ))
+}
 
 /// A task a request names, by what decides on it.
 #[derive(Debug)]

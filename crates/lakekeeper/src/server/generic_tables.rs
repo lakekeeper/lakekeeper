@@ -26,14 +26,16 @@ use crate::{
     request_metadata::RequestMetadata,
     server::CatalogServer,
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogBackendError, CatalogGenericTableOps,
-        CatalogStore, GenericTableInfo, IcebergErrorResponse, LoadGenericTableError, Result,
-        SecretStore, State, TabularListFlags, Transaction, WarehouseId,
+        CachePolicy, CatalogBackendError, CatalogGenericTableOps, CatalogStore, GenericTableInfo,
+        IcebergErrorResponse, LoadGenericTableError, Result, SecretStore, State, TabularListFlags,
+        Transaction, WarehouseId,
         authz::{
             AuthZCannotSeeGenericTable, AuthZError, AuthZGenericTableOps, Authorizer,
             CatalogGenericTableAction, RequireGenericTableActionError,
         },
-        requested_objects::{GenericTableDecisionScope, resolve_generic_table_by_name},
+        requested_objects::{
+            GenericTableDecisionScope, WarehouseDecisionScope, resolve_generic_table_by_name,
+        },
     },
 };
 
@@ -44,7 +46,7 @@ async fn require_generic_table_by_name<A: Authorizer, C: CatalogStore, S: Secret
     warehouse_id: WarehouseId,
     table: &TableIdent,
     action: CatalogGenericTableAction,
-) -> std::result::Result<(ArcResolvedWarehouse, GenericTableInfo), AuthZError> {
+) -> std::result::Result<(WarehouseDecisionScope, GenericTableInfo), AuthZError> {
     let generic_table = resolve_generic_table_by_name(
         state,
         CachePolicy::Use,
@@ -58,8 +60,7 @@ async fn require_generic_table_by_name<A: Authorizer, C: CatalogStore, S: Secret
         .require_generic_table_action(request_metadata, generic_table, action)
         .await?;
     let info = load_decided_generic_table::<C>(state.catalog.clone(), &generic_table).await?;
-    let (warehouse, _, _) = generic_table.into_parts();
-    Ok((warehouse, info))
+    Ok((generic_table.to_warehouse_scope(), info))
 }
 
 /// The full record of the generic table of `generic_table`, which a decision allowed.

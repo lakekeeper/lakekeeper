@@ -39,7 +39,7 @@ use crate::{
             context::{ResolvedNamespace, Unresolved, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
-        requested_objects::resolve_namespace_by_name,
+        requested_objects::{namespace_page_batch, resolve_namespace_by_name},
         secrets::SecretStore,
         storage::storage_layout::{NamespaceNameContext, NamespacePath},
         tasks::{
@@ -99,8 +99,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await;
         let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (can_list_everything, warehouse, _parent_namespace)) =
-            event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (can_list_everything, warehouse)) = event_ctx.emit_authz(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let (idents, ids, next_page_token) = server::fetch_until_full_page::<_, _, _, C>(
@@ -141,20 +140,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                         // be listed.
                         vec![true; ids.len()]
                     } else {
+                        let batch = namespace_page_batch(&warehouse, parent_namespaces, &responses);
                         authorizer
-                            .are_allowed_namespace_actions_vec(
+                            .are_allowed_namespace_actions_in_batch(
                                 request_metadata,
-                                None,
-                                &warehouse,
-                                &parent_namespaces,
-                                &responses
-                                    .iter()
-                                    .map(|id| (id, CatalogNamespaceAction::IncludeInList))
-                                    .collect::<Vec<_>>(),
+                                &batch,
+                                &responses,
+                                CatalogNamespaceAction::IncludeInList,
                             )
                             .await
                             .map_err(authz_to_error_no_audit)?
-                            .into_allowed()
+                            .into_inner()
                     };
 
                     let (next_namespaces, next_ids, next_page_tokens, mask): (
@@ -585,22 +581,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     event_ctx.action().clone(),
                 )
                 .await?;
-            Ok::<_, AuthZError>(namespace.into_parts())
+            Ok::<_, AuthZError>(namespace)
         }
         .await;
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, namespace) = event_ctx.emit_authz(authz_result)?;
         let authorizer = state.v1_state.authz;
         // Namespaces have no soft-deleted state, so a recursive delete hard-deletes every
         // tabular below, dropped ones included.
-        if flags.recursive && warehouse.tabular_delete_profile.is_soft() {
+        if flags.recursive && namespace.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
                 event_ctx.request_metadata_arc(),
                 event_ctx.dispatcher().clone(),
-                &warehouse,
+                &namespace.to_warehouse_scope(),
             )
             .await?;
         }
+        let (warehouse, namespace) = namespace.into_parts();
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse: warehouse.clone(),

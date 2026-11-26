@@ -211,6 +211,12 @@ impl<T, I> TabularDecisionScope<T, I> {
         self.namespace.parents_by_id()
     }
 
+    /// The scope of the warehouse, for a follow-up question in the same request.
+    #[must_use]
+    pub fn to_warehouse_scope(&self) -> WarehouseDecisionScope {
+        WarehouseDecisionScope::new(self.warehouse.clone())
+    }
+
     #[must_use]
     pub fn into_parts(self) -> (ArcResolvedWarehouse, NamespaceHierarchy, T) {
         (self.warehouse, self.namespace, self.tabular)

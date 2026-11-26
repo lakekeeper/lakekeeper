@@ -484,21 +484,21 @@ impl<T> AuthzWarehouseOps for T where T: Authorizer {}
 pub(crate) async fn require_soft_deletion_skip<A: Authorizer>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
-    warehouse: &ResolvedWarehouse,
+    warehouse: &WarehouseDecisionScope,
 ) -> Result<(), RequireWarehouseActionError> {
-    let allowed = authorizer
-        .is_allowed_warehouse_action(
+    let [allowed] = authorizer
+        .are_allowed_warehouse_actions_arr(
             request_metadata,
             None,
             warehouse,
-            CatalogWarehouseAction::ModifySoftDeletion,
+            [CatalogWarehouseAction::ModifySoftDeletion],
         )
         .await?
         .into_inner();
     if allowed {
         Ok(())
     } else {
-        Err(soft_deletion_skip_forbidden(warehouse.warehouse_id).into())
+        Err(soft_deletion_skip_forbidden(warehouse.warehouse().warehouse_id).into())
     }
 }
 
@@ -517,21 +517,21 @@ pub(crate) fn soft_deletion_skip_forbidden(
 pub(crate) async fn require_file_takeover<A: Authorizer>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
-    warehouse: &ResolvedWarehouse,
+    warehouse: &WarehouseDecisionScope,
 ) -> Result<(), RequireWarehouseActionError> {
-    let allowed = authorizer
-        .is_allowed_warehouse_action(
+    let [allowed] = authorizer
+        .are_allowed_warehouse_actions_arr(
             request_metadata,
             None,
             warehouse,
-            CatalogWarehouseAction::RegisterTable,
+            [CatalogWarehouseAction::RegisterTable],
         )
         .await?
         .into_inner();
     if allowed {
         Ok(())
     } else {
-        Err(file_takeover_forbidden(warehouse.warehouse_id).into())
+        Err(file_takeover_forbidden(warehouse.warehouse().warehouse_id).into())
     }
 }
 

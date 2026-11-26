@@ -81,16 +81,16 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     .await;
     let authorizer = state.v1_state.authz;
     let (event_ctx, view_scope) = event_ctx.emit_authz(authz_context)?;
-    let (warehouse, _namespace, view_info) = view_scope.into_parts();
-    if force && warehouse.tabular_delete_profile.is_soft() {
+    if force && view_scope.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             &authorizer,
             event_ctx.request_metadata_arc(),
             event_ctx.dispatcher().clone(),
-            &warehouse,
+            &view_scope.to_warehouse_scope(),
         )
         .await?;
     }
+    let (warehouse, _namespace, view_info) = view_scope.into_parts();
 
     let view_id = view_info.view_id();
     let event_ctx = event_ctx.resolve(ResolvedView {

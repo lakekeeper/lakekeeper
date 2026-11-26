@@ -22,7 +22,9 @@ use crate::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
-        requested_objects::{AwaitingAuthorization, MissingObject, NamespaceDecisionScope},
+        requested_objects::{
+            AwaitingAuthorization, MissingObject, NamespaceDecisionScope, ObjectBatchDecisionScope,
+        },
     },
 };
 
@@ -395,6 +397,75 @@ pub trait AuthzNamespaceOps: Authorizer {
         }
     }
 
+    /// Decides each of `actions` on the namespace for `for_user`, or for the caller if `None`,
+    /// and requires none of them.
+    async fn are_allowed_namespace_actions_arr<
+        const N: usize,
+        A: Into<Self::NamespaceAction> + Send,
+    >(
+        &self,
+        metadata: &RequestMetadata,
+        for_user: Option<&UserOrRole>,
+        namespace: &NamespaceDecisionScope,
+        actions: [A; N],
+    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
+        let info = &namespace.namespace().namespace;
+        let checks: Vec<(&NamespaceWithParent, Self::NamespaceAction)> = actions
+            .into_iter()
+            .map(|action| (info, action.into()))
+            .collect();
+        let allowed = self
+            .are_allowed_namespace_actions_vec(
+                metadata,
+                for_user,
+                namespace.warehouse(),
+                &namespace.parent_namespaces(),
+                &checks,
+            )
+            .await?
+            .into_allowed();
+        let n_returned = allowed.len();
+        let allowed: [bool; N] = allowed
+            .try_into()
+            .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "namespace"))?;
+        Ok(MustUse::from(allowed))
+    }
+
+    /// Decides, for the caller, `action` on each of `namespaces`, all of them in the warehouse
+    /// of `batch`, such as the namespaces of a page of a listing: one call of the authorizer. A
+    /// namespace that is not in `batch` is refused.
+    async fn are_allowed_namespace_actions_in_batch<T: AuthZNamespaceInfo>(
+        &self,
+        metadata: &RequestMetadata,
+        batch: &ObjectBatchDecisionScope,
+        namespaces: &[T],
+        action: impl Into<Self::NamespaceAction> + Send,
+    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+        let action: Self::NamespaceAction = action.into();
+        let in_batch = |namespace: &T| batch.namespaces().contains_key(&namespace.namespace_id());
+        let checks: Vec<(&T, Self::NamespaceAction)> = namespaces
+            .iter()
+            .filter(|namespace| in_batch(namespace))
+            .map(|namespace| (namespace, action.clone()))
+            .collect();
+        let mut decided = self
+            .are_allowed_namespace_actions_vec(
+                metadata,
+                None,
+                batch.warehouse(),
+                batch.namespaces(),
+                &checks,
+            )
+            .await?
+            .into_allowed()
+            .into_iter();
+        let allowed: Vec<bool> = namespaces
+            .iter()
+            .map(|namespace| in_batch(namespace) && decided.next().unwrap_or(false))
+            .collect();
+        Ok(MustUse::from(allowed))
+    }
+
     async fn is_allowed_namespace_action(
         &self,
         metadata: &RequestMetadata,
@@ -470,6 +541,29 @@ pub trait AuthzNamespaceOps: Authorizer {
 
 impl<T> AuthzNamespaceOps for T where T: Authorizer {}
 
+/// Whether the caller may list everything in the namespace of `namespace`, for a listing that
+/// a request narrows to that namespace. "Not found" for a missing namespace is the outer
+/// error; the authorizer's error is the inner one.
+pub(crate) async fn may_list_everything_in<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    namespace: AwaitingAuthorization<NamespaceDecisionScope>,
+) -> Result<Result<bool, IsAllowedActionError>, AuthZCannotSeeNamespace> {
+    let namespace = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
+    let allowed = authorizer
+        .are_allowed_namespace_actions_arr(
+            metadata,
+            None,
+            &namespace,
+            [CatalogNamespaceAction::ListEverything],
+        )
+        .await;
+    Ok(allowed.map(|allowed| {
+        let [allowed] = allowed.into_inner();
+        allowed
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -480,7 +574,11 @@ mod tests {
     use crate::{
         WarehouseId,
         service::{
-            UserId, authz::tests::HidingAuthorizer, requested_objects::test_objects::answer,
+            UserId,
+            authz::tests::HidingAuthorizer,
+            requested_objects::{
+                WarehouseDecisionScope, namespace_page_batch, test_objects::answer,
+            },
         },
     };
 
@@ -577,6 +675,36 @@ mod tests {
                 "{failure_entity_type:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_a_batch_refuses_a_namespace_it_does_not_hold() {
+        let warehouse_id = WarehouseId::new_random();
+        let warehouse =
+            WarehouseDecisionScope::new(Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)));
+        let namespace =
+            |()| NamespaceHierarchy::new_with_id(warehouse_id, NamespaceId::new_random()).namespace;
+        let [visible, outside, hidden] = [(); 3].map(namespace);
+        let batch = namespace_page_batch(
+            &warehouse,
+            HashMap::new(),
+            &[visible.clone(), hidden.clone()],
+        );
+        let authz = HidingAuthorizer::new();
+        authz.hide(&format!("namespace:{}", hidden.namespace_id()));
+
+        let allowed = authz
+            .are_allowed_namespace_actions_in_batch(
+                &caller(),
+                &batch,
+                &[visible, outside, hidden],
+                CatalogNamespaceAction::IncludeInList,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(allowed, vec![true, false, false]);
     }
 
     /// A refusal names the namespace as the request named it, so an answer never tells the

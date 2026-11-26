@@ -65,11 +65,12 @@ impl NamedTabular {
 
 /// The tabulars one request names, in request order, with their warehouse and the namespaces
 /// of the tabulars found, for a decision on all of them in one round. The batch of a page of a
-/// listing names no tabulars: it holds the namespaces of the tabulars the listing found.
+/// listing names no tabulars: it holds the namespaces of the tabulars the listing found, or the
+/// namespaces of the page and their parents.
 #[derive(Debug, Clone)]
 pub struct ObjectBatchDecisionScope {
     warehouse: ArcResolvedWarehouse,
-    /// The namespaces of the tabulars found and their parents, keyed by id.
+    /// The namespaces of the batch and their parents, keyed by id.
     namespaces: HashMap<NamespaceId, NamespaceWithParent>,
     named_tabulars: Vec<NamedTabular>,
 }
@@ -92,8 +93,8 @@ impl ObjectBatchDecisionScope {
         &self.warehouse
     }
 
-    /// The namespaces of the tabulars found and their parents, keyed by id, as the
-    /// authorizer's `*_impl` methods take them.
+    /// The namespaces of the batch and their parents, keyed by id, as the authorizer's
+    /// `*_impl` methods take them.
     #[must_use]
     pub fn namespaces(&self) -> &HashMap<NamespaceId, NamespaceWithParent> {
         &self.namespaces
@@ -411,6 +412,21 @@ where
         namespaces,
         Vec::new(),
     ))
+}
+
+/// The batch of a page of a namespace listing in the warehouse of `warehouse`: the namespaces
+/// of the page and their parents, as the listing read them in one statement.
+#[must_use]
+pub fn namespace_page_batch(
+    warehouse: &WarehouseDecisionScope,
+    parents: impl IntoIterator<Item = (NamespaceId, NamespaceWithParent)>,
+    page: &[NamespaceWithParent],
+) -> ObjectBatchDecisionScope {
+    let page = page
+        .iter()
+        .map(|namespace| (namespace.namespace_id(), namespace.clone()));
+    let namespaces = parents.into_iter().chain(page).collect();
+    ObjectBatchDecisionScope::new(warehouse.warehouse().clone(), namespaces, Vec::new())
 }
 
 /// A batch whose warehouse is missing, or still older than its tabulars need after a reload.

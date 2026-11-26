@@ -851,7 +851,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             event_ctx.action().action,
             ControlTaskAction::RunNow | ControlTaskAction::RunAt { .. }
         ) && !tabular_expiration_entities.is_empty()
-            && warehouse.tabular_delete_profile.is_soft()
+            && warehouse.warehouse().tabular_delete_profile.is_soft()
         {
             authorize_soft_deletion_skip(
                 &authorizer,
@@ -900,7 +900,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         if !undropped.is_empty() {
             event_ctx.emit_tabular_undropped_by_task_cancel(
-                warehouse,
+                warehouse.into_warehouse(),
                 Arc::new(
                     undropped
                         .into_iter()
@@ -1451,7 +1451,7 @@ async fn check_control_tasks_authorization<
     request_metadata: &RequestMetadata,
     query: &ControlTasksRequest,
     warehouse_id: WarehouseId,
-) -> Result<(ArcResolvedWarehouse, Vec<TabularId>), AuthZError> {
+) -> Result<(WarehouseDecisionScope, Vec<TabularId>), AuthZError> {
     let authorizer = &state.authz;
     let warehouse = resolve_warehouse_by_id(
         state,
@@ -1560,7 +1560,7 @@ async fn check_control_tasks_authorization<
         )
         .await?;
     }
-    Ok((warehouse.into_warehouse(), tabular_expiration_entities))
+    Ok((warehouse, tabular_expiration_entities))
 }
 
 /// Pure validation that runs before `AuthZ` on the schedule endpoint.

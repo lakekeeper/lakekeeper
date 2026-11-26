@@ -68,31 +68,30 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
                 CatalogNamespaceAction::ListViews,
             )
             .await?;
-        Ok::<_, AuthZError>((namespace.to_batch(), namespace.into_parts()))
+        Ok::<_, AuthZError>((namespace.to_batch(), namespace))
     }
     .await;
     let authorizer = state.v1_state.authz;
 
-    let (event_ctx, (batch, (warehouse, namespace))) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (batch, namespace)) = event_ctx.emit_authz(authz_result)?;
 
     let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
-        warehouse: warehouse.clone(),
-        namespace: namespace.namespace.clone(),
+        warehouse: namespace.warehouse().clone(),
+        namespace: namespace.namespace().namespace.clone(),
     }));
 
     // ------------------- BUSINESS LOGIC -------------------
-    let can_list_everything = authorizer
-        .is_allowed_namespace_action(
+    let [can_list_everything] = authorizer
+        .are_allowed_namespace_actions_arr(
             event_ctx.request_metadata(),
             None,
-            &warehouse,
-            &namespace.parents,
-            &namespace.namespace,
-            CatalogNamespaceAction::ListEverything,
+            &namespace,
+            [CatalogNamespaceAction::ListEverything],
         )
         .await
         .map_err(authz_to_error_no_audit)?
         .into_inner();
+    let (_, namespace) = namespace.into_parts();
     let (view_infos, view_uuids, next_page_token) =
         crate::server::fetch_until_full_page::<_, _, _, C>(
             query.page_size,

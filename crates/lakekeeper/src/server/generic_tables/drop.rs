@@ -84,7 +84,7 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
     )
     .await;
     let (event_ctx, (warehouse, info)) = event_ctx.emit_authz(authz_result)?;
-    if force && warehouse.tabular_delete_profile.is_soft() {
+    if force && warehouse.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             authorizer,
             event_ctx.request_metadata_arc(),
@@ -93,6 +93,7 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
         )
         .await?;
     }
+    let warehouse = warehouse.into_warehouse();
     let generic_table_id = info.generic_table_id;
 
     let event_ctx = event_ctx.resolve(ResolvedGenericTable {

@@ -19,18 +19,19 @@ use crate::{
         load_table::storage_access_for,
     },
     service::{
-        NamespaceHierarchy, ResolvedWarehouse, TableInfo,
+        ResolvedWarehouse, TableInfo,
         authz::{
-            ActionOnTable, AuthZCannotSeeTable, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogTableAction, CatalogWarehouseAction, ObjectBelowWarehouse,
-            RequireTableActionError,
+            Authorizer, AuthzWarehouseOps, CatalogTableAction, CatalogWarehouseAction,
+            ObjectBelowWarehouse, storage_permissions_on_created_table,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
             EventDispatcher,
             context::{APIEventActions, ResolutionState, UserProvidedEntity},
         },
-        requested_objects::{AwaitingAuthorization, WarehouseDecisionScope},
+        requested_objects::{
+            AwaitingAuthorization, NamespaceDecisionScope, WarehouseDecisionScope,
+        },
         storage::{StorageCredential, StoragePermissions, credential_revalidate_after_ms},
     },
 };
@@ -103,7 +104,7 @@ pub(super) struct RegisteredTable<'a, A> {
     request_metadata: &'a ArcRequestMetadata,
     dispatcher: &'a EventDispatcher,
     warehouse: &'a ResolvedWarehouse,
-    namespace: &'a NamespaceHierarchy,
+    namespace: &'a NamespaceDecisionScope,
     table_info: &'a TableInfo,
     table_metadata: Arc<TableMetadata>,
     metadata_location: String,
@@ -174,52 +175,17 @@ pub(super) async fn registered_table_result<A: Authorizer>(
 }
 
 /// Asked once the table is committed, so the authorizer sees what creating it conferred.
-/// As on `loadTable`, `GetMetadata` decides access and `ReadData`/`WriteData` the credentials.
 async fn storage_permissions_on_registered_table<A: Authorizer>(
     table: &RegisteredTable<'_, A>,
 ) -> Result<Option<StoragePermissions>> {
-    let on_table = |action| {
-        (
-            &table.namespace.namespace,
-            ActionOnTable {
-                info: table.table_info,
-                action,
-                user: None,
-                is_delegated_execution: false,
-            },
-        )
-    };
     let table_ident = &table.table_info.tabular_ident;
-    let decision = table
-        .authorizer
-        .are_allowed_table_actions_vec(
-            table.request_metadata,
-            table.warehouse,
-            &table.namespace.parents_by_id(),
-            &[
-                on_table(CatalogTableAction::GetMetadata),
-                on_table(CatalogTableAction::ReadData),
-                on_table(CatalogTableAction::WriteData),
-            ],
-        )
-        .await
-        .map_err(RequireTableActionError::from)
-        .and_then(|decisions| {
-            let [can_get_metadata, can_read, can_write] = decisions.into_allowed()[..] else {
-                unreachable!("a batch of three actions has three decisions");
-            };
-            if can_get_metadata {
-                Ok(StoragePermissions::from_data_privileges(
-                    can_read, can_write,
-                ))
-            } else {
-                Err(AuthZCannotSeeTable::new_forbidden(
-                    table.warehouse.warehouse_id,
-                    table_ident.clone(),
-                )
-                .into())
-            }
-        });
+    let decision = storage_permissions_on_created_table(
+        table.authorizer,
+        table.request_metadata,
+        table.namespace,
+        table.table_info,
+    )
+    .await;
     // Recorded as `loadTable` records it: the create on the namespace was allowed and is done.
     decision.map_err(|refusal| {
         APIEventContext::for_table(

@@ -258,31 +258,30 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     event_ctx.action().clone(),
                 )
                 .await?;
-            Ok::<_, AuthZError>((namespace.to_batch(), namespace.into_parts()))
+            Ok::<_, AuthZError>((namespace.to_batch(), namespace))
         }
         .await;
         let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (batch, (warehouse, namespace))) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (batch, namespace)) = event_ctx.emit_authz(authz_result)?;
 
         let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
-            warehouse: warehouse.clone(),
-            namespace: namespace.namespace.clone(),
+            warehouse: namespace.warehouse().clone(),
+            namespace: namespace.namespace().namespace.clone(),
         }));
 
         // ------------------- BUSINESS LOGIC -------------------
-        let can_list_everything = authorizer
-            .is_allowed_namespace_action(
+        let [can_list_everything] = authorizer
+            .are_allowed_namespace_actions_arr(
                 event_ctx.request_metadata(),
                 None,
-                &warehouse,
-                &namespace.parents,
-                &namespace.namespace,
-                CatalogNamespaceAction::ListEverything,
+                &namespace,
+                [CatalogNamespaceAction::ListEverything],
             )
             .await
             .map_err(authz_to_error_no_audit)?
             .into_inner();
+        let (_, namespace) = namespace.into_parts();
         let (table_infos, table_uuids, next_page_token) =
             server::fetch_until_full_page::<_, _, _, C>(
                 query.page_size,
@@ -450,9 +449,9 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let authz_result = authorizer
             .require_namespace_action(event_ctx.request_metadata(), namespace.into(), action)
             .await;
-        let (event_ctx, namespace) = event_ctx.emit_authz(authz_result)?;
-        let warehouse_scope = namespace.to_warehouse_scope();
-        let (_, namespace) = namespace.into_parts();
+        let (event_ctx, namespace_scope) = event_ctx.emit_authz(authz_result)?;
+        let warehouse_scope = namespace_scope.to_warehouse_scope();
+        let namespace = namespace_scope.namespace();
 
         let table_location = parse_location(table_metadata.location(), StatusCode::BAD_REQUEST)?;
         validate_table_properties(table_metadata.properties().keys())?;
@@ -640,7 +639,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 .request_metadata(&grant_request_metadata)
                 .dispatcher(&grant_dispatcher)
                 .warehouse(&warehouse)
-                .namespace(&namespace)
+                .namespace(&namespace_scope)
                 .table_info(&table_info)
                 .table_metadata(table_metadata)
                 .metadata_location(metadata_location_str)
@@ -880,16 +879,16 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await;
         let authorizer = state.v1_state.authz;
         let (event_ctx, table_scope) = event_ctx.emit_authz(authz_result)?;
-        let (warehouse, _ns, table_info) = table_scope.into_parts();
-        if force && warehouse.tabular_delete_profile.is_soft() {
+        if force && table_scope.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
                 event_ctx.request_metadata_arc(),
                 event_ctx.dispatcher().clone(),
-                &warehouse,
+                &table_scope.to_warehouse_scope(),
             )
             .await?;
         }
+        let (warehouse, _ns, table_info) = table_scope.into_parts();
 
         let table_id = table_info.table_id();
         let event_ctx = event_ctx.resolve(ResolvedTable {
@@ -1247,7 +1246,7 @@ async fn authorize_register_overwrite<A: Authorizer, C: CatalogStore, S: SecretS
             &state.authz,
             event_ctx.request_metadata_arc(),
             event_ctx.dispatcher().clone(),
-            warehouse.warehouse(),
+            warehouse,
         )
         .await?;
     }

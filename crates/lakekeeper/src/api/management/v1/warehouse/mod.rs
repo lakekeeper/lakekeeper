@@ -39,16 +39,15 @@ use crate::{
     server::{UnfilteredPage, maybe_get_secret},
     service::{
         AllowedFormatVersions, ArcProjectId, ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE,
-        CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogTaskOps,
-        CatalogWarehouseOps, EnsureWarehouseSpecMutableError, NamespaceId, State, TabularId,
-        TabularListFlags, Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
+        CachePolicy, CatalogStore, CatalogTabularOps, CatalogTaskOps, CatalogWarehouseOps,
+        EnsureWarehouseSpecMutableError, NamespaceId, State, TabularId, TabularListFlags,
+        Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
         WarehouseFormatVersionPolicy, WarehouseSpecLocked, WriteTransaction,
         authz::{
-            AuthZError, AuthZProjectOps, AuthZTableOps, Authorizer, AuthzNamespaceOps,
-            AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogProjectAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
-            GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
-            emit_bootstrap_grants_async, write_bootstrap_grants,
+            AuthZError, AuthZProjectOps, AuthZTableOps, Authorizer, AuthzWarehouseOps,
+            CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction, CatalogViewAction,
+            CatalogWarehouseAction, GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
+            emit_bootstrap_grants_async, may_list_everything_in, write_bootstrap_grants,
         },
         events::{
             APIEventContext,
@@ -58,7 +57,8 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_listed_warehouses, resolve_parents_of_tabulars, resolve_warehouse_by_id,
+            resolve_listed_warehouses, resolve_namespace_by_id, resolve_parents_of_tabulars,
+            resolve_warehouse_by_id,
         },
         secrets::SecretStore,
         storage::validation::{
@@ -2149,22 +2149,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let can_list_everything = if can_list_everything {
             can_list_everything
         } else if let Some(namespace_id) = query.namespace_id {
-            let namespace = C::get_namespace(warehouse_id, namespace_id, catalog.clone()).await;
-            let namespace = authorizer
-                .require_namespace_presence(warehouse_id, namespace_id, namespace)
-                .map_err(|e| event_ctx.emit_late_authz_failure(e))?;
-            authorizer
-                .is_allowed_namespace_action(
-                    event_ctx.request_metadata(),
-                    None,
-                    warehouse.warehouse(),
-                    &namespace.parents,
-                    &namespace.namespace,
-                    CatalogNamespaceAction::ListEverything,
-                )
+            let namespace = resolve_namespace_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                warehouse_id,
+                namespace_id,
+            )
+            .await
+            .map_err(|e| event_ctx.emit_late_authz_failure(AuthZError::from(e)))?;
+            may_list_everything_in(authorizer, event_ctx.request_metadata(), namespace)
                 .await
+                .map_err(|e| event_ctx.emit_late_authz_failure(e))?
                 .map_err(authz_to_error_no_audit)?
-                .into_inner()
         } else {
             can_list_everything
         };

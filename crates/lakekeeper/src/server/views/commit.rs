@@ -35,7 +35,7 @@ use crate::{
         tabular::require_empty_location,
         views::{
             owner_property::{self, PropertyWrites},
-            security_mode::{self, SecurityModeSwitches, SwitchRecords, SwitchTarget},
+            security_mode::{self, SecurityModeSwitches, SwitchRecords},
             validate_view_updates,
         },
     },
@@ -190,17 +190,18 @@ async fn authorize_commit<A: Authorizer, C: CatalogStore, S: SecretStore>(
     )
     .await;
     let authz_result = match authz_result {
-        Ok(view) => {
-            let (warehouse, namespace, view_info) = view.into_parts();
-            decide_security_mode_switches::<C>(request, rules, &view_info, state.catalog.clone())
-                .await
-                .map(|switches| (warehouse, namespace, view_info, switches))
-        }
+        Ok(view) => decide_security_mode_switches::<C>(
+            request,
+            rules,
+            view.tabular(),
+            state.catalog.clone(),
+        )
+        .await
+        .map(|switches| (view, switches)),
         Err(e) => Err(e),
     };
 
-    let (event_ctx, (warehouse, namespace, view_info, switches)) =
-        event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (view, switches)) = event_ctx.emit_authz(authz_result)?;
     security_mode::authorize_security_mode_switches(
         &state.authz,
         SwitchRecords {
@@ -208,14 +209,11 @@ async fn authorize_commit<A: Authorizer, C: CatalogStore, S: SecretStore>(
             dispatcher: event_ctx.dispatcher(),
             view: &event_ctx.user_provided_entity_arc(),
         },
-        SwitchTarget {
-            warehouse: &warehouse,
-            namespace: &namespace,
-            view: &view_info,
-        },
+        &view,
         &switches,
     )
     .await?;
+    let (warehouse, _, view_info) = view.into_parts();
     Ok((event_ctx, warehouse, view_info, switches))
 }
 

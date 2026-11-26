@@ -378,3 +378,37 @@ pub trait AuthZViewOps: Authorizer {
 }
 
 impl<T> AuthZViewOps for T where T: Authorizer {}
+
+/// Whether the caller, or `owner` checked as the view of `view` will run, as in a DEFINER
+/// chain, may switch the view's security mode.
+///
+/// # Errors
+/// The authorizer's error.
+pub(crate) async fn may_change_security_mode<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    view: &ViewDecisionScope,
+    owner: Option<&UserOrRole>,
+) -> Result<bool, IsAllowedActionError> {
+    let principal = ActingPrincipal {
+        user: owner.cloned(),
+        is_delegated_execution: owner.is_some(),
+    };
+    let decisions = are_allowed_tabular_actions::<ViewKind, A, ViewInfo>(
+        authorizer,
+        metadata,
+        view.warehouse(),
+        &view.parent_namespaces(),
+        vec![(
+            &view.namespace().namespace,
+            view.tabular(),
+            CatalogViewAction::ChangeSecurityMode.into(),
+            principal,
+        )],
+    )
+    .await?;
+    let [decision] = &decisions[..] else {
+        unreachable!("a batch of one action has one decision");
+    };
+    Ok(decision.allowed)
+}
