@@ -394,6 +394,32 @@ impl TagTarget {
     }
 }
 
+/// One read of [`CatalogStore::list_tags_on_targets_impl`]: the tags directly on one
+/// object, or every column tag of one tabular.
+///
+/// [`CatalogStore::list_tags_on_targets_impl`]: crate::service::CatalogStore::list_tags_on_targets_impl
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TagsToRead {
+    /// The tags directly on this object. A tabular's own tags do not include its columns.
+    Target(TagTarget),
+    /// Every column tag of this tabular, whatever the field id. Each row comes back as a
+    /// [`TagTarget::Column`] carrying the kind given here.
+    AllColumnsOf {
+        warehouse_id: WarehouseId,
+        tabular_id: TabularId,
+    },
+}
+
+impl TagsToRead {
+    #[must_use]
+    pub fn warehouse_id(&self) -> WarehouseId {
+        match self {
+            TagsToRead::Target(target) => target.warehouse_id(),
+            TagsToRead::AllColumnsOf { warehouse_id, .. } => *warehouse_id,
+        }
+    }
+}
+
 /// A registered tag name in a project's vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagDefinition {

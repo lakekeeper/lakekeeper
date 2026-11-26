@@ -14,7 +14,7 @@ use lakekeeper::{
         RemoveTagError, Result, TableId, TabularId, Tag, TagAttachmentFilter, TagDefinition,
         TagDefinitionId, TagDefinitionIdNotFound, TagDefinitionInUse, TagId, TagNameAlreadyExists,
         TagNotFound, TagScope, TagSource, TagTarget, TagTargetNotFound, TagValueKind, TagWithName,
-        UpdateTagDefinitionError, UpdateTagDefinitionRequest, ViewId, WarehouseId,
+        TagsToRead, UpdateTagDefinitionError, UpdateTagDefinitionRequest, ViewId, WarehouseId,
     },
 };
 use sqlx::{Postgres, Transaction};
@@ -766,9 +766,10 @@ where
         .collect())
 }
 
-/// The direct tags on every target in `targets`, echoing the caller's own `TagTarget`.
+/// The direct tags of every read in `reads`, echoing the caller's own `TagTarget`. A row of
+/// an `AllColumnsOf` read comes back as a `Column` target with the kind given there.
 ///
-/// The batched form of [`list_tags_for_target`]. One arm per target shape, so each arm keeps
+/// The batched form of [`list_tags_for_target`]. One arm per read shape, so each arm keeps
 /// the sargable predicates the single-target read needs: the unique index serves the
 /// warehouse and namespace arms, `tag_tabular_idx` the tabular and column arms.
 ///
@@ -776,22 +777,23 @@ where
 /// on soft-deleted tabulars are included. Two entries naming one tabular under different
 /// kinds collide, and the later one takes every row.
 ///
-/// Unordered — the caller buckets per target anyway.
+/// Unordered — the caller buckets per target anyway. Each row comes back once, even if
+/// several reads ask for it.
 ///
-/// Row count is the sum over `targets` of the definitions on each. Tag definitions are
+/// Row count is the sum over `reads` of the definitions on each. Tag definitions are
 /// customer data with no cap, so a large batch can return thousands of rows.
 ///
-/// Every arm with more than one array over-matches: the namespace and tabular arms cross
-/// two arrays, the column arm three. The maps below drop what was not asked for, so the
-/// result is exact, but more rows may be fetched than returned.
+/// Every arm with more than one array over-matches: the namespace, tabular and
+/// all-columns arms cross two arrays, the column arm three. The maps below drop what was
+/// not asked for, so the result is exact, but more rows may be fetched than returned.
 pub(crate) async fn list_tags_on_targets<'e, 'c: 'e, E>(
-    targets: &[TagTarget],
+    reads: &[TagsToRead],
     connection: E,
 ) -> Result<Vec<TagWithName>, CatalogBackendError>
 where
     E: sqlx::Executor<'c, Database = sqlx::Postgres>,
 {
-    if targets.is_empty() {
+    if reads.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -810,7 +812,22 @@ where
     let mut namespaces: HashMap<(Uuid, Uuid), TagTarget> = HashMap::new();
     let mut tabulars: HashMap<(Uuid, Uuid), TagTarget> = HashMap::new();
     let mut columns: HashMap<(Uuid, Uuid, i32), TagTarget> = HashMap::new();
-    for target in targets {
+    let mut all_columns_warehouses: Vec<Uuid> = Vec::new();
+    let mut all_columns_tabulars: Vec<Uuid> = Vec::new();
+    let mut all_columns: HashMap<(Uuid, Uuid), TabularId> = HashMap::new();
+    for read in reads {
+        let target = match read {
+            TagsToRead::Target(target) => target,
+            TagsToRead::AllColumnsOf {
+                warehouse_id,
+                tabular_id,
+            } => {
+                all_columns_warehouses.push(**warehouse_id);
+                all_columns_tabulars.push(*tabular_id.as_ref());
+                all_columns.insert((**warehouse_id, *tabular_id.as_ref()), *tabular_id);
+                continue;
+            }
+        };
         let wh = *target.warehouse_id();
         match target {
             TagTarget::Warehouse(_) => {
@@ -853,6 +870,8 @@ where
         &mut tabular_ids,
         &mut column_warehouses,
         &mut column_tabulars,
+        &mut all_columns_warehouses,
+        &mut all_columns_tabulars,
     ] {
         ids.sort_unstable();
         ids.dedup();
@@ -884,6 +903,8 @@ where
                AND t.namespace_id IS NULL AND t.field_id IS NULL)
            OR (t.warehouse_id = ANY($6) AND t.tabular_id = ANY($7)
                AND t.namespace_id IS NULL AND t.field_id = ANY($8))
+           OR (t.warehouse_id = ANY($9) AND t.tabular_id = ANY($10)
+               AND t.namespace_id IS NULL AND t.field_id IS NOT NULL)
         "#,
         &warehouse_ids,
         &namespace_warehouses,
@@ -893,6 +914,8 @@ where
         &column_warehouses,
         &column_tabulars,
         &column_fields,
+        &all_columns_warehouses,
+        &all_columns_tabulars,
     )
     .fetch_all(connection)
     .await
@@ -903,15 +926,26 @@ where
         .filter_map(|r| {
             // Most specific first: field_id means a column, tabular_id a tabular.
             let target = match (r.namespace_id, r.tabular_id, r.field_id) {
-                (_, Some(tabular_id), Some(field_id)) => {
-                    columns.get(&(r.warehouse_id, tabular_id, field_id))
+                (_, Some(tabular_id), Some(field_id)) => columns
+                    .get(&(r.warehouse_id, tabular_id, field_id))
+                    .copied()
+                    .or_else(|| {
+                        all_columns
+                            .get(&(r.warehouse_id, tabular_id))
+                            .map(|tabular_id| TagTarget::Column {
+                                warehouse_id: WarehouseId::from(r.warehouse_id),
+                                tabular_id: *tabular_id,
+                                field_id,
+                            })
+                    }),
+                (_, Some(tabular_id), None) => tabulars.get(&(r.warehouse_id, tabular_id)).copied(),
+                (Some(namespace_id), None, _) => {
+                    namespaces.get(&(r.warehouse_id, namespace_id)).copied()
                 }
-                (_, Some(tabular_id), None) => tabulars.get(&(r.warehouse_id, tabular_id)),
-                (Some(namespace_id), None, _) => namespaces.get(&(r.warehouse_id, namespace_id)),
-                (None, None, _) => warehouses.get(&r.warehouse_id),
+                (None, None, _) => warehouses.get(&r.warehouse_id).copied(),
             };
             // A miss is the cross product over-matching: not asked for, so drop the row.
-            let target = *target?;
+            let target = target?;
             Some(TagWithName {
                 tag: Tag {
                     tag_id: TagId::new(r.tag_id),
@@ -2707,9 +2741,7 @@ mod tests {
 
         // The chain an authorizer would ask for. The column tag is not in it: nobody
         // named that target.
-        let rows = list_tags_on_targets(&[wh_target, ns_target, table_target], &pool)
-            .await
-            .unwrap();
+        let rows = tags_on(&[wh_target, ns_target, table_target], &pool).await;
         let mut got: Vec<(TagTarget, &str, Option<&str>)> = rows
             .iter()
             .map(|r| {
@@ -2740,19 +2772,14 @@ mod tests {
         );
 
         // Named explicitly, the column returns its own tag and nothing else.
-        let rows = list_tags_on_targets(&[column_target], &pool).await.unwrap();
+        let rows = tags_on(&[column_target], &pool).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tag.target, column_target);
         assert_eq!(rows[0].definition_name, "pii");
 
         // A target that does not exist gives no rows and no error, like the per-target read.
         let untagged = TagTarget::Warehouse(WarehouseId::from(Uuid::now_v7()));
-        assert!(
-            list_tags_on_targets(&[untagged], &pool)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(tags_on(&[untagged], &pool).await.is_empty());
 
         // The kind is echoed from the caller's entry, never re-read: the row holds a bare
         // `tabular_id`. This is what lets the statement skip the join to `tabular`.
@@ -2760,7 +2787,7 @@ mod tests {
             warehouse_id,
             tabular_id: TabularId::View(ViewId::from(*table_id)),
         };
-        let rows = list_tags_on_targets(&[as_view], &pool).await.unwrap();
+        let rows = tags_on(&[as_view], &pool).await;
         let mut names: Vec<&str> = rows.iter().map(|r| r.definition_name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, vec!["pii", "tier"]);
@@ -2816,17 +2843,174 @@ mod tests {
         .unwrap();
         txn.commit().await.unwrap();
 
-        let rows = list_tags_on_targets(&[column(table_one, 1), column(table_two, 2)], &pool)
-            .await
-            .unwrap();
+        let rows = tags_on(&[column(table_one, 1), column(table_two, 2)], &pool).await;
         assert!(rows.is_empty(), "unrequested (tabular, field) pair leaked");
 
         // Asking for the pair that is actually tagged returns it.
-        let rows = list_tags_on_targets(&[column(table_one, 2)], &pool)
-            .await
-            .unwrap();
+        let rows = tags_on(&[column(table_one, 2)], &pool).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tag.target, column(table_one, 2));
+    }
+
+    /// `AllColumnsOf` returns every column tag of the named tabulars, echoed under the kind
+    /// given, in the same statement as the other reads, and nothing of a tabular that was
+    /// not named.
+    #[sqlx::test]
+    async fn test_list_tags_on_targets_reads_all_columns_of(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        let (table_one, _) =
+            create_table_with_schema(state.clone(), warehouse_id, two_col_schema()).await;
+        let (table_two, _) =
+            create_table_with_schema(state.clone(), warehouse_id, two_col_schema()).await;
+        let def = marker_definition(&pool, &project_id, "pii").await;
+
+        let column = |table: TableId, field_id: i32| TagTarget::Column {
+            warehouse_id,
+            tabular_id: TabularId::Table(table),
+            field_id,
+        };
+        let table_target = |table: TableId| TagTarget::Tabular {
+            warehouse_id,
+            tabular_id: TabularId::Table(table),
+        };
+        let all_columns_of = |table: TableId| TagsToRead::AllColumnsOf {
+            warehouse_id,
+            tabular_id: TabularId::Table(table),
+        };
+        let mut txn = pool.begin().await.unwrap();
+        for target in [
+            column(table_one, 1),
+            column(table_one, 2),
+            column(table_two, 1),
+            table_target(table_one),
+        ] {
+            apply_tag(
+                TagId::new_random(),
+                def,
+                target,
+                None,
+                TagSource::Manual,
+                &mut txn,
+            )
+            .await
+            .unwrap();
+        }
+        txn.commit().await.unwrap();
+
+        let mut targets: Vec<TagTarget> = list_tags_on_targets(
+            &[
+                TagsToRead::Target(table_target(table_one)),
+                all_columns_of(table_one),
+            ],
+            &pool,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.tag.target)
+        .collect();
+        targets.sort_by_key(|target| match target {
+            TagTarget::Column { field_id, .. } => *field_id,
+            _ => 0,
+        });
+        assert_eq!(
+            targets,
+            vec![
+                table_target(table_one),
+                column(table_one, 1),
+                column(table_one, 2)
+            ]
+        );
+
+        // Columns alone, with no other read. The view spelling is echoed back.
+        let rows = list_tags_on_targets(
+            &[TagsToRead::AllColumnsOf {
+                warehouse_id,
+                tabular_id: TabularId::View(ViewId::from(*table_two)),
+            }],
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].tag.target,
+            TagTarget::Column {
+                warehouse_id,
+                tabular_id: TabularId::View(ViewId::from(*table_two)),
+                field_id: 1,
+            }
+        );
+    }
+
+    /// A row that several reads ask for comes back once: a repeated target, and a column
+    /// named both on its own and through all columns of its table.
+    #[sqlx::test]
+    async fn test_list_tags_on_targets_returns_each_row_once(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        let (table_id, _) =
+            create_table_with_schema(state.clone(), warehouse_id, two_col_schema()).await;
+        let def = marker_definition(&pool, &project_id, "pii").await;
+
+        let table = TagTarget::Tabular {
+            warehouse_id,
+            tabular_id: TabularId::Table(table_id),
+        };
+        let column = TagTarget::Column {
+            warehouse_id,
+            tabular_id: TabularId::Table(table_id),
+            field_id: 2,
+        };
+        let warehouse = TagTarget::Warehouse(warehouse_id);
+        let mut txn = pool.begin().await.unwrap();
+        for target in [warehouse, table, column] {
+            apply_tag(
+                TagId::new_random(),
+                def,
+                target,
+                None,
+                TagSource::Manual,
+                &mut txn,
+            )
+            .await
+            .unwrap();
+        }
+        txn.commit().await.unwrap();
+
+        let rows = list_tags_on_targets(
+            &[
+                TagsToRead::Target(warehouse),
+                TagsToRead::Target(table),
+                TagsToRead::Target(warehouse),
+                TagsToRead::Target(table),
+                TagsToRead::Target(column),
+                TagsToRead::AllColumnsOf {
+                    warehouse_id,
+                    tabular_id: TabularId::Table(table_id),
+                },
+            ],
+            &pool,
+        )
+        .await
+        .unwrap();
+        let mut targets: Vec<TagTarget> = rows.iter().map(|row| row.tag.target).collect();
+        targets.sort_by_key(|target| match target {
+            TagTarget::Warehouse(_) => 0,
+            TagTarget::Namespace { .. } => 1,
+            TagTarget::Tabular { .. } => 2,
+            TagTarget::Column { .. } => 3,
+        });
+        assert_eq!(targets, vec![warehouse, table, column]);
+    }
+
+    /// The batched read of exactly these targets.
+    async fn tags_on(targets: &[TagTarget], pool: &sqlx::PgPool) -> Vec<TagWithName> {
+        let reads: Vec<TagsToRead> = targets.iter().copied().map(TagsToRead::Target).collect();
+        list_tags_on_targets(&reads, pool).await.unwrap()
     }
 
     /// One marker definition, scoped to warehouse, namespace, table and column.
@@ -2901,13 +3085,10 @@ mod tests {
                 tabular_id: TabularId::Table(TableId::from(Uuid::now_v7())),
             },
         ];
-        assert_eq!(
-            list_tags_on_targets(&requested, &pool).await.unwrap(),
-            Vec::new()
-        );
+        assert_eq!(tags_on(&requested, &pool).await, Vec::new());
 
         // The target that really carries it still gets it.
-        let rows = list_tags_on_targets(&[tagged], &pool).await.unwrap();
+        let rows = tags_on(&[tagged], &pool).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tag.target, tagged);
     }
@@ -2963,10 +3144,7 @@ mod tests {
                 namespace_id: NamespaceId::new(Uuid::now_v7()),
             },
         ];
-        assert_eq!(
-            list_tags_on_targets(&requested, &pool).await.unwrap(),
-            Vec::new()
-        );
+        assert_eq!(tags_on(&requested, &pool).await, Vec::new());
     }
 
     /// These four WHERE arms duplicate four in `list_tags_for_target` and will drift. For a
@@ -3022,7 +3200,7 @@ mod tests {
         txn.commit().await.unwrap();
 
         for target in targets {
-            let mut batched = list_tags_on_targets(&[target], &pool).await.unwrap();
+            let mut batched = tags_on(&[target], &pool).await;
             let mut single = list_tags_for_target(target, &pool).await.unwrap();
             batched.sort_by_key(|r| *r.tag.tag_id);
             single.sort_by_key(|r| *r.tag.tag_id);
@@ -3051,17 +3229,24 @@ mod tests {
             warehouse_id,
             tabular_id: TabularId::Table(table_id),
         };
+        let column = TagTarget::Column {
+            warehouse_id,
+            tabular_id: TabularId::Table(table_id),
+            field_id: 1,
+        };
         let mut txn = pool.begin().await.unwrap();
-        apply_tag(
-            TagId::new_random(),
-            def,
-            target,
-            None,
-            TagSource::Manual,
-            &mut txn,
-        )
-        .await
-        .unwrap();
+        for target in [target, column] {
+            apply_tag(
+                TagId::new_random(),
+                def,
+                target,
+                None,
+                TagSource::Manual,
+                &mut txn,
+            )
+            .await
+            .unwrap();
+        }
         txn.commit().await.unwrap();
 
         sqlx::query!(
@@ -3073,10 +3258,23 @@ mod tests {
         .await
         .unwrap();
 
-        let rows = list_tags_on_targets(&[target], &pool).await.unwrap();
+        let rows = tags_on(&[target], &pool).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tag.target, target);
         assert_eq!(rows[0].definition_name, "pii");
+
+        // Its columns keep their tags too.
+        let rows = list_tags_on_targets(
+            &[TagsToRead::AllColumnsOf {
+                warehouse_id,
+                tabular_id: TabularId::Table(table_id),
+            }],
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tag.target, column);
     }
 
     /// The batched read plus [`resolve_effective_tags_from_chain`] must answer what the API
@@ -3196,7 +3394,7 @@ mod tests {
         txn.commit().await.unwrap();
 
         // One read serves every object below, as an authorizer would use it.
-        let rows = list_tags_on_targets(
+        let rows = tags_on(
             &[
                 table_target,
                 inner_target,
@@ -3208,8 +3406,7 @@ mod tests {
             ],
             &pool,
         )
-        .await
-        .unwrap();
+        .await;
 
         // Each object's own line of descent, nearest first.
         let table_ancestors = vec![inner_target, outer_target, wh_target];
