@@ -1145,14 +1145,15 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
 
         // ------------------- Business Logic -------------------
-        let warehouses = resolve_listed_warehouses(
-            C::list_warehouses(
-                event_ctx.user_provided_entity(),
-                request.warehouse_status,
-                context.v1_state.catalog,
-            )
-            .await?,
-        );
+        let warehouses = C::list_warehouses(
+            event_ctx.user_provided_entity(),
+            request.warehouse_status,
+            context.v1_state.catalog.clone(),
+        )
+        .await?;
+        let warehouses = resolve_listed_warehouses(&context.v1_state, warehouses)
+            .await
+            .map_err(ErrorModel::from)?;
 
         let allowed_warehouses: Vec<_> = authorizer
             .are_allowed_warehouse_actions(

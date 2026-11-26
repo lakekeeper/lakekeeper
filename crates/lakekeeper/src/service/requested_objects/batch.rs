@@ -8,7 +8,7 @@ use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope,
     FoundOrMissing, GenericTableDecisionScope, ResolveRequestedObjectsError, Resolved,
     TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope, found_or_missing,
-    load_warehouse, refresh_parents_to_versions_of,
+    load_warehouse, read_decision_tags, refresh_parents_to_versions_of,
 };
 use crate::{
     WarehouseId,
@@ -16,7 +16,7 @@ use crate::{
         ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogNamespaceOps, CatalogStore,
         CatalogTabularOps, NamespaceId, NamespaceIdent, NamespaceWithParent, SecretStore, State,
         TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularIdentOrId,
-        TabularIdentOwned, TabularListFlags, ViewOrTableInfo, authz::Authorizer,
+        TabularIdentOwned, TabularListFlags, TagTarget, ViewOrTableInfo, authz::Authorizer,
         events::context::EntityType,
     },
 };
@@ -42,6 +42,24 @@ impl NamedTabular {
             Self::Table(FoundOrMissing::Missing(_))
             | Self::View(FoundOrMissing::Missing(_))
             | Self::GenericTable(FoundOrMissing::Missing(_)) => None,
+        }
+    }
+
+    /// The same tabular; if it was found, its scope with the tags `tags` of its round.
+    fn with_tags(self, tags: &ArcTagsOfRequestedObjects) -> Self {
+        match self {
+            Self::Table(FoundOrMissing::Found(table)) => {
+                Self::Table(FoundOrMissing::Found(table.with_tags(tags.clone())))
+            }
+            Self::View(FoundOrMissing::Found(view)) => {
+                Self::View(FoundOrMissing::Found(view.with_tags(tags.clone())))
+            }
+            Self::GenericTable(FoundOrMissing::Found(generic_table)) => {
+                Self::GenericTable(FoundOrMissing::Found(generic_table.with_tags(tags.clone())))
+            }
+            missing @ (Self::Table(FoundOrMissing::Missing(_))
+            | Self::View(FoundOrMissing::Missing(_))
+            | Self::GenericTable(FoundOrMissing::Missing(_))) => missing,
         }
     }
 
@@ -223,6 +241,7 @@ where
     if !namespace_ids.is_empty() {
         namespaces.extend(C::get_namespaces_by_id(warehouse_id, &namespace_ids, catalog()).await?);
     }
+    let earlier = warehouse.tags().clone();
     let warehouse = warehouse.warehouse().clone();
     let found = found_by_id.iter().chain(found_by_name.values());
     let Some(parents) = refresh_parents_to_versions_of(state, warehouse, namespaces, found).await?
@@ -243,7 +262,17 @@ where
             }
         })
         .collect();
-    Ok(ObjectBatchDecisionScope::new(parents.warehouse, parents.namespaces, named_tabulars).into())
+    let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
+    let batch = batch_with_tags(
+        state,
+        Some(&earlier),
+        warehouse,
+        namespaces,
+        named_tabulars,
+        [],
+    )
+    .await?;
+    Ok(batch.into())
 }
 
 /// The tabular named by `id`, from what was loaded: `found` if it is of the kind `id` names.
@@ -393,7 +422,9 @@ where
             ))
         })
         .collect();
-    Ok(ObjectBatchDecisionScope::new(parents.warehouse, parents.namespaces, named).into())
+    let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
+    let batch = batch_with_tags(state, None, warehouse, namespaces, named, []).await?;
+    Ok(batch.into())
 }
 
 /// The batch of a page of `tabulars` that a listing of the warehouse of `warehouse` found, such
@@ -421,27 +452,101 @@ where
         .collect_vec();
     let namespaces =
         C::get_namespaces_by_id(warehouse_id, &namespace_ids, state.catalog.clone()).await?;
+    let listed = tabulars.iter().map(BasicTabularInfo::tabular_id);
+    let earlier = Some(warehouse.tags());
     let warehouse = warehouse.warehouse().clone();
-    Ok(ObjectBatchDecisionScope::new(
-        warehouse,
-        namespaces,
-        Vec::new(),
-    ))
+    batch_with_tags(state, earlier, warehouse, namespaces, Vec::new(), listed).await
+}
+
+/// The batch of a page of the tabulars `tabulars` that a listing of the namespace of `batch`
+/// found: `batch`, with the tags of the tabulars. A listing only filters what the store found,
+/// so the batch awaits no decision.
+///
+/// # Errors
+/// The store's error if it cannot read the tags.
+pub async fn resolve_listed_tabulars<A, C, S>(
+    state: &State<A, C, S>,
+    batch: &ObjectBatchDecisionScope,
+    tabulars: impl IntoIterator<Item = TabularId>,
+) -> Result<ObjectBatchDecisionScope, ResolveRequestedObjectsError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let warehouse_id = batch.warehouse().warehouse_id;
+    let targets = tabulars.into_iter().map(|tabular_id| TagTarget::Tabular {
+        warehouse_id,
+        tabular_id,
+    });
+    let tags = read_decision_tags(state, Some(batch.tags()), targets).await?;
+    Ok(batch.clone().with_tags(tags))
 }
 
 /// The batch of a page of a namespace listing in the warehouse of `warehouse`: the namespaces
-/// of the page and their parents, as the listing read them in one statement.
-#[must_use]
-pub fn namespace_page_batch(
+/// of the page and their parents, as the listing read them in one statement, with their tags.
+///
+/// # Errors
+/// The store's error if it cannot read the tags.
+pub async fn resolve_namespace_page<A, C, S>(
+    state: &State<A, C, S>,
     warehouse: &WarehouseDecisionScope,
     parents: impl IntoIterator<Item = (NamespaceId, NamespaceWithParent)>,
     page: &[NamespaceWithParent],
-) -> ObjectBatchDecisionScope {
+) -> Result<ObjectBatchDecisionScope, ResolveRequestedObjectsError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
     let page = page
         .iter()
         .map(|namespace| (namespace.namespace_id(), namespace.clone()));
     let namespaces = parents.into_iter().chain(page).collect();
-    ObjectBatchDecisionScope::new(warehouse.warehouse().clone(), namespaces, Vec::new())
+    let earlier = Some(warehouse.tags());
+    let warehouse = warehouse.warehouse().clone();
+    batch_with_tags(state, earlier, warehouse, namespaces, Vec::new(), []).await
+}
+
+/// The batch of `named` in `warehouse`, with the tags of the warehouse, of every namespace of
+/// `namespaces`, and of each tabular `named` found or `listed` holds. `earlier` holds the tags
+/// an earlier round of the request read. The scopes of the tabulars found share the batch's
+/// tags.
+async fn batch_with_tags<A, C, S>(
+    state: &State<A, C, S>,
+    earlier: Option<&ArcTagsOfRequestedObjects>,
+    warehouse: ArcResolvedWarehouse,
+    namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+    named: Vec<NamedTabular>,
+    listed: impl IntoIterator<Item = TabularId>,
+) -> Result<ObjectBatchDecisionScope, ResolveRequestedObjectsError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let warehouse_id = warehouse.warehouse_id;
+    let tabular = |tabular_id| TagTarget::Tabular {
+        warehouse_id,
+        tabular_id,
+    };
+    let found = named
+        .iter()
+        .filter_map(NamedTabular::found)
+        .map(|info| info.tabular_id());
+    let targets: Vec<TagTarget> = std::iter::once(TagTarget::Warehouse(warehouse_id))
+        .chain(namespaces.keys().map(|namespace_id| TagTarget::Namespace {
+            warehouse_id,
+            namespace_id: *namespace_id,
+        }))
+        .chain(found.chain(listed).map(tabular))
+        .collect();
+    let tags = read_decision_tags(state, earlier, targets).await?;
+    let named = named
+        .into_iter()
+        .map(|tabular| tabular.with_tags(&tags))
+        .collect();
+    Ok(ObjectBatchDecisionScope::new(warehouse, namespaces, named).with_tags(tags))
 }
 
 /// A batch whose warehouse is missing, or still older than its tabulars need after a reload.

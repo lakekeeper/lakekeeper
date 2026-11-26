@@ -35,8 +35,8 @@ pub use self::tags::count_tag_statements;
 pub use self::{
     awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
     batch::{
-        NamedTabular, ObjectBatchDecisionScope, namespace_page_batch, resolve_parents_of_tabulars,
-        resolve_table_batch_by_name, resolve_tabular_batch_by_id,
+        NamedTabular, ObjectBatchDecisionScope, resolve_listed_tabulars, resolve_namespace_page,
+        resolve_parents_of_tabulars, resolve_table_batch_by_name, resolve_tabular_batch_by_id,
         resolve_tabular_batch_by_id_in_warehouse, resolve_tabular_batch_in_warehouse,
     },
     checked_objects::{CheckedObjectsDecisionScope, resolve_checked_objects},
@@ -188,12 +188,20 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
         .into())
 }
 
-/// The warehouses a listing returned, for a decision on each.
-#[must_use]
-pub fn resolve_listed_warehouses(
+/// The warehouses a listing returned, for a decision on each, with their tags.
+///
+/// # Errors
+/// The store's error if it cannot read the tags.
+pub async fn resolve_listed_warehouses<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     warehouses: Vec<ArcResolvedWarehouse>,
-) -> ListedWarehousesDecisionScope {
-    ListedWarehousesDecisionScope::new(warehouses)
+) -> Result<ListedWarehousesDecisionScope, ResolveRequestedObjectsError> {
+    let targets: Vec<TagTarget> = warehouses
+        .iter()
+        .map(|warehouse| TagTarget::Warehouse(warehouse.warehouse_id))
+        .collect();
+    let tags = read_decision_tags(state, None, targets).await?;
+    Ok(ListedWarehousesDecisionScope::new(warehouses).with_tags(tags))
 }
 
 /// The table `table` of the active warehouse `warehouse_id`, with its namespace and the

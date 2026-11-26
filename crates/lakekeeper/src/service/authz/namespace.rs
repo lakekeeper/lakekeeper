@@ -550,8 +550,7 @@ mod tests {
                 AuthZError, AuthzWarehouseOps as _, CatalogWarehouseAction, tests::HidingAuthorizer,
             },
             requested_objects::{
-                TagsOfRequestedObjects, WarehouseDecisionScope, namespace_page_batch,
-                test_objects::answer,
+                TagsOfRequestedObjects, WarehouseDecisionScope, test_objects::answer,
             },
         },
     };
@@ -659,10 +658,12 @@ mod tests {
         let namespace =
             |()| NamespaceHierarchy::new_with_id(warehouse_id, NamespaceId::new_random()).namespace;
         let [visible, outside, hidden] = [(); 3].map(namespace);
-        let batch = namespace_page_batch(
-            &warehouse,
-            HashMap::new(),
-            &[visible.clone(), hidden.clone()],
+        let page =
+            [&visible, &hidden].map(|namespace| (namespace.namespace_id(), namespace.clone()));
+        let batch = ObjectBatchDecisionScope::new(
+            warehouse.warehouse().clone(),
+            page.into_iter().collect(),
+            Vec::new(),
         );
         let authz = HidingAuthorizer::new();
         authz.hide(&format!("namespace:{}", hidden.namespace_id()));

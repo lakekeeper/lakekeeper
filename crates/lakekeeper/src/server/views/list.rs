@@ -71,6 +71,7 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
         Ok::<_, AuthZError>((namespace.to_batch(), namespace))
     }
     .await;
+    let v1_state = state.v1_state.clone();
     let authorizer = state.v1_state.authz;
 
     let (event_ctx, (batch, namespace)) = event_ctx.emit_authz(authz_result)?;
@@ -98,7 +99,14 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
             query.page_token,
             state.v1_state.catalog,
             fetch_entities!(list_views, namespace),
-            authorize_entities!(View, batch, can_list_everything, authorizer, event_ctx),
+            authorize_entities!(
+                View,
+                batch,
+                can_list_everything,
+                v1_state,
+                authorizer,
+                event_ctx
+            ),
         )
         .await?;
 

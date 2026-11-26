@@ -10,11 +10,14 @@ use lakekeeper::{
     ProjectId,
     api::{
         ApiContext, RequestMetadataTestBuilder,
-        data::v1::generic_tables::{GenericTableParameters, GenericTableService as _},
+        data::v1::generic_tables::{
+            GenericTableParameters, GenericTableService as _, ListGenericTablesQuery,
+        },
         iceberg::{
             types::Prefix,
             v1::{
-                DataAccessMode, NamespaceParameters, TableParameters, ViewParameters,
+                DataAccessMode, ListTablesQuery, NamespaceParameters, PageToken, TableParameters,
+                ViewParameters,
                 namespace::{GetNamespacePropertiesQuery, NamespaceService as _},
                 tables::{LoadTableRequest, TablesService as _},
                 views::{LoadViewRequest, ViewService as _},
@@ -23,14 +26,21 @@ use lakekeeper::{
         management::v1::{
             ApiServer,
             grant::{GetGrantAccessQuery, Service as _},
+            tabular::{SearchTabularRequest, TabularManagementService as _},
             tag::{CreateTagDefinitionRequest, Service as _, SetTagRequest},
+            warehouse::{ListWarehousesRequest, Service as _},
         },
     },
     server::CatalogServer,
     service::{
-        CatalogNamespaceOps as _, CatalogTabularOps as _, State, TabularListFlags, TagScope,
-        TagValueKind, WarehouseId, authz::tests::HidingAuthorizer,
-        requested_objects::count_tag_statements,
+        CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, ListNamespacesQuery,
+        NamespaceIdentOrId, State, TabularId, TabularIdentOrId, TabularListFlags, TagScope,
+        TagValueKind, WarehouseId,
+        authz::tests::HidingAuthorizer,
+        requested_objects::{
+            count_tag_statements, resolve_checked_objects, resolve_table_batch_by_name,
+            resolve_tabular_batch_by_id,
+        },
     },
 };
 use lakekeeper_integration_tests::{
@@ -120,11 +130,16 @@ impl Fixture {
         statements
     }
 
+    /// Request metadata naming the warehouse's project.
+    fn project_metadata(&self) -> lakekeeper::api::RequestMetadata {
+        RequestMetadataTestBuilder::builder()
+            .project_id(Some(self.project_id.clone().into()))
+            .build()
+    }
+
     /// Tags namespace `namespace` with a tag named `name`, through the management API.
     async fn tag_namespace(&self, namespace: &str, name: &str) {
-        let metadata = RequestMetadataTestBuilder::builder()
-            .project_id(Some(self.project_id.clone().into()))
-            .build();
+        let metadata = self.project_metadata();
         Server::create_tag_definition(
             CreateTagDefinitionRequest::builder()
                 .name(name.to_string())
@@ -317,11 +332,7 @@ async fn each_grant_target_reads_its_tags_in_one_statement(pool: PgPool) {
     let view_id = view.await.unwrap().unwrap().tabular_id;
     let generic_table_id = generic_table.await.unwrap().unwrap().tabular_id;
     let ctx = || fixture.ctx.clone();
-    let metadata = || {
-        RequestMetadataTestBuilder::builder()
-            .project_id(Some(fixture.project_id.clone().into()))
-            .build()
-    };
+    let metadata = || fixture.project_metadata();
     let query = GetGrantAccessQuery::default;
 
     let (asked, statements) = count_tag_statements(Server::get_warehouse_grantable_privileges(
@@ -373,4 +384,169 @@ async fn each_grant_target_reads_its_tags_in_one_statement(pool: PgPool) {
     .await;
     asked.unwrap();
     assert_eq!(statements, 1, "generic table");
+}
+
+/// Each page of a listing reads the tags of its objects in one statement, after the round that
+/// decided on the listed namespace or warehouse.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_listing_reads_the_tags_of_each_page_in_one_statement(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.authz.deny_when_tag("deny");
+    fixture.authz.block_can_list_everything();
+    let tables_query = || ListTablesQuery {
+        page_token: PageToken::NotSpecified,
+        page_size: None,
+        return_uuids: false,
+        return_protection_status: false,
+    };
+
+    let (listed, statements) = count_tag_statements(CatalogServer::list_tables(
+        fixture.namespace_parameters("ns"),
+        tables_query(),
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    assert_eq!(listed.unwrap().identifiers.len(), 1);
+    assert_eq!(statements, 2, "list tables");
+
+    let (listed, statements) = count_tag_statements(CatalogServer::list_views(
+        fixture.namespace_parameters("ns"),
+        tables_query(),
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    assert_eq!(listed.unwrap().identifiers.len(), 1);
+    assert_eq!(statements, 2, "list views");
+
+    let (listed, statements) = count_tag_statements(CatalogServer::list_generic_tables(
+        fixture.namespace_parameters("ns"),
+        ListGenericTablesQuery::default(),
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    assert_eq!(listed.unwrap().identifiers.len(), 1);
+    assert_eq!(statements, 2, "list generic tables");
+
+    let (listed, statements) = count_tag_statements(CatalogServer::list_namespaces(
+        Some(fixture.prefix()),
+        ListNamespacesQuery {
+            page_token: PageToken::NotSpecified,
+            page_size: None,
+            parent: None,
+            return_uuids: false,
+            return_protection_status: false,
+        },
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    assert_eq!(listed.unwrap().namespaces.len(), 1);
+    assert_eq!(statements, 2, "list namespaces");
+
+    let (listed, statements) = count_tag_statements(Server::list_warehouses(
+        ListWarehousesRequest {
+            warehouse_status: None,
+            project_id: None,
+        },
+        fixture.ctx.clone(),
+        fixture.project_metadata(),
+    ))
+    .await;
+    assert_eq!(listed.unwrap().warehouses.len(), 1);
+    assert_eq!(statements, 1, "list warehouses");
+
+    let (found, statements) = count_tag_statements(Server::search_tabular(
+        fixture.warehouse_id,
+        fixture.ctx.clone(),
+        random_request_metadata(),
+        SearchTabularRequest {
+            search: "t".to_string(),
+        },
+    ))
+    .await;
+    assert!(!found.unwrap().tabulars.is_empty());
+    assert_eq!(statements, 2, "search");
+}
+
+/// A caller who may list everything in the namespace decides on no listed table, so the
+/// listing reads no tags for its pages.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_listing_of_everything_reads_no_tags_for_its_pages(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.authz.deny_when_tag("deny");
+
+    let (listed, statements) = count_tag_statements(CatalogServer::list_tables(
+        fixture.namespace_parameters("ns"),
+        ListTablesQuery {
+            page_token: PageToken::NotSpecified,
+            page_size: None,
+            return_uuids: false,
+            return_protection_status: false,
+        },
+        fixture.ctx.clone(),
+        random_request_metadata(),
+    ))
+    .await;
+    assert_eq!(listed.unwrap().identifiers.len(), 1);
+    assert_eq!(statements, 1);
+}
+
+/// A batch reads the tags of its warehouse, its namespaces and its tabulars in one statement.
+/// The objects of a batch check read in three: the warehouse first, then its namespaces and
+/// its tabulars, each with its own read.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_batch_reads_its_tags_in_one_statement(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.authz.deny_when_tag("deny");
+    let state = &fixture.ctx.v1_state;
+    let warehouse_id = fixture.warehouse_id;
+    let ident = |name: &str| TableIdent::new(ns(&["ns"]), name.to_string());
+    let flags = TabularListFlags::active();
+    let table_id =
+        PostgresBackend::get_table_info(warehouse_id, ident("t"), flags, state.catalog.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .tabular_id;
+    let view_id =
+        PostgresBackend::get_view_info(warehouse_id, ident("v"), flags, state.catalog.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .tabular_id;
+
+    let (batch, statements) = count_tag_statements(resolve_table_batch_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        &[ident("t")],
+        flags,
+    ))
+    .await;
+    let _awaiting = batch.unwrap();
+    assert_eq!(statements, 1, "tables by name");
+
+    let (batch, statements) = count_tag_statements(resolve_tabular_batch_by_id(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        &[TabularId::Table(table_id), TabularId::View(view_id)],
+        flags,
+    ))
+    .await;
+    let _awaiting = batch.unwrap();
+    assert_eq!(statements, 1, "tabulars by id");
+
+    let (objects, statements) = count_tag_statements(resolve_checked_objects(
+        state,
+        warehouse_id,
+        &[NamespaceIdentOrId::Name(ns(&["ns"]))],
+        &[TabularIdentOrId::Id(TabularId::Table(table_id))],
+    ))
+    .await;
+    let _awaiting = objects.unwrap();
+    assert_eq!(statements, 3, "the objects of a batch check");
 }

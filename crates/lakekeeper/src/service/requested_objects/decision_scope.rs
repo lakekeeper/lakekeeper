@@ -291,6 +291,12 @@ impl ListedWarehousesDecisionScope {
         }
     }
 
+    /// The same scope, with the tags `tags` of its round.
+    #[must_use]
+    pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
+        Self { tags, ..self }
+    }
+
     /// The tags its round read.
     #[must_use]
     pub fn tags(&self) -> &ArcTagsOfRequestedObjects {

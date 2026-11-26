@@ -440,19 +440,27 @@ macro_rules! fetch_entities {
     };
 }
 
-/// Authorizes a page read by `fetch_entities!` on `$batch`, the batch of the namespace; every
-/// entry unless `$can_list_everything`.
+/// Authorizes a page read by `fetch_entities!` on `$batch`, the batch of the namespace, with
+/// the tags of the page's entries that `$state` reads; every entry unless
+/// `$can_list_everything`.
 macro_rules! authorize_entities {
-    ($entity:ident, $batch:ident, $can_list_everything:ident, $authorizer:ident, $event_ctx:ident) => {
+    ($entity:ident, $batch:ident, $can_list_everything:ident, $state:ident, $authorizer:ident, $event_ctx:ident) => {
         |ps, (ids, idents, tokens)| {
             use ::pastey::paste;
 
             #[allow(unused)]
             use crate::{
-                server::UnfilteredPage, service::events::context::authz_to_error_no_audit,
+                api::ErrorModel,
+                server::UnfilteredPage,
+                service::{
+                    AuthZTableInfo as _, AuthZViewInfo as _, TabularId,
+                    events::context::authz_to_error_no_audit,
+                    requested_objects::resolve_listed_tabulars,
+                },
             };
 
             let authorizer = $authorizer.clone();
+            let state = $state.clone();
             let request_metadata = $event_ctx.request_metadata().clone();
             let batch = $batch.clone();
             let can_list_everything = $can_list_everything;
@@ -461,6 +469,13 @@ macro_rules! authorize_entities {
                 let masks = if can_list_everything {
                     vec![true; ids.len()]
                 } else {
+                    let listed: Vec<TabularId> = idents
+                        .iter()
+                        .map(|info| paste! { TabularId::$entity(info.[<$entity:lower _id>]()) })
+                        .collect();
+                    let batch = resolve_listed_tabulars(&state, &batch, listed)
+                        .await
+                        .map_err(ErrorModel::from)?;
                     paste! {
                         authorizer
                             .[<are_allowed_ $entity:lower _actions_in_batch>](

@@ -39,7 +39,7 @@ use crate::{
             context::{ResolvedNamespace, Unresolved, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
-        requested_objects::{namespace_page_batch, resolve_namespace_by_name},
+        requested_objects::{resolve_namespace_by_name, resolve_namespace_page},
         secrets::SecretStore,
         storage::storage_layout::{NamespaceNameContext, NamespacePath},
         tasks::{
@@ -97,6 +97,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             parent.as_ref(),
         )
         .await;
+        let v1_state = state.v1_state.clone();
         let authorizer = state.v1_state.authz;
 
         let (event_ctx, (can_list_everything, warehouse)) = event_ctx.emit_authz(authz_result)?;
@@ -122,6 +123,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             },
             |ps, list_namespaces| {
                 let authorizer = authorizer.clone();
+                let v1_state = v1_state.clone();
                 let warehouse = warehouse.clone();
                 let request_metadata = event_ctx.request_metadata().clone();
                 async move {
@@ -140,7 +142,14 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                         // be listed.
                         vec![true; ids.len()]
                     } else {
-                        let batch = namespace_page_batch(&warehouse, parent_namespaces, &responses);
+                        let batch = resolve_namespace_page(
+                            &v1_state,
+                            &warehouse,
+                            parent_namespaces,
+                            &responses,
+                        )
+                        .await
+                        .map_err(ErrorModel::from)?;
                         authorizer
                             .are_allowed_namespace_actions_in_batch(
                                 request_metadata,

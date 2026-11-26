@@ -10,15 +10,15 @@ use itertools::Itertools as _;
 
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing,
-    ObjectBatchDecisionScope, Resolved, WarehouseDecisionScope, resolve_tabular_batch_in_warehouse,
-    resolve_warehouse_by_id,
+    ObjectBatchDecisionScope, Resolved, WarehouseDecisionScope, read_decision_tags,
+    resolve_tabular_batch_in_warehouse, resolve_warehouse_by_id,
 };
 use crate::{
     WarehouseId,
     service::{
         ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogStore, NamespaceId,
         NamespaceIdent, NamespaceIdentOrId, NamespaceWithParent, SecretStore, State,
-        TabularIdentOrId, TabularListFlags, WarehouseStatus, authz::Authorizer,
+        TabularIdentOrId, TabularListFlags, TagTarget, WarehouseStatus, authz::Authorizer,
     },
 };
 
@@ -127,11 +127,19 @@ where
             )
             .await
         },);
+    let namespaces = namespaces?;
+    let targets: Vec<TagTarget> = std::iter::once(TagTarget::Warehouse(warehouse_id))
+        .chain(namespaces.keys().map(|namespace_id| TagTarget::Namespace {
+            warehouse_id,
+            namespace_id: *namespace_id,
+        }))
+        .collect();
+    let tags = read_decision_tags(state, Some(warehouse.tags()), targets).await?;
     Ok(CheckedObjectsDecisionScope {
         warehouse: warehouse.into_warehouse(),
-        namespaces: namespaces?,
+        namespaces,
         tabulars: tabulars?.open_for_decision(),
-        tags: ArcTagsOfRequestedObjects::default(),
+        tags,
     }
     .into())
 }

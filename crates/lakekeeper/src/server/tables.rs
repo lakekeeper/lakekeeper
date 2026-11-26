@@ -261,6 +261,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             Ok::<_, AuthZError>((namespace.to_batch(), namespace))
         }
         .await;
+        let v1_state = state.v1_state.clone();
         let authorizer = state.v1_state.authz;
 
         let (event_ctx, (batch, namespace)) = event_ctx.emit_authz(authz_result)?;
@@ -288,7 +289,14 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 query.page_token,
                 state.v1_state.catalog,
                 fetch_entities!(list_tables, namespace),
-                authorize_entities!(Table, batch, can_list_everything, authorizer, event_ctx),
+                authorize_entities!(
+                    Table,
+                    batch,
+                    can_list_everything,
+                    v1_state,
+                    authorizer,
+                    event_ctx
+                ),
             )
             .await?;
         let mut identifiers = Vec::with_capacity(table_infos.len());
