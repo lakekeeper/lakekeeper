@@ -5,32 +5,25 @@ use std::{
 
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_ext::catalog::rest::ErrorModel;
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ProjectId, WarehouseId,
     api::{ApiContext, RequestMetadata, Result, iceberg::v1::PaginationQuery},
-    config::TRINO_OWNER_PROPERTY,
     request_metadata::ProjectIdMissing,
     service::{
-        ArcProjectId, ArcResolvedWarehouse, ArcRole, BasicTabularInfo, CachePolicy,
-        CatalogGetNamespaceError, CatalogListRolesByIdFilter, CatalogNamespaceOps, CatalogRoleOps,
-        CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTabularInfo,
-        GetRoleAcrossProjectsError, NamespaceId, NamespaceVersion, NamespaceWithParent, RoleId,
-        RoleIdNotFound, SecretStore, State, TableInfo, TabularId, TabularIdentOwned,
-        TabularListFlags, UserId, ViewInfo, ViewOrTableInfo, WarehouseStatus, WarehouseVersion,
+        ArcProjectId, ArcRole, CatalogListRolesByIdFilter, CatalogRoleOps, CatalogStore,
+        GenericTableIdentOrId, GetRoleAcrossProjectsError, NamespaceId, NamespaceIdentOrId, RoleId,
+        RoleIdNotFound, SecretStore, State, TableIdentOrId, UserId, ViewIdentOrId,
         authz::{
-            ActionDescriptor, ActionOnGenericTable, ActionOnTable, ActionOnTableOrView,
-            ActionOnView, AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable,
-            AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, AuthZProjectOps,
-            AuthZServerOps, AuthZTableOps, AuthorizationBackendUnavailable,
-            AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzNamespaceOps,
-            AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, DeterminingFactor, EventAction, MustUse,
-            RequireNamespaceActionError, RequireTableActionError, RequireWarehouseActionError,
-            RoleAssignee as AuthZRoleAssignee, UserOrRole as AuthzUserOrRole, UserOrRoleId,
+            ActionDescriptor, AuthZError, AuthZProjectOps, AuthZServerOps,
+            AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
+            Authorizer, CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
+            CatalogServerAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
+            CheckedAction, ChecksInWarehouse, DeterminingFactor, EventAction, MustUse,
+            PrincipalChecks, RequireWarehouseActionError, RoleAssignee as AuthZRoleAssignee,
+            UserOrRole as AuthzUserOrRole, UserOrRoleId, ViewCheck, answer_checks,
+            objects_of_checks, view_commit,
         },
         events::{
             APIEventContext, Authorization,
@@ -43,7 +36,7 @@ use crate::{
                 FIELD_NAME_WAREHOUSE_ID, IntrospectPermissions,
             },
         },
-        namespace_cache::namespace_ident_to_cache_key,
+        requested_objects::resolve_checked_objects,
     },
 };
 
@@ -236,6 +229,25 @@ impl TabularIdentOrUuid {
         match self {
             TabularIdentOrUuid::IdInWarehouse { warehouse_id, .. }
             | TabularIdentOrUuid::Name { warehouse_id, .. } => *warehouse_id,
+        }
+    }
+
+    /// The warehouse, and the tabular as `by_id` or `by_name` names it.
+    fn into_parts<T>(
+        self,
+        by_id: impl FnOnce(uuid::Uuid) -> T,
+        by_name: impl FnOnce(TableIdent) -> T,
+    ) -> (WarehouseId, T) {
+        match self {
+            TabularIdentOrUuid::IdInWarehouse {
+                warehouse_id,
+                table_id,
+            } => (warehouse_id, by_id(table_id)),
+            TabularIdentOrUuid::Name {
+                namespace,
+                table,
+                warehouse_id,
+            } => (warehouse_id, by_name(TableIdent::new(namespace, table))),
         }
     }
 }
@@ -530,73 +542,18 @@ fn check_to_authorization(
 type ServerChecksMap = HashMap<Option<UserOrRole>, Vec<(usize, CatalogServerAction)>>;
 type ProjectChecksMap =
     HashMap<ArcProjectId, HashMap<Option<UserOrRole>, Vec<(usize, CatalogProjectAction)>>>;
+/// The checks on the objects of each warehouse, by the principal each names.
 type WarehouseChecksMap =
-    HashMap<(WarehouseId, Option<UserOrRole>), Vec<(usize, CatalogWarehouseAction)>>;
-type NamespaceChecksByIdMap = HashMap<
-    (WarehouseId, Option<UserOrRole>),
-    HashMap<NamespaceId, Vec<(usize, CatalogNamespaceAction)>>,
->;
-type NamespaceChecksByIdentMap = HashMap<
-    (WarehouseId, Option<UserOrRole>),
-    HashMap<NamespaceIdent, Vec<(usize, CatalogNamespaceAction)>>,
->;
-type TabularActionPair = (
-    Option<CatalogTableAction>,
-    Option<ViewCheck>,
-    Option<CatalogGenericTableAction>,
-);
-
-/// A requested check on a view.
-#[derive(Debug, Clone)]
-enum ViewCheck {
-    Action(CatalogViewAction),
-    /// [`CatalogActionCheckOperation::ViewInDefinerView`].
-    InDefinerView,
-    /// [`CatalogActionCheckOperation::ViewReplace`].
-    Replace,
-}
-
-/// A view commit of any kind.
-fn view_commit() -> CatalogViewAction {
-    CatalogViewAction::Commit {
-        updated_properties: Arc::default(),
-        removed_properties: Arc::default(),
-    }
-}
-type TabularChecksByIdMap =
-    HashMap<(WarehouseId, Option<UserOrRole>), HashMap<TabularId, Vec<(usize, TabularActionPair)>>>;
-type TabularChecksByIdentMap = HashMap<
-    (WarehouseId, Option<UserOrRole>),
-    HashMap<TabularIdentOwned, Vec<(usize, TabularActionPair)>>,
->;
+    HashMap<WarehouseId, HashMap<Option<UserOrRole>, Vec<(usize, CheckedAction)>>>;
 type AuthzTaskJoinSet =
     tokio::task::JoinSet<Result<(Vec<usize>, MustUse<Vec<AuthorizationDecision>>), AuthZError>>;
 
 /// Grouped checks by resource type
+#[derive(Default)]
 struct GroupedChecks {
-    server_checks: ServerChecksMap,
-    project_checks: ProjectChecksMap,
-    warehouse_checks: WarehouseChecksMap,
-    namespace_checks_by_id: NamespaceChecksByIdMap,
-    namespace_checks_by_ident: NamespaceChecksByIdentMap,
-    tabular_checks_by_id: TabularChecksByIdMap,
-    tabular_checks_by_ident: TabularChecksByIdentMap,
-    seen_warehouse_ids: HashSet<WarehouseId>,
-}
-
-impl GroupedChecks {
-    fn new() -> Self {
-        Self {
-            server_checks: HashMap::new(),
-            project_checks: HashMap::new(),
-            warehouse_checks: HashMap::new(),
-            namespace_checks_by_id: HashMap::new(),
-            namespace_checks_by_ident: HashMap::new(),
-            tabular_checks_by_id: HashMap::new(),
-            tabular_checks_by_ident: HashMap::new(),
-            seen_warehouse_ids: HashSet::new(),
-        }
-    }
+    server: ServerChecksMap,
+    projects: ProjectChecksMap,
+    warehouses: WarehouseChecksMap,
 }
 
 /// Group checks by resource type and prepare result slots
@@ -604,7 +561,7 @@ fn group_checks(
     checks: Vec<CatalogActionCheckItem>,
     metadata: &RequestMetadata,
 ) -> Result<(GroupedChecks, Vec<CatalogActionsBatchCheckResult>), ProjectIdMissing> {
-    let mut grouped = GroupedChecks::new();
+    let mut grouped = GroupedChecks::default();
     let mut results = Vec::with_capacity(checks.len());
 
     for (i, check) in checks.into_iter().enumerate() {
@@ -615,10 +572,10 @@ fn group_checks(
         });
         let for_user = check.identity;
 
-        let (tabular, tabular_check) = match check.operation {
+        let (warehouse_id, action) = match check.operation {
             CatalogActionCheckOperation::Server { action } => {
                 grouped
-                    .server_checks
+                    .server
                     .entry(for_user)
                     .or_default()
                     .push((i, action));
@@ -627,7 +584,7 @@ fn group_checks(
             CatalogActionCheckOperation::Project { action, project_id } => {
                 let project_id = metadata.require_project_id(project_id)?;
                 grouped
-                    .project_checks
+                    .projects
                     .entry(project_id)
                     .or_default()
                     .entry(for_user)
@@ -638,655 +595,73 @@ fn group_checks(
             CatalogActionCheckOperation::Warehouse {
                 action,
                 warehouse_id,
-            } => {
-                grouped.seen_warehouse_ids.insert(warehouse_id);
-                grouped
-                    .warehouse_checks
-                    .entry((warehouse_id, for_user))
-                    .or_default()
-                    .push((i, action));
-                continue;
-            }
-            CatalogActionCheckOperation::Namespace { action, namespace } => {
-                grouped.seen_warehouse_ids.insert(namespace.warehouse_id());
-                match namespace {
-                    NamespaceIdentOrUuid::Id {
-                        namespace_id,
-                        warehouse_id,
-                    } => {
-                        grouped
-                            .namespace_checks_by_id
-                            .entry((warehouse_id, for_user))
-                            .or_default()
-                            .entry(namespace_id)
-                            .or_default()
-                            .push((i, action));
-                    }
-                    NamespaceIdentOrUuid::Name {
-                        namespace,
-                        warehouse_id,
-                    } => {
-                        grouped
-                            .namespace_checks_by_ident
-                            .entry((warehouse_id, for_user))
-                            .or_default()
-                            .entry(namespace)
-                            .or_default()
-                            .push((i, action));
-                    }
-                }
-                continue;
-            }
+            } => (warehouse_id, CheckedAction::Warehouse(action)),
+            CatalogActionCheckOperation::Namespace { action, namespace } => match namespace {
+                NamespaceIdentOrUuid::Id {
+                    namespace_id,
+                    warehouse_id,
+                } => (
+                    warehouse_id,
+                    CheckedAction::Namespace(NamespaceIdentOrId::Id(namespace_id), action),
+                ),
+                NamespaceIdentOrUuid::Name {
+                    namespace,
+                    warehouse_id,
+                } => (
+                    warehouse_id,
+                    CheckedAction::Namespace(NamespaceIdentOrId::Name(namespace), action),
+                ),
+            },
             CatalogActionCheckOperation::Table { action, table } => {
-                (table, TabularCheck::Table(action))
+                let (warehouse_id, table) =
+                    table.into_parts(|id| TableIdentOrId::Id(id.into()), TableIdentOrId::Ident);
+                (warehouse_id, CheckedAction::Table(table, action))
             }
             CatalogActionCheckOperation::View { action, view } => {
-                (view, TabularCheck::View(ViewCheck::Action(action)))
+                let (warehouse_id, view) =
+                    view.into_parts(|id| ViewIdentOrId::Id(id.into()), ViewIdentOrId::Ident);
+                (
+                    warehouse_id,
+                    CheckedAction::View(view, ViewCheck::Action(action)),
+                )
             }
             CatalogActionCheckOperation::ViewInDefinerView { view } => {
-                (view, TabularCheck::View(ViewCheck::InDefinerView))
+                let (warehouse_id, view) =
+                    view.into_parts(|id| ViewIdentOrId::Id(id.into()), ViewIdentOrId::Ident);
+                (
+                    warehouse_id,
+                    CheckedAction::View(view, ViewCheck::InDefinerView),
+                )
             }
             CatalogActionCheckOperation::ViewReplace { view } => {
-                (view, TabularCheck::View(ViewCheck::Replace))
+                let (warehouse_id, view) =
+                    view.into_parts(|id| ViewIdentOrId::Id(id.into()), ViewIdentOrId::Ident);
+                (warehouse_id, CheckedAction::View(view, ViewCheck::Replace))
             }
             CatalogActionCheckOperation::GenericTable {
                 action,
                 generic_table,
-            } => (generic_table, TabularCheck::GenericTable(action)),
+            } => {
+                let (warehouse_id, generic_table) = generic_table.into_parts(
+                    |id| GenericTableIdentOrId::Id(id.into()),
+                    GenericTableIdentOrId::Ident,
+                );
+                (
+                    warehouse_id,
+                    CheckedAction::GenericTable(generic_table, action),
+                )
+            }
         };
-        group_tabular_check(&mut grouped, i, for_user, tabular, tabular_check);
+        grouped
+            .warehouses
+            .entry(warehouse_id)
+            .or_default()
+            .entry(for_user)
+            .or_default()
+            .push((i, action));
     }
 
     Ok((grouped, results))
-}
-
-/// A requested check on a table, view or generic table.
-enum TabularCheck {
-    Table(CatalogTableAction),
-    View(ViewCheck),
-    GenericTable(CatalogGenericTableAction),
-}
-
-impl TabularCheck {
-    fn tabular_id(&self, id: uuid::Uuid) -> TabularId {
-        match self {
-            Self::Table(_) => TabularId::Table(id.into()),
-            Self::View(_) => TabularId::View(id.into()),
-            Self::GenericTable(_) => TabularId::GenericTable(id.into()),
-        }
-    }
-
-    fn tabular_ident(&self, ident: TableIdent) -> TabularIdentOwned {
-        match self {
-            Self::Table(_) => TabularIdentOwned::Table(ident),
-            Self::View(_) => TabularIdentOwned::View(ident),
-            Self::GenericTable(_) => TabularIdentOwned::GenericTable(ident),
-        }
-    }
-
-    fn into_pair(self) -> TabularActionPair {
-        match self {
-            Self::Table(action) => (Some(action), None, None),
-            Self::View(view_check) => (None, Some(view_check), None),
-            Self::GenericTable(action) => (None, None, Some(action)),
-        }
-    }
-}
-
-fn group_tabular_check(
-    grouped: &mut GroupedChecks,
-    i: usize,
-    for_user: Option<UserOrRole>,
-    tabular: TabularIdentOrUuid,
-    check: TabularCheck,
-) {
-    grouped.seen_warehouse_ids.insert(tabular.warehouse_id());
-    match tabular {
-        TabularIdentOrUuid::IdInWarehouse {
-            warehouse_id,
-            table_id,
-        } => grouped
-            .tabular_checks_by_id
-            .entry((warehouse_id, for_user))
-            .or_default()
-            .entry(check.tabular_id(table_id))
-            .or_default()
-            .push((i, check.into_pair())),
-        TabularIdentOrUuid::Name {
-            namespace,
-            table,
-            warehouse_id,
-        } => grouped
-            .tabular_checks_by_ident
-            .entry((warehouse_id, for_user))
-            .or_default()
-            .entry(check.tabular_ident(TableIdent::new(namespace, table)))
-            .or_default()
-            .push((i, check.into_pair())),
-    }
-}
-
-/// Fetch tabular infos and extract minimum required versions
-/// Fetches by ident and by ID IN PARALLEL
-#[allow(clippy::too_many_lines)]
-async fn fetch_tabulars<C: CatalogStore>(
-    tabular_checks_by_id: &TabularChecksByIdMap,
-    tabular_checks_by_ident: &TabularChecksByIdentMap,
-    catalog_state: C::State,
-) -> Result<
-    (
-        HashMap<(WarehouseId, TabularIdentOwned), ViewOrTableInfo>,
-        HashMap<(WarehouseId, TabularId), ViewOrTableInfo>,
-        HashMap<(WarehouseId, NamespaceId), NamespaceVersion>,
-        HashMap<WarehouseId, WarehouseVersion>,
-    ),
-    AuthZError,
-> {
-    // Early return if nothing to fetch
-    if tabular_checks_by_id.is_empty() && tabular_checks_by_ident.is_empty() {
-        return Ok((
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        ));
-    }
-
-    let mut min_namespace_versions = HashMap::new();
-    let mut min_warehouse_versions = HashMap::new();
-
-    // Spawn BOTH fetch operations in parallel
-    let mut tasks = tokio::task::JoinSet::new();
-
-    // Spawn by-ident fetches
-    let ident_task_count = if tabular_checks_by_ident.is_empty() {
-        0
-    } else {
-        let mut count = 0;
-        for ((warehouse_id, _for_user), tables_map) in tabular_checks_by_ident {
-            let catalog_state = catalog_state.clone();
-            let tabulars = tables_map.keys().cloned().collect_vec();
-            let warehouse_id = *warehouse_id;
-            tasks.spawn(async move {
-                let tabulars = tabulars
-                    .iter()
-                    .map(TabularIdentOwned::as_borrowed)
-                    .collect_vec();
-                // A name addresses the live tabular. Dropped tabulars and staged tables that
-                // were not committed yet are addressed by id.
-                (
-                    true,
-                    C::get_tabular_infos_by_ident(
-                        warehouse_id,
-                        &tabulars,
-                        TabularListFlags::active(),
-                        catalog_state,
-                    )
-                    .await
-                    .map(|m| m.into_values().collect()),
-                )
-            });
-            count += 1;
-        }
-        count
-    };
-
-    // Spawn by-ID fetches
-    let id_task_count = if tabular_checks_by_id.is_empty() {
-        0
-    } else {
-        let mut count = 0;
-        for ((warehouse_id, _for_user), tables_map) in tabular_checks_by_id {
-            let catalog_state = catalog_state.clone();
-            let tabular_ids = tables_map.keys().copied().collect_vec();
-            let warehouse_id = *warehouse_id;
-            tasks.spawn(async move {
-                (
-                    false,
-                    C::get_tabular_infos_by_id(
-                        warehouse_id,
-                        &tabular_ids,
-                        TabularListFlags::all(),
-                        catalog_state,
-                    )
-                    .await,
-                )
-            });
-            count += 1;
-        }
-        count
-    };
-
-    // Collect results from both sets of tasks
-    let mut ident_results = Vec::with_capacity(ident_task_count);
-    let mut id_results = Vec::with_capacity(id_task_count);
-
-    while let Some(res) = tasks.join_next().await {
-        match res {
-            Ok((is_ident, t)) => {
-                let result = t.map_err(RequireTableActionError::from)?;
-                if is_ident {
-                    ident_results.push(result);
-                } else {
-                    id_results.push(result);
-                }
-            }
-            Err(err) => {
-                return Err(RequireWarehouseActionError::from(
-                    AuthorizationBackendUnavailable::new(Box::new(err))
-                        .append_detail("Failed to join tabular permission check task"),
-                )
-                .into());
-            }
-        }
-    }
-
-    // Process by-ident results
-    let tabular_infos_by_ident = ident_results
-        .into_iter()
-        .flatten()
-        .map(|ti| {
-            min_namespace_versions
-                .entry((ti.warehouse_id(), ti.namespace_id()))
-                .and_modify(|v| {
-                    if ti.namespace_version() < *v {
-                        *v = ti.namespace_version();
-                    }
-                })
-                .or_insert(ti.namespace_version());
-            min_warehouse_versions
-                .entry(ti.warehouse_id())
-                .and_modify(|v| {
-                    if ti.warehouse_version() < *v {
-                        *v = ti.warehouse_version();
-                    }
-                })
-                .or_insert(ti.warehouse_version());
-            let tabular_ident = match &ti {
-                ViewOrTableInfo::Table(info) => {
-                    TabularIdentOwned::Table(info.tabular_ident().clone())
-                }
-                ViewOrTableInfo::View(info) => {
-                    TabularIdentOwned::View(info.tabular_ident().clone())
-                }
-                ViewOrTableInfo::GenericTable(info) => {
-                    TabularIdentOwned::GenericTable(info.tabular_ident().clone())
-                }
-            };
-            ((ti.warehouse_id(), tabular_ident), ti)
-        })
-        .collect::<HashMap<_, _>>();
-
-    // Process by-ID results
-    let tabular_infos_by_id = id_results
-        .into_iter()
-        .flatten()
-        .map(|ti| {
-            min_namespace_versions
-                .entry((ti.warehouse_id(), ti.namespace_id()))
-                .and_modify(|v| {
-                    if ti.namespace_version() < *v {
-                        *v = ti.namespace_version();
-                    }
-                })
-                .or_insert(ti.namespace_version());
-            min_warehouse_versions
-                .entry(ti.warehouse_id())
-                .and_modify(|v| {
-                    if ti.warehouse_version() < *v {
-                        *v = ti.warehouse_version();
-                    }
-                })
-                .or_insert(ti.warehouse_version());
-            ((ti.warehouse_id(), ti.tabular_id()), ti)
-        })
-        .collect::<HashMap<_, _>>();
-
-    Ok((
-        tabular_infos_by_ident,
-        tabular_infos_by_id,
-        min_namespace_versions,
-        min_warehouse_versions,
-    ))
-}
-
-/// Fetch warehouses with minimum version requirements
-async fn fetch_warehouses<A: Authorizer, C: CatalogStore>(
-    seen_warehouse_ids: &HashSet<WarehouseId>,
-    min_warehouse_versions: &HashMap<WarehouseId, WarehouseVersion>,
-    catalog_state: C::State,
-    authorizer: &A,
-    error_on_not_found: bool,
-) -> Result<HashMap<WarehouseId, ArcResolvedWarehouse>, AuthZError> {
-    if seen_warehouse_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let mut tasks = tokio::task::JoinSet::new();
-    for warehouse_id in seen_warehouse_ids {
-        let catalog_state = catalog_state.clone();
-        let min_warehouse_version = min_warehouse_versions.get(warehouse_id).copied();
-        let warehouse_id = *warehouse_id;
-        tasks.spawn(async move {
-            (
-                warehouse_id,
-                C::get_warehouse_by_id_cache_aware(
-                    warehouse_id,
-                    WarehouseStatus::active_and_inactive(),
-                    min_warehouse_version
-                        .map_or(CachePolicy::Use, |v| CachePolicy::RequireMinimumVersion(*v)),
-                    catalog_state,
-                )
-                .await,
-            )
-        });
-    }
-
-    let mut warehouses = HashMap::new();
-    while let Some(res) = tasks.join_next().await {
-        let (warehouse_id, warehouse) = res.map_err(|e| {
-            RequireWarehouseActionError::from(
-                AuthorizationBackendUnavailable::new(Box::new(e))
-                    .append_detail("Failed to join warehouse permission check task"),
-            )
-        })?;
-        let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse);
-        match warehouse {
-            Ok(warehouse) => {
-                warehouses.insert(warehouse.warehouse_id, warehouse);
-            }
-            Err(e) if matches!(e, RequireWarehouseActionError::AuthZCannotUseWarehouseId(_)) => {
-                if error_on_not_found {
-                    return Err(e.into());
-                }
-                tracing::debug!(
-                    "Warehouse {warehouse_id} not authorized or not found during fetch, excluding from all permission checks"
-                );
-            }
-            Err(e) => {
-                return Err(e.into());
-            }
-        }
-    }
-
-    Ok(warehouses)
-}
-
-type TabularCheckAction<'a, 'u> = ActionOnTableOrView<
-    'a,
-    'u,
-    TableInfo,
-    ViewInfo,
-    CatalogTableAction,
-    CatalogViewAction,
-    GenericTabularInfo,
-    CatalogGenericTableAction,
->;
-
-/// Convert optional table/view actions into the actions to ask, each of which must be allowed.
-/// An empty list denies the check without asking the authorizer. `identity` is the identity the
-/// check is for: `user`, or the request's actor.
-fn convert_tabular_action<'a, 'u>(
-    tabular_info: &'a ViewOrTableInfo,
-    table_action: Option<CatalogTableAction>,
-    view_check: Option<ViewCheck>,
-    generic_table_action: Option<CatalogGenericTableAction>,
-    user: Option<&'u AuthzUserOrRole>,
-    identity: Option<&AuthzUserOrRole>,
-) -> Vec<TabularCheckAction<'a, 'u>> {
-    match tabular_info {
-        ViewOrTableInfo::Table(table_info) => table_action
-            .map(|action| {
-                // The same action the server asks for a commit to this table.
-                let action = action.on_table(table_info);
-                ActionOnTableOrView::Table(ActionOnTable {
-                    info: table_info,
-                    action,
-                    user,
-                    is_delegated_execution: false,
-                })
-            })
-            .into_iter()
-            .collect(),
-        ViewOrTableInfo::View(view_info) => view_check
-            .map_or_else(Vec::new, |check| {
-                view_check_actions(view_info, check, identity)
-            })
-            .into_iter()
-            .map(|action| {
-                // Not delegated: the authorizer keeps its guard on inspecting another user's
-                // rights.
-                ActionOnTableOrView::View(ActionOnView {
-                    info: view_info,
-                    action,
-                    user,
-                    is_delegated_execution: false,
-                })
-            })
-            .collect(),
-        ViewOrTableInfo::GenericTable(gt_info) => generic_table_action
-            .map(|action| {
-                ActionOnTableOrView::GenericTable(ActionOnGenericTable {
-                    info: gt_info,
-                    action,
-                    user,
-                    is_delegated_execution: false,
-                })
-            })
-            .into_iter()
-            .collect(),
-    }
-}
-
-/// The view actions a check asks, each of which must be allowed. An empty list denies the check.
-fn view_check_actions(
-    view_info: &ViewInfo,
-    check: ViewCheck,
-    identity: Option<&AuthzUserOrRole>,
-) -> Vec<CatalogViewAction> {
-    let owner = view_info.properties.get(TRINO_OWNER_PROPERTY);
-    match check {
-        ViewCheck::Action(action) => vec![action],
-        ViewCheck::InDefinerView if owner.is_some() => vec![CatalogViewAction::Select],
-        ViewCheck::InDefinerView => {
-            tracing::info!(
-                "Denying a read of view '{}' ({}) in warehouse {} inside a DEFINER view: the \
-                 view has no engine owner property, so the outer owner's rights do not pass \
-                 through it",
-                view_info.tabular_ident,
-                view_info.tabular_id,
-                view_info.warehouse_id,
-            );
-            Vec::new()
-        }
-        // A replacement may make a DEFINER view of another user run as the caller.
-        ViewCheck::Replace if owner.is_some_and(|owner| !is_user(identity, owner)) => {
-            vec![view_commit(), CatalogViewAction::ChangeSecurityMode]
-        }
-        ViewCheck::Replace => vec![view_commit()],
-    }
-}
-
-/// Whether `identity` is the user `owner` names in `trino.run-as-owner`. Only this key counts:
-/// the caller is the Trino bridge, which sends a Trino user as that name within an identity
-/// provider.
-fn is_user(identity: Option<&AuthzUserOrRole>, owner: &str) -> bool {
-    matches!(identity, Some(AuthzUserOrRole::User(user)) if user.subject_in_idp() == owner)
-}
-
-/// Refetch namespaces that don't meet minimum version requirements
-async fn refetch_outdated_namespaces<C: CatalogStore>(
-    warehouse_id: WarehouseId,
-    namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
-    min_namespace_versions: &Arc<HashMap<(WarehouseId, NamespaceId), NamespaceVersion>>,
-    catalog_state: C::State,
-) -> Result<Vec<crate::service::NamespaceHierarchy>, CatalogGetNamespaceError> {
-    let mut re_fetched_namespaces = Vec::new();
-    for (namespace_id, namespace) in namespaces {
-        if let Some(min_version) = min_namespace_versions.get(&(warehouse_id, *namespace_id))
-            && namespace.version() < *min_version
-        {
-            match C::get_namespace_cache_aware(
-                warehouse_id,
-                *namespace_id,
-                CachePolicy::RequireMinimumVersion(**min_version),
-                catalog_state.clone(),
-            )
-            .await
-            {
-                Ok(Some(updated_ns)) => {
-                    re_fetched_namespaces.push(updated_ns);
-                }
-                Ok(None) => {
-                    tracing::warn!(
-                        "Namespace {namespace_id} in warehouse {warehouse_id} not found when refetching with min version {min_version}"
-                    );
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(re_fetched_namespaces)
-}
-
-/// Fetch namespaces by ID and ident with minimum version requirements
-#[allow(clippy::too_many_lines)]
-async fn fetch_namespaces<C: CatalogStore>(
-    namespace_checks_by_id: &NamespaceChecksByIdMap,
-    namespace_checks_by_ident: &NamespaceChecksByIdentMap,
-    min_namespace_versions: &HashMap<(WarehouseId, NamespaceId), NamespaceVersion>,
-    catalog_state: C::State,
-) -> Result<
-    (
-        HashMap<WarehouseId, HashMap<NamespaceId, NamespaceWithParent>>,
-        HashMap<(WarehouseId, Vec<String>), NamespaceId>,
-    ),
-    AuthZError,
-> {
-    let min_namespace_versions = Arc::new(min_namespace_versions.clone());
-
-    // Spawn by-ident fetches
-    let mut tasks = tokio::task::JoinSet::new();
-
-    if !namespace_checks_by_ident.is_empty() {
-        let by_ident_grouped: HashMap<WarehouseId, Vec<NamespaceIdent>> = namespace_checks_by_ident
-            .iter()
-            .flat_map(|((wh_id, _), v)| v.keys().map(|ns_id| (*wh_id, ns_id.clone())))
-            .into_group_map();
-
-        for (warehouse_id, namespace_idents) in by_ident_grouped {
-            let catalog_state = catalog_state.clone();
-            let min_namespace_versions = min_namespace_versions.clone();
-            tasks.spawn(async move {
-                let namespace_idents_refs = namespace_idents.iter().collect_vec();
-                let mut namespaces = C::get_namespaces_by_ident(
-                    warehouse_id,
-                    &namespace_idents_refs,
-                    catalog_state.clone(),
-                )
-                .await
-                .map_err(RequireNamespaceActionError::from)?;
-
-                // Refetch namespaces that don't meet minimum version requirements
-                let re_fetched_namespaces = refetch_outdated_namespaces::<C>(
-                    warehouse_id,
-                    &namespaces,
-                    &min_namespace_versions,
-                    catalog_state.clone(),
-                )
-                .await
-                .map_err(RequireNamespaceActionError::from)?;
-                for ns_hierarchy in re_fetched_namespaces {
-                    namespaces.insert(
-                        ns_hierarchy.namespace.namespace_id(),
-                        ns_hierarchy.namespace,
-                    );
-                    for ns in ns_hierarchy.parents {
-                        namespaces.insert(ns.namespace_id(), ns);
-                    }
-                }
-
-                Ok::<_, AuthZError>((true, namespaces))
-            });
-        }
-    }
-
-    // Spawn by-ID fetches
-    if !namespace_checks_by_id.is_empty() || !min_namespace_versions.is_empty() {
-        let by_id_grouped: HashMap<WarehouseId, Vec<NamespaceId>> = namespace_checks_by_id
-            .iter()
-            .flat_map(|((wh_id, _), v)| v.keys().map(|ns_id| (*wh_id, *ns_id)))
-            .chain(
-                min_namespace_versions
-                    .keys()
-                    .map(|(wh_id, ns_id)| (*wh_id, *ns_id)),
-            )
-            .into_group_map();
-
-        for (warehouse_id, namespace_ids) in by_id_grouped {
-            let catalog_state = catalog_state.clone();
-            let min_namespace_versions = min_namespace_versions.clone();
-            tasks.spawn(async move {
-                let mut namespaces =
-                    C::get_namespaces_by_id(warehouse_id, &namespace_ids, catalog_state.clone())
-                        .await
-                        .map_err(RequireNamespaceActionError::from)?;
-
-                // Refetch namespaces that don't meet minimum version requirements
-                let re_fetched_namespaces = refetch_outdated_namespaces::<C>(
-                    warehouse_id,
-                    &namespaces,
-                    &min_namespace_versions,
-                    catalog_state.clone(),
-                )
-                .await
-                .map_err(RequireNamespaceActionError::from)?;
-
-                for ns_hierarchy in re_fetched_namespaces {
-                    namespaces.insert(
-                        ns_hierarchy.namespace.namespace_id(),
-                        ns_hierarchy.namespace,
-                    );
-                    for ns in ns_hierarchy.parents {
-                        namespaces.insert(ns.namespace_id(), ns);
-                    }
-                }
-
-                Ok::<_, AuthZError>((false, namespaces))
-            });
-        }
-    }
-
-    // Collect results
-    let mut namespaces_by_id: HashMap<WarehouseId, HashMap<NamespaceId, _>> = HashMap::new();
-    let mut namespace_ident_lookup = HashMap::new();
-
-    while let Some(res) = tasks.join_next().await {
-        let (is_by_ident, namespace_list) = res.map_err(|e| {
-            RequireNamespaceActionError::from(
-                AuthorizationBackendUnavailable::new(Box::new(e))
-                    .append_detail("Failed to join fetch namespace task"),
-            )
-        })??;
-
-        for (_, namespace) in namespace_list {
-            if is_by_ident {
-                namespace_ident_lookup.insert(
-                    (
-                        namespace.warehouse_id(),
-                        namespace_ident_to_cache_key(namespace.namespace_ident()),
-                    ),
-                    namespace.namespace_id(),
-                );
-            }
-            namespaces_by_id
-                .entry(namespace.warehouse_id())
-                .or_default()
-                .insert(namespace.namespace_id(), namespace);
-        }
-    }
-
-    Ok((namespaces_by_id, namespace_ident_lookup))
 }
 
 /// Fetch `ArcRole` for every `Role(RoleId)` identity referenced in the check items.
@@ -1414,478 +789,6 @@ fn spawn_project_checks<A: Authorizer>(
     }
 }
 
-/// Spawn warehouse authorization check tasks
-fn spawn_warehouse_checks<A: Authorizer>(
-    authz_tasks: &mut AuthzTaskJoinSet,
-    warehouse_checks: WarehouseChecksMap,
-    warehouses: &HashMap<WarehouseId, ArcResolvedWarehouse>,
-    authorizer: &A,
-    metadata: &RequestMetadata,
-    roles: &HashMap<RoleId, ArcRole>,
-) {
-    for ((warehouse_id, for_user), actions) in warehouse_checks {
-        let authz_for_user = resolve_identity(for_user, roles);
-        let authorizer = authorizer.clone();
-        let metadata = metadata.clone();
-
-        if let Some(warehouse) = warehouses.get(&warehouse_id).map(Clone::clone) {
-            authz_tasks.spawn(async move {
-                let (original_indices, warehouses_with_actions) = actions
-                    .into_iter()
-                    .map(|(i, a)| (i, (&*warehouse, a)))
-                    .unzip::<_, _, Vec<_>, Vec<_>>();
-                let allowed = authorizer
-                    .are_allowed_warehouse_actions_vec(
-                        &metadata,
-                        authz_for_user.as_ref(),
-                        &warehouses_with_actions,
-                    )
-                    .await?;
-                Ok::<_, AuthZError>((original_indices, allowed))
-            });
-        }
-    }
-}
-
-/// Parameters for namespace check spawning by ID
-struct NamespaceCheckByIdParams<'a, A: Authorizer> {
-    authz_tasks: &'a mut AuthzTaskJoinSet,
-    namespace_checks_by_id: NamespaceChecksByIdMap,
-    warehouses: &'a HashMap<WarehouseId, ArcResolvedWarehouse>,
-    namespaces_by_id: &'a HashMap<WarehouseId, HashMap<NamespaceId, NamespaceWithParent>>,
-    authorizer: &'a A,
-    metadata: &'a RequestMetadata,
-    error_on_not_found: bool,
-    roles: &'a HashMap<RoleId, ArcRole>,
-}
-
-/// Spawn namespace authorization check tasks (by ID)
-fn spawn_namespace_checks_by_id<A: Authorizer>(
-    params: NamespaceCheckByIdParams<'_, A>,
-) -> Result<(), AuthZError> {
-    let NamespaceCheckByIdParams {
-        authz_tasks,
-        namespace_checks_by_id,
-        warehouses,
-        namespaces_by_id,
-        authorizer,
-        metadata,
-        error_on_not_found,
-        roles,
-    } = params;
-    for ((warehouse_id, for_user), actions) in namespace_checks_by_id {
-        let authz_for_user = resolve_identity(for_user, roles);
-        let authorizer = authorizer.clone();
-        let metadata = metadata.clone();
-
-        let warehouse = if let Some(w) = warehouses.get(&warehouse_id) {
-            w.clone()
-        } else {
-            if error_on_not_found {
-                return Err(AuthZCannotUseWarehouseId::new_not_found(warehouse_id).into());
-            }
-            let total_actions: usize = actions.values().map(std::vec::Vec::len).sum();
-            tracing::debug!(
-                "Warehouse {warehouse_id} not found for namespace-by-id checks, denying {total_actions} action(s)"
-            );
-            continue;
-        };
-
-        let mut checks = Vec::with_capacity(actions.len());
-        for (namespace_id, actions) in actions {
-            if let Some(namespace) = namespaces_by_id
-                .get(&warehouse_id)
-                .and_then(|m| m.get(&namespace_id))
-            {
-                checks.push((namespace.clone(), actions));
-            } else {
-                // Namespace not found
-                if error_on_not_found {
-                    return Err(
-                        AuthZCannotSeeNamespace::new_not_found(warehouse_id, namespace_id).into(),
-                    );
-                }
-                tracing::debug!(
-                    "Namespace {namespace_id} in warehouse {warehouse_id} not found, denying {count} action(s)",
-                    count = actions.len()
-                );
-            }
-        }
-
-        let parent_namespaces = namespaces_by_id
-            .get(&warehouse_id)
-            .cloned()
-            .unwrap_or_default();
-        authz_tasks.spawn(async move {
-            let (original_indices, namespace_with_actions): (Vec<_>, Vec<_>) = checks
-                .iter()
-                .flat_map(|(ns, actions)| actions.iter().map(move |(i, a)| (i, (ns, a.clone()))))
-                .unzip();
-            let allowed = authorizer
-                .are_allowed_namespace_actions_vec(
-                    &metadata,
-                    authz_for_user.as_ref(),
-                    &warehouse,
-                    &parent_namespaces,
-                    &namespace_with_actions,
-                )
-                .await?;
-            Ok::<_, AuthZError>((original_indices, allowed))
-        });
-    }
-    Ok(())
-}
-
-/// Parameters for namespace check spawning by ident
-struct NamespaceCheckByIdentParams<'a, A: Authorizer> {
-    authz_tasks: &'a mut AuthzTaskJoinSet,
-    namespace_checks_by_ident: NamespaceChecksByIdentMap,
-    warehouses: &'a HashMap<WarehouseId, ArcResolvedWarehouse>,
-    namespaces_by_id: &'a HashMap<WarehouseId, HashMap<NamespaceId, NamespaceWithParent>>,
-    namespace_ident_lookup: &'a HashMap<(WarehouseId, Vec<String>), NamespaceId>,
-    authorizer: &'a A,
-    metadata: &'a RequestMetadata,
-    error_on_not_found: bool,
-    roles: &'a HashMap<RoleId, ArcRole>,
-}
-
-/// Spawn namespace authorization check tasks (by ident)
-fn spawn_namespace_checks_by_ident<A: Authorizer>(
-    params: NamespaceCheckByIdentParams<'_, A>,
-) -> Result<(), AuthZError> {
-    let NamespaceCheckByIdentParams {
-        authz_tasks,
-        namespace_checks_by_ident,
-        warehouses,
-        namespaces_by_id,
-        namespace_ident_lookup,
-        authorizer,
-        metadata,
-        error_on_not_found,
-        roles,
-    } = params;
-    for ((warehouse_id, for_user), actions) in namespace_checks_by_ident {
-        let authz_for_user = resolve_identity(for_user, roles);
-        let authorizer = authorizer.clone();
-        let metadata = metadata.clone();
-
-        let warehouse = if let Some(w) = warehouses.get(&warehouse_id) {
-            w.clone()
-        } else {
-            if error_on_not_found {
-                return Err(AuthZCannotUseWarehouseId::new_not_found(warehouse_id).into());
-            }
-            let total_actions: usize = actions.values().map(std::vec::Vec::len).sum();
-            tracing::debug!(
-                "Warehouse {warehouse_id} not found for namespace-by-name checks, denying {total_actions} action(s)"
-            );
-            continue;
-        };
-
-        let mut checks = Vec::with_capacity(actions.len());
-        for (namespace_ident, actions) in actions {
-            // Look up namespace ID from ident
-            let cache_key = (warehouse_id, namespace_ident_to_cache_key(&namespace_ident));
-            let Some(namespace_id) = namespace_ident_lookup.get(&cache_key) else {
-                // Namespace not found by ident
-                if error_on_not_found {
-                    return Err(AuthZCannotSeeNamespace::new_not_found(
-                        warehouse_id,
-                        namespace_ident,
-                    )
-                    .into());
-                }
-                tracing::debug!(
-                    "Namespace '{namespace_ident}' in warehouse {warehouse_id} not found by name, denying {count} action(s)",
-                    count = actions.len()
-                );
-                continue;
-            };
-            let Some(namespace) = namespaces_by_id
-                .get(&warehouse_id)
-                .and_then(|m| m.get(namespace_id))
-            else {
-                // Namespace not found by ID (shouldn't happen if lookup succeeded)
-                return Err(
-                    RequireNamespaceActionError::from(AuthorizationBackendUnavailable::new(Box::new(std::io::Error::other(
-                        format!(
-                            "Could not find namespace by ID {namespace_id} after successful lookup by ident '{namespace_ident}'"
-                        ),
-                    )))).into()
-                );
-            };
-            checks.push((namespace.clone(), actions));
-        }
-
-        let parent_namespaces = namespaces_by_id
-            .get(&warehouse_id)
-            .cloned()
-            .unwrap_or_default();
-        authz_tasks.spawn(async move {
-            let (original_indices, namespace_with_actions): (Vec<_>, Vec<_>) = checks
-                .iter()
-                .flat_map(|(ns_hierarchy, actions)| {
-                    actions
-                        .iter()
-                        .map(move |(i, a)| (i, (ns_hierarchy, a.clone())))
-                })
-                .unzip();
-            let allowed = authorizer
-                .are_allowed_namespace_actions_vec(
-                    &metadata,
-                    authz_for_user.as_ref(),
-                    &warehouse,
-                    &parent_namespaces,
-                    &namespace_with_actions,
-                )
-                .await?;
-            Ok::<_, AuthZError>((original_indices, allowed))
-        });
-    }
-    Ok(())
-}
-
-/// Parameters for tabular check spawning by ID
-struct TabularCheckByIdParams<'a, A: Authorizer> {
-    authz_tasks: &'a mut AuthzTaskJoinSet,
-    tabular_checks_by_id: TabularChecksByIdMap,
-    warehouses: &'a HashMap<WarehouseId, ArcResolvedWarehouse>,
-    tabular_infos_by_id: &'a Arc<HashMap<(WarehouseId, TabularId), ViewOrTableInfo>>,
-    namespaces_by_id: &'a Arc<HashMap<WarehouseId, HashMap<NamespaceId, NamespaceWithParent>>>,
-    authorizer: &'a A,
-    metadata: &'a RequestMetadata,
-    error_on_not_found: bool,
-    roles: &'a HashMap<RoleId, ArcRole>,
-}
-
-/// Spawn tabular authorization check tasks (by ID)
-fn spawn_tabular_checks_by_id<A: Authorizer>(
-    params: TabularCheckByIdParams<'_, A>,
-) -> Result<(), AuthZError> {
-    let TabularCheckByIdParams {
-        authz_tasks,
-        tabular_checks_by_id,
-        warehouses,
-        tabular_infos_by_id,
-        namespaces_by_id,
-        authorizer,
-        metadata,
-        error_on_not_found,
-        roles,
-    } = params;
-    for ((warehouse_id, for_user), actions) in tabular_checks_by_id {
-        let authz_for_user = resolve_identity(for_user, roles);
-        let identity = authz_for_user
-            .clone()
-            .or_else(|| metadata.actor().to_user_or_role());
-        let authorizer = authorizer.clone();
-        let metadata = metadata.clone();
-        let tabular_infos_by_id = tabular_infos_by_id.clone();
-        let namespaces_by_id = namespaces_by_id.clone();
-
-        let warehouse = if let Some(w) = warehouses.get(&warehouse_id) {
-            w.clone()
-        } else {
-            if error_on_not_found {
-                return Err(AuthZCannotUseWarehouseId::new_not_found(warehouse_id).into());
-            }
-            let total_actions: usize = actions.values().map(std::vec::Vec::len).sum();
-            tracing::debug!(
-                "Warehouse {warehouse_id} not found for tabular-by-id checks, denying {total_actions} action(s)"
-            );
-            continue;
-        };
-
-        authz_tasks.spawn(async move {
-            let mut checks = Vec::with_capacity(actions.len());
-            for (tabular_id, actions_on_tabular) in &actions {
-                let Some(tabular_info) = tabular_infos_by_id.get(&(warehouse_id, *tabular_id)) else {
-                    // Tabular not found
-                    if error_on_not_found {
-                        match tabular_id {
-                            TabularId::Table(table_id) => {
-                                return Err(AuthZCannotSeeTable::new_not_found(warehouse_id, *table_id).into());
-                            }
-                            TabularId::View(view_id) => {
-                                return Err(AuthZCannotSeeView::new_not_found(warehouse_id, *view_id).into());
-                            }
-                            TabularId::GenericTable(gt_id) => {
-                                return Err(AuthZCannotSeeGenericTable::new_not_found(warehouse_id, *gt_id).into());
-                            }
-                        }
-                    }
-                    tracing::debug!(
-                        "Tabular {tabular_id} in warehouse {warehouse_id} not found, denying {count} action(s)",
-                        count = actions_on_tabular.len()
-                    );
-                    continue;
-                };
-                let namespace_id = tabular_info.namespace_id();
-                let Some(namespace) = namespaces_by_id
-                    .get(&warehouse_id)
-                    .and_then(|m| m.get(&namespace_id)) else {
-                    // Namespace not found
-                    if error_on_not_found {
-                        return Err(AuthZCannotSeeNamespace::new_not_found(warehouse_id, namespace_id).into());
-                    }
-                    tracing::debug!(
-                        "Namespace {namespace_id} in warehouse {warehouse_id} not found for tabular {tabular_id}, denying {count} action(s)",
-                        count = actions_on_tabular.len()
-                    );
-                    continue;
-                };
-
-                for (i, (table_action, view_check, gt_action)) in actions_on_tabular {
-                    for action in convert_tabular_action(tabular_info, table_action.clone(), view_check.clone(), gt_action.clone(), authz_for_user.as_ref(), identity.as_ref()) {
-                        checks.push((i, namespace, action));
-                    }
-                }
-            }
-
-            let (original_indices, tabular_with_actions): (Vec<_>, Vec<_>) = checks
-                .into_iter()
-                .map(|(i, ns, action)| (i, (ns, action)))
-                .unzip();
-            let binding = HashMap::new();
-            let parent_namespaces = namespaces_by_id
-                .get(&warehouse_id)
-                .unwrap_or(&binding);
-            let allowed = authorizer
-                .are_allowed_tabular_actions_vec(
-                    &metadata,
-                    &warehouse,
-                    parent_namespaces,
-                    &tabular_with_actions,
-                )
-                .await?;
-            Ok::<_, AuthZError>((original_indices, allowed))
-        });
-    }
-    Ok(())
-}
-
-/// Parameters for tabular check spawning by ident
-struct TabularCheckByIdentParams<'a, A: Authorizer> {
-    authz_tasks: &'a mut AuthzTaskJoinSet,
-    tabular_checks_by_ident: TabularChecksByIdentMap,
-    warehouses: &'a HashMap<WarehouseId, ArcResolvedWarehouse>,
-    tabular_infos_by_ident: &'a Arc<HashMap<(WarehouseId, TabularIdentOwned), ViewOrTableInfo>>,
-    namespaces_by_id: &'a Arc<HashMap<WarehouseId, HashMap<NamespaceId, NamespaceWithParent>>>,
-    authorizer: &'a A,
-    metadata: &'a RequestMetadata,
-    error_on_not_found: bool,
-    roles: &'a HashMap<RoleId, ArcRole>,
-}
-
-/// Spawn tabular authorization check tasks (by ident)
-fn spawn_tabular_checks_by_ident<A: Authorizer>(
-    params: TabularCheckByIdentParams<'_, A>,
-) -> Result<(), AuthZError> {
-    let TabularCheckByIdentParams {
-        authz_tasks,
-        tabular_checks_by_ident,
-        warehouses,
-        tabular_infos_by_ident,
-        namespaces_by_id,
-        authorizer,
-        metadata,
-        error_on_not_found,
-        roles,
-    } = params;
-    for ((warehouse_id, for_user), actions) in tabular_checks_by_ident {
-        let authz_for_user = resolve_identity(for_user, roles);
-        let identity = authz_for_user
-            .clone()
-            .or_else(|| metadata.actor().to_user_or_role());
-        let authorizer = authorizer.clone();
-        let metadata = metadata.clone();
-        let tabular_infos_by_ident = tabular_infos_by_ident.clone();
-        let namespaces_by_id = namespaces_by_id.clone();
-
-        let warehouse = if let Some(w) = warehouses.get(&warehouse_id) {
-            w.clone()
-        } else {
-            if error_on_not_found {
-                return Err(AuthZCannotUseWarehouseId::new_not_found(warehouse_id).into());
-            }
-            let total_actions: usize = actions.values().map(std::vec::Vec::len).sum();
-            tracing::debug!(
-                "Warehouse {warehouse_id} not found for tabular-by-name checks, denying {total_actions} action(s)"
-            );
-            continue;
-        };
-
-        authz_tasks.spawn(async move {
-            let mut checks = Vec::with_capacity(actions.len());
-            for (tabular_ident, actions_on_tabular) in &actions {
-                let Some(tabular_info) = tabular_infos_by_ident.get(&(warehouse_id, tabular_ident.clone())) else {
-                    // No live tabular has this name. With `error_on_not_found`, the answer says
-                    // so before any authorization, so every caller learns whether the name is
-                    // taken. The Trino bridge relies on it to tell a free name apart from a
-                    // denied check.
-                    if error_on_not_found {
-                        match tabular_ident {
-                            TabularIdentOwned::Table(table_ident) => {
-                                return Err(AuthZCannotSeeTable::new_not_found(warehouse_id, table_ident.clone()).into());
-                            }
-                            TabularIdentOwned::View(view_ident) => {
-                                return Err(AuthZCannotSeeView::new_not_found(warehouse_id, view_ident.clone()).into());
-                            }
-                            TabularIdentOwned::GenericTable(gt_ident) => {
-                                return Err(AuthZCannotSeeGenericTable::new_not_found(warehouse_id, gt_ident.clone()).into());
-                            }
-                        }
-                    }
-                    tracing::debug!(
-                        "Tabular '{tabular_ident:?}' in warehouse {warehouse_id} not found by name, denying {count} action(s)",
-                        count = actions_on_tabular.len()
-                    );
-                    continue;
-                };
-                let namespace_id = tabular_info.namespace_id();
-                let Some(namespace) = namespaces_by_id
-                    .get(&warehouse_id)
-                    .and_then(|m| m.get(&namespace_id)) else {
-                    // Namespace not found
-                    if error_on_not_found {
-                        return Err(AuthZCannotSeeNamespace::new_not_found(warehouse_id, namespace_id).into());
-                    }
-                    tracing::debug!(
-                        "Namespace {namespace_id} in warehouse {warehouse_id} not found for tabular '{tabular_ident:?}', denying {count} action(s)",
-                        count = actions_on_tabular.len()
-                    );
-                    continue;
-                };
-
-                for (i, (table_action, view_check, gt_action)) in actions_on_tabular {
-                    for action in convert_tabular_action(tabular_info, table_action.clone(), view_check.clone(), gt_action.clone(), authz_for_user.as_ref(), identity.as_ref()) {
-                        checks.push((i, namespace, action));
-                    }
-                }
-            }
-
-            let (original_indices, tabular_with_actions): (Vec<_>, Vec<_>) = checks
-                .into_iter()
-                .map(|(i, ns, action)| (i, (ns, action)))
-                .unzip();
-            let binding = HashMap::new();
-            let parent_namespaces = namespaces_by_id
-                .get(&warehouse_id)
-                .unwrap_or(&binding);
-            let allowed = authorizer
-                .are_allowed_tabular_actions_vec(
-                    &metadata,
-                    &warehouse,
-                    parent_namespaces,
-                    &tabular_with_actions,
-                )
-                .await?;
-            Ok::<_, AuthZError>((original_indices, allowed))
-        });
-    }
-    Ok(())
-}
-
 /// Collect authorization results and update the results array
 async fn collect_authz_results(
     authz_tasks: &mut AuthzTaskJoinSet,
@@ -1908,28 +811,41 @@ async fn collect_authz_results(
             )
             .into());
         }
-        for (i, decision) in original_indices.into_iter().zip(decision_vec) {
-            let result = &mut results[i];
-            if decided.insert(i) {
-                result.allowed = decision.allowed;
-                result.determined_by = decision.determined_by;
-                continue;
-            }
-            // A check that asks several actions is allowed only if each is, and is decided by
-            // what decided its outcome.
-            match (result.allowed, decision.allowed) {
-                (true, false) => {
-                    result.allowed = false;
-                    result.determined_by = decision.determined_by;
-                }
-                (true, true) | (false, false) => {
-                    result.determined_by.extend(decision.determined_by);
-                }
-                (false, true) => {}
-            }
-        }
+        record_decisions(
+            results,
+            &mut decided,
+            original_indices.into_iter().zip(decision_vec),
+        );
     }
     Ok(())
+}
+
+/// Puts each decision on the result of its check. A check that asks several actions is
+/// allowed only if each is, and is decided by what decided its outcome. `decided` holds the
+/// checks that have a decision already.
+fn record_decisions(
+    results: &mut [CatalogActionsBatchCheckResult],
+    decided: &mut HashSet<usize>,
+    decisions: impl IntoIterator<Item = (usize, AuthorizationDecision)>,
+) {
+    for (i, decision) in decisions {
+        let result = &mut results[i];
+        if decided.insert(i) {
+            result.allowed = decision.allowed;
+            result.determined_by = decision.determined_by;
+            continue;
+        }
+        match (result.allowed, decision.allowed) {
+            (true, false) => {
+                result.allowed = false;
+                result.determined_by = decision.determined_by;
+            }
+            (true, true) | (false, false) => {
+                result.determined_by.extend(decision.determined_by);
+            }
+            (false, true) => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1940,8 +856,6 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
 ) -> Result<CatalogActionsBatchCheckResponse, ErrorModel> {
     const MAX_CHECKS: usize = 1000;
 
-    let authorizer = api_context.v1_state.authz.clone();
-    let catalog_state = api_context.v1_state.catalog.clone();
     let CatalogActionsBatchCheckRequest {
         checks,
         error_on_not_found,
@@ -1962,8 +876,8 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
 
     let mut event_ctx = APIEventContext::new(
         Arc::new(metadata),
-        api_context.v1_state.events,
-        (authorizer.server_id(), checks.clone()),
+        api_context.v1_state.events.clone(),
+        (api_context.v1_state.authz.server_id(), checks.clone()),
         IntrospectPermissions {},
     );
 
@@ -1971,10 +885,9 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
     // attach one structured `Authorization` per tuple to the audit event.
     let checks_for_audit = checks.clone();
 
-    let authz_result = spawn_check_and_collect_results::<C, _>(
+    let authz_result = spawn_check_and_collect_results(
         checks,
-        catalog_state,
-        authorizer,
+        &api_context.v1_state,
         event_ctx.request_metadata(),
         error_on_not_found,
     )
@@ -2012,148 +925,60 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
     Ok(CatalogActionsBatchCheckResponse { results })
 }
 
-#[allow(clippy::too_many_lines)]
-async fn spawn_check_and_collect_results<C: CatalogStore, A: Authorizer>(
+async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: SecretStore>(
     checks: Vec<CatalogActionCheckItem>,
-    catalog_state: C::State,
-    authorizer: A,
+    state: &State<A, C, S>,
     metadata: &RequestMetadata,
     error_on_not_found: bool,
 ) -> Result<Vec<CatalogActionsBatchCheckResult>, AuthZError> {
-    // 0. Resolve all role IDs referenced in identity fields to full ArcRole.
-    //    Single batched catalog call; errors if any identity role ID is unknown.
-    //    Must be called before group_checks consumes `checks`.
-    let roles = fetch_identity_roles::<C>(&checks, catalog_state.clone()).await?;
+    // The roles the checks name, in one catalog call; an unknown role fails the batch. Must
+    // run before `group_checks` consumes `checks`.
+    let roles = fetch_identity_roles::<C>(&checks, state.catalog.clone()).await?;
 
     let (grouped, mut results) = group_checks(checks, metadata)?;
     let GroupedChecks {
-        server_checks,
-        project_checks,
-        warehouse_checks,
-        namespace_checks_by_id,
-        namespace_checks_by_ident,
-        tabular_checks_by_id,
-        tabular_checks_by_ident,
-        seen_warehouse_ids,
+        server: server_checks,
+        projects: project_checks,
+        warehouses: warehouse_checks,
     } = grouped;
 
-    // 1. Tabulars (which gives us min required warehouse & namespace versions)
-    let (
-        tabular_infos_by_ident,
-        tabular_infos_by_id,
-        min_namespace_versions,
-        min_warehouse_versions,
-    ) = fetch_tabulars::<C>(
-        &tabular_checks_by_id,
-        &tabular_checks_by_ident,
-        catalog_state.clone(),
-    )
-    .await?;
-
-    // 2. Warehouses & Namespaces, respecting min version requirements from tabulars
-    let warehouses = fetch_warehouses::<A, C>(
-        &seen_warehouse_ids,
-        &min_warehouse_versions,
-        catalog_state.clone(),
-        &authorizer,
-        error_on_not_found,
-    )
-    .await?;
-
-    let (namespaces_by_id, namespace_ident_lookup) = fetch_namespaces::<C>(
-        &namespace_checks_by_id,
-        &namespace_checks_by_ident,
-        &min_namespace_versions,
-        catalog_state.clone(),
-    )
-    .await?;
-
-    // AuthZ checks
-    let namespaces_by_id = Arc::new(namespaces_by_id);
-    let namespace_ident_lookup = Arc::new(namespace_ident_lookup);
-    let tabular_infos_by_id = Arc::new(tabular_infos_by_id);
-    let tabular_infos_by_ident = Arc::new(tabular_infos_by_ident);
-
     let mut authz_tasks = tokio::task::JoinSet::new();
-
-    // Server checks
     spawn_server_checks(
         &mut authz_tasks,
         server_checks,
-        &authorizer,
+        &state.authz,
         metadata,
         &roles,
     );
-
-    // Project checks
     spawn_project_checks(
         &mut authz_tasks,
         project_checks,
-        &authorizer,
+        &state.authz,
         metadata,
         &roles,
     );
 
-    // Warehouse checks
-    spawn_warehouse_checks(
-        &mut authz_tasks,
-        warehouse_checks,
-        &warehouses,
-        &authorizer,
-        metadata,
-        &roles,
-    );
-
-    // Namespace checks by ID
-    spawn_namespace_checks_by_id(NamespaceCheckByIdParams {
-        authz_tasks: &mut authz_tasks,
-        namespace_checks_by_id,
-        warehouses: &warehouses,
-        namespaces_by_id: &namespaces_by_id,
-        authorizer: &authorizer,
-        metadata,
-        error_on_not_found,
-        roles: &roles,
-    })?;
-
-    // Namespace checks by ident
-    spawn_namespace_checks_by_ident(NamespaceCheckByIdentParams {
-        authz_tasks: &mut authz_tasks,
-        namespace_checks_by_ident,
-        warehouses: &warehouses,
-        namespaces_by_id: &namespaces_by_id,
-        namespace_ident_lookup: &namespace_ident_lookup,
-        authorizer: &authorizer,
-        metadata,
-        error_on_not_found,
-        roles: &roles,
-    })?;
-
-    // Tabular checks by ID
-    spawn_tabular_checks_by_id(TabularCheckByIdParams {
-        authz_tasks: &mut authz_tasks,
-        tabular_checks_by_id,
-        warehouses: &warehouses,
-        tabular_infos_by_id: &tabular_infos_by_id,
-        namespaces_by_id: &namespaces_by_id,
-        authorizer: &authorizer,
-        metadata,
-        error_on_not_found,
-        roles: &roles,
-    })?;
-
-    // Tabular checks by ident
-    spawn_tabular_checks_by_ident(TabularCheckByIdentParams {
-        authz_tasks: &mut authz_tasks,
-        tabular_checks_by_ident,
-        warehouses: &warehouses,
-        tabular_infos_by_ident: &tabular_infos_by_ident,
-        namespaces_by_id: &namespaces_by_id,
-        authorizer: &authorizer,
-        metadata,
-        error_on_not_found,
-        roles: &roles,
-    })?;
+    // The objects of each warehouse load at the same time as those of the other warehouses.
+    let warehouses = futures::future::try_join_all(warehouse_checks.into_iter().map(
+        |(warehouse_id, checks)| {
+            let checks: Vec<PrincipalChecks> = checks
+                .into_iter()
+                .map(|(for_user, checks)| PrincipalChecks {
+                    principal: resolve_identity(for_user, &roles),
+                    checks,
+                })
+                .collect();
+            async move {
+                let (namespaces, tabulars) = objects_of_checks(&checks);
+                let objects =
+                    resolve_checked_objects(state, warehouse_id, &namespaces, &tabulars).await?;
+                Ok::<_, AuthZError>(ChecksInWarehouse { objects, checks })
+            }
+        },
+    ))
+    .await?;
+    let decisions = answer_checks(&state.authz, metadata, warehouses, error_on_not_found).await?;
+    record_decisions(&mut results, &mut HashSet::new(), decisions);
 
     collect_authz_results(&mut authz_tasks, &mut results).await?;
 

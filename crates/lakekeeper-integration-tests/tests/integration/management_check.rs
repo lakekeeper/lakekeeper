@@ -2082,3 +2082,174 @@ async fn test_check_internal_view_replace_of_another_users_definer_view(pool: sq
     assert_eq!(error.code, 404);
     assert_eq!(error.r#type, "NoSuchViewException");
 }
+
+/// With `error_on_not_found`, the first check in request order whose object is missing
+/// answers, whatever the kind of the object and its warehouse.
+#[lakekeeper_storage_postgres::db_test]
+async fn with_error_on_not_found_the_first_missing_object_answers(pool: sqlx::PgPool) {
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let missing_table = |warehouse_id| CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation: CatalogActionCheckOperation::Table {
+            action: CatalogTableAction::ReadData,
+            table: TabularIdentOrUuid::IdInWarehouse {
+                warehouse_id,
+                table_id: uuid::Uuid::now_v7(),
+            },
+        },
+    };
+    let missing_namespace = CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation: CatalogActionCheckOperation::Namespace {
+            action: CatalogNamespaceAction::GetMetadata,
+            namespace: NamespaceIdentOrUuid::Id {
+                namespace_id: uuid::Uuid::now_v7().into(),
+                warehouse_id,
+            },
+        },
+    };
+    let missing_warehouse = WarehouseId::new_random();
+    let cases = [
+        (
+            vec![missing_table(warehouse_id), missing_namespace.clone()],
+            "NoSuchTableException",
+        ),
+        (
+            vec![missing_namespace.clone(), missing_table(warehouse_id)],
+            "NoSuchNamespaceException",
+        ),
+        (
+            vec![
+                missing_table(warehouse_id),
+                missing_table(missing_warehouse),
+            ],
+            "NoSuchTableException",
+        ),
+        (
+            vec![
+                missing_table(missing_warehouse),
+                missing_table(warehouse_id),
+            ],
+            "NoSuchWarehouseException",
+        ),
+    ];
+    for (checks, expected) in cases {
+        let request = CatalogActionsBatchCheckRequest {
+            checks,
+            error_on_not_found: true,
+        };
+        let err = check_internal(
+            api_context.clone(),
+            RequestMetadata::new_unauthenticated(),
+            request,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.code, err.r#type.as_str()), (404, expected));
+    }
+}
+
+/// A check on a table decides on a warehouse at least as new as the table needs: a cached
+/// warehouse that is older is loaded again.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_check_on_a_table_reloads_a_warehouse_older_than_the_table(pool: sqlx::PgPool) {
+    use lakekeeper::service::{
+        CatalogWarehouseOps as _, WarehouseStatus, WriteTransaction,
+        warehouse_cache::WAREHOUSE_CACHE,
+    };
+
+    let authz = HidingAuthorizer::new();
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let metadata = RequestMetadata::new_unauthenticated();
+    let ns = lakekeeper_integration_tests::create_ns(
+        api_context.clone(),
+        warehouse_id.to_string(),
+        "ns".to_string(),
+    )
+    .await;
+    let table_id = CatalogServer::create_table(
+        NamespaceParameters {
+            prefix: Some(Prefix(warehouse_id.to_string())),
+            namespace: ns.namespace,
+        },
+        create_table_request(Some("t".to_string()), None),
+        DataAccess::not_specified(),
+        api_context.clone(),
+        metadata.clone(),
+    )
+    .await
+    .unwrap()
+    .metadata
+    .uuid();
+    let cached = PostgresBackend::get_warehouse_by_id(
+        warehouse_id,
+        WarehouseStatus::active(),
+        api_context.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Another instance renames the warehouse; this instance keeps its cached entry.
+    let mut transaction =
+        WriteTransaction::<PostgresBackend>::begin(api_context.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    let renamed = PostgresBackend::rename_warehouse(warehouse_id, "renamed", &mut transaction)
+        .await
+        .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+    assert!(renamed.version > cached.version);
+    assert_eq!(
+        WAREHOUSE_CACHE
+            .get(&warehouse_id)
+            .await
+            .unwrap()
+            .warehouse
+            .version,
+        cached.version
+    );
+
+    let request = CatalogActionsBatchCheckRequest {
+        checks: vec![CatalogActionCheckItem {
+            id: None,
+            identity: None,
+            operation: CatalogActionCheckOperation::Table {
+                action: CatalogTableAction::ReadData,
+                table: TabularIdentOrUuid::IdInWarehouse {
+                    warehouse_id,
+                    table_id,
+                },
+            },
+        }],
+        error_on_not_found: true,
+    };
+    let response = check_internal(api_context.clone(), metadata, request)
+        .await
+        .unwrap();
+    assert!(response.results[0].allowed);
+
+    let refreshed = WAREHOUSE_CACHE.get(&warehouse_id).await.unwrap().warehouse;
+    assert_eq!(refreshed.version, renamed.version);
+    assert_eq!(refreshed.name, "renamed");
+}

@@ -29,6 +29,11 @@ use crate::{
 };
 
 mod access_check;
+mod batch_check;
+pub use batch_check::{
+    CheckedAction, ChecksInWarehouse, PrincipalChecks, ViewCheck, objects_of_checks,
+};
+pub(crate) use batch_check::{answer_checks, view_commit};
 mod decision;
 pub use decision::*;
 mod error;

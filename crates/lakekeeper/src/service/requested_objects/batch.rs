@@ -5,17 +5,19 @@ use std::collections::HashMap;
 use itertools::Itertools as _;
 
 use super::{
-    AwaitingAuthorization, DecisionScope, FoundOrMissing, GenericTableDecisionScope,
-    ResolveRequestedObjectsError, Resolved, TableDecisionScope, ViewDecisionScope,
-    WarehouseDecisionScope, found_or_missing, load_warehouse, refresh_parents_to_versions_of,
+    AwaitingAuthorization, CurrentParents, DecisionScope, FoundOrMissing,
+    GenericTableDecisionScope, ResolveRequestedObjectsError, Resolved, TableDecisionScope,
+    ViewDecisionScope, WarehouseDecisionScope, found_or_missing, load_warehouse,
+    refresh_parents_to_versions_of,
 };
 use crate::{
     WarehouseId,
     service::{
         ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogNamespaceOps, CatalogStore,
         CatalogTabularOps, NamespaceId, NamespaceIdent, NamespaceWithParent, SecretStore, State,
-        TableIdent, TableInfo, TabularId, TabularIdentOrId, TabularIdentOwned, TabularListFlags,
-        ViewOrTableInfo, authz::Authorizer, events::context::EntityType,
+        TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularIdentOrId,
+        TabularIdentOwned, TabularListFlags, ViewOrTableInfo, authz::Authorizer,
+        events::context::EntityType,
     },
 };
 
@@ -109,12 +111,8 @@ impl DecisionScope for ObjectBatchDecisionScope {
 }
 
 /// The tabulars `tabulars`, named by id, in the warehouse of `warehouse`, which an earlier
-/// round decided, in request order and in one of the states of `flags`. The tabulars load
-/// first, then their namespaces.
-///
-/// A tabular that is missing, or whose namespace is missing or still older than the tabular
-/// needs after a reload, is missing in the batch. So is a tabular of another kind than the
-/// request names.
+/// round decided, in request order and in one of the states of `flags`. They load as
+/// [`resolve_tabular_batch_in_warehouse`] loads them.
 ///
 /// # Errors
 /// The store's error if it cannot read one of them.
@@ -129,54 +127,167 @@ where
     C: CatalogStore,
     S: SecretStore,
 {
+    let tabulars: Vec<TabularIdentOrId> = tabulars.iter().copied().map(Into::into).collect();
+    resolve_tabular_batch_in_warehouse(state, warehouse, &tabulars, flags, flags).await
+}
+
+/// The tabulars `tabulars` in the warehouse of `warehouse`, in request order: those named by
+/// id in one of the states of `id_flags`, those named by name in one of the states of
+/// `name_flags`. The tabulars and the namespaces of those named by name load at the same
+/// time, then the namespaces of those named by id.
+///
+/// A tabular that is missing, or whose namespace is missing or still older than the tabular
+/// needs after a reload, is missing in the batch. So is a tabular of another kind than the
+/// request names.
+///
+/// # Errors
+/// The store's error if it cannot read one of them.
+pub async fn resolve_tabular_batch_in_warehouse<A, C, S>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
+    tabulars: &[TabularIdentOrId],
+    id_flags: TabularListFlags,
+    name_flags: TabularListFlags,
+) -> Resolved<ObjectBatchDecisionScope>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
     let warehouse_id = warehouse.warehouse().warehouse_id;
-    let found =
-        C::get_tabular_infos_by_id(warehouse_id, tabulars, flags, state.catalog.clone()).await?;
-    let namespace_ids = found
+    let ids: Vec<TabularId> = tabulars
+        .iter()
+        .filter_map(|tabular| match tabular {
+            TabularIdentOrId::Id(id) => Some(*id),
+            TabularIdentOrId::Ident(_) => None,
+        })
+        .unique()
+        .collect();
+    let names: Vec<TabularIdentBorrowed<'_>> = tabulars
+        .iter()
+        .filter_map(|tabular| match tabular {
+            TabularIdentOrId::Ident(name) => Some(name.as_borrowed()),
+            TabularIdentOrId::Id(_) => None,
+        })
+        .collect();
+    let namespace_names: Vec<&NamespaceIdent> = names
+        .iter()
+        .map(|name| name.as_table_ident().namespace())
+        .unique()
+        .collect();
+    let catalog = || state.catalog.clone();
+    let (found_by_id, found_by_name, namespaces_by_name) = tokio::join!(
+        async {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            C::get_tabular_infos_by_id(warehouse_id, &ids, id_flags, catalog()).await
+        },
+        async {
+            if names.is_empty() {
+                return Ok(HashMap::new());
+            }
+            C::get_tabular_infos_by_ident(warehouse_id, &names, name_flags, catalog()).await
+        },
+        async {
+            if namespace_names.is_empty() {
+                return Ok(HashMap::new());
+            }
+            C::get_namespaces_by_ident(warehouse_id, &namespace_names, catalog()).await
+        },
+    );
+    let (found_by_id, found_by_name) = (found_by_id?, found_by_name?);
+    let mut namespaces = namespaces_by_name?;
+    let namespace_ids = found_by_id
         .iter()
         .map(BasicTabularInfo::namespace_id)
+        .filter(|namespace_id| !namespaces.contains_key(namespace_id))
         .unique()
         .collect_vec();
-    let namespaces =
-        C::get_namespaces_by_id(warehouse_id, &namespace_ids, state.catalog.clone()).await?;
+    if !namespace_ids.is_empty() {
+        namespaces.extend(C::get_namespaces_by_id(warehouse_id, &namespace_ids, catalog()).await?);
+    }
     let warehouse = warehouse.warehouse().clone();
-    let Some(parents) =
-        refresh_parents_to_versions_of(state, warehouse, namespaces, &found).await?
+    let found = found_by_id.iter().chain(found_by_name.values());
+    let Some(parents) = refresh_parents_to_versions_of(state, warehouse, namespaces, found).await?
     else {
-        let requested = tabulars.iter().copied().map(TabularIdentOrId::Id).collect();
-        return Ok(missing_warehouse(warehouse_id, requested));
+        return Ok(missing_warehouse(warehouse_id, tabulars.to_vec()));
     };
-    let found: HashMap<TabularId, ViewOrTableInfo> = found
+    let found_by_id: HashMap<TabularId, ViewOrTableInfo> = found_by_id
         .into_iter()
         .map(|info| (info.tabular_id(), info))
         .collect();
-    let named = tabulars
+    let named_tabulars = tabulars
         .iter()
-        .map(|id| {
-            let found = found.get(id).cloned();
-            match *id {
-                TabularId::Table(id) => NamedTabular::Table(found_or_missing(
-                    &parents,
-                    id.into(),
-                    found.and_then(ViewOrTableInfo::into_table_info),
-                    None,
-                )),
-                TabularId::View(id) => NamedTabular::View(found_or_missing(
-                    &parents,
-                    id.into(),
-                    found.and_then(ViewOrTableInfo::into_view_info),
-                    None,
-                )),
-                TabularId::GenericTable(id) => NamedTabular::GenericTable(found_or_missing(
-                    &parents,
-                    id.into(),
-                    found.and_then(ViewOrTableInfo::into_generic_table_info),
-                    None,
-                )),
+        .map(|tabular| match tabular {
+            TabularIdentOrId::Id(id) => named_by_id(&parents, *id, found_by_id.get(id).cloned()),
+            TabularIdentOrId::Ident(name) => {
+                let found = found_by_name.get(name.as_table_ident()).cloned();
+                named_by_name(&parents, name, found)
             }
         })
         .collect();
-    Ok(ObjectBatchDecisionScope::new(parents.warehouse, parents.namespaces, named).into())
+    Ok(ObjectBatchDecisionScope::new(parents.warehouse, parents.namespaces, named_tabulars).into())
+}
+
+/// The tabular named by `id`, from what was loaded: `found` if it is of the kind `id` names.
+fn named_by_id(
+    parents: &CurrentParents,
+    id: TabularId,
+    found: Option<ViewOrTableInfo>,
+) -> NamedTabular {
+    match id {
+        TabularId::Table(id) => NamedTabular::Table(found_or_missing(
+            parents,
+            id.into(),
+            found.and_then(ViewOrTableInfo::into_table_info),
+            None,
+        )),
+        TabularId::View(id) => NamedTabular::View(found_or_missing(
+            parents,
+            id.into(),
+            found.and_then(ViewOrTableInfo::into_view_info),
+            None,
+        )),
+        TabularId::GenericTable(id) => NamedTabular::GenericTable(found_or_missing(
+            parents,
+            id.into(),
+            found.and_then(ViewOrTableInfo::into_generic_table_info),
+            None,
+        )),
+    }
+}
+
+/// The tabular named by `name`, from what was loaded: `found` if it is of the kind `name`
+/// names. A tabular whose namespace did not load is missing below its namespace.
+fn named_by_name(
+    parents: &CurrentParents,
+    name: &TabularIdentOwned,
+    found: Option<ViewOrTableInfo>,
+) -> NamedTabular {
+    let ident = name.as_table_ident();
+    let missing_parent =
+        (!parents.has_namespace_named(ident.namespace())).then_some(EntityType::Namespace);
+    match name {
+        TabularIdentOwned::Table(ident) => NamedTabular::Table(found_or_missing(
+            parents,
+            ident.clone().into(),
+            found.and_then(ViewOrTableInfo::into_table_info),
+            missing_parent,
+        )),
+        TabularIdentOwned::View(ident) => NamedTabular::View(found_or_missing(
+            parents,
+            ident.clone().into(),
+            found.and_then(ViewOrTableInfo::into_view_info),
+            missing_parent,
+        )),
+        TabularIdentOwned::GenericTable(ident) => NamedTabular::GenericTable(found_or_missing(
+            parents,
+            ident.clone().into(),
+            found.and_then(ViewOrTableInfo::into_generic_table_info),
+            missing_parent,
+        )),
+    }
 }
 
 /// The tabulars `tabulars` of the active warehouse `warehouse_id`, named by id, such as those

@@ -18,6 +18,7 @@
 
 mod awaiting_authorization;
 mod batch;
+mod checked_objects;
 mod decision_scope;
 mod in_project;
 mod load_chain;
@@ -34,8 +35,9 @@ pub use self::{
     batch::{
         NamedTabular, ObjectBatchDecisionScope, resolve_parents_of_tabulars,
         resolve_table_batch_by_name, resolve_tabular_batch_by_id,
-        resolve_tabular_batch_by_id_in_warehouse,
+        resolve_tabular_batch_by_id_in_warehouse, resolve_tabular_batch_in_warehouse,
     },
+    checked_objects::{CheckedObjectsDecisionScope, resolve_checked_objects},
     decision_scope::{
         DecisionScope, GenericTableDecisionScope, ListedWarehousesDecisionScope,
         NamespaceDecisionScope, TableDecisionScope, TabularDecisionScope, ViewDecisionScope,
