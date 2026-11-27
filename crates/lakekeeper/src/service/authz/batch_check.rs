@@ -2,8 +2,6 @@
 //! an object it names, and answers yes or no. A check on a missing object answers no, or
 //! fails the batch with the object's "not found".
 
-use std::collections::HashMap;
-
 use itertools::Itertools as _;
 
 use super::{
@@ -158,9 +156,10 @@ fn first_not_found(
         }
     };
     let warehouse_id = objects.warehouse().warehouse_id;
-    let positions = tabular_positions(objects);
     let is_missing = |tabular: TabularIdentOrId| {
-        named_tabular(objects, &positions, &tabular).is_none_or(|named| named.found().is_none())
+        objects
+            .named_tabular(&tabular)
+            .is_none_or(|named| named.found().is_none())
     };
     all_checks
         .filter_map(|(index, action)| {
@@ -191,32 +190,6 @@ fn first_not_found(
             Some((*index, not_found))
         })
         .min_by_key(|(index, _)| *index)
-}
-
-/// The position of each tabular in the batch of `objects`, by how the request named it.
-fn tabular_positions(objects: &CheckedObjectsDecisionScope) -> HashMap<TabularIdentOrId, usize> {
-    match objects.tabulars() {
-        FoundOrMissing::Found(batch) => batch
-            .named_tabulars()
-            .iter()
-            .enumerate()
-            .map(|(position, named)| (named.requested(), position))
-            .collect(),
-        FoundOrMissing::Missing(_) => HashMap::new(),
-    }
-}
-
-fn named_tabular<'o>(
-    objects: &'o CheckedObjectsDecisionScope,
-    positions: &HashMap<TabularIdentOrId, usize>,
-    requested: &TabularIdentOrId,
-) -> Option<&'o NamedTabular> {
-    let FoundOrMissing::Found(batch) = objects.tabulars() else {
-        return None;
-    };
-    positions
-        .get(requested)
-        .map(|position| &batch.named_tabulars()[*position])
 }
 
 /// The decisions on the checks of one principal, as [`answer_checks`] gives them. Checks on
@@ -264,7 +237,6 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
         principal: &PrincipalChecks,
         identity: Option<&UserOrRole>,
     ) -> Self {
-        let positions = tabular_positions(objects);
         let mut checks = Self {
             warehouse: Vec::new(),
             namespaces: Vec::new(),
@@ -282,7 +254,7 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                     }
                 }
                 CheckedAction::Table(table, action) => {
-                    let named = named_tabular(objects, &positions, &table.clone().into());
+                    let named = objects.named_tabular(&table.clone().into());
                     if let Some(NamedTabular::Table(FoundOrMissing::Found(table))) = named {
                         let info = table.tabular();
                         let action = action.clone().on_table(info);
@@ -291,7 +263,7 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                     }
                 }
                 CheckedAction::View(view, check) => {
-                    let named = named_tabular(objects, &positions, &view.clone().into());
+                    let named = objects.named_tabular(&view.clone().into());
                     if let Some(NamedTabular::View(FoundOrMissing::Found(view))) = named {
                         let (info, namespace) = (view.tabular(), &view.namespace().namespace);
                         for action in view_check_actions(info, check, identity) {
@@ -300,7 +272,7 @@ impl<'o, A: Authorizer> ObjectChecks<'o, A> {
                     }
                 }
                 CheckedAction::GenericTable(generic_table, action) => {
-                    let named = named_tabular(objects, &positions, &generic_table.clone().into());
+                    let named = objects.named_tabular(&generic_table.clone().into());
                     if let Some(NamedTabular::GenericTable(FoundOrMissing::Found(generic_table))) =
                         named
                     {

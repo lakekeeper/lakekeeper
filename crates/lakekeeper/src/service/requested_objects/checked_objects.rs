@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use itertools::Itertools as _;
 
 use super::{
-    ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing,
+    ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing, NamedTabular,
     ObjectBatchDecisionScope, Resolved, WarehouseDecisionScope, read_decision_tags,
     resolve_tabular_batch_in_warehouse, resolve_warehouse_by_id,
 };
@@ -28,9 +28,13 @@ pub struct CheckedObjectsDecisionScope {
     warehouse: ArcResolvedWarehouse,
     /// The namespaces the checks name and their parents, keyed by id.
     namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+    /// The id of each namespace in `namespaces`, by its name.
+    namespace_ids: HashMap<NamespaceIdent, NamespaceId>,
     /// The tabulars the checks name, or the fact that the warehouse is still older than they
     /// need after a reload.
     tabulars: FoundOrMissing<ObjectBatchDecisionScope>,
+    /// The position of each tabular in `tabulars`, by how the request named it.
+    tabular_positions: HashMap<TabularIdentOrId, usize>,
     /// The tags the round read of the warehouse and its namespaces.
     tags: ArcTagsOfRequestedObjects,
 }
@@ -59,10 +63,21 @@ impl CheckedObjectsDecisionScope {
         match namespace {
             NamespaceIdentOrId::Id(id) => self.namespaces.get(id),
             NamespaceIdentOrId::Name(name) => self
-                .namespaces
-                .values()
-                .find(|loaded| loaded.namespace_ident() == name),
+                .namespace_ids
+                .get(name)
+                .and_then(|id| self.namespaces.get(id)),
         }
+    }
+
+    /// The tabular `requested` names, if the warehouse is current for the tabulars.
+    #[must_use]
+    pub fn named_tabular(&self, requested: &TabularIdentOrId) -> Option<&NamedTabular> {
+        let FoundOrMissing::Found(batch) = &self.tabulars else {
+            return None;
+        };
+        self.tabular_positions
+            .get(requested)
+            .map(|position| &batch.named_tabulars()[*position])
     }
 
     /// The tabulars the checks name, or the fact that the warehouse is still older than they
@@ -135,10 +150,31 @@ where
         }))
         .collect();
     let tags = read_decision_tags(state, Some(warehouse.tags()), targets).await?;
+    let namespace_ids = namespaces
+        .values()
+        .map(|namespace| {
+            (
+                namespace.namespace_ident().clone(),
+                namespace.namespace_id(),
+            )
+        })
+        .collect();
+    let tabulars = tabulars?.open_for_decision();
+    let tabular_positions = match &tabulars {
+        FoundOrMissing::Found(batch) => batch
+            .named_tabulars()
+            .iter()
+            .enumerate()
+            .map(|(position, named)| (named.requested(), position))
+            .collect(),
+        FoundOrMissing::Missing(_) => HashMap::new(),
+    };
     Ok(CheckedObjectsDecisionScope {
         warehouse: warehouse.into_warehouse(),
         namespaces,
-        tabulars: tabulars?.open_for_decision(),
+        namespace_ids,
+        tabulars,
+        tabular_positions,
         tags,
     }
     .into())
