@@ -11,14 +11,16 @@ use crate::{
     api::{ApiContext, IcebergErrorResponse, management::v1::ApiServer},
     request_metadata::RequestMetadata,
     service::{
-        Actor, ArcProjectId, CatalogStore, Result, SecretStore, State, Transaction, UserUpsertMode,
+        Actor, ArcProjectId, CatalogStore, Result, SecretStore, ServerId, State, Transaction,
+        UserUpsertMode,
         authz::{
             Authorizer, GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
             emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
-            EventDispatcher, context::ServerActionBootstrap,
+            EventDispatcher,
+            context::{AuthzChecked, ServerActionBootstrap, Unresolved},
         },
         maintenance_mode::{MAINTENANCE, MaintenanceMode},
         tasks::task_log_cleanup_queue,
@@ -257,10 +259,23 @@ pub struct MaintenanceModeResponse {
     pub hostname: Option<String>,
 }
 
-/// A refusal of [`Authorizer::can_bootstrap`]: recorded as a forbidden action, or as an
-/// internal error when the authorizer answers with a server error.
+/// A refused bootstrap, by [`Authorizer::can_bootstrap`] or by a server that is not open for
+/// bootstrap: recorded as a forbidden action, or as an internal error when the authorizer
+/// answers with a server error.
 #[derive(Debug)]
-struct BootstrapRefused(IcebergErrorResponse);
+pub(crate) struct BootstrapRefused(IcebergErrorResponse);
+
+impl BootstrapRefused {
+    /// The refusal of a server that is bootstrapped already.
+    pub(crate) fn already_bootstrapped() -> Self {
+        let error = ErrorModel::bad_request(
+            "Catalog is not open for bootstrap",
+            "CatalogAlreadyBootstrapped",
+            None,
+        );
+        Self(error.into())
+    }
+}
 
 impl AuthorizationFailureSource for BootstrapRefused {
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
@@ -276,24 +291,34 @@ impl AuthorizationFailureSource for BootstrapRefused {
     }
 }
 
-/// Records whether the caller may bootstrap the server, and refuses if not.
+/// Records whether the caller may bootstrap the server, and refuses if not: the authorizer
+/// decides, and a server that is not `open_for_bootstrap` refuses a caller it allows.
 async fn authorize_bootstrap<A: Authorizer>(
     authorizer: &A,
     events: &EventDispatcher,
     request_metadata: &Arc<RequestMetadata>,
-) -> Result<()> {
+    open_for_bootstrap: bool,
+) -> Result<APIEventContext<ServerId, Unresolved, ServerActionBootstrap, AuthzChecked>> {
     let event_ctx = APIEventContext::for_server(
         request_metadata.clone(),
         events.clone(),
         ServerActionBootstrap {},
         authorizer.server_id(),
     );
-    let authz_result = authorizer
-        .can_bootstrap(event_ctx.request_metadata())
-        .await
-        .map_err(BootstrapRefused);
-    event_ctx.record_authorization_result(authz_result)?;
-    Ok(())
+    let authz_result = async {
+        authorizer
+            .can_bootstrap(event_ctx.request_metadata())
+            .await
+            .map_err(BootstrapRefused)?;
+        if open_for_bootstrap {
+            Ok(())
+        } else {
+            Err(BootstrapRefused::already_bootstrapped())
+        }
+    }
+    .await;
+    let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+    Ok(event_ctx)
 }
 
 /// Creates the default project `default_project_id` if it does not exist yet.
@@ -373,30 +398,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // global admin
         let authorizer = state.v1_state.authz;
         let request_metadata = Arc::new(request_metadata);
-        authorize_bootstrap(&authorizer, &state.v1_state.events, &request_metadata).await?;
+        let server_info = C::get_server_info(state.v1_state.catalog.clone()).await?;
+        let event_ctx = authorize_bootstrap(
+            &authorizer,
+            &state.v1_state.events,
+            &request_metadata,
+            server_info.is_open_for_bootstrap(),
+        )
+        .await?;
 
         // ------------------- Business Logic -------------------
-        let server_info = C::get_server_info(state.v1_state.catalog.clone()).await?;
-        let open_for_bootstrap = server_info.is_open_for_bootstrap();
-
-        if !open_for_bootstrap {
-            return Err(ErrorModel::bad_request(
-                "Catalog is not open for bootstrap",
-                "CatalogAlreadyBootstrapped",
-                None,
-            )
-            .into());
-        }
-
         let mut t = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
         let success = C::bootstrap(accept_terms_of_use, t.transaction()).await?;
         if !success {
-            return Err(ErrorModel::bad_request(
+            let concurrent = ErrorModel::bad_request(
                 "Concurrent bootstrap detected, catalog already bootstrapped",
                 "ConcurrentBootstrap",
                 None,
-            )
-            .into());
+            );
+            let refused = BootstrapRefused(concurrent.into());
+            return Err(event_ctx.record_late_authorization_failure(refused).into());
         }
 
         // Create user in the catalog

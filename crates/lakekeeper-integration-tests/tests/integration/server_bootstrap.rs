@@ -20,8 +20,8 @@ use sqlx::PgPool;
 
 type Server = ApiServer<PostgresBackend, HidingAuthorizer, SecretsState>;
 
-/// The decision is recorded on the server, allowed or refused, before the catalog checks
-/// whether it is open for bootstrap.
+/// The decision is recorded on the server. A server that is not open for bootstrap refuses a
+/// caller the authorizer allows; the answer says that it is bootstrapped already.
 #[lakekeeper_storage_postgres::db_test]
 async fn bootstrap_records_its_decision(pool: PgPool) {
     let authz = HidingAuthorizer::new();
@@ -46,10 +46,10 @@ async fn bootstrap_records_its_decision(pool: PgPool) {
         )
     };
 
-    // The setup bootstrapped the server already, so an allowed bootstrap fails afterwards.
-    let allowed = bootstrap().await.unwrap_err();
+    // The setup bootstrapped the server already.
+    let bootstrapped = bootstrap().await.unwrap_err();
     assert_eq!(
-        (allowed.error.code, allowed.error.r#type.as_str()),
+        (bootstrapped.error.code, bootstrapped.error.r#type.as_str()),
         (400, "CatalogAlreadyBootstrapped")
     );
     authz.block_action("server:Bootstrap");
@@ -59,7 +59,7 @@ async fn bootstrap_records_its_decision(pool: PgPool) {
         (403, "BootstrapForbidden")
     );
 
-    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
     let (succeeded, failed) = listener.recorded_actions();
     let names = |records: Vec<Vec<lakekeeper_integration_tests::RecordedAction>>| {
         records
@@ -72,14 +72,17 @@ async fn bootstrap_records_its_decision(pool: PgPool) {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(names(succeeded), vec![vec!["bootstrap".to_string()]]);
-    assert_eq!(names(failed), vec![vec!["bootstrap".to_string()]]);
+    assert_eq!(names(succeeded), Vec::<Vec<String>>::new());
+    assert_eq!(names(failed), vec![vec!["bootstrap".to_string()]; 2]);
     assert_eq!(
         listener.failed_entity_types(),
-        vec![vec![EntityType::Server]]
+        vec![vec![EntityType::Server]; 2]
     );
     assert_eq!(
         listener.failure_reasons(),
-        vec![AuthorizationFailureReason::ActionForbidden]
+        vec![
+            AuthorizationFailureReason::ActionForbidden,
+            AuthorizationFailureReason::ActionForbidden
+        ]
     );
 }

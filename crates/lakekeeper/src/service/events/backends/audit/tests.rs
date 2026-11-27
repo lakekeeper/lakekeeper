@@ -582,6 +582,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_project_subtree_grants",
     "authz_succeeded_apply_grants",
     "authz_succeeded_bootstrap",
+    "authz_failed_bootstrap",
     "authz_succeeded_update_storage",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
@@ -931,6 +932,24 @@ fn fixture_authz_succeeded_bootstrap() {
     });
 
     assert_matches_fixture("authz_succeeded_bootstrap", &contract_fields(record));
+}
+
+/// A bootstrap refused because the server is bootstrapped already, recorded on the server as
+/// the handler builds it.
+#[test]
+fn fixture_authz_failed_bootstrap() {
+    let server_id = crate::service::ServerId::new(
+        FIXTURE_SERVER_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let record = refusal_record(
+        server_id.event_entities(),
+        crate::service::events::context::ServerActionBootstrap {}.event_actions(),
+        crate::api::management::v1::server::BootstrapRefused::already_bootstrapped(),
+    );
+
+    assert_matches_fixture("authz_failed_bootstrap", &contract_fields(record));
 }
 
 /// A storage profile change, which asks two warehouse actions because it also replaces the
