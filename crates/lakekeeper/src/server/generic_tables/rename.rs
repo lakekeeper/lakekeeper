@@ -175,11 +175,9 @@ async fn authorize_rename_generic_table<A: Authorizer + Clone, C: CatalogStore, 
             warehouse_id,
             &destination.namespace
         ),
-        // The source is read uncached too: a stale entry for its namespace would answer
-        // "not found" on every retry.
         resolve_generic_table_by_name(
             state,
-            CachePolicy::Skip,
+            CachePolicy::Use,
             warehouse_id,
             source,
             TabularListFlags::active(),

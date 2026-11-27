@@ -475,10 +475,11 @@ async fn a_namespace_older_than_its_table_loads_again(pool: PgPool) {
     }
 }
 
-/// For a table named by name, a cached namespace of that name with another id loads again by
-/// name, at least at the version the table carries.
+/// A cached namespace with the name a table gives its namespace, but with another id, is one
+/// that was dropped or renamed since. The table's namespace loads by id, even when the cached
+/// one carries a higher version: by name, by id, through a load chain and in a batch.
 #[lakekeeper_storage_postgres::db_test]
-async fn a_cached_namespace_with_another_id_loads_again(pool: PgPool) {
+async fn a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(pool: PgPool) {
     let (ctx, warehouse) = SetupTestCatalog::builder()
         .pool(pool)
         .storage_profile(memory_io_profile())
@@ -499,7 +500,24 @@ async fn a_cached_namespace_with_another_id_loads_again(pool: PgPool) {
     let table = create_table(ctx.clone(), &prefix, "z", "t", false)
         .await
         .unwrap();
+    let table_id = TableId::from(table.metadata.uuid());
     let state = &ctx.v1_state;
+    // The first namespace goes to version 2, above the version the second reaches below.
+    for update in ["a", "b"] {
+        let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
+            .await
+            .unwrap();
+        PostgresBackend::update_namespace_properties(
+            warehouse_id,
+            first,
+            &HashMap::from([(update.to_string(), "yes".to_string())]),
+            &[],
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+    }
     // This instance caches `x` as the first namespace.
     let cached = PostgresBackend::get_namespace_cache_aware(
         warehouse_id,
@@ -510,7 +528,7 @@ async fn a_cached_namespace_with_another_id_loads_again(pool: PgPool) {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(cached.namespace_id(), first);
+    assert_eq!((cached.namespace_id(), cached.version()), (first, 2.into()));
 
     // Another instance renames the first namespace to `y` and the second, with the table, to
     // `x`.
@@ -530,25 +548,67 @@ async fn a_cached_namespace_with_another_id_loads_again(pool: PgPool) {
     }
     transaction.commit_as_another_instance().await.unwrap();
 
-    let resolved = resolve_table_by_name(
-        state,
-        CachePolicy::Use,
+    let flags = TabularListFlags::active();
+    let metadata = caller();
+    let target = ident("x", "t");
+    for resolved in [
+        resolve_table_by_name(state, CachePolicy::Use, warehouse_id, &target, flags)
+            .await
+            .unwrap(),
+        resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, flags)
+            .await
+            .unwrap(),
+    ] {
+        let decided = state
+            .authz
+            .require_table_action(&metadata, resolved, CatalogTableAction::GetMetadata)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                decided.tabular().tabular_id,
+                decided.namespace().namespace_id()
+            ),
+            (table_id, second)
+        );
+    }
+
+    let requested = RequestedLoadChain::new(
+        &metadata,
         warehouse_id,
-        &ident("x", "t"),
-        TabularListFlags::active(),
+        TabularIdentBorrowed::Table(&target),
+        None,
     )
-    .await
     .unwrap();
-    let decided = state
+    let chain = resolve_load_chain(state, CachePolicy::Use, &requested, flags, TargetTags::Skip)
+        .await
+        .unwrap();
+    let (loaded, _) = state
         .authz
-        .require_table_action(&caller(), resolved, CatalogTableAction::GetMetadata)
+        .require_table_load(&metadata, chain)
         .await
         .unwrap();
     assert_eq!(
-        decided.tabular().tabular_id,
-        TableId::from(table.metadata.uuid())
+        (
+            loaded.tabular().tabular_id,
+            loaded.namespace().namespace_id()
+        ),
+        (table_id, second)
     );
-    assert_eq!(decided.namespace().namespace_id(), second);
+
+    let batch = resolve_table_batch_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        std::slice::from_ref(&target),
+        flags,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        decide_batch(&state.authz, batch).await,
+        Ok(vec![TabularId::Table(table_id)])
+    );
 }
 
 /// A warehouse or namespace that is still older than a tabular needs after it loads again

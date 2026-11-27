@@ -10,8 +10,8 @@
 //! - Objects that do not depend on each other load at the same time.
 //! - A tabular named by id loads first, then its namespace.
 //! - A warehouse or namespace loaded with a tabular is brought up to the versions that
-//!   tabular carries. Other loads of a warehouse or namespace take the `CachePolicy` the
-//!   route passes.
+//!   tabular carries, and a tabular's namespace that was not loaded with it loads by id.
+//!   Other loads of a warehouse or namespace take the `CachePolicy` the route passes.
 //! - They run inside the block whose result the record call records, so a failing store is
 //!   recorded.
 //! - They never run inside an open transaction.
@@ -410,12 +410,13 @@ where
     let Some(tabular) = tabular? else {
         return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
     };
-    if namespace.namespace_id() != tabular.namespace_id() {
-        // The cached namespace of this name can be one that was dropped since: load the
-        // tabular's namespace as for a tabular named by id.
-        return resolve_parents_of_tabular(state, warehouse, requested, tabular, None).await;
-    }
-    complete_tabular_scope(state, warehouse, namespace, tabular, requested, None).await
+    // A cached namespace of this name with another id was dropped or renamed since; the
+    // refresh then loads the tabular's namespace by id.
+    let loaded = std::iter::once(namespace.namespace)
+        .chain(namespace.parents)
+        .map(|namespace| (namespace.namespace_id(), namespace))
+        .collect();
+    complete_tabular_scope(state, warehouse, loaded, tabular, requested, None).await
 }
 
 /// A tabular named by id: the warehouse and the tabular load at the same time, then the
@@ -449,7 +450,7 @@ where
     resolve_parents_of_tabular(state, warehouse, requested, tabular, None).await
 }
 
-/// The namespace of `tabular`, loaded in `warehouse` at least at the version the tabular
+/// The namespace of `tabular`, loaded by id in `warehouse` at least at the version the tabular
 /// carries, and the scope of both. `earlier` holds the tags an earlier round of the request
 /// read.
 pub(super) async fn resolve_parents_of_tabular<A, C, S, T, I>(
@@ -466,33 +467,24 @@ where
     T: BasicTabularInfo,
     I: Clone + std::fmt::Debug + Send + Sync,
 {
-    let warehouse_id = warehouse.warehouse_id;
-    // By name, so that the namespace is the one the tabular names; the id is compared when
-    // the scope is completed.
-    let namespace = C::get_namespace_cache_aware(
-        warehouse_id,
-        tabular.namespace_ident().clone(),
-        CachePolicy::RequireMinimumVersion(*tabular.namespace_version()),
-        state.catalog.clone(),
+    complete_tabular_scope(
+        state,
+        warehouse,
+        HashMap::new(),
+        tabular,
+        requested,
+        earlier,
     )
-    .await?;
-    let Some(namespace) = namespace else {
-        return Ok(AwaitingAuthorization::missing_parent(
-            EntityType::Namespace,
-            warehouse_id,
-            requested,
-        ));
-    };
-    complete_tabular_scope(state, warehouse, namespace, tabular, requested, earlier).await
+    .await
 }
 
-/// The scope of `tabular` in `namespace`, with the warehouse and the namespaces brought up to
-/// the versions the tabular carries, and the tags of all three after that refresh. `earlier`
-/// holds the tags an earlier round of the request read.
+/// The scope of `tabular`, with the warehouse and the tabular's namespace brought up to the
+/// versions the tabular carries from what `loaded` holds, and the tags of all three after that
+/// refresh. `earlier` holds the tags an earlier round of the request read.
 async fn complete_tabular_scope<A, C, S, T, I>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
-    namespace: NamespaceHierarchy,
+    loaded: HashMap<NamespaceId, NamespaceWithParent>,
     tabular: T,
     requested: I,
     earlier: Option<&ArcTagsOfRequestedObjects>,
@@ -506,10 +498,6 @@ where
 {
     let warehouse_id = warehouse.warehouse_id;
     let namespace_id = tabular.namespace_id();
-    let loaded = std::iter::once(namespace.namespace)
-        .chain(namespace.parents)
-        .map(|namespace| (namespace.namespace_id(), namespace))
-        .collect();
     let Some(parents) =
         refresh_parents_to_versions_of(state, warehouse, loaded, [&tabular]).await?
     else {
@@ -589,13 +577,12 @@ async fn load_warehouse<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
 struct OutdatedParents {
     /// The warehouse version the tabulars need, if the loaded warehouse is older.
     warehouse: Option<WarehouseVersion>,
-    /// Each loaded namespace that is older than a tabular in it carries: the name the
-    /// tabular gives it, and the version it needs.
-    namespaces: HashMap<NamespaceId, (NamespaceIdent, NamespaceVersion)>,
+    /// Each namespace a tabular is in that is not loaded, or is older than a tabular in it
+    /// carries, with the version it needs.
+    namespaces: HashMap<NamespaceId, NamespaceVersion>,
 }
 
-/// The loaded parents that are older than `tabulars` need. A tabular whose namespace is not
-/// loaded is not listed: it counts as missing.
+/// What `tabulars` need of their parents that `warehouse` and `namespaces` do not hold.
 fn outdated_parents<'t, T: BasicTabularInfo + 't>(
     warehouse: &ResolvedWarehouse,
     namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
@@ -607,17 +594,15 @@ fn outdated_parents<'t, T: BasicTabularInfo + 't>(
             outdated.warehouse = outdated.warehouse.max(Some(tabular.warehouse_version()));
         }
         let namespace_id = tabular.namespace_id();
-        let is_older = namespaces
+        let is_current = namespaces
             .get(&namespace_id)
-            .is_some_and(|namespace| namespace.version() < tabular.namespace_version());
-        if is_older {
-            let needed = outdated.namespaces.entry(namespace_id).or_insert_with(|| {
-                (
-                    tabular.namespace_ident().clone(),
-                    tabular.namespace_version(),
-                )
-            });
-            needed.1 = needed.1.max(tabular.namespace_version());
+            .is_some_and(|namespace| namespace.version() >= tabular.namespace_version());
+        if !is_current {
+            let needed = outdated
+                .namespaces
+                .entry(namespace_id)
+                .or_insert(tabular.namespace_version());
+            *needed = (*needed).max(tabular.namespace_version());
         }
     }
     outdated
@@ -687,9 +672,9 @@ where
     }
 }
 
-/// `warehouse` and `namespaces` brought up to the versions `tabulars` carry, loading again
-/// only what is older. A namespace loads again by the name its tabular gives it. A tabular
-/// whose namespace is not in `namespaces` counts as missing.
+/// `warehouse` and the namespaces of `tabulars` brought up to the versions the tabulars
+/// carry: what `namespaces` does not hold, or holds at an older version, loads by id in one
+/// statement. A tabular whose namespace is not found counts as missing.
 ///
 /// `None` if the warehouse is missing or still older after the reload. A reload that still
 /// sees an older version means replication lag or a concurrent change, and answers like a
@@ -721,16 +706,17 @@ where
             .map(|reloaded| reloaded.filter(|reloaded| reloaded.version >= version)),
         }
     };
-    let reload_namespaces = futures::future::try_join_all(
-        outdated_parents.namespaces.values().map(|(name, version)| {
-            C::get_namespace_cache_aware(
-                warehouse_id,
-                name.clone(),
-                CachePolicy::RequireMinimumVersion(**version),
-                state.catalog.clone(),
-            )
-        }),
-    );
+    let reload_namespaces = async {
+        if outdated_parents.namespaces.is_empty() {
+            return Ok(HashMap::new());
+        }
+        C::get_namespaces_by_id_at_least(
+            warehouse_id,
+            &outdated_parents.namespaces,
+            state.catalog.clone(),
+        )
+        .await
+    };
     let (warehouse, reloaded) = tokio::join!(reload_warehouse, reload_namespaces);
     let Some(warehouse) = warehouse? else {
         tracing::warn!(
@@ -739,29 +725,88 @@ where
         );
         return Ok(None);
     };
+    let reloaded = reloaded?;
     let mut outdated = HashSet::new();
-    for ((namespace_id, (_, version)), namespace) in
-        outdated_parents.namespaces.iter().zip(reloaded?)
-    {
-        let current = namespace.filter(|namespace| {
-            namespace.namespace_id() == *namespace_id && namespace.version() >= *version
-        });
-        let Some(namespace) = current else {
+    for (namespace_id, version) in &outdated_parents.namespaces {
+        let is_current = reloaded
+            .get(namespace_id)
+            .is_some_and(|namespace| namespace.version() >= *version);
+        if !is_current {
             tracing::warn!(
                 warehouse_id = %warehouse_id,
                 namespace_id = %namespace_id,
-                "Namespace still older than its tabulars need, or another one, after a reload. Answering as missing."
+                "Namespace missing, or still older than its tabulars need, after a reload. Answering as missing."
             );
             outdated.insert(*namespace_id);
-            continue;
-        };
-        for namespace in std::iter::once(namespace.namespace).chain(namespace.parents) {
-            namespaces.insert(namespace.namespace_id(), namespace);
         }
     }
+    namespaces.extend(reloaded);
     Ok(Some(CurrentParents {
         warehouse,
         namespaces,
         outdated,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// A namespace in `warehouse_id` at `version`.
+    fn namespace_at(warehouse_id: WarehouseId, version: i64) -> NamespaceWithParent {
+        let mut namespace =
+            NamespaceHierarchy::new_with_id(warehouse_id, NamespaceId::new_random()).namespace;
+        Arc::make_mut(&mut namespace.namespace).version = version.into();
+        namespace
+    }
+
+    /// A table in `namespace_id` that carries the versions `(namespace, warehouse)`.
+    fn table_in(
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        (namespace_version, warehouse_version): (i64, i64),
+    ) -> TableInfo {
+        let mut table = TableInfo::new_random(warehouse_id);
+        table.namespace_id = namespace_id;
+        table.namespace_version = namespace_version.into();
+        table.warehouse_version = warehouse_version.into();
+        table
+    }
+
+    /// A parent is needed at the highest version any of its tabulars carries, whatever their
+    /// order; a namespace that was not loaded is needed by id.
+    #[test]
+    fn test_outdated_parents_are_needed_at_the_highest_version_their_tabulars_carry() {
+        let warehouse_id = WarehouseId::new_random();
+        let mut warehouse = ResolvedWarehouse::new_with_id(warehouse_id);
+        warehouse.version = 2.into();
+        let older = namespace_at(warehouse_id, 2);
+        let current = namespace_at(warehouse_id, 4);
+        let not_loaded = NamespaceId::new_random();
+        let namespaces = HashMap::from([
+            (older.namespace_id(), older.clone()),
+            (current.namespace_id(), current.clone()),
+        ]);
+        let tables = [
+            table_in(warehouse_id, older.namespace_id(), (3, 3)),
+            table_in(warehouse_id, older.namespace_id(), (5, 5)),
+            table_in(warehouse_id, older.namespace_id(), (4, 4)),
+            table_in(warehouse_id, current.namespace_id(), (4, 2)),
+            table_in(warehouse_id, not_loaded, (1, 2)),
+            table_in(warehouse_id, not_loaded, (0, 2)),
+        ];
+
+        assert_eq!(
+            outdated_parents(&warehouse, &namespaces, &tables),
+            OutdatedParents {
+                warehouse: Some(5.into()),
+                namespaces: HashMap::from([
+                    (older.namespace_id(), 5.into()),
+                    (not_loaded, 1.into()),
+                ]),
+            }
+        );
+    }
 }

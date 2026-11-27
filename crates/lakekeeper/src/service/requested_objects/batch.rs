@@ -168,7 +168,7 @@ where
 /// The tabulars `tabulars` in the warehouse of `warehouse`, in request order: those named by
 /// id in one of the states of `id_flags`, those named by name in one of the states of
 /// `name_flags`. The tabulars and the namespaces of those named by name load at the same
-/// time, then the namespaces of those named by id.
+/// time, then, by id, the namespaces that did not load with them.
 ///
 /// A tabular that is missing, or whose namespace is missing or still older than the tabular
 /// needs after a reload, is missing in the batch. So is a tabular of another kind than the
@@ -231,20 +231,12 @@ where
         },
     );
     let (found_by_id, found_by_name) = (found_by_id?, found_by_name?);
-    let mut namespaces = namespaces_by_name?;
-    let namespace_ids = found_by_id
-        .iter()
-        .map(BasicTabularInfo::namespace_id)
-        .filter(|namespace_id| !namespaces.contains_key(namespace_id))
-        .unique()
-        .collect_vec();
-    if !namespace_ids.is_empty() {
-        namespaces.extend(C::get_namespaces_by_id(warehouse_id, &namespace_ids, catalog()).await?);
-    }
     let earlier = warehouse.tags().clone();
     let warehouse = warehouse.warehouse().clone();
+    // The refresh loads the namespaces of the tabulars named by id.
     let found = found_by_id.iter().chain(found_by_name.values());
-    let Some(parents) = refresh_parents_to_versions_of(state, warehouse, namespaces, found).await?
+    let Some(parents) =
+        refresh_parents_to_versions_of(state, warehouse, namespaces_by_name?, found).await?
     else {
         return Ok(missing_warehouse(warehouse_id, tabulars.to_vec()));
     };

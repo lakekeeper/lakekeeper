@@ -1194,6 +1194,45 @@ where
         .await
     }
 
+    /// The namespaces `needed` names by id, with their parents. A cached namespace is used
+    /// only at the version `needed` gives it or newer; the others are read in one statement.
+    /// A namespace that is not found is not in the map; one the store holds at an older
+    /// version is returned as it is.
+    async fn get_namespaces_by_id_at_least<'a, SOT>(
+        warehouse_id: WarehouseId,
+        needed: &HashMap<NamespaceId, NamespaceVersion>,
+        mut state_or_transaction: SOT,
+    ) -> Result<HashMap<NamespaceId, NamespaceWithParent>, CatalogGetNamespaceError>
+    where
+        SOT: StateOrTransaction<
+                Self::State,
+                <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+            >,
+    {
+        let namespace_ids: Vec<NamespaceId> = needed.keys().copied().collect();
+        get_namespaces_with_cache::<SOT, Self, _, _, _>(
+            warehouse_id,
+            &namespace_ids,
+            |namespace_id| {
+                let (namespace_id, version) = (*namespace_id, needed[namespace_id]);
+                async move {
+                    namespace_cache_get_by_id(namespace_id)
+                        .await
+                        .filter(|cached| cached.version() >= version)
+                }
+            },
+            |wh_id, ns_ids, state| {
+                Box::pin(
+                    async move { Self::get_namespaces_by_id_impl(wh_id, &ns_ids, state).await },
+                )
+            },
+            // By-id: no user-provided case; return canonical as-is.
+            |_, hierarchy| hierarchy,
+            &mut state_or_transaction,
+        )
+        .await
+    }
+
     /// Get a namespace; `cache_policy` decides how the cache is used. Fills the cache only
     /// from reads that see committed data only.
     async fn get_namespace_cache_aware<'a, SOT>(
