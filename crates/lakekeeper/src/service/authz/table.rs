@@ -510,7 +510,7 @@ pub trait AuthZTableOps: Authorizer {
 
     /// Decides, for the caller, `action` on each of `tables`, all of them in the warehouse of
     /// `batch`, such as the tables of a page of a listing: one call of the authorizer. A
-    /// table whose namespace is not in `batch` is refused.
+    /// table whose namespace is not in `batch`, or is outdated there, is refused.
     async fn are_allowed_table_actions_in_batch<T: AuthZTableInfo>(
         &self,
         metadata: &RequestMetadata,
@@ -527,7 +527,7 @@ pub trait AuthZTableOps: Authorizer {
 
     /// Decides, for the caller, the action of its kind on each of `tabulars`, all of them in
     /// the warehouse of `batch`, such as those of a search: one call of the authorizer per
-    /// kind. A tabular whose namespace is not in `batch` is refused.
+    /// kind. A tabular whose namespace is not in `batch`, or is outdated there, is refused.
     async fn are_allowed_tabular_actions_in_batch(
         &self,
         metadata: &RequestMetadata,

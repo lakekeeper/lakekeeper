@@ -549,7 +549,7 @@ where
 
 /// Decides, for the caller, each action on its tabular of kind `K`, all of them in the
 /// warehouse of `batch`, such as the tabulars of a page of a listing: one call of the
-/// authorizer. A tabular whose namespace is not in `batch` is refused.
+/// authorizer. A tabular whose namespace is not in `batch`, or is outdated there, is refused.
 pub(super) async fn are_allowed_actions_in_batch<K, A, I>(
     authorizer: &A,
     metadata: &RequestMetadata,
@@ -561,11 +561,10 @@ where
     A: Authorizer,
     I: Sync,
 {
-    let namespaces = batch.namespaces();
     let mut positions = Vec::with_capacity(tabulars.len());
     let mut checks = Vec::with_capacity(tabulars.len());
     for (position, (info, action)) in tabulars.iter().enumerate() {
-        if let Some(namespace) = namespaces.get(&K::namespace_id(info)) {
+        if let Some(namespace) = batch.current_namespace(K::namespace_id(info)) {
             positions.push(position);
             checks.push((namespace, *info, action.clone(), ActingPrincipal::caller()));
         }
@@ -574,7 +573,7 @@ where
         authorizer,
         metadata,
         batch.warehouse(),
-        namespaces,
+        batch.namespaces(),
         checks,
         batch.tags(),
     )
@@ -588,7 +587,8 @@ where
 
 /// Decides, for the caller, the action of its kind on each of `tabulars`: `table_action`,
 /// `view_action` or `generic_table_action`, all of them in the warehouse of `batch`. One call
-/// of the authorizer per kind. A tabular whose namespace is not in `batch` is refused.
+/// of the authorizer per kind. A tabular whose namespace is not in `batch`, or is outdated
+/// there, is refused.
 pub(super) async fn are_allowed_actions_on_listed_tabulars<A: Authorizer>(
     authorizer: &A,
     metadata: &RequestMetadata,

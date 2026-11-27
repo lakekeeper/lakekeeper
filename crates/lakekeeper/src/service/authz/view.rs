@@ -275,7 +275,7 @@ pub trait AuthZViewOps: Authorizer {
 
     /// Decides, for the caller, `action` on each of `views`, all of them in the warehouse of
     /// `batch`, such as the views of a page of a listing: one call of the authorizer. A view
-    /// whose namespace is not in `batch` is refused.
+    /// whose namespace is not in `batch`, or is outdated there, is refused.
     async fn are_allowed_view_actions_in_batch<T: AuthZViewInfo>(
         &self,
         metadata: &RequestMetadata,

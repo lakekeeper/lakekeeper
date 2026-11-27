@@ -272,7 +272,8 @@ pub trait AuthZGenericTableOps: Authorizer {
 
     /// Decides, for the caller, `action` on each of `generic_tables`, all of them in the
     /// warehouse of `batch`, such as the generic tables of a page of a listing: one call of
-    /// the authorizer. A generic table whose namespace is not in `batch` is refused.
+    /// the authorizer. A generic table whose namespace is not in `batch`, or is outdated
+    /// there, is refused.
     async fn are_allowed_generic_table_actions_in_batch<T: AuthZGenericTableInfo>(
         &self,
         metadata: &RequestMetadata,

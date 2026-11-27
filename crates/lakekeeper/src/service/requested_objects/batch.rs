@@ -1,6 +1,6 @@
 //! The tabulars one request names, decided in one round.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use itertools::Itertools as _;
 
@@ -90,6 +90,9 @@ pub struct ObjectBatchDecisionScope {
     warehouse: ArcResolvedWarehouse,
     /// The namespaces of the batch and their parents, keyed by id.
     namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+    /// The namespaces of a page still older than a tabular in them needs after a reload. They
+    /// stay in `namespaces` as the parents of others.
+    outdated: HashSet<NamespaceId>,
     named_tabulars: Vec<NamedTabular>,
     /// The tags the round read, shared by the scopes of the round.
     tags: ArcTagsOfRequestedObjects,
@@ -104,9 +107,21 @@ impl ObjectBatchDecisionScope {
         Self {
             warehouse,
             namespaces,
+            outdated: HashSet::new(),
             named_tabulars,
             tags: ArcTagsOfRequestedObjects::default(),
         }
+    }
+
+    /// The namespace `namespace_id` of the batch, unless it is still older than a tabular in
+    /// it needs after a reload.
+    pub(in crate::service) fn current_namespace(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Option<&NamespaceWithParent> {
+        self.namespaces
+            .get(&namespace_id)
+            .filter(|_| !self.outdated.contains(&namespace_id))
     }
 
     /// The same batch, with the tags `tags` of its round.
@@ -420,11 +435,13 @@ where
 }
 
 /// The batch of a page of `tabulars` that a listing of the warehouse of `warehouse` found, such
-/// as a search: their namespaces with their parents. A listing only filters what the store
+/// as a search: their namespaces with their parents, at least at the versions the tabulars
+/// carry. A tabular whose namespace is still older after a reload is refused; a warehouse that
+/// is missing or still older leaves out the whole page. A listing only filters what the store
 /// found, so the batch awaits no decision.
 ///
 /// # Errors
-/// The store's error if it cannot read the namespaces.
+/// The store's error if it cannot read the warehouse or the namespaces.
 pub async fn resolve_parents_of_tabulars<A, C, S, T>(
     state: &State<A, C, S>,
     warehouse: &WarehouseDecisionScope,
@@ -436,18 +453,24 @@ where
     S: SecretStore,
     T: BasicTabularInfo,
 {
-    let warehouse_id = warehouse.warehouse().warehouse_id;
-    let namespace_ids = tabulars
-        .iter()
-        .map(BasicTabularInfo::namespace_id)
-        .unique()
-        .collect_vec();
-    let namespaces =
-        C::get_namespaces_by_id(warehouse_id, &namespace_ids, state.catalog.clone()).await?;
-    let listed = tabulars.iter().map(BasicTabularInfo::tabular_id);
     let earlier = Some(warehouse.tags());
     let warehouse = warehouse.warehouse().clone();
-    batch_with_tags(state, earlier, warehouse, namespaces, Vec::new(), listed).await
+    let Some(parents) =
+        refresh_parents_to_versions_of(state, warehouse.clone(), HashMap::new(), tabulars).await?
+    else {
+        return Ok(ObjectBatchDecisionScope::new(
+            warehouse,
+            HashMap::new(),
+            Vec::new(),
+        ));
+    };
+    let listed = tabulars.iter().map(BasicTabularInfo::tabular_id);
+    let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
+    let batch = batch_with_tags(state, earlier, warehouse, namespaces, Vec::new(), listed).await?;
+    Ok(ObjectBatchDecisionScope {
+        outdated: parents.outdated,
+        ..batch
+    })
 }
 
 /// The batch of a page of the tabulars `tabulars` that a listing of the namespace of `batch`

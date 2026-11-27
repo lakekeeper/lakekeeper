@@ -22,9 +22,10 @@ use lakekeeper::{
             AwaitingAuthorization, FoundOrMissing, NamedTabular, ObjectBatchDecisionScope,
             RequestedLoadChain, TableDecisionScope, TargetTags, resolve_found_tabular_in_warehouse,
             resolve_generic_table_by_id, resolve_generic_table_by_name, resolve_load_chain,
-            resolve_namespace_by_id, resolve_namespace_by_name, resolve_table_batch_by_name,
-            resolve_table_by_id, resolve_table_by_name, resolve_tabular_batch_by_id_in_warehouse,
-            resolve_view_by_id, resolve_view_by_name, resolve_warehouse_by_id,
+            resolve_namespace_by_id, resolve_namespace_by_name, resolve_parents_of_tabulars,
+            resolve_table_batch_by_name, resolve_table_by_id, resolve_table_by_name,
+            resolve_tabular_batch_by_id_in_warehouse, resolve_view_by_id, resolve_view_by_name,
+            resolve_warehouse_by_id,
         },
     },
 };
@@ -989,4 +990,111 @@ async fn a_batch_loads_its_outdated_namespaces_again(pool: PgPool) {
         table.namespace().properties().unwrap().get("updated"),
         Some(&"yes".to_string())
     );
+}
+
+/// A page of a listing decides on its namespaces at least at the versions its tabulars carry:
+/// a namespace that another instance moved loads again under its new parent, and a tabular
+/// whose namespace is still older after the reload is refused.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_listing_page_decides_on_current_namespaces(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    let namespace_id = |created: &iceberg_ext::catalog::rest::CreateNamespaceResponse| {
+        NamespaceId::from(
+            uuid::Uuid::parse_str(&created.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY])
+                .unwrap(),
+        )
+    };
+    let parent = namespace_id(&create_ns(ctx.clone(), prefix.clone(), "p".to_string()).await);
+    let moved = namespace_id(&create_ns(ctx.clone(), prefix.clone(), "n".to_string()).await);
+    create_table(ctx.clone(), &prefix, "n", "t", false)
+        .await
+        .unwrap();
+    let state = &ctx.v1_state;
+    let metadata = caller();
+    // This instance caches `n` at the top level.
+    let cached = PostgresBackend::get_namespace_cache_aware(
+        warehouse_id,
+        NamespaceIdent::new("n".to_string()),
+        CachePolicy::Use,
+        state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cached.namespace.parent_namespaces_id(), None);
+
+    // Another instance moves `n` below `p`.
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
+        .await
+        .unwrap();
+    PostgresBackend::move_namespace(
+        warehouse_id,
+        moved,
+        &NamespaceIdent::from_strs(["p", "n"]).unwrap(),
+        false,
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await
+    .unwrap();
+    let warehouse = state
+        .authz
+        .require_warehouse_action(&metadata, warehouse, CatalogWarehouseAction::Use)
+        .await
+        .unwrap();
+    let table = PostgresBackend::get_table_info(
+        warehouse_id,
+        TableIdent::new(
+            NamespaceIdent::from_strs(["p", "n"]).unwrap(),
+            "t".to_string(),
+        ),
+        TabularListFlags::active(),
+        state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // A table in `p` that carries a version of `p` the store does not hold.
+    let mut ahead = table.clone();
+    ahead.tabular_id = TableId::new_random();
+    ahead.namespace_id = parent;
+    ahead.namespace_version = 10.into();
+    let page = [table, ahead];
+
+    let batch = resolve_parents_of_tabulars(state, &warehouse, &page)
+        .await
+        .unwrap();
+    assert_eq!(
+        batch.namespaces()[&moved].parent_namespaces_id(),
+        Some(parent)
+    );
+    let allowed = state
+        .authz
+        .are_allowed_table_actions_in_batch(
+            &metadata,
+            &batch,
+            &page,
+            CatalogTableAction::IncludeInList,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(allowed, vec![true, false]);
 }
