@@ -27,9 +27,12 @@ use crate::{
         authz::{
             AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
             Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
-            CatalogWarehouseAction, RequireTableActionError,
+            CatalogWarehouseAction, RefusalAnsweredAsNotFound, RequireTableActionError,
         },
-        events::{APIEventContext, context::authz_to_error_no_audit},
+        events::{
+            APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource as _,
+            context::authz_to_error_no_audit,
+        },
         requested_objects::{
             WarehouseDecisionScope, resolve_found_tabular_in_warehouse, resolve_warehouse_by_id,
         },
@@ -289,6 +292,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     &state.v1_state,
                     &warehouse,
                     gt_info,
+                    Arc::new(first_location.clone()),
                     event_ctx.request_metadata(),
                     event_ctx.action().clone(),
                 )
@@ -764,7 +768,8 @@ async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: Secr
     let table = state
         .authz
         .require_table_action(request_metadata, table, action)
-        .await?;
+        .await
+        .map_err(|refusal| hidden_at_location(warehouse, table_location, refusal.into()))?;
     let (_, _, table_info) = table.into_parts();
     Ok(table_info)
 }
@@ -773,6 +778,7 @@ async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore,
     state: &State<A, C, S>,
     warehouse: &WarehouseDecisionScope,
     gt_info: GenericTabularInfo,
+    location: Arc<S3Location>,
     request_metadata: &RequestMetadata,
     action: CatalogGenericTableAction,
 ) -> Result<GenericTabularInfo, AuthZError> {
@@ -782,9 +788,29 @@ async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore,
     let generic_table = state
         .authz
         .require_generic_table_action(request_metadata, generic_table, action)
-        .await?;
+        .await
+        .map_err(|refusal| hidden_at_location(warehouse, location, refusal.into()))?;
     let (_, _, gt_info) = generic_table.into_parts();
     Ok(gt_info)
+}
+
+/// `refusal` of a tabular found at `location`, answered like no tabular at the location when
+/// the tabular is missing or hidden from the caller, so that the answer does not tell that one
+/// is there. The record keeps the reason.
+fn hidden_at_location(
+    warehouse: &WarehouseDecisionScope,
+    location: Arc<S3Location>,
+    refusal: AuthZError,
+) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let warehouse_id = warehouse.warehouse().warehouse_id;
+            let answer = AuthZCannotSeeTableLocation::new_not_found(warehouse_id, location);
+            RefusalAnsweredAsNotFound::new(answer, reason, refusal.failure_entity_type()).into()
+        }
+        _ => refusal,
+    }
 }
 
 fn validate_uri(

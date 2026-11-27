@@ -784,23 +784,34 @@ async fn test_sign_iceberg_table_list_prefix(pool: PgPool) {
     assert_eq!(err.error.r#type, "RequestUriMismatch", "{err:?}");
 }
 
-/// A caller that cannot even see the generic table must not learn that it exists.
+/// A caller that cannot see the generic table or table at a location must not learn that it
+/// exists: the answer is the one for a location without a tabular.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_sign_generic_table_invisible_is_not_found(pool: PgPool) {
+async fn test_sign_invisible_tabular_answers_like_no_tabular_at_the_location(pool: PgPool) {
     let authz = HidingAuthorizer::new();
     let (ctx, namespace_name, warehouse_id) = setup(pool, authz.clone()).await;
     let base_location =
         create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
     let tabular_id = generic_table_id(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+    let (table_id, table_location) =
+        create_catalog_table(&ctx, &namespace_name, warehouse_id, "my_table").await;
 
     authz.hide(&format!("generic_table:{warehouse_id}/{tabular_id}"));
+    authz.hide(&format!("table:{warehouse_id}/{table_id}"));
 
-    let err = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
-        .await
-        .expect_err("an invisible generic table must not be signable");
-
-    assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
-    assert_eq!(err.error.r#type, "NoSuchGenericTableException", "{err:?}");
+    for location in [base_location, table_location.to_string()] {
+        let err = sign_warehouse_scoped(&ctx, warehouse_id, &location, Method::GET)
+            .await
+            .expect_err("an invisible tabular must not be signable");
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (
+                StatusCode::BAD_REQUEST.as_u16(),
+                "NoSuchTableLocationException"
+            ),
+            "{location}"
+        );
+    }
 }
 
 /// Iceberg tables share the resolution path with generic tables, but must keep
