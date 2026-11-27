@@ -12,7 +12,10 @@ use lakekeeper::{
     WarehouseId,
     api::{
         ApiContext,
-        data::v1::generic_tables::{GenericTableParameters, GenericTableService as _},
+        data::v1::generic_tables::{
+            GenericTableParameters, GenericTableService as _, RenameGenericTableRequest,
+            RenameGenericTableTarget,
+        },
         iceberg::{
             types::{DropParams, PageToken, Prefix},
             v1::{
@@ -816,6 +819,116 @@ async fn a_rename_answers_for_a_missing_or_hidden_source_first(pool: PgPool) {
             "{source}"
         );
     }
+}
+
+/// A rename refused on its destination namespace answers for the namespace, and the record of
+/// the renamed table, view or generic table names the namespace as the entity that failed:
+/// a missing or hidden destination, and a destination that refuses to accept the move.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_rename_refused_on_its_destination_names_the_namespace(pool: PgPool) {
+    let f = fixture(pool).await;
+    let prefix = f.prefix();
+    create_ns(f.ctx.clone(), prefix.clone(), "other_ns".to_string()).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    let rename = async |name: &str, destination: &str| {
+        let source = tabular("ns", name);
+        let destination = tabular(destination, "renamed");
+        let ctx = f.ctx.clone();
+        let metadata = random_request_metadata();
+        let prefix = Some(Prefix(f.prefix()));
+        let renamed = match name {
+            "t" => {
+                let request = RenameTableRequest {
+                    source,
+                    destination,
+                };
+                CatalogServer::rename_table(prefix, request, ctx, metadata).await
+            }
+            "v" => {
+                let request = RenameTableRequest {
+                    source,
+                    destination,
+                };
+                CatalogServer::rename_view(prefix, request, ctx, metadata).await
+            }
+            _ => {
+                let target = |ident: TableIdent| RenameGenericTableTarget {
+                    namespace: ident.namespace.inner(),
+                    name: ident.name,
+                };
+                let request = RenameGenericTableRequest {
+                    source: target(source),
+                    destination: target(destination),
+                };
+                CatalogServer::rename_generic_table(prefix, request, ctx, metadata).await
+            }
+        };
+        let error = renamed.unwrap_err().error;
+        (error.code, error.r#type)
+    };
+
+    let not_found = (404, "NoSuchNamespaceException".to_string());
+    for name in ["t", "v", "g"] {
+        assert_eq!(rename(name, "missing_ns").await, not_found, "{name}");
+        assert_eq!(rename(name, "hidden_ns").await, not_found, "{name}");
+    }
+    f.ctx
+        .v1_state
+        .authz
+        .block_action("namespace:AcceptMovedTabular");
+    let forbidden = (403, "NamespaceActionForbidden".to_string());
+    for name in ["t", "v", "g"] {
+        assert_eq!(rename(name, "other_ns").await, forbidden, "{name}");
+    }
+
+    assert_eq!(listener.settled_counts(0, 9).await, (0, 9));
+    let (table, view, generic_table) = (
+        vec![EntityType::Table],
+        vec![EntityType::View],
+        vec![EntityType::GenericTable],
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![
+            table.clone(),
+            table.clone(),
+            view.clone(),
+            view.clone(),
+            generic_table.clone(),
+            generic_table.clone(),
+            table,
+            view,
+            generic_table,
+        ]
+    );
+    let (missing, hidden, forbidden) = (
+        AuthorizationFailureReason::ResourceNotFound,
+        AuthorizationFailureReason::CannotSeeResource,
+        AuthorizationFailureReason::ActionForbidden,
+    );
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![
+            missing.clone(),
+            hidden.clone(),
+            missing.clone(),
+            hidden.clone(),
+            missing,
+            hidden,
+            forbidden.clone(),
+            forbidden.clone(),
+            forbidden,
+        ]
+    );
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![Some(EntityType::Namespace); 9]
+    );
 }
 
 /// Commits the tables `names` of `ns` in one transaction.

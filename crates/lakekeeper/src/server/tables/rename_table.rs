@@ -22,10 +22,13 @@ use crate::{
         TabularListFlags, Transaction,
         authz::{
             AuthZError, AuthZTableOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogTableAction,
+            CatalogTableAction, refusal_on,
         },
         contract_verification::ContractVerification,
-        events::{APIEventContext, context::ResolvedTable},
+        events::{
+            APIEventContext,
+            context::{EntityType, ResolvedTable},
+        },
         requested_objects::{resolve_namespace_by_name, resolve_table_by_name},
         secrets::SecretStore,
     },
@@ -205,7 +208,8 @@ async fn authorize_rename_table<A: Authorizer + Clone, C: CatalogStore, S: Secre
                 properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
             },
         )
-        .await?;
+        .await
+        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
 
     let source_namespace = source.namespace().clone();
     let (destination_namespace, source) = authorize_tabular_move(

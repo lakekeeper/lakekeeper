@@ -1501,11 +1501,13 @@ fn fixture_authz_failed_namespace_in_missing_warehouse() {
             .expect("fixed test uuid"),
     );
     let namespace = NamespaceIdent::new("sales".to_string());
-    let refusal = crate::service::authz::AuthZCannotSeeNamespace::new_not_found(
-        warehouse_id,
-        namespace.clone(),
-    )
-    .with_failure_entity_type(EntityType::Warehouse);
+    let refusal = crate::service::authz::AuthZCannotSeeNamespace::new_missing(
+        crate::service::requested_objects::MissingObject::new(
+            warehouse_id,
+            crate::service::NamespaceIdentOrId::from(namespace.clone()),
+            Some(EntityType::Warehouse),
+        ),
+    );
     let record = refusal_record(
         UserProvidedNamespace {
             warehouse_id,

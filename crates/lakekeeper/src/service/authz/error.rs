@@ -430,6 +430,18 @@ impl AuthorizationFailureSource for RefusalAnsweredAsNotFound {
     }
 }
 
+/// A refusal on an entity of type `entity_type` that the record of another entity carries,
+/// such as a refusal on the destination namespace of a rename on the record of the renamed
+/// table: the answer stays, and the record names `entity_type` as the entity that failed. A
+/// refusal that names the entity that failed already, or that is no refusal, stays as it is.
+pub(crate) fn refusal_on(entity_type: EntityType, refusal: AuthZError) -> AuthZError {
+    let reason = refusal.to_failure_reason();
+    if !reason.is_definitive() || refusal.failure_entity_type().is_some() {
+        return refusal;
+    }
+    RefusalAnsweredAsNotFound::new(refusal, reason, Some(entity_type)).into()
+}
+
 /// The answer of a refusal on the tabular, of type `tabular`, of the task `task_id`: a tabular
 /// that is missing or hidden answers "task not found", recorded with what happened; any other
 /// refusal answers as it is.

@@ -410,16 +410,6 @@ pub enum TagsToRead {
     },
 }
 
-impl TagsToRead {
-    #[must_use]
-    pub fn warehouse_id(&self) -> WarehouseId {
-        match self {
-            TagsToRead::Target(target) => target.warehouse_id(),
-            TagsToRead::AllColumnsOf { warehouse_id, .. } => *warehouse_id,
-        }
-    }
-}
-
 /// A registered tag name in a project's vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagDefinition {

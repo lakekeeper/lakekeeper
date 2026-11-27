@@ -22,10 +22,13 @@ use crate::{
         TabularListFlags, Transaction, ViewInfo,
         authz::{
             AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogViewAction,
+            CatalogViewAction, refusal_on,
         },
         contract_verification::ContractVerification,
-        events::{APIEventContext, context::ResolvedView},
+        events::{
+            APIEventContext,
+            context::{EntityType, ResolvedView},
+        },
         requested_objects::{resolve_namespace_by_name, resolve_view_by_name},
     },
 };
@@ -199,7 +202,8 @@ async fn authorize_rename_view<A: Authorizer + Clone, C: CatalogStore, S: Secret
                 properties: Arc::new(source.tabular().properties().clone().into_iter().collect()),
             },
         )
-        .await?;
+        .await
+        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
 
     let source_namespace = source.namespace().clone();
     let (destination_namespace, source) = authorize_tabular_move(

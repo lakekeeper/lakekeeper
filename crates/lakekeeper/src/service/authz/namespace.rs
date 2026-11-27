@@ -82,15 +82,6 @@ impl AuthZCannotSeeNamespace {
         }
     }
 
-    /// The same refusal, about the entity of `entity_type` above the namespace: the answer
-    /// names the namespace, and the record names the entity that failed.
-    #[must_use]
-    pub fn with_failure_entity_type(self, entity_type: EntityType) -> Self {
-        Self {
-            failure_entity_type: Some(entity_type),
-            ..self
-        }
-    }
     #[must_use]
     pub fn new_not_found(
         warehouse_id: WarehouseId,

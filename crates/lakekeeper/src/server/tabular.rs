@@ -13,11 +13,11 @@ use crate::{
         NamespaceId, ResolvedWarehouse, TabularId, Transaction,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, ObjectBelowWarehouse,
+            CatalogWarehouseAction, ObjectBelowWarehouse, refusal_on,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
-            context::{APIEventActions, ResolutionState, UserProvidedEntity},
+            context::{APIEventActions, EntityType, ResolutionState, UserProvidedEntity},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
         is_same_namespace_path_ignoring_ascii_case,
@@ -284,7 +284,9 @@ where
         ),
         require_move(tabular, destination_path),
     );
-    Ok((destination_namespace?.into_parts().1, tabular?))
+    let destination_namespace = destination_namespace
+        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
+    Ok((destination_namespace.into_parts().1, tabular?))
 }
 
 /// Commit a rename, re-pointing the tabular's authorizer hierarchy when it crosses

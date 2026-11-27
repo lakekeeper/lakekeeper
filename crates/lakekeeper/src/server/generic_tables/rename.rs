@@ -23,9 +23,12 @@ use crate::{
         Transaction,
         authz::{
             AuthZError, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogGenericTableAction, CatalogNamespaceAction,
+            CatalogGenericTableAction, CatalogNamespaceAction, refusal_on,
         },
-        events::{APIEventContext, context::ResolvedGenericTable},
+        events::{
+            APIEventContext,
+            context::{EntityType, ResolvedGenericTable},
+        },
         requested_objects::{resolve_generic_table_by_name, resolve_namespace_by_name},
     },
 };
@@ -195,7 +198,8 @@ async fn authorize_rename_generic_table<A: Authorizer + Clone, C: CatalogStore, 
             destination_namespace?,
             create_at_destination(destination, &source_info),
         )
-        .await?;
+        .await
+        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
 
     let source_namespace = source.namespace().clone();
     let (destination_namespace, source) = authorize_tabular_move(
