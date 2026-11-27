@@ -503,8 +503,8 @@ pub(super) async fn are_allowed_actions_on_namespaces<
 }
 
 /// Whether the caller may list everything in the namespace of `namespace`, for a listing that
-/// a request narrows to that namespace. "Not found" for a missing namespace is the outer
-/// error; the authorizer's error is the inner one.
+/// a request narrows to that namespace. "Not found" for a missing namespace, or one the caller
+/// may not see, is the outer error; the authorizer's error is the inner one.
 pub(crate) async fn may_list_everything_in<A: Authorizer>(
     authorizer: &A,
     metadata: &RequestMetadata,
@@ -516,13 +516,25 @@ pub(crate) async fn may_list_everything_in<A: Authorizer>(
             metadata,
             None,
             &namespace,
-            [CatalogNamespaceAction::ListEverything],
+            [
+                CatalogNamespaceAction::GetMetadata,
+                CatalogNamespaceAction::ListEverything,
+            ],
         )
         .await;
-    Ok(allowed.map(|allowed| {
-        let [allowed] = allowed.into_inner();
-        allowed
-    }))
+    let [can_see, can_list_everything] = match allowed {
+        Ok(allowed) => allowed.into_inner(),
+        Err(error) => return Ok(Err(error)),
+    };
+    if !can_see {
+        let warehouse_id = namespace.warehouse().warehouse_id;
+        let requested = namespace.requested().clone();
+        return Err(AuthZCannotSeeNamespace::new_forbidden(
+            warehouse_id,
+            requested,
+        ));
+    }
+    Ok(Ok(can_list_everything))
 }
 
 #[cfg(test)]

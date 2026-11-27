@@ -1302,3 +1302,57 @@ async fn a_hidden_view_or_generic_table_is_not_found_on_undrop(pool: PgPool) {
         assert_eq!(err.error.r#type, not_found);
     }
 }
+
+/// The soft-deleted listing narrowed to a namespace the caller may not see answers like one
+/// narrowed to a namespace that does not exist, and both records name the namespace.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_soft_deleted_listing_of_a_hidden_namespace_answers_like_a_missing_one(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        warehouse_id,
+        ..
+    } = soft_deleted_table_with_task(pool).await;
+    let hidden = create_ns(ctx.clone(), warehouse_id.to_string(), "hidden".to_string()).await;
+    let hidden_id = NamespaceId::from(
+        Uuid::parse_str(&hidden.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY]).unwrap(),
+    );
+    authz.block_action("warehouse:ListEverything");
+    authz.hide(&format!("namespace:{hidden_id}"));
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    let list = async |namespace_id| {
+        let error = ApiServer::list_soft_deleted_tabulars(
+            warehouse_id,
+            ListDeletedTabularsQuery {
+                namespace_id: Some(namespace_id),
+                ..Default::default()
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap_err()
+        .error;
+        (error.code, error.r#type)
+    };
+
+    let not_found = (404, "NoSuchNamespaceException".to_string());
+    assert_eq!(list(NamespaceId::new_random()).await, not_found);
+    assert_eq!(list(hidden_id).await, not_found);
+    assert_eq!(listener.settled_counts(2, 2).await, (2, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::CannotSeeResource
+        ]
+    );
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![Some(EntityType::Namespace); 2]
+    );
+}

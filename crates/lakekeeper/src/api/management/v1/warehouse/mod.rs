@@ -47,13 +47,14 @@ use crate::{
             AuthZError, AuthZProjectOps, AuthZTableOps, Authorizer, AuthzWarehouseOps,
             CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction, CatalogViewAction,
             CatalogWarehouseAction, GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
-            emit_bootstrap_grants_async, may_list_everything_in, write_bootstrap_grants,
+            emit_bootstrap_grants_async, may_list_everything_in, refusal_on,
+            write_bootstrap_grants,
         },
         events::{
             APIEventContext,
             context::{
-                APIEventActions, AuthzChecked, ResolutionState, TabularAction, UserProvidedEntity,
-                authz_to_error_no_audit,
+                APIEventActions, AuthzChecked, EntityType, ResolutionState, TabularAction,
+                UserProvidedEntity, authz_to_error_no_audit,
             },
         },
         requested_objects::{
@@ -2160,7 +2161,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .map_err(|e| event_ctx.record_late_authorization_failure(AuthZError::from(e)))?;
             may_list_everything_in(authorizer, event_ctx.request_metadata(), namespace)
                 .await
-                .map_err(|e| event_ctx.record_late_authorization_failure(e))?
+                .map_err(|e| {
+                    event_ctx.record_late_authorization_failure(refusal_on(
+                        EntityType::Namespace,
+                        e.into(),
+                    ))
+                })?
                 .map_err(authz_to_error_no_audit)?
         } else {
             can_list_everything
