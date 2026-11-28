@@ -99,7 +99,7 @@ Applies to `docs/docs/*.md` and `site/docs/`. Release notes: also follow `.githu
 Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the reference.
 
 - Validate request inputs (query parsing, `require_project_id(None)`, request shape) with `?` before authorizing; such errors emit no event. From the first authorization step on, audit every failure: role resolution, catalog fetches, authz and serialization go inside the single `Result` passed to one `event_ctx.record_authorization_result(...)?`. Report a denial found before `record_authorization_result` with `event_ctx.record_early_authorization_failure(...)`, and one found after it, on the checked context `record_authorization_result` returns, with `record_late_authorization_failure(...)`.
-- Use `require_*_presence` to fold `Result<Option<T>, CatalogError>` into `AuthZError`.
+- Load the objects a request names with the `resolve_*` functions of `service::requested_objects`, and decide on them with the `require_*` methods; the decision answers for a missing object. `require_*_presence` remains for warehouses, roles and tag definitions, to fold `Result<Option<T>, CatalogError>` into `AuthZError`.
 - Match `APIEventContext::for_*` to the actual target resource — never default to `for_server`.
 - Give a check of another action on another entity (for example `modify_soft_deletion` on the warehouse of a forced drop) its own record: build an `APIEventContext` for that entity after the call's own `record_authorization_result`.
 - Never format errors into user-facing messages. Attach typed errors via `.source(Some(Box::new(e)))`.

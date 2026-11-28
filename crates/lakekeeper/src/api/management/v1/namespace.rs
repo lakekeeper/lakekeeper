@@ -403,8 +403,7 @@ where
         );
 
         // Both decisions are produced before emitting, so a denial at *either* end is
-        // recorded by the single `record_authorization_result` below rather than escaping
-        // unaudited.
+        // recorded by the single `record_authorization_result` below.
         let authz_result = authorize_namespace_move(
             &state.v1_state,
             event_ctx.request_metadata(),
