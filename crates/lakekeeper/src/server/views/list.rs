@@ -11,20 +11,19 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     server::{
+        namespace::require_namespace_by_name,
         require_warehouse_id,
         tabular::{authorize_entities, fetch_entities},
     },
     service::{
         CachePolicy, CatalogStore, CatalogTabularOps, SecretStore, State,
         authz::{
-            AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogViewAction,
+            AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogViewAction,
         },
         events::{
             APIEventContext,
             context::{ResolvedNamespace, authz_to_error_no_audit},
         },
-        requested_objects::resolve_namespace_by_name,
     },
 };
 
@@ -51,26 +50,16 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
         CatalogNamespaceAction::ListViews,
     );
 
-    let authz_result = async {
-        let namespace = resolve_namespace_by_name(
-            &state.v1_state,
-            CachePolicy::Use,
-            warehouse_id,
-            &provided_namespace,
-        )
-        .await?;
-        let namespace = state
-            .v1_state
-            .authz
-            .require_namespace_action(
-                event_ctx.request_metadata(),
-                namespace,
-                CatalogNamespaceAction::ListViews,
-            )
-            .await?;
-        Ok::<_, AuthZError>((namespace.to_batch(), namespace))
-    }
-    .await;
+    let authz_result = require_namespace_by_name(
+        &state.v1_state,
+        event_ctx.request_metadata(),
+        CachePolicy::Use,
+        warehouse_id,
+        &provided_namespace,
+        CatalogNamespaceAction::ListViews,
+    )
+    .await
+    .map(|namespace| (namespace.to_batch(), namespace));
     let v1_state = state.v1_state.clone();
     let authorizer = state.v1_state.authz;
 

@@ -13,7 +13,9 @@ use crate::{
     server::{
         compression_codec::CompressionCodec,
         io::{delete_on_failure, write_file},
-        maybe_get_secret, require_warehouse_id,
+        maybe_get_secret,
+        namespace::require_namespace_by_name,
+        require_warehouse_id,
         tables::{require_active_warehouse, validate_table_or_view_ident_creation},
         tabular::{determine_tabular_location, file_io_if_empty},
         views::{owner_property, validate_view_properties},
@@ -22,12 +24,12 @@ use crate::{
         COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogStore, CatalogViewOps, Result,
         SecretStore, State, TabularId, Transaction, ViewId, WarehouseId,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, GrantResource,
-            GrantSpec, emit_bootstrap_grants_async, write_bootstrap_grants,
+            Authorizer, CatalogNamespaceAction, GrantResource, GrantSpec,
+            emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedNamespace},
-        requested_objects::resolve_namespace_by_name,
+        requested_objects::NamespaceDecisionScope,
     },
 };
 
@@ -84,16 +86,16 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
     // ------------------- AUTHZ -------------------
     let authorizer = &state.v1_state.authz;
-    let authz_result = async {
-        let namespace =
-            resolve_namespace_by_name(&state.v1_state, CachePolicy::Use, warehouse_id, provided_ns)
-                .await?;
-        let namespace = authorizer
-            .require_namespace_action(&request_metadata, namespace, action.clone())
-            .await?;
-        Ok::<_, AuthZError>(namespace.into_parts())
-    }
-    .await;
+    let authz_result = require_namespace_by_name(
+        &state.v1_state,
+        &request_metadata,
+        CachePolicy::Use,
+        warehouse_id,
+        provided_ns,
+        action.clone(),
+    )
+    .await
+    .map(NamespaceDecisionScope::into_parts);
 
     let (event_ctx, (warehouse, ns_hierarchy)) =
         event_ctx.record_authorization_result(authz_result)?;

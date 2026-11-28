@@ -12,21 +12,22 @@ use crate::{
         iceberg::v1::{PageToken, PaginatedMapping, namespace::NamespaceParameters},
     },
     request_metadata::RequestMetadata,
-    server::{UnfilteredPage, fetch_until_full_page, require_warehouse_id},
+    server::{
+        UnfilteredPage, fetch_until_full_page, namespace::require_namespace_by_name,
+        require_warehouse_id,
+    },
     service::{
         CachePolicy, CatalogGenericTableOps, CatalogStore, GenericTableId, GenericTableListEntry,
         Result, SecretStore, State, TabularId,
         authz::{
-            AuthZError, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogGenericTableAction, CatalogNamespaceAction,
+            AuthZGenericTableOps, Authorizer, AuthzNamespaceOps, CatalogGenericTableAction,
+            CatalogNamespaceAction,
         },
         events::{
             APIEventContext,
             context::{ResolvedNamespace, authz_to_error_no_audit},
         },
-        requested_objects::{
-            ObjectBatchDecisionScope, resolve_listed_tabulars, resolve_namespace_by_name,
-        },
+        requested_objects::{ObjectBatchDecisionScope, resolve_listed_tabulars},
     },
 };
 
@@ -50,23 +51,14 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
     );
 
     let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
-        async {
-            let namespace = resolve_namespace_by_name(
-                &state.v1_state,
-                CachePolicy::Use,
-                warehouse_id,
-                namespace,
-            )
-            .await?;
-            let namespace = authorizer
-                .require_namespace_action(
-                    &request_metadata,
-                    namespace,
-                    CatalogNamespaceAction::ListGenericTables,
-                )
-                .await?;
-            Ok::<_, AuthZError>(namespace)
-        }
+        require_namespace_by_name(
+            &state.v1_state,
+            &request_metadata,
+            CachePolicy::Use,
+            warehouse_id,
+            namespace,
+            CatalogNamespaceAction::ListGenericTables,
+        )
         .await,
     )?;
     let batch = namespace_scope.to_batch();

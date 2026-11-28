@@ -9,8 +9,9 @@ use crate::{
     request_metadata::RequestMetadata,
     server::{io::read_metadata_file, maybe_get_secret, tables::parse_location},
     service::{
-        COMMIT_STATE_UNKNOWN_ERROR_TYPE, CatalogIdempotencyOps, CatalogStore, NamespaceHierarchy,
-        NamespaceId, ResolvedWarehouse, TabularId, Transaction,
+        COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogIdempotencyOps, CatalogStore,
+        NamespaceHierarchy, NamespaceId, ResolvedWarehouse, State, TabularId, Transaction,
+        WarehouseStatus,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
             CatalogWarehouseAction, ObjectBelowWarehouse, refusal_on,
@@ -22,7 +23,8 @@ use crate::{
         idempotency::{IdempotencyInfo, IdempotencyKey},
         is_same_namespace_path_ignoring_ascii_case,
         requested_objects::{
-            AwaitingAuthorization, NamespaceDecisionScope, WarehouseDecisionScope,
+            NamespaceDecisionScope, WarehouseDecisionScope, resolve_namespace_by_name,
+            resolve_warehouse_by_id,
         },
         secrets::SecretStore,
         storage::{
@@ -36,28 +38,42 @@ use crate::{
 /// `RegisterTable` or `RegisterView`, as well as the create action on the namespace that
 /// `event_ctx` records. Asked before the metadata file is read, and recorded on its own. A
 /// refusal also refuses the call's create action, recorded as well. A missing warehouse, or one
-/// the caller cannot use, answers like `namespace`, the deepest object a register names.
-pub(crate) async fn authorize_register_on_warehouse<A, P, R, Act>(
-    authorizer: &A,
+/// the caller cannot use, answers like `namespace`, the deepest object a register names. Then
+/// the caller must be able to see `namespace`. Returns the warehouse and the namespace.
+pub(crate) async fn authorize_register<A, C, S, P, R, Act>(
+    state: &State<A, C, S>,
     event_ctx: &APIEventContext<P, R, Act>,
     warehouse_id: WarehouseId,
-    warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
     namespace: &NamespaceIdent,
     action: CatalogWarehouseAction,
-) -> Result<WarehouseDecisionScope>
+) -> Result<(WarehouseDecisionScope, NamespaceDecisionScope)>
 where
     A: Authorizer,
+    C: CatalogStore,
+    S: SecretStore,
     P: UserProvidedEntity,
     R: ResolutionState,
     Act: APIEventActions,
 {
+    let (warehouse, resolved_namespace) = tokio::join!(
+        resolve_warehouse_by_id(
+            state,
+            CachePolicy::Use,
+            WarehouseStatus::active(),
+            warehouse_id
+        ),
+        resolve_namespace_by_name(state, CachePolicy::Use, warehouse_id, namespace),
+    );
+    let warehouse =
+        warehouse.map_err(|e| event_ctx.record_early_authorization_failure(AuthZError::from(e)))?;
     let register_ctx = APIEventContext::for_warehouse(
         event_ctx.request_metadata_arc(),
         event_ctx.dispatcher().clone(),
         warehouse_id,
         action.clone(),
     );
-    let authz_result = authorizer
+    let authz_result = state
+        .authz
         .require_warehouse_actions_below(
             register_ctx.request_metadata(),
             warehouse,
@@ -74,7 +90,20 @@ where
             }
         });
     let (_register_ctx, warehouse) = register_ctx.record_authorization_result(authz_result)?;
-    Ok(warehouse)
+    let namespace = async {
+        let namespace = state
+            .authz
+            .require_namespace_action(
+                event_ctx.request_metadata(),
+                resolved_namespace?,
+                CatalogNamespaceAction::GetMetadata,
+            )
+            .await?;
+        Ok::<_, AuthZError>(namespace)
+    }
+    .await
+    .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
+    Ok((warehouse, namespace))
 }
 
 /// Reads the table or view metadata file a register names, at `metadata_location`. It must be

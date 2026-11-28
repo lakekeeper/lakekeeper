@@ -26,6 +26,7 @@ use crate::{
     request_metadata::RequestMetadata,
     server::{
         compression_codec::CompressionCodec,
+        namespace::require_namespace_by_name,
         tables::validate_table_or_view_ident_creation,
         tabular::{determine_tabular_location, file_io_if_empty},
     },
@@ -34,13 +35,13 @@ use crate::{
         CatalogStore, CatalogTableOps, State, TableCreation, TableId, TabularId, TabularListFlags,
         Transaction,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, GrantResource,
-            emit_bootstrap_grants_async, write_bootstrap_grants,
+            Authorizer, CatalogNamespaceAction, GrantResource, emit_bootstrap_grants_async,
+            write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedNamespace},
         idempotency::{IdempotencyInfo, IdempotencyKey},
-        requested_objects::resolve_namespace_by_name,
+        requested_objects::NamespaceDecisionScope,
         secrets::SecretStore,
         storage::{StoragePermissions, credential_revalidate_after_ms},
     },
@@ -247,20 +248,16 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
     );
 
     let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.record_authorization_result(
-        async {
-            let namespace = resolve_namespace_by_name(
-                &state.v1_state,
-                CachePolicy::Use,
-                warehouse_id,
-                &provided_ns,
-            )
-            .await?;
-            let namespace = authorizer
-                .require_namespace_action(&request_metadata, namespace, action.clone())
-                .await?;
-            Ok::<_, AuthZError>(namespace.into_parts())
-        }
-        .await,
+        require_namespace_by_name(
+            &state.v1_state,
+            &request_metadata,
+            CachePolicy::Use,
+            warehouse_id,
+            &provided_ns,
+            action.clone(),
+        )
+        .await
+        .map(NamespaceDecisionScope::into_parts),
     )?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {

@@ -18,25 +18,21 @@ use crate::{
     server::{
         require_warehouse_id,
         tables::{parse_location, require_active_warehouse, validate_table_or_view_ident_creation},
-        tabular::{
-            authorize_register_on_warehouse, claim_idempotency_key, read_registered_metadata,
-        },
+        tabular::{authorize_register, claim_idempotency_key, read_registered_metadata},
         views::{create::commit_created_view, owner_property, validate_view_properties},
     },
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogIdempotencyOps, CatalogStore, CatalogViewOps,
+        ArcResolvedWarehouse, CatalogIdempotencyOps, CatalogStore, CatalogViewOps,
         NamespaceHierarchy, NamespaceId, Result, SecretStore, State, Transaction, ViewId,
-        WarehouseStatus,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, GrantSpec, emit_bootstrap_grants_async,
+            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
+            GrantSpec, emit_bootstrap_grants_async,
         },
         events::{
             APIEventContext,
             context::{AuthzChecked, ResolvedNamespace, Unresolved, UserProvidedNamespace},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
-        requested_objects::{resolve_namespace_by_name, resolve_warehouse_by_id},
     },
 };
 
@@ -251,44 +247,15 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
         },
     );
 
-    let (warehouse, namespace) = tokio::join!(
-        resolve_warehouse_by_id(
-            &state.v1_state,
-            CachePolicy::Use,
-            WarehouseStatus::active(),
-            target.warehouse_id,
-        ),
-        resolve_namespace_by_name(
-            &state.v1_state,
-            CachePolicy::Use,
-            target.warehouse_id,
-            target.namespace,
-        ),
-    );
-    let warehouse =
-        warehouse.map_err(|e| event_ctx.record_early_authorization_failure(AuthZError::from(e)))?;
-    let warehouse = authorize_register_on_warehouse(
-        authorizer,
+    let (warehouse, namespace) = authorize_register(
+        &state.v1_state,
         &event_ctx,
         target.warehouse_id,
-        warehouse,
         target.namespace,
         CatalogWarehouseAction::RegisterView,
     )
-    .await?
-    .into_warehouse();
-    let namespace = async {
-        let namespace = authorizer
-            .require_namespace_action(
-                event_ctx.request_metadata(),
-                namespace?,
-                CatalogNamespaceAction::GetMetadata,
-            )
-            .await?;
-        Ok::<_, AuthZError>(namespace)
-    }
-    .await
-    .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
+    .await?;
+    let warehouse = warehouse.into_warehouse();
 
     require_active_warehouse(warehouse.status)?;
     let (metadata, _storage_secret): (ViewMetadata, _) = read_registered_metadata(

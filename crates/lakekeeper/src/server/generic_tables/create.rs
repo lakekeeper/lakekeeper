@@ -17,7 +17,9 @@ use crate::{
     },
     request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::{
-        maybe_get_secret, require_warehouse_id,
+        maybe_get_secret,
+        namespace::require_namespace_by_name,
+        require_warehouse_id,
         tables::validate_new_tabular_name,
         tabular::{claim_idempotency_key, determine_tabular_location, location_is_empty},
     },
@@ -27,13 +29,12 @@ use crate::{
         GenericTableCreation, GenericTableId, Result, SecretStore, State, TabularId,
         TabularIdentBorrowed, TabularListFlags, Transaction, WarehouseId,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, GrantResource, emit_bootstrap_grants_async,
-            require_file_takeover, write_bootstrap_grants,
+            Authorizer, CatalogNamespaceAction, CatalogWarehouseAction, GrantResource,
+            emit_bootstrap_grants_async, require_file_takeover, write_bootstrap_grants,
         },
         events::{APIEventContext, EventDispatcher, context::ResolvedNamespace},
         idempotency::IdempotencyInfo,
-        requested_objects::{WarehouseDecisionScope, resolve_namespace_by_name},
+        requested_objects::WarehouseDecisionScope,
     },
 };
 
@@ -297,19 +298,14 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
     );
 
     let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
-        async {
-            let namespace = resolve_namespace_by_name(
-                &state.v1_state,
-                CachePolicy::Use,
-                warehouse_id,
-                namespace,
-            )
-            .await?;
-            let namespace = authorizer
-                .require_namespace_action(request_metadata, namespace, action)
-                .await?;
-            Ok::<_, AuthZError>(namespace)
-        }
+        require_namespace_by_name(
+            &state.v1_state,
+            request_metadata,
+            CachePolicy::Use,
+            warehouse_id,
+            namespace,
+            action,
+        )
         .await,
     )?;
     let warehouse_scope = namespace_scope.to_warehouse_scope();

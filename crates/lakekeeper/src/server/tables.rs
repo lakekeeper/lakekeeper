@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     request_metadata::ArcRequestMetadata,
+    server::namespace::require_namespace_by_name,
     service::events::{
         EventDispatcher,
         context::{HandlerContextKey, InvokingOperation},
@@ -72,7 +73,7 @@ use crate::{
         self, authorize_soft_deletion_skip,
         compression_codec::{CompressionCodec, PROPERTY_METADATA_COMPRESSION_CODEC},
         tabular::{
-            authorize_entities, authorize_register_on_warehouse, claim_idempotency_key,
+            authorize_entities, authorize_register, claim_idempotency_key,
             claim_no_content_idempotency_key, fetch_entities, read_registered_metadata,
         },
     },
@@ -96,8 +97,7 @@ use crate::{
         requested_objects::{
             RequestedLoadChain, TableDecisionScope, TargetTags, WarehouseDecisionScope,
             resolve_created_table, resolve_found_tabular_in_warehouse, resolve_load_chain,
-            resolve_namespace_by_name, resolve_table_batch_by_name, resolve_table_by_name,
-            resolve_warehouse_by_id,
+            resolve_table_batch_by_name, resolve_table_by_name,
         },
         secrets::SecretStore,
         tasks::{
@@ -242,26 +242,16 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             CatalogNamespaceAction::ListTables,
         );
 
-        let authz_result = async {
-            let namespace = resolve_namespace_by_name(
-                &state.v1_state,
-                CachePolicy::Use,
-                warehouse_id,
-                &provided_namespace,
-            )
-            .await?;
-            let namespace = state
-                .v1_state
-                .authz
-                .require_namespace_action(
-                    event_ctx.request_metadata(),
-                    namespace,
-                    event_ctx.action().clone(),
-                )
-                .await?;
-            Ok::<_, AuthZError>((namespace.to_batch(), namespace))
-        }
-        .await;
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Use,
+            warehouse_id,
+            &provided_namespace,
+            event_ctx.action().clone(),
+        )
+        .await
+        .map(|namespace| (namespace.to_batch(), namespace));
         let v1_state = state.v1_state.clone();
         let authorizer = state.v1_state.authz;
 
@@ -392,41 +382,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             },
         );
 
-        let (warehouse, namespace) = tokio::join!(
-            resolve_warehouse_by_id(
-                &state.v1_state,
-                CachePolicy::Use,
-                WarehouseStatus::active(),
-                warehouse_id
-            ),
-            resolve_namespace_by_name(&state.v1_state, CachePolicy::Use, warehouse_id, provided_ns)
-        );
-        let warehouse = warehouse
-            .map_err(|e| event_ctx.record_early_authorization_failure(AuthZError::from(e)))?;
         // Before any storage read. `CreateTable` is checked after the read: its properties
         // and table id are only known from the metadata file.
-        let warehouse = authorize_register_on_warehouse(
-            &authorizer,
+        let (warehouse, namespace) = authorize_register(
+            &state.v1_state,
             &event_ctx,
             warehouse_id,
-            warehouse,
             provided_ns,
             CatalogWarehouseAction::RegisterTable,
         )
-        .await?
-        .into_warehouse();
-        let namespace = async {
-            let namespace = authorizer
-                .require_namespace_action(
-                    event_ctx.request_metadata(),
-                    namespace?,
-                    CatalogNamespaceAction::GetMetadata,
-                )
-                .await?;
-            Ok::<_, AuthZError>(namespace)
-        }
-        .await
-        .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
+        .await?;
+        let warehouse = warehouse.into_warehouse();
 
         // ------------------- BUSINESS LOGIC -------------------
         let storage_profile = &warehouse.storage_profile;
