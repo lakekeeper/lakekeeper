@@ -678,6 +678,37 @@ pub(super) async fn require_actions_on_tasks<A: Authorizer>(
     view_action: &A::ViewAction,
     generic_table_action: &A::GenericTableAction,
 ) -> Result<(), AuthZError> {
+    let decided = match open_batch(batch) {
+        Ok(batch) => refusals_on_named_tabulars(
+            authorizer,
+            metadata,
+            &batch,
+            table_action,
+            view_action,
+            generic_table_action,
+        )
+        .await?
+        .into_iter()
+        .map(|(position, refusal)| {
+            let tabular = entity_type_of(&batch.named_tabulars()[position]);
+            (position, refusal, tabular)
+        })
+        .collect(),
+        // The warehouse of the batch is still out of date after a reload: it hides every
+        // tabular, and the first of them in request order answers.
+        Err(refusal) => vec![(0, Refusal::Hides(refusal), EntityType::Warehouse)],
+    };
+    refusal_for_tasks(tasks, decided).map_or(Ok(()), Err)
+}
+
+/// The refusal that answers for `tasks`, in request order, if one is refused. `decided` holds
+/// the refusals of the tasks' tabulars, by their position in the batch, which lists the
+/// tabulars in the order of their tasks, each with the type of the entity that failed. A task
+/// that is missing, or whose tabular is hidden, answers "task not found" before a refused one.
+fn refusal_for_tasks(
+    tasks: Vec<RequestedTask>,
+    decided: Vec<(usize, Refusal<AuthZError>, EntityType)>,
+) -> Option<AuthZError> {
     // The position in the request and the id of each task of a tabular, in batch order.
     let tasks_of_tabulars: Vec<(usize, TaskId)> = tasks
         .iter()
@@ -687,25 +718,6 @@ pub(super) async fn require_actions_on_tasks<A: Authorizer>(
             RequestedTask::Missing(_) | RequestedTask::Refused(_) => None,
         })
         .collect();
-    let batch = match open_batch(batch) {
-        Ok(batch) => batch,
-        // The warehouse of the batch is still out of date after a reload.
-        Err(refusal) => {
-            return Err(match tasks_of_tabulars.first() {
-                Some((_, task_id)) => answer_for_task(*task_id, refusal, EntityType::Warehouse),
-                None => refusal,
-            });
-        }
-    };
-    let decided = refusals_on_named_tabulars(
-        authorizer,
-        metadata,
-        &batch,
-        table_action,
-        view_action,
-        generic_table_action,
-    )
-    .await?;
     let mut refusals = Vec::with_capacity(tasks.len());
     for (position, task) in tasks.into_iter().enumerate() {
         match task {
@@ -719,17 +731,19 @@ pub(super) async fn require_actions_on_tasks<A: Authorizer>(
             RequestedTask::OfTabular(_) => {}
         }
     }
-    for (batch_position, refusal) in decided {
-        let (position, task_id) = tasks_of_tabulars[batch_position];
-        let tabular = entity_type_of(&batch.named_tabulars()[batch_position]);
-        let refusal = match refusal {
-            Refusal::Hides(refusal) => Refusal::Hides(answer_for_task(task_id, refusal, tabular)),
-            Refusal::Forbids(refusal) => Refusal::Forbids(refusal),
-        };
-        refusals.push((position, refusal));
+    for (batch_position, refusal, failed) in decided {
+        refusals.push(match (tasks_of_tabulars.get(batch_position), refusal) {
+            (Some(&(position, task_id)), Refusal::Hides(refusal)) => (
+                position,
+                Refusal::Hides(answer_for_task(task_id, refusal, failed)),
+            ),
+            (Some(&(position, _)), refusal) => (position, refusal),
+            // A refusal of a batch without a task of a tabular answers after the tasks.
+            (None, refusal) => (usize::MAX, refusal),
+        });
     }
     refusals.sort_unstable_by_key(|(position, _)| *position);
-    apply_hiding_rules(refusals.into_iter().map(|(_, refusal)| refusal)).map_or(Ok(()), Err)
+    apply_hiding_rules(refusals.into_iter().map(|(_, refusal)| refusal))
 }
 
 /// The entity type of `named`.
@@ -1084,6 +1098,89 @@ mod tests {
 
     fn caller() -> RequestMetadata {
         RequestMetadata::test_user(UserId::new_unchecked("test", "caller"))
+    }
+
+    /// The client's status, error type and message, and the reason and failed entity the
+    /// record carries.
+    fn task_answer(
+        error: AuthZError,
+    ) -> (
+        u16,
+        String,
+        String,
+        AuthorizationFailureReason,
+        Option<EntityType>,
+    ) {
+        let (reason, failed) = (error.to_failure_reason(), error.failure_entity_type());
+        let model = error.into_error_model();
+        (model.code, model.r#type, model.message, reason, failed)
+    }
+
+    /// Controlling tasks answers for the first task in request order that is missing, or whose
+    /// tabular is hidden, before a refused one: also when a task of a tabular comes after
+    /// other tasks in the request, and when a warehouse still outdated after a reload hides
+    /// every tabular.
+    #[test]
+    fn test_tasks_answer_for_the_first_missing_or_hidden_task_in_request_order() {
+        let warehouse_id = WarehouseId::new_random();
+        let task = || TaskId::from(uuid::Uuid::now_v7());
+        let (missing, of_hidden) = (task(), task());
+        let hidden = || -> AuthZError {
+            AuthZCannotSeeTable::new_forbidden(warehouse_id, TableId::new_random()).into()
+        };
+        let forbidden = || -> AuthZError {
+            let table = TableIdentOrId::from(TableId::new_random());
+            AuthZTableActionForbidden::new(warehouse_id, table, &CatalogTableAction::ControlTasks)
+                .into()
+        };
+        let missing_task = || {
+            task_answer(
+                RefusalAnsweredAsNotFound::task_not_found(
+                    missing,
+                    ResourceNotFound,
+                    EntityType::Task,
+                )
+                .into(),
+            )
+        };
+
+        let answered = refusal_for_tasks(
+            vec![
+                RequestedTask::Refused(forbidden()),
+                RequestedTask::Missing(missing),
+                RequestedTask::OfTabular(of_hidden),
+            ],
+            vec![(0, Refusal::Hides(hidden()), EntityType::Table)],
+        );
+        assert_eq!(task_answer(answered.unwrap()), missing_task());
+
+        let answered = refusal_for_tasks(
+            vec![
+                RequestedTask::Missing(missing),
+                RequestedTask::OfTabular(of_hidden),
+            ],
+            vec![(0, Refusal::Hides(hidden()), EntityType::Warehouse)],
+        );
+        assert_eq!(task_answer(answered.unwrap()), missing_task());
+
+        let answered = refusal_for_tasks(
+            vec![
+                RequestedTask::OfTabular(of_hidden),
+                RequestedTask::Missing(missing),
+            ],
+            vec![(0, Refusal::Hides(hidden()), EntityType::Warehouse)],
+        );
+        assert_eq!(
+            task_answer(answered.unwrap()),
+            task_answer(
+                RefusalAnsweredAsNotFound::task_not_found(
+                    of_hidden,
+                    CannotSeeResource,
+                    EntityType::Warehouse
+                )
+                .into()
+            )
+        );
     }
 
     /// A tabular `t` in a namespace of its own, named as `requested`.
