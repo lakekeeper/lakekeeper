@@ -8,17 +8,17 @@
 
 use super::{
     AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, NamespaceDecisionScope,
-    Resolved, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope, hierarchy_tag_targets,
-    read_decision_tags, resolve_parents_of_tabular,
+    Resolved, TableDecisionScope, TabularDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
+    hierarchy_tag_targets, read_decision_tags, resolve_parents_of_tabular,
 };
 use crate::{
     WarehouseId,
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogGetWarehouseByIdError, CatalogNamespaceOps,
-        CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
-        GenericTableIdentOrId, NamespaceId, NamespaceIdentOrId, ProjectId, SecretStore, State,
-        TableId, TableIdentOrId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId,
-        WarehouseStatus, authz::Authorizer, events::context::EntityType,
+        ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogGetWarehouseByIdError,
+        CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
+        GenericTableIdentOrId, GetTabularInfoError, NamespaceId, NamespaceIdentOrId, ProjectId,
+        SecretStore, State, TableId, TableIdentOrId, TabularListFlags, TagTarget, ViewId,
+        ViewIdentOrId, WarehouseStatus, authz::Authorizer, events::context::EntityType,
     },
 };
 
@@ -179,23 +179,17 @@ where
     C: CatalogStore,
     S: SecretStore,
 {
+    let table = C::get_table_info(warehouse_id, table_id, flags, state.catalog.clone());
     let requested = TableIdentOrId::from(table_id);
-    let warehouse = load_warehouse_in_project(
+    resolve_tabular_by_id_in_project(
         state,
         cache_policy,
-        WarehouseStatus::active(),
         project_id,
         warehouse_id,
+        requested,
+        table,
     )
-    .await?;
-    let warehouse = match warehouse.or_answer(warehouse_id, &requested) {
-        Ok(warehouse) => warehouse,
-        Err(answer) => return Ok(answer),
-    };
-    match C::get_table_info(warehouse_id, table_id, flags, state.catalog.clone()).await? {
-        Some(table) => resolve_parents_of_tabular(state, warehouse, requested, table, None).await,
-        None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
-    }
+    .await
 }
 
 /// The view `view_id` of the request's project, as [`resolve_table_by_id_in_project`]
@@ -216,23 +210,17 @@ where
     C: CatalogStore,
     S: SecretStore,
 {
+    let view = C::get_view_info(warehouse_id, view_id, flags, state.catalog.clone());
     let requested = ViewIdentOrId::from(view_id);
-    let warehouse = load_warehouse_in_project(
+    resolve_tabular_by_id_in_project(
         state,
         cache_policy,
-        WarehouseStatus::active(),
         project_id,
         warehouse_id,
+        requested,
+        view,
     )
-    .await?;
-    let warehouse = match warehouse.or_answer(warehouse_id, &requested) {
-        Ok(warehouse) => warehouse,
-        Err(answer) => return Ok(answer),
-    };
-    match C::get_view_info(warehouse_id, view_id, flags, state.catalog.clone()).await? {
-        Some(view) => resolve_parents_of_tabular(state, warehouse, requested, view, None).await,
-        None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
-    }
+    .await
 }
 
 /// The generic table `generic_table_id` of the request's project, as
@@ -253,7 +241,38 @@ where
     C: CatalogStore,
     S: SecretStore,
 {
+    let generic_table =
+        C::get_generic_table_info(warehouse_id, generic_table_id, flags, state.catalog.clone());
     let requested = GenericTableIdentOrId::from(generic_table_id);
+    resolve_tabular_by_id_in_project(
+        state,
+        cache_policy,
+        project_id,
+        warehouse_id,
+        requested,
+        generic_table,
+    )
+    .await
+}
+
+/// The tabular `tabular` loads, named as `requested`, in the active warehouse `warehouse_id` of
+/// the request's project `project_id`. The warehouse loads first, then the tabular, then its
+/// namespace.
+async fn resolve_tabular_by_id_in_project<A, C, S, T, I>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    project_id: &ProjectId,
+    warehouse_id: WarehouseId,
+    requested: I,
+    tabular: impl Future<Output = Result<Option<T>, GetTabularInfoError>> + Send,
+) -> Resolved<TabularDecisionScope<T, I>>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+    T: BasicTabularInfo,
+    I: Clone + std::fmt::Debug + Send + Sync,
+{
     let warehouse = load_warehouse_in_project(
         state,
         cache_policy,
@@ -266,12 +285,9 @@ where
         Ok(warehouse) => warehouse,
         Err(answer) => return Ok(answer),
     };
-    let generic_table =
-        C::get_generic_table_info(warehouse_id, generic_table_id, flags, state.catalog.clone())
-            .await?;
-    match generic_table {
-        Some(generic_table) => {
-            resolve_parents_of_tabular(state, warehouse, requested, generic_table, None).await
+    match tabular.await? {
+        Some(tabular) => {
+            resolve_parents_of_tabular(state, warehouse, requested, tabular, None).await
         }
         None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
     }
