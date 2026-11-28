@@ -1689,7 +1689,6 @@ fn no_shape_field_is_named_like_a_log_envelope_key() {
 #[derive(Debug, Default)]
 struct RecordTypeSink(Mutex<Vec<RecordType>>);
 
-#[async_trait::async_trait]
 impl AuditSink for RecordTypeSink {
     fn name(&self) -> &'static str {
         "record-type"

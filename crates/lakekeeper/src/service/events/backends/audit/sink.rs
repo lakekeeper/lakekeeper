@@ -25,7 +25,6 @@ impl AuditDelivery {
 }
 
 /// A destination for audit records, such as the log or a Kafka topic.
-#[async_trait::async_trait]
 pub trait AuditSink: Send + Sync + std::fmt::Debug {
     /// A short name for this sink, for startup messages.
     fn name(&self) -> &str;
@@ -35,9 +34,6 @@ pub trait AuditSink: Send + Sync + std::fmt::Debug {
     /// Called on the request path, so it must not block: take what you need out of
     /// `delivery`, such as a clone of its fields, then queue it.
     fn deliver(&self, delivery: &AuditDelivery);
-
-    /// Send the records that are still queued. The default does nothing.
-    async fn shutdown(&self) {}
 }
 
 /// Reference to [`AuditSink`] that can be cheaply cloned and shared.
@@ -66,7 +62,6 @@ macro_rules! write_audit_line {
 #[derive(Debug, Default)]
 pub(crate) struct LogSink;
 
-#[async_trait::async_trait]
 impl AuditSink for LogSink {
     fn name(&self) -> &'static str {
         "log"
