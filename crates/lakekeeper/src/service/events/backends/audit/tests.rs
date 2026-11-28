@@ -1588,7 +1588,7 @@ fn an_operation_record_as_json_matches_its_log_line() {
 
 /// `dispatch_for`, which gives `new()` and `with_catalog()` their dispatch, holds the log sink
 /// only while it is active, so with the log sink off it writes no audit line. `new()` itself
-/// reads the global `CONFIG`, which one test process cannot set to both values.
+/// reads the sinks chosen at startup, which one test process cannot set to both values.
 #[test]
 fn a_listener_starts_with_the_log_sink_only_while_it_is_active() {
     let lines_written_with = |log: bool| {
@@ -1745,6 +1745,7 @@ fn a_denial_is_written_before_the_failure_returns() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["decision"], "denied");
 }
+
 
 /// One `grants_changed` event emits one record per grant triple, revocations
 /// first, so this covers both operations in the order a consumer sees them.

@@ -94,11 +94,10 @@ pub(super) struct ActiveSinks {
 /// Set once, by `activate_sinks`.
 static ACTIVE: OnceLock<ActiveSinks> = OnceLock::new();
 
-/// The sinks chosen at startup. Until then, as in unit tests: the log sink as
-/// `LAKEKEEPER__AUDIT__TRACING__LOG__ENABLED` sets it, and no other sink.
+/// The sinks chosen at startup. Until then, as in unit tests: the log sink, and no other sink.
 pub(super) fn active() -> ActiveSinks {
     ACTIVE.get().copied().unwrap_or(ActiveSinks {
-        log: crate::CONFIG.audit.tracing.log.enabled,
+        log: true,
         others: false,
     })
 }
@@ -149,13 +148,6 @@ impl AuditDispatch {
     #[must_use]
     pub(crate) fn new(sinks: Vec<ArcAuditSink>) -> Self {
         Self { sinks }
-    }
-
-    /// Whether no sink is active.
-    #[cfg(feature = "router")]
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.sinks.is_empty()
     }
 
     /// Hand a record's `fields` to every sink, in order. All sinks share one
