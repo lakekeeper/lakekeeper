@@ -147,9 +147,10 @@ struct LoadChainEntry<I> {
 }
 
 /// Decides a load through `chain` of a target of kind `K`. The first refused view answers
-/// "view not found". With none refused, a missing entry or a target the principal cannot see
-/// answers "not found". Otherwise the target's scope returns, with the
-/// [`LoadChainTarget::output`] of its decisions.
+/// "view not found". With none refused, a view whose owner cannot be read answers with that
+/// error, and a missing entry or a target the principal cannot see answers "not found".
+/// Otherwise the target's scope returns, with the [`LoadChainTarget::output`] of its
+/// decisions.
 pub(super) async fn decide_load_chain<K, A, I>(
     authorizer: &A,
     metadata: &RequestMetadata,
@@ -168,10 +169,12 @@ where
     };
     let (warehouse, namespaces, views, end, requested_target, tags) = chain.into_parts();
     let warehouse_id = warehouse.warehouse_id;
-    let (views, target_principal) = with_acting_principals(views, metadata)?;
-    // The target, or the answer for the missing entry the chain ends at.
-    let target = match end {
-        LoadChainEnd::Target { target, namespace } => {
+    let (views, target_principal) = with_acting_principals(views, metadata);
+    // The target, or the answer for the view whose owner cannot be read, or for the missing
+    // entry the chain ends at.
+    let target = match (target_principal, end) {
+        (Err(owner_error), _) => Err(owner_error),
+        (Ok(principal), LoadChainEnd::Target { target, namespace }) => {
             let info = K::from_info(target).ok_or_else(|| -> AuthZError {
                 let unexpected = UnexpectedTabularInResponse::new().append_detail(format!(
                     "Load chain target {requested_target} is of an unexpected kind"
@@ -181,13 +184,13 @@ where
             Ok(LoadChainEntry {
                 info,
                 namespace,
-                principal: target_principal,
+                principal,
             })
         }
-        LoadChainEnd::MissingView(missing) => Err(AuthZError::from(
+        (Ok(_), LoadChainEnd::MissingView(missing)) => Err(AuthZError::from(
             AuthZCannotSeeView::new_missing(missing.map_requested(Into::into)),
         )),
-        LoadChainEnd::MissingTarget(missing) => {
+        (Ok(_), LoadChainEnd::MissingTarget(missing)) => {
             Err(K::not_found(missing.map_requested(Into::into)).into())
         }
     };
@@ -240,35 +243,53 @@ fn token_idp_id(metadata: &RequestMetadata) -> Option<&str> {
 /// for the caller. A DEFINER view runs as its owner. An INVOKER view runs as the caller,
 /// also below a DEFINER view, so the owner's rights end at it (`PostgreSQL`'s
 /// `security_invoker` rule).
+///
+/// A view whose owner cannot be read ends the entries: it is decided for the principal before
+/// it, and its error takes the place of the target's principal.
 fn with_acting_principals(
     views: Vec<(ViewInfo, NamespaceHierarchy)>,
     metadata: &RequestMetadata,
-) -> Result<(Vec<LoadChainEntry<ViewInfo>>, ActingPrincipal), AuthZError> {
+) -> (
+    Vec<LoadChainEntry<ViewInfo>>,
+    Result<ActingPrincipal, AuthZError>,
+) {
     let mut principal = ActingPrincipal::caller();
     let mut entries = Vec::with_capacity(views.len());
     for (info, namespace) in views {
-        let next = match metadata
-            .engines()
-            .determine_security_model(&info.properties)
-            .map_err(|e| AuthzBadRequest::new(e.to_string()))?
-        {
-            SecurityModel::Invoker => ActingPrincipal::caller(),
-            SecurityModel::Definer(owner) => ActingPrincipal {
-                user: Some(UserOrRole::User(definer_owner_user_id(
-                    token_idp_id(metadata),
-                    &owner,
-                )?)),
-                is_delegated_execution: true,
-            },
-        };
+        let next = principal_running_below(&info, metadata);
         entries.push(LoadChainEntry {
             info,
             namespace,
             principal,
         });
-        principal = next;
+        match next {
+            Ok(next) => principal = next,
+            Err(error) => return (entries, Err(error)),
+        }
     }
-    Ok((entries, principal))
+    (entries, Ok(principal))
+}
+
+/// The principal that runs what `view` references: its owner for a DEFINER view, the caller
+/// for an INVOKER view.
+fn principal_running_below(
+    view: &ViewInfo,
+    metadata: &RequestMetadata,
+) -> Result<ActingPrincipal, AuthZError> {
+    let security_model = metadata
+        .engines()
+        .determine_security_model(&view.properties)
+        .map_err(|e| AuthzBadRequest::new(e.to_string()))?;
+    Ok(match security_model {
+        SecurityModel::Invoker => ActingPrincipal::caller(),
+        SecurityModel::Definer(owner) => ActingPrincipal {
+            user: Some(UserOrRole::User(definer_owner_user_id(
+                token_idp_id(metadata),
+                &owner,
+            )?)),
+            is_delegated_execution: true,
+        },
+    })
 }
 
 /// The decisions on a load chain.
@@ -449,7 +470,9 @@ fn first_view_refusal(
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use AuthorizationFailureReason::{CannotSeeResource, InternalCatalogError, ResourceNotFound};
+    use AuthorizationFailureReason::{
+        CannotSeeResource, InternalCatalogError, InvalidRequestData, ResourceNotFound,
+    };
     use iceberg::NamespaceIdent;
 
     use super::*;
@@ -719,6 +742,39 @@ mod tests {
                 None
             )
         );
+    }
+
+    /// A DEFINER view whose owner cannot be read ends the chain after it. The views up to it
+    /// are decided first: one the caller may not see answers "view not found", so the owner of
+    /// a hidden view is not disclosed. With none refused, the owner's error answers.
+    #[tokio::test]
+    async fn test_a_view_whose_owner_cannot_be_read_answers_after_the_views_up_to_it() {
+        let chain = Chain::to_table(&[None, Some("")]);
+        let error = load_table(&HidingAuthorizer::new(), chain.resolved(None))
+            .await
+            .unwrap_err();
+        let (code, error_type, _, reason, _) = answer(error);
+        assert_eq!(
+            (code, error_type.as_str(), reason),
+            (403, "AuthzBadRequest", InvalidRequestData)
+        );
+
+        for i in 0..2 {
+            let authz = HidingAuthorizer::new();
+            authz.hide(&chain.view_key(i));
+            let error = load_table(&authz, chain.resolved(None)).await.unwrap_err();
+            assert_eq!(
+                answer(error),
+                (
+                    404,
+                    "NoSuchViewException".to_string(),
+                    vec![],
+                    CannotSeeResource,
+                    None
+                ),
+                "view {i}"
+            );
+        }
     }
 
     /// A missing view answers "view not found" when no view before it is refused. The record
