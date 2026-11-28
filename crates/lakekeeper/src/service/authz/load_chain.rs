@@ -61,7 +61,7 @@ pub(super) trait LoadChainTarget<A: Authorizer, I>:
 }
 
 /// Whether `decided` allows `action`. An action that was not asked is refused.
-fn allowed<Action: PartialEq>(decided: &[(Action, bool)], action: &Action) -> bool {
+pub(super) fn allowed<Action: PartialEq>(decided: &[(Action, bool)], action: &Action) -> bool {
     decided
         .iter()
         .any(|(asked, allowed)| asked == action && *allowed)

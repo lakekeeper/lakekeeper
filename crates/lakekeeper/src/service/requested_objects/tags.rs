@@ -261,20 +261,6 @@ pub(crate) fn namespace_tag_targets(
     targets
 }
 
-/// The objects whose tags a decision on an object in `namespace` needs, or on the namespace
-/// itself: the warehouse, the namespace and each of its parents up to the root.
-pub(in crate::service) fn hierarchy_tag_targets(
-    warehouse_id: WarehouseId,
-    namespace: &NamespaceHierarchy,
-) -> impl Iterator<Item = TagTarget> + '_ {
-    std::iter::once(TagTarget::Warehouse(warehouse_id)).chain(namespace.namespace_ids().map(
-        move |namespace_id| TagTarget::Namespace {
-            warehouse_id,
-            namespace_id,
-        },
-    ))
-}
-
 /// The objects whose tags a decision on the tabular `tabular_id` in `namespace` needs: those
 /// of [`namespace_tag_targets`], and the tabular.
 pub(crate) fn tabular_tag_targets(

@@ -56,8 +56,8 @@ pub use self::{
 pub(in crate::service) use self::{
     load_chain::LoadChainEnd,
     tags::{
-        hierarchy_tag_targets, namespace_tag_targets, read_decision_tags, read_tags,
-        require_decision_tags, tabular_tag_targets,
+        namespace_tag_targets, read_decision_tags, read_tags, require_decision_tags,
+        tabular_tag_targets,
     },
 };
 use crate::{
@@ -181,8 +181,7 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
     let Some(namespace) = namespace? else {
         return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
     };
-    let tags =
-        read_decision_tags(state, None, hierarchy_tag_targets(warehouse_id, &namespace)).await?;
+    let tags = read_decision_tags(state, None, tag_ancestors(&namespace)).await?;
     Ok(NamespaceDecisionScope::new(warehouse, namespace, requested)
         .with_tags(tags)
         .into())
@@ -518,7 +517,9 @@ where
         warehouse_id,
         tabular_id: tabular.tabular_id(),
     };
-    let targets = hierarchy_tag_targets(warehouse_id, &namespace).chain([tabular_target]);
+    let targets = tag_ancestors(&namespace)
+        .into_iter()
+        .chain([tabular_target]);
     let tags = read_decision_tags(state, earlier, targets).await?;
     Ok(
         TabularDecisionScope::new(parents.warehouse, namespace, tabular, requested)
@@ -547,7 +548,9 @@ where
         warehouse_id,
         tabular_id: TabularId::Table(table.tabular_id),
     };
-    let targets = hierarchy_tag_targets(warehouse_id, namespace.namespace()).chain([table_target]);
+    let targets = tag_ancestors(namespace.namespace())
+        .into_iter()
+        .chain([table_target]);
     let tags = read_decision_tags(state, Some(namespace.tags()), targets).await?;
     let requested = TableIdentOrId::from(table.tabular_ident.clone());
     let warehouse = namespace.warehouse().clone();

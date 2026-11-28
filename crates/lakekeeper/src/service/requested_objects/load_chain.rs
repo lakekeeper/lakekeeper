@@ -8,7 +8,7 @@ use itertools::Itertools as _;
 
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope, MissingObject,
-    Resolved, hierarchy_tag_targets, load_warehouse, read_tags, refresh_parents_to_versions_of,
+    Resolved, load_warehouse, read_tags, refresh_parents_to_versions_of, tag_ancestors,
 };
 use crate::{
     CONFIG, WarehouseId,
@@ -163,7 +163,8 @@ impl LoadChain {
         };
         let warehouse_id = self.warehouse.warehouse_id;
         let tabular_id = target.tabular_id();
-        let mut reads: Vec<TagsToRead> = hierarchy_tag_targets(warehouse_id, namespace)
+        let mut reads: Vec<TagsToRead> = tag_ancestors(namespace)
+            .into_iter()
             .chain([TagTarget::Tabular {
                 warehouse_id,
                 tabular_id,

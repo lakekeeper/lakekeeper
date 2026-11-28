@@ -9,7 +9,7 @@
 use super::{
     AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, NamespaceDecisionScope,
     Resolved, TableDecisionScope, TabularDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
-    hierarchy_tag_targets, read_decision_tags, resolve_parents_of_tabular,
+    read_decision_tags, resolve_parents_of_tabular, tag_ancestors,
 };
 use crate::{
     WarehouseId,
@@ -153,8 +153,7 @@ where
     let Some(namespace) = namespace else {
         return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
     };
-    let tags =
-        read_decision_tags(state, None, hierarchy_tag_targets(warehouse_id, &namespace)).await?;
+    let tags = read_decision_tags(state, None, tag_ancestors(&namespace)).await?;
     Ok(NamespaceDecisionScope::new(warehouse, namespace, requested)
         .with_tags(tags)
         .into())
