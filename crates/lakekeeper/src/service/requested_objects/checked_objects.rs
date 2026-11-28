@@ -2,7 +2,7 @@
 //!
 //! A batch check answers for any principal, about objects it names by id or by name. Its
 //! objects load per warehouse: the warehouse first, active or inactive, then its namespaces
-//! and its tabulars at the same time.
+//! and its tabulars at the same time, then the tags of all of them in one read.
 
 use std::collections::HashMap;
 
@@ -10,14 +10,15 @@ use itertools::Itertools as _;
 
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing, NamedTabular,
-    ObjectBatchDecisionScope, Resolved, WarehouseDecisionScope, read_decision_tags,
-    resolve_tabular_batch_in_warehouse, resolve_warehouse_by_id,
+    ObjectBatchDecisionScope, Resolved,
+    batch::{batch_with_tags, load_tabular_batch, missing_warehouse},
+    read_decision_tags,
 };
 use crate::{
     WarehouseId,
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogStore, NamespaceId,
-        NamespaceIdent, NamespaceIdentOrId, NamespaceWithParent, SecretStore, State,
+        ArcResolvedWarehouse, CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogWarehouseOps,
+        NamespaceId, NamespaceIdent, NamespaceIdentOrId, NamespaceWithParent, SecretStore, State,
         TabularIdentOrId, TabularListFlags, TagTarget, WarehouseStatus, authz::Authorizer,
     },
 };
@@ -110,46 +111,51 @@ where
     C: CatalogStore,
     S: SecretStore,
 {
-    let warehouse = resolve_warehouse_by_id(
-        state,
-        CachePolicy::Use,
-        WarehouseStatus::active_and_inactive(),
+    let warehouse = C::get_warehouse_by_id_cache_aware(
         warehouse_id,
+        WarehouseStatus::active_and_inactive(),
+        CachePolicy::Use,
+        state.catalog.clone(),
     )
     .await?;
-    let warehouse = match warehouse.open_for_decision() {
-        FoundOrMissing::Found(warehouse) => warehouse,
-        FoundOrMissing::Missing(_) => {
-            return Ok(AwaitingAuthorization::missing(warehouse_id, warehouse_id));
-        }
+    let Some(warehouse) = warehouse else {
+        return Ok(AwaitingAuthorization::missing(warehouse_id, warehouse_id));
     };
-    let (namespaces, tabulars) =
-        tokio::join!(load_namespaces(state, &warehouse, namespaces), async {
-            if tabulars.is_empty() {
-                let batch = ObjectBatchDecisionScope::new(
-                    warehouse.warehouse().clone(),
-                    HashMap::new(),
-                    Vec::new(),
-                );
-                return Ok(batch.into());
-            }
-            resolve_tabular_batch_in_warehouse(
-                state,
-                &warehouse,
-                tabulars,
-                TabularListFlags::all(),
-                TabularListFlags::active(),
-            )
-            .await
-        },);
+    let (namespaces, loaded) = tokio::join!(
+        load_namespaces(state, warehouse_id, namespaces),
+        load_tabular_batch(
+            state,
+            warehouse.clone(),
+            tabulars,
+            TabularListFlags::all(),
+            TabularListFlags::active(),
+        ),
+    );
     let namespaces = namespaces?;
-    let targets: Vec<TagTarget> = std::iter::once(TagTarget::Warehouse(warehouse_id))
-        .chain(namespaces.keys().map(|namespace_id| TagTarget::Namespace {
-            warehouse_id,
-            namespace_id: *namespace_id,
-        }))
-        .collect();
-    let tags = read_decision_tags(state, Some(warehouse.tags()), targets).await?;
+    // One read covers the warehouse, the namespaces the checks name and the tabulars with
+    // their parents.
+    let (tabulars, tags) = if let Some((parents, named)) = loaded? {
+        let mut batch_namespaces = parents.namespaces;
+        for (namespace_id, namespace) in &namespaces {
+            batch_namespaces
+                .entry(*namespace_id)
+                .or_insert_with(|| namespace.clone());
+        }
+        let batch =
+            batch_with_tags(state, None, parents.warehouse, batch_namespaces, named, []).await?;
+        let tags = batch.tags().clone();
+        (FoundOrMissing::Found(batch), tags)
+    } else {
+        let targets: Vec<TagTarget> = std::iter::once(TagTarget::Warehouse(warehouse_id))
+            .chain(namespaces.keys().map(|namespace_id| TagTarget::Namespace {
+                warehouse_id,
+                namespace_id: *namespace_id,
+            }))
+            .collect();
+        let tags = read_decision_tags(state, None, targets).await?;
+        let missing = missing_warehouse(warehouse_id, tabulars.to_vec()).open_for_decision();
+        (missing, tags)
+    };
     let namespace_ids = namespaces
         .values()
         .map(|namespace| {
@@ -159,7 +165,6 @@ where
             )
         })
         .collect();
-    let tabulars = tabulars?.open_for_decision();
     let tabular_positions = match &tabulars {
         FoundOrMissing::Found(batch) => batch
             .named_tabulars()
@@ -170,7 +175,7 @@ where
         FoundOrMissing::Missing(_) => HashMap::new(),
     };
     Ok(CheckedObjectsDecisionScope {
-        warehouse: warehouse.into_warehouse(),
+        warehouse,
         namespaces,
         namespace_ids,
         tabulars,
@@ -180,10 +185,10 @@ where
     .into())
 }
 
-/// The namespaces `namespaces` names in the warehouse of `warehouse`, with their parents.
+/// The namespaces `namespaces` names in the warehouse `warehouse_id`, with their parents.
 async fn load_namespaces<A, C, S>(
     state: &State<A, C, S>,
-    warehouse: &WarehouseDecisionScope,
+    warehouse_id: WarehouseId,
     namespaces: &[NamespaceIdentOrId],
 ) -> Result<HashMap<NamespaceId, NamespaceWithParent>, super::ResolveRequestedObjectsError>
 where
@@ -191,7 +196,6 @@ where
     C: CatalogStore,
     S: SecretStore,
 {
-    let warehouse_id = warehouse.warehouse().warehouse_id;
     let ids: Vec<NamespaceId> = namespaces
         .iter()
         .filter_map(|namespace| match namespace {

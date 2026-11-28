@@ -204,6 +204,34 @@ where
     S: SecretStore,
 {
     let warehouse_id = warehouse.warehouse().warehouse_id;
+    let earlier = warehouse.tags().clone();
+    let loaded = warehouse.warehouse().clone();
+    let Some((parents, named)) =
+        load_tabular_batch(state, loaded, tabulars, id_flags, name_flags).await?
+    else {
+        return Ok(missing_warehouse(warehouse_id, tabulars.to_vec()));
+    };
+    let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
+    let batch = batch_with_tags(state, Some(&earlier), warehouse, namespaces, named, []).await?;
+    Ok(batch.into())
+}
+
+/// The tabulars `tabulars` in `warehouse`, in request order, as
+/// [`resolve_tabular_batch_in_warehouse`] loads them, with the parents they need. `None` if the
+/// warehouse is missing or still older than they need after a reload.
+pub(super) async fn load_tabular_batch<A, C, S>(
+    state: &State<A, C, S>,
+    warehouse: ArcResolvedWarehouse,
+    tabulars: &[TabularIdentOrId],
+    id_flags: TabularListFlags,
+    name_flags: TabularListFlags,
+) -> Result<Option<(CurrentParents, Vec<NamedTabular>)>, ResolveRequestedObjectsError>
+where
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+{
+    let warehouse_id = warehouse.warehouse_id;
     let ids: Vec<TabularId> = tabulars
         .iter()
         .filter_map(|tabular| match tabular {
@@ -246,14 +274,12 @@ where
         },
     );
     let (found_by_id, found_by_name) = (found_by_id?, found_by_name?);
-    let earlier = warehouse.tags().clone();
-    let warehouse = warehouse.warehouse().clone();
     // The refresh loads the namespaces of the tabulars named by id.
     let found = found_by_id.iter().chain(found_by_name.values());
     let Some(parents) =
         refresh_parents_to_versions_of(state, warehouse, namespaces_by_name?, found).await?
     else {
-        return Ok(missing_warehouse(warehouse_id, tabulars.to_vec()));
+        return Ok(None);
     };
     let found_by_id: HashMap<TabularId, ViewOrTableInfo> = found_by_id
         .into_iter()
@@ -269,17 +295,7 @@ where
             }
         })
         .collect();
-    let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
-    let batch = batch_with_tags(
-        state,
-        Some(&earlier),
-        warehouse,
-        namespaces,
-        named_tabulars,
-        [],
-    )
-    .await?;
-    Ok(batch.into())
+    Ok(Some((parents, named_tabulars)))
 }
 
 /// The tabular named by `id`, from what was loaded: `found` if it is of the kind `id` names.
@@ -527,7 +543,7 @@ where
 /// `namespaces`, and of each tabular `named` found or `listed` holds. `earlier` holds the tags
 /// an earlier round of the request read. The scopes of the tabulars found share the batch's
 /// tags.
-async fn batch_with_tags<A, C, S>(
+pub(super) async fn batch_with_tags<A, C, S>(
     state: &State<A, C, S>,
     earlier: Option<&ArcTagsOfRequestedObjects>,
     warehouse: ArcResolvedWarehouse,
@@ -565,7 +581,7 @@ where
 }
 
 /// A batch whose warehouse is missing, or still older than its tabulars need after a reload.
-fn missing_warehouse(
+pub(super) fn missing_warehouse(
     warehouse_id: WarehouseId,
     requested: Vec<TabularIdentOrId>,
 ) -> AwaitingAuthorization<ObjectBatchDecisionScope> {

@@ -560,7 +560,7 @@ async fn a_batch_reads_its_tags_in_one_statement(pool: PgPool) {
     ))
     .await;
     let _awaiting = objects.unwrap();
-    assert_eq!(statements, 3, "the objects of a batch check");
+    assert_eq!(statements, 1, "the objects of a batch check");
 }
 
 /// With an authorizer that decides on tags, a table load reads the tags of its decision and of
