@@ -2597,3 +2597,42 @@ async fn make_role<A: lakekeeper::service::authz::Authorizer>(
     tx.commit().await.unwrap();
     role.id()
 }
+
+/// A subtree revoke on a namespace root in a warehouse that does not exist answers "namespace
+/// not found" for the root, and the record names the missing warehouse.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_namespace_root_in_a_missing_warehouse_answers_namespace_not_found(pool: PgPool) {
+    let (ctx, metadata, _warehouse_id, parent, _child) =
+        denying_tree(pool, &[GrantOp::Grant, GrantOp::Revoke]).await;
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let err = DenyServer::revoke_namespace_subtree_grants(
+        WarehouseId::new_random(),
+        parent,
+        ctx.clone(),
+        metadata,
+        RevokeSubtreeGrantsRequest { ..revoke_all() },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (404, "NoSuchNamespaceException")
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::ResourceNotFound]
+    );
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![Some(
+            lakekeeper::service::events::context::EntityType::Warehouse
+        )]
+    );
+}

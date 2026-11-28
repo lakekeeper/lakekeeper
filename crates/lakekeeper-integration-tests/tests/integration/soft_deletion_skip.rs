@@ -844,7 +844,7 @@ async fn register_overwrite_refreshes_parents(pool: PgPool) {
         .await
         .unwrap();
     transaction.commit_as_another_instance().await.unwrap();
-    assert!(renamed.version > cached.version);
+    assert_eq!(*renamed.version, *cached.version + 1);
     assert_eq!(
         WAREHOUSE_CACHE
             .get(&s.warehouse_id)

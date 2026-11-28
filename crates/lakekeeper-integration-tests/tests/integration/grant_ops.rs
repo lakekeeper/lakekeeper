@@ -2445,6 +2445,28 @@ async fn grantable_privileges_hide_a_resource_from_another_project(pool: PgPool)
     assert_eq!(err.error.code, 404);
 }
 
+/// A role that does not exist answers before a target that does not exist: the role is
+/// resolved before the target is opened.
+#[lakekeeper_storage_postgres::db_test]
+async fn grantable_privileges_answer_for_an_unknown_role_before_a_missing_target(pool: PgPool) {
+    let f = setup(pool).await;
+    let err = Server::get_warehouse_grantable_privileges(
+        lakekeeper::WarehouseId::new_random(),
+        f.ctx.clone(),
+        f.metadata.clone(),
+        GetGrantAccessQuery {
+            principal_user: None,
+            principal_role: Some(RoleId::new_random()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (404, "RoleIdNotFound")
+    );
+}
+
 /// Naming both principal parameters is ambiguous here for the same reason it is on the
 /// listing, and reports the same error type.
 #[lakekeeper_storage_postgres::db_test]
@@ -3350,7 +3372,7 @@ async fn grant_by_id_refreshes_the_warehouse(pool: PgPool) {
         .await
         .unwrap();
     transaction.commit_as_another_instance().await.unwrap();
-    assert!(renamed.version > cached.version);
+    assert_eq!(*renamed.version, *cached.version + 1);
     assert_eq!(
         WAREHOUSE_CACHE
             .get(&f.warehouse_id)

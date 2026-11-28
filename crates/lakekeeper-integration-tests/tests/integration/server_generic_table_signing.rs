@@ -1403,7 +1403,7 @@ async fn signer_refreshes_parents_to_the_table_versions(pool: PgPool) {
             .await
             .unwrap();
         transaction.commit_as_another_instance().await.unwrap();
-        assert!(renamed.version > cached.version);
+        assert_eq!(*renamed.version, *cached.version + 1);
 
         let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
             .await

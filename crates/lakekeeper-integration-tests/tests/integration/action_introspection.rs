@@ -316,40 +316,66 @@ async fn a_namespace_in_a_missing_warehouse_answers_like_a_missing_namespace(poo
     );
 }
 
+/// The names of `kinds`, as the actions endpoint writes them.
+fn names<K: serde::Serialize>(kinds: impl IntoIterator<Item = K>) -> Vec<String> {
+    kinds
+        .into_iter()
+        .map(|kind| {
+            serde_json::to_value(kind).unwrap()["action"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Every warehouse and every namespace action, in the order the endpoint lists them.
+fn every_action() -> [Vec<String>; 2] {
+    use lakekeeper::service::authz::{
+        CatalogNamespaceAction, CatalogNamespaceActionKind, CatalogWarehouseAction,
+        CatalogWarehouseActionKind,
+    };
+    [
+        names(
+            CatalogWarehouseAction::variants()
+                .iter()
+                .map(CatalogWarehouseActionKind::from),
+        ),
+        names(
+            CatalogNamespaceAction::variants()
+                .iter()
+                .map(CatalogNamespaceActionKind::from),
+        ),
+    ]
+}
+
 /// Where the authorizer keeps its own grants, the warehouse and namespace actions leave out
-/// the subtree actions.
+/// the subtree actions, and only them.
 #[lakekeeper_storage_postgres::db_test]
 async fn the_subtree_actions_are_left_out_where_the_authorizer_keeps_grants(pool: PgPool) {
     let f = fixture(pool, HidingAuthorizer::new().with_own_grant_store()).await;
-    for uri in [f.warehouse_uri(), f.namespace_uri()] {
-        let actions = f.actions(uri).await.unwrap();
-        assert!(actions.contains(&"get_metadata".to_string()), "{actions:?}");
-        assert!(
-            !actions.contains(&"read_subtree_grants".to_string()),
-            "{actions:?}"
-        );
-        assert!(
-            !actions.contains(&"revoke_subtree_grants".to_string()),
-            "{actions:?}"
-        );
+    for (uri, every) in [f.warehouse_uri(), f.namespace_uri()]
+        .into_iter()
+        .zip(every_action())
+    {
+        let expected: Vec<String> = every
+            .into_iter()
+            .filter(|action| action != "read_subtree_grants" && action != "revoke_subtree_grants")
+            .collect();
+        assert_eq!(f.actions(uri).await.unwrap(), expected);
     }
 }
 
 /// Where the catalog stores the grants, the warehouse and namespace actions list the subtree
-/// actions.
+/// actions with the others.
 #[lakekeeper_storage_postgres::db_test]
 async fn the_subtree_actions_are_listed_where_the_catalog_stores_grants(pool: PgPool) {
     let f = fixture(pool, HidingAuthorizer::new()).await;
-    for uri in [f.warehouse_uri(), f.namespace_uri()] {
-        let actions = f.actions(uri).await.unwrap();
-        assert!(
-            actions.contains(&"read_subtree_grants".to_string()),
-            "{actions:?}"
-        );
-        assert!(
-            actions.contains(&"revoke_subtree_grants".to_string()),
-            "{actions:?}"
-        );
+    for (uri, every) in [f.warehouse_uri(), f.namespace_uri()]
+        .into_iter()
+        .zip(every_action())
+    {
+        assert_eq!(f.actions(uri).await.unwrap(), every);
     }
 }
 

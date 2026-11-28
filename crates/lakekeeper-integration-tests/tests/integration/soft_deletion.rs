@@ -1356,3 +1356,49 @@ async fn a_soft_deleted_listing_of_a_hidden_namespace_answers_like_a_missing_one
         vec![Some(EntityType::Namespace); 2]
     );
 }
+
+/// An undrop by a caller who may undrop a table but not see it answers "not found" for the
+/// table: the undrop asks whether the caller can see each tabular.
+#[lakekeeper_storage_postgres::db_test]
+async fn an_undrop_of_a_table_the_caller_cannot_see_answers_not_found(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        warehouse_id,
+        table_id,
+        ..
+    } = soft_deleted_table_with_task(pool).await;
+    authz.block_action("table:GetMetadata");
+
+    let error = undrop_tbl(&ctx, warehouse_id, table_id)
+        .await
+        .unwrap_err()
+        .error;
+    assert_eq!(
+        (error.code, error.r#type.as_str()),
+        (404, "NoSuchTableException")
+    );
+}
+
+/// Task details in a warehouse the caller may not use answer "task not found", as for a
+/// missing task.
+#[lakekeeper_storage_postgres::db_test]
+async fn task_details_in_an_unusable_warehouse_answer_task_not_found(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        warehouse_id,
+        task_id,
+        ..
+    } = soft_deleted_table_with_task(pool).await;
+    authz.block_action_exact("warehouse:Use");
+
+    let error = task_details(&ctx, warehouse_id, task_id)
+        .await
+        .unwrap_err()
+        .error;
+    assert_eq!(
+        (error.code, error.r#type, error.message),
+        task_not_found(task_id)
+    );
+}

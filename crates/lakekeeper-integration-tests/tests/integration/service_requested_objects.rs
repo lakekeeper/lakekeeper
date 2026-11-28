@@ -468,7 +468,7 @@ async fn a_namespace_older_than_its_table_loads_again(pool: PgPool) {
             .require_table_action(&metadata, resolved, CatalogTableAction::GetMetadata)
             .await
             .unwrap();
-        assert!(decided.namespace().version() > before.version());
+        assert_eq!(*decided.namespace().version(), *before.version() + 1);
         assert_eq!(
             decided.namespace().properties().unwrap().get("updated"),
             Some(&"yes".to_string())
@@ -780,7 +780,10 @@ async fn a_load_chain_loads_its_outdated_parents_again(pool: PgPool) {
 
     let after = load().await;
     assert_eq!(after.warehouse().name, "renamed");
-    assert!(after.namespace().version() > before.namespace().version());
+    assert_eq!(
+        *after.namespace().version(),
+        *before.namespace().version() + 1
+    );
     assert_eq!(
         after.namespace().properties().unwrap().get("updated"),
         Some(&"yes".to_string())
@@ -985,7 +988,7 @@ async fn a_batch_loads_its_outdated_namespaces_again(pool: PgPool) {
             decided.named_tabulars()
         );
     };
-    assert!(table.namespace().version() > before.version());
+    assert_eq!(*table.namespace().version(), *before.version() + 1);
     assert_eq!(
         table.namespace().properties().unwrap().get("updated"),
         Some(&"yes".to_string())

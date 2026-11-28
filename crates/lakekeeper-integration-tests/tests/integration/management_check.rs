@@ -2219,7 +2219,7 @@ async fn a_check_on_a_table_reloads_a_warehouse_older_than_the_table(pool: sqlx:
         .await
         .unwrap();
     transaction.commit_as_another_instance().await.unwrap();
-    assert!(renamed.version > cached.version);
+    assert_eq!(*renamed.version, *cached.version + 1);
     assert_eq!(
         WAREHOUSE_CACHE
             .get(&warehouse_id)

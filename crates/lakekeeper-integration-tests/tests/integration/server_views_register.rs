@@ -435,6 +435,19 @@ async fn test_register_view_requires_the_register_right(pool: PgPool) {
         "warehouse:{:?}",
         CatalogWarehouseAction::RegisterView
     ));
+    // The warehouse is decided before the namespace: a caller who may not see the namespace
+    // either still gets the warehouse's refusal.
+    let namespace_id =
+        <PostgresBackend as lakekeeper::service::CatalogNamespaceOps>::get_namespace(
+            warehouse_id,
+            namespace.clone(),
+            ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .namespace_id();
+    authz.hide(&format!("namespace:{namespace_id}"));
     let listener = std::sync::Arc::new(CapturingAuthzListener::default());
     ctx.v1_state
         .events
