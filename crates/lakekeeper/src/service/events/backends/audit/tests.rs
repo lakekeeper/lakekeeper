@@ -1746,6 +1746,33 @@ fn a_denial_is_written_before_the_failure_returns() {
     assert_eq!(records[0]["decision"], "denied");
 }
 
+/// An allowed check and a replay are written before `emit_authz` and `emit_idempotent_replay`
+/// return, like a denial.
+#[test]
+fn an_allowed_check_and_a_replay_are_written_before_the_call_returns() {
+    let dispatcher = EventDispatcher::new(vec![Arc::new(AuditEventListener::new())]);
+    let event_ctx = || {
+        APIEventContext::for_server(
+            Arc::new(fixture_metadata()),
+            dispatcher.clone(),
+            CatalogServerAction::ListUsers,
+            crate::service::ServerId::new_random(),
+        )
+    };
+    let records = emit_and_capture(|| async {
+        let _checked = event_ctx()
+            .emit_authz(Ok::<_, crate::request_metadata::ProjectIdMissing>(()))
+            .expect("an allowed check");
+        event_ctx().emit_idempotent_replay(
+            IdempotencyKey::parse(FIXTURE_IDEMPOTENCY_KEY).expect("fixed test key"),
+        );
+        Ok(())
+    });
+
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["decision"], "allowed");
+    assert_eq!(records[1]["record_type"], "replay");
+}
 
 /// One `grants_changed` event emits one record per grant triple, revocations
 /// first, so this covers both operations in the order a consumer sees them.
