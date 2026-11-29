@@ -3920,6 +3920,7 @@ dependencies = [
  "jsonschema",
  "jsonwebtoken",
  "k8s-openapi",
+ "kube",
  "lakekeeper",
  "lakekeeper-audit-macros",
  "lakekeeper-io",

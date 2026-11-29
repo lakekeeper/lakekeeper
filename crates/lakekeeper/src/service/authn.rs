@@ -313,9 +313,52 @@ const fn default_true() -> bool {
     true
 }
 
-/// The authenticators Lakekeeper builds from its configuration: a chain of one or more, behind
-/// the authentication cache (`LAKEKEEPER__CACHE__AUTHENTICATION__*`).
-pub type BuiltInAuthenticators = CachedAuthenticator<limes::AuthenticatorChain<AuthenticatorEnum>>;
+/// The authenticators Lakekeeper builds from its configuration, behind the authentication cache
+/// (`LAKEKEEPER__CACHE__AUTHENTICATION__*`).
+pub type BuiltInAuthenticators = CachedAuthenticator<AuthenticatorDispatch>;
+
+/// Sends a token to the authenticators Lakekeeper builds from its configuration.
+///
+/// A single authenticator checks every token. Several form a chain, which sends a token to the
+/// first authenticator that can handle it.
+#[derive(Debug, Clone)]
+pub enum AuthenticatorDispatch {
+    Single(AuthenticatorEnum),
+    Chain(limes::AuthenticatorChain<AuthenticatorEnum>),
+}
+
+impl limes::Authenticator for AuthenticatorDispatch {
+    async fn authenticate(
+        &self,
+        token: &limes::Token<'_>,
+    ) -> limes::error::Result<limes::Authentication> {
+        match self {
+            Self::Single(authenticator) => authenticator.authenticate(token).await,
+            Self::Chain(chain) => chain.authenticate(token).await,
+        }
+    }
+
+    fn can_handle_token(&self, token: &limes::Token<'_>) -> bool {
+        match self {
+            Self::Single(authenticator) => authenticator.can_handle_token(token),
+            Self::Chain(chain) => chain.can_handle_token(token),
+        }
+    }
+
+    fn idp_id(&self) -> Option<&str> {
+        match self {
+            Self::Single(authenticator) => authenticator.idp_id(),
+            Self::Chain(chain) => chain.idp_id(),
+        }
+    }
+
+    fn idp_ids(&self) -> Vec<Option<&str>> {
+        match self {
+            Self::Single(authenticator) => authenticator.idp_ids(),
+            Self::Chain(chain) => chain.idp_ids(),
+        }
+    }
+}
 
 /// How often the authentication cache removes ended entries and its statistics reach the
 /// metrics.
@@ -465,18 +508,21 @@ async fn assemble_authenticator_chain(
         all_authenticators.push(authn);
     }
 
-    if all_authenticators.is_empty() {
-        tracing::warn!("Authentication is disabled. This is not suitable for production!");
-        return Ok(None);
-    }
-    let mut chain_builder = limes::AuthenticatorChain::<AuthenticatorEnum>::builder();
-    for auth in all_authenticators {
-        chain_builder = chain_builder.add_authenticator(auth);
-    }
-    Ok(Some(cached(
-        chain_builder.build(),
-        &config.cache.authentication,
-    )))
+    let dispatch = match all_authenticators.len() {
+        0 => {
+            tracing::warn!("Authentication is disabled. This is not suitable for production!");
+            return Ok(None);
+        }
+        1 => AuthenticatorDispatch::Single(all_authenticators.remove(0)),
+        _ => {
+            let mut chain_builder = limes::AuthenticatorChain::<AuthenticatorEnum>::builder();
+            for auth in all_authenticators {
+                chain_builder = chain_builder.add_authenticator(auth);
+            }
+            AuthenticatorDispatch::Chain(chain_builder.build())
+        }
+    };
+    Ok(Some(cached(dispatch, &config.cache.authentication)))
 }
 
 pub(crate) fn oidc_provider_configs_from_config(
@@ -1391,7 +1437,13 @@ impl Serialize for UserId {
 // `figment::Jail::expect_with` closures return `Result<(), figment::Error>`.
 #[allow(clippy::result_large_err)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use axum::{Json, Router, routing::get};
     use limes::Authenticator;
@@ -2386,6 +2438,95 @@ mod tests {
             vec![Some("ekscluster".to_string()), Some(K8S_IDP_ID.to_string()),],
             "chain must be extra-provider then K8s, with no primary `oidc` link",
         );
+
+        server.abort();
+    }
+
+    const TEST_K8S_UID: &str = "dddddddd-0000-0000-0000-000000000001";
+
+    /// A Kubernetes authenticator whose API server authenticates every token it reviews, and
+    /// counts the reviews in `reviews`.
+    fn kubernetes_authenticator_accepting_all(reviews: Arc<AtomicUsize>) -> AuthenticatorEnum {
+        let api = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+            reviews.fetch_add(1, Ordering::SeqCst);
+            let review = json!({
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenReview",
+                "metadata": {},
+                "spec": {},
+                "status": {
+                    "authenticated": true,
+                    "user": {
+                        "username": "system:serviceaccount:test-ns:test-sa",
+                        "uid": TEST_K8S_UID,
+                    },
+                },
+            });
+            std::future::ready(Ok::<_, std::io::Error>(http::Response::new(
+                http_body_util::Full::new(bytes::Bytes::from(review.to_string())),
+            )))
+        });
+        limes::kubernetes::KubernetesAuthenticator::new_with_client(
+            Some(K8S_IDP_ID),
+            vec![],
+            kube::client::Client::new(api, "default"),
+        )
+        .expect("kubernetes authenticator")
+        .into()
+    }
+
+    /// The only authenticator checks every token, also one its routing check declines: the
+    /// Kubernetes API server can accept tokens that are not JWTs.
+    #[tokio::test]
+    async fn a_single_authenticator_checks_tokens_that_routing_declines() {
+        let reviews = Arc::new(AtomicUsize::new(0));
+        let authenticator = assemble_authenticator_chain(
+            &DynAppConfig::default(),
+            Some(kubernetes_authenticator_accepting_all(reviews.clone())),
+            None,
+        )
+        .await
+        .expect("build authenticators")
+        .expect("authn enabled");
+
+        let token = limes::Token::new("test-token-that-is-not-a-jwt");
+        assert!(!authenticator.can_handle_token(&token));
+        let authentication = authenticator
+            .authenticate(&token)
+            .await
+            .expect("accepted by the TokenReview");
+
+        assert_eq!(authentication.subject().idp_id(), Some(K8S_IDP_ID));
+        assert_eq!(authentication.subject().subject_in_idp(), TEST_K8S_UID);
+        assert_eq!(reviews.load(Ordering::SeqCst), 1);
+    }
+
+    /// In a chain, a token that no authenticator's routing check accepts is rejected without a
+    /// `TokenReview`.
+    #[tokio::test]
+    async fn a_chain_rejects_tokens_that_routing_declines() {
+        let (good_base, _bad_base, server) = spawn_oidc_test_server().await;
+        let mut config = DynAppConfig::default();
+        config.openid_provider_uri = Some(good_base);
+        let reviews = Arc::new(AtomicUsize::new(0));
+        let authenticator = assemble_authenticator_chain(
+            &config,
+            Some(kubernetes_authenticator_accepting_all(reviews.clone())),
+            None,
+        )
+        .await
+        .expect("build authenticators")
+        .expect("authn enabled");
+
+        let err = authenticate(&authenticator, "test-token-that-is-not-a-jwt")
+            .await
+            .expect_err("no authenticator can handle the token");
+
+        assert!(
+            matches!(err, limes::error::Error::NoAuthenticatorCanHandleToken),
+            "{err}"
+        );
+        assert_eq!(reviews.load(Ordering::SeqCst), 0);
 
         server.abort();
     }
