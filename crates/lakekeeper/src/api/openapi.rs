@@ -9,7 +9,8 @@ use super::IcebergErrorResponse;
 pub(super) fn add_iceberg_error_responses(openapi: &mut OpenApi) {
     let components = openapi.components.get_or_insert_default();
     let schema_name = IcebergErrorResponse::name();
-    let content = Content::new(Some(Ref::from_schema_name(schema_name.as_ref())));
+    let json_content = Content::new(Some(Ref::from_schema_name(schema_name.as_ref())));
+    let plain_text = Content::new(Some(String::schema()));
     let mut error_schemas = vec![(schema_name.into_owned(), IcebergErrorResponse::schema())];
     IcebergErrorResponse::schemas(&mut error_schemas);
     for (name, schema) in error_schemas {
@@ -34,7 +35,8 @@ pub(super) fn add_iceberg_error_responses(openapi: &mut OpenApi) {
             .or_insert_with(|| {
                 ResponseBuilder::new()
                     .description(description)
-                    .content("application/json", content.clone())
+                    .content("application/json", json_content.clone())
+                    .content("text/plain", plain_text.clone())
                     .into()
             });
         let response = Ref::from_response_name(name);
@@ -118,6 +120,10 @@ mod tests {
             assert_eq!(
                 components["responses"][name]["content"]["application/json"]["schema"]["$ref"],
                 "#/components/schemas/IcebergErrorResponse"
+            );
+            assert_eq!(
+                components["responses"][name]["content"]["text/plain"]["schema"],
+                json!({"type": "string"})
             );
         }
         assert_eq!(
