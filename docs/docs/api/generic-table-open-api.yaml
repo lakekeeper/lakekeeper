@@ -451,12 +451,18 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/IcebergErrorResponse'
+        text/plain:
+          schema:
+            type: string
     IcebergServerError:
       description: Server error. Failures outside the handler may have a plain text or empty body.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/IcebergErrorResponse'
+        text/plain:
+          schema:
+            type: string
   securitySchemes:
     bearerAuth:
       type: http
