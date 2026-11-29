@@ -259,45 +259,60 @@ pub struct MaintenanceModeResponse {
     pub hostname: Option<String>,
 }
 
-/// A refused bootstrap, by [`Authorizer::can_bootstrap`] or by a server that is not open for
-/// bootstrap: recorded as a forbidden action, or as an internal error when the authorizer
-/// answers with a server error.
+/// A refused bootstrap, recorded with the reason of where it was refused.
 #[derive(Debug)]
-pub(crate) struct BootstrapRefused(IcebergErrorResponse);
+pub(crate) enum BootstrapRefused {
+    /// [`Authorizer::can_bootstrap`] refused: a forbidden action, or an internal error when the
+    /// authorizer answers with a server error.
+    Authorizer(IcebergErrorResponse),
+    /// The server is not open for bootstrap: a forbidden action.
+    NotOpenForBootstrap(ErrorModel),
+    /// The server's state could not be read: an internal error of the catalog.
+    ServerInfoUnreadable(ErrorModel),
+}
 
 impl BootstrapRefused {
     /// The refusal of a server that is bootstrapped already.
     pub(crate) fn already_bootstrapped() -> Self {
-        let error = ErrorModel::bad_request(
+        Self::NotOpenForBootstrap(ErrorModel::bad_request(
             "Catalog is not open for bootstrap",
             "CatalogAlreadyBootstrapped",
             None,
-        );
-        Self(error.into())
+        ))
     }
 }
 
 impl AuthorizationFailureSource for BootstrapRefused {
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
-        if self.0.error.code >= http::StatusCode::INTERNAL_SERVER_ERROR.as_u16() {
-            AuthorizationFailureReason::InternalAuthorizationError
-        } else {
-            AuthorizationFailureReason::ActionForbidden
+        match self {
+            Self::Authorizer(error)
+                if error.error.code >= http::StatusCode::INTERNAL_SERVER_ERROR.as_u16() =>
+            {
+                AuthorizationFailureReason::InternalAuthorizationError
+            }
+            Self::Authorizer(_) | Self::NotOpenForBootstrap(_) => {
+                AuthorizationFailureReason::ActionForbidden
+            }
+            Self::ServerInfoUnreadable(_) => AuthorizationFailureReason::InternalCatalogError,
         }
     }
 
     fn into_error_model(self) -> ErrorModel {
-        self.0.error
+        match self {
+            Self::Authorizer(error) => error.error,
+            Self::NotOpenForBootstrap(error) | Self::ServerInfoUnreadable(error) => error,
+        }
     }
 }
 
 /// Records whether the caller may bootstrap the server, and refuses if not: the authorizer
-/// decides, and a server that is not `open_for_bootstrap` refuses a caller it allows.
-async fn authorize_bootstrap<A: Authorizer>(
+/// decides, then the server's state is read, and a server that is not open for bootstrap
+/// refuses a caller the authorizer allows.
+async fn authorize_bootstrap<A: Authorizer, C: CatalogStore>(
     authorizer: &A,
     events: &EventDispatcher,
     request_metadata: &Arc<RequestMetadata>,
-    open_for_bootstrap: bool,
+    catalog: C::State,
 ) -> Result<APIEventContext<ServerId, Unresolved, ServerActionBootstrap, AuthzChecked>> {
     let event_ctx = APIEventContext::for_server(
         request_metadata.clone(),
@@ -309,8 +324,11 @@ async fn authorize_bootstrap<A: Authorizer>(
         authorizer
             .can_bootstrap(event_ctx.request_metadata())
             .await
-            .map_err(BootstrapRefused)?;
-        if open_for_bootstrap {
+            .map_err(BootstrapRefused::Authorizer)?;
+        let server_info = C::get_server_info(catalog)
+            .await
+            .map_err(BootstrapRefused::ServerInfoUnreadable)?;
+        if server_info.is_open_for_bootstrap() {
             Ok(())
         } else {
             Err(BootstrapRefused::already_bootstrapped())
@@ -398,12 +416,11 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // global admin
         let authorizer = state.v1_state.authz;
         let request_metadata = Arc::new(request_metadata);
-        let server_info = C::get_server_info(state.v1_state.catalog.clone()).await?;
-        let event_ctx = authorize_bootstrap(
+        let event_ctx = authorize_bootstrap::<_, C>(
             &authorizer,
             &state.v1_state.events,
             &request_metadata,
-            server_info.is_open_for_bootstrap(),
+            state.v1_state.catalog.clone(),
         )
         .await?;
 
@@ -416,7 +433,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 "ConcurrentBootstrap",
                 None,
             );
-            let refused = BootstrapRefused(concurrent.into());
+            let refused = BootstrapRefused::NotOpenForBootstrap(concurrent);
             return Err(event_ctx.record_late_authorization_failure(refused).into());
         }
 
@@ -580,10 +597,11 @@ mod tests {
     use crate::service::{RoleProviderId, authz::tests::HidingAuthorizer};
 
     /// A refused bootstrap is a forbidden action; a server error of the authorizer is an
-    /// internal error. The caller gets the authorizer's answer either way.
+    /// internal error of the authorizer, and a failed read of the server's state one of the
+    /// catalog. The caller gets the error of the refusal.
     #[test]
     fn a_refused_bootstrap_records_what_happened() {
-        let refused = BootstrapRefused(
+        let refused = BootstrapRefused::Authorizer(
             ErrorModel::unauthorized(
                 "Anonymous users cannot bootstrap",
                 "AnonymousBootstrap",
@@ -597,13 +615,34 @@ mod tests {
         );
         assert_eq!(refused.into_error_model().r#type, "AnonymousBootstrap");
 
-        let failed = BootstrapRefused(
+        let failed = BootstrapRefused::Authorizer(
             ErrorModel::internal("The authorizer is down", "AuthorizerDown", None).into(),
         );
         assert_eq!(
             failed.to_failure_reason(),
             AuthorizationFailureReason::InternalAuthorizationError
         );
+
+        let bootstrapped = BootstrapRefused::already_bootstrapped();
+        assert_eq!(
+            bootstrapped.to_failure_reason(),
+            AuthorizationFailureReason::ActionForbidden
+        );
+        assert_eq!(
+            bootstrapped.into_error_model().r#type,
+            "CatalogAlreadyBootstrapped"
+        );
+
+        let unreadable = BootstrapRefused::ServerInfoUnreadable(ErrorModel::internal(
+            "The catalog is down",
+            "CatalogDown",
+            None,
+        ));
+        assert_eq!(
+            unreadable.to_failure_reason(),
+            AuthorizationFailureReason::InternalCatalogError
+        );
+        assert_eq!(unreadable.into_error_model().r#type, "CatalogDown");
     }
 
     /// The list must mirror the authorizer's deny-set, sorted. A client gates its
