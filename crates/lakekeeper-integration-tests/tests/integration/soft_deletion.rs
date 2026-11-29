@@ -1380,10 +1380,10 @@ async fn an_undrop_of_a_table_the_caller_cannot_see_answers_not_found(pool: PgPo
     );
 }
 
-/// Task details in a warehouse the caller may not use answer "task not found", as for a
-/// missing task.
+/// Task details in a warehouse that does not exist, or that the caller may not use, answer
+/// "task not found", as for a missing task.
 #[lakekeeper_storage_postgres::db_test]
-async fn task_details_in_an_unusable_warehouse_answer_task_not_found(pool: PgPool) {
+async fn task_details_in_a_missing_or_unusable_warehouse_answer_task_not_found(pool: PgPool) {
     let SoftDeletedTable {
         ctx,
         authz,
@@ -1391,8 +1391,17 @@ async fn task_details_in_an_unusable_warehouse_answer_task_not_found(pool: PgPoo
         task_id,
         ..
     } = soft_deleted_table_with_task(pool).await;
-    authz.block_action_exact("warehouse:Use");
 
+    let error = task_details(&ctx, WarehouseId::new_random(), task_id)
+        .await
+        .unwrap_err()
+        .error;
+    assert_eq!(
+        (error.code, error.r#type, error.message),
+        task_not_found(task_id)
+    );
+
+    authz.block_action_exact("warehouse:Use");
     let error = task_details(&ctx, warehouse_id, task_id)
         .await
         .unwrap_err()
