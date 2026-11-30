@@ -192,7 +192,8 @@ impl LoadChain {
     }
 
     /// The chain `requested` names, from what was loaded for it: the views up to the first
-    /// entry that is missing, or whose namespace is missing or older than the entry needs.
+    /// entry that is missing, or whose namespace is missing or older than an entry in it
+    /// needs.
     ///
     /// # Errors
     /// [`UnexpectedTabularInResponse`] if an entry before the target is not a view.
@@ -272,7 +273,8 @@ pub enum TargetTags {
 /// decision.
 ///
 /// The chain ends at its first entry that is missing, or whose namespace is missing or still
-/// older than the entry needs after a reload.
+/// older after a reload than an entry in it needs: one version counts for the whole
+/// namespace, as in every batch.
 ///
 /// # Errors
 /// The store's error if it cannot read one of them, and an internal error if it returns an
@@ -541,7 +543,7 @@ mod tests {
         );
     }
 
-    /// An entry whose namespace was not loaded, or is still older than the entry needs,
+    /// An entry whose namespace was not loaded, or is still older than an entry in it needs,
     /// counts as missing below its namespace.
     #[test]
     fn test_an_entry_whose_namespace_was_not_loaded_or_is_outdated_is_missing() {

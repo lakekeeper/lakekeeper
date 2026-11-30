@@ -4694,6 +4694,9 @@ pub mod tests {
         /// Principals whose tabular checks fail with a backend error. See
         /// [`Self::fail_tabular_checks_for_user`].
         failing_tabular_subjects: Arc<RwLock<HashSet<String>>>,
+        /// Whether every table batch fails with a backend error. See
+        /// [`Self::fail_table_checks`].
+        failing_table_checks: Arc<std::sync::atomic::AtomicBool>,
         /// The tag that denies every check on an object it reaches. See
         /// [`Self::deny_when_tag`].
         deny_when_tag: Arc<RwLock<Option<String>>>,
@@ -4779,8 +4782,16 @@ pub mod tests {
                 assume_role_checks: Arc::default(),
                 tabular_checks: Arc::default(),
                 failing_tabular_subjects: Arc::default(),
+                failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
             }
+        }
+
+        /// Fail every table batch with a backend error (503); view and generic-table
+        /// batches still answer.
+        pub fn fail_table_checks(&self) {
+            self.failing_table_checks
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
         /// One entry per table, view or generic-table batch, in call order.
@@ -4941,6 +4952,14 @@ pub mod tests {
         /// Panics if the internal `RwLock` is poisoned.
         pub fn hide(&self, object: &str) {
             self.hidden.write().unwrap().insert(object.to_string());
+        }
+
+        /// Undoes [`Self::hide`] for `object`.
+        ///
+        /// # Panics
+        /// Panics if the internal `RwLock` is poisoned.
+        pub fn unhide(&self, object: &str) {
+            self.hidden.write().unwrap().remove(object);
         }
 
         /// Denies every warehouse, namespace, table, view and generic-table check on an
@@ -5328,13 +5347,17 @@ pub mod tests {
 
         async fn are_allowed_warehouse_actions_impl(
             &self,
-            _metadata: &RequestMetadata,
+            metadata: &RequestMetadata,
             for_user: Option<&UserOrRole>,
             warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             self.require_inspect_permissions("warehouse", for_user.is_some())?;
+            // `None` means the caller, whose per-user hiding still applies.
+            let subject = for_user
+                .cloned()
+                .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = warehouses_with_actions
                 .iter()
                 .map(|(warehouse, action)| {
@@ -5342,7 +5365,8 @@ pub mod tests {
                         return false;
                     }
                     let warehouse_id = warehouse.warehouse_id;
-                    self.check_available_for_user(&format!("warehouse:{warehouse_id}"), for_user)
+                    let object = format!("warehouse:{warehouse_id}");
+                    self.check_available_for_user(&object, subject.as_ref())
                 })
                 .collect();
             let denied = self.denied_by_tags(
@@ -5356,7 +5380,7 @@ pub mod tests {
 
         async fn are_allowed_namespace_actions_impl(
             &self,
-            _metadata: &RequestMetadata,
+            metadata: &RequestMetadata,
             for_user: Option<&UserOrRole>,
             warehouse: &ResolvedWarehouse,
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
@@ -5365,6 +5389,10 @@ pub mod tests {
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             self.require_inspect_permissions("namespace", for_user.is_some())?;
+            // `None` means the caller, whose per-user hiding still applies.
+            let subject = for_user
+                .cloned()
+                .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(namespace, action)| {
@@ -5372,7 +5400,8 @@ pub mod tests {
                         return false;
                     }
                     let namespace_id = namespace.namespace().namespace_id;
-                    self.check_available_for_user(&format!("namespace:{namespace_id}"), for_user)
+                    let object = format!("namespace:{namespace_id}");
+                    self.check_available_for_user(&object, subject.as_ref())
                 })
                 .collect();
             let denied = self.denied_by_tags(
@@ -5414,6 +5443,14 @@ pub mod tests {
                     })
                     .collect(),
             )?;
+            if self
+                .failing_table_checks
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(
+                    AuthorizationBackendUnavailable::new(InjectedTabularCheckFailure).into(),
+                );
+            }
             // A delegated check runs as the DEFINER owner and needs no inspection.
             self.require_inspect_permissions(
                 "table",

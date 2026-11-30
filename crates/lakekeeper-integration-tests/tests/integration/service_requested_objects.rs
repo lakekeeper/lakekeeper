@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use iceberg::{NamespaceIdent, TableIdent};
 use lakekeeper::{
     WarehouseId,
-    api::RequestMetadata,
+    api::{ApiContext, RequestMetadata},
     server::NAMESPACE_ID_PROPERTY,
     service::{
         CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, CatalogWarehouseOps as _,
-        NamespaceId, TableId, TabularId, TabularIdentBorrowed, TabularListFlags, UserId, ViewId,
-        WarehouseStatus, WriteTransaction,
+        NamespaceId, State, TableId, TabularId, TabularIdentBorrowed, TabularListFlags, UserId,
+        ViewId, WarehouseStatus, WriteTransaction,
         authz::{
             AllowAllAuthorizer, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthzNamespaceOps as _, AuthzWarehouseOps as _, CatalogGenericTableAction,
@@ -32,8 +32,10 @@ use lakekeeper::{
 use lakekeeper_integration_tests::{
     SetupTestCatalog, create_generic_table, create_ns, create_table, create_view, memory_io_profile,
 };
-use lakekeeper_storage_postgres::PostgresBackend;
+use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
+
+type Ctx = ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>;
 
 #[lakekeeper_storage_postgres::db_test]
 async fn resolve_warehouse_by_id_reads_the_warehouse_with_the_cache_policy(pool: PgPool) {
@@ -392,7 +394,8 @@ async fn resolve_view_and_generic_table(pool: PgPool) {
 }
 
 /// A namespace that another instance updated after this instance cached it loads again before
-/// the decision, for a table named by name and by id: the table carries the newer version.
+/// the decision, for a table named by name and by id: the table carries the newer version. Each
+/// resolve starts from a cached entry older than the table.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_namespace_older_than_its_table_loads_again(pool: PgPool) {
     let (ctx, warehouse) = SetupTestCatalog::builder()
@@ -428,59 +431,57 @@ async fn a_namespace_older_than_its_table_loads_again(pool: PgPool) {
         .unwrap()
         .unwrap();
 
-    // Another instance updates the namespace; this instance keeps its cached entry.
-    let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
-        .await
-        .unwrap();
-    PostgresBackend::update_namespace_properties(
-        warehouse_id,
-        namespace_id,
-        &HashMap::from([("updated".to_string(), "yes".to_string())]),
-        &[],
-        &mut transaction,
-    )
-    .await
-    .unwrap();
-    transaction.commit_as_another_instance().await.unwrap();
-    let still_cached = cached(NamespaceIdent::new("ns".to_string()))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(still_cached.version(), before.version());
-
     let metadata = caller();
-    for resolved in [
-        resolve_table_by_name(
-            state,
-            CachePolicy::Use,
+    for (update, by_id) in [(1, false), (2, true)] {
+        // Another instance updates the namespace; this instance keeps its cached entry, which
+        // the resolve before cached when it loaded the namespace again.
+        let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
+            .await
+            .unwrap();
+        PostgresBackend::update_namespace_properties(
             warehouse_id,
-            &ident("ns", "t"),
-            flags,
+            namespace_id,
+            &HashMap::from([("updated".to_string(), update.to_string())]),
+            &[],
+            &mut transaction,
         )
         .await
-        .unwrap(),
-        resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, flags)
+        .unwrap();
+        transaction.commit_as_another_instance().await.unwrap();
+        let still_cached = cached(NamespaceIdent::new("ns".to_string()))
             .await
-            .unwrap(),
-    ] {
+            .unwrap()
+            .unwrap();
+        assert_eq!(*still_cached.version(), *before.version() + update - 1);
+
+        let resolved = if by_id {
+            resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, flags).await
+        } else {
+            let table = ident("ns", "t");
+            resolve_table_by_name(state, CachePolicy::Use, warehouse_id, &table, flags).await
+        }
+        .unwrap();
         let decided = state
             .authz
             .require_table_action(&metadata, resolved, CatalogTableAction::GetMetadata)
             .await
             .unwrap();
-        assert_eq!(*decided.namespace().version(), *before.version() + 1);
+        assert_eq!(*decided.namespace().version(), *before.version() + update);
         assert_eq!(
             decided.namespace().properties().unwrap().get("updated"),
-            Some(&"yes".to_string())
+            Some(&update.to_string())
         );
     }
 }
 
 /// A cached namespace with the name a table gives its namespace, but with another id, is one
-/// that was dropped or renamed since. The table's namespace loads by id, even when the cached
-/// one carries a higher version: by name, by id, through a load chain and in a batch.
-#[lakekeeper_storage_postgres::db_test]
-async fn a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(pool: PgPool) {
+/// that was dropped or renamed since: this instance caches `x` as one namespace, at a higher
+/// version than the table's namespace, then another instance renames it to `y` and the
+/// namespace with the table `t` to `x`. Returns the context, the warehouse, the table and the
+/// table's namespace. Each path below loads the table's namespace by id from this state.
+async fn a_cached_namespace_with_another_id(
+    pool: PgPool,
+) -> (Ctx, WarehouseId, TableId, NamespaceId) {
     let (ctx, warehouse) = SetupTestCatalog::builder()
         .pool(pool)
         .storage_profile(memory_io_profile())
@@ -549,31 +550,74 @@ async fn a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(poo
     }
     transaction.commit_as_another_instance().await.unwrap();
 
+    (ctx, warehouse_id, table_id, second)
+}
+
+/// The table and the namespace a decision on `resolved` decides on.
+async fn decided_table_and_namespace(
+    ctx: &Ctx,
+    resolved: AwaitingAuthorization<TableDecisionScope>,
+) -> (TableId, NamespaceId) {
+    let decided = ctx
+        .v1_state
+        .authz
+        .require_table_action(&caller(), resolved, CatalogTableAction::GetMetadata)
+        .await
+        .unwrap();
+    (
+        decided.tabular().tabular_id,
+        decided.namespace().namespace_id(),
+    )
+}
+
+/// A table named by name: see [`a_cached_namespace_with_another_id`].
+#[lakekeeper_storage_postgres::db_test]
+async fn by_name_a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(pool: PgPool) {
+    let (ctx, warehouse_id, table_id, namespace_id) =
+        a_cached_namespace_with_another_id(pool).await;
     let flags = TabularListFlags::active();
+    let state = &ctx.v1_state;
+    let resolved = resolve_table_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        &ident("x", "t"),
+        flags,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        decided_table_and_namespace(&ctx, resolved).await,
+        (table_id, namespace_id)
+    );
+}
+
+/// A table named by id: see [`a_cached_namespace_with_another_id`].
+#[lakekeeper_storage_postgres::db_test]
+async fn by_id_a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(pool: PgPool) {
+    let (ctx, warehouse_id, table_id, namespace_id) =
+        a_cached_namespace_with_another_id(pool).await;
+    let flags = TabularListFlags::active();
+    let state = &ctx.v1_state;
+    let resolved = resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, flags)
+        .await
+        .unwrap();
+    assert_eq!(
+        decided_table_and_namespace(&ctx, resolved).await,
+        (table_id, namespace_id)
+    );
+}
+
+/// A load chain: see [`a_cached_namespace_with_another_id`].
+#[lakekeeper_storage_postgres::db_test]
+async fn a_load_chain_with_a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(
+    pool: PgPool,
+) {
+    let (ctx, warehouse_id, table_id, namespace_id) =
+        a_cached_namespace_with_another_id(pool).await;
+    let state = &ctx.v1_state;
     let metadata = caller();
     let target = ident("x", "t");
-    for resolved in [
-        resolve_table_by_name(state, CachePolicy::Use, warehouse_id, &target, flags)
-            .await
-            .unwrap(),
-        resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, flags)
-            .await
-            .unwrap(),
-    ] {
-        let decided = state
-            .authz
-            .require_table_action(&metadata, resolved, CatalogTableAction::GetMetadata)
-            .await
-            .unwrap();
-        assert_eq!(
-            (
-                decided.tabular().tabular_id,
-                decided.namespace().namespace_id()
-            ),
-            (table_id, second)
-        );
-    }
-
     let requested = RequestedLoadChain::new(
         &metadata,
         warehouse_id,
@@ -581,6 +625,7 @@ async fn a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(poo
         None,
     )
     .unwrap();
+    let flags = TabularListFlags::active();
     let chain = resolve_load_chain(state, CachePolicy::Use, &requested, flags, TargetTags::Skip)
         .await
         .unwrap();
@@ -594,21 +639,44 @@ async fn a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(poo
             loaded.tabular().tabular_id,
             loaded.namespace().namespace_id()
         ),
-        (table_id, second)
+        (table_id, namespace_id)
     );
+}
 
+/// A batch: see [`a_cached_namespace_with_another_id`].
+#[lakekeeper_storage_postgres::db_test]
+async fn a_batch_with_a_cached_namespace_with_another_id_loads_the_tables_namespace_by_id(
+    pool: PgPool,
+) {
+    let (ctx, warehouse_id, table_id, namespace_id) =
+        a_cached_namespace_with_another_id(pool).await;
+    let state = &ctx.v1_state;
     let batch = resolve_table_batch_by_name(
         state,
         CachePolicy::Use,
         warehouse_id,
-        std::slice::from_ref(&target),
-        flags,
+        &[ident("x", "t")],
+        TabularListFlags::active(),
     )
     .await
     .unwrap();
+    let decided = state
+        .authz
+        .require_tabular_actions(
+            &caller(),
+            batch,
+            CatalogTableAction::GetMetadata,
+            CatalogViewAction::GetMetadata,
+            CatalogGenericTableAction::GetMetadata,
+        )
+        .await
+        .unwrap();
+    let [NamedTabular::Table(FoundOrMissing::Found(table))] = decided.named_tabulars() else {
+        panic!("the batch decides on the one table it names");
+    };
     assert_eq!(
-        decide_batch(&state.authz, batch).await,
-        Ok(vec![TabularId::Table(table_id)])
+        (table.tabular().tabular_id, table.namespace().namespace_id()),
+        (table_id, namespace_id)
     );
 }
 

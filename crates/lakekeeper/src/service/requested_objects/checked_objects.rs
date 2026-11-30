@@ -27,9 +27,10 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct CheckedObjectsDecisionScope {
     warehouse: ArcResolvedWarehouse,
-    /// The namespaces the checks name and their parents, keyed by id.
+    /// The namespaces the checks name and those of the tabulars, with their parents, keyed by
+    /// id.
     namespaces: HashMap<NamespaceId, NamespaceWithParent>,
-    /// The id of each namespace in `namespaces`, by its name.
+    /// The id of each namespace the checks name, and of its parents, by the name it loaded under.
     namespace_ids: HashMap<NamespaceIdent, NamespaceId>,
     /// The tabulars the checks name, or the fact that the warehouse is still older than they
     /// need after a reload.
@@ -52,7 +53,8 @@ impl CheckedObjectsDecisionScope {
         &self.warehouse
     }
 
-    /// The namespaces the checks name and their parents, keyed by id.
+    /// The namespaces the checks name and those of the tabulars, with their parents, keyed by
+    /// id.
     #[must_use]
     pub fn namespaces(&self) -> &HashMap<NamespaceId, NamespaceWithParent> {
         &self.namespaces
@@ -93,6 +95,24 @@ impl DecisionScope for CheckedObjectsDecisionScope {
     type Requested = WarehouseId;
 }
 
+#[cfg(test)]
+impl CheckedObjectsDecisionScope {
+    /// `warehouse` with the tabulars `tabulars`, and no namespaces.
+    pub(crate) fn new_for_tests(
+        warehouse: ArcResolvedWarehouse,
+        tabulars: FoundOrMissing<ObjectBatchDecisionScope>,
+    ) -> Self {
+        Self {
+            warehouse,
+            namespaces: HashMap::new(),
+            namespace_ids: HashMap::new(),
+            tabular_positions: tabular_positions(&tabulars),
+            tabulars,
+            tags: ArcTagsOfRequestedObjects::default(),
+        }
+    }
+}
+
 /// The objects of the warehouse `warehouse_id` that the checks of a batch check name: the
 /// warehouse, active or inactive, the namespaces `namespaces`, and the tabulars `tabulars`.
 /// A tabular named by id may be in any state; a name names a live tabular, so dropped
@@ -131,31 +151,8 @@ where
             TabularListFlags::active(),
         ),
     );
-    let namespaces = namespaces?;
-    // One read covers the warehouse, the namespaces the checks name and the tabulars with
-    // their parents.
-    let (tabulars, tags) = if let Some((parents, named)) = loaded? {
-        let mut batch_namespaces = parents.namespaces;
-        for (namespace_id, namespace) in &namespaces {
-            batch_namespaces
-                .entry(*namespace_id)
-                .or_insert_with(|| namespace.clone());
-        }
-        let batch =
-            batch_with_tags(state, None, parents.warehouse, batch_namespaces, named, []).await?;
-        let tags = batch.tags().clone();
-        (FoundOrMissing::Found(batch), tags)
-    } else {
-        let targets: Vec<TagTarget> = std::iter::once(TagTarget::Warehouse(warehouse_id))
-            .chain(namespaces.keys().map(|namespace_id| TagTarget::Namespace {
-                warehouse_id,
-                namespace_id: *namespace_id,
-            }))
-            .collect();
-        let tags = read_decision_tags(state, None, targets).await?;
-        let missing = missing_warehouse(warehouse_id, tabulars.to_vec()).open_for_decision();
-        (missing, tags)
-    };
+    let mut namespaces = namespaces?;
+    // By the names the checks wrote, before a reloaded copy takes the place of a namespace.
     let namespace_ids = namespaces
         .values()
         .map(|namespace| {
@@ -165,7 +162,53 @@ where
             )
         })
         .collect();
-    let tabular_positions = match &tabulars {
+    // One read covers the warehouse, the namespaces the checks name and the tabulars with
+    // their parents.
+    let (warehouse, tabulars, tags) = if let Some((parents, named)) = loaded? {
+        let mut batch_namespaces = parents.namespaces;
+        for (namespace_id, namespace) in &namespaces {
+            batch_namespaces
+                .entry(*namespace_id)
+                .or_insert_with(|| namespace.clone());
+        }
+        let batch =
+            batch_with_tags(state, None, parents.warehouse, batch_namespaces, named, []).await?;
+        // Every check decides on the warehouse and the namespaces as the tabulars brought
+        // them up to date, with the parents of a reloaded namespace, which may have moved.
+        namespaces.clone_from(batch.namespaces());
+        let tags = batch.tags().clone();
+        (
+            batch.warehouse().clone(),
+            FoundOrMissing::Found(batch),
+            tags,
+        )
+    } else {
+        let targets: Vec<TagTarget> = std::iter::once(TagTarget::Warehouse(warehouse_id))
+            .chain(namespaces.keys().map(|namespace_id| TagTarget::Namespace {
+                warehouse_id,
+                namespace_id: *namespace_id,
+            }))
+            .collect();
+        let tags = read_decision_tags(state, None, targets).await?;
+        let missing = missing_warehouse(warehouse_id, tabulars.to_vec()).open_for_decision();
+        (warehouse, missing, tags)
+    };
+    Ok(CheckedObjectsDecisionScope {
+        warehouse,
+        namespaces,
+        namespace_ids,
+        tabular_positions: tabular_positions(&tabulars),
+        tabulars,
+        tags,
+    }
+    .into())
+}
+
+/// The position of each tabular of `tabulars`, by how the request named it.
+fn tabular_positions(
+    tabulars: &FoundOrMissing<ObjectBatchDecisionScope>,
+) -> HashMap<TabularIdentOrId, usize> {
+    match tabulars {
         FoundOrMissing::Found(batch) => batch
             .named_tabulars()
             .iter()
@@ -173,16 +216,7 @@ where
             .map(|(position, named)| (named.requested(), position))
             .collect(),
         FoundOrMissing::Missing(_) => HashMap::new(),
-    };
-    Ok(CheckedObjectsDecisionScope {
-        warehouse,
-        namespaces,
-        namespace_ids,
-        tabulars,
-        tabular_positions,
-        tags,
     }
-    .into())
 }
 
 /// The namespaces `namespaces` names in the warehouse `warehouse_id`, with their parents.

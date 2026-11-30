@@ -775,7 +775,8 @@ where
 ///
 /// No join back to `tabular`, so a tabular's kind is echoed from the caller's entry and tags
 /// on soft-deleted tabulars are included. Two entries naming one tabular under different
-/// kinds collide, and the later one takes every row.
+/// kinds collide: of two entries of the same shape the later one takes the rows, and a column
+/// named on its own keeps its kind over an `AllColumnsOf` read of the same tabular.
 ///
 /// Unordered — the caller buckets per target anyway. Each row comes back once, even if
 /// several reads ask for it.
@@ -2855,7 +2856,7 @@ mod tests {
     /// `AllColumnsOf` returns every column tag of the named tabulars, echoed under the kind
     /// given, in the same statement as the other reads, and nothing of a tabular that was
     /// not named.
-    #[sqlx::test]
+    #[lakekeeper_storage_postgres::db_test]
     async fn test_list_tags_on_targets_reads_all_columns_of(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let (project_id, warehouse_id) =
@@ -2947,7 +2948,7 @@ mod tests {
 
     /// A row that several reads ask for comes back once: a repeated target, and a column
     /// named both on its own and through all columns of its table.
-    #[sqlx::test]
+    #[lakekeeper_storage_postgres::db_test]
     async fn test_list_tags_on_targets_returns_each_row_once(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let (project_id, warehouse_id) =

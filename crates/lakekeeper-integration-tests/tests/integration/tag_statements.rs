@@ -40,7 +40,7 @@ use lakekeeper::{
     service::{
         CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, ListNamespacesQuery,
         NamespaceIdentOrId, State, TabularId, TabularIdentBorrowed, TabularIdentOrId,
-        TabularListFlags, TagScope, TagTarget, TagValueKind, WarehouseId,
+        TabularListFlags, TagScope, TagTarget, TagValueKind, WarehouseId, WriteTransaction,
         authz::{
             AuthZGenericTableOps as _, AuthZTableOps as _, CatalogNamespaceAction,
             CatalogTableAction, tests::HidingAuthorizer,
@@ -625,6 +625,90 @@ async fn a_batch_check_reads_the_tags_of_every_namespace_it_checks(pool: PgPool)
         .collect();
     assert_eq!(allowed, [false, true]);
     assert_eq!(statements, 1);
+}
+
+/// A batch check decides a namespace that another instance moved below its new parents, as
+/// it decides the table in it: a tag on a new parent refuses both, also when this instance
+/// cached the namespace before the move.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_batch_check_decides_a_moved_namespace_below_its_new_parents(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let warehouse_id = fixture.warehouse_id;
+    let catalog = fixture.ctx.v1_state.catalog.clone();
+    fixture.create_namespace(&["dest"]).await;
+    fixture.create_namespace(&["dest", "sub"]).await;
+    fixture.tag_namespace("dest", "deny").await;
+    fixture.authz.deny_when_tag("deny");
+    // This instance caches `ns` at the top level.
+    let namespace_id = PostgresBackend::get_namespace_cache_aware(
+        warehouse_id,
+        ns(&["ns"]),
+        CachePolicy::Use,
+        catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .namespace_id();
+    let table_id = PostgresBackend::get_table_info(
+        warehouse_id,
+        TableIdent::new(ns(&["ns"]), "t".to_string()),
+        TabularListFlags::active(),
+        catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .tabular_id;
+
+    // Another instance moves `ns` below `dest.sub`.
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(catalog)
+        .await
+        .unwrap();
+    PostgresBackend::move_namespace(
+        warehouse_id,
+        namespace_id,
+        &ns(&["dest", "sub", "ns"]),
+        false,
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+
+    let check = |operation| CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation,
+    };
+    let request = CatalogActionsBatchCheckRequest {
+        checks: vec![
+            check(CatalogActionCheckOperation::Namespace {
+                action: CatalogNamespaceAction::GetMetadata,
+                namespace: NamespaceIdentOrUuid::Id {
+                    namespace_id,
+                    warehouse_id,
+                },
+            }),
+            check(CatalogActionCheckOperation::Table {
+                action: CatalogTableAction::GetMetadata,
+                table: TabularIdentOrUuid::IdInWarehouse {
+                    warehouse_id,
+                    table_id: table_id.into(),
+                },
+            }),
+        ],
+        error_on_not_found: true,
+    };
+    let response = check_internal(fixture.ctx.clone(), random_request_metadata(), request)
+        .await
+        .unwrap();
+    let allowed: Vec<bool> = response
+        .results
+        .iter()
+        .map(|result| result.allowed)
+        .collect();
+    assert_eq!(allowed, [false, false]);
 }
 
 /// With an authorizer that decides on tags, a table load reads the tags of its decision and of

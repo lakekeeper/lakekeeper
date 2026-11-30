@@ -6,8 +6,8 @@ use itertools::Itertools as _;
 
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope,
-    FoundOrMissing, GenericTableDecisionScope, ResolveRequestedObjectsError, Resolved,
-    TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope, found_or_missing,
+    FoundOrMissing, GenericTableDecisionScope, MissingObject, ResolveRequestedObjectsError,
+    Resolved, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope, found_or_missing,
     load_warehouse, read_decision_tags, refresh_parents_to_versions_of,
 };
 use crate::{
@@ -42,6 +42,40 @@ impl NamedTabular {
             Self::Table(FoundOrMissing::Missing(_))
             | Self::View(FoundOrMissing::Missing(_))
             | Self::GenericTable(FoundOrMissing::Missing(_)) => None,
+        }
+    }
+
+    /// The id of the tabular, if it was found.
+    #[must_use]
+    pub fn found_id(&self) -> Option<TabularId> {
+        match self {
+            Self::Table(FoundOrMissing::Found(table)) => Some(table.tabular().tabular_id()),
+            Self::View(FoundOrMissing::Found(view)) => Some(view.tabular().tabular_id()),
+            Self::GenericTable(FoundOrMissing::Found(generic_table)) => {
+                Some(generic_table.tabular().tabular_id())
+            }
+            Self::Table(FoundOrMissing::Missing(_))
+            | Self::View(FoundOrMissing::Missing(_))
+            | Self::GenericTable(FoundOrMissing::Missing(_)) => None,
+        }
+    }
+
+    /// The tabular as missing, with its missing parent, if it was not found.
+    #[must_use]
+    pub fn missing(&self) -> Option<MissingObject<TabularIdentOrId>> {
+        match self {
+            Self::Table(FoundOrMissing::Missing(missing)) => {
+                Some(missing.clone().map_requested(Into::into))
+            }
+            Self::View(FoundOrMissing::Missing(missing)) => {
+                Some(missing.clone().map_requested(Into::into))
+            }
+            Self::GenericTable(FoundOrMissing::Missing(missing)) => {
+                Some(missing.clone().map_requested(Into::into))
+            }
+            Self::Table(FoundOrMissing::Found(_))
+            | Self::View(FoundOrMissing::Found(_))
+            | Self::GenericTable(FoundOrMissing::Found(_)) => None,
         }
     }
 
@@ -564,10 +598,7 @@ where
         warehouse_id,
         tabular_id,
     };
-    let found = named
-        .iter()
-        .filter_map(NamedTabular::found)
-        .map(|info| info.tabular_id());
+    let found = named.iter().filter_map(NamedTabular::found_id);
     let targets: Vec<TagTarget> = std::iter::once(TagTarget::Warehouse(warehouse_id))
         .chain(namespaces.keys().map(|namespace_id| TagTarget::Namespace {
             warehouse_id,

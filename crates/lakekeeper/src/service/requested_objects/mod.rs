@@ -751,15 +751,17 @@ where
     }))
 }
 
-/// `reloaded` merged into `namespaces`. A reloaded namespace whose stored name did not change
-/// keeps the name as the request wrote it, upper and lower case included, so that the name
-/// still finds it; a renamed one carries its new name.
+/// `reloaded` merged into `namespaces`. A namespace held at a newer version keeps that copy:
+/// a reload also returns parents, and a cached parent can be older. A reloaded namespace
+/// whose stored name did not change keeps the name as the request wrote it, upper and lower
+/// case included, so that the name still finds it; a renamed one carries its new name.
 fn merge_reloaded_namespaces(
     namespaces: &mut HashMap<NamespaceId, NamespaceWithParent>,
     reloaded: HashMap<NamespaceId, NamespaceWithParent>,
 ) {
     for (namespace_id, namespace) in reloaded {
         let namespace = match namespaces.get(&namespace_id) {
+            Some(earlier) if earlier.version() > namespace.version() => continue,
             Some(earlier) if earlier.canonical_ident() == namespace.canonical_ident() => {
                 namespace.with_requested_ident(earlier.namespace_ident().clone())
             }
@@ -870,5 +872,21 @@ mod tests {
         merge_reloaded_namespaces(&mut parents.namespaces, renamed);
         assert!(!parents.has_namespace_named(&requested));
         assert!(parents.has_namespace_named(&ident(&["p", "sales"])));
+    }
+
+    /// A reload returns the parents of what it loads too, and a cached parent can be older
+    /// than the copy already held: the newer copy stays.
+    #[test]
+    fn test_a_reload_keeps_a_newer_namespace_already_held() {
+        let warehouse_id = WarehouseId::new_random();
+        let held = namespace_at(warehouse_id, 7);
+        let namespace_id = held.namespace_id();
+        let mut older = held.clone();
+        Arc::make_mut(&mut older.namespace).version = 6.into();
+        let mut namespaces = HashMap::from([(namespace_id, held)]);
+
+        merge_reloaded_namespaces(&mut namespaces, HashMap::from([(namespace_id, older)]));
+        let held_version: NamespaceVersion = 7.into();
+        assert_eq!(namespaces[&namespace_id].version(), held_version);
     }
 }

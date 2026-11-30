@@ -805,7 +805,10 @@ async fn test_sign_invisible_tabular_answers_like_no_tabular_at_the_location(poo
     authz.hide(&format!("generic_table:{warehouse_id}/{tabular_id}"));
     authz.hide(&format!("table:{warehouse_id}/{table_id}"));
 
-    for location in [base_location, table_location.to_string()] {
+    for (done, location) in [base_location, table_location.to_string()]
+        .into_iter()
+        .enumerate()
+    {
         let err = sign_warehouse_scoped(&ctx, warehouse_id, &location, Method::GET)
             .await
             .expect_err("an invisible tabular must not be signable");
@@ -817,9 +820,14 @@ async fn test_sign_invisible_tabular_answers_like_no_tabular_at_the_location(poo
             ),
             "{location}"
         );
+        // Each request writes one record.
+        assert_eq!(
+            listener.settled_counts(0, done + 1).await,
+            (0, done + 1),
+            "{location}"
+        );
     }
 
-    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
     assert_eq!(
         listener.failure_reasons(),
         vec![AuthorizationFailureReason::CannotSeeResource; 2]

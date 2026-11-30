@@ -21,8 +21,8 @@ use crate::{
         GenericTableIdentOrId, GenericTabularInfo, NamespaceIdentOrId, NamespaceWithParent,
         TableIdentOrId, TableInfo, TabularIdentOrId, ViewIdentOrId, ViewInfo,
         requested_objects::{
-            AwaitingAuthorization, CheckedObjectsDecisionScope, FoundOrMissing, NamedTabular,
-            ObjectBatchDecisionScope,
+            AwaitingAuthorization, CheckedObjectsDecisionScope, FoundOrMissing, MissingObject,
+            NamedTabular, ObjectBatchDecisionScope,
         },
     },
 };
@@ -141,7 +141,7 @@ pub(crate) async fn answer_checks<A: Authorizer>(
 }
 
 /// The first check of `checks` in request order whose object is missing, with the object's
-/// "not found".
+/// "not found". Its record names a missing parent of a tabular.
 fn first_not_found(
     objects: &FoundOrMissing<CheckedObjectsDecisionScope>,
     checks: &[PrincipalChecks],
@@ -156,11 +156,6 @@ fn first_not_found(
         }
     };
     let warehouse_id = objects.warehouse().warehouse_id;
-    let is_missing = |tabular: TabularIdentOrId| {
-        objects
-            .named_tabular(&tabular)
-            .is_none_or(|named| named.found().is_none())
-    };
     all_checks
         .filter_map(|(index, action)| {
             let not_found: AuthZError = match action {
@@ -169,27 +164,45 @@ fn first_not_found(
                 {
                     AuthZCannotSeeNamespace::new_not_found(warehouse_id, namespace.clone()).into()
                 }
-                CheckedAction::Table(table, _) if is_missing(table.clone().into()) => {
-                    AuthZCannotSeeTable::new_not_found(warehouse_id, table.clone()).into()
-                }
-                CheckedAction::View(view, _) if is_missing(view.clone().into()) => {
-                    AuthZCannotSeeView::new_not_found(warehouse_id, view.clone()).into()
-                }
-                CheckedAction::GenericTable(generic_table, _)
-                    if is_missing(generic_table.clone().into()) =>
-                {
-                    AuthZCannotSeeGenericTable::new_not_found(warehouse_id, generic_table.clone())
+                CheckedAction::Table(table, _) => {
+                    let missing = missing_tabular(objects, table.clone().into())?;
+                    AuthZCannotSeeTable::new_missing(missing.map_requested(|_| table.clone()))
                         .into()
                 }
-                CheckedAction::Warehouse(_)
-                | CheckedAction::Namespace(..)
-                | CheckedAction::Table(..)
-                | CheckedAction::View(..)
-                | CheckedAction::GenericTable(..) => return None,
+                CheckedAction::View(view, _) => {
+                    let missing = missing_tabular(objects, view.clone().into())?;
+                    AuthZCannotSeeView::new_missing(missing.map_requested(|_| view.clone())).into()
+                }
+                CheckedAction::GenericTable(generic_table, _) => {
+                    let missing = missing_tabular(objects, generic_table.clone().into())?;
+                    let missing = missing.map_requested(|_| generic_table.clone());
+                    AuthZCannotSeeGenericTable::new_missing(missing).into()
+                }
+                CheckedAction::Warehouse(_) | CheckedAction::Namespace(..) => return None,
             };
             Some((*index, not_found))
         })
         .min_by_key(|(index, _)| *index)
+}
+
+/// The tabular `requested` names as missing, with its missing parent; `None` if it was found.
+fn missing_tabular(
+    objects: &CheckedObjectsDecisionScope,
+    requested: TabularIdentOrId,
+) -> Option<MissingObject<TabularIdentOrId>> {
+    let warehouse_id = objects.warehouse().warehouse_id;
+    match objects.tabulars() {
+        // The warehouse is still older than the tabulars need after a reload.
+        FoundOrMissing::Missing(batch) => Some(MissingObject::new(
+            warehouse_id,
+            requested,
+            batch.missing_parent(),
+        )),
+        FoundOrMissing::Found(_) => match objects.named_tabular(&requested) {
+            Some(named) => named.missing(),
+            None => Some(MissingObject::new(warehouse_id, requested, None)),
+        },
+    }
 }
 
 /// The decisions on the checks of one principal, as [`answer_checks`] gives them. Checks on
@@ -449,4 +462,64 @@ fn view_check_actions(
 /// provider.
 fn is_user(identity: Option<&UserOrRole>, owner: &str) -> bool {
     matches!(identity, Some(UserOrRole::User(user)) if user.subject_in_idp() == owner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Arc};
+
+    use super::*;
+    use crate::{
+        WarehouseId,
+        service::{
+            ResolvedWarehouse, TableId,
+            events::{AuthorizationFailureSource as _, context::EntityType},
+        },
+    };
+
+    /// With `error_on_not_found`, the answer for a missing table names the table, and the
+    /// record names the parent that made it missing.
+    #[test]
+    fn test_a_missing_table_is_not_found_with_its_missing_parent() {
+        let warehouse_id = WarehouseId::new_random();
+        let warehouse = Arc::new(ResolvedWarehouse::new_with_id(warehouse_id));
+        let table = TableIdentOrId::Id(TableId::new_random());
+        let checks = [PrincipalChecks {
+            principal: None,
+            checks: vec![(
+                0,
+                CheckedAction::Table(table.clone(), CatalogTableAction::ReadData),
+            )],
+        }];
+        let missing_below = |parent| {
+            let missing = MissingObject::new(warehouse_id, table.clone(), parent);
+            FoundOrMissing::Found(ObjectBatchDecisionScope::new(
+                warehouse.clone(),
+                HashMap::new(),
+                vec![NamedTabular::Table(FoundOrMissing::Missing(missing))],
+            ))
+        };
+        let warehouse_still_older = FoundOrMissing::Missing(MissingObject::new(
+            warehouse_id,
+            vec![TabularIdentOrId::from(table.clone())],
+            Some(EntityType::Warehouse),
+        ));
+        for (tabulars, missing_parent) in [
+            (missing_below(None), None),
+            (
+                missing_below(Some(EntityType::Namespace)),
+                Some(EntityType::Namespace),
+            ),
+            (warehouse_still_older, Some(EntityType::Warehouse)),
+        ] {
+            let objects = FoundOrMissing::Found(CheckedObjectsDecisionScope::new_for_tests(
+                warehouse.clone(),
+                tabulars,
+            ));
+            let (index, error) = first_not_found(&objects, &checks).unwrap();
+            assert_eq!(index, 0);
+            assert_eq!(error.failure_entity_type(), missing_parent);
+            assert_eq!(error.into_error_model().r#type, "NoSuchTableException");
+        }
+    }
 }

@@ -814,7 +814,7 @@ async fn namespace_lookup_cached(
     namespace: &NamespaceIdentOrId,
 ) -> Option<NamespaceHierarchy> {
     let cached = match namespace {
-        NamespaceIdentOrId::Id(namespace_id) => namespace_cache_get_by_id(*namespace_id).await,
+        NamespaceIdentOrId::Id(namespace_id) => cached_by_id_in(warehouse_id, *namespace_id).await,
         NamespaceIdentOrId::Name(namespace_ident) => {
             namespace_cache_get_by_ident(namespace_ident, warehouse_id).await
         }
@@ -823,6 +823,18 @@ async fn namespace_lookup_cached(
         NamespaceIdentOrId::Name(user_ident) => cached.with_user_ident(user_ident),
         NamespaceIdentOrId::Id(_) => cached,
     })
+}
+
+/// The cached namespace `namespace_id` with its parents, if it is in the warehouse
+/// `warehouse_id`. The cache is keyed by id alone, so a namespace of another warehouse is a
+/// miss: the store's read, which is scoped to the warehouse, answers for it.
+async fn cached_by_id_in(
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+) -> Option<NamespaceHierarchy> {
+    namespace_cache_get_by_id(namespace_id)
+        .await
+        .filter(|cached| cached.warehouse_id() == warehouse_id)
 }
 
 /// Build a `NamespaceHierarchy` from a `NamespaceWithParent` and a lookup map of parent namespaces.
@@ -1148,7 +1160,7 @@ where
         get_namespaces_with_cache::<SOT, Self, _, _, _>(
             warehouse_id,
             namespaces,
-            |namespace_id| namespace_cache_get_by_id(*namespace_id),
+            |namespace_id| cached_by_id_in(warehouse_id, *namespace_id),
             |wh_id, ns_ids, state| {
                 Box::pin(
                     async move { Self::get_namespaces_by_id_impl(wh_id, &ns_ids, state).await },
@@ -1216,7 +1228,7 @@ where
             |namespace_id| {
                 let (namespace_id, version) = (*namespace_id, needed[namespace_id]);
                 async move {
-                    namespace_cache_get_by_id(namespace_id)
+                    cached_by_id_in(warehouse_id, namespace_id)
                         .await
                         .filter(|cached| cached.version() >= version)
                 }
@@ -1271,7 +1283,7 @@ where
                 // Check cache first
                 let cached = match provided_namespace {
                     NamespaceIdentOrId::Id(namespace_id) => {
-                        namespace_cache_get_by_id(namespace_id).await
+                        cached_by_id_in(warehouse_id, namespace_id).await
                     }
                     NamespaceIdentOrId::Name(ref namespace_ident) => {
                         namespace_cache_get_by_ident(namespace_ident, warehouse_id).await

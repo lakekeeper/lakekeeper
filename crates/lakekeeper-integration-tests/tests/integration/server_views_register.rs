@@ -500,10 +500,13 @@ async fn test_register_view_requires_the_register_right(pool: PgPool) {
         ]
     );
 
+    // Visible again, so that "not found" means the refused register wrote no view.
+    authz.unhide(&format!("namespace:{namespace_id}"));
     let err = load_view(ctx, warehouse_id, namespace, "registered")
         .await
         .unwrap_err();
     assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchViewException");
 }
 
 /// The register right on the warehouse is not enough: registering also needs `create_view` on

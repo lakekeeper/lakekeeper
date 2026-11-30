@@ -1346,8 +1346,10 @@ where
     /// Unpaginated and unordered, with no cap: the row count is the sum over `reads` of the
     /// definitions on each, and definitions are customer data. The caller bounds the batch.
     /// Repeating a read is harmless: each row comes back once. Naming one tabular under two
-    /// kinds is not: the later entry takes all its rows. A target that does not exist gives
-    /// no rows, and a soft-deleted tabular keeps its tags.
+    /// kinds is not: of two entries of the same shape the later one takes the rows, and a
+    /// column named on its own keeps its kind over a [`TagsToRead::AllColumnsOf`] of the same
+    /// tabular. A target that does not exist gives no rows, and a soft-deleted tabular keeps
+    /// its tags.
     async fn list_tags_on_targets_impl(
         reads: &[TagsToRead],
         catalog_state: Self::State,

@@ -294,6 +294,8 @@ async fn a_hidden_object_answers_like_a_missing_one(pool: PgPool) {
             missing_answer,
             "{object}"
         );
+        // The next kind runs with only its own object hidden.
+        f.authz.unhide(&object);
     }
 }
 

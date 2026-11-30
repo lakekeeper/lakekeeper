@@ -296,8 +296,8 @@ struct LoadChainDecisions<Action> {
     /// The decisions on each referencing view, in chain order, up to the round that refused
     /// one.
     views: Vec<ReferencingViewDecisions>,
-    /// Each action on the target with its decision; empty if the target is missing or was
-    /// not asked.
+    /// Each action on the target with its decision; empty if the target is missing, was not
+    /// asked, or a view of its round was refused.
     target: Vec<(Action, bool)>,
 }
 
@@ -382,7 +382,8 @@ where
                     .collect()
             })
             .unwrap_or_default();
-        let (view_decisions, target_allowed) = tokio::try_join!(
+        // Asked at the same time; a refused view answers before an error on the target.
+        let (view_decisions, target_allowed) = tokio::join!(
             are_allowed_referencing_views(authorizer, metadata, warehouse, namespaces, views, tags),
             are_allowed_tabular_actions::<K, A, I>(
                 authorizer,
@@ -392,21 +393,22 @@ where
                 target_checks,
                 tags,
             ),
-        )?;
+        );
+        let view_decisions = view_decisions?;
         let refused = view_decisions
             .iter()
             .copied()
             .any(ReferencingViewDecisions::is_refused);
         decisions.views.extend(view_decisions);
+        if refused {
+            break;
+        }
         decisions.target.extend(
             target_actions
                 .iter()
                 .cloned()
-                .zip(target_allowed.into_iter().map(|decision| decision.allowed)),
+                .zip(target_allowed?.into_iter().map(|decision| decision.allowed)),
         );
-        if refused {
-            break;
-        }
     }
     Ok(decisions)
 }
@@ -738,6 +740,28 @@ mod tests {
                 "NoSuchTableException".to_string(),
                 vec![],
                 ResourceNotFound,
+                None
+            )
+        );
+    }
+
+    /// The views and the target of a round are asked at the same time: a refused view answers
+    /// "view not found" also when the check of the target fails.
+    #[tokio::test]
+    async fn test_a_refused_view_answers_before_an_error_on_the_target() {
+        let chain = Chain::to_table(&[None]);
+        let authz = HidingAuthorizer::new();
+        authz.hide(&chain.view_key(0));
+        authz.fail_table_checks();
+
+        let error = load_table(&authz, chain.resolved(None)).await.unwrap_err();
+        assert_eq!(
+            answer(error),
+            (
+                404,
+                "NoSuchViewException".to_string(),
+                vec![],
+                CannotSeeResource,
                 None
             )
         );
