@@ -21,7 +21,13 @@ ignored = [
 ]
 
 [features]
-all = ["storage-s3", "storage-adls", "storage-gcs", "storage-in-memory"]
+all = [
+    "storage-s3",
+    "storage-adls",
+    "storage-gcs",
+    "storage-hf",
+    "storage-in-memory",
+]
 storage-s3 = [
     "dep:aws-sdk-s3",
     "dep:aws-config",
@@ -52,6 +58,7 @@ storage-gcs = [
     "dep:serde_json",
     "dep:tonic",
 ]
+storage-hf = ["dep:opendal"]
 storage-in-memory = ["dep:iceberg"]
 # Bridges a `LakekeeperStorage` to `object_store::ObjectStore` (and, via
 # `storage-in-memory`, to iceberg `FileIO`). The streaming writer requires a
@@ -60,7 +67,7 @@ storage-in-memory = ["dep:iceberg"]
 # modules) — no cloud SDK is forced. Off by default; enabled by consumers that
 # need the object_store integration (e.g. DataFusion-based compaction).
 object-store = ["dep:object_store", "storage-in-memory"]
-default = ["storage-s3", "storage-adls", "storage-gcs"]
+default = ["storage-s3", "storage-adls", "storage-gcs", "storage-hf"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -93,6 +100,7 @@ iceberg = { workspace = true, optional = true }
 md5 = { workspace = true }
 moka = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
+opendal = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
