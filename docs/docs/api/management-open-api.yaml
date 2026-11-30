@@ -10520,6 +10520,76 @@ components:
               $ref: '#/components/schemas/PrivilegeDescriptor'
           propertyNames:
             type: string
+    HfCredential:
+      oneOf:
+        - $ref: '#/components/schemas/HfCredentialAccessToken'
+        - $ref: '#/components/schemas/HfCredentialSystemIdentity'
+      description: Hugging Face credentials
+      discriminator:
+        propertyName: credential-type
+        mapping:
+          access-token: '#/components/schemas/HfCredentialAccessToken'
+          system-identity: '#/components/schemas/HfCredentialSystemIdentity'
+    HfCredentialAccessToken:
+      type: object
+      description: |-
+        A Hugging Face user access token.
+
+        A fine-grained token scoped to the bucket grants the least: Lakekeeper writes and
+        deletes objects below the warehouse location.
+      required:
+        - token
+        - credential-type
+      properties:
+        credential-type:
+          type: string
+          enum:
+            - access-token
+        token:
+          type: string
+    HfCredentialSystemIdentity:
+      type: object
+      description: |-
+        The token configured on the system that runs Lakekeeper: the `HF_TOKEN` environment
+        variable, or the token file written by `hf auth login`.
+      required:
+        - credential-type
+      properties:
+        credential-type:
+          type: string
+          enum:
+            - system-identity
+    HfCredentialType:
+      type: string
+      enum:
+        - access-token
+        - system-identity
+    HfProfile:
+      type: object
+      description: |-
+        A Hugging Face Storage Bucket.
+
+        A bucket holds objects outside of a git repository, so Lakekeeper writes and deletes them
+        without creating a commit. Models, datasets and Spaces are git repositories and record one
+        commit per write, which is why this profile accepts buckets only.
+      required:
+        - bucket
+      properties:
+        bucket:
+          type: string
+          description: |-
+            Repository id of the bucket, `<namespace>/<name>`.
+            The warehouse location is `hf://buckets/<namespace>/<name>/<key-prefix>`.
+        key-prefix:
+          type:
+            - string
+            - 'null'
+          description: Subpath in the bucket to use.
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths.
     IcebergErrorResponse:
       type: object
       description: JSON wrapper for all error responses (non-2xx)
@@ -16003,11 +16073,14 @@ components:
         - $ref: '#/components/schemas/StorageCredentialAzureSystemIdentity'
         - $ref: '#/components/schemas/StorageCredentialServiceAccountKey'
         - $ref: '#/components/schemas/StorageCredentialGcpSystemIdentity'
+        - $ref: '#/components/schemas/StorageCredentialAccessToken'
+        - $ref: '#/components/schemas/StorageCredentialSystemIdentity'
       description: Storage secret for a warehouse.
       discriminator:
         propertyName: credential-type
         mapping:
           access-key: '#/components/schemas/StorageCredentialAccessKey'
+          access-token: '#/components/schemas/StorageCredentialAccessToken'
           aliyun-oss: '#/components/schemas/StorageCredentialAliyunOss'
           aws-system-identity: '#/components/schemas/StorageCredentialAwsSystemIdentity'
           azure-system-identity: '#/components/schemas/StorageCredentialAzureSystemIdentity'
@@ -16017,6 +16090,7 @@ components:
           service-account-key: '#/components/schemas/StorageCredentialServiceAccountKey'
           shared-access-key: '#/components/schemas/StorageCredentialSharedAccessKey'
           stackit-access-key: '#/components/schemas/StorageCredentialStackitAccessKey'
+          system-identity: '#/components/schemas/StorageCredentialSystemIdentity'
     StorageCredentialAccessKey:
       allOf:
         - $ref: '#/components/schemas/S3AccessKeyCredential'
@@ -16037,6 +16111,33 @@ components:
               type: string
               enum:
                 - s3
+    StorageCredentialAccessToken:
+      allOf:
+        - type: object
+          title: HfCredentialAccessToken
+          description: |-
+            A Hugging Face user access token.
+
+            A fine-grained token scoped to the bucket grants the least: Lakekeeper writes and
+            deletes objects below the warehouse location.
+          required:
+            - token
+            - credential-type
+          properties:
+            credential-type:
+              type: string
+              enum:
+                - access-token
+            token:
+              type: string
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - hf
     StorageCredentialAliyunOss:
       allOf:
         - $ref: '#/components/schemas/S3AccessKeyCredential'
@@ -16242,12 +16343,35 @@ components:
               type: string
               enum:
                 - stackit
+    StorageCredentialSystemIdentity:
+      allOf:
+        - type: object
+          title: HfCredentialSystemIdentity
+          description: |-
+            The token configured on the system that runs Lakekeeper: the `HF_TOKEN` environment
+            variable, or the token file written by `hf auth login`.
+          required:
+            - credential-type
+          properties:
+            credential-type:
+              type: string
+              enum:
+                - system-identity
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - hf
     StorageCredentialType:
       oneOf:
         - $ref: '#/components/schemas/StorageCredentialTypeS3'
         - $ref: '#/components/schemas/StorageCredentialTypeAz'
         - $ref: '#/components/schemas/StorageCredentialTypeGcs'
         - $ref: '#/components/schemas/StorageCredentialTypeStackit'
+        - $ref: '#/components/schemas/StorageCredentialTypeHf'
       description: |-
         The type of storage credential configured for a warehouse, without secret values.
 
@@ -16258,6 +16382,7 @@ components:
         mapping:
           az: '#/components/schemas/StorageCredentialTypeAz'
           gcs: '#/components/schemas/StorageCredentialTypeGcs'
+          hf: '#/components/schemas/StorageCredentialTypeHf'
           s3: '#/components/schemas/StorageCredentialTypeS3'
           stackit: '#/components/schemas/StorageCredentialTypeStackit'
     StorageCredentialTypeAz:
@@ -16288,6 +16413,20 @@ components:
           type: string
           enum:
             - gcs
+    StorageCredentialTypeHf:
+      type: object
+      description: Hugging Face credential type
+      required:
+        - credential-type
+        - type
+      properties:
+        credential-type:
+          $ref: '#/components/schemas/HfCredentialType'
+          description: Hugging Face credential type
+        type:
+          type: string
+          enum:
+            - hf
     StorageCredentialTypeS3:
       type: object
       description: S3 credential type
@@ -16422,12 +16561,14 @@ components:
         - $ref: '#/components/schemas/StorageProfileS3'
         - $ref: '#/components/schemas/StorageProfileStackit'
         - $ref: '#/components/schemas/StorageProfileGcs'
+        - $ref: '#/components/schemas/StorageProfileHf'
       description: Storage profile for a warehouse.
       discriminator:
         propertyName: type
         mapping:
           adls: '#/components/schemas/StorageProfileAdls'
           gcs: '#/components/schemas/StorageProfileGcs'
+          hf: '#/components/schemas/StorageProfileHf'
           onelake: '#/components/schemas/StorageProfileOneLake'
           s3: '#/components/schemas/StorageProfileS3'
           stackit: '#/components/schemas/StorageProfileStackit'
@@ -16459,6 +16600,23 @@ components:
               type: string
               enum:
                 - gcs
+    StorageProfileHf:
+      allOf:
+        - $ref: '#/components/schemas/HfProfile'
+          description: |-
+            Hugging Face Storage Bucket. Holds objects outside of a git repository, below
+            `hf://buckets/<namespace>/<name>`.
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - hf
+      description: |-
+        Hugging Face Storage Bucket. Holds objects outside of a git repository, below
+        `hf://buckets/<namespace>/<name>`.
     StorageProfileOneLake:
       allOf:
         - $ref: '#/components/schemas/OneLakeProfile'

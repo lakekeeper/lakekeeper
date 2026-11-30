@@ -1,5 +1,5 @@
 ---
-description: "How Lakekeeper Warehouses store data: storage profiles and credentials, the supported object stores (S3, STACKIT, ADLS, OneLake, GCS), table locations, credential vending, remote signing and CORS."
+description: "How Lakekeeper Warehouses store data: storage profiles and credentials, the supported object stores (S3, STACKIT, ADLS, OneLake, GCS, Hugging Face), table locations, credential vending, remote signing and CORS."
 ---
 
 # Storage
@@ -19,6 +19,7 @@ Each storage has its own page with its configuration parameters, credentials and
 | [Azure Data Lake Storage Gen2](storage-adls.md) | `adls` | SAS tokens | No | Yes | Read-only |
 | [OneLake (Microsoft Fabric)](storage-onelake.md) | `onelake` | User-delegated SAS tokens | No | Yes | No |
 | [Google Cloud Storage](storage-gcs.md) | `gcs` | Downscoped STS tokens | No | Yes | Yes |
+| [Hugging Face Storage Buckets](storage-hf.md) | `hf` | No | No | Yes | No |
 
 A system identity is the identity the Lakekeeper process runs as, such as an instance profile or a managed identity. Warehouses that use it need no stored credential; each storage page explains how to enable it.
 
@@ -33,6 +34,7 @@ Table and view locations must use the scheme of the Warehouse's storage, which m
 | S3 and STACKIT | `s3://` | S3 also accepts `s3a://` and `s3n://` |
 | ADLS and OneLake | `abfss://` | ADLS also accepts `wasbs://` |
 | GCS | `gs://` | - |
+| Hugging Face | `hf://buckets/` | - |
 
 Alternative protocols are meant for registering legacy Hadoop-based tables. Tables with `s3a://` paths are not accessible outside the Java ecosystem.
 
@@ -67,6 +69,7 @@ Each storage profile turns the methods on or off for its Warehouse. Disabled met
 | S3 and STACKIT | `sts-enabled` | `remote-signing-enabled` |
 | ADLS and OneLake | `sas-enabled` | - |
 | GCS | `sts-enabled` | - |
+| Hugging Face | - | - |
 
 Remote signing applies to [Generic Tables](./generic-tables.md) as well as Iceberg tables.
 

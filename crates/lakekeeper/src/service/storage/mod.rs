@@ -6,6 +6,7 @@ mod cache;
 mod cors;
 pub mod error;
 pub(crate) mod gcs;
+pub(crate) mod hf;
 pub mod s3;
 pub mod stackit;
 pub mod storage_layout;
@@ -21,6 +22,7 @@ pub use az::{AzCredential, EndpointMode, GenericAdlsProfile, OneLakeProfile, Top
 pub(crate) use error::ValidationError;
 use error::{CredentialsError, TableConfigError, UpdateError};
 pub use gcs::{GcsCredential, GcsProfile, GcsServiceKey};
+pub use hf::{HfCredential, HfCredentialType, HfProfile};
 use iceberg::{NamespaceIdent, TableIdent};
 // `rest::StorageCredential` is the response-side credential entry; `StorageCredential` in this
 // module is the warehouse's stored secret. Aliased to keep the two apart.
@@ -99,6 +101,11 @@ pub enum StorageProfile {
     #[serde(rename = "gcs")]
     #[cfg_attr(feature = "open-api", schema(title = "StorageProfileGcs"))]
     Gcs(GcsProfile),
+    /// Hugging Face Storage Bucket. Holds objects outside of a git repository, below
+    /// `hf://buckets/<namespace>/<name>`.
+    #[serde(rename = "hf")]
+    #[cfg_attr(feature = "open-api", schema(title = "StorageProfileHf"))]
+    Hf(HfProfile),
     #[cfg(feature = "test-utils")]
     Memory(MemoryProfile),
 }
@@ -111,6 +118,7 @@ enum StorageProfileBorrowed<'a> {
     S3(&'a S3Profile),
     Stackit(&'a StackitProfile),
     Gcs(&'a GcsProfile),
+    Hf(&'a HfProfile),
     #[cfg(feature = "test-utils")]
     Memory(&'a MemoryProfile),
 }
@@ -168,6 +176,16 @@ pub struct TableConfig {
     /// remote signing. Emitting it tells the client to sign against the table's
     /// standard `/sign` path rather than the deprecated `signer.*` config keys.
     pub(crate) remote_signing: Option<RemoteSigningConfig>,
+}
+
+/// A [`TableConfig`] of a profile that vends no credentials.
+fn without_vended_credentials() -> TableConfig {
+    TableConfig {
+        creds: TableProperties::default(),
+        config: TableProperties::default(),
+        credentials_expiration_ms: None,
+        remote_signing: None,
+    }
 }
 
 impl TableConfig {
@@ -285,6 +303,7 @@ impl StorageProfile {
             StorageProfile::Adls(prof) => prof.generate_catalog_config(warehouse_id),
             StorageProfile::OneLake(prof) => prof.generate_catalog_config(warehouse_id),
             StorageProfile::Gcs(prof) => prof.generate_catalog_config(warehouse_id),
+            StorageProfile::Hf(prof) => prof.generate_catalog_config(warehouse_id),
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => CatalogConfig {
                 overrides: std::collections::HashMap::new(),
@@ -315,6 +334,9 @@ impl StorageProfile {
                 this_profile.update_with(other_profile).map(Into::into)
             }
             (StorageProfile::Gcs(this_profile), StorageProfile::Gcs(other_profile)) => {
+                this_profile.update_with(other_profile).map(Into::into)
+            }
+            (StorageProfile::Hf(this_profile), StorageProfile::Hf(other_profile)) => {
                 this_profile.update_with(other_profile).map(Into::into)
             }
             #[cfg(feature = "test-utils")]
@@ -382,6 +404,14 @@ impl StorageProfile {
                 )
                 .await
                 .map(Into::into),
+            StorageProfile::Hf(prof) => prof
+                .lakekeeper_io(
+                    secret
+                        .map(|s| s.try_to_hf())
+                        .ok_or_else(|| CredentialsError::MissingCredential("hf".to_string()))?
+                        .map_err(CredentialsError::from)?,
+                )
+                .map(Into::into),
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => Ok(StorageBackend::Memory(
                 lakekeeper_io::memory::MemoryStorage::new(),
@@ -400,6 +430,7 @@ impl StorageProfile {
             StorageProfile::Adls(profile) => profile.base_location(),
             StorageProfile::OneLake(profile) => profile.base_location(),
             StorageProfile::Gcs(profile) => profile.base_location(),
+            StorageProfile::Hf(profile) => profile.base_location(),
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(profile) => Ok(Location::from_str(&profile.base_location)
                 .map_err(|_| {
@@ -436,6 +467,7 @@ impl StorageProfile {
             StorageProfile::Adls(_) => "adls",
             StorageProfile::OneLake(_) => "onelake",
             StorageProfile::Gcs(_) => "gcs",
+            StorageProfile::Hf(_) => "hf",
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => "memory",
         }
@@ -461,6 +493,9 @@ impl StorageProfile {
             | StorageProfile::Adls(_)
             | StorageProfile::OneLake(_)
             | StorageProfile::Gcs(_) => true,
+            // Hugging Face has no API that downscopes access to a path, so a profile
+            // hands out no credentials.
+            StorageProfile::Hf(_) => false,
             // The in-memory test profile never vends credentials.
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => false,
@@ -564,13 +599,17 @@ impl StorageProfile {
                     )
                     .await
             }
+            // Hugging Face vends no credentials: a client reads and writes with its own
+            // access token, and the Hub has no API that downscopes one to a path.
+            StorageProfile::Hf(_) => {
+                secret
+                    .map(|s| s.try_to_hf())
+                    .transpose()
+                    .map_err(CredentialsError::from)?;
+                Ok(without_vended_credentials())
+            }
             #[cfg(feature = "test-utils")]
-            StorageProfile::Memory(_) => Ok(TableConfig {
-                creds: TableProperties::default(),
-                config: TableProperties::default(),
-                credentials_expiration_ms: None,
-                remote_signing: None,
-            }),
+            StorageProfile::Memory(_) => Ok(without_vended_credentials()),
         }
     }
 
@@ -583,20 +622,9 @@ impl StorageProfile {
         &mut self,
         credential: Option<&StorageCredential>,
     ) -> Result<(), ValidationError> {
-        // ------------- Common validations -------------
-        // Test if we can generate a default namespace location
-        let namespace_path = NamespacePath::new(vec![NamespaceNameContext {
-            name: "test_namespace".to_string(),
-            uuid: Uuid::now_v7(),
-        }]);
-        let ns_location = self.default_namespace_location(&namespace_path)?;
-        let tabular_name_context = TabularNameContext {
-            name: "test_tabular".to_string(),
-            uuid: Uuid::now_v7(),
-        };
-        let _ = self.default_tabular_location(&ns_location, &tabular_name_context);
-
         // ------------- Profile specific validations -------------
+        // Before the common checks: these build the base location below, which reads fields
+        // such as `key_prefix` in the form the profile stores them.
         match self {
             StorageProfile::S3(profile) => profile.normalize(
                 credential
@@ -630,9 +658,29 @@ impl StorageProfile {
                     .map_err(CredentialsError::from)?;
                 profile.normalize()
             }
+            StorageProfile::Hf(profile) => profile.normalize(
+                credential
+                    .map(StorageCredential::try_to_hf)
+                    .transpose()
+                    .map_err(CredentialsError::from)?,
+            ),
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => Ok(()),
-        }
+        }?;
+
+        // ------------- Common validations -------------
+        // Test if we can generate a default namespace location
+        let namespace_path = NamespacePath::new(vec![NamespaceNameContext {
+            name: "test_namespace".to_string(),
+            uuid: Uuid::now_v7(),
+        }]);
+        let ns_location = self.default_namespace_location(&namespace_path)?;
+        let tabular_name_context = TabularNameContext {
+            name: "test_tabular".to_string(),
+            uuid: Uuid::now_v7(),
+        };
+        let _ = self.default_tabular_location(&ns_location, &tabular_name_context);
+        Ok(())
     }
 
     /// Checks the server's rules for `credential` with this profile, without contacting storage.
@@ -671,6 +719,13 @@ impl StorageProfile {
                     .transpose()
                     .map_err(CredentialsError::from)?;
                 Ok(())
+            }
+            StorageProfile::Hf(_) => {
+                let credential = credential
+                    .map(StorageCredential::try_to_hf)
+                    .transpose()
+                    .map_err(CredentialsError::from)?;
+                Ok(HfProfile::check_credential(credential)?)
             }
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => Ok(()),
@@ -863,7 +918,8 @@ impl StorageProfile {
             StorageProfile::OneLake(profile) => {
                 host_of(&profile.authority_host).into_iter().collect()
             }
-            StorageProfile::Gcs(_) => Vec::new(),
+            // The Hub endpoint is a server setting (`HF_ENDPOINT`), not part of the profile.
+            StorageProfile::Gcs(_) | StorageProfile::Hf(_) => Vec::new(),
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => Vec::new(),
         };
@@ -880,6 +936,7 @@ impl StorageProfile {
             StorageProfile::Adls(profile) => profile.sas_enabled,
             StorageProfile::OneLake(profile) => profile.sas_enabled,
             StorageProfile::Gcs(profile) => profile.sts_enabled,
+            StorageProfile::Hf(_) => false,
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => false,
         }
@@ -1182,6 +1239,9 @@ impl StorageProfile {
                     .await?
                     .into()
             }
+            StorageProfile::Hf(_) => {
+                unreachable!("Hugging Face profiles do not vend credentials")
+            }
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => {
                 unreachable!("Local profile does not support vended credentials access validation")
@@ -1338,6 +1398,20 @@ impl StorageProfile {
         }
     }
 
+    /// Try to convert the storage profile into a Hugging Face profile.
+    ///
+    /// # Errors
+    /// Fails if the profile is not a Hugging Face profile.
+    pub fn try_into_hf(self) -> Result<HfProfile, UnexpectedStorageType> {
+        match self {
+            Self::Hf(profile) => Ok(profile),
+            _ => Err(UnexpectedStorageType {
+                is: self.storage_type(),
+                to: "hf",
+            }),
+        }
+    }
+
     #[must_use]
     /// Check whether the location of this storage profile is overlapping
     /// with the given storage profile.
@@ -1363,6 +1437,9 @@ impl StorageProfile {
                 profile.is_overlapping_location(other_profile)
             }
             (StorageProfile::Gcs(profile), StorageProfile::Gcs(other_profile)) => {
+                profile.is_overlapping_location(other_profile)
+            }
+            (StorageProfile::Hf(profile), StorageProfile::Hf(other_profile)) => {
                 profile.is_overlapping_location(other_profile)
             }
             _ => false,
@@ -1506,6 +1583,7 @@ impl StorageProfile {
             StorageProfile::Adls(profile) => profile.storage_layout.as_ref(),
             StorageProfile::OneLake(profile) => profile.storage_layout.as_ref(),
             StorageProfile::Gcs(profile) => profile.storage_layout.as_ref(),
+            StorageProfile::Hf(profile) => profile.storage_layout.as_ref(),
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(profile) => profile.storage_layout.as_ref(),
         }
@@ -1625,6 +1703,21 @@ pub enum StorageCredential {
     #[serde(rename = "gcs")]
     #[cfg_attr(feature = "open-api", schema(title = "StorageCredentialGcs"))]
     Gcs(GcsCredential),
+    /// Credentials for a Hugging Face Storage Bucket
+    ///
+    /// Example payload in the code-snippet below:
+    ///
+    /// ```
+    /// use lakekeeper::service::storage::StorageCredential;
+    /// let cred: StorageCredential = serde_json::from_str(r#"{
+    ///     "type": "hf",
+    ///     "credential-type": "access-token",
+    ///     "token": "hf_..."
+    ///   }"#).unwrap();
+    /// ```
+    #[serde(rename = "hf")]
+    #[cfg_attr(feature = "open-api", schema(title = "StorageCredentialHf"))]
+    Hf(HfCredential),
 }
 
 /// The type of storage credential configured for a warehouse, without secret values.
@@ -1647,6 +1740,9 @@ pub enum StorageCredentialType {
     /// STACKIT credential type
     #[serde(rename = "stackit")]
     Stackit(StackitCredentialType),
+    /// Hugging Face credential type
+    #[serde(rename = "hf")]
+    Hf(HfCredentialType),
 }
 
 /// The type of STACKIT credential.
@@ -1709,6 +1805,10 @@ impl StorageCredential {
                 GcsCredential::ServiceAccountKey { .. } => GcsCredentialType::ServiceAccountKey,
                 GcsCredential::GcpSystemIdentity {} => GcsCredentialType::GcpSystemIdentity,
             }),
+            StorageCredential::Hf(hf) => StorageCredentialType::Hf(match hf {
+                HfCredential::AccessToken { .. } => HfCredentialType::AccessToken,
+                HfCredential::SystemIdentity {} => HfCredentialType::SystemIdentity,
+            }),
             StorageCredential::Stackit(stackit) => StorageCredentialType::Stackit(match stackit {
                 StackitCredential::AccessKey(_) => StackitCredentialType::AccessKey,
             }),
@@ -1721,6 +1821,7 @@ enum StorageCredentialBorrowed<'a> {
     S3(&'a S3Credential),
     Az(&'a AzCredential),
     Gcs(&'a GcsCredential),
+    Hf(&'a HfCredential),
 }
 
 impl SecretInStorage for StorageCredential {}
@@ -1733,6 +1834,7 @@ impl StorageCredential {
             StorageCredential::Stackit(_) => "stackit",
             StorageCredential::Az(_) => "adls",
             StorageCredential::Gcs(_) => "gcs",
+            StorageCredential::Hf(_) => "hf",
         }
     }
 
@@ -1788,6 +1890,20 @@ impl StorageCredential {
             _ => Err(UnexpectedStorageType {
                 is: self.storage_type(),
                 to: "gcs",
+            }),
+        }
+    }
+
+    /// Try to convert the credential into a Hugging Face credential.
+    ///
+    /// # Errors
+    /// Fails if the credential is not a Hugging Face credential.
+    pub fn try_to_hf(&self) -> Result<&HfCredential, UnexpectedStorageType> {
+        match self {
+            Self::Hf(profile) => Ok(profile),
+            _ => Err(UnexpectedStorageType {
+                is: self.storage_type(),
+                to: "hf",
             }),
         }
     }
@@ -3005,6 +3121,9 @@ mod tests {
             ),
             StorageProfile::Memory(_) => {
                 unreachable!("Local storage does not support vended credentials")
+            }
+            StorageProfile::Hf(_) => {
+                unreachable!("Hugging Face storage does not support vended credentials")
             }
         };
         // can read & write in own locations

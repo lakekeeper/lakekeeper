@@ -14,8 +14,9 @@ use super::{DeleteWarehouseQuery, ProtectionResponse};
 pub use crate::service::{
     CatalogCreateWarehouseRequest, ManagedBy, WarehouseStatus,
     storage::{
-        AzCredential, GcsCredential, GcsProfile, GcsServiceKey, GenericAdlsProfile, OneLakeProfile,
-        S3Credential, S3Profile, StorageCredential, StorageCredentialType, StorageProfile,
+        AzCredential, GcsCredential, GcsProfile, GcsServiceKey, GenericAdlsProfile, HfCredential,
+        HfProfile, OneLakeProfile, S3Credential, S3Profile, StorageCredential,
+        StorageCredentialType, StorageProfile,
         validation::{ValidationCheck, ValidationCheckName, ValidationCheckStatus},
     },
 };
@@ -917,14 +918,16 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // An update may not move the warehouse to a different location; report that
         // as its own check so a rejected update is distinguishable from unreachable
         // storage.
-        if normalized {
-            report.push(profile_compatibility_check(
-                &warehouse.storage_profile,
-                &storage_profile,
-            ));
+        let compatible = if normalized {
+            let check = profile_compatibility_check(&warehouse.storage_profile, &storage_profile);
+            let compatible = check.status == ValidationCheckStatus::Passed;
+            report.push(check);
+            compatible
         } else {
             report.skip(ValidationCheckName::ProfileCompatible, SKIPPED_PREREQUISITE);
-        }
+            false
+        };
+        let spec_passed = spec_check.status == ValidationCheckStatus::Passed;
 
         report.push(ValidationCheck::skipped(
             ValidationCheckName::WarehouseNameValid,
@@ -948,15 +951,28 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             "Only applies when creating a warehouse.",
         );
 
-        // Probe the incoming profile, matching what `update_storage` validates
-        // before merging it into the stored one.
-        report.extend(if normalized {
-            storage_profile
-                .validate_access_report(storage_credential.as_ref(), None, &request_metadata)
-                .await
-                .checks
+        // Probe what `update_storage` would store, but only once the update is permitted: it
+        // refuses an incompatible profile or a locked warehouse before reaching storage, and
+        // the probe writes below the location it is given. Merging also fills the fields the
+        // update omits, such as the stored storage layout, so the dry-run probes the same
+        // location.
+        let merged = if compatible && spec_passed {
+            warehouse
+                .storage_profile
+                .clone()
+                .update_with(storage_profile)
+                .ok()
         } else {
-            skipped_access_checks(SKIPPED_PREREQUISITE)
+            None
+        };
+        report.extend(match merged {
+            Some(profile) => {
+                profile
+                    .validate_access_report(storage_credential.as_ref(), None, &request_metadata)
+                    .await
+                    .checks
+            }
+            _ => skipped_access_checks("The update is refused, so its location is not probed."),
         });
 
         Ok(report.build().into())
@@ -1856,6 +1872,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         } = request;
 
         storage_profile.normalize(storage_credential.as_ref())?;
+        refuse_spec_locked(&event_ctx, warehouse.managed_by)?;
+        // Merged into the stored profile before the probe: the probe writes, reads and
+        // deletes below the incoming location with credentials the caller controls only
+        // through this warehouse, so an update that would be refused must not reach it.
+        let storage_profile = warehouse
+            .storage_profile
+            .clone()
+            .update_with(storage_profile)?;
         Box::pin(storage_profile.validate_access(
             storage_credential.as_ref(),
             None,
@@ -1877,10 +1901,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await
         .map_err(|e| spec_lock_to_error(&event_ctx, e))?;
-        let storage_profile = warehouse
-            .storage_profile
-            .clone()
-            .update_with(storage_profile)?;
 
         let secret_id = if let Some(storage_credential) = storage_credential {
             Some(
@@ -1972,6 +1992,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         warehouse
             .storage_profile
             .check_credential(new_storage_credential.as_ref())?;
+        refuse_spec_locked(&event_ctx, warehouse.managed_by)?;
         // Validated before the transaction opens: probing storage can take most
         // of the request time limit, and a write connection and the warehouse's
         // row lock must not be held across it.
@@ -2673,6 +2694,32 @@ fn warehouse_name_taken_error(name: &str) -> ErrorModel {
     )
 }
 
+/// The managed-spec guard, before a storage probe: a caller without control-plane authority
+/// over a managed warehouse must not make the server use the credential it sent. The write
+/// transaction checks the same guard again while holding the row.
+fn refuse_spec_locked<P, R, A>(
+    event_ctx: &APIEventContext<P, R, A, AuthzChecked>,
+    managed_by: ManagedBy,
+) -> Result<()>
+where
+    P: UserProvidedEntity,
+    R: ResolutionState,
+    A: APIEventActions,
+{
+    if !event_ctx
+        .request_metadata()
+        .bypasses_control_plane_authz(None)
+        && managed_by.is_externally_managed()
+    {
+        // Recorded as the denial it is, so the audit log holds the same story as
+        // the transaction guard it stands in for.
+        let error =
+            event_ctx.record_late_authorization_failure(WarehouseSpecLocked::new(managed_by));
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 /// Mirror of the create-time managed-by guard: a warehouse may only be born
 /// managed if the caller can manage it.
 fn managed_by_check(managed_by: ManagedBy, request_metadata: &RequestMetadata) -> ValidationCheck {
@@ -2715,6 +2762,9 @@ async fn stored_profile_report(
     spec_check: ValidationCheck,
 ) -> ValidationReport {
     let mut report = ReportBuilder::new();
+    // `SpecMutable` is skipped when no change is proposed, as in a read-only validation, and
+    // only a failed check blocks the probe: a skipped check says the guard does not apply.
+    let spec_allows = spec_check.status != ValidationCheckStatus::Failed;
     report.skip(ValidationCheckName::ProfileWellFormed, profile_reason);
     report.skip(ValidationCheckName::ProfileCompatible, compatibility_reason);
     report.skip(
@@ -2738,12 +2788,16 @@ async fn stored_profile_report(
         ValidationCheckName::ManagedByAllowed,
         "Only applies when creating a warehouse.",
     );
-    report.extend(
+    // The probe uses the credential the caller sent, so a refused spec change must not reach
+    // it.
+    report.extend(if spec_allows {
         storage_profile
             .validate_access_report(credential, None, request_metadata)
             .await
-            .checks,
-    );
+            .checks
+    } else {
+        skipped_access_checks("The change is refused, so the location is not probed.")
+    });
     report.build()
 }
 
