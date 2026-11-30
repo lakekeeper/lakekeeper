@@ -743,12 +743,30 @@ where
             outdated.insert(*namespace_id);
         }
     }
-    namespaces.extend(reloaded);
+    merge_reloaded_namespaces(&mut namespaces, reloaded);
     Ok(Some(CurrentParents {
         warehouse,
         namespaces,
         outdated,
     }))
+}
+
+/// `reloaded` merged into `namespaces`. A reloaded namespace whose stored name did not change
+/// keeps the name as the request wrote it, upper and lower case included, so that the name
+/// still finds it; a renamed one carries its new name.
+fn merge_reloaded_namespaces(
+    namespaces: &mut HashMap<NamespaceId, NamespaceWithParent>,
+    reloaded: HashMap<NamespaceId, NamespaceWithParent>,
+) {
+    for (namespace_id, namespace) in reloaded {
+        let namespace = match namespaces.get(&namespace_id) {
+            Some(earlier) if earlier.canonical_ident() == namespace.canonical_ident() => {
+                namespace.with_requested_ident(earlier.namespace_ident().clone())
+            }
+            _ => namespace,
+        };
+        namespaces.insert(namespace_id, namespace);
+    }
 }
 
 #[cfg(test)]
@@ -811,5 +829,46 @@ mod tests {
                 ]),
             }
         );
+    }
+
+    /// A reloaded namespace keeps the name as the request wrote it, upper and lower case
+    /// included, while its stored name is the same, so that the name still finds it. After a
+    /// rename, it carries its new name.
+    #[test]
+    fn test_a_reloaded_namespace_keeps_the_requested_name_until_it_is_renamed() {
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let warehouse_id = WarehouseId::new_random();
+        let loaded = namespace_at(warehouse_id, 1);
+        let namespace_id = loaded.namespace_id();
+        let stored_as = |name: &[&str], version: i64| {
+            let mut namespace = loaded.clone();
+            let stored = Arc::make_mut(&mut namespace.namespace);
+            stored.namespace_ident = ident(name);
+            stored.version = version.into();
+            namespace
+        };
+        let requested = ident(&["Sales"]);
+        let earlier = stored_as(&["sales"], 1).with_requested_ident(requested.clone());
+        let mut parents = CurrentParents {
+            warehouse: Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+            namespaces: HashMap::from([(namespace_id, earlier)]),
+            outdated: HashSet::new(),
+        };
+
+        let reloaded = HashMap::from([(namespace_id, stored_as(&["sales"], 2))]);
+        merge_reloaded_namespaces(&mut parents.namespaces, reloaded);
+        let reloaded_version: NamespaceVersion = 2.into();
+        assert_eq!(
+            parents.namespaces[&namespace_id].version(),
+            reloaded_version
+        );
+        assert!(parents.has_namespace_named(&requested));
+
+        let renamed = HashMap::from([(namespace_id, stored_as(&["p", "sales"], 3))]);
+        merge_reloaded_namespaces(&mut parents.namespaces, renamed);
+        assert!(!parents.has_namespace_named(&requested));
+        assert!(parents.has_namespace_named(&ident(&["p", "sales"])));
     }
 }
