@@ -243,7 +243,8 @@ async fn actions(ctx: &Ctx, metadata: RequestMetadata, uri: String) -> Answer {
 async fn a_refused_action_is_left_out(pool: PgPool) {
     let f = fixture(pool, HidingAuthorizer::new()).await;
     let all = f.actions(f.table_uri()).await.unwrap();
-    assert!(all.contains(&"drop".to_string()), "{all:?}");
+    let [_, _, every_table_action, _, _] = every_action();
+    assert_eq!(all, every_table_action);
 
     f.authz.block_action("table:Drop");
     let without_drop = f.actions(f.table_uri()).await.unwrap();
@@ -329,11 +330,13 @@ fn names<K: serde::Serialize>(kinds: impl IntoIterator<Item = K>) -> Vec<String>
         .collect()
 }
 
-/// Every warehouse and every namespace action, in the order the endpoint lists them.
-fn every_action() -> [Vec<String>; 2] {
+/// Every action of each kind, in the order the endpoint lists them, for the kinds in the
+/// order of [`Fixture::objects`]: warehouse, namespace, table, view and generic table.
+fn every_action() -> [Vec<String>; 5] {
     use lakekeeper::service::authz::{
-        CatalogNamespaceAction, CatalogNamespaceActionKind, CatalogWarehouseAction,
-        CatalogWarehouseActionKind,
+        CatalogGenericTableAction, CatalogNamespaceAction, CatalogNamespaceActionKind,
+        CatalogTableAction, CatalogTableActionKind, CatalogViewAction, CatalogViewActionKind,
+        CatalogWarehouseAction, CatalogWarehouseActionKind,
     };
     [
         names(
@@ -346,6 +349,17 @@ fn every_action() -> [Vec<String>; 2] {
                 .iter()
                 .map(CatalogNamespaceActionKind::from),
         ),
+        names(
+            CatalogTableAction::variants()
+                .iter()
+                .map(CatalogTableActionKind::from),
+        ),
+        names(
+            CatalogViewAction::variants()
+                .iter()
+                .map(CatalogViewActionKind::from),
+        ),
+        names(CatalogGenericTableAction::variants()),
     ]
 }
 
@@ -421,12 +435,15 @@ async fn the_actions_of_another_principal_need_the_inspect_permission(pool: PgPo
     let f = fixture(pool, HidingAuthorizer::new()).await;
     let principals = [Fixture::user("alice"), f.role("analysts").await];
     // The test authorizer keys the inspection gate of each kind by the kind's `ReadGrants`.
-    for (uri, object) in f.objects() {
+    for ((uri, object), every) in f.objects().into_iter().zip(every_action()) {
         let kind = object.split(':').next().unwrap();
         f.authz.block_action(&format!("{kind}:ReadGrants"));
         let own = f.actions(uri.clone()).await.unwrap();
-        assert!(own.contains(&"include_in_list".to_string()), "{own:?}");
-        assert!(!own.contains(&"read_grants".to_string()), "{own:?}");
+        let expected: Vec<String> = every
+            .into_iter()
+            .filter(|action| action != "read_grants")
+            .collect();
+        assert_eq!(own, expected, "{object}");
         for principal in &principals {
             assert_eq!(
                 f.actions(format!("{uri}?{}", principal.query)).await,
