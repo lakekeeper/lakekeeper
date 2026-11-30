@@ -1,5 +1,6 @@
 use iceberg::NamespaceIdent;
 
+use super::require_namespace_by_name;
 use crate::{
     WarehouseId,
     api::RequestMetadata,
@@ -9,9 +10,7 @@ use crate::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
             CatalogWarehouseAction, ObjectBelowWarehouse,
         },
-        requested_objects::{
-            WarehouseDecisionScope, resolve_namespace_by_name, resolve_warehouse_by_id,
-        },
+        requested_objects::{WarehouseDecisionScope, resolve_warehouse_by_id},
     },
 };
 
@@ -65,15 +64,15 @@ pub(super) async fn authorize_namespace_list<
     let Some(parent_ident) = parent else {
         return Ok((can_list_everything, warehouse));
     };
-    let parent_namespace =
-        resolve_namespace_by_name(state, CachePolicy::Use, warehouse_id, parent_ident).await?;
-    let parent_namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            parent_namespace,
-            CatalogNamespaceAction::ListNamespaces,
-        )
-        .await?;
+    let parent_namespace = require_namespace_by_name(
+        state,
+        request_metadata,
+        CachePolicy::Use,
+        warehouse_id,
+        parent_ident,
+        CatalogNamespaceAction::ListNamespaces,
+    )
+    .await?;
     // `namespace:can_list_everything` is asked only without `warehouse:can_list_everything`.
     let can_list_everything = can_list_everything || {
         let [allowed] = authorizer

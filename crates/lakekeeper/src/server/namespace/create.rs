@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use iceberg::NamespaceIdent;
 
+use super::require_namespace_by_name;
 use crate::{
     WarehouseId,
     api::RequestMetadata,
@@ -9,10 +10,10 @@ use crate::{
         ArcResolvedWarehouse, CachePolicy, CatalogStore, NamespaceHierarchy, SecretStore, State,
         WarehouseStatus,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
+            AuthZError, Authorizer, AuthzWarehouseOps, CatalogNamespaceAction,
             CatalogWarehouseAction,
         },
-        requested_objects::{resolve_namespace_by_name, resolve_warehouse_by_id},
+        requested_objects::resolve_warehouse_by_id,
     },
 };
 
@@ -31,19 +32,19 @@ pub(super) async fn authorize_namespace_create<
     let name = new_namespace.as_ref().last().cloned().unwrap_or_default();
 
     Ok(if let Some(parent) = new_namespace.parent() {
-        let parent_namespace =
-            resolve_namespace_by_name(state, CachePolicy::Use, warehouse_id, &parent).await?;
-        let (warehouse, parent_namespace) = authorizer
-            .require_namespace_action(
-                request_metadata,
-                parent_namespace,
-                CatalogNamespaceAction::CreateNamespace {
-                    name: Some(name),
-                    properties,
-                },
-            )
-            .await?
-            .into_parts();
+        let (warehouse, parent_namespace) = require_namespace_by_name(
+            state,
+            request_metadata,
+            CachePolicy::Use,
+            warehouse_id,
+            &parent,
+            CatalogNamespaceAction::CreateNamespace {
+                name: Some(name),
+                properties,
+            },
+        )
+        .await?
+        .into_parts();
         (warehouse, Some(parent_namespace))
     } else {
         let warehouse = resolve_warehouse_by_id(
