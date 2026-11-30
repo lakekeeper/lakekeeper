@@ -37,7 +37,7 @@ use lakekeeper::{
             AllowAllAuthorizer, Authorizer, CatalogGenericTableAction, CatalogTableAction,
             tests::HidingAuthorizer,
         },
-        events::EventListener,
+        events::{AuthorizationFailureReason, EventListener},
         storage::{
             S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
             s3::S3AccessKeyCredential,
@@ -785,7 +785,8 @@ async fn test_sign_iceberg_table_list_prefix(pool: PgPool) {
 }
 
 /// A caller that cannot see the generic table or table at a location must not learn that it
-/// exists: the answer is the one for a location without a tabular.
+/// exists: the answer is the one for a location without a tabular. The record keeps the
+/// reason, and its error is the answer.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_sign_invisible_tabular_answers_like_no_tabular_at_the_location(pool: PgPool) {
     let authz = HidingAuthorizer::new();
@@ -795,6 +796,11 @@ async fn test_sign_invisible_tabular_answers_like_no_tabular_at_the_location(poo
     let tabular_id = generic_table_id(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
     let (table_id, table_location) =
         create_catalog_table(&ctx, &namespace_name, warehouse_id, "my_table").await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
 
     authz.hide(&format!("generic_table:{warehouse_id}/{tabular_id}"));
     authz.hide(&format!("table:{warehouse_id}/{table_id}"));
@@ -812,6 +818,17 @@ async fn test_sign_invisible_tabular_answers_like_no_tabular_at_the_location(poo
             "{location}"
         );
     }
+
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::CannotSeeResource; 2]
+    );
+    assert_eq!(
+        listener.failed_error_types(),
+        vec!["NoSuchTableLocationException"; 2]
+    );
+    assert_eq!(listener.failure_entity_types(), vec![None; 2]);
 }
 
 /// Iceberg tables share the resolution path with generic tables, but must keep

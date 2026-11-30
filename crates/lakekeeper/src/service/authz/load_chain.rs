@@ -746,18 +746,17 @@ mod tests {
 
     /// A DEFINER view whose owner cannot be read ends the chain after it. The views up to it
     /// are decided first: one the caller may not see answers "view not found", so the owner of
-    /// a hidden view is not disclosed. With none refused, the owner's error answers.
+    /// a hidden view is not disclosed. With none refused, the owner's error answers, also when
+    /// a view behind it is hidden: that view is not decided.
     #[tokio::test]
     async fn test_a_view_whose_owner_cannot_be_read_answers_after_the_views_up_to_it() {
+        let owner_error = (403, "AuthzBadRequest", InvalidRequestData);
         let chain = Chain::to_table(&[None, Some("")]);
         let error = load_table(&HidingAuthorizer::new(), chain.resolved(None))
             .await
             .unwrap_err();
         let (code, error_type, _, reason, _) = answer(error);
-        assert_eq!(
-            (code, error_type.as_str(), reason),
-            (403, "AuthzBadRequest", InvalidRequestData)
-        );
+        assert_eq!((code, error_type.as_str(), reason), owner_error);
 
         for i in 0..2 {
             let authz = HidingAuthorizer::new();
@@ -775,6 +774,13 @@ mod tests {
                 "view {i}"
             );
         }
+
+        let chain = Chain::to_table(&[Some(""), None]);
+        let authz = HidingAuthorizer::new();
+        authz.hide(&chain.view_key(1));
+        let error = load_table(&authz, chain.resolved(None)).await.unwrap_err();
+        let (code, error_type, _, reason, _) = answer(error);
+        assert_eq!((code, error_type.as_str(), reason), owner_error);
     }
 
     /// A missing view answers "view not found" when no view before it is refused. The record

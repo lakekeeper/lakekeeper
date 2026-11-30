@@ -25,6 +25,11 @@ use lakekeeper::{
         },
         management::v1::{
             ApiServer,
+            check::{
+                CatalogActionCheckItem, CatalogActionCheckOperation,
+                CatalogActionsBatchCheckRequest, NamespaceIdentOrUuid, TabularIdentOrUuid,
+                check_internal,
+            },
             grant::{GetGrantAccessQuery, Service as _},
             tabular::{SearchTabularRequest, TabularManagementService as _},
             tag::{CreateTagDefinitionRequest, Service as _, SetTagRequest},
@@ -36,7 +41,10 @@ use lakekeeper::{
         CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, ListNamespacesQuery,
         NamespaceIdentOrId, State, TabularId, TabularIdentBorrowed, TabularIdentOrId,
         TabularListFlags, TagScope, TagTarget, TagValueKind, WarehouseId,
-        authz::{AuthZGenericTableOps as _, AuthZTableOps as _, tests::HidingAuthorizer},
+        authz::{
+            AuthZGenericTableOps as _, AuthZTableOps as _, CatalogNamespaceAction,
+            CatalogTableAction, tests::HidingAuthorizer,
+        },
         requested_objects::{
             RequestedLoadChain, TagTargetNotRead, TargetTags, count_tag_statements,
             resolve_checked_objects, resolve_load_chain, resolve_table_batch_by_name,
@@ -561,6 +569,63 @@ async fn a_batch_reads_its_tags_in_one_statement(pool: PgPool) {
     .await;
     let _awaiting = objects.unwrap();
     assert_eq!(statements, 1, "the objects of a batch check");
+}
+
+/// The batch check reads the tags of a namespace it checks in the statement that reads the
+/// tags of its tabulars, also when the namespace is no parent of them: an authorizer that
+/// decides on tags refuses the namespace by its tag.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_batch_check_reads_the_tags_of_every_namespace_it_checks(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let warehouse_id = fixture.warehouse_id;
+    create_ns(
+        fixture.ctx.clone(),
+        warehouse_id.to_string(),
+        "other".to_string(),
+    )
+    .await;
+    fixture.tag_namespace("other", "deny").await;
+    fixture.authz.deny_when_tag("deny");
+    let check = |operation| CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation,
+    };
+    let request = CatalogActionsBatchCheckRequest {
+        checks: vec![
+            check(CatalogActionCheckOperation::Namespace {
+                action: CatalogNamespaceAction::GetMetadata,
+                namespace: NamespaceIdentOrUuid::Name {
+                    namespace: ns(&["other"]),
+                    warehouse_id,
+                },
+            }),
+            check(CatalogActionCheckOperation::Table {
+                action: CatalogTableAction::GetMetadata,
+                table: TabularIdentOrUuid::Name {
+                    namespace: ns(&["ns"]),
+                    table: "t".to_string(),
+                    warehouse_id,
+                },
+            }),
+        ],
+        error_on_not_found: true,
+    };
+
+    let (response, statements) = count_tag_statements(check_internal(
+        fixture.ctx.clone(),
+        random_request_metadata(),
+        request,
+    ))
+    .await;
+    let allowed: Vec<bool> = response
+        .unwrap()
+        .results
+        .iter()
+        .map(|result| result.allowed)
+        .collect();
+    assert_eq!(allowed, [false, true]);
+    assert_eq!(statements, 1);
 }
 
 /// With an authorizer that decides on tags, a table load reads the tags of its decision and of

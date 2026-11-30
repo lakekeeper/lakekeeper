@@ -793,10 +793,17 @@ async fn a_missing_or_hidden_tabular_is_recorded_once(pool: PgPool) {
 }
 
 /// A rename decides its source before its destination: a missing or hidden source answers
-/// like a missing table, whatever the destination is.
+/// like a missing table, whatever the destination is. The record names the source as the
+/// entity that failed.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_rename_answers_for_a_missing_or_hidden_source_first(pool: PgPool) {
     let f = fixture(pool).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
     let rename = async |source: TableIdent| {
         CatalogServer::rename_table(
             Some(Prefix(f.prefix())),
@@ -819,6 +826,20 @@ async fn a_rename_answers_for_a_missing_or_hidden_source_first(pool: PgPool) {
             "{source}"
         );
     }
+
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        [
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::CannotSeeResource,
+        ]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::Table]; 2]
+    );
+    assert_eq!(listener.failure_entity_types(), [None, None]);
 }
 
 /// A rename refused on its destination namespace answers for the namespace, and the record of

@@ -375,6 +375,20 @@ impl CapturingAuthzListener {
             .map(|e| e.failure_entity_type)
             .collect()
     }
+
+    /// The error type of each failed record, in order: the type of the answer the caller got.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    #[must_use]
+    pub fn failed_error_types(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .failed
+            .iter()
+            .map(|e| e.error.r#type.clone())
+            .collect()
+    }
 }
 
 impl CapturingAuthzListener {

@@ -954,6 +954,60 @@ mod tests {
         );
     }
 
+    /// With the warehouse of the tasks' tabulars missing, or still outdated after a reload,
+    /// controlling tasks answers for the first task in request order: a missing task, or a
+    /// task whose tabular the warehouse hides.
+    #[tokio::test]
+    async fn test_tasks_in_a_missing_warehouse_answer_in_request_order() {
+        let warehouse_id = WarehouseId::new_random();
+        let table_id = TableId::new_random();
+        let (missing, of_table) = (
+            TaskId::from(uuid::Uuid::now_v7()),
+            TaskId::from(uuid::Uuid::now_v7()),
+        );
+        let control = async |tasks: Vec<RequestedTask>| {
+            let batch = AwaitingAuthorization::missing_parent(
+                EntityType::Warehouse,
+                warehouse_id,
+                vec![TabularIdentOrId::Id(TabularId::Table(table_id))],
+            );
+            HidingAuthorizer::new()
+                .require_tabular_actions_for_tasks(
+                    &caller(),
+                    batch,
+                    tasks,
+                    CatalogTableAction::ControlTasks,
+                    CatalogViewAction::ControlTasks,
+                    CatalogGenericTableAction::ControlTasks,
+                )
+                .await
+                .unwrap_err()
+        };
+        let task_not_found = |task_id, reason, failed| {
+            task_answer(RefusalAnsweredAsNotFound::task_not_found(task_id, reason, failed).into())
+        };
+
+        let answered = control(vec![
+            RequestedTask::Missing(missing),
+            RequestedTask::OfTabular(of_table),
+        ])
+        .await;
+        assert_eq!(
+            task_answer(answered),
+            task_not_found(missing, ResourceNotFound, EntityType::Task)
+        );
+
+        let answered = control(vec![
+            RequestedTask::OfTabular(of_table),
+            RequestedTask::Missing(missing),
+        ])
+        .await;
+        assert_eq!(
+            task_answer(answered),
+            task_not_found(of_table, ResourceNotFound, EntityType::Warehouse)
+        );
+    }
+
     /// A tabular `t` in a namespace of its own, named as `requested`.
     fn scope_of<T: std::fmt::Debug + PartialEq + Copy, I>(
         warehouse_id: WarehouseId,
