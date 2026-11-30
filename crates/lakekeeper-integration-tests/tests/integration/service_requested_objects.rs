@@ -997,7 +997,9 @@ async fn a_batch_loads_its_outdated_namespaces_again(pool: PgPool) {
 
 /// A page of a listing decides on its namespaces at least at the versions its tabulars carry:
 /// a namespace that another instance moved loads again under its new parent, and a tabular
-/// whose namespace is still older after the reload is refused.
+/// whose namespace is still older after the reload is refused. A warehouse still older than a
+/// tabular of the page after the reload gives no batch: the listing answers like a missing
+/// warehouse.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_listing_page_decides_on_current_namespaces(pool: PgPool) {
     let (ctx, warehouse) = SetupTestCatalog::builder()
@@ -1083,10 +1085,15 @@ async fn a_listing_page_decides_on_current_namespaces(pool: PgPool) {
 
     let batch = resolve_parents_of_tabulars(state, &warehouse, &page)
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the warehouse is current");
     assert_eq!(
         batch.namespaces()[&moved].parent_namespaces_id(),
         Some(parent)
+    );
+    assert_eq!(
+        (batch.is_outdated(moved), batch.is_outdated(parent)),
+        (false, true)
     );
     let allowed = state
         .authz
@@ -1100,4 +1107,12 @@ async fn a_listing_page_decides_on_current_namespaces(pool: PgPool) {
         .unwrap()
         .into_inner();
     assert_eq!(allowed, vec![true, false]);
+
+    // A table that carries a version of the warehouse the store does not hold.
+    let mut warehouse_ahead = page[0].clone();
+    warehouse_ahead.warehouse_version = 10.into();
+    let batch = resolve_parents_of_tabulars(state, &warehouse, &[warehouse_ahead])
+        .await
+        .unwrap();
+    assert!(batch.is_none());
 }

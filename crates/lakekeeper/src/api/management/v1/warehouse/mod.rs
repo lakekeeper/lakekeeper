@@ -44,9 +44,10 @@ use crate::{
         Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
         WarehouseFormatVersionPolicy, WarehouseSpecLocked, WriteTransaction,
         authz::{
-            AuthZError, AuthZProjectOps, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
+            AuthZCannotSeeNamespace, AuthZCannotUseWarehouseId, AuthZError, AuthZProjectOps,
+            AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
+            CatalogProjectAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
+            GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
             emit_bootstrap_grants_async, may_list_everything_in, refusal_on,
             write_bootstrap_grants,
         },
@@ -2206,6 +2207,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             |page_size, (ids, items, tokens): (Vec<_>, Vec<ViewOrTableDeletionInfo>, Vec<_>)| {
                 let request_metadata = request_metadata.clone();
                 let warehouse = &warehouse;
+                let event_ctx = &event_ctx;
                 async move {
                     let authz_decisions = if can_list_everything {
                         vec![true; ids.len()]
@@ -2216,7 +2218,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                             .collect_vec();
                         let batch = resolve_parents_of_tabulars(v1_state, warehouse, &tabulars)
                             .await
-                            .map_err(ErrorModel::from)?;
+                            .map_err(ErrorModel::from)?
+                            .ok_or_else(|| {
+                                event_ctx.record_late_authorization_failure(
+                                    AuthZCannotUseWarehouseId::new_not_found(warehouse_id),
+                                )
+                            })?;
+                        // The namespace the listing is narrowed to, still older after the
+                        // reload, answers like a missing one.
+                        if let Some(namespace_id) = namespace_id
+                            && batch.is_outdated(namespace_id)
+                        {
+                            let missing =
+                                AuthZCannotSeeNamespace::new_not_found(warehouse_id, namespace_id);
+                            return Err(event_ctx
+                                .record_late_authorization_failure(refusal_on(
+                                    EntityType::Namespace,
+                                    missing.into(),
+                                ))
+                                .into());
+                        }
                         authorizer
                             .are_allowed_tabular_actions_in_batch(
                                 &request_metadata,

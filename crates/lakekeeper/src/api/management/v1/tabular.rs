@@ -13,8 +13,9 @@ use crate::{
         CachePolicy, CatalogSearchTabularInfo, CatalogStore, CatalogTabularOps, SecretStore, State,
         TabularId, TabularListFlags, WarehouseStatus,
         authz::{
-            AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
-            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
+            AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps,
+            CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
+            CatalogWarehouseAction,
         },
         events::{
             APIEventContext,
@@ -84,7 +85,12 @@ where
             let tabulars = all_matches.iter().map(|t| t.tabular.clone()).collect_vec();
             let batch = resolve_parents_of_tabulars(&context.v1_state, &warehouse, &tabulars)
                 .await
-                .map_err(ErrorModel::from)?;
+                .map_err(ErrorModel::from)?
+                .ok_or_else(|| {
+                    event_ctx.record_late_authorization_failure(
+                        AuthZCannotUseWarehouseId::new_not_found(warehouse_id),
+                    )
+                })?;
             context
                 .v1_state
                 .authz

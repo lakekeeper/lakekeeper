@@ -124,6 +124,13 @@ impl ObjectBatchDecisionScope {
             .filter(|_| !self.outdated.contains(&namespace_id))
     }
 
+    /// Whether the namespace `namespace_id` is still older than a tabular in it needs after a
+    /// reload, or the reload did not find it.
+    #[must_use]
+    pub fn is_outdated(&self, namespace_id: NamespaceId) -> bool {
+        self.outdated.contains(&namespace_id)
+    }
+
     /// The same batch, with the tags `tags` of its round.
     #[must_use]
     pub(in crate::service) fn with_tags(self, tags: ArcTagsOfRequestedObjects) -> Self {
@@ -452,9 +459,9 @@ where
 
 /// The batch of a page of `tabulars` that a listing of the warehouse of `warehouse` found, such
 /// as a search: their namespaces with their parents, at least at the versions the tabulars
-/// carry. A tabular whose namespace is still older after a reload is refused; a warehouse that
-/// is missing or still older leaves out the whole page. A listing only filters what the store
-/// found, so the batch awaits no decision.
+/// carry. A tabular whose namespace is still older after a reload is refused. `None` if the
+/// warehouse is missing or still older after a reload: the listing answers like a missing
+/// warehouse. A listing only filters what the store found, so the batch awaits no decision.
 ///
 /// # Errors
 /// The store's error if it cannot read the warehouse or the namespaces.
@@ -462,7 +469,7 @@ pub async fn resolve_parents_of_tabulars<A, C, S, T>(
     state: &State<A, C, S>,
     warehouse: &WarehouseDecisionScope,
     tabulars: &[T],
-) -> Result<ObjectBatchDecisionScope, ResolveRequestedObjectsError>
+) -> Result<Option<ObjectBatchDecisionScope>, ResolveRequestedObjectsError>
 where
     A: Authorizer + Clone,
     C: CatalogStore,
@@ -472,21 +479,17 @@ where
     let earlier = Some(warehouse.tags());
     let warehouse = warehouse.warehouse().clone();
     let Some(parents) =
-        refresh_parents_to_versions_of(state, warehouse.clone(), HashMap::new(), tabulars).await?
+        refresh_parents_to_versions_of(state, warehouse, HashMap::new(), tabulars).await?
     else {
-        return Ok(ObjectBatchDecisionScope::new(
-            warehouse,
-            HashMap::new(),
-            Vec::new(),
-        ));
+        return Ok(None);
     };
     let listed = tabulars.iter().map(BasicTabularInfo::tabular_id);
     let (warehouse, namespaces) = (parents.warehouse, parents.namespaces);
     let batch = batch_with_tags(state, earlier, warehouse, namespaces, Vec::new(), listed).await?;
-    Ok(ObjectBatchDecisionScope {
+    Ok(Some(ObjectBatchDecisionScope {
         outdated: parents.outdated,
         ..batch
-    })
+    }))
 }
 
 /// The batch of a page of the tabulars `tabulars` that a listing of the namespace of `batch`
