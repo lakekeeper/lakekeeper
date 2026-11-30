@@ -78,7 +78,7 @@ azure_identity = { git = "https://github.com/lakekeeper/azure-sdk-for-rust.git",
 azure_storage = { git = "https://github.com/lakekeeper/azure-sdk-for-rust.git", rev = "bbdb4946ff486feec05506240358a8e4e9a074e8", default-features = false, features = [
     "enable_reqwest_rustls",
 ] }
-azure_storage_blobs = { git = "https://github.com/lakekeeper/azure-sdk-for-rust.git", rev = "bbdb4946ff486feec05506240358a8e4e9a074e8", default-features = false, features = [
+azure_storage_blobs = { git = "https://github.com/lakekeeper/azure-sdk-for-rust.git", rev = "dc13d07cf0bc5c4f51df318c3549a4bb22a098e1", default-features = false, features = [
     "enable_reqwest_rustls",
 ] }
 azure_storage_datalake = { git = "https://github.com/lakekeeper/azure-sdk-for-rust.git", rev = "bbdb4946ff486feec05506240358a8e4e9a074e8", default-features = false, features = [
