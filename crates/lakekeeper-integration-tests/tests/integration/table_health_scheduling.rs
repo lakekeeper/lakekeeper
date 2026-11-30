@@ -14,20 +14,27 @@ use lakekeeper::{
             types::Prefix,
             v1::{DataAccess, NamespaceParameters, tables::TablesService as _},
         },
-        management::v1::warehouse::TabularDeleteProfile,
+        management::v1::{
+            ApiServer, task_queue::ScheduleTaskRequest, tasks::Service as _,
+            warehouse::TabularDeleteProfile,
+        },
     },
     server::CatalogServer,
     service::{
-        ArcProjectId, CatalogStore, NamedEntity as _, State, TableId, Transaction, WarehouseId,
+        ArcProjectId, CatalogStore, GenericTableId, NamedEntity as _, State, TableId, Transaction,
+        ViewId, WarehouseId,
         authz::AllowAllAuthorizer,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
-            table_health_queue::{HealthQueuePayload, HealthRunReason, TableHealthTask},
+            table_health_queue::{
+                HealthQueuePayload, HealthRunReason, QUEUE_NAME, TableHealthTask,
+            },
         },
     },
 };
 use lakekeeper_integration_tests::{
-    create_ns, create_table_request, memory_io_profile, setup_simple, spawn_build_in_queues,
+    create_generic_table, create_ns, create_table_request, create_view, memory_io_profile,
+    setup_simple, spawn_build_in_queues,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -264,6 +271,111 @@ async fn schedule_measurement_now(setup: &Setup, table_id: TableId, name: &str) 
     .unwrap();
     transaction.commit().await.unwrap();
     *outcome.inserted().unwrap()
+}
+
+/// Schedule a measurement of the entity through the manual schedule route.
+async fn schedule_manually(
+    setup: &Setup,
+    entity: WarehouseTaskEntityId,
+    payload: Option<serde_json::Value>,
+) -> lakekeeper::api::Result<Uuid> {
+    let response = ApiServer::schedule_task(
+        setup.warehouse_id,
+        &QUEUE_NAME,
+        ScheduleTaskRequest {
+            entity,
+            scheduled_for: None,
+            payload,
+        },
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await?;
+    Ok(*response.task_id)
+}
+
+fn table(table_id: TableId) -> WarehouseTaskEntityId {
+    WarehouseTaskEntityId::Table { table_id }
+}
+
+/// The manual schedule route accepts only `{}` or no payload, and stores both as `{}`.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_manual_schedule_accepts_only_an_empty_payload(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_1 = create_table(&setup, "t1").await;
+    let table_2 = create_table(&setup, "t2").await;
+
+    for payload in [
+        serde_json::json!({ "reason": "manual" }),
+        serde_json::json!({ "reason": "enumeration" }),
+        serde_json::json!({ "unexpected": 42 }),
+        serde_json::json!([]),
+    ] {
+        let err = schedule_manually(&setup, table(table_1), Some(payload.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (400, "InvalidTaskPayload"),
+            "{payload}"
+        );
+    }
+    assert_eq!(health_tasks(&pool).await, vec![]);
+
+    let task_1 = schedule_manually(&setup, table(table_1), Some(serde_json::json!({})))
+        .await
+        .unwrap();
+    let task_2 = schedule_manually(&setup, table(table_2), None)
+        .await
+        .unwrap();
+    let mut expected = vec![(task_1, *table_1), (task_2, *table_2)];
+    expected.sort_by_key(|(_, table_id)| *table_id);
+    let tasks = health_tasks(&pool).await;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| (task.task_id, task.entity_id, task.payload.clone()))
+            .collect::<Vec<_>>(),
+        expected
+            .into_iter()
+            .map(|(task_id, table_id)| (task_id, table_id, serde_json::json!({})))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// The manual schedule route refuses a view and a generic table.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_manual_schedule_refuses_views_and_generic_tables(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let prefix = setup.warehouse_id.to_string();
+    let view = create_view(setup.ctx.clone(), &prefix, "ns", "v", None)
+        .await
+        .unwrap();
+    create_generic_table(setup.ctx.clone(), prefix, "ns", "gt")
+        .await
+        .unwrap();
+    let generic_table_id =
+        sqlx::query_scalar::<_, Uuid>("SELECT tabular_id FROM tabular WHERE name = 'gt'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    for entity in [
+        WarehouseTaskEntityId::View {
+            view_id: ViewId::from(view.metadata.uuid()),
+        },
+        WarehouseTaskEntityId::GenericTable {
+            generic_table_id: GenericTableId::from(generic_table_id),
+        },
+    ] {
+        let err = schedule_manually(&setup, entity, None).await.unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (400, "EntityTypeUnsupported"),
+            "{entity:?}"
+        );
+    }
+    assert_eq!(health_tasks(&pool).await, vec![]);
 }
 
 #[lakekeeper_storage_postgres::db_test]

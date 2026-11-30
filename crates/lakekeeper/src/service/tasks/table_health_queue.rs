@@ -164,6 +164,28 @@ impl HealthQueuePayload {
 
 impl TaskData for HealthQueuePayload {}
 
+/// The payload a manual schedule accepts: none. It deserializes only from an empty JSON object,
+/// which the worker reads as a [`HealthQueuePayload`] with reason [`HealthRunReason::Manual`].
+// `deny_unknown_fields` alone also accepts `[]`.
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+#[serde(try_from = "serde_json::Map<String, serde_json::Value>")]
+pub(crate) struct ManualHealthPayload {}
+
+impl TryFrom<serde_json::Map<String, serde_json::Value>> for ManualHealthPayload {
+    type Error = String;
+
+    fn try_from(payload: serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
+        match payload.keys().next() {
+            None => Ok(Self {}),
+            Some(key) => Err(format!(
+                "unknown field `{key}`: a manual schedule takes no payload"
+            )),
+        }
+    }
+}
+
+impl TaskData for ManualHealthPayload {}
+
 /// Schedule a measurement of each committed table, due [`COMMIT_DELAY`] after the commit, in the
 /// commit's transaction. A table that already has an active measurement task keeps it.
 ///
@@ -215,8 +237,10 @@ pub(crate) async fn register<C: CatalogStore, S: SecretStore>(
     secret_store: S,
     poll_interval: Duration,
 ) {
+    // The registered payload type only validates the payload of a manual schedule; workers
+    // read the stored payload as `HealthQueuePayload`.
     registry
-        .register_queue::<HealthQueueConfig, HealthQueuePayload>(QueueRegistration {
+        .register_queue::<HealthQueueConfig, ManualHealthPayload>(QueueRegistration {
             queue_name: &QUEUE_NAME,
             worker_fn: Arc::new(move |cancellation_token| {
                 let catalog_state = catalog_state.clone();
@@ -613,6 +637,26 @@ mod tests {
 
     use super::*;
     use crate::service::tasks::{FailureKind, RetryPolicy, TaskId};
+
+    /// A manual schedule accepts only an empty payload, and the worker reads it as a manual run.
+    #[test]
+    fn a_manual_schedule_accepts_only_an_empty_payload() {
+        let manual = |value| serde_json::from_value::<ManualHealthPayload>(value);
+        assert!(manual(serde_json::json!({})).is_ok());
+        assert!(manual(serde_json::json!({"reason": "manual"})).is_err());
+        assert!(manual(serde_json::json!({"reason": "enumeration"})).is_err());
+        assert!(manual(serde_json::json!({"unexpected": 42})).is_err());
+        assert!(manual(serde_json::json!([])).is_err());
+        assert!(manual(serde_json::json!("manual")).is_err());
+        assert!(manual(serde_json::Value::Null).is_err());
+        assert_eq!(
+            serde_json::to_value(ManualHealthPayload::default()).unwrap(),
+            serde_json::json!({})
+        );
+
+        let stored: HealthQueuePayload = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(stored.reason, HealthRunReason::Manual);
+    }
 
     /// A failed measurement is retried with no limit on attempts; the wait doubles from 30 s up
     /// to a day, less up to 10% jitter.
