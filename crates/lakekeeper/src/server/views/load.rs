@@ -45,8 +45,9 @@ pub async fn load_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     )?;
 
     // ------------------- AUTHZ -------------------
+    let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_view(
-        Arc::new(request_metadata.clone()),
+        Arc::clone(&request_metadata),
         state.v1_state.events.clone(),
         warehouse_id,
         view.clone(),

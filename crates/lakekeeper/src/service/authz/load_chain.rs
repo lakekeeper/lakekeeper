@@ -233,7 +233,6 @@ fn token_idp_id(metadata: &RequestMetadata) -> Option<&str> {
     metadata
         .authentication()
         .and_then(|authentication| authentication.subject().idp_id())
-        .map(String::as_str)
 }
 
 /// The referencing views of a load chain, each with the principal it is decided for, and

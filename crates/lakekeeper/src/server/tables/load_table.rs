@@ -106,8 +106,9 @@ pub(crate) async fn load_table_with_flags<
     )?;
 
     // ------------------- AUTHZ -------------------
+    let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_table(
-        Arc::new(request_metadata.clone()),
+        Arc::clone(&request_metadata),
         state.v1_state.events.clone(),
         warehouse_id,
         table.clone(),

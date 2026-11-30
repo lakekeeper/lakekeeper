@@ -49,8 +49,9 @@ pub(super) async fn load_generic_table_credentials<
         referenced_by.as_deref(),
     )?;
 
+    let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_generic_table(
-        Arc::new(request_metadata.clone()),
+        Arc::clone(&request_metadata),
         state.v1_state.events.clone(),
         warehouse_id,
         table_ident.clone(),

@@ -332,7 +332,7 @@ A token is routed to the **first** authenticator whose `iss` set contains the to
 | `__URI` | Yes | `https://company.okta.com` | OIDC provider URI (must expose `.well-known/openid-configuration`). |
 | `__AUDIENCE` | No (strongly recommended) | `lakekeeper,warehouse` | Expected audience(s) for tokens. If set, the token's `aud` must contain at least one of the configured audiences; provide multiple as a comma-separated list and a token is accepted if its `aud` matches any one of them (OR). If unset, audience validation is **skipped** — tokens for any audience are accepted as long as signature and issuer validate. Set this in production. |
 | `__ADDITIONAL_ISSUERS` | No | `https://sts.windows.net/tenant/` | Additional issuers to trust (comma-separated). |
-| `__SCOPE` | No | `lakekeeper` | Scope that must be present in tokens (`scope` claim, or `scp` if absent; string or array). |
+| `__SCOPE` | No | `lakekeeper` | Scope that must be present in tokens (`scope` claim, or `scp` if `scope` is absent or carries no scopes; string or array). |
 | `__REQUIRED_CLAIMS__<RULE>__…` | No | `__REQUIRED_CLAIMS__ORG__CLAIM=organizations` <br> `__REQUIRED_CLAIMS__ORG__ANY_OF='[tenant-a]'` | Rules a verified token must satisfy for this provider. See [Required Claims](#required-claims). |
 | `__SUBJECT_CLAIMS` | No | `sub` or `oid,sub` | Claim paths to use as user ID (comma-separated, in order of preference). Dot notation nests, as for `ROLES_CLAIM`. Defaults to `oid,sub`. |
 | `__ROLES_CLAIM` | No | `resource_access.lakekeeper.roles` | Claim to use in provided JWT tokens to extract roles. |
@@ -493,13 +493,13 @@ When using the built-in UI which is hosted as part of the Lakekeeper binary, mos
 | `LAKEKEEPER__UI__OPENID_POST_LOGOUT_REDIRECT_PATH` | `/logout` | — | Path the UI calls when users are logged out from the IdP. Defaults to `/logout` |
 | `LAKEKEEPER__UI__OPENID_POST_LOGOUT_REDIRECT_URL` | `https://portal.cloud.example/login` | — | Absolute URL sent as `post_logout_redirect_uri` on logout, overriding the value derived from `LAKEKEEPER__UI__OPENID_POST_LOGOUT_REDIRECT_PATH`. Use for IdPs that only allow pre-registered post-logout URLs (e.g. a cloud portal's own login page). If unset, the redirect is derived from the logout path. |
 | `LAKEKEEPER__UI__OPENID_POST_LOGOUT_REDIRECT_DISABLED` | `false` | — | If `true`, the UI omits the `post_logout_redirect_uri` parameter entirely on logout (it is optional per the OIDC RFC). Use for IdPs that reject any non-registered post-logout URL. Defaults to `false`. |
-| `LAKEKEEPER__UI__LAKEKEEPER_URL` | `https://example.com/lakekeeper` | — | URI where the users browser can reach Lakekeeper. Defaults to the value of `LAKEKEEPER__BASE_URI`. |
+| `LAKEKEEPER__UI__LAKEKEEPER_URL` | `https://example.com/lakekeeper` | — | URI where the users browser can reach Lakekeeper. Defaults to the value of `LAKEKEEPER__BASE_URI`. If neither is set, the UI uses the same host and path prefix it was loaded from. |
 | `LAKEKEEPER__UI__OPENID_TOKEN_TYPE` | `access_token` | — | The token type to use for authenticating to Lakekeeper. The default value `access_token` works for most IdPs. Some IdPs, such as the Google Identity Platform, recommend the use of the OIDC ID Token instead. To use the ID token instead of the access token for Authentication, specify a value of `id_token`. Possible values are `access_token` and `id_token`. |
 | `LAKEKEEPER__UI__ENABLE_SURVEYS` | `true` | — | The UI occasionally shows in-app user surveys to gather feedback on Lakekeeper. All responses are collected anonymously. Set to `false` to opt out; the UI then never initializes the survey SDK and makes no third-party requests. Defaults to `true`. |
 | `LAKEKEEPER__UI__BRANDING`<span class="lkp"></span> | `eyJ0aGVtZXMiOns...` | — | Base64-encoded JSON that white-labels the UI with custom theme colors and partner logos. See [UI Branding](./ui-branding.md). Lakekeeper Plus only. |
 | `LAKEKEEPER__UI__STORAGE_PROVIDERS_ORDER`<span class="lkp"></span> | `stackit,aws` | — | Comma-separated storage providers that lead the list offered when adding a warehouse, in the order given. Providers not listed follow in their built-in order. Valid names: `aws`, `stackit`, `adls`, `onelake`, `s3_compat`, `gcs`, `r2`, `aliyun_oss`. Unknown names are ignored. Lakekeeper Plus only. |
 | `LAKEKEEPER__UI__STORAGE_PROVIDERS_HIDDEN`<span class="lkp"></span> | `r2,aliyun_oss` | — | Comma-separated storage providers to hide from the list offered when adding a warehouse. Same names as `LAKEKEEPER__UI__STORAGE_PROVIDERS_ORDER`. Cosmetic only: a hidden provider can still be configured through the API, and the setting never hides the provider an existing warehouse already uses. Hiding every provider is ignored. Lakekeeper Plus only. |
-| `LAKEKEEPER__UI__SUPPORT_DOCS_URL`<span class="lkp"></span> | `https://docs.example.com/lakehouse` | — | Target of the **Documentation** entry in the UI's support menu. Give an ordinary URL; Lakekeeper encodes it before serving it to the UI. Unset keeps the Lakekeeper documentation. A value that is not an absolute `http(s)` URL is ignored. Lakekeeper Plus only. |
+| `LAKEKEEPER__UI__SUPPORT_DOCS_URL`<span class="lkp"></span> | `https://docs.example.com/lakehouse` | — | Target of the **Documentation** entry in the UI's support menu. Give an ordinary URL. Unset keeps the Lakekeeper documentation. A value that is not an absolute `http(s)` URL is ignored. Lakekeeper Plus only. |
 | `LAKEKEEPER__UI__SUPPORT_ISSUE_URL`<span class="lkp"></span> | `https://support.example.com/new-ticket` | — | Target of the **Create an Issue** entry in the UI's support menu. Same rules as `LAKEKEEPER__UI__SUPPORT_DOCS_URL`. Lakekeeper Plus only. |
 | `LAKEKEEPER__UI__SUPPORT_CONTACT_URL`<span class="lkp"></span> | `https://support.example.com` | — | Target of the **Contact Support** entry in the UI's support menu. Same rules as `LAKEKEEPER__UI__SUPPORT_DOCS_URL`. Lakekeeper Plus only. |
 
@@ -512,7 +512,7 @@ Most cache entries' time-to-live is jittered downward by a small random fraction
 **Cache Invalidation Across Instances**
 {: #cache-invalidation }
 
-When several Lakekeeper instances share one database, a change made through one instance reaches the caches of all instances within one poll interval, about a second with the default settings. This covers the warehouse, namespace, secrets, role, user assignments and role ancestors caches. The short-term credentials cache and the user cache are not covered: their entries stay until their time-to-live ends.
+When several Lakekeeper instances share one database, a change made through one instance reaches the caches of all instances within one poll interval, about a second with the default settings. This covers the warehouse, namespace, secrets, role, user assignments and role ancestors caches. The short-term credentials cache, the user cache and the authentication cache are not covered: their entries stay until their time-to-live ends.
 
 The instance that makes a change removes the changed entries from its own caches at once. Every write that changes a cached entry also writes a change record to the database, in the same transaction. Each instance reads the new change records from the primary database every `LAKEKEEPER__CACHE__INVALIDATION__POLL_INTERVAL` (default 1 second), through `LAKEKEEPER__PG_DATABASE_URL_WRITE`, and removes the changed entries. After `LAKEKEEPER__CACHE__INVALIDATION__REEVICT_GRACE` (default 10 seconds), it removes them a second time: a read replica that is behind the primary can return old data, and the cache can store it again. If an instance cannot know which changes it missed, for example after a database failover, it empties all the caches listed above.
 
@@ -689,6 +689,28 @@ _Metrics_: The User cache exposes Prometheus metrics for monitoring:
 - `lakekeeper_cache_hits_total{cache_type="user"}`: Total number of cache hits
 - `lakekeeper_cache_misses_total{cache_type="user"}`: Total number of cache misses
 - `lakekeeper_cache_fenced_total{cache_type="user"}`: Total number of loaded entries left uncached because a user write overlapped the load
+
+**Authentication Cache**
+{: #authentication-cache }
+
+This cache remembers the tokens that Lakekeeper accepted. A request that brings the same token again within `LAKEKEEPER__CACHE__AUTHENTICATION__TIME_TO_LIVE_SECS` is not verified again. For a Kubernetes service account token, this saves a `TokenReview` request to the Kubernetes API server. For a token of an OpenID provider, it saves the signature check.
+
+An entry ends when the time-to-live has passed or when the token expires, whichever comes first. Only accepted tokens are kept. The cache holds a hash of each token, never the token itself, and the result of its check: all claims of an OpenID token, or the user name, UID, groups and extra fields that the Kubernetes `TokenReview` returned. Each instance removes expired entries every 10 seconds.
+
+Each instance has its own cache. While a client keeps using a token, each instance verifies it about once per time-to-live. A longer time-to-live saves more verifications. A shorter time-to-live ends access sooner after you delete a Kubernetes service account, a pod, or the Secret of a legacy service account token: a token that an instance accepted before keeps working on that instance until its entry ends. To verify every request, disable the cache.
+
+| Configuration Key                                        | Type    | Default | Description |
+|----------------------------------------------------------|---------|---------|-----|
+| `LAKEKEEPER__CACHE__AUTHENTICATION__ENABLED`           | boolean | `true`  | Enable/disable the authentication cache. With the cache disabled, every request verifies its token. Default: `true` |
+| `LAKEKEEPER__CACHE__AUTHENTICATION__TIME_TO_LIVE_SECS` | integer | `30`    | How long an accepted token is reused, in seconds. A value above `300` is lowered to `300`, with a warning at startup. A value of `0` turns the cache off. Default: `30` |
+| `LAKEKEEPER__CACHE__AUTHENTICATION__MEMORY_LIMIT_BYTES` | integer | `67108864` | The memory the cache may use for its entries, in bytes. A value of `0` turns the cache off. The cache can use about 20% more than this value. It needs room for the tokens that clients send within one time-to-live. An entry takes about 2 KB for a Kubernetes token, about 6 KB for a typical OpenID token, and up to 30 KB for an Entra ID token with 200 groups, so 64 MiB holds about 11,000 typical OpenID tokens. Default: `67108864` (64 MiB) |
+
+_Metrics_: The Authentication cache exposes Prometheus metrics for monitoring. Lakekeeper updates them every 10 seconds. While the cache is off, Lakekeeper reports none of them.
+
+- `lakekeeper_cache_size{cache_type="authentication"}`: Current number of entries in the cache
+- `lakekeeper_cache_hits_total{cache_type="authentication"}`: Total number of requests whose token was found in the cache
+- `lakekeeper_cache_misses_total{cache_type="authentication"}`: Total number of requests whose token was not found in the cache
+- `lakekeeper_cache_evictions_total{cache_type="authentication"}`: Total number of entries of tokens in repeated use that were removed to make room before they expired. If it keeps rising, raise `LAKEKEEPER__CACHE__AUTHENTICATION__MEMORY_LIMIT_BYTES`.
 
 ### Endpoint Statistics
 
