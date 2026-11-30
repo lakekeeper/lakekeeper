@@ -11,7 +11,7 @@ use lakekeeper::{
         CatalogListNamespaceError, CatalogListNamespacesResponse, CatalogMoveNamespaceError,
         CatalogNamespaceDropError, CatalogSetNamespaceProtectedError,
         CatalogUpdateNamespacePropertiesError, ChildNamespaceProtected, ChildTabularProtected,
-        CreateNamespaceRequest, DroppedTabular, InternalParseLocationError,
+        CreateNamespaceRequest, DroppedTabular, DroppedTabularState, InternalParseLocationError,
         InvalidNamespaceIdentifier, ListNamespacesQuery, MovedNamespace, Namespace,
         NamespaceAlreadyExists, NamespaceBusy, NamespaceCannotMoveIntoSelf, NamespaceDropInfo,
         NamespaceHasChildren, NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent,
@@ -1068,11 +1068,11 @@ pub(crate) async fn drop_namespace(
 
 /// Bounds each lock statement of a namespace drop. `lock_timeout` would not: it counts each wait
 /// separately, and new creates keep joining the key share lock the drop waits for. 3 s lets slow
-/// creates finish, and a drop's at most seven lock statements stay under the 30 s request limit.
+/// creates finish, and a drop's at most eight lock statements stay under the 30 s request limit.
 const SET_DROP_LOCK_TIMEOUT: &str = "SET LOCAL statement_timeout = '3s'";
 
-/// Locks the namespace, its subtree if `recursive`, and the tabulars in them, so that nothing
-/// can be added to what the drop then reads and deletes.
+/// Locks the namespace, its subtree if `recursive`, the tabulars in them and their soft-deletion
+/// tasks, so that nothing can be added to or start on what the drop then reads and deletes.
 async fn lock_namespace_for_drop(
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
@@ -1117,7 +1117,7 @@ async fn lock_namespace_for_drop(
 
     // Also for a plain drop: a staged table that a commit makes active meanwhile would be deleted
     // with the namespace. In id order, as multi-table commits lock them.
-    sqlx::query_scalar!(
+    let tabulars = sqlx::query_scalar!(
         r#"
         SELECT tabular_id FROM tabular
         WHERE warehouse_id = $1 AND namespace_id = ANY($2)
@@ -1126,6 +1126,24 @@ async fn lock_namespace_for_drop(
         "#,
         *warehouse_id,
         &locked,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(busy)?;
+
+    // Workers pick with `SKIP LOCKED`, so no expiration starts before the drop ends, and the read
+    // sees every running one. After the tabulars, as undrop locks them.
+    sqlx::query_scalar!(
+        r#"
+        SELECT task_id FROM task
+        WHERE warehouse_id = $1 AND entity_id = ANY($2)
+            AND entity_type IN ('table', 'view', 'generic-table')
+            AND queue_name IN ('soft_deletion', 'tabular_expiration')
+        ORDER BY task_id
+        FOR UPDATE
+        "#,
+        *warehouse_id,
+        &tabulars,
     )
     .fetch_all(&mut **transaction)
     .await
@@ -1168,6 +1186,7 @@ struct DropInfo {
     child_tabular_fs_protocol: Vec<String>,
     child_tabular_fs_location: Vec<String>,
     child_tabular_typ: Vec<TabularType>,
+    child_tabular_soft_deleted: Vec<bool>,
     child_soft_deletion_data: Vec<Option<serde_json::Value>>,
     child_tabulars_deleted: Vec<Uuid>,
     child_namespaces: Vec<Uuid>,
@@ -1202,10 +1221,17 @@ async fn read_drop_info(
         ),
         tabulars AS (
             SELECT ta.tabular_id, ta.name as table_name, COALESCE(ni.namespace_name, cn.namespace_name) as namespace_name, fs_location, fs_protocol, ta.typ, ta.protected, deleted_at,
-                (SELECT t.task_data FROM task t
-                 WHERE ta.deleted_at IS NOT NULL AND t.warehouse_id = $1 AND t.entity_id = ta.tabular_id
-                    AND t.entity_type IN ('table', 'view', 'generic-table') AND t.queue_name IN ('soft_deletion', 'tabular_expiration')
-                 ORDER BY t.created_at DESC LIMIT 1
+                COALESCE(
+                    (SELECT t.task_data FROM task t
+                     WHERE ta.deleted_at IS NOT NULL AND t.warehouse_id = $1 AND t.entity_id = ta.tabular_id
+                        AND t.entity_type IN ('table', 'view', 'generic-table') AND t.queue_name IN ('soft_deletion', 'tabular_expiration')
+                     ORDER BY t.created_at DESC LIMIT 1),
+                    -- A soft-deletion task that ended without dropping its tabular, e.g. one that
+                    -- failed for good, keeps the choice of the drop in the task log.
+                    (SELECT l.task_data FROM task_log l
+                     WHERE ta.deleted_at IS NOT NULL AND l.warehouse_id = $1 AND l.entity_id = ta.tabular_id
+                        AND l.entity_type IN ('table', 'view', 'generic-table') AND l.queue_name IN ('soft_deletion', 'tabular_expiration')
+                     ORDER BY l.task_created_at DESC, l.attempt DESC LIMIT 1)
                 ) AS soft_deletion_task_data
             FROM tabular ta
             LEFT JOIN namespace_info ni ON ta.namespace_id = ni.namespace_id
@@ -1228,6 +1254,7 @@ async fn read_drop_info(
             ARRAY(SELECT fs_protocol FROM tabulars) AS "child_tabular_fs_protocol!",
             ARRAY(SELECT fs_location FROM tabulars) AS "child_tabular_fs_location!",
             ARRAY(SELECT typ FROM tabulars) AS "child_tabular_typ!: Vec<TabularType>",
+            ARRAY(SELECT deleted_at IS NOT NULL FROM tabulars) AS "child_tabular_soft_deleted!: Vec<bool>",
             ARRAY(SELECT soft_deletion_task_data FROM tabulars) AS "child_soft_deletion_data!: Vec<Option<serde_json::Value>>",
             ARRAY(SELECT tabular_id FROM tabulars where deleted_at is not NULL) AS "child_tabulars_deleted!",
             ARRAY(SELECT namespace_id FROM child_namespaces) AS "child_namespaces!",
@@ -1372,6 +1399,7 @@ async fn drop_locked_namespace(
             types: info.child_tabular_typ,
             namespace_names: info.child_tabulars_namespace_names,
             table_names: info.child_tabulars_table_names,
+            soft_deleted: info.child_tabular_soft_deleted,
             soft_deletion_task_data: info.child_soft_deletion_data,
         }
         .into_dropped_tabulars(warehouse_id)?,
@@ -1405,6 +1433,7 @@ struct DroppedTabularColumns {
     types: Vec<TabularType>,
     namespace_names: Vec<serde_json::Value>,
     table_names: Vec<String>,
+    soft_deleted: Vec<bool>,
     soft_deletion_task_data: Vec<Option<serde_json::Value>>,
 }
 
@@ -1420,10 +1449,11 @@ impl DroppedTabularColumns {
             self.types,
             self.namespace_names,
             self.table_names,
+            self.soft_deleted,
             self.soft_deletion_task_data
         )
         .map(
-            |(tabular_id, protocol, fs_location, typ, ns_name, t_name, soft_deletion_task_data)| {
+            |(tabular_id, protocol, fs_location, typ, ns_name, t_name, soft_deleted, task_data)| {
                 let ns_ident = json_value_to_namespace_ident(warehouse_id, &ns_name)?;
                 Ok::<_, CatalogNamespaceDropError>(DroppedTabular {
                     tabular_id: match typ {
@@ -1434,7 +1464,11 @@ impl DroppedTabularColumns {
                     location: join_location(protocol.as_str(), fs_location.as_str())
                         .map_err(InternalParseLocationError::from)?,
                     ident: TableIdent::new(ns_ident, t_name),
-                    soft_deletion_task_data,
+                    state: if soft_deleted {
+                        DroppedTabularState::SoftDeleted { task_data }
+                    } else {
+                        DroppedTabularState::Active
+                    },
                 })
             },
         )
@@ -1667,12 +1701,17 @@ pub mod tests {
         api::{
             ErrorModel,
             iceberg::{types::PageToken, v1::tables::LoadTableFilters},
+            management::v1::DeleteKind,
         },
         server::tables::create_table::create_table_request_into_table_metadata,
         service::{
             AllowedFormatVersions, CachePolicy, CatalogNamespaceOps, CreateTableError,
-            CreateViewError, ReadTransaction, RenameTabularError, TableCreation, Transaction as _,
-            ViewId, WriteTransaction, is_same_namespace_path_ignoring_ascii_case,
+            CreateViewError, NamedEntity as _, ReadTransaction, RenameTabularError, TableCreation,
+            Transaction as _, ViewId, WriteTransaction, is_same_namespace_path_ignoring_ascii_case,
+            tasks::{
+                ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
+                tabular_expiration_queue::{self, TabularExpirationPayload, TabularExpirationTask},
+            },
         },
     };
     use lakekeeper_io::Location;
@@ -3161,6 +3200,86 @@ pub mod tests {
             ]
         );
         holder.rollback().await.unwrap();
+    }
+
+    /// A recursive drop holds the soft-deletion tasks of what it drops until it ends, so no worker
+    /// starts an expiration between the drop's check for running ones and the cancel of the task.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_drop_keeps_workers_from_picking_the_soft_deletions_it_drops(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        let table = initialize_table(warehouse_id, state.clone(), false, None, None, None).await;
+        let namespace_id = PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            Into::<NamespaceIdent>::into(table.namespace.clone()),
+            CachePolicy::Skip,
+            state.clone(),
+        )
+        .await
+        .unwrap()
+        .expect("Namespace should exist")
+        .namespace_id();
+
+        let mut transaction = pool.begin().await.unwrap();
+        let task_id = TabularExpirationTask::schedule_task::<PostgresBackend>(
+            ScheduleTaskMetadata {
+                resource_demand: None,
+                project_id,
+                parent_task_id: None,
+                // Due already, so only the drop's lock keeps a worker from picking it.
+                scheduled_for: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
+                entity: TaskEntity::EntityInWarehouse {
+                    entity_id: WarehouseTaskEntityId::Table {
+                        table_id: table.table_id,
+                    },
+                    warehouse_id,
+                    entity_name: table.table_ident.clone().into_name_parts(),
+                },
+            },
+            TabularExpirationPayload::new(DeleteKind::Purge),
+            &mut transaction,
+        )
+        .await
+        .unwrap()
+        .inserted()
+        .unwrap();
+        mark_tabular_as_deleted(
+            warehouse_id,
+            table.table_id.into(),
+            false,
+            None,
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let legacy_queue_names = [&*tabular_expiration_queue::LEGACY_QUEUE_NAME];
+        let pick = || {
+            crate::tasks::pick_task(
+                &pool,
+                &tabular_expiration_queue::QUEUE_NAME,
+                &legacy_queue_names,
+                chrono::Duration::seconds(120),
+            )
+        };
+        let mut drop = pool.begin().await.unwrap();
+        let flags = NamespaceDropFlags {
+            force: true,
+            purge: false,
+            recursive: true,
+        };
+        drop_namespace(warehouse_id, namespace_id, flags, &mut drop)
+            .await
+            .unwrap();
+        assert_eq!(pick().await.unwrap().map(|task| task.task_id()), None);
+
+        drop.rollback().await.unwrap();
+        assert_eq!(
+            pick().await.unwrap().map(|task| task.task_id()),
+            Some(task_id)
+        );
     }
 
     /// Registers a table named `name` in `namespace`, in the caller's open transaction.

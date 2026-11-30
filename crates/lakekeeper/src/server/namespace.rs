@@ -28,8 +28,8 @@ use crate::{
     server::{self, authorize_soft_deletion_skip, io::cleanup_deadline},
     service::{
         CachePolicy, CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTaskOps,
-        DroppedTabular, NamedEntity, NamespaceHierarchy, NamespaceId, ResolvedWarehouse, State,
-        TabularId, Transaction, WriteTransaction,
+        DroppedTabular, DroppedTabularState, NamedEntity, NamespaceHierarchy, NamespaceId,
+        ResolvedWarehouse, State, TabularId, Transaction, WriteTransaction,
         authz::{
             Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
             GrantResource, NamespaceParent, emit_bootstrap_grants_async, write_bootstrap_grants,
@@ -903,7 +903,7 @@ async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
 
 /// Queues a purge for each dropped child that needs one. An active child follows the drop's
 /// `purge`. A soft-deleted child keeps the choice of its own drop, which its expiration would have
-/// followed; the drop's `purge` applies only if that choice is unknown.
+/// followed. If that choice is no longer recorded, its files are kept: a purge cannot be undone.
 async fn queue_child_purges<C: CatalogStore>(
     flags: NamespaceDropFlags,
     warehouse: &ResolvedWarehouse,
@@ -911,9 +911,20 @@ async fn queue_child_purges<C: CatalogStore>(
     t: &mut WriteTransaction<C>,
 ) -> Result<()> {
     for child in child_tables {
-        let purge = match &child.soft_deletion_task_data {
-            Some(task_data) => soft_deletion_requests_purge(child, task_data)?,
-            None => flags.purge,
+        let purge = match &child.state {
+            DroppedTabularState::Active => flags.purge,
+            DroppedTabularState::SoftDeleted {
+                task_data: Some(task_data),
+            } => soft_deletion_requests_purge(child, task_data)?,
+            DroppedTabularState::SoftDeleted { task_data: None } => {
+                tracing::warn!(
+                    "Keeping the files of soft-deleted '{}' with id '{}' at '{}': the purge choice of its drop is no longer recorded.",
+                    child.ident,
+                    child.tabular_id,
+                    child.location
+                );
+                false
+            }
         };
         if !purge {
             continue;

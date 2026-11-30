@@ -679,7 +679,11 @@ mod recursive_purge {
         server::CatalogServer,
         service::{
             GenericTableFormat,
-            tasks::{tabular_expiration_queue, tabular_purge_queue},
+            tasks::{
+                RetryDecision,
+                tabular_expiration_queue::{self, TabularExpirationTask},
+                tabular_purge_queue,
+            },
         },
     };
     use lakekeeper_integration_tests::{
@@ -687,6 +691,7 @@ mod recursive_purge {
         random_request_metadata, spawn_build_in_queues,
     };
     use lakekeeper_io::{LakekeeperStorage, Location, StorageBackend, memory::MemoryStorage};
+    use lakekeeper_storage_postgres::{CatalogState, PostgresBackend};
     use sqlx::PgPool;
     use uuid::Uuid;
 
@@ -840,10 +845,47 @@ mod recursive_purge {
         }
     }
 
+    /// Soft-deletion tasks of `entity_ids` that are still in the queue.
+    async fn soft_deletion_tasks(pool: &PgPool, entity_ids: &[Uuid]) -> Vec<Uuid> {
+        sqlx::query_scalar(
+            "SELECT entity_id FROM task WHERE queue_name = $1 AND entity_id = ANY($2)",
+        )
+        .bind(tabular_expiration_queue::QUEUE_NAME.as_str())
+        .bind(entity_ids)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Ends every soft deletion as failed for good, so the tabulars stay soft-deleted with their
+    /// soft-deletion tasks in the task log.
+    async fn give_up_soft_deletions(pool: &PgPool, catalog_state: CatalogState) {
+        sqlx::query(
+            "UPDATE task SET scheduled_for = now() - interval '1 minute' WHERE queue_name = $1",
+        )
+        .bind(tabular_expiration_queue::QUEUE_NAME.as_str())
+        .execute(pool)
+        .await
+        .unwrap();
+        while let Some(task) =
+            TabularExpirationTask::pick_new_task::<PostgresBackend>(catalog_state.clone())
+                .await
+                .unwrap()
+        {
+            task.record_failure_with_decision::<PostgresBackend>(
+                catalog_state.clone(),
+                "test",
+                RetryDecision::give_up("test"),
+            )
+            .await;
+        }
+    }
+
     /// Soft-drops a table, a view and a generic table, each with and without `purgeRequested`,
     /// then drops their namespace recursively with `purge`. Each soft-deleted child gets a
-    /// purge task if and only if its own drop requested one, whatever the namespace drop's `purge`.
-    async fn recursive_drop_purges_soft_deleted_children(pool: PgPool, purge: bool) {
+    /// purge task if and only if its own drop requested one, whatever the namespace drop's `purge`,
+    /// also once its soft deletion `ended` without dropping it.
+    async fn recursive_drop_purges_soft_deleted_children(pool: PgPool, purge: bool, ended: bool) {
         let setup = setup_drop_test(pool.clone(), 0, 0, 1, soft_deletion()).await;
         let ctx = setup.ctx;
         let prefix = setup.warehouse.warehouse_id.to_string();
@@ -929,6 +971,10 @@ mod recursive_purge {
         for (name, _, _) in &expected {
             ids.push(tabular_id(&pool, name).await);
         }
+        if ended {
+            give_up_soft_deletions(&pool, ctx.v1_state.catalog.clone()).await;
+            assert_eq!(soft_deletion_tasks(&pool, &ids).await, Vec::<Uuid>::new());
+        }
 
         drop_namespace(
             ctx.clone(),
@@ -945,6 +991,8 @@ mod recursive_purge {
         .await
         .unwrap();
 
+        // A soft deletion left in the queue would later drop a tabular registered again by id.
+        assert_eq!(soft_deletion_tasks(&pool, &ids).await, Vec::<Uuid>::new());
         let mut purges = Vec::new();
         let mut expected_purges = Vec::new();
         for ((name, location, purged), id) in expected.into_iter().zip(ids) {
@@ -956,12 +1004,83 @@ mod recursive_purge {
 
     #[lakekeeper_storage_postgres::db_test]
     async fn test_recursive_drop_with_purge_keeps_purge_choices_of_soft_drops(pool: PgPool) {
-        recursive_drop_purges_soft_deleted_children(pool, true).await;
+        recursive_drop_purges_soft_deleted_children(pool, true, false).await;
     }
 
     #[lakekeeper_storage_postgres::db_test]
     async fn test_recursive_drop_without_purge_keeps_purge_requests_of_soft_drops(pool: PgPool) {
-        recursive_drop_purges_soft_deleted_children(pool, false).await;
+        recursive_drop_purges_soft_deleted_children(pool, false, false).await;
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_recursive_drop_with_purge_keeps_purge_choices_of_failed_soft_drops(pool: PgPool) {
+        recursive_drop_purges_soft_deleted_children(pool, true, true).await;
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_recursive_drop_without_purge_keeps_purge_requests_of_failed_soft_drops(
+        pool: PgPool,
+    ) {
+        recursive_drop_purges_soft_deleted_children(pool, false, true).await;
+    }
+
+    /// A soft-deleted child whose purge choice is no longer recorded, as once task-log retention
+    /// removed its ended soft deletion, keeps its files also with `purge`. An active child next to
+    /// it follows `purge`.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_recursive_drop_keeps_files_of_soft_drops_without_a_recorded_choice(pool: PgPool) {
+        let setup = setup_drop_test(pool.clone(), 0, 0, 1, soft_deletion()).await;
+        let ctx = setup.ctx;
+        let prefix = setup.warehouse.warehouse_id.to_string();
+        let ns_name = setup.namespace_names[0].clone();
+        let mut locations = HashMap::new();
+        for name in ["active_tab", "dropped_tab"] {
+            let table = create_table(ctx.clone(), &prefix, &ns_name, name, false)
+                .await
+                .unwrap();
+            let location: Location = table.metadata.location().parse().unwrap();
+            locations.insert(name, location.to_string());
+        }
+        drop_table(
+            ctx.clone(),
+            &prefix,
+            &ns_name,
+            "dropped_tab",
+            Some(true),
+            false,
+        )
+        .await
+        .unwrap();
+        let active_id = tabular_id(&pool, "active_tab").await;
+        let dropped_id = tabular_id(&pool, "dropped_tab").await;
+        sqlx::query("DELETE FROM task WHERE entity_id = $1")
+            .bind(dropped_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        drop_namespace(
+            ctx.clone(),
+            NamespaceDropFlags {
+                force: true,
+                purge: true,
+                recursive: true,
+            },
+            NamespaceParameters {
+                prefix: Some(Prefix(prefix.clone())),
+                namespace: NamespaceIdent::new(ns_name.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            (
+                purge_locations(&pool, active_id).await,
+                purge_locations(&pool, dropped_id).await
+            ),
+            (vec![locations["active_tab"].clone()], vec![])
+        );
     }
 
     /// While the soft deletion of a child runs or is told to stop, the recursive drop is refused

@@ -355,8 +355,18 @@ pub struct DroppedTabular {
     pub tabular_id: TabularId,
     pub location: Location,
     pub ident: TableIdent,
-    /// Payload of the pending soft-deletion task, if the tabular was soft-deleted before.
-    pub soft_deletion_task_data: Option<serde_json::Value>,
+    pub state: DroppedTabularState,
+}
+
+/// Whether a tabular dropped with its namespace was soft-deleted before.
+#[derive(Debug)]
+pub enum DroppedTabularState {
+    Active,
+    /// `task_data` is the payload of its soft-deletion task, read from the task log once the task
+    /// has ended; `None` once task-log retention removed it.
+    SoftDeleted {
+        task_data: Option<serde_json::Value>,
+    },
 }
 
 macro_rules! define_simple_namespace_err {
