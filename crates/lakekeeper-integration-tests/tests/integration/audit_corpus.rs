@@ -615,8 +615,7 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
     )
     .await;
 
-    // A bootstrap of a server that is already bootstrapped: its decision is recorded before the
-    // catalog refuses it.
+    // A bootstrap of a server that is already bootstrapped is recorded as refused.
     let _ = lakekeeper::api::management::v1::ApiServer::bootstrap(
         ctx.clone(),
         random_request_metadata(),

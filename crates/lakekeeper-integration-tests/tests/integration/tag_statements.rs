@@ -514,9 +514,8 @@ async fn a_listing_of_everything_reads_no_tags_for_its_pages(pool: PgPool) {
     assert_eq!(statements, 1);
 }
 
-/// A batch reads the tags of its warehouse, its namespaces and its tabulars in one statement.
-/// The objects of a batch check read in three: the warehouse first, then its namespaces and
-/// its tabulars, each with its own read.
+/// A batch reads the tags of its warehouse, its namespaces and its tabulars in one statement,
+/// and so do the objects of a batch check.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_batch_reads_its_tags_in_one_statement(pool: PgPool) {
     let fixture = Fixture::new(pool).await;
