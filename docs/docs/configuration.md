@@ -73,8 +73,8 @@ Lakekeeper supports configuring separate database URLs for read and write operat
 | `LAKEKEEPER__PG_PASSWORD` | `password` | — | Password for authentication |
 | `LAKEKEEPER__PG_DATABASE` | `iceberg` | — | Database name |
 | `LAKEKEEPER__PG_SCHEMA` | `lakekeeper` | — | Schema holding Lakekeeper's tables. Unset by default, meaning `public`. See [Using a non-`public` Postgres schema](#using-a-non-public-postgres-schema). |
-| `LAKEKEEPER__PG_SSL_MODE` | `require` | — | SSL mode (disable, allow, prefer, require) |
-| `LAKEKEEPER__PG_SSL_ROOT_CERT` | `/path/to/root/cert` | — | Path to SSL root certificate |
+| `LAKEKEEPER__PG_SSL_MODE` | `verify-full` | `prefer` | SSL mode: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. Only `verify-ca` and `verify-full` check the server's certificate, and only `verify-full` also checks its host name. Use `verify-ca` only together with `LAKEKEEPER__PG_SSL_ROOT_CERT`. |
+| `LAKEKEEPER__PG_SSL_ROOT_CERT` | `/path/to/root/cert` | — | Path to a file with the CA certificates that sign the database's certificate. If it is set, Lakekeeper trusts only these certificates. If it is not set, Lakekeeper trusts the public certificate authorities built into it. |
 | `LAKEKEEPER__PG_ENABLE_STATEMENT_LOGGING` | `true` | — | Enable SQL statement logging |
 | `LAKEKEEPER__PG_TEST_BEFORE_ACQUIRE` | `true` | — | Test connections before acquiring from the pool |
 | `LAKEKEEPER__PG_CONNECTION_MAX_LIFETIME` | `1800` | — | Maximum lifetime of connections in seconds |

@@ -6800,7 +6800,7 @@ dependencies = [
 [[package]]
 name = "sqlx"
 version = "0.9.0"
-source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.1#2018fe72a7d64b34e7da99f13642a6a61d2af082"
+source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.2#ceb524ae286122155c3d58b33bfad6a58a3af267"
 dependencies = [
  "sqlx-core",
  "sqlx-macros",
@@ -6812,7 +6812,7 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.9.0"
-source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.1#2018fe72a7d64b34e7da99f13642a6a61d2af082"
+source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.2#ceb524ae286122155c3d58b33bfad6a58a3af267"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6849,7 +6849,7 @@ dependencies = [
 [[package]]
 name = "sqlx-macros"
 version = "0.9.0"
-source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.1#2018fe72a7d64b34e7da99f13642a6a61d2af082"
+source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.2#ceb524ae286122155c3d58b33bfad6a58a3af267"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6861,7 +6861,7 @@ dependencies = [
 [[package]]
 name = "sqlx-macros-core"
 version = "0.9.0"
-source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.1#2018fe72a7d64b34e7da99f13642a6a61d2af082"
+source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.2#ceb524ae286122155c3d58b33bfad6a58a3af267"
 dependencies = [
  "cfg-if",
  "dotenvy",
@@ -6886,7 +6886,7 @@ dependencies = [
 [[package]]
 name = "sqlx-mysql"
 version = "0.9.0"
-source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.1#2018fe72a7d64b34e7da99f13642a6a61d2af082"
+source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.2#ceb524ae286122155c3d58b33bfad6a58a3af267"
 dependencies = [
  "bitflags 2.13.0",
  "byteorder",
@@ -6913,7 +6913,7 @@ dependencies = [
 [[package]]
 name = "sqlx-postgres"
 version = "0.9.0"
-source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.1#2018fe72a7d64b34e7da99f13642a6a61d2af082"
+source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.2#ceb524ae286122155c3d58b33bfad6a58a3af267"
 dependencies = [
  "atoi",
  "base64 0.22.1",
@@ -6949,7 +6949,7 @@ dependencies = [
 [[package]]
 name = "sqlx-sqlite"
 version = "0.9.0"
-source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.1#2018fe72a7d64b34e7da99f13642a6a61d2af082"
+source = "git+https://github.com/lakekeeper/sqlx.git?tag=v0.9.0-lakekeeper.2#ceb524ae286122155c3d58b33bfad6a58a3af267"
 dependencies = [
  "atoi",
  "chrono",
