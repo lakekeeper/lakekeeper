@@ -14,7 +14,10 @@ use lakekeeper::{
             types::Prefix,
             v1::{DataAccess, NamespaceParameters, tables::TablesService as _},
         },
-        management::v1::warehouse::TabularDeleteProfile,
+        management::v1::{
+            ApiServer, task_queue::ScheduleTaskRequest, tasks::Service as _,
+            warehouse::TabularDeleteProfile,
+        },
     },
     server::CatalogServer,
     service::{
@@ -22,7 +25,9 @@ use lakekeeper::{
         authz::AllowAllAuthorizer,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
-            table_health_queue::{HealthQueuePayload, HealthRunReason, TableHealthTask},
+            table_health_queue::{
+                HealthQueuePayload, HealthRunReason, QUEUE_NAME, TableHealthTask,
+            },
         },
     },
 };
@@ -264,6 +269,70 @@ async fn schedule_measurement_now(setup: &Setup, table_id: TableId, name: &str) 
     .unwrap();
     transaction.commit().await.unwrap();
     *outcome.inserted().unwrap()
+}
+
+/// Schedule a measurement of the table through the manual schedule route.
+async fn schedule_manually(
+    setup: &Setup,
+    table_id: TableId,
+    payload: Option<serde_json::Value>,
+) -> lakekeeper::api::Result<Uuid> {
+    let response = ApiServer::schedule_task(
+        setup.warehouse_id,
+        &QUEUE_NAME,
+        ScheduleTaskRequest {
+            entity: WarehouseTaskEntityId::Table { table_id },
+            scheduled_for: None,
+            payload,
+        },
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await?;
+    Ok(*response.task_id)
+}
+
+/// The manual schedule route accepts only `{}` or no payload, and stores both as `{}`.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_manual_schedule_accepts_only_an_empty_payload(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_1 = create_table(&setup, "t1").await;
+    let table_2 = create_table(&setup, "t2").await;
+
+    for payload in [
+        serde_json::json!({ "reason": "manual" }),
+        serde_json::json!({ "reason": "enumeration" }),
+        serde_json::json!({ "unexpected": 42 }),
+        serde_json::json!([]),
+    ] {
+        let err = schedule_manually(&setup, table_1, Some(payload.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (400, "InvalidTaskPayload"),
+            "{payload}"
+        );
+    }
+    assert_eq!(health_tasks(&pool).await, vec![]);
+
+    let task_1 = schedule_manually(&setup, table_1, Some(serde_json::json!({})))
+        .await
+        .unwrap();
+    let task_2 = schedule_manually(&setup, table_2, None).await.unwrap();
+    let mut expected = vec![(task_1, *table_1), (task_2, *table_2)];
+    expected.sort_by_key(|(_, table_id)| *table_id);
+    let tasks = health_tasks(&pool).await;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| (task.task_id, task.entity_id, task.payload.clone()))
+            .collect::<Vec<_>>(),
+        expected
+            .into_iter()
+            .map(|(task_id, table_id)| (task_id, table_id, serde_json::json!({})))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[lakekeeper_storage_postgres::db_test]
