@@ -12,7 +12,7 @@ use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, DecisionScope, FoundOrMissing, NamedTabular,
     ObjectBatchDecisionScope, Resolved,
     batch::{batch_with_tags, load_tabular_batch, missing_warehouse},
-    merge_reloaded_namespaces, read_decision_tags,
+    read_decision_tags,
 };
 use crate::{
     WarehouseId,
@@ -166,8 +166,13 @@ where
     // their parents.
     let (warehouse, tabulars, tags) = if let Some((parents, named)) = loaded? {
         let mut batch_namespaces = parents.namespaces;
-        // The two reads ran at the same time: of two copies of a namespace, the newer counts.
-        merge_reloaded_namespaces(&mut batch_namespaces, namespaces.clone());
+        // A namespace that both reads hold counts as the tabulars brought it, for every check:
+        // the scope of each tabular holds that copy.
+        for (namespace_id, namespace) in &namespaces {
+            batch_namespaces
+                .entry(*namespace_id)
+                .or_insert_with(|| namespace.clone());
+        }
         let batch =
             batch_with_tags(state, None, parents.warehouse, batch_namespaces, named, []).await?;
         // Every check decides on the warehouse and the namespaces as the tabulars brought
