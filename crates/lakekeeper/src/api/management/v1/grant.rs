@@ -1,8 +1,5 @@
 //! The grants management API: who holds which privilege on which resource.
 //!
-//! **Preview.** This surface may change in a backward-incompatible way in a future
-//! release, as the tags API may.
-//!
 //! One shape for every resource level — `GET .../grants` lists, `POST .../grants`
 //! applies a `{writes, deletes}` diff. There is no `DELETE .../grants/{id}`: a
 //! grant's identity is its `(principal, privilege, resource)` triple, so a
