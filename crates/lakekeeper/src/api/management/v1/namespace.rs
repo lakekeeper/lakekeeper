@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ApiServer, ProtectionResponse};
 use crate::{
-    CONFIG, WarehouseId,
+    WarehouseId,
     api::{ApiContext, RequestMetadata, Result},
     server::namespace::validate_namespace_ident_creation,
     service::{
@@ -151,38 +151,6 @@ async fn authorize_namespace_move<C: CatalogStore, A: Authorizer>(
     }
 
     Ok((warehouse, namespace))
-}
-
-/// Input validation for a move destination, matching what creating a namespace at that path
-/// would require. The storage layer trusts the caller for these, as `create_namespace_impl`
-/// does.
-fn validate_move_destination(destination: &NamespaceIdent) -> Result<()> {
-    validate_namespace_ident_creation(destination)?;
-    // `validate_namespace_ident_creation` passes a zero-length ident vacuously — its depth,
-    // dot and empty-part checks all hold trivially for no elements — and `NamespaceIdent`
-    // derives `Deserialize` over a `Vec<String>`, so `[]` reaches us from the wire. Reject it
-    // here rather than letting a caller index into it.
-    let Some(first_segment) = destination.as_ref().first() else {
-        return Err(ErrorModel::bad_request(
-            "Destination namespace must not be empty.",
-            "NamespaceEmpty",
-            None,
-        )
-        .into());
-    };
-    if CONFIG
-        .reserved_namespaces
-        .contains(&first_segment.to_lowercase())
-    {
-        tracing::debug!("Denying move to reserved namespace: '{first_segment}'");
-        return Err(ErrorModel::bad_request(
-            "Namespace is reserved for internal use.",
-            "ReservedNamespace",
-            None,
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Refuse the move when the warehouse's storage layout would end up disagreeing with the
@@ -404,7 +372,7 @@ where
     ) -> Result<MoveNamespaceResponse> {
         // ------------------- VALIDATIONS -------------------
         let MoveNamespaceRequest { destination, force } = request;
-        validate_move_destination(&destination)?;
+        validate_namespace_ident_creation(&destination)?;
 
         // ------------------- AUTHZ -------------------
         // Before opening the write transaction: the authorizer may read the catalog on a

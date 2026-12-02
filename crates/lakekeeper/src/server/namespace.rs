@@ -221,19 +221,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .map(|p| validate_namespace_properties_keys(p.keys()))
             .transpose()?;
 
-        if CONFIG
-            .reserved_namespaces
-            .contains(&namespace.as_ref()[0].to_lowercase())
-        {
-            tracing::debug!("Denying reserved namespace: '{}'", &namespace.as_ref()[0]);
-            return Err(ErrorModel::bad_request(
-                "Namespace is reserved for internal use.",
-                "ReservedNamespace",
-                None,
-            )
-            .into());
-        }
-
         // ------------------- IDEMPOTENCY CHECK -------------------
         let idempotency_key = request_metadata.idempotency_key().copied();
         if let Some(ref key) = idempotency_key {
@@ -1183,8 +1170,31 @@ pub(crate) fn validate_namespace_ident(namespace: &NamespaceIdent) -> Result<()>
     Ok(())
 }
 
+/// Input validation for a namespace path that is about to be created, by create or by move.
 pub(crate) fn validate_namespace_ident_creation(namespace: &NamespaceIdent) -> Result<()> {
     validate_namespace_ident(namespace)?;
+
+    // `NamespaceIdent` deserializes from any `Vec<String>`, so `[]` arrives from the wire.
+    let Some(first_segment) = namespace.as_ref().first() else {
+        return Err(ErrorModel::bad_request(
+            "Namespace must not be empty.",
+            "NamespaceEmpty",
+            None,
+        )
+        .into());
+    };
+    if CONFIG
+        .reserved_namespaces
+        .contains(&first_segment.to_lowercase())
+    {
+        tracing::debug!("Denying reserved namespace: '{first_segment}'");
+        return Err(ErrorModel::bad_request(
+            "Namespace is reserved for internal use.",
+            "ReservedNamespace",
+            None,
+        )
+        .into());
+    }
 
     // Deny a "+" in in namespace, since some clients (spark, trino) encode space as "+" in URLs and supporting
     // space is more important. Other clients properly encode space as "%20".
@@ -1475,6 +1485,26 @@ mod tests {
             &["le\u{1f}gacy", "child"],
         ] {
             validate_namespace_ident_creation(&ident(parts)).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_namespace_creation_refuses_empty_and_reserved_namespaces() {
+        // `[]` is what the wire delivers; `NamespaceIdent::from_vec` refuses it.
+        let empty: NamespaceIdent = serde_json::from_str("[]").unwrap();
+        let err = validate_namespace_ident_creation(&empty).unwrap_err();
+        assert_eq!(err.error.code, 400);
+        assert_eq!(err.error.r#type, "NamespaceEmpty");
+
+        for parts in [
+            &["system"][..],
+            &["Examples"],
+            &["information_schema", "child"],
+        ] {
+            let err = validate_namespace_ident_creation(&NamespaceIdent::from_strs(parts).unwrap())
+                .unwrap_err();
+            assert_eq!(err.error.code, 400, "{parts:?}");
+            assert_eq!(err.error.r#type, "ReservedNamespace", "{parts:?}");
         }
     }
 
