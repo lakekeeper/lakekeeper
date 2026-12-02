@@ -2181,9 +2181,8 @@ async fn test_move_namespace_to_root_denied_without_grant_authority(pool: PgPool
 /// An empty `destination` must be a clean 400, not a panic.
 ///
 /// `NamespaceIdent` derives `Deserialize` over a `Vec<String>`, so `{"destination": []}` is
-/// accepted by serde, and `validate_namespace_ident_creation` passes it vacuously — its depth,
-/// dot and empty-part checks all hold trivially for zero elements. Anything downstream that
-/// indexes element 0 (the reserved-namespace lookup) would then panic into a 500.
+/// accepted by serde. Anything that indexes element 0, such as the reserved-namespace lookup,
+/// would panic into a 500 without the empty check.
 #[sqlx::test]
 async fn test_move_namespace_rejects_empty_destination(pool: PgPool) {
     let (ctx, warehouse_id) = move_test_ctx(pool, AllowAllAuthorizer::default()).await;
@@ -2206,6 +2205,29 @@ async fn test_move_namespace_rejects_empty_destination(pool: PgPool) {
     .unwrap_err();
 
     assert_eq!(err.error.code, 400, "expected bad request, got {err:?}");
+    assert_eq!(err.error.r#type, "NamespaceEmpty");
+}
+
+/// An empty namespace in a create request must be a clean 400, not a panic.
+#[sqlx::test]
+async fn test_create_namespace_rejects_empty_namespace(pool: PgPool) {
+    let (ctx, warehouse_id) = move_test_ctx(pool, AllowAllAuthorizer::default()).await;
+    let prefix = lakekeeper::api::iceberg::types::Prefix(warehouse_id.to_string());
+
+    let err = CatalogServer::create_namespace(
+        Some(prefix),
+        CreateNamespaceRequest {
+            namespace: serde_json::from_str::<NamespaceIdent>("[]").unwrap(),
+            properties: None,
+        },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(err.error.code, 400, "expected bad request, got {err:?}");
+    assert_eq!(err.error.r#type, "NamespaceEmpty");
 }
 
 /// Create reports the path that was stored, which for a nested namespace can differ from the
