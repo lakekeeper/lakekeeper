@@ -39,7 +39,7 @@ Owners of objects have all rights on the specific object. When principals create
 
 ### Server: Admin
 
-A `server`'s `admin` role is the most powerful role (apart from `operator`) on the server. In order to guarantee auditability, this role can list and administrate all Projects, but does not have access to data in projects. While the `admin` can assign himself the `project_admin` role for a project, this assignment is tracked by `OpenFGA` for audits. `admin`s can also manage all projects (but no entities within it), server settings and users.
+A `server`'s `admin` role is the most powerful role (apart from `operator`) on the server. In order to guarantee auditability, this role can list and administrate all Projects, but does not have access to data in projects. An `admin` can assign themselves the `project_admin` role for a project, or the `operator` role for the server. Such grants are recorded in the [audit log](./logging.md). `admin`s can also manage all projects (but no entities within it), server settings and users.
 
 ### Server: Operator
 
@@ -47,7 +47,7 @@ The `operator` has unrestricted access to all objects in Lakekeeper. It is desig
 
 ### Project: Security Admin
 
-A `security_admin` in a project can manage all security-related aspects, including grants and ownership for the project and all objects within it. The role itself gives no access to the content of objects beyond listing and browsing, but a `security_admin` can grant themselves every privilege in the project except `project_admin`, for example `select` or `data_admin`.
+A `security_admin` in a project can manage all security-related aspects, including grants and ownership for the project and all objects within it. The role itself gives no access to the content of objects beyond listing and browsing, but a `security_admin` can grant themselves every privilege in the project except `project_admin`, for example `select` or `data_admin`. They can also add themselves to any role in the project and so receive what that role holds. Such grants are recorded in the [audit log](./logging.md).
 
 ### Project: Data Admin
 
@@ -94,7 +94,7 @@ The `write` grant is inherited down the object hierarchy and implicitly includes
 
 ### Modify
 
-The `modify` grant allows a user to drop, restore, rename and protect objects, and to control their tasks. On a namespace it also allows deleting the namespace and changing its properties. On a warehouse or project it also allows deleting and renaming it and changing its settings. On a warehouse it also allows registering tables from existing metadata files, and creating generic tables on locations that already hold files, together with `create` on the namespace: both bring files that are already in storage into the catalog, for example orphaned files of a dropped table, so `create` alone is not enough. A call that skips [soft deletion](./concepts.md#skipping-soft-deletion) also needs `modify` on the warehouse. `modify` also allows switching a view between `SECURITY DEFINER` and `SECURITY INVOKER` (`change_security_mode`, see [Property Protection](./view-security.md#property-protection)); `write` does not. The `modify` grant is inherited down the object hierarchy, meaning if a user has the `modify` grant on a higher-level entity, they can also modify all child entities within it. The `modify` grant implicitly includes the `write`, `select` and `describe` grants, but not `create`. Like `write`, it gives access to the table's files in storage; see [What Lakekeeper Enforces](./concepts.md#what-lakekeeper-enforces).
+The `modify` grant allows a user to drop, restore, rename and protect objects, and to control their tasks. On a namespace it also allows deleting the namespace and changing its properties. On a warehouse or project it also allows deleting and renaming it and changing its settings. On a warehouse it also allows registering tables and views from existing metadata files, and creating generic tables on locations that already hold files, together with `create` on the namespace: both bring files that are already in storage into the catalog, for example orphaned files of a dropped table, so `create` alone is not enough. A call that skips [soft deletion](./concepts.md#skipping-soft-deletion) also needs `modify` on the warehouse. `modify` also allows switching a view between `SECURITY DEFINER` and `SECURITY INVOKER` (`change_security_mode`, see [Property Protection](./view-security.md#property-protection)); `write` does not. The `modify` grant is inherited down the object hierarchy, meaning if a user has the `modify` grant on a higher-level entity, they can also modify all child entities within it. The `modify` grant implicitly includes the `write`, `select` and `describe` grants, but not `create`. Like `write`, it gives access to the table's files in storage; see [What Lakekeeper Enforces](./concepts.md#what-lakekeeper-enforces).
 
 ### Pass Grants
 
@@ -170,7 +170,7 @@ The same rule applies when a table, view or generic table is renamed into anothe
 
 ## Best Practices
 
-We recommend separating access to data from the ability to grant privileges. To achieve this, the `security_admin` and `data_admin` roles divide the responsibilities of the initial `project_admin`, who has the authority to perform tasks in both areas.
+We recommend separating access to data from the ability to grant privileges. To achieve this, the `security_admin` and `data_admin` roles divide the responsibilities of the initial `project_admin`, who has the authority to perform tasks in both areas. This divides the work between people, and the [audit log](./logging.md) records every grant change, including those a `security_admin` makes for themselves.
 
 ### Roles with server access
 

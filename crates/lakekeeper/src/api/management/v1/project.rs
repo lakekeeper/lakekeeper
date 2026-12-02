@@ -21,7 +21,8 @@ use crate::{
             task_queue::{
                 GetTaskQueueConfigResponse, SetTaskQueueConfigRequest,
                 get_task_queue_config as get_task_queue_config_from_store,
-                require_registered_queue, set_task_queue_config as set_task_queue_config_in_store,
+                require_configurable_queue,
+                set_task_queue_config as set_task_queue_config_in_store,
             },
         },
     },
@@ -180,7 +181,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(project_id)?;
         // ------------------- AuthZ -------------------
         let event_ctx = APIEventContext::for_project_arc(
-            Arc::new(request_metadata.clone()),
+            Arc::new(request_metadata),
             context.v1_state.events.clone(),
             project_id.clone(),
             Arc::new(CatalogProjectAction::Rename),
@@ -213,7 +214,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(project_id)?;
         // ------------------- AuthZ -------------------
         let event_ctx = APIEventContext::for_project_arc(
-            Arc::new(request_metadata.clone()),
+            Arc::new(request_metadata),
             context.v1_state.events.clone(),
             project_id.clone(),
             Arc::new(CatalogProjectAction::GetMetadata),
@@ -254,8 +255,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(project_id)?;
         // ------------------- AuthZ -------------------
+        let request_metadata = Arc::new(request_metadata);
         let event_ctx = APIEventContext::for_project_arc(
-            Arc::new(request_metadata.clone()),
+            Arc::clone(&request_metadata),
             context.v1_state.events.clone(),
             project_id.clone(),
             Arc::new(CatalogProjectAction::Delete),
@@ -297,8 +299,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // ------------------- AuthZ -------------------
         let authorizer = context.v1_state.authz;
 
+        let request_metadata = Arc::new(request_metadata);
         let event_ctx = APIEventContext::for_server(
-            Arc::new(request_metadata.clone()),
+            Arc::clone(&request_metadata),
             context.v1_state.events.clone(),
             ServerActionListProjects {},
             authorizer.server_id(),
@@ -458,7 +461,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<GetTaskQueueConfigResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let queue_name =
-            require_registered_queue(&context.v1_state.registered_task_queues, queue_name).await?;
+            require_configurable_queue(&context.v1_state.registered_task_queues, queue_name)
+                .await?;
 
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;

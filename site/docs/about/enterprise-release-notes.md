@@ -490,7 +490,7 @@ Lakekeeper Plus writes the same audit log as Lakekeeper, so this section lists t
 
     ```text
     role delete          force   revokes the grants the role still holds
-    warehouse delete     force   deletes a protected warehouse and everything in it
+    warehouse delete     force   deletes a protected warehouse; it must still be empty
     generic-table drop   force   skips the warehouse's soft-deletion window
                          purge   deletes the data files
     ```
