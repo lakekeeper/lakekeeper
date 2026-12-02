@@ -173,8 +173,6 @@ paths:
         - grant
       summary: List Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists everything one principal holds across the project — "what does this
         principal have here". Exactly one of `principalUser` or `principalRole` is
         **required**; a request naming neither is refused with `MissingGrantPrincipal`
@@ -268,8 +266,6 @@ paths:
         - grant
       summary: Get Available Privileges
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the privileges that may be granted, per resource type. The vocabulary
         belongs to the configured authorizer, so it differs between deployments and a
         name this server does not know is rejected — fetch it rather than hard-coding it.
@@ -1790,8 +1786,6 @@ paths:
         - grant
       summary: List Project Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held on the project named by `x-project-id`, or the default
         project. Grants on resources inside the project are not included — use those
         resources' own endpoints, or `GET /grants` for one principal's across the whole
@@ -1865,8 +1859,6 @@ paths:
         - grant
       summary: Apply Project Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Creates the grants in `writes` and removes those in `deletes`, atomically.
         Idempotent. Success is `204` with no body: whether an entry was already in
         the requested state is not reported.
@@ -1907,8 +1899,6 @@ paths:
         - grant
       summary: Get Grantable Privileges on a project
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Every privilege this project publishes, each marked with whether the caller may
         administer it here. Not filtered: a picker needs to show the ones it
         cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -3068,8 +3058,6 @@ paths:
         - grant
       summary: List Server Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held on the server itself. Server grants belong to no project,
         so they are the one level the project-scoped listing does not report.
 
@@ -3133,8 +3121,6 @@ paths:
         - grant
       summary: Apply Server Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Creates the grants in `writes` and removes those in `deletes`, atomically.
         Idempotent. Success is `204` with no body: whether an entry was already in
         the requested state is not reported.
@@ -3170,8 +3156,6 @@ paths:
         - grant
       summary: Get Grantable Privileges on a server
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Every privilege this server publishes, each marked with whether the caller may
         administer it here. Not filtered: a picker needs to show the ones it
         cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -3611,8 +3595,6 @@ paths:
         - grant
       summary: List Tag Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held on this tag definition — who may apply it, and who may
         manage it. Distinct from the grants on the objects the tag is attached to.
 
@@ -3691,8 +3673,6 @@ paths:
         - grant
       summary: Apply Tag Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Creates the grants in `writes` and removes those in `deletes`, atomically.
         Idempotent. Success is `204` with no body: whether an entry was already in
         the requested state is not reported.
@@ -3740,8 +3720,6 @@ paths:
         - grant
       summary: Get Grantable Privileges on a tag definition
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Every privilege this tag definition publishes, each marked with whether the caller may
         administer it here. Not filtered: a picker needs to show the ones it
         cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -4603,8 +4581,6 @@ paths:
         - grant
       summary: List Generic Table Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held directly on this generic table. Grants do not inherit.
 
         Supply `principalUser` or `principalRole` to narrow to one principal. Narrowing to
@@ -4689,8 +4665,6 @@ paths:
         - grant
       summary: Apply Generic Table Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Creates the grants in `writes` and removes those in `deletes`, atomically.
         Idempotent. Success is `204` with no body: whether an entry was already in
         the requested state is not reported.
@@ -4745,8 +4719,6 @@ paths:
         - grant
       summary: Get Grantable Privileges on a generic table
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Every privilege this generic table publishes, each marked with whether the caller may
         administer it here. Not filtered: a picker needs to show the ones it
         cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -5044,8 +5016,6 @@ paths:
         - grant
       summary: List Warehouse Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held directly on this warehouse. Grants do not inherit: a
         grant held by a role belongs to that role, and a grant on an ancestor belongs
         to the ancestor. Use the action-check endpoints to ask what a principal may
@@ -5126,8 +5096,6 @@ paths:
         - grant
       summary: Apply Warehouse Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Creates the grants in `writes` and removes those in `deletes`, atomically.
         Idempotent: granting twice creates one grant, revoking a grant that is not
         held is not an error. Which privileges are legal differs between authorizers.
@@ -5179,8 +5147,6 @@ paths:
         - grant
       summary: Get Grantable Privileges on a warehouse
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Every privilege this warehouse publishes, each marked with whether the caller may
         administer it here. Not filtered: a picker needs to show the ones it
         cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -5243,8 +5209,6 @@ paths:
         - grant
       summary: List Warehouse Subtree Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held on this warehouse, on every namespace in it, and on every
         table, view and generic table in those. A subtree contains its root, so the
         warehouse's own grants are part of the answer; pass `includeRootLevel=false` to
@@ -5382,8 +5346,6 @@ paths:
         - grant
       summary: Revoke Warehouse Subtree Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Removes the matching grants held anywhere under this warehouse, up to `limit` per
         call, with the same loop and the same guarantees as the namespace-rooted revoke.
 
@@ -5537,8 +5499,6 @@ paths:
         - grant
       summary: List Namespace Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held directly on this namespace. Grants do not inherit, in
         either direction: a child namespace's grants are its own.
 
@@ -5624,8 +5584,6 @@ paths:
         - grant
       summary: Apply Namespace Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Creates the grants in `writes` and removes those in `deletes`, atomically.
         Idempotent. Success is `204` with no body: whether an entry was already in
         the requested state is not reported.
@@ -5680,8 +5638,6 @@ paths:
         - grant
       summary: Get Grantable Privileges on a namespace
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Every privilege this namespace publishes, each marked with whether the caller may
         administer it here. Not filtered: a picker needs to show the ones it
         cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -5750,8 +5706,6 @@ paths:
         - grant
       summary: List Namespace Subtree Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held on this namespace, on every namespace beneath it, and on
         every table, view and generic table inside those — the whole subtree in one
         paginated answer, instead of one request per resource. A subtree contains its
@@ -5919,8 +5873,6 @@ paths:
         - grant
       summary: Revoke Namespace Subtree Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Removes the matching grants held anywhere under this namespace, up to `limit` per
         call. A subtree contains its root, so this namespace's own grants go too; pass
         `include-root-level: false` to keep them and clear only what lies beneath. Send
@@ -6910,8 +6862,6 @@ paths:
         - grant
       summary: List Table Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held directly on this table. Grants do not inherit — a grant on
         the containing namespace or warehouse belongs to that resource, not to the table.
         A table in the recycle bin still reports its grants, because an undrop restores
@@ -6999,8 +6949,6 @@ paths:
         - grant
       summary: Apply Table Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Creates the grants in `writes` and removes those in `deletes`, atomically.
         Idempotent. Success is `204` with no body: whether an entry was already in
         the requested state is not reported.
@@ -7055,8 +7003,6 @@ paths:
         - grant
       summary: Get Grantable Privileges on a table
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Every privilege this table publishes, each marked with whether the caller may
         administer it here. Not filtered: a picker needs to show the ones it
         cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -7772,8 +7718,6 @@ paths:
         - grant
       summary: List View Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Lists the grants held directly on this view. Grants do not inherit.
 
         Supply `principalUser` or `principalRole` to narrow to one principal. Narrowing to
@@ -7858,8 +7802,6 @@ paths:
         - grant
       summary: Apply View Grants
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Creates the grants in `writes` and removes those in `deletes`, atomically.
         Idempotent. Success is `204` with no body: whether an entry was already in
         the requested state is not reported.
@@ -7914,8 +7856,6 @@ paths:
         - grant
       summary: Get Grantable Privileges on a view
       description: |-
-        This API may change in a backward-incompatible way in a future release.
-
         Every privilege this view publishes, each marked with whether the caller may
         administer it here. Not filtered: a picker needs to show the ones it
         cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on

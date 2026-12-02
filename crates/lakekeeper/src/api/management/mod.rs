@@ -910,8 +910,6 @@ pub mod v1 {
 
     /// Get Available Privileges
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Lists the privileges that may be granted, per resource type. The vocabulary
     /// belongs to the configured authorizer, so it differs between deployments and a
     /// name this server does not know is rejected — fetch it rather than hard-coding it.
@@ -932,8 +930,6 @@ pub mod v1 {
     }
 
     /// List Warehouse Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Lists the grants held directly on this warehouse. Grants do not inherit: a
     /// grant held by a role belongs to that role, and a grant on an ancestor belongs
@@ -972,8 +968,6 @@ pub mod v1 {
 
     /// Apply Warehouse Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Creates the grants in `writes` and removes those in `deletes`, atomically.
     /// Idempotent: granting twice creates one grant, revoking a grant that is not
     /// held is not an error. Which privileges are legal differs between authorizers.
@@ -1005,8 +999,6 @@ pub mod v1 {
     }
 
     /// List Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Lists everything one principal holds across the project — "what does this
     /// principal have here". Exactly one of `principalUser` or `principalRole` is
@@ -1051,8 +1043,6 @@ pub mod v1 {
 
     /// List Namespace Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Lists the grants held directly on this namespace. Grants do not inherit, in
     /// either direction: a child namespace's grants are its own.
     ///
@@ -1089,8 +1079,6 @@ pub mod v1 {
 
     /// Apply Namespace Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Creates the grants in `writes` and removes those in `deletes`, atomically.
     /// Idempotent. Success is `204` with no body: whether an entry was already in
     /// the requested state is not reported.
@@ -1124,8 +1112,6 @@ pub mod v1 {
     }
 
     /// List Namespace Subtree Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Lists the grants held on this namespace, on every namespace beneath it, and on
     /// every table, view and generic table inside those — the whole subtree in one
@@ -1190,8 +1176,6 @@ pub mod v1 {
 
     /// Revoke Namespace Subtree Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Removes the matching grants held anywhere under this namespace, up to `limit` per
     /// call. A subtree contains its root, so this namespace's own grants go too; pass
     /// `include-root-level: false` to keep them and clear only what lies beneath. Send
@@ -1250,8 +1234,6 @@ pub mod v1 {
 
     /// List Warehouse Subtree Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Lists the grants held on this warehouse, on every namespace in it, and on every
     /// table, view and generic table in those. A subtree contains its root, so the
     /// warehouse's own grants are part of the answer; pass `includeRootLevel=false` to
@@ -1290,8 +1272,6 @@ pub mod v1 {
     }
 
     /// Revoke Warehouse Subtree Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Removes the matching grants held anywhere under this warehouse, up to `limit` per
     /// call, with the same loop and the same guarantees as the namespace-rooted revoke.
@@ -1337,8 +1317,6 @@ pub mod v1 {
 
     /// List Tag Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Lists the grants held on this tag definition — who may apply it, and who may
     /// manage it. Distinct from the grants on the objects the tag is attached to.
     ///
@@ -1374,8 +1352,6 @@ pub mod v1 {
 
     /// Apply Tag Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Creates the grants in `writes` and removes those in `deletes`, atomically.
     /// Idempotent. Success is `204` with no body: whether an entry was already in
     /// the requested state is not reported.
@@ -1404,8 +1380,6 @@ pub mod v1 {
 
     /// List Server Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Lists the grants held on the server itself. Server grants belong to no project,
     /// so they are the one level the project-scoped listing does not report.
     ///
@@ -1432,8 +1406,6 @@ pub mod v1 {
     }
 
     /// Apply Server Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Creates the grants in `writes` and removes those in `deletes`, atomically.
     /// Idempotent. Success is `204` with no body: whether an entry was already in
@@ -1465,8 +1437,6 @@ pub mod v1 {
 
     /// List Project Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Lists the grants held on the project named by `x-project-id`, or the default
     /// project. Grants on resources inside the project are not included — use those
     /// resources' own endpoints, or `GET /grants` for one principal's across the whole
@@ -1496,8 +1466,6 @@ pub mod v1 {
 
     /// Apply Project Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Creates the grants in `writes` and removes those in `deletes`, atomically.
     /// Idempotent. Success is `204` with no body: whether an entry was already in
     /// the requested state is not reported.
@@ -1524,8 +1492,6 @@ pub mod v1 {
     }
 
     /// List Table Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Lists the grants held directly on this table. Grants do not inherit — a grant on
     /// the containing namespace or warehouse belongs to that resource, not to the table.
@@ -1565,8 +1531,6 @@ pub mod v1 {
 
     /// Apply Table Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Creates the grants in `writes` and removes those in `deletes`, atomically.
     /// Idempotent. Success is `204` with no body: whether an entry was already in
     /// the requested state is not reported.
@@ -1600,8 +1564,6 @@ pub mod v1 {
     }
 
     /// List View Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Lists the grants held directly on this view. Grants do not inherit.
     ///
@@ -1638,8 +1600,6 @@ pub mod v1 {
 
     /// Apply View Grants
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Creates the grants in `writes` and removes those in `deletes`, atomically.
     /// Idempotent. Success is `204` with no body: whether an entry was already in
     /// the requested state is not reported.
@@ -1673,8 +1633,6 @@ pub mod v1 {
     }
 
     /// List Generic Table Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Lists the grants held directly on this generic table. Grants do not inherit.
     ///
@@ -1710,8 +1668,6 @@ pub mod v1 {
     }
 
     /// Apply Generic Table Grants
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Creates the grants in `writes` and removes those in `deletes`, atomically.
     /// Idempotent. Success is `204` with no body: whether an entry was already in
@@ -3636,8 +3592,6 @@ pub mod v1 {
 
     /// Get Grantable Privileges on a server
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Every privilege this server publishes, each marked with whether the caller may
     /// administer it here. Not filtered: a picker needs to show the ones it
     /// cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -3663,8 +3617,6 @@ pub mod v1 {
 
     /// Get Grantable Privileges on a project
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Every privilege this project publishes, each marked with whether the caller may
     /// administer it here. Not filtered: a picker needs to show the ones it
     /// cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -3689,8 +3641,6 @@ pub mod v1 {
     }
 
     /// Get Grantable Privileges on a warehouse
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Every privilege this warehouse publishes, each marked with whether the caller may
     /// administer it here. Not filtered: a picker needs to show the ones it
@@ -3723,8 +3673,6 @@ pub mod v1 {
     }
 
     /// Get Grantable Privileges on a namespace
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Every privilege this namespace publishes, each marked with whether the caller may
     /// administer it here. Not filtered: a picker needs to show the ones it
@@ -3759,8 +3707,6 @@ pub mod v1 {
 
     /// Get Grantable Privileges on a table
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Every privilege this table publishes, each marked with whether the caller may
     /// administer it here. Not filtered: a picker needs to show the ones it
     /// cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -3794,8 +3740,6 @@ pub mod v1 {
 
     /// Get Grantable Privileges on a view
     ///
-    /// This API may change in a backward-incompatible way in a future release.
-    ///
     /// Every privilege this view publishes, each marked with whether the caller may
     /// administer it here. Not filtered: a picker needs to show the ones it
     /// cannot offer, not omit them. Pass `principalUser` or `principalRole` to ask on
@@ -3828,8 +3772,6 @@ pub mod v1 {
     }
 
     /// Get Grantable Privileges on a generic table
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Every privilege this generic table publishes, each marked with whether the caller may
     /// administer it here. Not filtered: a picker needs to show the ones it
@@ -3867,8 +3809,6 @@ pub mod v1 {
     }
 
     /// Get Grantable Privileges on a tag definition
-    ///
-    /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Every privilege this tag definition publishes, each marked with whether the caller may
     /// administer it here. Not filtered: a picker needs to show the ones it
