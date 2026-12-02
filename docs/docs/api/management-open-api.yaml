@@ -171,7 +171,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Grants [Preview]
+      summary: List Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -266,7 +266,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Available Privileges [Preview]
+      summary: Get Available Privileges
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -1788,7 +1788,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Project Grants [Preview]
+      summary: List Project Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -1863,7 +1863,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Apply Project Grants [Preview]
+      summary: Apply Project Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -1905,7 +1905,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Grantable Privileges on a project [Preview]
+      summary: Get Grantable Privileges on a project
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -3066,7 +3066,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Server Grants [Preview]
+      summary: List Server Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -3131,7 +3131,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Apply Server Grants [Preview]
+      summary: Apply Server Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -3168,7 +3168,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Grantable Privileges on a server [Preview]
+      summary: Get Grantable Privileges on a server
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -3609,7 +3609,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Tag Grants [Preview]
+      summary: List Tag Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -3689,7 +3689,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Apply Tag Grants [Preview]
+      summary: Apply Tag Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -3738,7 +3738,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Grantable Privileges on a tag definition [Preview]
+      summary: Get Grantable Privileges on a tag definition
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -4601,7 +4601,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Generic Table Grants [Preview]
+      summary: List Generic Table Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -4687,7 +4687,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Apply Generic Table Grants [Preview]
+      summary: Apply Generic Table Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -4743,7 +4743,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Grantable Privileges on a generic table [Preview]
+      summary: Get Grantable Privileges on a generic table
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5042,7 +5042,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Warehouse Grants [Preview]
+      summary: List Warehouse Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5124,7 +5124,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Apply Warehouse Grants [Preview]
+      summary: Apply Warehouse Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5177,7 +5177,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Grantable Privileges on a warehouse [Preview]
+      summary: Get Grantable Privileges on a warehouse
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5241,7 +5241,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Warehouse Subtree Grants [Preview]
+      summary: List Warehouse Subtree Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5380,7 +5380,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Revoke Warehouse Subtree Grants [Preview]
+      summary: Revoke Warehouse Subtree Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5535,7 +5535,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Namespace Grants [Preview]
+      summary: List Namespace Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5622,7 +5622,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Apply Namespace Grants [Preview]
+      summary: Apply Namespace Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5678,7 +5678,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Grantable Privileges on a namespace [Preview]
+      summary: Get Grantable Privileges on a namespace
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5748,7 +5748,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Namespace Subtree Grants [Preview]
+      summary: List Namespace Subtree Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -5917,7 +5917,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Revoke Namespace Subtree Grants [Preview]
+      summary: Revoke Namespace Subtree Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -6908,7 +6908,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List Table Grants [Preview]
+      summary: List Table Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -6997,7 +6997,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Apply Table Grants [Preview]
+      summary: Apply Table Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -7053,7 +7053,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Grantable Privileges on a table [Preview]
+      summary: Get Grantable Privileges on a table
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -7770,7 +7770,7 @@ paths:
     get:
       tags:
         - grant
-      summary: List View Grants [Preview]
+      summary: List View Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -7856,7 +7856,7 @@ paths:
     post:
       tags:
         - grant
-      summary: Apply View Grants [Preview]
+      summary: Apply View Grants
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -7912,7 +7912,7 @@ paths:
     get:
       tags:
         - grant
-      summary: Get Grantable Privileges on a view [Preview]
+      summary: Get Grantable Privileges on a view
       description: |-
         This API may change in a backward-incompatible way in a future release.
 
@@ -18521,8 +18521,8 @@ tags:
   - name: role
     description: Manage Roles
   - name: tag
-    description: '**[Preview]** Manage governance tags. This API is in preview and may change in a backward-incompatible way in a future release.'
+    description: Manage governance tags.
   - name: grant
-    description: '**[Preview]** Manage grants: which principal holds which privilege on which resource. This API is in preview and may change in a backward-incompatible way in a future release.'
+    description: 'Manage grants: which principal holds which privilege on which resource.'
   - name: permissions-openfga
     description: Authorization and permissions management using OpenFGA

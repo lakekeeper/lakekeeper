@@ -908,7 +908,7 @@ pub mod v1 {
             .map(|()| (StatusCode::NO_CONTENT, ()))
     }
 
-    /// Get Available Privileges [Preview]
+    /// Get Available Privileges
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -931,7 +931,7 @@ pub mod v1 {
         ApiServer::<C, A, S>::get_grantable_privileges(api_context, metadata).await
     }
 
-    /// List Warehouse Grants [Preview]
+    /// List Warehouse Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -970,7 +970,7 @@ pub mod v1 {
         .await
     }
 
-    /// Apply Warehouse Grants [Preview]
+    /// Apply Warehouse Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1004,7 +1004,7 @@ pub mod v1 {
             .map(|()| StatusCode::NO_CONTENT)
     }
 
-    /// List Grants [Preview]
+    /// List Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1049,7 +1049,7 @@ pub mod v1 {
         ApiServer::<C, A, S>::list_grants(api_context, metadata, query, pagination).await
     }
 
-    /// List Namespace Grants [Preview]
+    /// List Namespace Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1087,7 +1087,7 @@ pub mod v1 {
         .await
     }
 
-    /// Apply Namespace Grants [Preview]
+    /// Apply Namespace Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1123,7 +1123,7 @@ pub mod v1 {
         .map(|()| StatusCode::NO_CONTENT)
     }
 
-    /// List Namespace Subtree Grants [Preview]
+    /// List Namespace Subtree Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1188,7 +1188,7 @@ pub mod v1 {
         .await
     }
 
-    /// Revoke Namespace Subtree Grants [Preview]
+    /// Revoke Namespace Subtree Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1248,7 +1248,7 @@ pub mod v1 {
         .await
     }
 
-    /// List Warehouse Subtree Grants [Preview]
+    /// List Warehouse Subtree Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1289,7 +1289,7 @@ pub mod v1 {
         .await
     }
 
-    /// Revoke Warehouse Subtree Grants [Preview]
+    /// Revoke Warehouse Subtree Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1335,7 +1335,7 @@ pub mod v1 {
         .await
     }
 
-    /// List Tag Grants [Preview]
+    /// List Tag Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1372,7 +1372,7 @@ pub mod v1 {
         .await
     }
 
-    /// Apply Tag Grants [Preview]
+    /// Apply Tag Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1402,7 +1402,7 @@ pub mod v1 {
             .map(|()| StatusCode::NO_CONTENT)
     }
 
-    /// List Server Grants [Preview]
+    /// List Server Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1431,7 +1431,7 @@ pub mod v1 {
         ApiServer::<C, A, S>::list_server_grants(api_context, metadata, query, pagination).await
     }
 
-    /// Apply Server Grants [Preview]
+    /// Apply Server Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1463,7 +1463,7 @@ pub mod v1 {
             .map(|()| StatusCode::NO_CONTENT)
     }
 
-    /// List Project Grants [Preview]
+    /// List Project Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1494,7 +1494,7 @@ pub mod v1 {
         ApiServer::<C, A, S>::list_project_grants(api_context, metadata, query, pagination).await
     }
 
-    /// Apply Project Grants [Preview]
+    /// Apply Project Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1523,7 +1523,7 @@ pub mod v1 {
             .map(|()| StatusCode::NO_CONTENT)
     }
 
-    /// List Table Grants [Preview]
+    /// List Table Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1563,7 +1563,7 @@ pub mod v1 {
         .await
     }
 
-    /// Apply Table Grants [Preview]
+    /// Apply Table Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1599,7 +1599,7 @@ pub mod v1 {
         .map(|()| StatusCode::NO_CONTENT)
     }
 
-    /// List View Grants [Preview]
+    /// List View Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1636,7 +1636,7 @@ pub mod v1 {
         .await
     }
 
-    /// Apply View Grants [Preview]
+    /// Apply View Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1672,7 +1672,7 @@ pub mod v1 {
         .map(|()| StatusCode::NO_CONTENT)
     }
 
-    /// List Generic Table Grants [Preview]
+    /// List Generic Table Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -1709,7 +1709,7 @@ pub mod v1 {
         .await
     }
 
-    /// Apply Generic Table Grants [Preview]
+    /// Apply Generic Table Grants
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -3634,7 +3634,7 @@ pub mod v1 {
         ))
     }
 
-    /// Get Grantable Privileges on a server [Preview]
+    /// Get Grantable Privileges on a server
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -3661,7 +3661,7 @@ pub mod v1 {
         ApiServer::<C, A, S>::get_server_grantable_privileges(api_context, metadata, query).await
     }
 
-    /// Get Grantable Privileges on a project [Preview]
+    /// Get Grantable Privileges on a project
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -3688,7 +3688,7 @@ pub mod v1 {
         ApiServer::<C, A, S>::get_project_grantable_privileges(api_context, metadata, query).await
     }
 
-    /// Get Grantable Privileges on a warehouse [Preview]
+    /// Get Grantable Privileges on a warehouse
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -3722,7 +3722,7 @@ pub mod v1 {
         .await
     }
 
-    /// Get Grantable Privileges on a namespace [Preview]
+    /// Get Grantable Privileges on a namespace
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -3757,7 +3757,7 @@ pub mod v1 {
         .await
     }
 
-    /// Get Grantable Privileges on a table [Preview]
+    /// Get Grantable Privileges on a table
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -3792,7 +3792,7 @@ pub mod v1 {
         .await
     }
 
-    /// Get Grantable Privileges on a view [Preview]
+    /// Get Grantable Privileges on a view
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -3827,7 +3827,7 @@ pub mod v1 {
         .await
     }
 
-    /// Get Grantable Privileges on a generic table [Preview]
+    /// Get Grantable Privileges on a generic table
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
@@ -3866,7 +3866,7 @@ pub mod v1 {
         .await
     }
 
-    /// Get Grantable Privileges on a tag definition [Preview]
+    /// Get Grantable Privileges on a tag definition
     ///
     /// This API may change in a backward-incompatible way in a future release.
     ///
