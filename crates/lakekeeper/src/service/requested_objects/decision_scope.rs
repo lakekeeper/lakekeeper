@@ -5,11 +5,16 @@
 //! decision method takes the scope out of an
 //! [`AwaitingAuthorization`](super::AwaitingAuthorization) and hands it back once the caller
 //! may act on it. Tests outside `service` build scopes with the constructors of the
-//! `test-utils` feature.
+//! `test-utils` feature: `new_for_tests` reads the tags of the scope's objects as a resolve
+//! does, with no tag on any of them, and `with_tags_for_tests` puts tags on them.
 
 use std::collections::HashMap;
 
 use super::{ArcTagsOfRequestedObjects, ObjectBatchDecisionScope};
+#[cfg(feature = "test-utils")]
+use super::{TagsOfRequestedObjects, namespace_tag_targets, tabular_tag_targets};
+#[cfg(feature = "test-utils")]
+use crate::service::{BasicTabularInfo, TagTarget, TagWithName};
 use crate::{
     WarehouseId,
     service::{
@@ -47,11 +52,23 @@ impl WarehouseDecisionScope {
         Self { tags, ..self }
     }
 
-    /// A scope for `warehouse`, for tests outside `service`.
+    /// A scope for `warehouse`, with no tag on it, for tests outside `service`.
     #[cfg(feature = "test-utils")]
     #[must_use]
     pub fn new_for_tests(warehouse: ArcResolvedWarehouse) -> Self {
-        Self::new(warehouse)
+        let targets = [TagTarget::Warehouse(warehouse.warehouse_id)];
+        Self::new(warehouse).with_tags(TagsOfRequestedObjects::untagged_for_tests(targets))
+    }
+
+    /// The same scope, with the tags `rows` on the warehouse, for tests outside `service`.
+    ///
+    /// # Panics
+    /// If a row is on another object than the warehouse.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn with_tags_for_tests(self, rows: impl IntoIterator<Item = TagWithName>) -> Self {
+        let tags = self.tags.with_rows_for_tests(rows);
+        self.with_tags(tags)
     }
 
     #[must_use]
@@ -105,12 +122,31 @@ impl NamespaceDecisionScope {
         Self { tags, ..self }
     }
 
-    /// A scope for `namespace` in `warehouse`, named by its id, for tests outside `service`.
+    /// A scope for `namespace` in `warehouse`, named by its id, with no tag on the warehouse,
+    /// the namespace or its parents, for tests outside `service`.
     #[cfg(feature = "test-utils")]
     #[must_use]
     pub fn new_for_tests(warehouse: ArcResolvedWarehouse, namespace: NamespaceHierarchy) -> Self {
         let requested = NamespaceIdentOrId::Id(namespace.namespace_id());
+        let targets = namespace_tag_targets(
+            warehouse.warehouse_id,
+            &namespace.namespace,
+            &namespace.parents_by_id(),
+        );
         Self::new(warehouse, namespace, requested)
+            .with_tags(TagsOfRequestedObjects::untagged_for_tests(targets))
+    }
+
+    /// The same scope, with the tags `rows` on the warehouse, the namespace or its parents,
+    /// for tests outside `service`.
+    ///
+    /// # Panics
+    /// If a row is on another object than those.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn with_tags_for_tests(self, rows: impl IntoIterator<Item = TagWithName>) -> Self {
+        let tags = self.tags.with_rows_for_tests(rows);
+        self.with_tags(tags)
     }
 
     #[must_use]
@@ -212,19 +248,6 @@ impl<T, I> TabularDecisionScope<T, I> {
         Self { tags, ..self }
     }
 
-    /// A scope for `tabular` in `namespace` and `warehouse`, named as `requested`, for tests
-    /// outside `service`.
-    #[cfg(feature = "test-utils")]
-    #[must_use]
-    pub fn new_for_tests(
-        warehouse: ArcResolvedWarehouse,
-        namespace: NamespaceHierarchy,
-        tabular: T,
-        requested: I,
-    ) -> Self {
-        Self::new(warehouse, namespace, tabular, requested)
-    }
-
     #[must_use]
     pub fn warehouse(&self) -> &ArcResolvedWarehouse {
         &self.warehouse
@@ -268,6 +291,40 @@ impl<T, I> TabularDecisionScope<T, I> {
     #[must_use]
     pub fn into_parts(self) -> (ArcResolvedWarehouse, NamespaceHierarchy, T) {
         (self.warehouse, self.namespace, self.tabular)
+    }
+}
+
+#[cfg(feature = "test-utils")]
+impl<T: BasicTabularInfo, I> TabularDecisionScope<T, I> {
+    /// A scope for `tabular` in `namespace` and `warehouse`, named as `requested`, with no
+    /// tag on the warehouse, the namespace, its parents or the tabular, for tests outside
+    /// `service`.
+    #[must_use]
+    pub fn new_for_tests(
+        warehouse: ArcResolvedWarehouse,
+        namespace: NamespaceHierarchy,
+        tabular: T,
+        requested: I,
+    ) -> Self {
+        let targets = tabular_tag_targets(
+            tabular.warehouse_id(),
+            &namespace.namespace,
+            &namespace.parents_by_id(),
+            tabular.tabular_id(),
+        );
+        Self::new(warehouse, namespace, tabular, requested)
+            .with_tags(TagsOfRequestedObjects::untagged_for_tests(targets))
+    }
+
+    /// The same scope, with the tags `rows` on the warehouse, the namespace, its parents or
+    /// the tabular, for tests outside `service`.
+    ///
+    /// # Panics
+    /// If a row is on another object than those.
+    #[must_use]
+    pub fn with_tags_for_tests(self, rows: impl IntoIterator<Item = TagWithName>) -> Self {
+        let tags = self.tags.with_rows_for_tests(rows);
+        self.with_tags(tags)
     }
 }
 

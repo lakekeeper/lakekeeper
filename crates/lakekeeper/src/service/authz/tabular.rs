@@ -459,6 +459,29 @@ where
     A: Authorizer,
     I: Sync,
 {
+    let decisions =
+        decide_actions_on_scope::<K, A, I, R>(authorizer, metadata, scope, principal, actions)
+            .await?;
+    Ok(decisions
+        .into_iter()
+        .map(|decision| decision.allowed)
+        .collect())
+}
+
+/// The decision on each of `actions` on the tabular of `scope`, for `principal`, in order,
+/// with the factors that determined it: one call of the authorizer.
+pub(super) async fn decide_actions_on_scope<K, A, I, R>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    scope: &TabularDecisionScope<I, R>,
+    principal: &ActingPrincipal,
+    actions: &[K::Action],
+) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>
+where
+    K: TabularKind<A, I>,
+    A: Authorizer,
+    I: Sync,
+{
     let namespace = &scope.namespace().namespace;
     let checks = actions
         .iter()
@@ -471,7 +494,7 @@ where
             )
         })
         .collect();
-    let decisions = are_allowed_tabular_actions::<K, A, I>(
+    are_allowed_tabular_actions::<K, A, I>(
         authorizer,
         metadata,
         scope.warehouse(),
@@ -479,11 +502,7 @@ where
         checks,
         scope.tags(),
     )
-    .await?;
-    Ok(decisions
-        .into_iter()
-        .map(|decision| decision.allowed)
-        .collect())
+    .await
 }
 
 /// [`are_allowed_actions_on_scope`] for `for_user`, or for the caller if `None`, with one

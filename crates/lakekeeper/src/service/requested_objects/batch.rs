@@ -10,6 +10,10 @@ use super::{
     Resolved, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope, found_or_missing,
     load_warehouse, read_decision_tags, refresh_parents_to_versions_of,
 };
+#[cfg(feature = "test-utils")]
+use super::{TagsOfRequestedObjects, namespace_tag_targets};
+#[cfg(feature = "test-utils")]
+use crate::service::TagWithName;
 use crate::{
     WarehouseId,
     service::{
@@ -145,6 +149,48 @@ impl ObjectBatchDecisionScope {
             named_tabulars,
             tags: ArcTagsOfRequestedObjects::default(),
         }
+    }
+
+    /// A batch that names no tabulars, as the batch of a page of a listing, for tests outside
+    /// `service`: for decisions on `namespaces`, which include their parents, and on the
+    /// tabulars `listed` in them. No tag is on the warehouse, on a namespace or on a tabular.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn new_for_tests(
+        warehouse: ArcResolvedWarehouse,
+        namespaces: impl IntoIterator<Item = NamespaceWithParent>,
+        listed: impl IntoIterator<Item = TabularId>,
+    ) -> Self {
+        let warehouse_id = warehouse.warehouse_id;
+        let namespaces: HashMap<NamespaceId, NamespaceWithParent> = namespaces
+            .into_iter()
+            .map(|namespace| (namespace.namespace_id(), namespace))
+            .collect();
+        let of_namespaces = namespaces
+            .values()
+            .flat_map(|namespace| namespace_tag_targets(warehouse_id, namespace, &namespaces));
+        let of_tabulars = listed.into_iter().map(|tabular_id| TagTarget::Tabular {
+            warehouse_id,
+            tabular_id,
+        });
+        let targets: Vec<TagTarget> = std::iter::once(TagTarget::Warehouse(warehouse_id))
+            .chain(of_namespaces)
+            .chain(of_tabulars)
+            .collect();
+        Self::new(warehouse, namespaces, Vec::new())
+            .with_tags(TagsOfRequestedObjects::untagged_for_tests(targets))
+    }
+
+    /// The same batch, with the tags `rows` on its warehouse, its namespaces or its listed
+    /// tabulars, for tests outside `service`.
+    ///
+    /// # Panics
+    /// If a row is on another object than those.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn with_tags_for_tests(self, rows: impl IntoIterator<Item = TagWithName>) -> Self {
+        let tags = self.tags.with_rows_for_tests(rows);
+        self.with_tags(tags)
     }
 
     /// The namespace `namespace_id` of the batch, unless it is still older than a tabular in

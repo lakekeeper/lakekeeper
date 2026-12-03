@@ -3,6 +3,8 @@ use std::{collections::HashMap, sync::Arc};
 use iceberg_ext::catalog::rest::ErrorModel;
 use lakekeeper_io::s3::S3Location;
 
+#[cfg(feature = "test-utils")]
+use crate::service::authz::tabular::decide_actions_on_scope;
 use crate::{
     WarehouseId,
     api::RequestMetadata,
@@ -437,6 +439,28 @@ pub trait AuthZTableOps: Authorizer {
             self, metadata, table, for_user, actions,
         )
         .await
+    }
+
+    /// Decides each of `actions` on the table for `principal`, in order, with the factors
+    /// that determined each decision. For tests outside `service`: a request decides for a
+    /// principal other than the caller only as part of a load or of a check for another
+    /// user.
+    #[cfg(feature = "test-utils")]
+    async fn are_allowed_table_actions_for_tests<
+        A: Into<Self::TableAction> + Clone + Send + Sync,
+    >(
+        &self,
+        metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
+        table: &TableDecisionScope,
+        actions: &[A],
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
+        let actions: Vec<Self::TableAction> = actions.iter().cloned().map(Into::into).collect();
+        decide_actions_on_scope::<TableKind, Self, TableInfo, _>(
+            self, metadata, table, principal, &actions,
+        )
+        .await
+        .map(MustUse::from)
     }
 
     /// Requires, for each tabular `batch` names, that the caller can see it and may perform

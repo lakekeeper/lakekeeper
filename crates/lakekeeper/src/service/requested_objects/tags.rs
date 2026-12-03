@@ -179,6 +179,42 @@ impl TagsOfRequestedObjects {
     }
 }
 
+#[cfg(feature = "test-utils")]
+impl TagsOfRequestedObjects {
+    /// The tags of `targets`, read with no tag on any of them, for a scope that a test builds.
+    pub(super) fn untagged_for_tests(
+        targets: impl IntoIterator<Item = TagTarget>,
+    ) -> ArcTagsOfRequestedObjects {
+        let reads: Vec<TagsToRead> = targets.into_iter().map(TagsToRead::Target).collect();
+        Arc::new(Self::from_rows(&reads, []))
+    }
+
+    /// The tags of the same objects, read with `rows` on them, for a scope that a test builds.
+    ///
+    /// # Panics
+    /// If a row is on an object that these tags do not hold.
+    pub(super) fn with_rows_for_tests(
+        &self,
+        rows: impl IntoIterator<Item = TagWithName>,
+    ) -> ArcTagsOfRequestedObjects {
+        let rows: Vec<TagWithName> = rows.into_iter().collect();
+        for row in &rows {
+            let target = row.tag.target;
+            assert!(
+                self.objects.contains_key(&target),
+                "The scope holds no object {target:?} that a test could tag"
+            );
+        }
+        let reads: Vec<TagsToRead> = self
+            .objects
+            .keys()
+            .copied()
+            .map(TagsToRead::Target)
+            .collect();
+        Arc::new(Self::from_rows(&reads, rows))
+    }
+}
+
 /// The tabular of a column, as [`TagTarget::Tabular`]; `None` for any other target.
 fn tabular_of_column(target: TagTarget) -> Option<TagTarget> {
     match target {

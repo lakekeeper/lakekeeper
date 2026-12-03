@@ -4997,12 +4997,30 @@ pub mod tests {
                 .collect()
         }
 
-        /// `allowed`, with every check that `denied` names refused.
+        /// The factor of a decision that the tag of [`Self::deny_when_tag`] refused.
+        #[must_use]
+        pub fn tag_denial_factor() -> DeterminingFactor {
+            DeterminingFactor::Policy {
+                policy_id: "deny-when-tag".to_string(),
+                name: None,
+                effect: PolicyEffect::Forbid,
+                source: None,
+            }
+        }
+
+        /// `allowed`, with every check that `denied` names refused by
+        /// [`Self::tag_denial_factor`].
         fn unless_denied(allowed: Vec<bool>, denied: Vec<bool>) -> Vec<AuthorizationDecision> {
             allowed
                 .into_iter()
                 .zip(denied)
-                .map(|(allowed, denied)| AuthorizationDecision::from(allowed && !denied))
+                .map(|(allowed, denied)| {
+                    if denied {
+                        AuthorizationDecision::new(false, vec![Self::tag_denial_factor()])
+                    } else {
+                        AuthorizationDecision::from(allowed)
+                    }
+                })
                 .collect()
         }
 

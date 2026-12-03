@@ -1,5 +1,7 @@
 use iceberg_ext::catalog::rest::ErrorModel;
 
+#[cfg(feature = "test-utils")]
+use crate::service::authz::{ActingPrincipal, tabular::decide_actions_on_scope};
 use crate::{
     WarehouseId,
     api::RequestMetadata,
@@ -334,6 +336,33 @@ pub trait AuthZGenericTableOps: Authorizer {
             actions,
         )
         .await
+    }
+
+    /// Decides each of `actions` on the generic table for `principal`, in order, with the factors
+    /// that determined each decision. For tests outside `service`: a request decides for a
+    /// principal other than the caller only as part of a load or of a check for another
+    /// user.
+    #[cfg(feature = "test-utils")]
+    async fn are_allowed_generic_table_actions_for_tests<
+        A: Into<Self::GenericTableAction> + Clone + Send + Sync,
+    >(
+        &self,
+        metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
+        generic_table: &GenericTableDecisionScope,
+        actions: &[A],
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
+        let actions: Vec<Self::GenericTableAction> =
+            actions.iter().cloned().map(Into::into).collect();
+        decide_actions_on_scope::<GenericTableKind, Self, GenericTabularInfo, _>(
+            self,
+            metadata,
+            generic_table,
+            principal,
+            &actions,
+        )
+        .await
+        .map(MustUse::from)
     }
 }
 

@@ -1,5 +1,7 @@
 use iceberg_ext::catalog::rest::ErrorModel;
 
+#[cfg(feature = "test-utils")]
+use crate::service::authz::tabular::decide_actions_on_scope;
 use crate::{
     WarehouseId,
     api::RequestMetadata,
@@ -321,6 +323,26 @@ pub trait AuthZViewOps: Authorizer {
             self, metadata, view, for_user, actions,
         )
         .await
+    }
+
+    /// Decides each of `actions` on the view for `principal`, in order, with the factors
+    /// that determined each decision. For tests outside `service`: a request decides for a
+    /// principal other than the caller only as part of a load or of a check for another
+    /// user.
+    #[cfg(feature = "test-utils")]
+    async fn are_allowed_view_actions_for_tests<A: Into<Self::ViewAction> + Clone + Send + Sync>(
+        &self,
+        metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
+        view: &ViewDecisionScope,
+        actions: &[A],
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
+        let actions: Vec<Self::ViewAction> = actions.iter().cloned().map(Into::into).collect();
+        decide_actions_on_scope::<ViewKind, Self, ViewInfo, _>(
+            self, metadata, view, principal, &actions,
+        )
+        .await
+        .map(MustUse::from)
     }
 }
 
