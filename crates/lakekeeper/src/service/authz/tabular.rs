@@ -1547,7 +1547,8 @@ mod tests {
     }
 
     /// A page of a listing decides each tabular in its batch; one whose namespace is not in
-    /// the batch is refused. A page of several kinds keeps the order of the page.
+    /// the batch is refused. A page of several kinds keeps the order of the page, and decides
+    /// each kind on its own: a hidden view and a hidden generic table are refused.
     #[tokio::test]
     async fn test_a_page_decides_each_tabular_in_its_batch() {
         let warehouse_id = WarehouseId::new_random();
@@ -1583,6 +1584,10 @@ mod tests {
             "view:{warehouse_id}/{}",
             view.tabular().tabular_id
         ));
+        authz.hide(&format!(
+            "generic_table:{warehouse_id}/{}",
+            generic_table.tabular().tabular_id
+        ));
         let page = [
             ViewOrTableInfo::Table(listed.tabular().clone()),
             ViewOrTableInfo::View(view.tabular().clone()),
@@ -1601,7 +1606,7 @@ mod tests {
             .await
             .unwrap()
             .into_allowed();
-        assert_eq!(allowed, vec![true, false, true, false]);
+        assert_eq!(allowed, vec![true, false, false, false]);
     }
 
     /// An authorizer that decides on tags receives those of the table's warehouse,
