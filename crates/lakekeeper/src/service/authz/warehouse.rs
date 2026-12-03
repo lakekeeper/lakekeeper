@@ -310,29 +310,11 @@ pub trait AuthzWarehouseOps: Authorizer {
         Ok(scope)
     }
 
-    /// Requires every one of `actions` on the warehouse of a request that names `below` in
-    /// it, as [`Self::require_warehouse_actions`] does. A missing warehouse, or one the caller
-    /// cannot use, answers like `below`, the deepest object the request names; the warehouse is
-    /// the entity that failed.
-    async fn require_warehouse_actions_below<
-        A: Into<Self::WarehouseAction> + Clone + Send + Sync,
-    >(
-        &self,
-        metadata: &RequestMetadata,
-        warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
-        below: ObjectBelowWarehouse,
-        actions: &[A],
-    ) -> Result<WarehouseDecisionScope, AuthZError> {
-        self.require_warehouse_actions(metadata, warehouse, actions)
-            .await
-            .map_err(|refusal| answer_like_object_below(refusal, below))
-    }
-
     /// Requires every one of `required` on the warehouse, as
     /// [`Self::require_warehouse_actions`] does, and decides each of `optional` in the same
-    /// call of the authorizer, without requiring it. With `below`, a missing warehouse, or
-    /// one the caller cannot use, answers like that object, as
-    /// [`Self::require_warehouse_actions_below`] does.
+    /// call of the authorizer, without requiring it. With `below`, the deepest object the
+    /// request names in the warehouse, a missing warehouse, or one the caller cannot use,
+    /// answers like that object; the warehouse is the entity that failed.
     async fn require_warehouse_actions_and_decide<
         const N: usize,
         A: Into<Self::WarehouseAction> + Clone + Send + Sync,

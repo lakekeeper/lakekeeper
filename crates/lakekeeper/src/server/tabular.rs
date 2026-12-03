@@ -74,13 +74,15 @@ where
     );
     let authz_result = state
         .authz
-        .require_warehouse_actions_below(
+        .require_warehouse_actions_and_decide(
             register_ctx.request_metadata(),
             warehouse,
-            ObjectBelowWarehouse::Namespace(namespace.into()),
+            Some(ObjectBelowWarehouse::Namespace(namespace.into())),
             &[action],
+            [],
         )
         .await
+        .map(|(warehouse, [])| warehouse)
         .map_err(|refusal| {
             let failure_reason = refusal.to_failure_reason();
             let error = event_ctx.record_early_authorization_failure(refusal);
