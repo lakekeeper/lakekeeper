@@ -22,10 +22,10 @@ use lakekeeper::{
             AwaitingAuthorization, FoundOrMissing, NamedTabular, ObjectBatchDecisionScope,
             RequestedLoadChain, TableDecisionScope, TargetTags, resolve_found_tabular_in_warehouse,
             resolve_generic_table_by_id, resolve_generic_table_by_name, resolve_load_chain,
-            resolve_namespace_by_id, resolve_namespace_by_name, resolve_parents_of_tabulars,
-            resolve_table_batch_by_name, resolve_table_by_id, resolve_table_by_name,
-            resolve_tabular_batch_by_id_in_warehouse, resolve_view_by_id, resolve_view_by_name,
-            resolve_warehouse_by_id,
+            resolve_namespace_by_id, resolve_namespace_by_id_in_project, resolve_namespace_by_name,
+            resolve_parents_of_tabulars, resolve_table_batch_by_name, resolve_table_by_id,
+            resolve_table_by_name, resolve_tabular_batch_by_id_in_warehouse, resolve_view_by_id,
+            resolve_view_by_name, resolve_warehouse_by_id,
         },
     },
 };
@@ -150,6 +150,69 @@ async fn resolve_namespace_reads_the_namespace_with_its_warehouse(pool: PgPool) 
             decide(resolved).await,
             Err("NoSuchNamespaceException".to_string())
         );
+    }
+}
+
+/// A resolve that names a namespace reads the warehouse above it through the cache, also
+/// when its cache policy skips the cache for the namespace.
+#[lakekeeper_storage_postgres::db_test]
+async fn resolve_namespace_reads_its_warehouse_through_the_cache(pool: PgPool) {
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let created = create_ns(ctx.clone(), warehouse_id.to_string(), "ns".to_string()).await;
+    let namespace_id = NamespaceId::from(
+        uuid::Uuid::parse_str(&created.properties.as_ref().unwrap()[NAMESPACE_ID_PROPERTY])
+            .unwrap(),
+    );
+    let ident = NamespaceIdent::new("ns".to_string());
+    let state = &ctx.v1_state;
+    let warehouse_name = async |resolved| {
+        state
+            .authz
+            .require_namespace_action(&caller(), resolved, CatalogNamespaceAction::GetMetadata)
+            .await
+            .unwrap()
+            .warehouse()
+            .name
+            .clone()
+    };
+    let cached = resolve_namespace_by_id(state, CachePolicy::Use, warehouse_id, namespace_id)
+        .await
+        .unwrap();
+    assert_eq!(warehouse_name(cached).await, warehouse.warehouse_name);
+
+    // Another instance renames the warehouse; this instance keeps its cached entry.
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.catalog.clone())
+        .await
+        .unwrap();
+    PostgresBackend::rename_warehouse(warehouse_id, "renamed", &mut transaction)
+        .await
+        .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+
+    let by_id = resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id)
+        .await
+        .unwrap();
+    let by_name = resolve_namespace_by_name(state, CachePolicy::Skip, warehouse_id, &ident)
+        .await
+        .unwrap();
+    let in_project = resolve_namespace_by_id_in_project(
+        state,
+        CachePolicy::Skip,
+        &warehouse.project_id,
+        warehouse_id,
+        namespace_id,
+    )
+    .await
+    .unwrap();
+    for resolved in [by_id, by_name, in_project] {
+        assert_eq!(warehouse_name(resolved).await, warehouse.warehouse_name);
     }
 }
 

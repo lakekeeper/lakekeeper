@@ -12,6 +12,8 @@
 //! - A warehouse or namespace loaded with a tabular is brought up to the versions that
 //!   tabular carries, and a tabular's namespace that was not loaded with it loads by id.
 //!   Other loads of a warehouse or namespace take the `CachePolicy` the route passes.
+//! - The `CachePolicy` of a resolve that names a namespace is the namespace's. The warehouse
+//!   above that namespace loads through the cache.
 //! - They run inside the block whose result the record call records, so a failing store is
 //!   recorded.
 //! - They never run inside an open transaction.
@@ -129,7 +131,8 @@ pub async fn resolve_warehouse_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
 }
 
 /// The namespace `namespace` of the active warehouse `warehouse_id`, with its parents. The
-/// warehouse and the namespace load at the same time, both with `cache_policy`.
+/// warehouse and the namespace load at the same time: the namespace with `cache_policy`, the
+/// warehouse through the cache.
 ///
 /// # Errors
 /// The store's error if it cannot read the warehouse or the namespace.
@@ -143,7 +146,8 @@ pub async fn resolve_namespace_by_name<A: Authorizer + Clone, C: CatalogStore, S
 }
 
 /// The namespace `namespace_id` of the active warehouse `warehouse_id`, with its parents.
-/// The warehouse and the namespace load at the same time, both with `cache_policy`.
+/// The warehouse and the namespace load at the same time: the namespace with `cache_policy`,
+/// the warehouse through the cache.
 ///
 /// # Errors
 /// The store's error if it cannot read the warehouse or the namespace.
@@ -163,7 +167,7 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
     requested: NamespaceIdentOrId,
 ) -> Resolved<NamespaceDecisionScope> {
     let (warehouse, namespace) = tokio::join!(
-        load_warehouse(state, cache_policy, warehouse_id),
+        load_warehouse(state, CachePolicy::Use, warehouse_id),
         C::get_namespace_cache_aware(
             warehouse_id,
             requested.clone(),
@@ -205,7 +209,8 @@ pub async fn resolve_listed_warehouses<A: Authorizer + Clone, C: CatalogStore, S
 
 /// The table `table` of the active warehouse `warehouse_id`, with its namespace and the
 /// namespace's parents, in one of the states of `flags`. The warehouse, the namespace and
-/// the table load at the same time.
+/// the table load at the same time: the namespace with `cache_policy`, the warehouse through
+/// the cache.
 ///
 /// # Errors
 /// The store's error if it cannot read one of them.
@@ -230,8 +235,8 @@ pub async fn resolve_table_by_name<A: Authorizer + Clone, C: CatalogStore, S: Se
 }
 
 /// The table `table_id` of the active warehouse `warehouse_id`, with its namespace and the
-/// namespace's parents, in one of the states of `flags`. The warehouse and the table load at
-/// the same time, then the namespace.
+/// namespace's parents, in one of the states of `flags`. The warehouse, with `cache_policy`,
+/// and the table load at the same time, then the namespace.
 ///
 /// # Errors
 /// The store's error if it cannot read one of them.
@@ -366,7 +371,7 @@ where
 }
 
 /// A tabular named by name: its warehouse, its namespace and the tabular load at the same
-/// time.
+/// time, the namespace with `cache_policy` and the warehouse through the cache.
 async fn resolve_tabular_by_name<A, C, S, T, I>(
     state: &State<A, C, S>,
     cache_policy: CachePolicy,
@@ -383,7 +388,7 @@ where
     I: Clone + std::fmt::Debug + Send + Sync,
 {
     let (warehouse, namespace, tabular) = tokio::join!(
-        load_warehouse(state, cache_policy, warehouse_id),
+        load_warehouse(state, CachePolicy::Use, warehouse_id),
         C::get_namespace_cache_aware(
             warehouse_id,
             namespace.clone(),
@@ -418,8 +423,8 @@ where
     complete_tabular_scope(state, warehouse, loaded, tabular, requested, None).await
 }
 
-/// A tabular named by id: the warehouse and the tabular load at the same time, then the
-/// tabular's namespace.
+/// A tabular named by id: the warehouse, with `cache_policy`, and the tabular load at the
+/// same time, then the tabular's namespace.
 async fn resolve_tabular_by_id<A, C, S, T, I>(
     state: &State<A, C, S>,
     cache_policy: CachePolicy,
