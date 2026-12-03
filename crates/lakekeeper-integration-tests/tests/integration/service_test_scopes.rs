@@ -9,7 +9,7 @@ use lakekeeper::{
         ArcResolvedWarehouse, GenericTableId, GenericTableIdentOrId, GenericTabularInfo,
         NamespaceHierarchy, NamespaceId, ResolvedWarehouse, TableId, TableIdentOrId, TableInfo,
         TabularId, Tag, TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, UserId, ViewId,
-        ViewIdentOrId, ViewInfo, WarehouseId,
+        ViewIdentOrId, ViewInfo, ViewOrTableInfo, WarehouseId,
         authz::{
             ActingPrincipal, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthorizationDecision, AuthzNamespaceOps as _, AuthzWarehouseOps as _,
@@ -88,12 +88,16 @@ impl Objects {
         )
     }
 
-    /// The batch of a page that lists the table.
+    /// The batch of a page that lists the table, the view and the generic table.
     fn batch(&self) -> ObjectBatchDecisionScope {
         ObjectBatchDecisionScope::new_for_tests(
             self.warehouse.clone(),
             [self.namespace.namespace.clone()],
-            [TabularId::Table(self.table.tabular_id)],
+            [
+                TabularId::Table(self.table.tabular_id),
+                TabularId::View(self.view.tabular_id),
+                TabularId::GenericTable(self.generic_table.tabular_id),
+            ],
         )
     }
 
@@ -286,20 +290,29 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
     let inherits = scope.with_tags_for_tests(on_warehouse());
     assert_eq!(on_generic_table_scope(inherits).await, [false]);
 
+    // A page of several kinds decides each tabular on its own, in the order of the page, and
+    // each decision keeps the factors of the authorizer.
+    let page = [
+        ViewOrTableInfo::Table(objects.table.clone()),
+        ViewOrTableInfo::View(objects.view.clone()),
+        ViewOrTableInfo::GenericTable(objects.generic_table.clone()),
+    ];
     let on_batch = |batch: ObjectBatchDecisionScope| {
         let (authz, metadata) = (authz.clone(), metadata.clone());
-        let (table, namespace) = (objects.table.clone(), objects.namespace.namespace.clone());
+        let (page, namespace) = (page.clone(), objects.namespace.namespace.clone());
         async move {
-            let on_table = authz
-                .are_allowed_table_actions_in_batch(
+            let on_page = authz
+                .are_allowed_tabular_actions_in_batch(
                     &metadata,
                     &batch,
-                    &[table],
+                    &page,
                     CatalogTableAction::IncludeInList,
+                    CatalogViewAction::IncludeInList,
+                    CatalogGenericTableAction::IncludeInList,
                 )
                 .await
                 .unwrap()
-                .into_allowed();
+                .into_inner();
             let on_namespace = authz
                 .are_allowed_namespace_actions_in_batch(
                     &metadata,
@@ -309,18 +322,28 @@ async fn test_an_authorizer_that_decides_on_tags_decides_on_each_test_scope() {
                 )
                 .await
                 .unwrap()
-                .into_allowed();
-            (on_table, on_namespace)
+                .into_inner();
+            (on_page, on_namespace)
         }
     };
+    let allowed = AuthorizationDecision::allow;
     let batch = objects.batch();
-    assert_eq!(on_batch(batch.clone()).await, (vec![true], vec![true]));
+    assert_eq!(
+        on_batch(batch.clone()).await,
+        (vec![allowed(), allowed(), allowed()], vec![allowed()])
+    );
     let tagged = batch
         .clone()
-        .with_tags_for_tests(deny_on(objects.tabular_target(objects.table.tabular_id)));
-    assert_eq!(on_batch(tagged).await, (vec![false], vec![true]));
+        .with_tags_for_tests(deny_on(objects.tabular_target(objects.view.tabular_id)));
+    assert_eq!(
+        on_batch(tagged).await,
+        (vec![allowed(), denied_by_tag(), allowed()], vec![allowed()])
+    );
     let inherits = batch.with_tags_for_tests(on_warehouse());
-    assert_eq!(on_batch(inherits).await, (vec![false], vec![false]));
+    assert_eq!(
+        on_batch(inherits).await,
+        (vec![denied_by_tag(); 3], vec![denied_by_tag()])
+    );
 }
 
 /// A test decides for the owner of a DEFINER view: the authorizer is asked for that owner,
