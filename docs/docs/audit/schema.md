@@ -4,7 +4,7 @@ description: "The machine-readable JSON Schema of Lakekeeper's audit log: every 
 
 # Audit log schema
 
-[**Download the schema**](schema.json) (JSON Schema, draft 2020-12).
+[**Download the JSON Schema**](schema.json).
 
 It describes everything a Lakekeeper audit record can carry: the three record shapes, every nested object, every field with its description, and every value set. It is generated from the code that writes the records, so it matches what the server emits.
 
