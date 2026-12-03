@@ -27,7 +27,8 @@ use crate::{
                 AccessCheckFacts, ActingPrincipal, AuthorizerDecisions, are_allowed_actions,
             },
             hiding_rules::{
-                ObjectAccessOutcome, Refusal, apply_hiding_rules, conclude_require, require_asks,
+                ObjectAccessOutcome, ReadsGrants, Refusal, apply_hiding_rules, conclude_require,
+                require_asks,
             },
         },
         events::{AuthorizationFailureReason, context::EntityType},
@@ -44,7 +45,7 @@ use crate::{
 /// that `I` describes.
 pub(super) trait TabularKind<A: Authorizer, I> {
     /// The authorizer's action on this kind.
-    type Action: Clone + PartialEq + Send + Sync;
+    type Action: Clone + PartialEq + Send + Sync + ReadsGrants;
     /// How a request names a tabular of this kind.
     type Requested: Clone + std::fmt::Debug + Send + Sync;
     /// The error of a `require` on this kind.
@@ -54,9 +55,6 @@ pub(super) trait TabularKind<A: Authorizer, I> {
 
     /// The action that tells whether the caller can see a tabular of this kind.
     fn can_see() -> Self::Action;
-    /// Whether `action` reads the grants on the tabular. Such an action also makes the
-    /// tabular visible.
-    fn reads_grants(action: &Self::Action) -> bool;
     /// Whether `action` reads or writes data.
     fn is_data_plane(action: &Self::Action) -> bool;
     fn warehouse_id(info: &I) -> WarehouseId;
@@ -107,10 +105,6 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
 
     fn can_see() -> A::TableAction {
         CatalogTableAction::GetMetadata.into()
-    }
-
-    fn reads_grants(action: &A::TableAction) -> bool {
-        action.reads_grants()
     }
 
     fn is_data_plane(action: &A::TableAction) -> bool {
@@ -189,10 +183,6 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
         CatalogViewAction::GetMetadata.into()
     }
 
-    fn reads_grants(action: &A::ViewAction) -> bool {
-        action.reads_grants()
-    }
-
     fn is_data_plane(action: &A::ViewAction) -> bool {
         action.is_data_plane()
     }
@@ -267,10 +257,6 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
 
     fn can_see() -> A::GenericTableAction {
         CatalogGenericTableAction::GetMetadata.into()
-    }
-
-    fn reads_grants(action: &A::GenericTableAction) -> bool {
-        action.reads_grants()
     }
 
     fn is_data_plane(action: &A::GenericTableAction) -> bool {
@@ -367,7 +353,7 @@ where
     .await?;
     let warehouse_id = scope.warehouse().warehouse_id;
     let decided = asked.into_iter().zip(allowed);
-    match conclude_require(decided, can_see_is_required, K::reads_grants) {
+    match conclude_require(decided, can_see_is_required) {
         ObjectAccessOutcome::Allowed => Ok(scope),
         ObjectAccessOutcome::Forbidden(action) => Err(K::forbidden(
             warehouse_id,
@@ -834,7 +820,7 @@ where
             ];
             let requested = ask.tabular.requested().clone();
             // The action is decided next to "can see" also when it is that action.
-            let refusal = match conclude_require(decided, false, K::reads_grants) {
+            let refusal = match conclude_require(decided, false) {
                 ObjectAccessOutcome::Allowed => return None,
                 ObjectAccessOutcome::Hidden => {
                     Refusal::Hides(K::hidden(warehouse_id, requested, false).into())

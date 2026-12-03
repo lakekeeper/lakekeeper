@@ -27,6 +27,14 @@ pub(super) enum ObjectAccessOutcome<A> {
     Forbidden(A),
 }
 
+/// Tells whether an action on a warehouse, namespace, table, view or generic table reads the
+/// grants on its object.
+pub trait ReadsGrants {
+    /// Whether this action reads the grants on its object, which also makes the object
+    /// visible.
+    fn reads_grants(&self) -> bool;
+}
+
 /// The actions a `require` asks, in this order: `can_see`, then each of `actions` that is
 /// not `can_see`.
 pub(super) fn require_asks<A: Clone + PartialEq>(can_see: &A, actions: &[A]) -> Vec<A> {
@@ -42,21 +50,20 @@ pub(super) fn require_asks<A: Clone + PartialEq>(can_see: &A, actions: &[A]) -> 
 ///
 /// The actions that read the object's grants also make the object visible: reading who
 /// holds access discloses more than that the object exists. Without this, a caller who
-/// manages only grants could write grants but never read them back. `reads_grants` tells
+/// manages only grants could write grants but never read them back. [`ReadsGrants`] tells
 /// those actions. They stand in for the first decision only if the caller did not require the
 /// can-see action itself: `can_see_is_required` tells whether it did, because
 /// [`require_asks`] asks that action once.
-pub(super) fn conclude_require<A>(
+pub(super) fn conclude_require<A: ReadsGrants>(
     decided: impl IntoIterator<Item = (A, bool)>,
     can_see_is_required: bool,
-    reads_grants: impl Fn(&A) -> bool,
 ) -> ObjectAccessOutcome<A> {
     let mut decided = decided.into_iter();
     let can_see = decided.next().is_some_and(|(_, allowed)| allowed);
     let decided: Vec<(A, bool)> = decided.collect();
     let only_reads_grants = !can_see_is_required
         && !decided.is_empty()
-        && decided.iter().all(|(action, _)| reads_grants(action));
+        && decided.iter().all(|(action, _)| action.reads_grants());
     match decided.into_iter().find(|(_, allowed)| !allowed) {
         Some((action, _)) if can_see => ObjectAccessOutcome::Forbidden(action),
         None if can_see || only_reads_grants => ObjectAccessOutcome::Allowed,
@@ -116,6 +123,11 @@ mod tests {
             Rename,
             ReadGrants,
         }
+        impl ReadsGrants for Action {
+            fn reads_grants(&self) -> bool {
+                *self == ReadGrants
+            }
+        }
         /// (each action asked with its decision, "can see" first; whether the caller
         /// required "can see" itself; expected)
         type Case = (&'static [(Action, bool)], bool, ObjectAccessOutcome<Action>);
@@ -157,10 +169,7 @@ mod tests {
             (&[(CanSee, false)], true, Hidden),
         ];
         for (decided, can_see_is_required, expected) in cases {
-            let concluded =
-                conclude_require(decided.iter().copied(), can_see_is_required, |action| {
-                    *action == ReadGrants
-                });
+            let concluded = conclude_require(decided.iter().copied(), can_see_is_required);
             assert_eq!(
                 concluded, expected,
                 "decided: {decided:?}, can see required: {can_see_is_required}"

@@ -44,6 +44,7 @@ pub use error::*;
 mod grant;
 pub use grant::*;
 mod hiding_rules;
+pub use hiding_rules::ReadsGrants;
 mod instance_admin;
 mod introspection;
 pub(crate) use introspection::allowed_actions;

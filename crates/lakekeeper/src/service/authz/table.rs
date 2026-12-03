@@ -19,7 +19,7 @@ use crate::{
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
             CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, IsAllowedActionError, MustUse, UserOrRole,
+            CatalogWarehouseAction, IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
             access_check::ActingPrincipal,
             answer_for_cancelled_task, answer_for_task,
             hiding_rules::Refusal,
@@ -98,7 +98,8 @@ where
         + Clone
         + PartialEq
         + Eq
-        + From<CatalogTableAction>,
+        + From<CatalogTableAction>
+        + ReadsGrants,
 {
     /// Whether this action reads or writes table row data (as opposed to metadata
     /// or catalog operations). The instance-admin bypass
@@ -108,10 +109,11 @@ where
     ///
     /// [`InstanceAdminAuthorizer::has_bypass`]: crate::service::authz::instance_admin::InstanceAdminAuthorizer::has_bypass
     fn is_data_plane(&self) -> bool;
+}
 
-    /// Whether this action reads the table's grants, which also makes the table visible.
+impl ReadsGrants for CatalogTableAction {
     fn reads_grants(&self) -> bool {
-        *self == CatalogTableAction::ReadGrants.into()
+        matches!(self, Self::ReadGrants)
     }
 }
 

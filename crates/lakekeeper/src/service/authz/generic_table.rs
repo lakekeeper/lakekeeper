@@ -13,7 +13,7 @@ use crate::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogGenericTableAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
             load_chain::decide_load_chain,
             tabular::{
                 GenericTableKind, are_allowed_actions_in_batch, are_allowed_actions_on_scope_arr,
@@ -42,17 +42,18 @@ where
         + Clone
         + PartialEq
         + Eq
-        + From<CatalogGenericTableAction>,
+        + From<CatalogGenericTableAction>
+        + ReadsGrants,
 {
     /// Whether this action reads or writes generic-table row data (as opposed
     /// to metadata or catalog operations). Used to exclude data-plane actions
     /// from the instance-admin bypass.
     fn is_data_plane(&self) -> bool;
+}
 
-    /// Whether this action reads the generic table's grants, which also makes the generic
-    /// table visible.
+impl ReadsGrants for CatalogGenericTableAction {
     fn reads_grants(&self) -> bool {
-        *self == CatalogGenericTableAction::ReadGrants.into()
+        matches!(self, Self::ReadGrants)
     }
 }
 

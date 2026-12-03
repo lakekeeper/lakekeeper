@@ -14,7 +14,7 @@ use crate::{
             CannotInspectPermissions, CatalogWarehouseAction, IsAllowedActionError, MustUse,
             RefusalAnsweredAsNotFound, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
-            hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
+            hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
             tabular::missing_tabular_answer,
         },
         events::{
@@ -41,17 +41,14 @@ where
         + Clone
         + From<CatalogWarehouseAction>
         + Eq
-        + PartialEq,
+        + PartialEq
+        + ReadsGrants,
 {
-    /// Whether this action reads the warehouse's grants, which also makes the warehouse
-    /// visible.
-    ///
-    /// A method because the subtree actions carry a per-request payload: no single
-    /// constructed value equals every form of them.
-    fn reads_grants(&self) -> bool;
 }
 
-impl WarehouseAction for CatalogWarehouseAction {
+impl WarehouseAction for CatalogWarehouseAction {}
+
+impl ReadsGrants for CatalogWarehouseAction {
     fn reads_grants(&self) -> bool {
         matches!(self, Self::ReadGrants | Self::ReadSubtreeGrants { .. })
     }
@@ -427,11 +424,7 @@ async fn require_and_decide_on_warehouse<Z: Authorizer, const N: usize>(
         .try_into()
         .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "warehouse"))?;
     let warehouse_id = scope.warehouse().warehouse_id;
-    match conclude_require(
-        required.into_iter().zip(allowed),
-        can_see_is_required,
-        WarehouseAction::reads_grants,
-    ) {
+    match conclude_require(required.into_iter().zip(allowed), can_see_is_required) {
         ObjectAccessOutcome::Allowed => Ok((scope, optional_allowed)),
         ObjectAccessOutcome::Forbidden(action) => {
             Err(AuthZWarehouseActionForbidden::new(warehouse_id, &action).into())

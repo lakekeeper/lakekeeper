@@ -16,7 +16,7 @@ use crate::{
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogNamespaceAction,
             IsAllowedActionError, MustUse, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
-            hiding_rules::{ObjectAccessOutcome, conclude_require, require_asks},
+            hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
@@ -41,14 +41,14 @@ where
         + Clone
         + PartialEq
         + Eq
-        + From<CatalogNamespaceAction>,
+        + From<CatalogNamespaceAction>
+        + ReadsGrants,
 {
-    /// Whether this action reads the namespace's grants, which also makes the namespace
-    /// visible; see the warehouse twin.
-    fn reads_grants(&self) -> bool;
 }
 
-impl NamespaceAction for CatalogNamespaceAction {
+impl NamespaceAction for CatalogNamespaceAction {}
+
+impl ReadsGrants for CatalogNamespaceAction {
     fn reads_grants(&self) -> bool {
         matches!(self, Self::ReadGrants | Self::ReadSubtreeGrants { .. })
     }
@@ -357,11 +357,7 @@ pub trait AuthzNamespaceOps: Authorizer {
         .await?
         .into_allowed();
         let warehouse_id = scope.warehouse().warehouse_id;
-        match conclude_require(
-            asked.into_iter().zip(allowed),
-            can_see_is_required,
-            NamespaceAction::reads_grants,
-        ) {
+        match conclude_require(asked.into_iter().zip(allowed), can_see_is_required) {
             ObjectAccessOutcome::Allowed => Ok(scope),
             ObjectAccessOutcome::Forbidden(action) => Err(AuthZNamespaceActionForbidden::new(
                 warehouse_id,

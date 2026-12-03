@@ -13,7 +13,7 @@ use crate::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogViewAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
             access_check::ActingPrincipal,
             load_chain::decide_load_chain,
             tabular::{
@@ -42,7 +42,8 @@ where
         + Clone
         + PartialEq
         + Eq
-        + From<CatalogViewAction>,
+        + From<CatalogViewAction>
+        + ReadsGrants,
 {
     /// Whether this action executes the view (producing rows) as opposed to
     /// inspecting its metadata or performing a catalog operation on it.
@@ -53,10 +54,11 @@ where
     ///
     /// [`InstanceAdminAuthorizer`]: crate::service::authz::instance_admin::InstanceAdminAuthorizer
     fn is_data_plane(&self) -> bool;
+}
 
-    /// Whether this action reads the view's grants, which also makes the view visible.
+impl ReadsGrants for CatalogViewAction {
     fn reads_grants(&self) -> bool {
-        *self == CatalogViewAction::ReadGrants.into()
+        matches!(self, Self::ReadGrants)
     }
 }
 
