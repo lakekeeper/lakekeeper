@@ -106,24 +106,16 @@ pub(super) async fn authorize_list_soft_deleted_tabulars<
         warehouse_id,
     )
     .await?;
-    let warehouse = state
+    let (warehouse, [can_list_everything]) = state
         .authz
-        .require_warehouse_action(
+        .require_warehouse_actions_and_decide(
             request_metadata,
             warehouse,
-            CatalogWarehouseAction::ListDeletedTabulars,
-        )
-        .await?;
-    let [can_list_everything] = state
-        .authz
-        .are_allowed_warehouse_actions_arr(
-            request_metadata,
             None,
-            &warehouse,
+            &[CatalogWarehouseAction::ListDeletedTabulars],
             [CatalogWarehouseAction::ListEverything],
         )
-        .await?
-        .into_inner();
+        .await?;
 
     Ok(AuthorizeListSoftDeletedTabularsResponse {
         warehouse,

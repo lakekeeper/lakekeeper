@@ -186,20 +186,16 @@ async fn authorize_search_tabular<A: Authorizer + Clone, C: CatalogStore, S: Sec
         warehouse_id,
     )
     .await?;
-    let warehouse = state
+    let (warehouse, [authz_list_all]) = state
         .authz
-        .require_warehouse_action(request_metadata, warehouse, CatalogWarehouseAction::Use)
-        .await?;
-    let [authz_list_all] = state
-        .authz
-        .are_allowed_warehouse_actions_arr(
+        .require_warehouse_actions_and_decide(
             request_metadata,
+            warehouse,
             None,
-            &warehouse,
+            &[CatalogWarehouseAction::Use],
             [CatalogWarehouseAction::ListEverything],
         )
-        .await?
-        .into_inner();
+        .await?;
 
     Ok(AuthorizeSearchTabularResult {
         warehouse,

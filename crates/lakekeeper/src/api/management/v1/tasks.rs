@@ -1182,29 +1182,16 @@ async fn authorize_list_tasks<A: Authorizer + Clone, C: CatalogStore, S: SecretS
         }
         WarehouseTaskEntityFilter::Warehouse => None,
     });
-    let action = CatalogWarehouseAction::Use;
-    let warehouse = match first_tabular {
-        Some(tabular) => {
-            let below = ObjectBelowWarehouse::Tabular(tabular.into());
-            authorizer
-                .require_warehouse_actions_below(request_metadata, warehouse, below, &[action])
-                .await?
-        }
-        None => {
-            authorizer
-                .require_warehouse_action(request_metadata, warehouse, action)
-                .await?
-        }
-    };
-    let [can_list_everything] = authorizer
-        .are_allowed_warehouse_actions_arr(
+    let below = first_tabular.map(|tabular| ObjectBelowWarehouse::Tabular(tabular.into()));
+    let (warehouse, [can_list_everything]) = authorizer
+        .require_warehouse_actions_and_decide(
             request_metadata,
-            None,
-            &warehouse,
+            warehouse,
+            below,
+            &[CatalogWarehouseAction::Use],
             [CatalogWarehouseAction::ListEverything],
         )
-        .await?
-        .into_inner();
+        .await?;
 
     if can_list_everything {
         return Ok(warehouse.into_warehouse());
@@ -1270,23 +1257,15 @@ async fn check_get_task_details_authorization<
     )
     .await?;
     // The task is the deepest object the request names.
-    let warehouse = authorizer
-        .require_warehouse_actions_below(
+    let (warehouse, [authz_get_all_warehouse]) = authorizer
+        .require_warehouse_actions_and_decide(
             event_ctx.request_metadata(),
             warehouse,
-            ObjectBelowWarehouse::Task(task_id),
+            Some(ObjectBelowWarehouse::Task(task_id)),
             &[CatalogWarehouseAction::Use],
-        )
-        .await?;
-    let [authz_get_all_warehouse] = authorizer
-        .are_allowed_warehouse_actions_arr(
-            event_ctx.request_metadata(),
-            None,
-            &warehouse,
             [CAN_GET_ALL_TASKS_DETAILS_WAREHOUSE_PERMISSION],
         )
-        .await?
-        .into_inner();
+        .await?;
     let warehouse = warehouse.into_warehouse();
     // -------------------- Business Logic --------------------
     let num_attempts = query.num_attempts.unwrap_or(DEFAULT_ATTEMPTS);
@@ -1463,29 +1442,19 @@ async fn check_control_tasks_authorization<
     .await?;
     // The tasks are the deepest objects the request names: the first answers for the
     // warehouse.
-    let action = CatalogWarehouseAction::Use;
-    let warehouse = match query.task_ids.first() {
-        Some(task_id) => {
-            let below = ObjectBelowWarehouse::Task(*task_id);
-            authorizer
-                .require_warehouse_actions_below(request_metadata, warehouse, below, &[action])
-                .await?
-        }
-        None => {
-            authorizer
-                .require_warehouse_action(request_metadata, warehouse, action)
-                .await?
-        }
-    };
-    let [authz_control_all] = authorizer
-        .are_allowed_warehouse_actions_arr(
+    let below = query
+        .task_ids
+        .first()
+        .map(|task_id| ObjectBelowWarehouse::Task(*task_id));
+    let (warehouse, [authz_control_all]) = authorizer
+        .require_warehouse_actions_and_decide(
             request_metadata,
-            None,
-            &warehouse,
+            warehouse,
+            below,
+            &[CatalogWarehouseAction::Use],
             [CONTROL_TASK_WAREHOUSE_PERMISSION],
         )
-        .await?
-        .into_inner();
+        .await?;
 
     let project_id = warehouse.warehouse().project_id.clone();
 
@@ -1634,23 +1603,15 @@ async fn check_schedule_task_authorization<
     )
     .await?;
     // The tabular is the deepest object the request names.
-    let warehouse = authorizer
-        .require_warehouse_actions_below(
+    let (warehouse, [authz_control_all]) = authorizer
+        .require_warehouse_actions_and_decide(
             request_metadata,
             warehouse,
-            ObjectBelowWarehouse::Tabular(tabular_id.into()),
+            Some(ObjectBelowWarehouse::Tabular(tabular_id.into())),
             &[CatalogWarehouseAction::Use],
-        )
-        .await?;
-    let [authz_control_all] = authorizer
-        .are_allowed_warehouse_actions_arr(
-            request_metadata,
-            None,
-            &warehouse,
             [SCHEDULE_TASK_WAREHOUSE_PERMISSION],
         )
-        .await?
-        .into_inner();
+        .await?;
 
     // Resolve the entity regardless of authz_control_all so we can build
     // `entity_name` for the task metadata, and so that scheduling for a
