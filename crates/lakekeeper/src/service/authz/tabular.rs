@@ -867,8 +867,8 @@ mod tests {
 
     use super::*;
     use crate::service::{
-        GenericTableId, Location, NamespaceHierarchy, TableId, TabularInfo, Tag, TagDefinitionId,
-        TagId, TagSource, TagTarget, TagWithName, TagsToRead, UserId, ViewId, ViewOrTableInfo,
+        GenericTableId, Location, NamespaceHierarchy, TableId, TabularInfo, TagTarget, TagWithName,
+        TagsToRead, UserId, ViewId, ViewOrTableInfo,
         authz::{
             AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             BackendUnavailableOrCountMismatch, answer_for_task, tests::HidingAuthorizer,
@@ -881,18 +881,7 @@ mod tests {
 
     /// One tag named `name` on `target`.
     fn tag(target: TagTarget, name: &str) -> TagWithName {
-        TagWithName {
-            tag: Tag {
-                tag_id: TagId::new_random(),
-                tag_definition_id: TagDefinitionId::new_random(),
-                target,
-                value: None,
-                source: TagSource::Manual,
-                created_at: chrono::Utc::now(),
-                updated_at: None,
-            },
-            definition_name: name.to_string(),
-        }
+        TagWithName::new_for_tests(target, name, None)
     }
 
     /// The tags of `targets`, read with `rows` on them.

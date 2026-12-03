@@ -8,8 +8,8 @@ use lakekeeper::{
     service::{
         ArcResolvedWarehouse, GenericTableId, GenericTableIdentOrId, GenericTabularInfo,
         NamespaceHierarchy, NamespaceId, ResolvedWarehouse, TableId, TableIdentOrId, TableInfo,
-        TabularId, Tag, TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, UserId, ViewId,
-        ViewIdentOrId, ViewInfo, ViewOrTableInfo, WarehouseId,
+        TabularId, TagTarget, TagWithName, UserId, ViewId, ViewIdentOrId, ViewInfo,
+        ViewOrTableInfo, WarehouseId,
         authz::{
             ActingPrincipal, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthorizationDecision, AuthzNamespaceOps as _, AuthzWarehouseOps as _,
@@ -122,18 +122,7 @@ impl Objects {
 
 /// The tag [`DENY`] on `target`.
 fn deny_on(target: TagTarget) -> [TagWithName; 1] {
-    [TagWithName {
-        tag: Tag {
-            tag_id: TagId::new_random(),
-            tag_definition_id: TagDefinitionId::new_random(),
-            target,
-            value: None,
-            source: TagSource::Manual,
-            created_at: chrono::Utc::now(),
-            updated_at: None,
-        },
-        definition_name: DENY.to_string(),
-    }]
+    [TagWithName::new_for_tests(target, DENY, None)]
 }
 
 fn caller() -> RequestMetadata {

@@ -113,7 +113,7 @@ mod tests {
     use crate::{
         WarehouseId,
         service::{
-            EffectiveTagSource, NamespaceId, TableId, Tag, TagDefinitionId, TagId, TagSource,
+            EffectiveTagSource, NamespaceId, TableId, TagDefinitionId, TagId, TagSource,
             TagsToRead, ViewId,
         },
     };
@@ -156,18 +156,7 @@ mod tests {
     }
 
     fn row(target: TagTarget, name: &str, value: Option<&str>) -> TagWithName {
-        TagWithName {
-            tag: Tag {
-                tag_id: TagId::new_random(),
-                tag_definition_id: TagDefinitionId::new_random(),
-                target,
-                value: value.map(str::to_string),
-                source: TagSource::Manual,
-                created_at: DateTime::from_timestamp(0, 0).unwrap(),
-                updated_at: None,
-            },
-            definition_name: name.to_string(),
-        }
+        TagWithName::new_for_tests(target, name, value)
     }
 
     /// The labels of `effective` object tags and the column tags `columns`.

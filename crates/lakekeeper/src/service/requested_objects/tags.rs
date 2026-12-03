@@ -408,12 +408,11 @@ pub async fn count_tag_statements<F: std::future::Future>(future: F) -> (F::Outp
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
     use iceberg::NamespaceIdent;
     use uuid::Uuid;
 
     use super::*;
-    use crate::service::{Namespace, TableId, Tag, TagDefinitionId, TagId, TagSource};
+    use crate::service::{Namespace, TableId, TagId};
 
     fn wh() -> WarehouseId {
         WarehouseId::new(Uuid::from_u128(1))
@@ -449,18 +448,7 @@ mod tests {
     }
 
     fn row(target: TagTarget, name: &str, value: &str) -> TagWithName {
-        TagWithName {
-            tag: Tag {
-                tag_id: TagId::new_random(),
-                tag_definition_id: TagDefinitionId::new_random(),
-                target,
-                value: Some(value.to_string()),
-                source: TagSource::Manual,
-                created_at: DateTime::from_timestamp(0, 0).unwrap(),
-                updated_at: None,
-            },
-            definition_name: name.to_string(),
-        }
+        TagWithName::new_for_tests(target, name, Some(value))
     }
 
     fn names(rows: &[TagWithName]) -> Vec<&str> {

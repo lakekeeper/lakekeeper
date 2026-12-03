@@ -550,8 +550,7 @@ mod tests {
     use crate::{
         WarehouseId,
         service::{
-            NamespaceHierarchy, Tag, TagDefinitionId, TagId, TagSource, TagTarget, TagWithName,
-            TagsToRead, UserId,
+            NamespaceHierarchy, TagTarget, TagWithName, TagsToRead, UserId,
             authz::{
                 AuthZError, AuthzWarehouseOps as _, CatalogWarehouseAction, tests::HidingAuthorizer,
             },
@@ -727,18 +726,7 @@ mod tests {
             warehouse_id,
             namespace_id,
         };
-        let deny = TagWithName {
-            tag: Tag {
-                tag_id: TagId::new_random(),
-                tag_definition_id: TagDefinitionId::new_random(),
-                target: warehouse,
-                value: None,
-                source: TagSource::Manual,
-                created_at: chrono::Utc::now(),
-                updated_at: None,
-            },
-            definition_name: "deny".to_string(),
-        };
+        let deny = TagWithName::new_for_tests(warehouse, "deny", None);
         let scope = |targets: &[TagTarget], rows: Vec<TagWithName>| {
             let reads: Vec<TagsToRead> = targets.iter().copied().map(TagsToRead::Target).collect();
             NamespaceDecisionScope::new(

@@ -453,6 +453,27 @@ pub struct TagWithName {
     pub definition_name: String,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl TagWithName {
+    /// A manual tag of the definition named `definition_name` on `target`, with `value`, for
+    /// tests. Its ids are random.
+    #[must_use]
+    pub fn new_for_tests(target: TagTarget, definition_name: &str, value: Option<&str>) -> Self {
+        Self {
+            tag: Tag {
+                tag_id: TagId::new_random(),
+                tag_definition_id: TagDefinitionId::new_random(),
+                target,
+                value: value.map(str::to_string),
+                source: TagSource::Manual,
+                created_at: DateTime::UNIX_EPOCH,
+                updated_at: None,
+            },
+            definition_name: definition_name.to_string(),
+        }
+    }
+}
+
 // --------------------------- EFFECTIVE TAGS (inheritance) ---------------------------
 
 /// Where an effective tag is attached, relative to the queried object. `Direct` =
@@ -1574,18 +1595,7 @@ mod tests {
     }
 
     fn row(target: TagTarget, name: &str, value: Option<&str>) -> TagWithName {
-        TagWithName {
-            tag: Tag {
-                tag_id: TagId::new_random(),
-                tag_definition_id: TagDefinitionId::new_random(),
-                target,
-                value: value.map(str::to_string),
-                source: TagSource::Manual,
-                created_at: Utc::now(),
-                updated_at: None,
-            },
-            definition_name: name.to_string(),
-        }
+        TagWithName::new_for_tests(target, name, value)
     }
 
     /// Two rows of one definition, so they compete in resolution.
