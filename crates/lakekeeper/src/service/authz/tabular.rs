@@ -541,7 +541,7 @@ pub(super) async fn are_allowed_actions_in_batch<K, A, I>(
     metadata: &RequestMetadata,
     batch: &ObjectBatchDecisionScope,
     tabulars: &[(&I, K::Action)],
-) -> Result<Vec<bool>, IsAllowedActionError>
+) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>
 where
     K: TabularKind<A, I>,
     A: Authorizer,
@@ -564,11 +564,11 @@ where
         batch.tags(),
     )
     .await?;
-    let mut allowed = vec![false; tabulars.len()];
+    let mut decided = vec![AuthorizationDecision::deny(); tabulars.len()];
     for (position, decision) in positions.into_iter().zip(decisions) {
-        allowed[position] = decision.allowed;
+        decided[position] = decision;
     }
-    Ok(allowed)
+    Ok(decided)
 }
 
 /// The refusal that answers for `tasks`, in request order, if one is refused. `decided` holds
@@ -1578,7 +1578,7 @@ mod tests {
             )
             .await
             .unwrap()
-            .into_inner();
+            .into_allowed();
         assert_eq!(allowed, vec![true, false]);
 
         authz.hide(&format!(
@@ -1602,7 +1602,7 @@ mod tests {
             )
             .await
             .unwrap()
-            .into_inner();
+            .into_allowed();
         assert_eq!(allowed, vec![true, false, true, false]);
     }
 

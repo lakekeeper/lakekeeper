@@ -9,7 +9,7 @@ use crate::{
         SerializationError, TabularNotFound, UnexpectedTabularInResponse,
         authz::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
-            AuthorizationInternalError, Authorizer, AuthzBadRequest,
+            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogGenericTableAction,
             IsAllowedActionError, MustUse, UserOrRole,
             load_chain::decide_load_chain,
@@ -280,7 +280,7 @@ pub trait AuthZGenericTableOps: Authorizer {
         batch: &ObjectBatchDecisionScope,
         generic_tables: &[T],
         action: impl Into<Self::GenericTableAction> + Send,
-    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let action = action.into();
         let generic_tables: Vec<_> = generic_tables
             .iter()

@@ -1173,7 +1173,7 @@ async fn a_listing_page_decides_on_current_namespaces(pool: PgPool) {
         )
         .await
         .unwrap()
-        .into_inner();
+        .into_allowed();
     assert_eq!(allowed, vec![true, false]);
 
     // A table that carries a version of the warehouse the store does not hold.

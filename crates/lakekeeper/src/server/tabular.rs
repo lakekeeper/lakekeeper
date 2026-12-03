@@ -609,7 +609,7 @@ macro_rules! authorize_entities {
                             )
                             .await
                             .map_err(authz_to_error_no_audit)?
-                            .into_inner()
+                            .into_allowed()
                     }
                 };
 

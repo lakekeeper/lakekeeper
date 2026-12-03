@@ -14,9 +14,9 @@ use crate::{
         TaskNotFoundError, UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo,
         authz::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
-            AuthorizationInternalError, Authorizer, AuthzBadRequest, AuthzWarehouseOps,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTableAction,
-            CatalogWarehouseAction, IsAllowedActionError, MustUse, UserOrRole,
+            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
+            AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
+            CatalogTableAction, CatalogWarehouseAction, IsAllowedActionError, MustUse, UserOrRole,
             access_check::ActingPrincipal,
             hiding_rules::Refusal,
             load_chain::{LoadChainTarget, allowed, decide_load_chain},
@@ -555,7 +555,7 @@ pub trait AuthZTableOps: Authorizer {
         batch: &ObjectBatchDecisionScope,
         tables: &[T],
         action: impl Into<Self::TableAction> + Send,
-    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let action = action.into();
         let tables: Vec<_> = tables.iter().map(|table| (table, action.clone())).collect();
         are_allowed_actions_in_batch::<TableKind, Self, T>(self, metadata, batch, &tables)
@@ -574,7 +574,7 @@ pub trait AuthZTableOps: Authorizer {
         table_action: impl Into<Self::TableAction> + Send,
         view_action: impl Into<Self::ViewAction> + Send,
         generic_table_action: impl Into<Self::GenericTableAction> + Send,
-    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let (table_action, view_action, generic_table_action) = (
             table_action.into(),
             view_action.into(),
@@ -609,18 +609,18 @@ pub trait AuthZTableOps: Authorizer {
             views.into_iter(),
             generic_tables.into_iter(),
         );
-        let allowed: Vec<bool> = tabulars
+        let decisions: Vec<AuthorizationDecision> = tabulars
             .iter()
             .map(|tabular| {
-                let allowed = match tabular {
+                let decision = match tabular {
                     ViewOrTableInfo::Table(_) => tables.next(),
                     ViewOrTableInfo::View(_) => views.next(),
                     ViewOrTableInfo::GenericTable(_) => generic_tables.next(),
                 };
-                allowed.unwrap_or(false)
+                decision.unwrap_or_else(AuthorizationDecision::deny)
             })
             .collect();
-        Ok(MustUse::from(allowed))
+        Ok(MustUse::from(decisions))
     }
 
     /// The tabulars `batch` names, for a round whose earlier decision covers every tabular of

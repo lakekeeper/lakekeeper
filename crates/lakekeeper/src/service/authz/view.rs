@@ -9,7 +9,7 @@ use crate::{
         UnexpectedTabularInResponse, ViewIdentOrId, ViewInfo,
         authz::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
-            AuthorizationInternalError, Authorizer, AuthzBadRequest,
+            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogViewAction,
             IsAllowedActionError, MustUse, UserOrRole,
             access_check::ActingPrincipal,
@@ -282,7 +282,7 @@ pub trait AuthZViewOps: Authorizer {
         batch: &ObjectBatchDecisionScope,
         views: &[T],
         action: impl Into<Self::ViewAction> + Send,
-    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let action = action.into();
         let views: Vec<_> = views.iter().map(|view| (view, action.clone())).collect();
         are_allowed_actions_in_batch::<ViewKind, Self, T>(self, metadata, batch, &views)

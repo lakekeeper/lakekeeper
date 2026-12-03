@@ -418,7 +418,7 @@ pub trait AuthzNamespaceOps: Authorizer {
         batch: &ObjectBatchDecisionScope,
         namespaces: &[T],
         action: impl Into<Self::NamespaceAction> + Send,
-    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let action: Self::NamespaceAction = action.into();
         let in_batch = |namespace: &T| batch.namespaces().contains_key(&namespace.namespace_id());
         let checks: Vec<(&T, Self::NamespaceAction)> = namespaces
@@ -436,13 +436,16 @@ pub trait AuthzNamespaceOps: Authorizer {
             batch.tags(),
         )
         .await?
-        .into_allowed()
+        .into_inner()
         .into_iter();
-        let allowed: Vec<bool> = namespaces
+        let decisions: Vec<AuthorizationDecision> = namespaces
             .iter()
-            .map(|namespace| in_batch(namespace) && decided.next().unwrap_or(false))
+            .map(|namespace| {
+                let decision = in_batch(namespace).then(|| decided.next()).flatten();
+                decision.unwrap_or_else(AuthorizationDecision::deny)
+            })
             .collect();
-        Ok(MustUse::from(allowed))
+        Ok(MustUse::from(decisions))
     }
 }
 
@@ -680,7 +683,7 @@ mod tests {
             )
             .await
             .unwrap()
-            .into_inner();
+            .into_allowed();
 
         assert_eq!(allowed, vec![true, false, false]);
     }

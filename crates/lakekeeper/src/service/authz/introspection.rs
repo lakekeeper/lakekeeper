@@ -129,7 +129,7 @@ impl IntrospectedScope for WarehouseDecisionScope {
         Ok(authorizer
             .are_allowed_warehouse_actions_vec(metadata, principal, self, actions)
             .await?
-            .into_inner())
+            .into_allowed())
     }
 }
 

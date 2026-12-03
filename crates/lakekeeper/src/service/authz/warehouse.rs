@@ -311,7 +311,7 @@ pub trait AuthzWarehouseOps: Authorizer {
         let allowed = self
             .are_allowed_warehouse_actions_vec(metadata, None, &scope, &asked)
             .await?
-            .into_inner();
+            .into_allowed();
         let warehouse_id = scope.warehouse().warehouse_id;
         match conclude_require(
             asked.into_iter().zip(allowed),
@@ -383,7 +383,7 @@ pub trait AuthzWarehouseOps: Authorizer {
         let result = self
             .are_allowed_warehouse_actions_vec(metadata, for_user, warehouse, &actions)
             .await?
-            .into_inner();
+            .into_allowed();
         let n_returned = result.len();
         let arr: [bool; N] = result
             .try_into()
@@ -392,8 +392,9 @@ pub trait AuthzWarehouseOps: Authorizer {
     }
 
     /// Decides each of `actions` on the warehouse for `for_user`, or for the caller if
-    /// `None`, in order, and requires none of them. For a number of actions known only at
-    /// run time; [`Self::are_allowed_warehouse_actions_arr`] answers a fixed number.
+    /// `None`, in order, and requires none of them. Each decision carries the factors that
+    /// determined it. For a number of actions known only at run time;
+    /// [`Self::are_allowed_warehouse_actions_arr`] answers a fixed number.
     async fn are_allowed_warehouse_actions_vec<
         A: Into<Self::WarehouseAction> + Clone + Send + Sync,
     >(
@@ -402,16 +403,12 @@ pub trait AuthzWarehouseOps: Authorizer {
         for_user: Option<&UserOrRole>,
         warehouse: &WarehouseDecisionScope,
         actions: &[A],
-    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = actions
             .iter()
             .map(|action| (warehouse.warehouse().as_ref(), action.clone().into()))
             .collect();
-        let allowed =
-            are_allowed_actions_on_warehouses(self, metadata, for_user, &checks, warehouse.tags())
-                .await?
-                .into_allowed();
-        Ok(MustUse::from(allowed))
+        are_allowed_actions_on_warehouses(self, metadata, for_user, &checks, warehouse.tags()).await
     }
 
     /// Decides `action` on each warehouse a listing returned, in the listing's order, for
@@ -422,18 +419,15 @@ pub trait AuthzWarehouseOps: Authorizer {
         for_user: Option<&UserOrRole>,
         warehouses: &ListedWarehousesDecisionScope,
         action: impl Into<Self::WarehouseAction> + Send,
-    ) -> Result<MustUse<Vec<bool>>, IsAllowedActionError> {
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let action: Self::WarehouseAction = action.into();
         let checks: Vec<(&ResolvedWarehouse, Self::WarehouseAction)> = warehouses
             .warehouses()
             .iter()
             .map(|warehouse| (warehouse.as_ref(), action.clone()))
             .collect();
-        let allowed =
-            are_allowed_actions_on_warehouses(self, metadata, for_user, &checks, warehouses.tags())
-                .await?
-                .into_allowed();
-        Ok(MustUse::from(allowed))
+        are_allowed_actions_on_warehouses(self, metadata, for_user, &checks, warehouses.tags())
+            .await
     }
 }
 
@@ -682,6 +676,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(allowed.into_inner(), [true, false, true]);
+        assert_eq!(allowed.into_allowed(), [true, false, true]);
     }
 }

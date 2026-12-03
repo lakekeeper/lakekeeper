@@ -167,7 +167,7 @@ async fn authorize_page<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
             )
             .await
             .map_err(authz_to_error_no_audit)?
-            .into_inner()
+            .into_allowed()
     };
     Ok(UnfilteredPage::new(
         entries,
