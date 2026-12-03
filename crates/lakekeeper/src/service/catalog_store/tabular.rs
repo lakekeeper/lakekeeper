@@ -13,8 +13,8 @@ use crate::{
     },
     service::{
         CatalogBackendError, CatalogStore, GenericTableId, InvalidNamespaceIdentifier,
-        InvalidPaginationToken, NamespaceId, NamespaceVersion, Result, TableId, TabularId,
-        TabularIdentBorrowed, TabularIdentOwned, Transaction, ViewId, WarehouseVersion,
+        InvalidPaginationToken, NamespaceId, NamespaceNotFound, NamespaceVersion, Result, TableId,
+        TabularId, TabularIdentBorrowed, TabularIdentOwned, Transaction, ViewId, WarehouseVersion,
         define_simple_error, define_transparent_error, events::impl_authorization_failure_source,
         impl_error_stack_methods, impl_from_with_detail, tasks::TaskId,
     },
@@ -1541,6 +1541,7 @@ define_transparent_error! {
         InternalParseLocationError,
         LocationAlreadyTaken,
         InvalidNamespaceIdentifier,
+        NamespaceNotFound,
         TabularAlreadyExists
     ]
 }
