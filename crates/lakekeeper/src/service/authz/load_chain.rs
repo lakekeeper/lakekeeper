@@ -24,10 +24,12 @@ use crate::{
             AuthZCannotSeeView, AuthZError, Authorizer, AuthzBadRequest, CatalogGenericTableAction,
             CatalogTableAction, CatalogViewAction, IsAllowedActionError, UserOrRole,
             access_check::ActingPrincipal,
+            refusal_on,
             tabular::{
                 GenericTableKind, TableKind, TabularKind, ViewKind, are_allowed_tabular_actions,
             },
         },
+        events::context::EntityType,
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, LoadChain, LoadChainEnd, TabularDecisionScope,
             TagsOfRequestedObjects,
@@ -148,7 +150,8 @@ struct LoadChainEntry<I> {
 
 /// Decides a load through `chain` of a target of kind `K`. The first refused view answers
 /// "view not found". With none refused, a view whose owner cannot be read answers with that
-/// error, and a missing entry or a target the principal cannot see answers "not found".
+/// error, and a missing entry or a target the principal cannot see answers "not found". A
+/// refused or missing view is the entity that failed, unless its warehouse or namespace is.
 /// Otherwise the target's scope returns, with the [`LoadChainTarget::output`] of its
 /// decisions.
 pub(super) async fn decide_load_chain<K, A, I>(
@@ -187,9 +190,10 @@ where
                 principal,
             })
         }
-        (Ok(_), LoadChainEnd::MissingView(missing)) => Err(AuthZError::from(
-            AuthZCannotSeeView::new_missing(missing.map_requested(Into::into)),
-        )),
+        (Ok(_), LoadChainEnd::MissingView(missing)) => {
+            let missing = AuthZCannotSeeView::new_missing(missing.map_requested(Into::into));
+            Err(refusal_on(EntityType::View, missing.into()))
+        }
         (Ok(_), LoadChainEnd::MissingTarget(missing)) => {
             Err(K::not_found(missing.map_requested(Into::into)).into())
         }
@@ -206,7 +210,7 @@ where
     )
     .await?;
     if let Some(refusal) = first_view_refusal(warehouse_id, &views, &decisions.views) {
-        return Err(refusal.into());
+        return Err(refusal_on(EntityType::View, refusal.into()));
     }
     let target = target?;
     if !allowed(&decisions.target, &K::can_see()) {
@@ -720,7 +724,7 @@ mod tests {
                 "NoSuchViewException".to_string(),
                 vec![],
                 CannotSeeResource,
-                None
+                Some(EntityType::View)
             )
         );
 
@@ -759,7 +763,7 @@ mod tests {
                 "NoSuchViewException".to_string(),
                 vec![],
                 CannotSeeResource,
-                None
+                Some(EntityType::View)
             )
         );
     }
@@ -789,7 +793,7 @@ mod tests {
                     "NoSuchViewException".to_string(),
                     vec![],
                     CannotSeeResource,
-                    None
+                    Some(EntityType::View)
                 ),
                 "view {i}"
             );
@@ -804,30 +808,38 @@ mod tests {
     }
 
     /// A missing view answers "view not found" when no view before it is refused. The record
-    /// names its missing parent.
+    /// names its missing parent, or the view if its parents exist.
     #[tokio::test]
     async fn test_a_missing_view_answers_when_no_view_before_it_is_refused() {
         let chain = Chain::to_table(&[None]);
         let view = TableIdent::new(NamespaceIdent::new("missing_ns".to_string()), "v".into());
-        let missing = MissingObject::new(chain.warehouse_id, view, Some(EntityType::Namespace));
 
-        let error = load_table(
-            &HidingAuthorizer::new(),
-            chain.resolved(Some(LoadChainEnd::MissingView(missing))),
-        )
-        .await
-        .unwrap_err();
-
-        assert_eq!(
-            answer(error),
-            (
-                404,
-                "NoSuchViewException".to_string(),
-                vec![],
-                ResourceNotFound,
-                Some(EntityType::Namespace)
+        // (the missing parent of the view, the entity that failed)
+        let cases = [
+            (Some(EntityType::Namespace), EntityType::Namespace),
+            (None, EntityType::View),
+        ];
+        for (missing_parent, failed) in cases {
+            let missing = MissingObject::new(chain.warehouse_id, view.clone(), missing_parent);
+            let error = load_table(
+                &HidingAuthorizer::new(),
+                chain.resolved(Some(LoadChainEnd::MissingView(missing))),
             )
-        );
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                answer(error),
+                (
+                    404,
+                    "NoSuchViewException".to_string(),
+                    vec![],
+                    ResourceNotFound,
+                    Some(failed)
+                ),
+                "missing parent: {missing_parent:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -895,7 +907,7 @@ mod tests {
                 "NoSuchViewException".to_string(),
                 vec![],
                 CannotSeeResource,
-                None
+                Some(EntityType::View)
             )
         );
         assert_eq!(
