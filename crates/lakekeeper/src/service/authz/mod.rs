@@ -30,6 +30,7 @@ use crate::{
 };
 
 mod access_check;
+pub use access_check::ActingPrincipal;
 mod batch_check;
 pub use batch_check::{
     CheckedAction, ChecksInWarehouse, PrincipalChecks, ViewCheck, objects_of_checks,
@@ -2888,57 +2889,56 @@ where
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Checks if actions are allowed on tables. If supported by the concrete implementation, these
-    /// checks may happen in batches to avoid sending a separate request for each tuple.
+    /// Decides each of `actions` on its table for `principal`, one decision per action, in
+    /// order. An authorizer may decide them in batches.
     ///
-    /// Returns `Vec<bool>` indicating for each tuple whether the action is allowed. Returns
-    /// `Err` for internal errors.
+    /// For a principal other than the caller, the authorizer returns
+    /// `CannotInspectPermissions` if the caller may not know that principal's permissions,
+    /// unless [`ActingPrincipal::is_delegated_execution`] is set.
     ///
-    /// The default implementation is provided for backwards compatibility and does not support
-    /// batch requests.
+    /// # Errors
+    /// `CannotInspectPermissions` as above, or an error of the authorizer.
     async fn are_allowed_table_actions_impl<A: Into<Self::TableAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnTable<'_, '_, impl AuthZTableInfo, A>,
+            ActionOnTable<'_, impl AuthZTableInfo, A>,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Checks if actions are allowed on views. If supported by the concrete implementation, these
-    /// checks may happen in batches to avoid sending a separate request for each tuple.
-    ///
-    /// Returns `Vec<bool>` indicating for each tuple whether the action is allowed. Returns
-    /// `Err` for internal errors.
-    ///
-    /// The default implementation is provided for backwards compatibility and does not support
-    /// batch requests.
+    /// Decides each of `actions` on its view for `principal`, as
+    /// [`Self::are_allowed_table_actions_impl`] does for tables.
     async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnView<'_, '_, impl AuthZViewInfo, A>,
+            ActionOnView<'_, impl AuthZViewInfo, A>,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Checks if actions are allowed on generic tables.
+    /// Decides each of `actions` on its generic table for `principal`, as
+    /// [`Self::are_allowed_table_actions_impl`] does for tables.
     async fn are_allowed_generic_table_actions_impl<
         A: Into<Self::GenericTableAction> + Send + Clone + Sync,
     >(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnGenericTable<'_, '_, impl AuthZGenericTableInfo, A>,
+            ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
         )],
         tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
@@ -5418,11 +5418,12 @@ pub mod tests {
         >(
             &self,
             metadata: &RequestMetadata,
+            principal: &ActingPrincipal,
             warehouse: &ResolvedWarehouse,
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnTable<'_, '_, impl AuthZTableInfo, A>,
+                ActionOnTable<'_, impl AuthZTableInfo, A>,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5438,8 +5439,8 @@ pub mod tests {
                             action.info.table_id()
                         ),
                         action: format!("{:?}", action.action.clone().into()),
-                        user: action.user.cloned(),
-                        is_delegated_execution: action.is_delegated_execution,
+                        user: principal.user().cloned(),
+                        is_delegated_execution: principal.is_delegated_execution(),
                     })
                     .collect(),
             )?;
@@ -5454,13 +5455,12 @@ pub mod tests {
             // A delegated check runs as the DEFINER owner and needs no inspection.
             self.require_inspect_permissions(
                 "table",
-                actions
-                    .iter()
-                    .any(|(_, action)| action.user.is_some() && !action.is_delegated_execution),
+                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
-            // `action.user == None` means "acting as self" (subject = actor),
-            // so per-user hiding for the actor must still apply.
+            // No user means "acting as self" (subject = actor), so per-user hiding for the
+            // actor must still apply.
             let actor_identity = metadata.actor().to_user_or_role();
+            let subject = principal.user().or(actor_identity.as_ref());
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5475,7 +5475,6 @@ pub mod tests {
                     let table_id = action.info.table_id();
                     let warehouse_id = action.info.warehouse_id();
                     let object = format!("table:{warehouse_id}/{table_id}");
-                    let subject = action.user.or(actor_identity.as_ref());
                     self.check_available_for_user(&object, subject)
                 })
                 .collect();
@@ -5497,11 +5496,12 @@ pub mod tests {
         async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
             &self,
             metadata: &RequestMetadata,
+            principal: &ActingPrincipal,
             warehouse: &ResolvedWarehouse,
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnView<'_, '_, impl AuthZViewInfo, A>,
+                ActionOnView<'_, impl AuthZViewInfo, A>,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5517,19 +5517,18 @@ pub mod tests {
                             action.info.view_id()
                         ),
                         action: format!("{:?}", action.action.clone().into()),
-                        user: action.user.cloned(),
-                        is_delegated_execution: action.is_delegated_execution,
+                        user: principal.user().cloned(),
+                        is_delegated_execution: principal.is_delegated_execution(),
                     })
                     .collect(),
             )?;
             self.require_inspect_permissions(
                 "view",
-                actions
-                    .iter()
-                    .any(|(_, action)| action.user.is_some() && !action.is_delegated_execution),
+                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
             // See the table impl above for why we fall back to the actor.
             let actor_identity = metadata.actor().to_user_or_role();
+            let subject = principal.user().or(actor_identity.as_ref());
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5541,7 +5540,6 @@ pub mod tests {
                     let view_id = action.info.view_id();
                     let warehouse_id = action.info.warehouse_id();
                     let object = format!("view:{warehouse_id}/{view_id}");
-                    let subject = action.user.or(actor_identity.as_ref());
                     self.check_available_for_user(&object, subject)
                 })
                 .collect();
@@ -5565,11 +5563,12 @@ pub mod tests {
         >(
             &self,
             metadata: &RequestMetadata,
+            principal: &ActingPrincipal,
             warehouse: &ResolvedWarehouse,
             parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnGenericTable<'_, '_, impl AuthZGenericTableInfo, A>,
+                ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
             )],
             tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
@@ -5585,19 +5584,18 @@ pub mod tests {
                             action.info.generic_table_id()
                         ),
                         action: format!("{:?}", action.action.clone().into()),
-                        user: action.user.cloned(),
-                        is_delegated_execution: action.is_delegated_execution,
+                        user: principal.user().cloned(),
+                        is_delegated_execution: principal.is_delegated_execution(),
                     })
                     .collect(),
             )?;
             self.require_inspect_permissions(
                 "generic_table",
-                actions
-                    .iter()
-                    .any(|(_, action)| action.user.is_some() && !action.is_delegated_execution),
+                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
             // See the table impl above for why we fall back to the actor.
             let actor_identity = metadata.actor().to_user_or_role();
+            let subject = principal.user().or(actor_identity.as_ref());
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5608,7 +5606,6 @@ pub mod tests {
                     let gt_id = action.info.generic_table_id();
                     let warehouse_id = action.info.warehouse_id();
                     let object = format!("generic_table:{warehouse_id}/{gt_id}");
-                    let subject = action.user.or(actor_identity.as_ref());
                     self.check_available_for_user(&object, subject)
                 })
                 .collect();

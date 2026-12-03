@@ -21,9 +21,9 @@ use crate::{
     },
 };
 
-/// Who the actions of an access check are decided for.
+/// Who the actions of a decision are decided for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct ActingPrincipal {
+pub struct ActingPrincipal {
     /// The principal whose rights decide; `None` for the caller.
     pub(super) user: Option<UserOrRole>,
     /// True for the owner of a DEFINER view, whose rights a load uses after that view.
@@ -32,16 +32,40 @@ pub(super) struct ActingPrincipal {
 
 impl ActingPrincipal {
     /// The caller.
-    pub(super) fn caller() -> Self {
+    #[must_use]
+    pub fn caller() -> Self {
         Self::default()
     }
 
     /// `user`, whose rights a check asks about; the caller if `None`.
-    pub(super) fn for_user(user: Option<&UserOrRole>) -> Self {
+    #[must_use]
+    pub fn for_user(user: Option<&UserOrRole>) -> Self {
         Self {
             user: user.cloned(),
             is_delegated_execution: false,
         }
+    }
+
+    /// `owner`, the owner of a DEFINER view, whose rights decide on what the view runs.
+    #[must_use]
+    pub fn definer_view_owner(owner: UserOrRole) -> Self {
+        Self {
+            user: Some(owner),
+            is_delegated_execution: true,
+        }
+    }
+
+    /// The principal whose rights decide; `None` for the caller.
+    #[must_use]
+    pub fn user(&self) -> Option<&UserOrRole> {
+        self.user.as_ref()
+    }
+
+    /// Whether the principal is the owner of a DEFINER view. A decision for that owner needs
+    /// no right of the caller to inspect the owner's permissions.
+    #[must_use]
+    pub fn is_delegated_execution(&self) -> bool {
+        self.is_delegated_execution
     }
 }
 

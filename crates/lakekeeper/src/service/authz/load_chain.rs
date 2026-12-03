@@ -281,13 +281,10 @@ fn principal_running_below(
         .map_err(|e| AuthzBadRequest::new(e.to_string()))?;
     Ok(match security_model {
         SecurityModel::Invoker => ActingPrincipal::caller(),
-        SecurityModel::Definer(owner) => ActingPrincipal {
-            user: Some(UserOrRole::User(definer_owner_user_id(
-                token_idp_id(metadata),
-                &owner,
-            )?)),
-            is_delegated_execution: true,
-        },
+        SecurityModel::Definer(owner) => {
+            let owner = definer_owner_user_id(token_idp_id(metadata), &owner)?;
+            ActingPrincipal::definer_view_owner(UserOrRole::User(owner))
+        }
     })
 }
 

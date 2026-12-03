@@ -15,14 +15,14 @@ use lakekeeper::{
         NamespaceWithParent, ResolvedWarehouse, Role, RoleId, SecretStore, ServerId, State,
         TableId, TabularId, TagDefinition, TagDefinitionId, UserId, ViewId,
         authz::{
-            ActionOnGenericTable, ActionOnTable, ActionOnView, AddRoleAssignmentsError,
-            AuthorizationBackendUnavailable, AuthorizationDecision, Authorizer,
-            AuthzBackendErrorOrBadRequest, CannotInspectPermissions, CatalogProjectAction,
-            CatalogUserAction, GrantAuthorityCheck, GrantTarget, IsAllowedActionError,
-            ListProjectsResponse, ListRoleAssignmentsError, ListRoleAssignmentsResultPage,
-            MalformedRoleAssignment, ManagesGrants, ManagesRoleAssignments, NamespaceParent,
-            PrivilegeDescriptor, ResourceType, RoleAssignmentFilter, RoleAssignmentRow, UserOrRole,
-            UserOrRoleId,
+            ActingPrincipal, ActionOnGenericTable, ActionOnTable, ActionOnView,
+            AddRoleAssignmentsError, AuthorizationBackendUnavailable, AuthorizationDecision,
+            Authorizer, AuthzBackendErrorOrBadRequest, CannotInspectPermissions,
+            CatalogProjectAction, CatalogUserAction, GrantAuthorityCheck, GrantTarget,
+            IsAllowedActionError, ListProjectsResponse, ListRoleAssignmentsError,
+            ListRoleAssignmentsResultPage, MalformedRoleAssignment, ManagesGrants,
+            ManagesRoleAssignments, NamespaceParent, PrivilegeDescriptor, ResourceType,
+            RoleAssignmentFilter, RoleAssignmentRow, UserOrRole, UserOrRoleId,
         },
         events::context::authz_to_error_no_audit,
         health::Health,
@@ -604,46 +604,49 @@ impl Authorizer for OpenFGAAuthorizer {
     async fn are_allowed_table_actions_impl<A: Into<Self::TableAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnTable<'_, '_, impl AuthZTableInfo, A>,
+            ActionOnTable<'_, impl AuthZTableInfo, A>,
         )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        // Build check requests with per-action user handling
+        let user = principal
+            .user()
+            .map_or_else(|| metadata.actor().to_openfga(), OpenFgaEntity::to_openfga);
         let items: Vec<_> = actions
             .iter()
-            .map(|(_, action)| {
-                let user = action
-                    .user
-                    .map_or_else(|| metadata.actor().to_openfga(), OpenFgaEntity::to_openfga);
-                CheckRequestTupleKey {
-                    user,
-                    relation: action.action.clone().into().to_string(),
-                    object: (action.info.warehouse_id(), action.info.table_id()).to_openfga(),
-                }
+            .map(|(_, action)| CheckRequestTupleKey {
+                user: user.clone(),
+                relation: action.action.clone().into().to_string(),
+                object: (action.info.warehouse_id(), action.info.table_id()).to_openfga(),
             })
             .collect();
 
-        // Collect guard tuples for actions with explicit for_user, but skip for delegated execution
-        // Delegated execution (e.g., DEFINER views) uses the specified user's permissions directly
-        // without requiring permission inspection rights.
-        let mut guard_tuples = Vec::new();
-        let unique_tables_needing_guards: HashSet<_> = actions
-            .iter()
-            .filter(|(_, action)| action.user.is_some() && !action.is_delegated_execution)
-            .map(|(_, action)| (action.info.warehouse_id(), action.info.table_id()).to_openfga())
-            .collect();
+        // A decision for another principal needs the caller's right to read the assignments
+        // on each object. A delegated execution (a DEFINER view) uses its owner's permissions
+        // without it.
+        let guard_tuples = if principal.user().is_some() && !principal.is_delegated_execution() {
+            let unique_tables: HashSet<_> = actions
+                .iter()
+                .map(|(_, action)| {
+                    (action.info.warehouse_id(), action.info.table_id()).to_openfga()
+                })
+                .collect();
 
-        guard_tuples.extend(unique_tables_needing_guards.into_iter().map(|table_obj| {
-            CheckRequestTupleKey {
-                user: metadata.actor().to_openfga(),
-                relation: TableRelation::CanReadAssignments.to_string(),
-                object: table_obj,
-            }
-        }));
+            unique_tables
+                .into_iter()
+                .map(|table_obj| CheckRequestTupleKey {
+                    user: metadata.actor().to_openfga(),
+                    relation: TableRelation::CanReadAssignments.to_string(),
+                    object: table_obj,
+                })
+                .collect()
+        } else {
+            vec![]
+        };
 
         self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
             .await
@@ -652,46 +655,47 @@ impl Authorizer for OpenFGAAuthorizer {
     async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnView<'_, '_, impl AuthZViewInfo, A>,
+            ActionOnView<'_, impl AuthZViewInfo, A>,
         )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        // Build check requests with per-action user handling
+        let user = principal
+            .user()
+            .map_or_else(|| metadata.actor().to_openfga(), OpenFgaEntity::to_openfga);
         let items: Vec<_> = actions
             .iter()
-            .map(|(_, action)| {
-                let user = action
-                    .user
-                    .map_or_else(|| metadata.actor().to_openfga(), OpenFgaEntity::to_openfga);
-                CheckRequestTupleKey {
-                    user,
-                    relation: action.action.clone().into().to_string(),
-                    object: (action.info.warehouse_id(), action.info.view_id()).to_openfga(),
-                }
+            .map(|(_, action)| CheckRequestTupleKey {
+                user: user.clone(),
+                relation: action.action.clone().into().to_string(),
+                object: (action.info.warehouse_id(), action.info.view_id()).to_openfga(),
             })
             .collect();
 
-        // Collect guard tuples for actions with explicit for_user, but skip for delegated execution
-        // Delegated execution (e.g., DEFINER views) uses the specified user's permissions directly
-        // without requiring permission inspection rights.
-        let mut guard_tuples = Vec::new();
-        let unique_views_needing_guards: HashSet<_> = actions
-            .iter()
-            .filter(|(_, action)| action.user.is_some() && !action.is_delegated_execution)
-            .map(|(_, action)| (action.info.warehouse_id(), action.info.view_id()).to_openfga())
-            .collect();
+        // A decision for another principal needs the caller's right to read the assignments
+        // on each object. A delegated execution (a DEFINER view) uses its owner's permissions
+        // without it.
+        let guard_tuples = if principal.user().is_some() && !principal.is_delegated_execution() {
+            let unique_views: HashSet<_> = actions
+                .iter()
+                .map(|(_, action)| (action.info.warehouse_id(), action.info.view_id()).to_openfga())
+                .collect();
 
-        guard_tuples.extend(unique_views_needing_guards.into_iter().map(|view_obj| {
-            CheckRequestTupleKey {
-                user: metadata.actor().to_openfga(),
-                relation: ViewRelation::CanReadAssignments.to_string(),
-                object: view_obj,
-            }
-        }));
+            unique_views
+                .into_iter()
+                .map(|view_obj| CheckRequestTupleKey {
+                    user: metadata.actor().to_openfga(),
+                    relation: ViewRelation::CanReadAssignments.to_string(),
+                    object: view_obj,
+                })
+                .collect()
+        } else {
+            vec![]
+        };
 
         self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
             .await
@@ -702,47 +706,49 @@ impl Authorizer for OpenFGAAuthorizer {
     >(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnGenericTable<'_, '_, impl AuthZGenericTableInfo, A>,
+            ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
         )],
         _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
-        // Build check requests with per-action user handling
+        let user = principal
+            .user()
+            .map_or_else(|| metadata.actor().to_openfga(), OpenFgaEntity::to_openfga);
         let items: Vec<_> = actions
             .iter()
-            .map(|(_, action)| {
-                let user = action
-                    .user
-                    .map_or_else(|| metadata.actor().to_openfga(), OpenFgaEntity::to_openfga);
-                CheckRequestTupleKey {
-                    user,
-                    relation: action.action.clone().into().to_string(),
-                    object: (action.info.warehouse_id(), action.info.generic_table_id())
-                        .to_openfga(),
-                }
+            .map(|(_, action)| CheckRequestTupleKey {
+                user: user.clone(),
+                relation: action.action.clone().into().to_string(),
+                object: (action.info.warehouse_id(), action.info.generic_table_id()).to_openfga(),
             })
             .collect();
 
-        // Collect guard tuples for actions with explicit for_user, but skip for delegated execution.
-        let mut guard_tuples = Vec::new();
-        let unique_gts_needing_guards: HashSet<_> = actions
-            .iter()
-            .filter(|(_, action)| action.user.is_some() && !action.is_delegated_execution)
-            .map(|(_, action)| {
-                (action.info.warehouse_id(), action.info.generic_table_id()).to_openfga()
-            })
-            .collect();
+        // A decision for another principal needs the caller's right to read the assignments
+        // on each object. A delegated execution (a DEFINER view) uses its owner's permissions
+        // without it.
+        let guard_tuples = if principal.user().is_some() && !principal.is_delegated_execution() {
+            let unique_generic_tables: HashSet<_> = actions
+                .iter()
+                .map(|(_, action)| {
+                    (action.info.warehouse_id(), action.info.generic_table_id()).to_openfga()
+                })
+                .collect();
 
-        guard_tuples.extend(unique_gts_needing_guards.into_iter().map(|gt_obj| {
-            CheckRequestTupleKey {
-                user: metadata.actor().to_openfga(),
-                relation: GenericTableRelation::CanReadAssignments.to_string(),
-                object: gt_obj,
-            }
-        }));
+            unique_generic_tables
+                .into_iter()
+                .map(|generic_table_obj| CheckRequestTupleKey {
+                    user: metadata.actor().to_openfga(),
+                    relation: GenericTableRelation::CanReadAssignments.to_string(),
+                    object: generic_table_obj,
+                })
+                .collect()
+        } else {
+            vec![]
+        };
 
         self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
             .await
@@ -3315,8 +3321,6 @@ pub(crate) mod tests {
                     ActionOnGenericTable {
                         info: &gt_info,
                         action,
-                        user: None,
-                        is_delegated_execution: false,
                     },
                 )
             };
@@ -3325,6 +3329,7 @@ pub(crate) mod tests {
             let results = authorizer
                 .are_allowed_generic_table_actions_impl(
                     &metadata,
+                    &ActingPrincipal::caller(),
                     &warehouse,
                     &parent_namespaces,
                     &[
@@ -3351,6 +3356,7 @@ pub(crate) mod tests {
             let results = authorizer
                 .are_allowed_generic_table_actions_impl(
                     &metadata,
+                    &ActingPrincipal::caller(),
                     &warehouse,
                     &parent_namespaces,
                     &[
@@ -3377,6 +3383,7 @@ pub(crate) mod tests {
             let results = authorizer
                 .are_allowed_generic_table_actions_impl(
                     &metadata,
+                    &ActingPrincipal::caller(),
                     &warehouse,
                     &parent_namespaces,
                     &[

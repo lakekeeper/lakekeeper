@@ -337,10 +337,9 @@ pub(crate) async fn may_change_security_mode<A: Authorizer>(
     view: &ViewDecisionScope,
     owner: Option<&UserOrRole>,
 ) -> Result<bool, IsAllowedActionError> {
-    let principal = ActingPrincipal {
-        user: owner.cloned(),
-        is_delegated_execution: owner.is_some(),
-    };
+    let principal = owner
+        .cloned()
+        .map_or_else(ActingPrincipal::caller, ActingPrincipal::definer_view_owner);
     let allowed = are_allowed_actions_on_scope::<ViewKind, A, ViewInfo, _>(
         authorizer,
         metadata,

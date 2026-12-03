@@ -79,7 +79,7 @@ pub(super) trait TabularKind<A: Authorizer, I> {
         requested: Self::Requested,
         action: &Self::Action,
     ) -> Self::RequireError;
-    /// The authorizer's decisions on `actions`, each for `principal`, in order.
+    /// The authorizer's decisions on `actions`, all for `principal`, in order.
     fn ask_authorizer<'a>(
         authorizer: &'a A,
         metadata: &'a RequestMetadata,
@@ -164,19 +164,12 @@ impl<A: Authorizer, I: AuthZTableInfo + Sync> TabularKind<A, I> for TableKind {
         Box::pin(async move {
             let actions: Vec<_> = actions
                 .into_iter()
-                .map(|(namespace, info, action)| {
-                    let action = ActionOnTable {
-                        info,
-                        action,
-                        user: principal.user.as_ref(),
-                        is_delegated_execution: principal.is_delegated_execution,
-                    };
-                    (namespace, action)
-                })
+                .map(|(namespace, info, action)| (namespace, ActionOnTable { info, action }))
                 .collect();
             authorizer
                 .are_allowed_table_actions_impl(
                     metadata,
+                    &principal,
                     warehouse,
                     parent_namespaces,
                     &actions,
@@ -251,19 +244,12 @@ impl<A: Authorizer, I: AuthZViewInfo + Sync> TabularKind<A, I> for ViewKind {
         Box::pin(async move {
             let actions: Vec<_> = actions
                 .into_iter()
-                .map(|(namespace, info, action)| {
-                    let action = ActionOnView {
-                        info,
-                        action,
-                        user: principal.user.as_ref(),
-                        is_delegated_execution: principal.is_delegated_execution,
-                    };
-                    (namespace, action)
-                })
+                .map(|(namespace, info, action)| (namespace, ActionOnView { info, action }))
                 .collect();
             authorizer
                 .are_allowed_view_actions_impl(
                     metadata,
+                    &principal,
                     warehouse,
                     parent_namespaces,
                     &actions,
@@ -338,19 +324,12 @@ impl<A: Authorizer, I: AuthZGenericTableInfo + Sync> TabularKind<A, I> for Gener
         Box::pin(async move {
             let actions: Vec<_> = actions
                 .into_iter()
-                .map(|(namespace, info, action)| {
-                    let action = ActionOnGenericTable {
-                        info,
-                        action,
-                        user: principal.user.as_ref(),
-                        is_delegated_execution: principal.is_delegated_execution,
-                    };
-                    (namespace, action)
-                })
+                .map(|(namespace, info, action)| (namespace, ActionOnGenericTable { info, action }))
                 .collect();
             authorizer
                 .are_allowed_generic_table_actions_impl(
                     metadata,
+                    &principal,
                     warehouse,
                     parent_namespaces,
                     &actions,

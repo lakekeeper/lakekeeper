@@ -725,111 +725,75 @@ pub enum RequestedTask {
     Refused(AuthZError),
 }
 
-/// Represents an action to be performed on a table with authorization context.
-///
-/// The `is_delegated_execution` flag indicates whether this action is being performed
-/// as part of a delegated execution (e.g., DEFINER view execution) where the specified
-/// user's permissions are used without requiring the caller to have permission inspection rights.
-pub struct ActionOnTable<'a, 'u, I: AuthZTableInfo, A> {
+/// An action on a table. The call that carries it names the principal it is decided for.
+pub struct ActionOnTable<'a, I: AuthZTableInfo, A> {
     pub info: &'a I,
     pub action: A,
-    pub user: Option<&'u UserOrRole>,
-    /// If true, skip guard checks (`CanReadAssignments`) and allow delegated execution.
-    /// Use for DEFINER views where the view owner's permissions are used directly.
-    pub is_delegated_execution: bool,
 }
 
-impl<I: AuthZTableInfo, A: Clone> Clone for ActionOnTable<'_, '_, I, A> {
+impl<I: AuthZTableInfo, A: Clone> Clone for ActionOnTable<'_, I, A> {
     fn clone(&self) -> Self {
         Self {
             info: self.info,
             action: self.action.clone(),
-            user: self.user,
-            is_delegated_execution: self.is_delegated_execution,
         }
     }
 }
 
-impl<I: AuthZTableInfo, A> std::fmt::Debug for ActionOnTable<'_, '_, I, A> {
+impl<I: AuthZTableInfo, A> std::fmt::Debug for ActionOnTable<'_, I, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActionOnTable")
             .field("info", &format!("<{}>", std::any::type_name::<I>()))
             .field("action", &std::any::type_name::<A>())
-            .field("user", &self.user)
-            .field("is_delegated_execution", &self.is_delegated_execution)
             .finish()
     }
 }
 
-/// Represents an action to be performed on a view with authorization context.
-///
-/// The `is_delegated_execution` flag indicates whether this action is being performed
-/// as part of a delegated execution (e.g., DEFINER view execution) where the specified
-/// user's permissions are used without requiring the caller to have permission inspection rights.
-pub struct ActionOnView<'a, 'u, I: AuthZViewInfo, A> {
+/// An action on a view. The call that carries it names the principal it is decided for.
+pub struct ActionOnView<'a, I: AuthZViewInfo, A> {
     pub info: &'a I,
     pub action: A,
-    pub user: Option<&'u UserOrRole>,
-    /// If true, skip guard checks (`CanReadAssignments`) and allow delegated execution.
-    /// Use for DEFINER views where the view owner's permissions are used directly.
-    pub is_delegated_execution: bool,
 }
 
-impl<I: AuthZViewInfo, A: Clone> Clone for ActionOnView<'_, '_, I, A> {
+impl<I: AuthZViewInfo, A: Clone> Clone for ActionOnView<'_, I, A> {
     fn clone(&self) -> Self {
         Self {
             info: self.info,
             action: self.action.clone(),
-            user: self.user,
-            is_delegated_execution: self.is_delegated_execution,
         }
     }
 }
 
-impl<I: AuthZViewInfo, A> std::fmt::Debug for ActionOnView<'_, '_, I, A> {
+impl<I: AuthZViewInfo, A> std::fmt::Debug for ActionOnView<'_, I, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActionOnView")
             .field("info", &format!("<{}>", std::any::type_name::<I>()))
             .field("action", &std::any::type_name::<A>())
-            .field("user", &self.user)
-            .field("is_delegated_execution", &self.is_delegated_execution)
             .finish()
     }
 }
 
-/// Represents an action to be performed on a generic table with authorization context.
-///
-/// The `is_delegated_execution` flag indicates whether this action is being performed
-/// as part of a delegated execution (e.g., DEFINER view execution that references this
-/// generic table) where the specified user's permissions are used without requiring the
-/// caller to have permission inspection rights.
-pub struct ActionOnGenericTable<'a, 'u, I: AuthZGenericTableInfo, A> {
+/// An action on a generic table. The call that carries it names the principal it is decided
+/// for.
+pub struct ActionOnGenericTable<'a, I: AuthZGenericTableInfo, A> {
     pub info: &'a I,
     pub action: A,
-    pub user: Option<&'u UserOrRole>,
-    /// If true, skip guard checks (`CanReadAssignments`) and allow delegated execution.
-    /// Use for DEFINER views that reference this generic table.
-    pub is_delegated_execution: bool,
 }
 
-impl<I: AuthZGenericTableInfo, A: Clone> Clone for ActionOnGenericTable<'_, '_, I, A> {
+impl<I: AuthZGenericTableInfo, A: Clone> Clone for ActionOnGenericTable<'_, I, A> {
     fn clone(&self) -> Self {
         Self {
             info: self.info,
             action: self.action.clone(),
-            user: self.user,
-            is_delegated_execution: self.is_delegated_execution,
         }
     }
 }
 
-impl<I: AuthZGenericTableInfo, A> std::fmt::Debug for ActionOnGenericTable<'_, '_, I, A> {
+impl<I: AuthZGenericTableInfo, A> std::fmt::Debug for ActionOnGenericTable<'_, I, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActionOnGenericTable")
             .field("info", &format!("<{}>", std::any::type_name::<I>()))
             .field("action", &std::any::type_name::<A>())
-            .field("user", &self.user)
-            .field("is_delegated_execution", &self.is_delegated_execution)
             .finish()
     }
 }
