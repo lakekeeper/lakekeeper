@@ -1,16 +1,15 @@
 //! Decisions on the scopes that a test outside `service` builds, with an authorizer that
 //! decides on tags and names the factors of its decisions.
 
-use std::{collections::HashMap, str::FromStr as _, sync::Arc};
+use std::sync::Arc;
 
-use iceberg::TableIdent;
 use lakekeeper::{
     api::RequestMetadata,
     service::{
-        ArcResolvedWarehouse, GenericTableId, GenericTableIdentOrId, GenericTabularInfo, Location,
+        ArcResolvedWarehouse, GenericTableId, GenericTableIdentOrId, GenericTabularInfo,
         NamespaceHierarchy, NamespaceId, ResolvedWarehouse, TableId, TableIdentOrId, TableInfo,
-        TabularId, TabularInfo, Tag, TagDefinitionId, TagId, TagSource, TagTarget, TagWithName,
-        UserId, ViewId, ViewIdentOrId, ViewInfo, WarehouseId,
+        TabularId, Tag, TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, UserId, ViewId,
+        ViewIdentOrId, ViewInfo, WarehouseId,
         authz::{
             ActingPrincipal, AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
             AuthorizationDecision, AuthzNamespaceOps as _, AuthzWarehouseOps as _,
@@ -40,13 +39,17 @@ struct Objects {
 impl Objects {
     fn new() -> Self {
         let warehouse_id = WarehouseId::new_random();
-        let namespace = NamespaceHierarchy::new_with_id(warehouse_id, NamespaceId::new_random());
+        let namespace_id = NamespaceId::new_random();
         Self {
             warehouse: Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
-            table: tabular_in(&namespace, TableId::new_random()),
-            view: tabular_in(&namespace, ViewId::new_random()),
-            generic_table: tabular_in(&namespace, GenericTableId::new_random()),
-            namespace,
+            namespace: NamespaceHierarchy::new_with_id(warehouse_id, namespace_id),
+            table: TableInfo::test_default(warehouse_id, namespace_id, TableId::new_random()),
+            view: ViewInfo::test_default(warehouse_id, namespace_id, ViewId::new_random()),
+            generic_table: GenericTabularInfo::test_default(
+                warehouse_id,
+                namespace_id,
+                GenericTableId::new_random(),
+            ),
         }
     }
 
@@ -110,27 +113,6 @@ impl Objects {
             warehouse_id: self.warehouse.warehouse_id,
             tabular_id: tabular_id.into(),
         }
-    }
-}
-
-/// The tabular `tabular_id` in the namespace of `namespace`.
-fn tabular_in<T>(namespace: &NamespaceHierarchy, tabular_id: T) -> TabularInfo<T>
-where
-    T: std::fmt::Debug + std::fmt::Display + PartialEq + Copy,
-{
-    let name = format!("tabular-{tabular_id}");
-    TabularInfo {
-        warehouse_id: namespace.warehouse_id(),
-        namespace_id: namespace.namespace_id(),
-        namespace_version: 0.into(),
-        warehouse_version: 0.into(),
-        tabular_ident: TableIdent::new(namespace.namespace_ident().clone(), name.clone()),
-        tabular_id,
-        location: Location::from_str(&format!("s3://bucket/{name}")).unwrap(),
-        metadata_location: None,
-        protected: false,
-        properties: HashMap::new(),
-        updated_at: None,
     }
 }
 

@@ -1834,7 +1834,10 @@ pub(crate) mod tests {
     pub(crate) mod openfga_integration_tests {
         use http::StatusCode;
         use lakekeeper::{
-            service::{authz::AuthZProjectOps, events::AuthorizationFailureSource},
+            service::{
+                GenericTabularInfo, TableInfo, ViewInfo, authz::AuthZProjectOps,
+                events::AuthorizationFailureSource,
+            },
             tokio,
         };
         use openfga_client::client::ConsistencyPreference;
@@ -3395,6 +3398,196 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(results, vec![false, false]);
+        }
+
+        /// A table, a view and a generic table in one namespace, as the `*_impl` methods take
+        /// them.
+        struct TabularsInNamespace {
+            warehouse: ResolvedWarehouse,
+            namespace: NamespaceWithParent,
+            parent_namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+            table: TableInfo,
+            view: ViewInfo,
+            generic_table: GenericTabularInfo,
+        }
+
+        impl TabularsInNamespace {
+            fn new() -> Self {
+                let warehouse_id = WarehouseId::from(uuid::Uuid::now_v7());
+                let namespace_id = NamespaceId::from(uuid::Uuid::now_v7());
+                let namespace = NamespaceWithParent::test_default(namespace_id, warehouse_id);
+                let id = uuid::Uuid::now_v7;
+                Self {
+                    warehouse: ResolvedWarehouse::new_with_id(warehouse_id),
+                    parent_namespaces: HashMap::from([(namespace_id, namespace.clone())]),
+                    namespace,
+                    table: TableInfo::test_default(warehouse_id, namespace_id, id().into()),
+                    view: ViewInfo::test_default(warehouse_id, namespace_id, id().into()),
+                    generic_table: GenericTabularInfo::test_default(
+                        warehouse_id,
+                        namespace_id,
+                        id().into(),
+                    ),
+                }
+            }
+
+            /// What a request with `metadata` decides for `principal` on the table, the view
+            /// and the generic table: the flags of `CanGetMetadata`, or `None` if the caller
+            /// may not inspect the principal's permissions.
+            async fn decide(
+                &self,
+                authorizer: &OpenFGAAuthorizer,
+                metadata: &RequestMetadata,
+                principal: &ActingPrincipal,
+            ) -> [Option<Vec<bool>>; 3] {
+                let (warehouse, parents) = (&self.warehouse, &self.parent_namespaces);
+                let tags = TagsOfRequestedObjects::default();
+                let table = ActionOnTable {
+                    info: &self.table,
+                    action: TableRelation::CanGetMetadata,
+                };
+                let view = ActionOnView {
+                    info: &self.view,
+                    action: ViewRelation::CanGetMetadata,
+                };
+                let generic_table = ActionOnGenericTable {
+                    info: &self.generic_table,
+                    action: GenericTableRelation::CanGetMetadata,
+                };
+                let on_table = authorizer
+                    .are_allowed_table_actions_impl(
+                        metadata,
+                        principal,
+                        warehouse,
+                        parents,
+                        &[(&self.namespace, table)],
+                        &tags,
+                    )
+                    .await;
+                let on_view = authorizer
+                    .are_allowed_view_actions_impl(
+                        metadata,
+                        principal,
+                        warehouse,
+                        parents,
+                        &[(&self.namespace, view)],
+                        &tags,
+                    )
+                    .await;
+                let on_generic_table = authorizer
+                    .are_allowed_generic_table_actions_impl(
+                        metadata,
+                        principal,
+                        warehouse,
+                        parents,
+                        &[(&self.namespace, generic_table)],
+                        &tags,
+                    )
+                    .await;
+                [on_table, on_view, on_generic_table].map(|result| match result {
+                    Ok(decisions) => Some(decisions.into_iter().map(|d| d.allowed).collect()),
+                    Err(IsAllowedActionError::CannotInspectPermissions(_)) => None,
+                    Err(
+                        error @ (IsAllowedActionError::AuthorizationBackendUnavailable(_)
+                        | IsAllowedActionError::BadRequest(_)
+                        | IsAllowedActionError::CountMismatch(_)
+                        | IsAllowedActionError::InternalError(_)),
+                    ) => panic!("Expected a decision or CannotInspectPermissions, got: {error:?}"),
+                })
+            }
+        }
+
+        /// A decision on a table, view or generic table for another principal needs the
+        /// caller's right to read the assignments on that object. A delegated execution, as
+        /// for the owner of a DEFINER view, needs no such right. Either way the decision is
+        /// the principal's, not the caller's.
+        #[tokio::test]
+        async fn test_tabular_actions_for_another_principal_need_the_inspection_right() {
+            let authorizer = new_authorizer_in_empty_store().await;
+            let caller_id = UserId::new_unchecked("oidc", "caller");
+            let owner_id = UserId::new_unchecked("oidc", "owner");
+            let owner = UserOrRole::User(owner_id.clone());
+            let caller = RequestMetadata::test_user(caller_id.clone());
+            let owner_metadata = RequestMetadata::test_user(owner_id);
+            let tabulars = TabularsInNamespace::new();
+            let warehouse_id = tabulars.warehouse.warehouse_id;
+            let namespace_id = tabulars.namespace.namespace_id();
+            let (table_id, view_id, generic_table_id) = (
+                tabulars.table.tabular_id,
+                tabulars.view.tabular_id,
+                tabulars.generic_table.tabular_id,
+            );
+
+            // The owner creates all three: the owner may read their metadata, the caller may not.
+            authorizer
+                .create_table(&owner_metadata, warehouse_id, table_id, namespace_id)
+                .await
+                .unwrap();
+            authorizer
+                .create_view(&owner_metadata, warehouse_id, view_id, namespace_id)
+                .await
+                .unwrap();
+            authorizer
+                .create_generic_table(
+                    &owner_metadata,
+                    warehouse_id,
+                    generic_table_id,
+                    namespace_id,
+                )
+                .await
+                .unwrap();
+
+            let allowed = || Some(vec![true]);
+            let refused = || Some(vec![false]);
+            let for_other_user = ActingPrincipal::for_user(Some(&owner));
+            let for_view_owner = ActingPrincipal::definer_view_owner(owner.clone());
+
+            assert_eq!(
+                tabulars
+                    .decide(&authorizer, &caller, &ActingPrincipal::caller())
+                    .await,
+                [refused(), refused(), refused()]
+            );
+            assert_eq!(
+                tabulars.decide(&authorizer, &caller, &for_other_user).await,
+                [None, None, None]
+            );
+            assert_eq!(
+                tabulars.decide(&authorizer, &caller, &for_view_owner).await,
+                [allowed(), allowed(), allowed()]
+            );
+
+            // With the right to read the assignments, the caller gets the other user's decision.
+            let may_read_assignments = |relation: String, object: String| TupleKey {
+                user: caller_id.to_openfga(),
+                relation,
+                object,
+                condition: None,
+            };
+            authorizer
+                .write(
+                    Some(vec![
+                        may_read_assignments(
+                            TableRelation::ManageGrants.to_string(),
+                            (warehouse_id, table_id).to_openfga(),
+                        ),
+                        may_read_assignments(
+                            ViewRelation::ManageGrants.to_string(),
+                            (warehouse_id, view_id).to_openfga(),
+                        ),
+                        may_read_assignments(
+                            GenericTableRelation::ManageGrants.to_string(),
+                            (warehouse_id, generic_table_id).to_openfga(),
+                        ),
+                    ]),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                tabulars.decide(&authorizer, &caller, &for_other_user).await,
+                [allowed(), allowed(), allowed()]
+            );
         }
 
         #[tokio::test]

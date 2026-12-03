@@ -376,8 +376,8 @@ impl ViewInfo {
 }
 
 #[cfg(feature = "test-utils")]
-impl GenericTabularInfo {
-    /// Create a test `GenericTabularInfo` with the given IDs and dummy values.
+impl<T: std::fmt::Debug + std::fmt::Display + PartialEq + Copy> TabularInfo<T> {
+    /// Create a test `TabularInfo` with the given IDs and dummy values.
     ///
     /// # Panics
     /// Panics if the hardcoded S3 location cannot be parsed (never in practice).
@@ -385,24 +385,22 @@ impl GenericTabularInfo {
     pub fn test_default(
         warehouse_id: WarehouseId,
         namespace_id: NamespaceId,
-        generic_table_id: GenericTableId,
+        tabular_id: T,
     ) -> Self {
         use std::str::FromStr;
         let tabular_ident = TableIdent::new(
             iceberg::NamespaceIdent::new("test".to_string()),
-            format!("generic_table_{generic_table_id}"),
+            format!("tabular_{tabular_id}"),
         );
-        let location = Location::from_str(&format!(
-            "s3://bucket/path/to/generic_table_{generic_table_id}"
-        ))
-        .unwrap();
-        GenericTabularInfo {
+        let location =
+            Location::from_str(&format!("s3://bucket/path/to/tabular_{tabular_id}")).unwrap();
+        TabularInfo {
             warehouse_id,
             namespace_id,
             namespace_version: 0.into(),
             warehouse_version: 0.into(),
             tabular_ident,
-            tabular_id: generic_table_id,
+            tabular_id,
             metadata_location: None,
             location,
             protected: false,
