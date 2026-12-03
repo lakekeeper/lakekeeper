@@ -43,16 +43,20 @@ pub(super) fn require_asks<A: Clone + PartialEq>(can_see: &A, actions: &[A]) -> 
 /// The actions that read the object's grants also make the object visible: reading who
 /// holds access discloses more than that the object exists. Without this, a caller who
 /// manages only grants could write grants but never read them back. `reads_grants` tells
-/// those actions.
+/// those actions. They stand in for the first decision only if the caller did not require the
+/// can-see action itself: `can_see_is_required` tells whether it did, because
+/// [`require_asks`] asks that action once.
 pub(super) fn conclude_require<A>(
     decided: impl IntoIterator<Item = (A, bool)>,
+    can_see_is_required: bool,
     reads_grants: impl Fn(&A) -> bool,
 ) -> ObjectAccessOutcome<A> {
     let mut decided = decided.into_iter();
     let can_see = decided.next().is_some_and(|(_, allowed)| allowed);
     let decided: Vec<(A, bool)> = decided.collect();
-    let only_reads_grants =
-        !decided.is_empty() && decided.iter().all(|(action, _)| reads_grants(action));
+    let only_reads_grants = !can_see_is_required
+        && !decided.is_empty()
+        && decided.iter().all(|(action, _)| reads_grants(action));
     match decided.into_iter().find(|(_, allowed)| !allowed) {
         Some((action, _)) if can_see => ObjectAccessOutcome::Forbidden(action),
         None if can_see || only_reads_grants => ObjectAccessOutcome::Allowed,
@@ -112,31 +116,54 @@ mod tests {
             Rename,
             ReadGrants,
         }
-        /// (each action asked with its decision, "can see" first; expected)
-        type Case = (&'static [(Action, bool)], ObjectAccessOutcome<Action>);
+        /// (each action asked with its decision, "can see" first; whether the caller
+        /// required "can see" itself; expected)
+        type Case = (&'static [(Action, bool)], bool, ObjectAccessOutcome<Action>);
 
-        let cases: [Case; 9] = [
-            (&[(CanSee, true)], Allowed),
-            (&[(CanSee, true), (Drop, true), (Rename, true)], Allowed),
+        let cases: [Case; 13] = [
+            (&[(CanSee, true)], false, Allowed),
+            (
+                &[(CanSee, true), (Drop, true), (Rename, true)],
+                false,
+                Allowed,
+            ),
             (
                 &[(CanSee, true), (Drop, false), (Rename, false)],
+                false,
                 Forbidden(Drop),
             ),
             (
                 &[(CanSee, true), (Drop, true), (Rename, false)],
+                false,
                 Forbidden(Rename),
             ),
-            (&[(CanSee, false)], Hidden),
-            (&[(CanSee, false), (Drop, true)], Hidden),
-            (&[(CanSee, false), (ReadGrants, true)], Allowed),
-            (&[(CanSee, false), (ReadGrants, false)], Hidden),
-            (&[(CanSee, false), (ReadGrants, true), (Drop, true)], Hidden),
+            (&[(CanSee, false)], false, Hidden),
+            (&[(CanSee, false), (Drop, true)], false, Hidden),
+            (&[(CanSee, false), (ReadGrants, true)], false, Allowed),
+            (&[(CanSee, false), (ReadGrants, false)], false, Hidden),
+            (
+                &[(CanSee, false), (ReadGrants, true), (Drop, true)],
+                false,
+                Hidden,
+            ),
+            // A grant read does not stand in for a required "can see".
+            (&[(CanSee, false), (ReadGrants, true)], true, Hidden),
+            (&[(CanSee, true), (ReadGrants, true)], true, Allowed),
+            (
+                &[(CanSee, true), (ReadGrants, false)],
+                true,
+                Forbidden(ReadGrants),
+            ),
+            (&[(CanSee, false)], true, Hidden),
         ];
-        for (decided, expected) in cases {
+        for (decided, can_see_is_required, expected) in cases {
+            let concluded =
+                conclude_require(decided.iter().copied(), can_see_is_required, |action| {
+                    *action == ReadGrants
+                });
             assert_eq!(
-                conclude_require(decided.iter().copied(), |action| *action == ReadGrants),
-                expected,
-                "decided: {decided:?}"
+                concluded, expected,
+                "decided: {decided:?}, can see required: {can_see_is_required}"
             );
         }
     }

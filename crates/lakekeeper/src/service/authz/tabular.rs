@@ -357,14 +357,17 @@ where
         FoundOrMissing::Found(scope) => scope,
         FoundOrMissing::Missing(missing) => return Err(K::not_found(missing)),
     };
-    let asked = require_asks(&K::can_see(), actions);
+    let can_see = K::can_see();
+    let can_see_is_required = actions.contains(&can_see);
+    let asked = require_asks(&can_see, actions);
     let principal = ActingPrincipal::caller();
     let allowed = are_allowed_actions_on_scope::<K, A, I, _>(
         authorizer, metadata, &scope, &principal, &asked,
     )
     .await?;
     let warehouse_id = scope.warehouse().warehouse_id;
-    match conclude_require(asked.into_iter().zip(allowed), K::reads_grants) {
+    let decided = asked.into_iter().zip(allowed);
+    match conclude_require(decided, can_see_is_required, K::reads_grants) {
         ObjectAccessOutcome::Allowed => Ok(scope),
         ObjectAccessOutcome::Forbidden(action) => Err(K::forbidden(
             warehouse_id,
@@ -830,7 +833,8 @@ where
                 (ask.action, allowed.allowed),
             ];
             let requested = ask.tabular.requested().clone();
-            let refusal = match conclude_require(decided, K::reads_grants) {
+            // The action is decided next to "can see" also when it is that action.
+            let refusal = match conclude_require(decided, false, K::reads_grants) {
                 ObjectAccessOutcome::Allowed => return None,
                 ObjectAccessOutcome::Hidden => {
                     Refusal::Hides(K::hidden(warehouse_id, requested, false).into())

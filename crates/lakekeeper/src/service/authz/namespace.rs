@@ -337,7 +337,9 @@ pub trait AuthzNamespaceOps: Authorizer {
     ) -> Result<NamespaceDecisionScope, RequireNamespaceActionError> {
         let scope = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
         let actions: Vec<Self::NamespaceAction> = actions.iter().cloned().map(Into::into).collect();
-        let asked = require_asks(&CAN_SEE_PERMISSION.into(), &actions);
+        let can_see: Self::NamespaceAction = CAN_SEE_PERMISSION.into();
+        let can_see_is_required = actions.contains(&can_see);
+        let asked = require_asks(&can_see, &actions);
         let namespace = &scope.namespace().namespace;
         let checks: Vec<(&NamespaceWithParent, Self::NamespaceAction)> = asked
             .iter()
@@ -357,6 +359,7 @@ pub trait AuthzNamespaceOps: Authorizer {
         let warehouse_id = scope.warehouse().warehouse_id;
         match conclude_require(
             asked.into_iter().zip(allowed),
+            can_see_is_required,
             NamespaceAction::reads_grants,
         ) {
             ObjectAccessOutcome::Allowed => Ok(scope),
@@ -652,6 +655,48 @@ mod tests {
                 ),
                 "{failure_entity_type:?}"
             );
+        }
+    }
+
+    /// A grant read makes a namespace visible for a caller who requires only that. It does
+    /// not stand in for `GetMetadata` that the caller requires itself.
+    #[tokio::test]
+    async fn test_a_grant_read_does_not_stand_in_for_a_required_get_metadata() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace_id = NamespaceId::new_random();
+        let scope = || {
+            NamespaceDecisionScope::new(
+                Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+                NamespaceHierarchy::new_with_id(warehouse_id, namespace_id),
+                NamespaceIdentOrId::Id(namespace_id),
+            )
+        };
+        let authz = HidingAuthorizer::new();
+        authz.block_action_exact("namespace:GetMetadata");
+        let hidden = (
+            404,
+            "NoSuchNamespaceException".to_string(),
+            CannotSeeResource,
+        );
+        let (get_metadata, read_grants) = (
+            CatalogNamespaceAction::GetMetadata,
+            CatalogNamespaceAction::ReadGrants,
+        );
+
+        // (the actions the caller requires, the answer; `None` if allowed)
+        let cases = [
+            (vec![read_grants.clone()], None),
+            (
+                vec![get_metadata.clone(), read_grants.clone()],
+                Some(hidden.clone()),
+            ),
+            (vec![read_grants, get_metadata], Some(hidden)),
+        ];
+        for (actions, expected) in cases {
+            let result = authz
+                .require_namespace_actions(&caller(), scope().into(), &actions)
+                .await;
+            assert_eq!(result.err().map(answer), expected, "actions: {actions:?}");
         }
     }
 

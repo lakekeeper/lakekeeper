@@ -413,7 +413,9 @@ async fn require_and_decide_on_warehouse<Z: Authorizer, const N: usize>(
     optional: [Z::WarehouseAction; N],
 ) -> Result<(WarehouseDecisionScope, [bool; N]), RequireWarehouseActionError> {
     let scope = warehouse.open_or(|missing| AuthZCannotUseWarehouseId::new_missing(&missing))?;
-    let required = require_asks(&CAN_SEE_PERMISSION.into(), &required);
+    let can_see: Z::WarehouseAction = CAN_SEE_PERMISSION.into();
+    let can_see_is_required = required.contains(&can_see);
+    let required = require_asks(&can_see, &required);
     let asked: Vec<Z::WarehouseAction> = required.iter().chain(&optional).cloned().collect();
     let mut allowed = authorizer
         .are_allowed_warehouse_actions_vec(metadata, None, &scope, &asked)
@@ -427,6 +429,7 @@ async fn require_and_decide_on_warehouse<Z: Authorizer, const N: usize>(
     let warehouse_id = scope.warehouse().warehouse_id;
     match conclude_require(
         required.into_iter().zip(allowed),
+        can_see_is_required,
         WarehouseAction::reads_grants,
     ) {
         ObjectAccessOutcome::Allowed => Ok((scope, optional_allowed)),
@@ -736,6 +739,50 @@ mod tests {
             let result = result.map(|(_, optional)| optional).map_err(answer);
             assert_eq!(result, expected, "case: {case}");
             assert_eq!(calls.load(Ordering::Relaxed), 1, "case: {case}");
+        }
+    }
+
+    /// A grant read makes a warehouse visible for a caller who requires only that. It does
+    /// not stand in for `Use` that the caller requires itself.
+    #[tokio::test]
+    async fn test_a_grant_read_does_not_stand_in_for_a_required_use() {
+        let warehouse_id = WarehouseId::new_random();
+        let authz = HidingAuthorizer::new();
+        authz.block_action_exact("warehouse:Use");
+        let hidden = (
+            404,
+            "NoSuchWarehouseException".to_string(),
+            CannotSeeResource,
+        );
+        let (use_warehouse, read_grants) = (
+            CatalogWarehouseAction::Use,
+            CatalogWarehouseAction::ReadGrants,
+        );
+
+        // (the actions the caller requires, the answer; `None` if allowed)
+        let cases = [
+            (vec![read_grants.clone()], None),
+            (
+                vec![use_warehouse.clone(), read_grants.clone()],
+                Some(hidden.clone()),
+            ),
+            (vec![read_grants, use_warehouse], Some(hidden)),
+        ];
+        for (actions, expected) in cases {
+            let required = authz
+                .require_warehouse_actions(&caller(), scope(warehouse_id).into(), &actions)
+                .await;
+            assert_eq!(required.err().map(answer), expected, "actions: {actions:?}");
+            let decided = authz
+                .require_warehouse_actions_and_decide(
+                    &caller(),
+                    scope(warehouse_id).into(),
+                    None,
+                    &actions,
+                    [],
+                )
+                .await;
+            assert_eq!(decided.err().map(answer), expected, "actions: {actions:?}");
         }
     }
 
