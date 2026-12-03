@@ -619,6 +619,42 @@ async fn test_cancel_soft_deletion_task_requires_undrop(pool: PgPool) {
     assert_eq!(soft_deleted_names(&ctx, warehouse_id).await, vec!["tbl"]);
 }
 
+/// A caller who may control every task of the warehouse, but may not see the table of a
+/// soft-deletion task, may not cancel that task: the cancel would restore the table. The
+/// answer is "forbidden" for the task and does not name the table.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_cancel_soft_deletion_task_of_a_hidden_table_is_forbidden_for_the_task(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        warehouse_id,
+        table_id,
+        task_id,
+        ..
+    } = soft_deleted_table_with_task(pool).await;
+    let hidden = format!("table:{warehouse_id}/{table_id}");
+    authz.hide(&hidden);
+
+    let err = cancel_tasks(&ctx, warehouse_id, vec![task_id])
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.code, http::StatusCode::FORBIDDEN, "{err:?}");
+    assert_eq!(err.error.r#type, "TaskCancelForbidden");
+    assert_eq!(
+        err.error.message,
+        format!(
+            "Not authorized to cancel task {task_id}: cancelling it restores the object the task would delete, and that needs `undrop` on the object."
+        )
+    );
+
+    authz.unhide(&hidden);
+    assert_eq!(
+        scheduled_tasks(&ctx, warehouse_id, &EXPIRATION_QUEUE_NAME).await,
+        vec![task_id]
+    );
+    assert_eq!(soft_deleted_names(&ctx, warehouse_id).await, vec!["tbl"]);
+}
+
 #[lakekeeper_storage_postgres::db_test]
 async fn test_cancel_soft_deletion_task_with_undrop_restores_the_table(pool: PgPool) {
     let SoftDeletedTable {

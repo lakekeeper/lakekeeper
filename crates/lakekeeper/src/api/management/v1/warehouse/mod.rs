@@ -8,7 +8,7 @@ use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
-pub(crate) use undrop::require_undrop_in_warehouse;
+pub(crate) use undrop::require_undrop_for_task_cancel;
 
 use super::{DeleteWarehouseQuery, ProtectionResponse};
 pub use crate::service::{

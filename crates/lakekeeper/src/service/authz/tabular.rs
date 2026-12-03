@@ -26,7 +26,6 @@ use crate::{
             access_check::{
                 AccessCheckFacts, ActingPrincipal, AuthorizerDecisions, are_allowed_actions,
             },
-            answer_for_task,
             hiding_rules::{
                 ObjectAccessOutcome, Refusal, apply_hiding_rules, conclude_require, require_asks,
             },
@@ -572,10 +571,12 @@ where
 /// The refusal that answers for `tasks`, in request order, if one is refused. `decided` holds
 /// the refusals of the tasks' tabulars, by their position in the batch, which lists the
 /// tabulars in the order of their tasks, each with the type of the entity that failed. A task
-/// that is missing, or whose tabular is hidden, answers "task not found" before a refused one.
+/// that is missing answers "task not found", and a task whose tabular is missing or hidden
+/// answers what `answer_hidden` gives for it; the first of them answers before a refused one.
 pub(super) fn refusal_for_tasks(
     tasks: Vec<RequestedTask>,
     decided: Vec<(usize, Refusal<AuthZError>, EntityType)>,
+    answer_hidden: fn(TaskId, AuthZError, EntityType) -> AuthZError,
 ) -> Option<AuthZError> {
     // The position in the request and the id of each task of a tabular, in batch order.
     let tasks_of_tabulars: Vec<(usize, TaskId)> = tasks
@@ -603,7 +604,7 @@ pub(super) fn refusal_for_tasks(
         refusals.push(match (tasks_of_tabulars.get(batch_position), refusal) {
             (Some(&(position, task_id)), Refusal::Hides(refusal)) => (
                 position,
-                Refusal::Hides(answer_for_task(task_id, refusal, failed)),
+                Refusal::Hides(answer_hidden(task_id, refusal, failed)),
             ),
             (Some(&(position, _)), refusal) => (position, refusal),
             // A refusal of a batch without a task of a tabular answers after the tasks.
@@ -612,6 +613,41 @@ pub(super) fn refusal_for_tasks(
     }
     refusals.sort_unstable_by_key(|(position, _)| *position);
     apply_hiding_rules(refusals.into_iter().map(|(_, refusal)| refusal))
+}
+
+/// The refusals of the tabulars of tasks, which `batch` names in the order of their tasks,
+/// each with its position in the batch and the type of the entity that failed: one call of the
+/// authorizer per kind.
+pub(super) async fn refusals_on_tabulars_of_tasks<A: Authorizer>(
+    authorizer: &A,
+    metadata: &RequestMetadata,
+    batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+    table_action: &A::TableAction,
+    view_action: &A::ViewAction,
+    generic_table_action: &A::GenericTableAction,
+) -> Result<Vec<(usize, Refusal<AuthZError>, EntityType)>, IsAllowedActionError> {
+    let batch = match open_batch(batch) {
+        Ok(batch) => batch,
+        // The warehouse of the batch is still out of date after a reload: it hides every
+        // tabular, and the first of them in request order answers.
+        Err(refusal) => return Ok(vec![(0, Refusal::Hides(refusal), EntityType::Warehouse)]),
+    };
+    let refusals = refusals_on_named_tabulars(
+        authorizer,
+        metadata,
+        &batch,
+        table_action,
+        view_action,
+        generic_table_action,
+    )
+    .await?;
+    Ok(refusals
+        .into_iter()
+        .map(|(position, refusal)| {
+            let tabular = entity_type_of(&batch.named_tabulars()[position]);
+            (position, refusal, tabular)
+        })
+        .collect())
 }
 
 /// The entity type of `named`.
@@ -835,7 +871,7 @@ mod tests {
         TagId, TagSource, TagTarget, TagWithName, TagsToRead, UserId, ViewId, ViewOrTableInfo,
         authz::{
             AuthZGenericTableOps as _, AuthZTableOps as _, AuthZViewOps as _,
-            BackendUnavailableOrCountMismatch, tests::HidingAuthorizer,
+            BackendUnavailableOrCountMismatch, answer_for_task, tests::HidingAuthorizer,
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource as _, context::EntityType,
@@ -920,6 +956,7 @@ mod tests {
                 RequestedTask::OfTabular(of_hidden),
             ],
             vec![(0, Refusal::Hides(hidden()), EntityType::Table)],
+            answer_for_task,
         );
         assert_eq!(task_answer(answered.unwrap()), missing_task());
 
@@ -929,6 +966,7 @@ mod tests {
                 RequestedTask::OfTabular(of_hidden),
             ],
             vec![(0, Refusal::Hides(hidden()), EntityType::Warehouse)],
+            answer_for_task,
         );
         assert_eq!(task_answer(answered.unwrap()), missing_task());
 
@@ -938,6 +976,7 @@ mod tests {
                 RequestedTask::Missing(missing),
             ],
             vec![(0, Refusal::Hides(hidden()), EntityType::Warehouse)],
+            answer_for_task,
         );
         assert_eq!(
             task_answer(answered.unwrap()),
@@ -1352,6 +1391,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(allowed.named_tabulars().len(), 2);
+    }
+
+    /// A cancel of soft-deletion tasks restores their tabulars. The first task in request
+    /// order whose tabular is missing or hidden answers that its cancel is forbidden, and does
+    /// not name the tabular. A tabular the caller may see but not undrop answers "forbidden"
+    /// for the tabular.
+    #[tokio::test]
+    async fn test_a_cancel_answers_forbidden_on_the_task_of_a_missing_or_hidden_tabular() {
+        let warehouse_id = WarehouseId::new_random();
+        let table_id = TableId::new_random();
+        let view_id = ViewId::new_random();
+        let generic_table_id = GenericTableId::new_random();
+        let task = || TaskId::from(uuid::Uuid::now_v7());
+        let (of_table, of_view, of_generic_table) = (task(), task(), task());
+        let table = || {
+            let table = scope_of(warehouse_id, table_id, TableIdentOrId::from(table_id));
+            NamedTabular::Table(FoundOrMissing::Found(table))
+        };
+        let hidden_view = || {
+            let view = scope_of(warehouse_id, view_id, ViewIdentOrId::from(view_id));
+            NamedTabular::View(FoundOrMissing::Found(view))
+        };
+        let missing_generic_table = || {
+            let requested = GenericTableIdentOrId::from(generic_table_id);
+            let missing = MissingObject::new(warehouse_id, requested, None);
+            NamedTabular::GenericTable(FoundOrMissing::Missing(missing))
+        };
+        let cancel_forbidden = |task_id: TaskId, reason, failed| {
+            let message = format!(
+                "Not authorized to cancel task {task_id}: cancelling it restores the object the task would delete, and that needs `undrop` on the object."
+            );
+            let error_type = "TaskCancelForbidden".to_string();
+            (403, error_type, message, reason, Some(failed))
+        };
+        let undrop_forbidden = task_answer(
+            AuthZTableActionForbidden::new(
+                warehouse_id,
+                TableIdentOrId::from(table_id),
+                &CatalogTableAction::Undrop,
+            )
+            .into(),
+        );
+        let authz = HidingAuthorizer::new();
+        authz.hide(&format!("view:{warehouse_id}/{view_id}"));
+        authz.block_action("table:Undrop");
+
+        // (the tasks with their tabulars in request order, the answer)
+        let cases = [
+            (
+                vec![
+                    (of_table, table()),
+                    (of_view, hidden_view()),
+                    (of_generic_table, missing_generic_table()),
+                ],
+                cancel_forbidden(of_view, CannotSeeResource, EntityType::View),
+            ),
+            (
+                vec![
+                    (of_table, table()),
+                    (of_generic_table, missing_generic_table()),
+                    (of_view, hidden_view()),
+                ],
+                cancel_forbidden(of_generic_table, ResourceNotFound, EntityType::GenericTable),
+            ),
+            (vec![(of_table, table())], undrop_forbidden),
+        ];
+        for (i, (cancelled, expected)) in cases.into_iter().enumerate() {
+            let (tasks, named): (Vec<TaskId>, Vec<NamedTabular>) = cancelled.into_iter().unzip();
+            let error = authz
+                .require_undrop_for_task_cancel(&caller(), batch_of(warehouse_id, named), &tasks)
+                .await
+                .unwrap_err();
+            assert_eq!(task_answer(error), expected, "case {i}");
+        }
+
+        HidingAuthorizer::new()
+            .require_undrop_for_task_cancel(
+                &caller(),
+                batch_of(warehouse_id, vec![table(), hidden_view()]),
+                &[of_table, of_view],
+            )
+            .await
+            .unwrap();
     }
 
     /// A batch whose warehouse is missing answers "not found" for its first tabular; the

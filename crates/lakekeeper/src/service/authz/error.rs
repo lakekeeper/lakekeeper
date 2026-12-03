@@ -460,6 +460,69 @@ pub(crate) fn answer_for_task(
     }
 }
 
+/// The answer of a refusal on the tabular, of type `tabular`, of the soft-deletion task
+/// `task_id` that a request cancels: a tabular that is missing or hidden answers that the
+/// cancel is forbidden, recorded with what happened; any other refusal answers as it is.
+pub(crate) fn answer_for_cancelled_task(
+    task_id: TaskId,
+    refusal: AuthZError,
+    tabular: EntityType,
+) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let failure_entity_type = refusal.failure_entity_type().unwrap_or(tabular);
+            AuthZCannotCancelTask::new(task_id, reason, failure_entity_type).into()
+        }
+        _ => refusal,
+    }
+}
+
+/// A cancel of a soft-deletion task, refused because it restores a table, view or generic
+/// table that is missing or that the caller may not see. The caller may see the task, so the
+/// answer names the task and says what the cancel needs; it does not name the object. The
+/// record gets the reason and the type of the entity that failed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthZCannotCancelTask {
+    task_id: TaskId,
+    reason: AuthorizationFailureReason,
+    failure_entity_type: EntityType,
+}
+
+impl AuthZCannotCancelTask {
+    #[must_use]
+    pub(crate) fn new(
+        task_id: TaskId,
+        reason: AuthorizationFailureReason,
+        failure_entity_type: EntityType,
+    ) -> Self {
+        Self {
+            task_id,
+            reason,
+            failure_entity_type,
+        }
+    }
+}
+
+impl AuthorizationFailureSource for AuthZCannotCancelTask {
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        self.reason.clone()
+    }
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        Some(self.failure_entity_type)
+    }
+    fn into_error_model(self) -> ErrorModel {
+        let task_id = self.task_id;
+        ErrorModel::forbidden(
+            format!(
+                "Not authorized to cancel task {task_id}: cancelling it restores the object the task would delete, and that needs `undrop` on the object."
+            ),
+            "TaskCancelForbidden",
+            None,
+        )
+    }
+}
+
 #[derive(Debug, derive_more::From)]
 pub enum AuthZError {
     RequireWarehouseActionError(RequireWarehouseActionError),
@@ -511,6 +574,7 @@ pub enum AuthZError {
     ListGrantsStoreError(crate::service::ListGrantsStoreError),
     ResolveRequestedObjectsError(crate::service::requested_objects::ResolveRequestedObjectsError),
     RefusalAnsweredAsNotFound(RefusalAnsweredAsNotFound),
+    AuthZCannotCancelTask(AuthZCannotCancelTask),
 }
 impl From<ResolveTasksError> for AuthZError {
     fn from(err: ResolveTasksError) -> Self {
@@ -617,7 +681,8 @@ delegate_authorization_failure_source!(AuthZError => {
     ApplyGrantsStoreError,
     ListGrantsStoreError,
     ResolveRequestedObjectsError,
-    RefusalAnsweredAsNotFound
+    RefusalAnsweredAsNotFound,
+    AuthZCannotCancelTask
 });
 
 #[cfg(test)]

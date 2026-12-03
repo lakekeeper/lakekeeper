@@ -12,6 +12,7 @@ use crate::{
             WarehouseDecisionScope, resolve_tabular_batch_by_id,
             resolve_tabular_batch_by_id_in_warehouse, resolve_warehouse_by_id,
         },
+        tasks::TaskId,
     },
 };
 
@@ -56,32 +57,27 @@ pub(crate) async fn require_undrop_permissions<
     Ok(tabulars.warehouse().clone())
 }
 
-/// `Undrop` on each of `request`, in the warehouse of `warehouse`, which the caller is
-/// already allowed to use. The first missing or hidden tabular in request order answers, before
-/// any forbidden one.
-pub(crate) async fn require_undrop_in_warehouse<
+/// `Undrop` on the tabular of each soft-deletion task of `cancelled`, in the warehouse of
+/// `warehouse`, which the caller is already allowed to use: a cancel restores the tabular of
+/// its task. The first task in request order whose tabular is missing or hidden answers that
+/// its cancel is forbidden, before any tabular the caller may see but not undrop.
+pub(crate) async fn require_undrop_for_task_cancel<
     A: Authorizer + Clone,
     C: CatalogStore,
     S: SecretStore,
 >(
     state: &State<A, C, S>,
     warehouse: &WarehouseDecisionScope,
-    request: &[TabularId],
+    cancelled: &[(TaskId, TabularId)],
     request_metadata: &RequestMetadata,
 ) -> Result<(), AuthZError> {
+    let (tasks, tabulars): (Vec<TaskId>, Vec<TabularId>) = cancelled.iter().copied().unzip();
     let tabulars =
-        resolve_tabular_batch_by_id_in_warehouse(state, warehouse, request, UNDROP_FLAGS).await?;
+        resolve_tabular_batch_by_id_in_warehouse(state, warehouse, &tabulars, UNDROP_FLAGS).await?;
     state
         .authz
-        .require_tabular_actions(
-            request_metadata,
-            tabulars,
-            CatalogTableAction::Undrop,
-            CatalogViewAction::Undrop,
-            CatalogGenericTableAction::Undrop,
-        )
-        .await?;
-    Ok(())
+        .require_undrop_for_task_cancel(request_metadata, tabulars, &tasks)
+        .await
 }
 
 #[derive(Debug)]

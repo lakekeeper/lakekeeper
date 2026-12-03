@@ -13,7 +13,7 @@ use crate::{
     api::{
         ApiContext,
         management::v1::{
-            ApiServer, impl_arc_into_response, warehouse::require_undrop_in_warehouse,
+            ApiServer, impl_arc_into_response, warehouse::require_undrop_for_task_cancel,
         },
     },
     request_metadata::{ProjectIdMissing, RequestMetadata},
@@ -1474,7 +1474,8 @@ async fn check_control_tasks_authorization<
         .filter_map(|task_id| resolved_tasks.get(task_id))
         .collect_vec();
 
-    let tabular_expiration_entities = tasks
+    // The soft-deletion tasks of the request, each with the tabular it would delete.
+    let soft_deletion_tasks = tasks
         .iter()
         .filter_map(|resolved_task| {
             // Match the current name and the pre-rename alias so cancelling a
@@ -1483,19 +1484,23 @@ async fn check_control_tasks_authorization<
             if resolved_task.queue_name == *SOFT_DELETION_QUEUE_NAME
                 || resolved_task.queue_name == *SOFT_DELETION_LEGACY_QUEUE_NAME
             {
-                let resolved_task = &resolved_task.entity;
-                match resolved_task {
+                let tabular_id = match &resolved_task.entity {
                     ResolvedTaskEntity::Table(t) => Some(TabularId::Table(t.table_id)),
                     ResolvedTaskEntity::View(v) => Some(TabularId::View(v.view_id)),
                     ResolvedTaskEntity::GenericTable(g) => {
                         Some(TabularId::GenericTable(g.generic_table_id))
                     }
                     ResolvedTaskEntity::Warehouse(_) | ResolvedTaskEntity::Project => None, // Project not returned due to scope
-                }
+                };
+                tabular_id.map(|tabular_id| (resolved_task.task_id, tabular_id))
             } else {
                 None
             }
         })
+        .collect_vec();
+    let tabular_expiration_entities = soft_deletion_tasks
+        .iter()
+        .map(|(_, tabular_id)| *tabular_id)
         .collect_vec();
     if authz_control_all {
         // A permission on every task of the warehouse: only a missing task answers.
@@ -1521,14 +1526,9 @@ async fn check_control_tasks_authorization<
     }
     // Cancelling a soft-deletion task undrops its tabular, so it needs `undrop` on it,
     // whatever task permissions the caller holds.
-    if query.action == ControlTaskAction::Cancel && !tabular_expiration_entities.is_empty() {
-        require_undrop_in_warehouse(
-            state,
-            &warehouse,
-            &tabular_expiration_entities,
-            request_metadata,
-        )
-        .await?;
+    if query.action == ControlTaskAction::Cancel && !soft_deletion_tasks.is_empty() {
+        require_undrop_for_task_cancel(state, &warehouse, &soft_deletion_tasks, request_metadata)
+            .await?;
     }
     Ok((warehouse, tabular_expiration_entities))
 }

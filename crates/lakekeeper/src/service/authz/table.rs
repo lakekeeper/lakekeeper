@@ -18,16 +18,18 @@ use crate::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
-            CatalogTableAction, CatalogWarehouseAction, IsAllowedActionError, MustUse, UserOrRole,
+            CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
+            CatalogWarehouseAction, IsAllowedActionError, MustUse, UserOrRole,
             access_check::ActingPrincipal,
+            answer_for_cancelled_task, answer_for_task,
             hiding_rules::Refusal,
             load_chain::{LoadChainTarget, allowed, decide_load_chain},
             tabular::{
                 GenericTableKind, NamedAsk, TableKind, ViewKind, answer_in_request_order,
                 are_allowed_actions_in_batch, are_allowed_actions_on_scope,
-                are_allowed_actions_on_scope_arr, decide_named_tabulars, entity_type_of,
-                missing_refusal, open_batch, refusal_for_tasks, refusals_on_named_tabulars,
-                require_actions_on_tabular,
+                are_allowed_actions_on_scope_arr, decide_named_tabulars, missing_refusal,
+                open_batch, refusal_for_tasks, refusals_on_named_tabulars,
+                refusals_on_tabulars_of_tasks, require_actions_on_tabular,
             },
         },
         events::{
@@ -500,27 +502,45 @@ pub trait AuthZTableOps: Authorizer {
         view_action: impl Into<Self::ViewAction> + Send,
         generic_table_action: impl Into<Self::GenericTableAction> + Send,
     ) -> Result<(), AuthZError> {
-        let decided = match open_batch(batch) {
-            Ok(batch) => refusals_on_named_tabulars(
-                self,
-                metadata,
-                &batch,
-                &table_action.into(),
-                &view_action.into(),
-                &generic_table_action.into(),
-            )
-            .await?
-            .into_iter()
-            .map(|(position, refusal)| {
-                let tabular = entity_type_of(&batch.named_tabulars()[position]);
-                (position, refusal, tabular)
-            })
-            .collect(),
-            // The warehouse of the batch is still out of date after a reload: it hides every
-            // tabular, and the first of them in request order answers.
-            Err(refusal) => vec![(0, Refusal::Hides(refusal), EntityType::Warehouse)],
-        };
-        refusal_for_tasks(tasks, decided).map_or(Ok(()), Err)
+        let decided = refusals_on_tabulars_of_tasks(
+            self,
+            metadata,
+            batch,
+            &table_action.into(),
+            &view_action.into(),
+            &generic_table_action.into(),
+        )
+        .await?;
+        refusal_for_tasks(tasks, decided, answer_for_task).map_or(Ok(()), Err)
+    }
+
+    /// Requires `Undrop` on the tabular of each of `tasks`, the soft-deletion tasks a request
+    /// cancels: a cancel restores the tabular of its task. `batch` names the tabulars in the
+    /// order of the tasks: one call of the authorizer per kind. A task whose tabular is
+    /// missing or hidden answers that its cancel is forbidden, and does not name the tabular;
+    /// the first such task in request order answers, before a tabular the caller may see but
+    /// not undrop.
+    async fn require_undrop_for_task_cancel(
+        &self,
+        metadata: &RequestMetadata,
+        batch: AwaitingAuthorization<ObjectBatchDecisionScope>,
+        tasks: &[TaskId],
+    ) -> Result<(), AuthZError> {
+        let decided = refusals_on_tabulars_of_tasks(
+            self,
+            metadata,
+            batch,
+            &CatalogTableAction::Undrop.into(),
+            &CatalogViewAction::Undrop.into(),
+            &CatalogGenericTableAction::Undrop.into(),
+        )
+        .await?;
+        let tasks = tasks
+            .iter()
+            .copied()
+            .map(RequestedTask::OfTabular)
+            .collect();
+        refusal_for_tasks(tasks, decided, answer_for_cancelled_task).map_or(Ok(()), Err)
     }
 
     /// As [`Self::require_tabular_actions`], and asks in the same round whether the caller
