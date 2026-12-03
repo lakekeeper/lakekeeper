@@ -16810,6 +16810,7 @@ components:
         - $ref: '#/components/schemas/TabularIdentUuidTable'
         - $ref: '#/components/schemas/TabularIdentUuidView'
         - $ref: '#/components/schemas/TabularIdentUuidGenericTable'
+      description: A table, view or generic table, by id. Keys other than `type` and `id` are refused.
       discriminator:
         propertyName: type
         mapping:
