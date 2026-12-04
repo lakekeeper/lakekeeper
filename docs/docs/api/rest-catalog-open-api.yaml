@@ -5396,6 +5396,9 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/IcebergErrorResponse'
+        text/plain:
+          schema:
+            type: string
   #######################################
   # Common examples of different values #
   #######################################
