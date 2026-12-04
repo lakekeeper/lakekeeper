@@ -58,7 +58,7 @@ use lakekeeper::{
         SyncUserRoleAssignmentsError, SyncUserRoleAssignmentsResult, TableCommit, TableCreation,
         TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags, Tag,
         TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource, TagTarget,
-        TagWithName, TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles,
+        TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles,
         UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
         UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
         UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
@@ -695,10 +695,10 @@ impl CatalogStore for super::PostgresBackend {
     }
 
     async fn list_tags_on_targets_impl(
-        targets: &[TagTarget],
+        reads: &[TagsToRead],
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        list_tags_on_targets(targets, &catalog_state.read_pool()).await
+        list_tags_on_targets(reads, &catalog_state.read_pool()).await
     }
 
     async fn list_column_tags_for_tabular_impl(

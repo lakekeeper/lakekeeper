@@ -9,6 +9,7 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBackendErrorOrBadRequest, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogServerAction,
             IsAllowedActionError, MustUse, UserOrRole,
+            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource, context::UserProvidedRole,
@@ -170,63 +171,45 @@ pub trait AuthZServerOps: Authorizer {
         for_user: Option<&UserOrRole>,
         action: impl Into<Self::ServerAction> + Send + Sync + Clone,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let [decision] = self
-            .are_allowed_server_actions_arr(metadata, for_user, &[action])
+        let decisions = self
+            .are_allowed_server_actions_vec(metadata, for_user, &[action])
             .await?
-            .into_inner();
+            .into_allowed();
+        let [decision] = decisions[..] else {
+            unreachable!("a batch of one action has one decision");
+        };
         Ok(decision.into())
     }
 
     async fn are_allowed_server_actions_vec<A: Into<Self::ServerAction> + Send + Sync + Clone>(
         &self,
         metadata: &RequestMetadata,
-        mut for_user: Option<&UserOrRole>,
+        for_user: Option<&UserOrRole>,
         actions: &[A],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        if metadata.actor().to_user_or_role().as_ref() == for_user {
-            for_user = None;
-        }
-
-        if metadata.bypasses_control_plane_authz(for_user) {
-            Ok(vec![AuthorizationDecision::allow(); actions.len()])
-        } else {
-            let converted = actions.iter().map(|a| a.clone().into()).collect::<Vec<_>>();
-            let decisions = self
-                .are_allowed_server_actions_impl(metadata, for_user, &converted)
-                .await?;
-
-            if decisions.len() != actions.len() {
-                return Err(AuthorizationCountMismatch::new(
-                    actions.len(),
-                    decisions.len(),
-                    "server",
-                )
-                .into());
-            }
-
-            Ok(decisions)
-        }
+        let actions: Vec<(Self::ServerAction, _)> = actions
+            .iter()
+            .map(|action| (action.clone().into(), AccessCheckFacts::CONTROL_PLANE))
+            .collect();
+        are_allowed_actions(
+            metadata,
+            None,
+            ActingPrincipal::for_user(for_user),
+            "server",
+            actions,
+            |undecided, principal| {
+                Box::pin(async move {
+                    self.are_allowed_server_actions_impl(
+                        metadata,
+                        principal.user.as_ref(),
+                        &undecided,
+                    )
+                    .await
+                })
+            },
+        )
+        .await
         .map(MustUse::from)
-    }
-
-    async fn are_allowed_server_actions_arr<
-        const N: usize,
-        A: Into<Self::ServerAction> + Send + Sync + Clone,
-    >(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        actions: &[A; N],
-    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
-        let result = self
-            .are_allowed_server_actions_vec(metadata, for_user, actions)
-            .await?
-            .into_allowed();
-        let n_returned = result.len();
-        let arr: [bool; N] = result
-            .try_into()
-            .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "server"))?;
-        Ok(MustUse::from(arr))
     }
 
     async fn require_server_action(

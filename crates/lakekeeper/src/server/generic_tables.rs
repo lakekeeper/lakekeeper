@@ -6,7 +6,7 @@ mod load;
 mod rename;
 
 use async_trait::async_trait;
-use iceberg::{NamespaceIdent, TableIdent};
+use iceberg::TableIdent;
 use iceberg_ext::catalog::rest::ErrorModel;
 
 use crate::{
@@ -26,79 +26,72 @@ use crate::{
     request_metadata::RequestMetadata,
     server::CatalogServer,
     service::{
-        ArcResolvedWarehouse, CatalogBackendError, CatalogGenericTableOps, CatalogNamespaceOps,
-        CatalogStore, CatalogWarehouseOps, GenericTableInfo, IcebergErrorResponse,
-        LoadGenericTableError, NamespaceHierarchy, Result, SecretStore, State, Transaction,
-        WarehouseId,
+        CachePolicy, CatalogBackendError, CatalogGenericTableOps, CatalogStore, GenericTableInfo,
+        IcebergErrorResponse, LoadGenericTableError, Result, SecretStore, State, TabularListFlags,
+        Transaction, WarehouseId,
         authz::{
             AuthZCannotSeeGenericTable, AuthZError, AuthZGenericTableOps, Authorizer,
-            AuthzNamespaceOps, AuthzWarehouseOps, RequireGenericTableActionError,
-            refresh_warehouse_and_namespace_if_needed,
+            CatalogGenericTableAction, RequireGenericTableActionError,
+        },
+        requested_objects::{
+            GenericTableDecisionScope, WarehouseDecisionScope, resolve_generic_table_by_name,
         },
     },
 };
 
-/// Fetches and authorizes a generic table operation in one call.
-async fn load_and_authorize_generic_table_operation<C: CatalogStore, A: Authorizer + Clone>(
-    authorizer: &A,
+/// Requires `action` on the active generic table `table` and loads its full record.
+async fn require_generic_table_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
-    namespace: NamespaceIdent,
-    table_name: &str,
-    action: impl Into<A::GenericTableAction> + Send,
+    table: &TableIdent,
+    action: CatalogGenericTableAction,
+) -> std::result::Result<(WarehouseDecisionScope, GenericTableInfo), AuthZError> {
+    let generic_table = resolve_generic_table_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        table,
+        TabularListFlags::active(),
+    )
+    .await?;
+    let generic_table = state
+        .authz
+        .require_generic_table_action(request_metadata, generic_table, action)
+        .await?;
+    let info = load_decided_generic_table::<C>(state.catalog.clone(), &generic_table).await?;
+    Ok((generic_table.to_warehouse_scope(), info))
+}
+
+/// The full record of the generic table of `generic_table`, which a decision allowed.
+async fn load_decided_generic_table<C: CatalogStore>(
     catalog_state: C::State,
-) -> std::result::Result<(ArcResolvedWarehouse, NamespaceHierarchy, GenericTableInfo), AuthZError> {
-    let (warehouse_result, namespace_result) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-        C::get_namespace(warehouse_id, namespace.clone(), catalog_state.clone()),
-    );
-
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse_result)?;
-    let namespace_hierarchy =
-        authorizer.require_namespace_presence(warehouse_id, namespace.clone(), namespace_result)?;
-
-    let namespace_id = namespace_hierarchy.namespace.namespace_id();
-
-    let table_ident = TableIdent::new(namespace.clone(), table_name.to_string());
-
-    let mut t = C::Transaction::begin_read(catalog_state.clone())
+    generic_table: &GenericTableDecisionScope,
+) -> std::result::Result<GenericTableInfo, AuthZError> {
+    let warehouse_id = generic_table.warehouse().warehouse_id;
+    let mut t = C::Transaction::begin_read(catalog_state)
         .await
         .map_err(iceberg_err_to_authz)?;
-    let info = match C::load_generic_table(warehouse_id, namespace_id, table_name, t.transaction())
-        .await
+    let info = match C::load_generic_table_by_id(
+        warehouse_id,
+        generic_table.tabular().tabular_id,
+        t.transaction(),
+    )
+    .await
     {
         Ok(info) => info,
+        // Dropped since the decision.
         Err(LoadGenericTableError::GenericTableNotFound(_)) => {
-            return Err(
-                AuthZCannotSeeGenericTable::new_not_found(warehouse_id, table_ident).into(),
-            );
+            return Err(AuthZCannotSeeGenericTable::new_not_found(
+                warehouse_id,
+                generic_table.requested().clone(),
+            )
+            .into());
         }
         Err(e) => return Err(iceberg_err_to_authz(e)),
     };
     t.commit().await.map_err(iceberg_err_to_authz)?;
-
-    let (warehouse, namespace_hierarchy) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        namespace_hierarchy,
-        &info,
-        AuthZCannotSeeGenericTable::new_not_found(warehouse_id, table_ident.clone()),
-        authorizer,
-        catalog_state,
-    )
-    .await?;
-
-    let info = authorizer
-        .require_generic_table_action(
-            request_metadata,
-            &warehouse,
-            &namespace_hierarchy,
-            table_ident,
-            Ok::<_, RequireGenericTableActionError>(Some(info)),
-            action,
-        )
-        .await?;
-
-    Ok((warehouse, namespace_hierarchy, info))
+    Ok(info)
 }
 
 /// Convert a catalog error into `AuthZError` via `CatalogBackendError`.

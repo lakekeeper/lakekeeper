@@ -9,18 +9,23 @@ use crate::{
     request_metadata::RequestMetadata,
     server::{io::read_metadata_file, maybe_get_secret, tables::parse_location},
     service::{
-        ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CatalogIdempotencyOps, CatalogStore,
-        NamespaceHierarchy, NamespaceId, ResolvedWarehouse, TabularId, Transaction,
+        COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogIdempotencyOps, CatalogStore,
+        NamespaceHierarchy, NamespaceId, ResolvedWarehouse, State, TabularId, Transaction,
+        WarehouseStatus,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction,
+            CatalogWarehouseAction, ObjectBelowWarehouse, refusal_on,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
-            context::{APIEventActions, ResolutionState, UserProvidedEntity},
+            context::{APIEventActions, EntityType, ResolutionState, UserProvidedEntity},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
         is_same_namespace_path_ignoring_ascii_case,
+        requested_objects::{
+            NamespaceDecisionScope, WarehouseDecisionScope, resolve_namespace_by_name,
+            resolve_warehouse_by_id,
+        },
         secrets::SecretStore,
         storage::{
             StorageCredential, StorageProfile, ValidationError, is_empty,
@@ -32,43 +37,75 @@ use crate::{
 /// Registering adopts files that are already in storage, so it needs `action` on the warehouse,
 /// `RegisterTable` or `RegisterView`, as well as the create action on the namespace that
 /// `event_ctx` records. Asked before the metadata file is read, and recorded on its own. A
-/// refusal also refuses the call's create action, recorded as well.
-pub(crate) async fn authorize_register_on_warehouse<A, P, R, Act>(
-    authorizer: &A,
+/// refusal also refuses the call's create action, recorded as well. A missing warehouse, or one
+/// the caller cannot use, answers like `namespace`, the deepest object a register names. Then
+/// the caller must be able to see `namespace`. Returns the warehouse and the namespace.
+pub(crate) async fn authorize_register<A, C, S, P, R, Act>(
+    state: &State<A, C, S>,
     event_ctx: &APIEventContext<P, R, Act>,
-    warehouse: &ArcResolvedWarehouse,
+    warehouse_id: WarehouseId,
+    namespace: &NamespaceIdent,
     action: CatalogWarehouseAction,
-) -> Result<()>
+) -> Result<(WarehouseDecisionScope, NamespaceDecisionScope)>
 where
     A: Authorizer,
+    C: CatalogStore,
+    S: SecretStore,
     P: UserProvidedEntity,
     R: ResolutionState,
     Act: APIEventActions,
 {
+    let (warehouse, resolved_namespace) = tokio::join!(
+        resolve_warehouse_by_id(
+            state,
+            CachePolicy::Use,
+            WarehouseStatus::active(),
+            warehouse_id
+        ),
+        resolve_namespace_by_name(state, CachePolicy::Use, warehouse_id, namespace),
+    );
+    let warehouse =
+        warehouse.map_err(|e| event_ctx.record_early_authorization_failure(AuthZError::from(e)))?;
     let register_ctx = APIEventContext::for_warehouse(
         event_ctx.request_metadata_arc(),
         event_ctx.dispatcher().clone(),
-        warehouse.warehouse_id,
+        warehouse_id,
         action.clone(),
     );
-    let authz_result = authorizer
-        .require_warehouse_action(
+    let authz_result = state
+        .authz
+        .require_warehouse_actions_and_decide(
             register_ctx.request_metadata(),
-            warehouse.warehouse_id,
-            Ok(Some(Arc::clone(warehouse))),
-            action,
+            warehouse,
+            Some(ObjectBelowWarehouse::Namespace(namespace.into())),
+            &[action],
+            [],
         )
         .await
+        .map(|(warehouse, [])| warehouse)
         .map_err(|refusal| {
             let failure_reason = refusal.to_failure_reason();
-            let error = event_ctx.emit_early_authz_failure(refusal);
+            let error = event_ctx.record_early_authorization_failure(refusal);
             RecordedFailure {
                 failure_reason,
                 error,
             }
         });
-    let (_register_ctx, _) = register_ctx.emit_authz(authz_result)?;
-    Ok(())
+    let (_register_ctx, warehouse) = register_ctx.record_authorization_result(authz_result)?;
+    let namespace = async {
+        let namespace = state
+            .authz
+            .require_namespace_action(
+                event_ctx.request_metadata(),
+                resolved_namespace?,
+                CatalogNamespaceAction::GetMetadata,
+            )
+            .await?;
+        Ok::<_, AuthZError>(namespace)
+    }
+    .await
+    .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
+    Ok((warehouse, namespace))
 }
 
 /// Reads the table or view metadata file a register names, at `metadata_location`. It must be
@@ -236,7 +273,7 @@ pub(crate) fn rename_or_move<A>(
 /// The namespaces at both ends of a rename, as [`authorize_tabular_move`] checks them.
 pub(crate) struct TabularRenameEnds<'a> {
     pub(crate) source_namespace: &'a NamespaceHierarchy,
-    pub(crate) destination_namespace: NamespaceHierarchy,
+    pub(crate) destination_namespace: NamespaceDecisionScope,
     /// From [`tabular_move_destination`].
     pub(crate) move_destination: Option<Arc<Vec<String>>>,
 }
@@ -250,7 +287,6 @@ pub(crate) struct TabularRenameEnds<'a> {
 pub(crate) async fn authorize_tabular_move<A, T, E, Fut>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
-    warehouse: &ResolvedWarehouse,
     ends: TabularRenameEnds<'_>,
     tabular: T,
     require_move: impl FnOnce(T, Arc<Vec<String>>) -> Fut,
@@ -266,23 +302,22 @@ where
         move_destination,
     } = ends;
     let Some(destination_path) = move_destination else {
-        return Ok((destination_namespace, tabular));
+        return Ok((destination_namespace.into_parts().1, tabular));
     };
-    let destination_id = destination_namespace.namespace_id();
     let source_path = Arc::new(source_namespace.namespace_ident().as_ref().clone());
     let (destination_namespace, tabular) = tokio::join!(
         authorizer.require_namespace_action(
             request_metadata,
-            warehouse,
-            destination_id,
-            Ok(Some(destination_namespace)),
+            destination_namespace.into(),
             CatalogNamespaceAction::AcceptMovedTabular {
                 source: source_path,
             },
         ),
         require_move(tabular, destination_path),
     );
-    Ok((destination_namespace?, tabular?))
+    let destination_namespace = destination_namespace
+        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
+    Ok((destination_namespace.into_parts().1, tabular?))
 }
 
 /// Commit a rename, re-pointing the tabular's authorizer hierarchy when it crosses
@@ -498,15 +533,14 @@ fn location_check_error(error: ValidationError) -> ErrorModel {
     }
 }
 
-/// Reads a page of tabulars, with their namespaces unless `$can_list_everything`.
+/// Reads a page of the tabulars of a namespace.
 macro_rules! fetch_entities {
-    ($list_fn:ident, $namespace_response:ident, $can_list_everything:ident) => {
+    ($list_fn:ident, $namespace_response:ident) => {
         |ps, page_token, trx: &mut _| {
-            use crate::service::{BasicTabularInfo, TabularListFlags};
+            use crate::service::TabularListFlags;
 
             let warehouse_id = $namespace_response.warehouse_id();
             let namespace_id = $namespace_response.namespace_id();
-            let can_list_everything = $can_list_everything;
 
             async move {
                 let query = crate::api::iceberg::v1::PaginationQuery {
@@ -524,77 +558,61 @@ macro_rules! fetch_entities {
 
                 let (ids, idents, tokens): (Vec<_>, Vec<_>, Vec<_>) =
                     entities.into_iter_with_page_tokens().multiunzip();
-
-                let namespaces = if can_list_everything {
-                    // No need to check individual permissions if everything in namespace can
-                    // be listed.
-                    None
-                } else {
-                    let requested_namespace_ids = idents
-                        .iter()
-                        .map(|id| BasicTabularInfo::namespace_id(&id.tabular))
-                        .collect::<Vec<_>>();
-                    Some(
-                        C::get_namespaces_by_id(
-                            warehouse_id,
-                            &requested_namespace_ids,
-                            trx.committed_reads(),
-                        )
-                        .await?,
-                    )
-                };
-                Ok((ids, idents, tokens, namespaces))
+                Ok((ids, idents, tokens))
             }
             .boxed()
         }
     };
 }
 
-/// Authorizes a page read by `fetch_entities!`.
+/// Authorizes a page read by `fetch_entities!` on `$batch`, the batch of the namespace, with
+/// the tags of the page's entries that `$state` reads; every entry unless
+/// `$can_list_everything`.
 macro_rules! authorize_entities {
-    ($entity:ident, $resolved_warehouse:ident, $authorizer:ident, $event_ctx:ident) => {
-        |ps, (ids, idents, tokens, namespaces)| {
+    ($entity:ident, $batch:ident, $can_list_everything:ident, $state:ident, $authorizer:ident, $event_ctx:ident) => {
+        |ps, (ids, idents, tokens)| {
             use ::pastey::paste;
 
             #[allow(unused)]
             use crate::{
+                api::ErrorModel,
                 server::UnfilteredPage,
                 service::{
-                    require_namespace_for_tabular,
-                    authz::ActionOnTable,
-                    authz::ActionOnView,
+                    AuthZTableInfo as _, AuthZViewInfo as _, TabularId,
                     events::context::authz_to_error_no_audit,
+                    requested_objects::resolve_listed_tabulars,
                 },
             };
 
             let authorizer = $authorizer.clone();
+            let state = $state.clone();
             let request_metadata = $event_ctx.request_metadata().clone();
-            let resolved_warehouse = $resolved_warehouse.clone();
+            let batch = $batch.clone();
+            let can_list_everything = $can_list_everything;
 
             async move {
-                let masks = if let Some(namespaces) = namespaces {
-                    paste! {
-                        authorizer.[<are_allowed_ $entity:lower _actions_vec>](
-                            &request_metadata,
-                            &resolved_warehouse,
-                            &namespaces,
-                            &idents.iter().map(|t| Ok::<_, crate::service::authz::AuthZCannotSeeNamespace>((
-                                require_namespace_for_tabular(&namespaces, &t.tabular)?,
-                                [<ActionOn $entity>] {
-                                    info: t,
-                                    action: [<Catalog $entity Action>]::IncludeInList,
-                                    user: None,
-                                    is_delegated_execution: false,
-                                }
-                            )
-                            )).collect::<Result<Vec<_>, _>>()
-                            .map_err(authz_to_error_no_audit)?,
-                        ).await
-                        .map_err(authz_to_error_no_audit)?
-                        .into_allowed()
-                    }
-                } else {
+                let masks = if can_list_everything {
                     vec![true; ids.len()]
+                } else {
+                    let listed: Vec<TabularId> = idents
+                        .iter()
+                        .map(|info| paste! { TabularId::$entity(info.[<$entity:lower _id>]()) })
+                        .collect();
+                    let batch = resolve_listed_tabulars(&state, &batch, listed)
+                        .await
+                        .map_err(ErrorModel::from)?;
+                    paste! {
+                        authorizer
+                            .[<are_allowed_ $entity:lower _actions_in_batch>](
+                                &request_metadata,
+                                &batch,
+                                &idents,
+                                [<Catalog $entity Action>]::IncludeInList,
+                            )
+                            .await
+                            .map_err(authz_to_error_no_audit)?
+                            .into_allowed()
+                    }
                 };
 
                 let (next_idents, next_uuids, next_page_tokens, mask): (

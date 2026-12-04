@@ -9,6 +9,7 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTagAction,
             IsAllowedActionError, MustUse, UserOrRole,
+            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -190,37 +191,32 @@ pub trait AuthZTagOps: Authorizer {
     async fn are_allowed_tag_actions_vec<A: Into<Self::TagAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
-        mut for_user: Option<&UserOrRole>,
+        for_user: Option<&UserOrRole>,
         tags_with_actions: &[(&TagDefinition, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        if metadata.actor().to_user_or_role().as_ref() == for_user {
-            for_user = None;
-        }
-        if metadata.bypasses_control_plane_authz(for_user) {
-            Ok(vec![
-                AuthorizationDecision::allow();
-                tags_with_actions.len()
-            ])
-        } else {
-            let converted = tags_with_actions
-                .iter()
-                .map(|(tag, action)| (*tag, action.clone().into()))
-                .collect::<Vec<_>>();
-            let decisions = self
-                .are_allowed_tag_actions_impl(metadata, for_user, &converted)
-                .await?;
-
-            if decisions.len() != tags_with_actions.len() {
-                return Err(AuthorizationCountMismatch::new(
-                    tags_with_actions.len(),
-                    decisions.len(),
-                    "tag",
+        let actions: Vec<((&TagDefinition, Self::TagAction), _)> = tags_with_actions
+            .iter()
+            .map(|(tag, action)| {
+                (
+                    (*tag, action.clone().into()),
+                    AccessCheckFacts::CONTROL_PLANE,
                 )
-                .into());
-            }
-
-            Ok(decisions)
-        }
+            })
+            .collect();
+        are_allowed_actions(
+            metadata,
+            None,
+            ActingPrincipal::for_user(for_user),
+            "tag",
+            actions,
+            |undecided, principal| {
+                Box::pin(async move {
+                    self.are_allowed_tag_actions_impl(metadata, principal.user.as_ref(), &undecided)
+                        .await
+                })
+            },
+        )
+        .await
         .map(MustUse::from)
     }
 

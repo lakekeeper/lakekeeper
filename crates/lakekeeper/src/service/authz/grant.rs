@@ -20,26 +20,34 @@
 //! grant on a parent resource is a grant on the parent. Resolving what a principal
 //! may *effectively* do is a separate question answered by the action-check API.
 
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::LazyLock};
 
 use chrono::{DateTime, Utc};
 use iceberg_ext::catalog::rest::ErrorModel;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision, Authorizer,
-    IsAllowedActionError, UserOrRole, UserOrRoleId,
+    AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
+    AuthZCannotUseWarehouseId, AuthZError, AuthorizationBackendUnavailable,
+    AuthorizationCountMismatch, AuthorizationDecision, Authorizer, AuthzWarehouseOps,
+    CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError,
+    RefusalAnsweredAsNotFound, SubtreeGrantScope, UserOrRole, UserOrRoleId,
+    namespace::are_allowed_actions_on_namespaces,
 };
 use crate::{
     api::{ArcRequestMetadata, RequestMetadata, iceberg::v1::PaginationQuery},
     service::{
-        ApplyGrantsStoreError, CatalogStore, GenericTableId, GenericTabularInfo,
-        NamespaceHierarchy, NamespaceId, ProjectId, ResolvedWarehouse, TableId, TableInfo,
-        TagDefinition, TagDefinitionId, Transaction, ViewId, ViewInfo, WarehouseId,
+        ApplyGrantsStoreError, CatalogStore, GenericTableId, NamespaceId, ProjectId, TableId,
+        TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId, WarehouseId,
         authn::Actor,
         events::{
             EventDispatcher, GrantsChangedEvent,
             types::authorization::{AuthorizationFailureReason, AuthorizationFailureSource},
+        },
+        requested_objects::{
+            AwaitingAuthorization, GenericTableDecisionScope, NamespaceDecisionScope,
+            TableDecisionScope, TagsOfRequestedObjects, ViewDecisionScope, WarehouseDecisionScope,
+            namespace_tag_targets, require_decision_tags, tabular_tag_targets,
         },
     },
 };
@@ -184,46 +192,136 @@ impl GrantResource {
     }
 }
 
+/// A grant's target as the handler resolved it, before the decision opens it.
+#[derive(Debug, Clone)]
+pub enum RequestedGrantTarget<'a> {
+    Server,
+    Project(&'a ProjectId),
+    Warehouse(AwaitingAuthorization<WarehouseDecisionScope>),
+    Namespace(AwaitingAuthorization<NamespaceDecisionScope>),
+    Table(AwaitingAuthorization<TableDecisionScope>),
+    View(AwaitingAuthorization<ViewDecisionScope>),
+    GenericTable(AwaitingAuthorization<GenericTableDecisionScope>),
+    Tag(&'a TagDefinition),
+}
+
+impl<'a> RequestedGrantTarget<'a> {
+    #[must_use]
+    pub fn resource_type(&self) -> ResourceType {
+        match self {
+            Self::Server => ResourceType::Server,
+            Self::Project(_) => ResourceType::Project,
+            Self::Warehouse(_) => ResourceType::Warehouse,
+            Self::Namespace(_) => ResourceType::Namespace,
+            Self::Table(_) => ResourceType::Table,
+            Self::View(_) => ResourceType::View,
+            Self::GenericTable(_) => ResourceType::GenericTable,
+            Self::Tag(_) => ResourceType::Tag,
+        }
+    }
+
+    /// The target, or "not found" for a missing target or one the request may not reach.
+    fn open(self) -> Result<GrantTarget<'a>, AuthZError> {
+        Ok(match self {
+            Self::Server => GrantTarget::Server,
+            Self::Project(project_id) => GrantTarget::Project(project_id),
+            Self::Warehouse(warehouse) => GrantTarget::Warehouse(
+                warehouse.open_or(|missing| AuthZCannotUseWarehouseId::new_missing(&missing))?,
+            ),
+            Self::Namespace(namespace) => {
+                GrantTarget::Namespace(namespace.open_or(AuthZCannotSeeNamespace::new_missing)?)
+            }
+            Self::Table(table) => {
+                GrantTarget::Table(table.open_or(AuthZCannotSeeTable::new_missing)?)
+            }
+            Self::View(view) => GrantTarget::View(view.open_or(AuthZCannotSeeView::new_missing)?),
+            Self::GenericTable(generic_table) => GrantTarget::GenericTable(
+                generic_table.open_or(AuthZCannotSeeGenericTable::new_missing)?,
+            ),
+            Self::Tag(definition) => GrantTarget::Tag(definition),
+        })
+    }
+}
+
+/// The root of a subtree revoke as the handler resolved it, before the decision opens it.
+#[derive(Debug)]
+pub enum RequestedSubtreeRoot {
+    Warehouse(AwaitingAuthorization<WarehouseDecisionScope>),
+    Namespace(AwaitingAuthorization<NamespaceDecisionScope>),
+}
+
 /// A grant's resource together with the ancestry needed to decide authority on it.
 ///
-/// [`GrantResource`] names a resource; this places it. Each variant carries what that
-/// level's `are_allowed_*_actions` check already takes, so an authorizer answers a grant
-/// question against the same entities it answers an action question against — a policy
-/// written against a project covers the warehouses beneath it either way. Ids alone cannot
-/// do that: an authorizer resolving inheritance itself has nothing to hang a bare
-/// [`WarehouseId`] under.
+/// [`GrantResource`] names a resource; this places it. Each variant carries the decision
+/// scope that level's action decisions take, so an authorizer answers a grant question
+/// against the same entities it answers an action question against — a policy written
+/// against a project covers the warehouses beneath it either way. Ids alone cannot do that:
+/// an authorizer resolving inheritance itself has nothing to hang a bare [`WarehouseId`]
+/// under.
 ///
-/// Borrowed rather than owned, and nothing here is fetched for the authorizer's benefit:
-/// every handler resolves this chain before the gate anyway, to establish that the resource
-/// exists at all.
-#[derive(Debug, Clone, Copy)]
+/// Nothing here is fetched for the authorizer's benefit: every handler resolves the target
+/// anyway, to establish that it exists at all. [`AuthZGrantOps::are_allowed_grants`] opens
+/// the handler's [`RequestedGrantTarget`] into this.
+#[derive(Debug, Clone)]
 pub enum GrantTarget<'a> {
     Server,
     Project(&'a ProjectId),
-    Warehouse(&'a ResolvedWarehouse),
-    Namespace {
-        warehouse: &'a ResolvedWarehouse,
-        namespace: &'a NamespaceHierarchy,
-    },
-    Table {
-        warehouse: &'a ResolvedWarehouse,
-        namespace: &'a NamespaceHierarchy,
-        table: &'a TableInfo,
-    },
-    View {
-        warehouse: &'a ResolvedWarehouse,
-        namespace: &'a NamespaceHierarchy,
-        view: &'a ViewInfo,
-    },
-    GenericTable {
-        warehouse: &'a ResolvedWarehouse,
-        namespace: &'a NamespaceHierarchy,
-        generic_table: &'a GenericTabularInfo,
-    },
+    Warehouse(WarehouseDecisionScope),
+    Namespace(NamespaceDecisionScope),
+    Table(TableDecisionScope),
+    View(ViewDecisionScope),
+    GenericTable(GenericTableDecisionScope),
     Tag(&'a TagDefinition),
 }
 
 impl GrantTarget<'_> {
+    /// The tags its round read; none for a target outside every warehouse.
+    fn tags(&self) -> &TagsOfRequestedObjects {
+        static NO_TAGS: LazyLock<TagsOfRequestedObjects> =
+            LazyLock::new(TagsOfRequestedObjects::default);
+        match self {
+            GrantTarget::Warehouse(warehouse) => warehouse.tags(),
+            GrantTarget::Namespace(namespace) => namespace.tags(),
+            GrantTarget::Table(table) => table.tags(),
+            GrantTarget::View(view) => view.tags(),
+            GrantTarget::GenericTable(generic_table) => generic_table.tags(),
+            GrantTarget::Server | GrantTarget::Project(_) | GrantTarget::Tag(_) => &NO_TAGS,
+        }
+    }
+
+    /// The objects whose tags a decision on this target needs.
+    fn tag_targets(&self) -> Vec<TagTarget> {
+        match self {
+            GrantTarget::Warehouse(warehouse) => {
+                vec![TagTarget::Warehouse(warehouse.warehouse().warehouse_id)]
+            }
+            GrantTarget::Namespace(namespace) => namespace_tag_targets(
+                namespace.warehouse().warehouse_id,
+                &namespace.namespace().namespace,
+                &namespace.parent_namespaces(),
+            ),
+            GrantTarget::Table(table) => tabular_tag_targets(
+                table.warehouse().warehouse_id,
+                &table.namespace().namespace,
+                &table.parent_namespaces(),
+                TabularId::Table(table.tabular().tabular_id),
+            ),
+            GrantTarget::View(view) => tabular_tag_targets(
+                view.warehouse().warehouse_id,
+                &view.namespace().namespace,
+                &view.parent_namespaces(),
+                TabularId::View(view.tabular().tabular_id),
+            ),
+            GrantTarget::GenericTable(generic_table) => tabular_tag_targets(
+                generic_table.warehouse().warehouse_id,
+                &generic_table.namespace().namespace,
+                &generic_table.parent_namespaces(),
+                TabularId::GenericTable(generic_table.tabular().tabular_id),
+            ),
+            GrantTarget::Server | GrantTarget::Project(_) | GrantTarget::Tag(_) => Vec::new(),
+        }
+    }
+
     /// The resource a grant on this target is held on: what gets stored, listed and
     /// announced. Derived rather than passed alongside, so the placed and named forms
     /// cannot disagree.
@@ -232,33 +330,24 @@ impl GrantTarget<'_> {
         match self {
             GrantTarget::Server => GrantResource::Server,
             GrantTarget::Project(project_id) => GrantResource::Project((*project_id).clone()),
-            GrantTarget::Warehouse(warehouse) => GrantResource::Warehouse(warehouse.warehouse_id),
-            GrantTarget::Namespace {
-                warehouse,
-                namespace,
-            } => GrantResource::Namespace {
-                warehouse_id: warehouse.warehouse_id,
-                namespace_id: namespace.namespace.namespace_id(),
+            GrantTarget::Warehouse(warehouse) => {
+                GrantResource::Warehouse(warehouse.warehouse().warehouse_id)
+            }
+            GrantTarget::Namespace(namespace) => GrantResource::Namespace {
+                warehouse_id: namespace.warehouse().warehouse_id,
+                namespace_id: namespace.namespace().namespace.namespace_id(),
             },
-            GrantTarget::Table {
-                warehouse, table, ..
-            } => GrantResource::Table {
-                warehouse_id: warehouse.warehouse_id,
-                table_id: table.tabular_id,
+            GrantTarget::Table(table) => GrantResource::Table {
+                warehouse_id: table.warehouse().warehouse_id,
+                table_id: table.tabular().tabular_id,
             },
-            GrantTarget::View {
-                warehouse, view, ..
-            } => GrantResource::View {
-                warehouse_id: warehouse.warehouse_id,
-                view_id: view.tabular_id,
+            GrantTarget::View(view) => GrantResource::View {
+                warehouse_id: view.warehouse().warehouse_id,
+                view_id: view.tabular().tabular_id,
             },
-            GrantTarget::GenericTable {
-                warehouse,
-                generic_table,
-                ..
-            } => GrantResource::GenericTable {
-                warehouse_id: warehouse.warehouse_id,
-                generic_table_id: generic_table.tabular_id,
+            GrantTarget::GenericTable(generic_table) => GrantResource::GenericTable {
+                warehouse_id: generic_table.warehouse().warehouse_id,
+                generic_table_id: generic_table.tabular().tabular_id,
             },
             GrantTarget::Tag(definition) => GrantResource::Tag(definition.tag_definition_id),
         }
@@ -270,10 +359,10 @@ impl GrantTarget<'_> {
             GrantTarget::Server => ResourceType::Server,
             GrantTarget::Project(_) => ResourceType::Project,
             GrantTarget::Warehouse(_) => ResourceType::Warehouse,
-            GrantTarget::Namespace { .. } => ResourceType::Namespace,
-            GrantTarget::Table { .. } => ResourceType::Table,
-            GrantTarget::View { .. } => ResourceType::View,
-            GrantTarget::GenericTable { .. } => ResourceType::GenericTable,
+            GrantTarget::Namespace(_) => ResourceType::Namespace,
+            GrantTarget::Table(_) => ResourceType::Table,
+            GrantTarget::View(_) => ResourceType::View,
+            GrantTarget::GenericTable(_) => ResourceType::GenericTable,
             GrantTarget::Tag(_) => ResourceType::Tag,
         }
     }
@@ -981,7 +1070,8 @@ impl<'a> GrantAuthorityCheck<'a> {
 #[async_trait::async_trait]
 pub trait AuthZGrantOps: Authorizer {
     /// May the actor (or `for_user`, when given) administer each of `checks` on `target`?
-    /// Returns exactly one decision per check, in order.
+    /// Returns exactly one decision per check, in order. A missing target, or one the
+    /// request may not reach, answers "not found" before the authorizer is asked.
     ///
     /// The authorizer gates `for_user`: [`Authorizer::are_allowed_grants_impl`] returns
     /// `CannotInspectPermissions` when the actor may not inspect that principal's
@@ -999,9 +1089,10 @@ pub trait AuthZGrantOps: Authorizer {
         &self,
         metadata: &RequestMetadata,
         mut for_user: Option<&UserOrRole>,
-        target: &GrantTarget<'_>,
+        target: RequestedGrantTarget<'_>,
         checks: &[GrantAuthorityCheck<'_>],
-    ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+    ) -> std::result::Result<Vec<AuthorizationDecision>, AuthZError> {
+        let target = target.open()?;
         // Naming yourself asks the same question as naming nobody, so it must not trip
         // the read-assignments guard that answering for someone else requires.
         if metadata.actor().to_user_or_role().as_ref() == for_user {
@@ -1013,8 +1104,11 @@ pub trait AuthZGrantOps: Authorizer {
         // escalate any principal to admin — under an authorizer that owns its grants,
         // by writing the very records its own permission API refuses them. Instance
         // admins provision; they do not administer permissions.
+        let tags = target.tags();
+        require_decision_tags(self, tags, target.tag_targets())
+            .map_err(IsAllowedActionError::from)?;
         let decisions = self
-            .are_allowed_grants_impl(metadata, for_user, target, checks)
+            .are_allowed_grants_impl(metadata, for_user, &target, checks, tags)
             .await?;
         // Callers zip decisions against the checks, and `zip` stops at the shorter side —
         // a short vector would silently authorize the tail rather than deny it.
@@ -1024,6 +1118,116 @@ pub trait AuthZGrantOps: Authorizer {
             );
         }
         Ok(decisions)
+    }
+
+    /// Gates a subtree revoke at its root, before any candidate is read. A missing root, or
+    /// one the request may not reach, answers "not found" first.
+    ///
+    /// `ReadSubtreeGrants` first: reading the batch is a read, and without it the refusal
+    /// itself would report whether the subtree holds a matching grant — so a caller who may
+    /// not read is answered as if the root did not exist, and the record says the read was
+    /// forbidden. `RevokeSubtreeGrants` then covers the whole batch with one
+    /// content-independent question, which an authorizer must answer as authority over
+    /// everything beneath the root (see the action docs). Both are asked bare, in one call,
+    /// without the level's can-see action, so an authority holder passes without needing
+    /// `describe`.
+    async fn require_subtree_revoke(
+        &self,
+        metadata: &RequestMetadata,
+        root: RequestedSubtreeRoot,
+        scope: &SubtreeGrantScope,
+    ) -> std::result::Result<(), AuthZError> {
+        let (read, revoke, unreachable_root, resource) = match root {
+            RequestedSubtreeRoot::Warehouse(warehouse) => {
+                let warehouse = warehouse
+                    .open_or(|missing| AuthZCannotUseWarehouseId::new_missing(&missing))?;
+                let [read, revoke] = self
+                    .are_allowed_warehouse_actions_arr(
+                        metadata,
+                        None,
+                        &warehouse,
+                        [
+                            CatalogWarehouseAction::ReadSubtreeGrants {
+                                scope: Some(scope.clone()),
+                            },
+                            CatalogWarehouseAction::RevokeSubtreeGrants {
+                                scope: Some(scope.clone()),
+                            },
+                        ],
+                    )
+                    .await?
+                    .into_inner();
+                let warehouse_id = warehouse.warehouse().warehouse_id;
+                (
+                    read,
+                    revoke,
+                    AuthZError::from(AuthZCannotUseWarehouseId::new_hidden(warehouse_id)),
+                    GrantResource::Warehouse(warehouse_id),
+                )
+            }
+            RequestedSubtreeRoot::Namespace(namespace) => {
+                let namespace = namespace.open_or(AuthZCannotSeeNamespace::new_missing)?;
+                let info = &namespace.namespace().namespace;
+                let decisions = are_allowed_actions_on_namespaces(
+                    self,
+                    metadata,
+                    None,
+                    namespace.warehouse(),
+                    &namespace.parent_namespaces(),
+                    &[
+                        (
+                            info,
+                            CatalogNamespaceAction::ReadSubtreeGrants {
+                                scope: Some(scope.clone()),
+                            },
+                        ),
+                        (
+                            info,
+                            CatalogNamespaceAction::RevokeSubtreeGrants {
+                                scope: Some(scope.clone()),
+                            },
+                        ),
+                    ],
+                    namespace.tags(),
+                )
+                .await?
+                .into_allowed();
+                let [read, revoke] = decisions[..] else {
+                    unreachable!("a batch of two actions has two decisions");
+                };
+                let warehouse_id = namespace.warehouse().warehouse_id;
+                (
+                    read,
+                    revoke,
+                    AuthZCannotSeeNamespace::new_forbidden(
+                        warehouse_id,
+                        namespace.requested().clone(),
+                    )
+                    .into(),
+                    GrantResource::Namespace {
+                        warehouse_id,
+                        namespace_id: info.namespace_id(),
+                    },
+                )
+            }
+        };
+        if !read {
+            // The answer a root the caller cannot reach gives, so a caller without authority
+            // cannot tell a subtree holding nothing from one they may not look into.
+            return Err(RefusalAnsweredAsNotFound::new(
+                unreachable_root,
+                AuthorizationFailureReason::ActionForbidden,
+                None,
+            )
+            .into());
+        }
+        if !revoke {
+            // A reader already sees the subtree, so this refusal masks nothing. No privilege
+            // names: the refused action is the whole operation, not any pair in the batch.
+            let refused: Vec<(GrantOp, &str)> = Vec::new();
+            return Err(AuthZGrantActionForbidden::new(&resource, refused).into());
+        }
+        Ok(())
     }
 }
 

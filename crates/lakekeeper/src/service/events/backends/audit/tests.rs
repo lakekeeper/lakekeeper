@@ -154,6 +154,7 @@ const FIXTURE_NAMESPACE_ID: &str = "019684ff-0000-7000-8000-000000000003";
 const FIXTURE_REQUEST_ID: &str = "019684ff-0000-7000-8000-000000000005";
 const FIXTURE_ERROR_ID: &str = "019684ff-0000-7000-8000-000000000006";
 const FIXTURE_ROLE_ID: &str = "019684ff-0000-7000-8000-000000000007";
+const FIXTURE_SERVER_ID: &str = "019684ff-0000-7000-8000-000000000008";
 const FIXTURE_IDEMPOTENCY_KEY: &str = "019684ff-0000-7000-8000-000000000004";
 const FIXTURE_CREATED_BEFORE: &str = "2026-01-01T00:00:00Z";
 
@@ -572,6 +573,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_register_view",
     "authz_failed_register_view_owner_property",
     "authz_failed_cannot_see_registered_table",
+    "authz_failed_namespace_in_missing_warehouse",
     "authz_failed_generic_table_location_with_files",
     "authz_failed_create_view_owner_property",
     "authz_failed_view_commit_owner_property",
@@ -583,6 +585,8 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_revoke_subtree_grants",
     "authz_succeeded_project_subtree_grants",
     "authz_succeeded_apply_grants",
+    "authz_succeeded_bootstrap",
+    "authz_failed_bootstrap",
     "authz_succeeded_update_storage",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
@@ -914,6 +918,44 @@ fn fixture_authz_succeeded_apply_grants() {
     assert_matches_fixture("authz_succeeded_apply_grants", &contract_fields(record));
 }
 
+/// A bootstrap, recorded on the server it bootstraps, as the handler builds it.
+#[test]
+fn fixture_authz_succeeded_bootstrap() {
+    let server_id = crate::service::ServerId::new(
+        FIXTURE_SERVER_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            server_id.event_entities(),
+            crate::service::events::context::ServerActionBootstrap {}.event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture("authz_succeeded_bootstrap", &contract_fields(record));
+}
+
+/// A bootstrap refused because the server is bootstrapped already, recorded on the server as
+/// the handler builds it.
+#[test]
+fn fixture_authz_failed_bootstrap() {
+    let server_id = crate::service::ServerId::new(
+        FIXTURE_SERVER_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let record = refusal_record(
+        server_id.event_entities(),
+        crate::service::events::context::ServerActionBootstrap {}.event_actions(),
+        crate::api::management::v1::server::BootstrapRefused::already_bootstrapped(),
+    );
+
+    assert_matches_fixture("authz_failed_bootstrap", &contract_fields(record));
+}
+
 /// A storage profile change, which asks two warehouse actions because it also replaces the
 /// credential. Built from the handler's own action list.
 #[test]
@@ -1089,6 +1131,7 @@ fn fixture_authz_failed_single_action_single_entity() {
             entities: Arc::new(EventEntities::one(fixture_table_entity())),
             actions: Arc::new(vec![fixture_read_action()]),
             failure_reason: crate::service::events::AuthorizationFailureReason::ActionForbidden,
+            failure_entity_type: None,
             error: fixture_error(),
             extra_context: fixture_context(&[]),
             authorizations: Arc::new(vec![fixture_detailed_decision(
@@ -1111,6 +1154,7 @@ fn fixture_authz_failed_with_context() {
             entities: Arc::new(EventEntities::one(fixture_table_entity())),
             actions: Arc::new(vec![fixture_read_action()]),
             failure_reason: crate::service::events::AuthorizationFailureReason::CannotSeeResource,
+            failure_entity_type: None,
             error: fixture_error(),
             extra_context: fixture_context(&[HandlerContextKey::SelfRead(false)]),
             authorizations: Arc::new(vec![fixture_decision(
@@ -1162,6 +1206,7 @@ fn fixture_authz_failed_tabular_move() {
             entities,
             actions,
             failure_reason: crate::service::events::AuthorizationFailureReason::ActionForbidden,
+            failure_entity_type: None,
             error: Arc::new(crate::service::events::AuthorizationError {
                 message: "Principal is not allowed to move this table".to_string(),
                 ..fixture_error().as_ref().clone()
@@ -1200,6 +1245,7 @@ fn refusal_record_for(
         Some(false),
     ));
     let failure_reason = refusal.to_failure_reason();
+    let failure_entity_type = refusal.failure_entity_type();
     let error = crate::service::events::AuthorizationError {
         error_id: FIXTURE_ERROR_ID.to_string(),
         ..crate::service::events::AuthorizationError::clone_from_error_model(
@@ -1213,6 +1259,7 @@ fn refusal_record_for(
             entities,
             actions,
             failure_reason,
+            failure_entity_type,
             error: Arc::new(error),
             extra_context: fixture_context(&[]),
             authorizations,
@@ -1467,6 +1514,39 @@ fn fixture_authz_failed_cannot_see_registered_table() {
     );
 }
 
+/// A namespace load in a warehouse that does not exist: recorded on the namespace with the
+/// namespace's error, and `failure_entity_type` names the warehouse.
+#[test]
+fn fixture_authz_failed_namespace_in_missing_warehouse() {
+    let warehouse_id = crate::service::WarehouseId::new(
+        FIXTURE_WAREHOUSE_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let namespace = NamespaceIdent::new("sales".to_string());
+    let refusal = crate::service::authz::AuthZCannotSeeNamespace::new_missing(
+        crate::service::requested_objects::MissingObject::new(
+            warehouse_id,
+            crate::service::NamespaceIdentOrId::from(namespace.clone()),
+            Some(EntityType::Warehouse),
+        ),
+    );
+    let record = refusal_record(
+        UserProvidedNamespace {
+            warehouse_id,
+            namespace: namespace.into(),
+        }
+        .event_entities(),
+        CatalogNamespaceAction::GetMetadata.event_actions(),
+        refusal,
+    );
+
+    assert_matches_fixture(
+        "authz_failed_namespace_in_missing_warehouse",
+        &contract_fields(record),
+    );
+}
+
 /// A generic table create refused because its location already holds files and the caller
 /// lacks the register right on the warehouse: recorded on the warehouse, as the handler does.
 #[test]
@@ -1507,6 +1587,7 @@ fn fixture_authz_failed_admission_gate() {
             ])),
             actions: Arc::new(vec![fixture_metadata_action()]),
             failure_reason: crate::service::events::AuthorizationFailureReason::ActionForbidden,
+            failure_entity_type: None,
             error: fixture_error(),
             extra_context: fixture_context(&[]),
             authorizations: Arc::new(vec![
@@ -1788,9 +1869,9 @@ fn a_listener_hands_each_record_to_its_dispatch() {
     assert_eq!(log_lines, Vec::<serde_json::Value>::new());
 }
 
-/// A denial is written before `emit_early_authz_failure` returns, so a shutdown right after
-/// the response cannot lose it. No Tokio runtime runs here: a record left to a spawned task
-/// would never be written.
+/// A denial is written before `record_early_authorization_failure` returns, so a shutdown right
+/// after the response cannot lose it. No Tokio runtime runs here: a record left to a spawned
+/// task would never be written.
 #[test]
 fn a_denial_is_written_before_the_failure_returns() {
     let dispatcher = EventDispatcher::new(vec![Arc::new(AuditEventListener::new())]);
@@ -1801,7 +1882,8 @@ fn a_denial_is_written_before_the_failure_returns() {
             CatalogServerAction::ListUsers,
             crate::service::ServerId::new_random(),
         );
-        let _error = event_ctx.emit_early_authz_failure(crate::request_metadata::ProjectIdMissing);
+        let _error =
+            event_ctx.record_early_authorization_failure(crate::request_metadata::ProjectIdMissing);
         Ok(())
     });
 
@@ -1824,7 +1906,7 @@ fn an_allowed_check_and_a_replay_are_written_before_the_call_returns() {
     };
     let records = emit_and_capture(|| async {
         let _checked = event_ctx()
-            .emit_authz(Ok::<_, crate::request_metadata::ProjectIdMissing>(()))
+            .record_authorization_result(Ok::<_, crate::request_metadata::ProjectIdMissing>(()))
             .expect("an allowed check");
         event_ctx().emit_idempotent_replay(
             IdempotencyKey::parse(FIXTURE_IDEMPOTENCY_KEY).expect("fixed test key"),

@@ -12,18 +12,19 @@ use lakekeeper::{
     axum::{Extension, Json, extract::State as AxumState},
     iceberg::TableIdent,
     service::{
-        AuthZGenericTableInfo as _, AuthZTableInfo, AuthZViewInfo as _, CatalogNamespaceOps,
-        CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
-        GenericTableIdentOrId, NamespaceIdentOrId, Result, SecretStore, State, TableId,
-        TableIdentOrId, TabularListFlags, ViewId, ViewIdentOrId,
+        AuthZGenericTableInfo as _, AuthZTableInfo, AuthZViewInfo as _, CachePolicy, CatalogStore,
+        GenericTableId, GenericTableIdentOrId, NamespaceIdentOrId, Result, SecretStore, State,
+        TableId, TableIdentOrId, TabularListFlags, ViewId, ViewIdentOrId,
         authz::{
             AuthZError, AuthZGenericTableOps, AuthZTableOps, AuthZViewOps, AuthzNamespaceOps as _,
-            AuthzWarehouseOps, RequireGenericTableActionError, RequireTableActionError,
-            RequireViewActionError,
         },
         events::{APIEventContext, EventDispatcher, context::authz_to_error_no_audit},
+        requested_objects::{
+            resolve_generic_table_by_id, resolve_generic_table_by_name, resolve_namespace_by_id,
+            resolve_namespace_by_name, resolve_table_by_id, resolve_table_by_name,
+            resolve_view_by_id, resolve_view_by_name,
+        },
     },
-    tokio,
 };
 use openfga_client::client::CheckRequestTupleKey;
 use serde::{Deserialize, Serialize};
@@ -225,7 +226,7 @@ async fn check_warehouse(
         )
         .await;
 
-    let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok((
         action.to_openfga().to_string(),
@@ -263,7 +264,7 @@ async fn check_project(
             &project_id_openfga,
         )
         .await;
-    let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
     Ok((action.to_openfga().to_string(), project_id_openfga))
 }
 
@@ -291,7 +292,7 @@ async fn check_server(
                 &openfga_server,
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
     }
 
     Ok((action.to_openfga().to_string(), openfga_server))
@@ -336,7 +337,7 @@ async fn check_namespace<C: CatalogStore, S: SecretStore>(
         action,
     )
     .await;
-    let (_, ns_openfga) = event_ctx.emit_authz(authz_result)?;
+    let (_, ns_openfga) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(ns_openfga)
 }
@@ -348,21 +349,21 @@ async fn authorize_check_namespace<C: CatalogStore, S: SecretStore>(
     user_provided_ns: NamespaceIdentOrId,
     action: AllNamespaceRelations,
 ) -> Result<String, AuthZError> {
-    let authorizer = api_context.v1_state.authz.clone();
-    let (warehouse, namespace) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, api_context.v1_state.catalog.clone(),),
-        C::get_namespace(
-            warehouse_id,
-            user_provided_ns.clone(),
-            api_context.v1_state.catalog.clone(),
-        )
-    );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let namespace = authorizer
-        .require_namespace_action(metadata, &warehouse, user_provided_ns, namespace, action)
+    let state = &api_context.v1_state;
+    let namespace = match user_provided_ns {
+        NamespaceIdentOrId::Id(namespace_id) => {
+            resolve_namespace_by_id(state, CachePolicy::Use, warehouse_id, namespace_id).await?
+        }
+        NamespaceIdentOrId::Name(namespace) => {
+            resolve_namespace_by_name(state, CachePolicy::Use, warehouse_id, &namespace).await?
+        }
+    };
+    let namespace = state
+        .authz
+        .require_namespace_action(metadata, namespace, action)
         .await?;
 
-    Ok(namespace.namespace_id().to_openfga())
+    Ok(namespace.namespace().namespace_id().to_openfga())
 }
 
 async fn check_table<C: CatalogStore, S: SecretStore>(
@@ -411,7 +412,7 @@ async fn check_table<C: CatalogStore, S: SecretStore>(
         action,
     )
     .await;
-    let (_, table_openfga) = event_ctx.emit_authz(authz_result)?;
+    let (_, table_openfga) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(table_openfga)
 }
@@ -423,41 +424,22 @@ async fn authorize_check_table<C: CatalogStore, S: SecretStore>(
     table: TableIdentOrId,
     action: AllTableRelations,
 ) -> Result<String, AuthZError> {
-    let authorizer = api_context.v1_state.authz.clone();
-    let (warehouse, table_info) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, api_context.v1_state.catalog.clone()),
-        C::get_table_info(
-            warehouse_id,
-            table.clone(),
-            tabular_list_flags(matches!(table, TableIdentOrId::Ident(_))),
-            api_context.v1_state.catalog.clone(),
-        )
-    );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let table_info = authorizer.require_table_presence(warehouse_id, table.clone(), table_info)?;
-    let namespace = C::get_namespace(
-        warehouse_id,
-        table_info.namespace_id(),
-        api_context.v1_state.catalog.clone(),
-    )
-    .await;
-    let namespace = authorizer.require_namespace_presence(
-        warehouse_id,
-        table_info.namespace_id(),
-        namespace,
-    )?;
-    let table_info = authorizer
-        .require_table_action(
-            metadata,
-            &warehouse,
-            &namespace,
-            table,
-            Ok::<_, RequireTableActionError>(Some(table_info)),
-            action,
-        )
+    let state = &api_context.v1_state;
+    let flags = tabular_list_flags(matches!(table, TableIdentOrId::Ident(_)));
+    let table = match table {
+        TableIdentOrId::Ident(table) => {
+            resolve_table_by_name(state, CachePolicy::Use, warehouse_id, &table, flags).await?
+        }
+        TableIdentOrId::Id(table_id) => {
+            resolve_table_by_id(state, CachePolicy::Use, warehouse_id, table_id, flags).await?
+        }
+    };
+    let table = state
+        .authz
+        .require_table_action(metadata, table, action)
         .await?;
 
-    Ok((warehouse_id, table_info.table_id()).to_openfga())
+    Ok((warehouse_id, table.tabular().table_id()).to_openfga())
 }
 
 async fn check_view<C: CatalogStore, S: SecretStore>(
@@ -506,7 +488,7 @@ async fn check_view<C: CatalogStore, S: SecretStore>(
         action,
     )
     .await;
-    let (_, view_openfga) = event_ctx.emit_authz(authz_result)?;
+    let (_, view_openfga) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(view_openfga)
 }
@@ -518,39 +500,22 @@ async fn authorize_check_view<C: CatalogStore, S: SecretStore>(
     view: ViewIdentOrId,
     action: AllViewRelations,
 ) -> Result<String, AuthZError> {
-    let authorizer = api_context.v1_state.authz.clone();
-    let (warehouse, table_info) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, api_context.v1_state.catalog.clone()),
-        C::get_view_info(
-            warehouse_id,
-            view.clone(),
-            tabular_list_flags(matches!(view, ViewIdentOrId::Ident(_))),
-            api_context.v1_state.catalog.clone(),
-        )
-    );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let view_info = authorizer.require_view_presence(warehouse_id, view.clone(), table_info)?;
-    let namespace = C::get_namespace(
-        warehouse_id,
-        view_info.namespace_id(),
-        api_context.v1_state.catalog.clone(),
-    )
-    .await;
-    let namespace =
-        authorizer.require_namespace_presence(warehouse_id, view_info.namespace_id(), namespace)?;
-
-    let view_info = authorizer
-        .require_view_action(
-            metadata,
-            &warehouse,
-            &namespace,
-            view,
-            Ok::<_, RequireViewActionError>(Some(view_info)),
-            action,
-        )
+    let state = &api_context.v1_state;
+    let flags = tabular_list_flags(matches!(view, ViewIdentOrId::Ident(_)));
+    let view = match view {
+        ViewIdentOrId::Ident(view) => {
+            resolve_view_by_name(state, CachePolicy::Use, warehouse_id, &view, flags).await?
+        }
+        ViewIdentOrId::Id(view_id) => {
+            resolve_view_by_id(state, CachePolicy::Use, warehouse_id, view_id, flags).await?
+        }
+    };
+    let view = state
+        .authz
+        .require_view_action(metadata, view, action)
         .await?;
 
-    Ok((warehouse_id, view_info.view_id()).to_openfga())
+    Ok((warehouse_id, view.tabular().view_id()).to_openfga())
 }
 
 async fn check_generic_table<C: CatalogStore, S: SecretStore>(
@@ -602,7 +567,7 @@ async fn check_generic_table<C: CatalogStore, S: SecretStore>(
         action,
     )
     .await;
-    let (_, gt_openfga) = event_ctx.emit_authz(authz_result)?;
+    let (_, gt_openfga) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(gt_openfga)
 }
@@ -614,40 +579,36 @@ async fn authorize_check_generic_table<C: CatalogStore, S: SecretStore>(
     generic_table: GenericTableIdentOrId,
     action: AllGenericTableRelations,
 ) -> Result<String, AuthZError> {
-    let authorizer = api_context.v1_state.authz.clone();
-    let (warehouse, gt_info) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, api_context.v1_state.catalog.clone()),
-        C::get_generic_table_info(
-            warehouse_id,
-            generic_table.clone(),
-            tabular_list_flags(matches!(generic_table, GenericTableIdentOrId::Ident(_))),
-            api_context.v1_state.catalog.clone(),
-        )
-    );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let gt_info =
-        authorizer.require_generic_table_presence(warehouse_id, generic_table.clone(), gt_info)?;
-    let namespace = C::get_namespace(
-        warehouse_id,
-        gt_info.namespace_id(),
-        api_context.v1_state.catalog.clone(),
-    )
-    .await;
-    let namespace =
-        authorizer.require_namespace_presence(warehouse_id, gt_info.namespace_id(), namespace)?;
-
-    let gt_info = authorizer
-        .require_generic_table_action(
-            metadata,
-            &warehouse,
-            &namespace,
-            generic_table,
-            Ok::<_, RequireGenericTableActionError>(Some(gt_info)),
-            action,
-        )
+    let state = &api_context.v1_state;
+    let flags = tabular_list_flags(matches!(generic_table, GenericTableIdentOrId::Ident(_)));
+    let generic_table = match generic_table {
+        GenericTableIdentOrId::Ident(generic_table) => {
+            resolve_generic_table_by_name(
+                state,
+                CachePolicy::Use,
+                warehouse_id,
+                &generic_table,
+                flags,
+            )
+            .await?
+        }
+        GenericTableIdentOrId::Id(generic_table_id) => {
+            resolve_generic_table_by_id(
+                state,
+                CachePolicy::Use,
+                warehouse_id,
+                generic_table_id,
+                flags,
+            )
+            .await?
+        }
+    };
+    let generic_table = state
+        .authz
+        .require_generic_table_action(metadata, generic_table, action)
         .await?;
 
-    Ok((warehouse_id, gt_info.generic_table_id()).to_openfga())
+    Ok((warehouse_id, generic_table.tabular().generic_table_id()).to_openfga())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

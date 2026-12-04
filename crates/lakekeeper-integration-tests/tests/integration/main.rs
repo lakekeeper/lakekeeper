@@ -4,6 +4,7 @@
 //! A test that changes process-wide state, such as audit settings or extension endpoints,
 //! goes in a file of its own directly under `tests/`.
 
+mod action_introspection;
 mod audit_corpus;
 mod audit_schema;
 mod cache_invalidation;
@@ -17,6 +18,7 @@ mod generic_table_protection;
 mod grant_ops;
 mod grant_resource_lifecycle;
 mod grant_user_lifecycle;
+mod hidden_parent;
 mod list_read_pool;
 mod management_check;
 mod management_query_arrays;
@@ -39,6 +41,7 @@ mod referenced_by;
 mod referenced_by_generic_table;
 mod role_membership_ops;
 mod role_ops;
+mod server_bootstrap;
 mod server_config;
 mod server_generic_table_signing;
 mod server_generic_tables;
@@ -59,12 +62,15 @@ mod server_views_register;
 mod server_views_rename;
 mod service_authz_table;
 mod service_post_migration_hooks;
+mod service_requested_objects;
 mod service_tabular_expiration_queue;
+mod service_test_scopes;
 mod soft_deletion;
 mod soft_deletion_skip;
 mod stats;
 mod subtree_grant_ops;
 mod tag_ops;
+mod tag_statements;
 mod task_schedules;
 mod tasks;
 mod user_cache;

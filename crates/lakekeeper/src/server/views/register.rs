@@ -18,18 +18,15 @@ use crate::{
     server::{
         require_warehouse_id,
         tables::{parse_location, require_active_warehouse, validate_table_or_view_ident_creation},
-        tabular::{
-            authorize_register_on_warehouse, claim_idempotency_key, read_registered_metadata,
-        },
+        tabular::{authorize_register, claim_idempotency_key, read_registered_metadata},
         views::{create::commit_created_view, owner_property, validate_view_properties},
     },
     service::{
-        ArcResolvedWarehouse, CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore,
-        CatalogViewOps, CatalogWarehouseOps, NamespaceHierarchy, NamespaceId, Result, SecretStore,
-        State, Transaction, ViewId,
+        ArcResolvedWarehouse, CatalogIdempotencyOps, CatalogStore, CatalogViewOps,
+        NamespaceHierarchy, NamespaceId, Result, SecretStore, State, Transaction, ViewId,
         authz::{
-            Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, GrantSpec, emit_bootstrap_grants_async,
+            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
+            GrantSpec, emit_bootstrap_grants_async,
         },
         events::{
             APIEventContext,
@@ -228,9 +225,10 @@ struct AuthorizedRegistration {
 }
 
 /// Authorizes a register and reads its metadata file. `RegisterView` on the warehouse is asked
-/// before the file is read. `CreateView` on the namespace is asked after it, with the view id
-/// and properties from the file, and before the file's contents are validated, so a caller who
-/// may not create here learns only that the file exists and parses.
+/// before the file is read; a missing warehouse, or one the caller cannot use, answers like the
+/// namespace. `CreateView` on the namespace is asked after the read, with the view id and
+/// properties from the file, and before the file's contents are validated, so a caller who may
+/// not create here learns only that the file exists and parses.
 async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     state: &ApiContext<State<A, C, S>>,
     target: RegistrationTarget<'_>,
@@ -249,40 +247,15 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
         },
     );
 
-    let (warehouse, namespace) = tokio::join!(
-        C::get_active_warehouse_by_id(target.warehouse_id, state.v1_state.catalog.clone()),
-        C::get_namespace(
-            target.warehouse_id,
-            target.namespace,
-            state.v1_state.catalog.clone()
-        )
-    );
-    let warehouse = authorizer
-        .require_warehouse_action(
-            event_ctx.request_metadata(),
-            target.warehouse_id,
-            warehouse,
-            CatalogWarehouseAction::Use,
-        )
-        .await
-        .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
-    let namespace = authorizer
-        .require_namespace_action(
-            event_ctx.request_metadata(),
-            &warehouse,
-            target.namespace,
-            namespace,
-            CatalogNamespaceAction::GetMetadata,
-        )
-        .await
-        .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
-    authorize_register_on_warehouse(
-        authorizer,
+    let (warehouse, namespace) = authorize_register(
+        &state.v1_state,
         &event_ctx,
-        &warehouse,
+        target.warehouse_id,
+        target.namespace,
         CatalogWarehouseAction::RegisterView,
     )
     .await?;
+    let warehouse = warehouse.into_warehouse();
 
     require_active_warehouse(warehouse.status)?;
     let (metadata, _storage_secret): (ViewMetadata, _) = read_registered_metadata(
@@ -305,15 +278,10 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
     };
     event_ctx.override_action(action.clone());
     let authz_result = authorizer
-        .require_namespace_action(
-            event_ctx.request_metadata(),
-            &warehouse,
-            target.namespace,
-            Ok(Some(namespace)),
-            action,
-        )
+        .require_namespace_action(event_ctx.request_metadata(), namespace.into(), action)
         .await;
-    let (event_ctx, namespace) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, namespace) = event_ctx.record_authorization_result(authz_result)?;
+    let (_, namespace) = namespace.into_parts();
 
     // Security: an engine owner property (e.g. `trino.run-as-owner`) names the user an engine
     // runs the view as. Registering writes the file's properties as a create writes the
@@ -323,7 +291,7 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
         owner_property::protected_properties(state.v1_state.authentication),
         event_ctx.request_metadata().engines(),
     )
-    .map_err(|e| event_ctx.emit_late_authz_failure(e))?;
+    .map_err(|e| event_ctx.record_late_authorization_failure(e))?;
 
     Ok(AuthorizedRegistration {
         event_ctx,

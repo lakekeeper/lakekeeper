@@ -31,7 +31,7 @@ use crate::{
         admission::AdmissionTrigger,
         events::{
             AuthorizationFailureReason, EventDispatcher, OperationRecordData,
-            OperationRecordedEvent,
+            OperationRecordedEvent, context::EntityType,
         },
     },
 };
@@ -75,6 +75,11 @@ pub struct AuthorizationRecord<'a> {
     pub(crate) decision: Wire<Decision>,
     /// Why a denied record was denied, as the vocabulary spells it.
     pub(crate) failure_reason: Option<Wire<AuthorizationFailureReason>>,
+    /// The type of the entity a denial is about, when the error names another one, such as the
+    /// warehouse of a requested namespace that does not exist. The error names the requested
+    /// entity, so that it does not tell the caller which one failed. Absent when the denial is
+    /// about an entity the record names.
+    pub(crate) failure_entity_type: Option<Wire<EntityType>>,
     /// The error the caller received. Present only on a denial that produced one.
     pub(crate) error: Option<ErrorRecord<'a>>,
 }

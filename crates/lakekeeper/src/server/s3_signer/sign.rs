@@ -21,16 +21,21 @@ use crate::{
     request_metadata::RequestMetadata,
     server::require_warehouse_id,
     service::{
-        AuthZTableInfo, CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
-        GenericTabularInfo, GetTabularInfoByLocationError, ResolvedWarehouse, State, TableInfo,
-        TabularListFlags, ViewOrTableInfo,
+        AuthZTableInfo, CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId,
+        GenericTabularInfo, GetTabularInfoByLocationError, State, TableIdentOrId, TableInfo,
+        TabularListFlags, ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
-            Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogGenericTableAction,
-            CatalogTableAction, CatalogWarehouseAction, RequireGenericTableActionError,
-            RequireTableActionError,
+            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
+            CatalogWarehouseAction, RefusalAnsweredAsNotFound, RequireTableActionError,
         },
-        events::{APIEventContext, context::authz_to_error_no_audit},
+        events::{
+            APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource as _,
+            context::authz_to_error_no_audit,
+        },
+        requested_objects::{
+            WarehouseDecisionScope, resolve_found_tabular_in_warehouse, resolve_warehouse_by_id,
+        },
         secrets::SecretStore,
         storage::{S3Credential, S3Profile, StorageProfile, ValidationError},
     },
@@ -153,9 +158,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let warehouse_id = require_warehouse_id(prefix.as_ref())?;
         let authorizer = state.v1_state.authz.clone();
 
-        let warehouse =
-            C::get_active_warehouse_by_id(warehouse_id, state.v1_state.catalog.clone()).await;
-
         let request_metadata = Arc::new(request_metadata);
         let warehouse_event_ctx = APIEventContext::for_warehouse(
             request_metadata.clone(),
@@ -163,18 +165,28 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             warehouse_id,
             CatalogWarehouseAction::Use,
         );
-        let warehouse = authorizer
-            .require_warehouse_action(
-                warehouse_event_ctx.request_metadata(),
+        let warehouse = async {
+            let warehouse = resolve_warehouse_by_id(
+                &state.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
                 warehouse_id,
-                warehouse,
-                warehouse_event_ctx.action().clone(),
             )
-            .await
-            // Too noisy otherwise
-            .map_err(authz_to_error_no_audit)?;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    warehouse_event_ctx.request_metadata(),
+                    warehouse,
+                    warehouse_event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse)
+        }
+        .await
+        // Too noisy otherwise
+        .map_err(authz_to_error_no_audit)?;
 
-        let StorageProfile::S3(s3_profile) = &warehouse.storage_profile else {
+        let StorageProfile::S3(s3_profile) = &warehouse.warehouse().storage_profile else {
             return Err(IcebergErrorResponse::from(ErrorModel::bad_request(
                 "Remote signing is only supported for S3 storage",
                 "UnsupportedStorageType",
@@ -271,21 +283,21 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 };
                 let event_ctx = APIEventContext::for_generic_table(
                     request_metadata,
-                    state.v1_state.events,
+                    state.v1_state.events.clone(),
                     warehouse_id,
                     gt_info.tabular_ident.clone(),
                     action,
                 );
-                let authz_result = authorize_generic_table_action_for_sign::<C, _>(
+                let authz_result = authorize_generic_table_action_for_sign(
+                    &state.v1_state,
                     &warehouse,
                     gt_info,
+                    Arc::new(first_location.clone()),
                     event_ctx.request_metadata(),
                     event_ctx.action().clone(),
-                    &authorizer,
-                    state.v1_state.catalog.clone(),
                 )
                 .await;
-                let (_event_ctx, gt_info) = event_ctx.emit_authz(authz_result)?;
+                let (_event_ctx, gt_info) = event_ctx.record_authorization_result(authz_result)?;
                 (gt_info.location, gt_info.tabular_id.to_string())
             }
             ResolvedSignable::Iceberg(table_info) => {
@@ -295,22 +307,22 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 };
                 let event_ctx = APIEventContext::for_table_location(
                     request_metadata,
-                    state.v1_state.events,
+                    state.v1_state.events.clone(),
                     warehouse_id,
                     Arc::new(first_location.clone()),
                     action,
                 );
-                let authz_result = authorize_table_action_for_sign::<C, _>(
+                let authz_result = authorize_table_action_for_sign(
+                    &state.v1_state,
                     &warehouse,
                     table_info,
                     event_ctx.user_provided_entity().table_location.clone(),
                     event_ctx.request_metadata(),
                     event_ctx.action().clone(),
-                    &authorizer,
-                    state.v1_state.catalog.clone(),
                 )
                 .await;
-                let (_event_ctx, table_info) = event_ctx.emit_authz(authz_result)?;
+                let (_event_ctx, table_info) =
+                    event_ctx.record_authorization_result(authz_result)?;
                 (table_info.location, table_info.tabular_id.to_string())
             }
         };
@@ -326,6 +338,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         };
 
         let storage_profile = warehouse
+            .warehouse()
             .storage_profile
             .clone()
             .try_into_s3()
@@ -335,25 +348,26 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         validate_uri(&parsed_url, &location).map_err(extend_err)?;
 
         // If all is good, we need the storage secret
-        let storage_secret = if let Some(storage_secret_id) = warehouse.storage_secret_id {
-            Some(
-                state
-                    .v1_state
-                    .secrets
-                    .require_storage_secret_by_id(storage_secret_id)
-                    .await?
-                    .secret,
-            )
-        } else {
-            None
-        }
-        .map(|secret| {
-            secret
-                .try_to_s3()
-                .map_err(|e| extend_err(IcebergErrorResponse::from(e)))
-                .cloned()
-        })
-        .transpose()?;
+        let storage_secret =
+            if let Some(storage_secret_id) = warehouse.warehouse().storage_secret_id {
+                Some(
+                    state
+                        .v1_state
+                        .secrets
+                        .require_storage_secret_by_id(storage_secret_id)
+                        .await?
+                        .secret,
+                )
+            } else {
+                None
+            }
+            .map(|secret| {
+                secret
+                    .try_to_s3()
+                    .map_err(|e| extend_err(IcebergErrorResponse::from(e)))
+                    .cloned()
+            })
+            .transpose()?;
 
         sign(
             &storage_profile,
@@ -733,81 +747,70 @@ async fn resolve_signable_by_location<C: CatalogStore, A: Authorizer + Clone, S:
     .map(|opt| opt.and_then(SignableTabular::from_view_or_table))
 }
 
-async fn authorize_table_action_for_sign<C: CatalogStore, A: Authorizer + Clone>(
-    warehouse: &ResolvedWarehouse,
+async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
     table_info: Result<Option<TableInfo>, RequireTableActionError>,
     table_location: Arc<S3Location>,
     request_metadata: &RequestMetadata,
     action: CatalogTableAction,
-    authorizer: &A,
-    catalog_state: C::State,
 ) -> Result<TableInfo, AuthZError> {
-    let warehouse_id = warehouse.warehouse_id;
-    let table_info = table_info?;
-
-    let Some(table_info) = table_info else {
+    let Some(table_info) = table_info? else {
+        let warehouse_id = warehouse.warehouse().warehouse_id;
         return Err(
             AuthZCannotSeeTableLocation::new_not_found(warehouse_id, table_location).into(),
         );
     };
 
-    // First check - fail fast if requested table is not allowed.
     // We also need to check later if the path matches the table location.
-    let namespace_hierarchy = C::get_namespace(
-        warehouse_id,
-        table_info.table_ident().namespace.clone(),
-        catalog_state,
-    )
-    .await;
-    let namespace_hierarchy = authorizer.require_namespace_presence(
-        warehouse_id,
-        table_info.table_ident().namespace.clone(),
-        namespace_hierarchy,
-    )?;
-    let table_info = authorizer
-        .require_table_action(
-            request_metadata,
-            warehouse,
-            &namespace_hierarchy,
-            table_info.table_ident().clone(),
-            Ok::<_, RequireTableActionError>(Some(table_info)),
-            action,
-        )
-        .await?;
-
+    let requested = TableIdentOrId::from(table_info.table_ident().clone());
+    let table = resolve_found_tabular_in_warehouse(state, warehouse, requested, table_info).await?;
+    let table = state
+        .authz
+        .require_table_action(request_metadata, table, action)
+        .await
+        .map_err(|refusal| hidden_at_location(warehouse, table_location, refusal.into()))?;
+    let (_, _, table_info) = table.into_parts();
     Ok(table_info)
 }
 
-async fn authorize_generic_table_action_for_sign<C: CatalogStore, A: Authorizer + Clone>(
-    warehouse: &ResolvedWarehouse,
+async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
     gt_info: GenericTabularInfo,
+    location: Arc<S3Location>,
     request_metadata: &RequestMetadata,
     action: CatalogGenericTableAction,
-    authorizer: &A,
-    catalog_state: C::State,
 ) -> Result<GenericTabularInfo, AuthZError> {
-    let warehouse_id = warehouse.warehouse_id;
-    let namespace = gt_info.tabular_ident.namespace.clone();
-    let ident = gt_info.tabular_ident.clone();
-
-    // Fail fast if the namespace is not visible.
-    let namespace_hierarchy =
-        C::get_namespace(warehouse_id, namespace.clone(), catalog_state).await;
-    let namespace_hierarchy =
-        authorizer.require_namespace_presence(warehouse_id, namespace, namespace_hierarchy)?;
-
-    let gt_info = authorizer
-        .require_generic_table_action(
-            request_metadata,
-            warehouse,
-            &namespace_hierarchy,
-            ident,
-            Ok::<_, RequireGenericTableActionError>(Some(gt_info)),
-            action,
-        )
-        .await?;
-
+    let requested = GenericTableIdentOrId::from(gt_info.tabular_ident.clone());
+    let generic_table =
+        resolve_found_tabular_in_warehouse(state, warehouse, requested, gt_info).await?;
+    let generic_table = state
+        .authz
+        .require_generic_table_action(request_metadata, generic_table, action)
+        .await
+        .map_err(|refusal| hidden_at_location(warehouse, location, refusal.into()))?;
+    let (_, _, gt_info) = generic_table.into_parts();
     Ok(gt_info)
+}
+
+/// `refusal` of a tabular found at `location`, answered like no tabular at the location when
+/// the tabular is missing or hidden from the caller, so that the answer does not tell that one
+/// is there. The record keeps the reason.
+fn hidden_at_location(
+    warehouse: &WarehouseDecisionScope,
+    location: Arc<S3Location>,
+    refusal: AuthZError,
+) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let warehouse_id = warehouse.warehouse().warehouse_id;
+            let answer = AuthZCannotSeeTableLocation::new_not_found(warehouse_id, location);
+            RefusalAnsweredAsNotFound::new(answer, reason, refusal.failure_entity_type()).into()
+        }
+        _ => refusal,
+    }
 }
 
 fn validate_uri(

@@ -25,9 +25,17 @@ use crate::{
         Actor, ArcProjectId, ArcRole, AuthZGenericTableInfo, AuthZNamespaceInfo, AuthZTableInfo,
         AuthZViewInfo, NamespaceWithParent, ResolvedWarehouse, Role, ServerId, TableInfo,
         events::{backends::audit::SubjectRecord, context::ActionContextKey},
+        requested_objects::TagsOfRequestedObjects,
     },
 };
 
+mod access_check;
+pub use access_check::ActingPrincipal;
+mod batch_check;
+pub use batch_check::{
+    CheckedAction, ChecksInWarehouse, PrincipalChecks, ViewCheck, objects_of_checks,
+};
+pub(crate) use batch_check::{answer_checks, view_commit};
 mod decision;
 pub use decision::*;
 mod error;
@@ -35,7 +43,13 @@ pub mod implementations;
 pub use error::*;
 mod grant;
 pub use grant::*;
+mod hiding_rules;
+pub use hiding_rules::ReadsGrants;
 mod instance_admin;
+mod introspection;
+pub(crate) use introspection::allowed_actions;
+mod load_chain;
+mod tabular;
 pub use instance_admin::*;
 mod warehouse;
 pub use implementations::allow_all::AllowAllAuthorizer;
@@ -2703,6 +2717,17 @@ where
 
     fn implementation_name() -> &'static str;
 
+    /// Whether this authorizer decides on tags. If it does, Lakekeeper's decision methods
+    /// pass the six methods that take a `tags` argument the direct tags of the warehouse, of
+    /// each namespace up to the root and of each tabular of the decision, and fail a
+    /// decision whose tags were not read with an internal error before the authorizer is
+    /// asked. A direct call of one of those six methods passes whatever set its caller gives.
+    /// Column tags are not part of a decision. An authorizer that decides on no tags must not
+    /// rely on the set.
+    fn needs_tags_for_decisions(&self) -> bool {
+        false
+    }
+
     /// The server ID that was passed to the authorizer during initialization.
     /// Must remain stable for the lifetime of the running process (typically generated at startup).
     fn server_id(&self) -> ServerId;
@@ -2852,6 +2877,7 @@ where
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
         warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+        tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     async fn are_allowed_namespace_actions_impl(
@@ -2861,58 +2887,61 @@ where
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+        tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Checks if actions are allowed on tables. If supported by the concrete implementation, these
-    /// checks may happen in batches to avoid sending a separate request for each tuple.
+    /// Decides each of `actions` on its table for `principal`, one decision per action, in
+    /// order. An authorizer may decide them in batches.
     ///
-    /// Returns `Vec<bool>` indicating for each tuple whether the action is allowed. Returns
-    /// `Err` for internal errors.
+    /// For a principal other than the caller, the authorizer returns
+    /// `CannotInspectPermissions` if the caller may not know that principal's permissions,
+    /// unless [`ActingPrincipal::is_delegated_execution`] is set.
     ///
-    /// The default implementation is provided for backwards compatibility and does not support
-    /// batch requests.
+    /// # Errors
+    /// `CannotInspectPermissions` as above, or an error of the authorizer.
     async fn are_allowed_table_actions_impl<A: Into<Self::TableAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnTable<'_, '_, impl AuthZTableInfo, A>,
+            ActionOnTable<'_, impl AuthZTableInfo, A>,
         )],
+        tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Checks if actions are allowed on views. If supported by the concrete implementation, these
-    /// checks may happen in batches to avoid sending a separate request for each tuple.
-    ///
-    /// Returns `Vec<bool>` indicating for each tuple whether the action is allowed. Returns
-    /// `Err` for internal errors.
-    ///
-    /// The default implementation is provided for backwards compatibility and does not support
-    /// batch requests.
+    /// Decides each of `actions` on its view for `principal`, as
+    /// [`Self::are_allowed_table_actions_impl`] does for tables.
     async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnView<'_, '_, impl AuthZViewInfo, A>,
+            ActionOnView<'_, impl AuthZViewInfo, A>,
         )],
+        tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
-    /// Checks if actions are allowed on generic tables.
+    /// Decides each of `actions` on its generic table for `principal`, as
+    /// [`Self::are_allowed_table_actions_impl`] does for tables.
     async fn are_allowed_generic_table_actions_impl<
         A: Into<Self::GenericTableAction> + Send + Clone + Sync,
     >(
         &self,
         metadata: &RequestMetadata,
+        principal: &ActingPrincipal,
         warehouse: &ResolvedWarehouse,
         parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnGenericTable<'_, '_, impl AuthZGenericTableInfo, A>,
+            ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
         )],
+        tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
     /// Hook that is called when a user is deleted.
@@ -3074,6 +3103,7 @@ where
         _for_user: Option<&UserOrRole>,
         _target: &GrantTarget<'_>,
         checks: &[GrantAuthorityCheck<'_>],
+        _tags: &TagsOfRequestedObjects,
     ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::deny(); checks.len()])
     }
@@ -3311,8 +3341,17 @@ pub mod tests {
 
     #[allow(clippy::wildcard_imports)]
     use super::*;
+    #[cfg(test)]
+    use crate::service::{
+        BasicTabularInfo, TableIdent,
+        requested_objects::{NamespaceDecisionScope, TabularDecisionScope, WarehouseDecisionScope},
+    };
     #[allow(unused_imports)]
     use crate::service::{Namespace, NamespaceHierarchy, health::Health};
+    use crate::service::{
+        TagTarget,
+        requested_objects::{namespace_tag_targets, tabular_tag_targets},
+    };
 
     #[test]
     fn test_server_action_variant_completeness() {
@@ -3367,7 +3406,7 @@ pub mod tests {
             .are_allowed_grants(
                 &md,
                 None,
-                &GrantTarget::Server,
+                RequestedGrantTarget::Server,
                 &[
                     GrantAuthorityCheck::grantable("admin"),
                     GrantAuthorityCheck::entry("select", Some(&alice), GrantOp::Revoke),
@@ -4656,6 +4695,12 @@ pub mod tests {
         /// Principals whose tabular checks fail with a backend error. See
         /// [`Self::fail_tabular_checks_for_user`].
         failing_tabular_subjects: Arc<RwLock<HashSet<String>>>,
+        /// Whether every table batch fails with a backend error. See
+        /// [`Self::fail_table_checks`].
+        failing_table_checks: Arc<std::sync::atomic::AtomicBool>,
+        /// The tag that denies every check on an object it reaches. See
+        /// [`Self::deny_when_tag`].
+        deny_when_tag: Arc<RwLock<Option<String>>>,
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4738,7 +4783,16 @@ pub mod tests {
                 assume_role_checks: Arc::default(),
                 tabular_checks: Arc::default(),
                 failing_tabular_subjects: Arc::default(),
+                failing_table_checks: Arc::default(),
+                deny_when_tag: Arc::default(),
             }
+        }
+
+        /// Fail every table batch with a backend error (503); view and generic-table
+        /// batches still answer.
+        pub fn fail_table_checks(&self) {
+            self.failing_table_checks
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
         /// One entry per table, view or generic-table batch, in call order.
@@ -4901,6 +4955,76 @@ pub mod tests {
             self.hidden.write().unwrap().insert(object.to_string());
         }
 
+        /// Undoes [`Self::hide`] for `object`.
+        ///
+        /// # Panics
+        /// Panics if the internal `RwLock` is poisoned.
+        pub fn unhide(&self, object: &str) {
+            self.hidden.write().unwrap().remove(object);
+        }
+
+        /// Denies every warehouse, namespace, table, view and generic-table check on an
+        /// object that carries the tag `name`, or whose warehouse or namespaces carry it.
+        /// From then on the authorizer decides on tags.
+        ///
+        /// # Panics
+        /// Panics if the internal `RwLock` is poisoned.
+        pub fn deny_when_tag(&self, name: &str) {
+            *self.deny_when_tag.write().unwrap() = Some(name.to_string());
+        }
+
+        /// For each check, given as the objects it is decided on, whether the tag of
+        /// [`Self::deny_when_tag`] is on one of them.
+        fn denied_by_tags(
+            &self,
+            tags: &TagsOfRequestedObjects,
+            checks: impl IntoIterator<Item = Vec<TagTarget>>,
+        ) -> Result<Vec<bool>, IsAllowedActionError> {
+            let deny = self.deny_when_tag.read().unwrap().clone();
+            checks
+                .into_iter()
+                .map(|targets| {
+                    let Some(name) = &deny else {
+                        return Ok(false);
+                    };
+                    for target in targets {
+                        let rows = tags.direct_tags(target)?;
+                        if rows.iter().any(|row| &row.definition_name == name) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .collect()
+        }
+
+        /// The factor of a decision that the tag of [`Self::deny_when_tag`] refused.
+        #[must_use]
+        pub fn tag_denial_factor() -> DeterminingFactor {
+            DeterminingFactor::Policy {
+                policy_id: "deny-when-tag".to_string(),
+                name: None,
+                effect: PolicyEffect::Forbid,
+                source: None,
+            }
+        }
+
+        /// `allowed`, with every check that `denied` names refused by
+        /// [`Self::tag_denial_factor`].
+        fn unless_denied(allowed: Vec<bool>, denied: Vec<bool>) -> Vec<AuthorizationDecision> {
+            allowed
+                .into_iter()
+                .zip(denied)
+                .map(|(allowed, denied)| {
+                    if denied {
+                        AuthorizationDecision::new(false, vec![Self::tag_denial_factor()])
+                    } else {
+                        AuthorizationDecision::from(allowed)
+                    }
+                })
+                .collect()
+        }
+
         /// Hide an object for a specific user only. Other users can still see it.
         ///
         /// # Panics
@@ -5018,6 +5142,10 @@ pub mod tests {
         type RoleAction = CatalogRoleAction;
         type TagAction = CatalogTagAction;
 
+        fn needs_tags_for_decisions(&self) -> bool {
+            self.deny_when_tag.read().unwrap().is_some()
+        }
+
         fn implementation_name() -> &'static str {
             "test-hiding-authorizer"
         }
@@ -5051,6 +5179,7 @@ pub mod tests {
             for_user: Option<&UserOrRole>,
             target: &GrantTarget<'_>,
             checks: &[GrantAuthorityCheck<'_>],
+            _tags: &TagsOfRequestedObjects,
         ) -> std::result::Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             let level = match target.resource_type() {
                 ResourceType::Server => "server",
@@ -5106,7 +5235,16 @@ pub mod tests {
             Ok(true)
         }
 
+        /// Refused when `server:Bootstrap` is blocked.
         async fn can_bootstrap(&self, _metadata: &RequestMetadata) -> Result<()> {
+            if self.action_is_blocked("server:Bootstrap") {
+                return Err(iceberg_ext::catalog::rest::ErrorModel::forbidden(
+                    "The caller may not bootstrap the catalog",
+                    "BootstrapForbidden",
+                    None,
+                )
+                .into());
+            }
             Ok(())
         }
 
@@ -5228,11 +5366,17 @@ pub mod tests {
 
         async fn are_allowed_warehouse_actions_impl(
             &self,
-            _metadata: &RequestMetadata,
-            _for_user: Option<&UserOrRole>,
+            metadata: &RequestMetadata,
+            for_user: Option<&UserOrRole>,
             warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+            tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
+            self.require_inspect_permissions("warehouse", for_user.is_some())?;
+            // `None` means the caller, whose per-user hiding still applies.
+            let subject = for_user
+                .cloned()
+                .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = warehouses_with_actions
                 .iter()
                 .map(|(warehouse, action)| {
@@ -5240,24 +5384,34 @@ pub mod tests {
                         return false;
                     }
                     let warehouse_id = warehouse.warehouse_id;
-                    self.check_available(format!("warehouse:{warehouse_id}").as_str())
+                    let object = format!("warehouse:{warehouse_id}");
+                    self.check_available_for_user(&object, subject.as_ref())
                 })
                 .collect();
-            Ok(results
-                .into_iter()
-                .map(AuthorizationDecision::from)
-                .collect())
+            let denied = self.denied_by_tags(
+                tags,
+                warehouses_with_actions
+                    .iter()
+                    .map(|(warehouse, _)| vec![TagTarget::Warehouse(warehouse.warehouse_id)]),
+            )?;
+            Ok(Self::unless_denied(results, denied))
         }
 
         async fn are_allowed_namespace_actions_impl(
             &self,
-            _metadata: &RequestMetadata,
-            _for_user: Option<&UserOrRole>,
-            _warehouse: &ResolvedWarehouse,
-            _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
+            metadata: &RequestMetadata,
+            for_user: Option<&UserOrRole>,
+            warehouse: &ResolvedWarehouse,
+            parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+            tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
+            self.require_inspect_permissions("namespace", for_user.is_some())?;
+            // `None` means the caller, whose per-user hiding still applies.
+            let subject = for_user
+                .cloned()
+                .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(namespace, action)| {
@@ -5265,13 +5419,17 @@ pub mod tests {
                         return false;
                     }
                     let namespace_id = namespace.namespace().namespace_id;
-                    self.check_available(format!("namespace:{namespace_id}").as_str())
+                    let object = format!("namespace:{namespace_id}");
+                    self.check_available_for_user(&object, subject.as_ref())
                 })
                 .collect();
-            Ok(results
-                .into_iter()
-                .map(AuthorizationDecision::from)
-                .collect())
+            let denied = self.denied_by_tags(
+                tags,
+                actions.iter().map(|(namespace, _)| {
+                    namespace_tag_targets(warehouse.warehouse_id, *namespace, parent_namespaces)
+                }),
+            )?;
+            Ok(Self::unless_denied(results, denied))
         }
 
         async fn are_allowed_table_actions_impl<
@@ -5279,12 +5437,14 @@ pub mod tests {
         >(
             &self,
             metadata: &RequestMetadata,
-            _warehouse: &ResolvedWarehouse,
-            _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
+            principal: &ActingPrincipal,
+            warehouse: &ResolvedWarehouse,
+            parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnTable<'_, '_, impl AuthZTableInfo, A>,
+                ActionOnTable<'_, impl AuthZTableInfo, A>,
             )],
+            tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             self.record_tabular_checks(
@@ -5298,21 +5458,28 @@ pub mod tests {
                             action.info.table_id()
                         ),
                         action: format!("{:?}", action.action.clone().into()),
-                        user: action.user.cloned(),
-                        is_delegated_execution: action.is_delegated_execution,
+                        user: principal.user().cloned(),
+                        is_delegated_execution: principal.is_delegated_execution(),
                     })
                     .collect(),
             )?;
+            if self
+                .failing_table_checks
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(
+                    AuthorizationBackendUnavailable::new(InjectedTabularCheckFailure).into(),
+                );
+            }
             // A delegated check runs as the DEFINER owner and needs no inspection.
             self.require_inspect_permissions(
                 "table",
-                actions
-                    .iter()
-                    .any(|(_, action)| action.user.is_some() && !action.is_delegated_execution),
+                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
-            // `action.user == None` means "acting as self" (subject = actor),
-            // so per-user hiding for the actor must still apply.
+            // No user means "acting as self" (subject = actor), so per-user hiding for the
+            // actor must still apply.
             let actor_identity = metadata.actor().to_user_or_role();
+            let subject = principal.user().or(actor_identity.as_ref());
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5327,25 +5494,35 @@ pub mod tests {
                     let table_id = action.info.table_id();
                     let warehouse_id = action.info.warehouse_id();
                     let object = format!("table:{warehouse_id}/{table_id}");
-                    let subject = action.user.or(actor_identity.as_ref());
                     self.check_available_for_user(&object, subject)
                 })
                 .collect();
-            Ok(results
-                .into_iter()
-                .map(AuthorizationDecision::from)
-                .collect())
+            let denied = self.denied_by_tags(
+                tags,
+                actions.iter().map(|(namespace, action)| {
+                    let tabular_id = TabularId::Table(action.info.table_id());
+                    tabular_tag_targets(
+                        warehouse.warehouse_id,
+                        *namespace,
+                        parent_namespaces,
+                        tabular_id,
+                    )
+                }),
+            )?;
+            Ok(Self::unless_denied(results, denied))
         }
 
         async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
             &self,
             metadata: &RequestMetadata,
-            _warehouse: &ResolvedWarehouse,
-            _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
+            principal: &ActingPrincipal,
+            warehouse: &ResolvedWarehouse,
+            parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnView<'_, '_, impl AuthZViewInfo, A>,
+                ActionOnView<'_, impl AuthZViewInfo, A>,
             )],
+            tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             self.record_tabular_checks(
@@ -5359,19 +5536,18 @@ pub mod tests {
                             action.info.view_id()
                         ),
                         action: format!("{:?}", action.action.clone().into()),
-                        user: action.user.cloned(),
-                        is_delegated_execution: action.is_delegated_execution,
+                        user: principal.user().cloned(),
+                        is_delegated_execution: principal.is_delegated_execution(),
                     })
                     .collect(),
             )?;
             self.require_inspect_permissions(
                 "view",
-                actions
-                    .iter()
-                    .any(|(_, action)| action.user.is_some() && !action.is_delegated_execution),
+                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
             // See the table impl above for why we fall back to the actor.
             let actor_identity = metadata.actor().to_user_or_role();
+            let subject = principal.user().or(actor_identity.as_ref());
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5383,14 +5559,22 @@ pub mod tests {
                     let view_id = action.info.view_id();
                     let warehouse_id = action.info.warehouse_id();
                     let object = format!("view:{warehouse_id}/{view_id}");
-                    let subject = action.user.or(actor_identity.as_ref());
                     self.check_available_for_user(&object, subject)
                 })
                 .collect();
-            Ok(results
-                .into_iter()
-                .map(AuthorizationDecision::from)
-                .collect())
+            let denied = self.denied_by_tags(
+                tags,
+                actions.iter().map(|(namespace, action)| {
+                    let tabular_id = TabularId::View(action.info.view_id());
+                    tabular_tag_targets(
+                        warehouse.warehouse_id,
+                        *namespace,
+                        parent_namespaces,
+                        tabular_id,
+                    )
+                }),
+            )?;
+            Ok(Self::unless_denied(results, denied))
         }
 
         async fn are_allowed_generic_table_actions_impl<
@@ -5398,12 +5582,14 @@ pub mod tests {
         >(
             &self,
             metadata: &RequestMetadata,
-            _warehouse: &ResolvedWarehouse,
-            _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
+            principal: &ActingPrincipal,
+            warehouse: &ResolvedWarehouse,
+            parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
             actions: &[(
                 &NamespaceWithParent,
-                ActionOnGenericTable<'_, '_, impl AuthZGenericTableInfo, A>,
+                ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
             )],
+            tags: &TagsOfRequestedObjects,
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
             self.run_check_hook().await;
             self.record_tabular_checks(
@@ -5417,19 +5603,18 @@ pub mod tests {
                             action.info.generic_table_id()
                         ),
                         action: format!("{:?}", action.action.clone().into()),
-                        user: action.user.cloned(),
-                        is_delegated_execution: action.is_delegated_execution,
+                        user: principal.user().cloned(),
+                        is_delegated_execution: principal.is_delegated_execution(),
                     })
                     .collect(),
             )?;
             self.require_inspect_permissions(
                 "generic_table",
-                actions
-                    .iter()
-                    .any(|(_, action)| action.user.is_some() && !action.is_delegated_execution),
+                principal.user().is_some() && !principal.is_delegated_execution(),
             )?;
             // See the table impl above for why we fall back to the actor.
             let actor_identity = metadata.actor().to_user_or_role();
+            let subject = principal.user().or(actor_identity.as_ref());
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5440,14 +5625,22 @@ pub mod tests {
                     let gt_id = action.info.generic_table_id();
                     let warehouse_id = action.info.warehouse_id();
                     let object = format!("generic_table:{warehouse_id}/{gt_id}");
-                    let subject = action.user.or(actor_identity.as_ref());
                     self.check_available_for_user(&object, subject)
                 })
                 .collect();
-            Ok(results
-                .into_iter()
-                .map(AuthorizationDecision::from)
-                .collect())
+            let denied = self.denied_by_tags(
+                tags,
+                actions.iter().map(|(namespace, action)| {
+                    let tabular_id = TabularId::GenericTable(action.info.generic_table_id());
+                    tabular_tag_targets(
+                        warehouse.warehouse_id,
+                        *namespace,
+                        parent_namespaces,
+                        tabular_id,
+                    )
+                }),
+            )?;
+            Ok(Self::unless_denied(results, denied))
         }
 
         async fn delete_user(&self, _metadata: &RequestMetadata, _user_id: UserId) -> Result<()> {
@@ -5609,6 +5802,55 @@ pub mod tests {
             }
         };
     }
+    macro_rules! test_block_scope_action {
+        ($entity:ident, $action:expr, $scope:expr) => {
+            paste! {
+                #[tokio::test]
+                async fn [<test_block_ $entity _action>]() {
+                    let authz = HidingAuthorizer::new();
+                    let scope = $scope;
+                    let allowed = || async {
+                        let [allowed] = authz
+                            .[<are_allowed_ $entity _actions_arr>](
+                                &RequestMetadata::new_unauthenticated(),
+                                None,
+                                &scope,
+                                [$action],
+                            )
+                            .await
+                            .unwrap()
+                            .into_inner();
+                        allowed
+                    };
+
+                    // Nothing is hidden, so the action is allowed.
+                    assert!(allowed().await);
+
+                    authz.block_action(format!("{}:{:?}", stringify!($entity), $action).as_str());
+
+                    // After blocking the action it must not be allowed anymore.
+                    assert!(!allowed().await);
+                }
+            }
+        };
+    }
+
+    /// The scope of `tabular` in `namespace` and `warehouse`, named by name.
+    #[cfg(test)]
+    fn tabular_scope<T: BasicTabularInfo + Clone, I: From<TableIdent>>(
+        warehouse: &ResolvedWarehouse,
+        namespace: &NamespaceHierarchy,
+        tabular: &T,
+    ) -> TabularDecisionScope<T, I> {
+        let requested = tabular.tabular_ident().clone().into();
+        TabularDecisionScope::new(
+            Arc::new(warehouse.clone()),
+            namespace.clone(),
+            tabular.clone(),
+            requested,
+        )
+    }
+
     test_block_action!(
         role,
         CatalogRoleAction::Delete { force: false },
@@ -5619,112 +5861,108 @@ pub mod tests {
         CatalogProjectAction::Rename,
         &Arc::new(ProjectId::new_random())
     );
-    test_block_action!(
+    test_block_scope_action!(
         warehouse,
         CatalogWarehouseAction::CreateNamespace {
             name: None,
             properties: Arc::new(BTreeMap::new())
         },
-        &ResolvedWarehouse::new_random()
+        WarehouseDecisionScope::new(Arc::new(ResolvedWarehouse::new_random()))
     );
-    test_block_action!(
-        namespace,
-        CatalogNamespaceAction::ListViews,
-        &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
-        &[],
-        &NamespaceWithParent {
-            namespace: Arc::new(Namespace {
-                namespace_ident: NamespaceIdent::new("test".to_string()),
-                namespace_id: NamespaceId::new_random(),
-                warehouse_id: Uuid::nil().into(),
-                protected: false,
-                properties: None,
-                created_at: chrono::Utc::now(),
-                updated_at: Some(chrono::Utc::now()),
-                version: 0.into(),
-            }),
-            parent: None,
-            requested_ident: None,
-        }
-    );
-    test_block_action!(
+    test_block_scope_action!(namespace, CatalogNamespaceAction::ListViews, {
+        let warehouse_id = WarehouseId::from(Uuid::nil());
+        let namespace = NamespaceHierarchy::new_with_id(warehouse_id, NamespaceId::new_random());
+        let requested = namespace.namespace_id().into();
+        NamespaceDecisionScope::new(
+            Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+            namespace,
+            requested,
+        )
+    });
+    test_block_scope_action!(
         table,
         CatalogTableAction::Drop {
             force: false,
             purge: false,
         },
-        &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
-        &NamespaceHierarchy {
-            namespace: NamespaceWithParent {
-                namespace: Arc::new(Namespace {
-                    namespace_ident: NamespaceIdent::new("test".to_string()),
-                    namespace_id: NamespaceId::new_random(),
-                    warehouse_id: Uuid::nil().into(),
-                    protected: false,
-                    properties: None,
-                    created_at: chrono::Utc::now(),
-                    updated_at: Some(chrono::Utc::now()),
-                    version: 0.into(),
-                }),
-                parent: None,
-                requested_ident: None,
+        tabular_scope(
+            &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
+            &NamespaceHierarchy {
+                namespace: NamespaceWithParent {
+                    namespace: Arc::new(Namespace {
+                        namespace_ident: NamespaceIdent::new("test".to_string()),
+                        namespace_id: NamespaceId::new_random(),
+                        warehouse_id: Uuid::nil().into(),
+                        protected: false,
+                        properties: None,
+                        created_at: chrono::Utc::now(),
+                        updated_at: Some(chrono::Utc::now()),
+                        version: 0.into(),
+                    }),
+                    parent: None,
+                    requested_ident: None,
+                },
+                parents: vec![]
             },
-            parents: vec![]
-        },
-        &crate::service::TableInfo::new_random(Uuid::nil().into())
+            &crate::service::TableInfo::new_random(Uuid::nil().into())
+        )
     );
-    test_block_action!(
+    test_block_scope_action!(
         view,
         CatalogViewAction::Drop {
             force: false,
             purge: false,
         },
-        &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
-        &NamespaceHierarchy {
-            namespace: NamespaceWithParent {
-                namespace: Arc::new(Namespace {
-                    namespace_ident: NamespaceIdent::new("test".to_string()),
-                    namespace_id: NamespaceId::new_random(),
-                    warehouse_id: Uuid::nil().into(),
-                    protected: false,
-                    properties: None,
-                    created_at: chrono::Utc::now(),
-                    updated_at: Some(chrono::Utc::now()),
-                    version: 0.into(),
-                }),
-                parent: None,
-                requested_ident: None,
+        tabular_scope(
+            &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
+            &NamespaceHierarchy {
+                namespace: NamespaceWithParent {
+                    namespace: Arc::new(Namespace {
+                        namespace_ident: NamespaceIdent::new("test".to_string()),
+                        namespace_id: NamespaceId::new_random(),
+                        warehouse_id: Uuid::nil().into(),
+                        protected: false,
+                        properties: None,
+                        created_at: chrono::Utc::now(),
+                        updated_at: Some(chrono::Utc::now()),
+                        version: 0.into(),
+                    }),
+                    parent: None,
+                    requested_ident: None,
+                },
+                parents: vec![]
             },
-            parents: vec![]
-        },
-        &crate::service::ViewInfo::new_random(Uuid::nil().into())
+            &crate::service::ViewInfo::new_random(Uuid::nil().into())
+        )
     );
 
-    test_block_action!(
+    test_block_scope_action!(
         generic_table,
         CatalogGenericTableAction::Drop {
             force: false,
             purge: false
         },
-        &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
-        &NamespaceHierarchy {
-            namespace: NamespaceWithParent {
-                namespace: Arc::new(Namespace {
-                    namespace_ident: NamespaceIdent::new("test".to_string()),
-                    namespace_id: NamespaceId::new_random(),
-                    warehouse_id: Uuid::nil().into(),
-                    protected: false,
-                    properties: None,
-                    created_at: chrono::Utc::now(),
-                    updated_at: Some(chrono::Utc::now()),
-                    version: 0.into(),
-                }),
-                parent: None,
-                requested_ident: None,
+        tabular_scope(
+            &ResolvedWarehouse::new_with_id(Uuid::nil().into()),
+            &NamespaceHierarchy {
+                namespace: NamespaceWithParent {
+                    namespace: Arc::new(Namespace {
+                        namespace_ident: NamespaceIdent::new("test".to_string()),
+                        namespace_id: NamespaceId::new_random(),
+                        warehouse_id: Uuid::nil().into(),
+                        protected: false,
+                        properties: None,
+                        created_at: chrono::Utc::now(),
+                        updated_at: Some(chrono::Utc::now()),
+                        version: 0.into(),
+                    }),
+                    parent: None,
+                    requested_ident: None,
+                },
+                parents: vec![]
             },
-            parents: vec![]
-        },
-        &crate::service::GenericTabularInfo::new_random(Uuid::nil().into())
+            &crate::service::GenericTabularInfo::new_random(Uuid::nil().into())
+        )
     );
 
     /// Instance admins must bypass the configured authorizer entirely for
@@ -5807,14 +6045,12 @@ pub mod tests {
         let table_info = crate::service::TableInfo::new_random(Uuid::nil().into());
 
         // WriteData is blocked → instance admin gets denied (data-plane is NOT bypassed).
-        let allowed = authz
-            .is_allowed_table_action(
+        let [allowed] = authz
+            .are_allowed_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &table_info,
-                CatalogTableAction::WriteData,
+                &tabular_scope(&warehouse, &hierarchy, &table_info),
+                [CatalogTableAction::WriteData],
             )
             .await
             .unwrap()
@@ -5825,14 +6061,12 @@ pub mod tests {
         );
 
         // ReadData same.
-        let allowed = authz
-            .is_allowed_table_action(
+        let [allowed] = authz
+            .are_allowed_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &table_info,
-                CatalogTableAction::ReadData,
+                &tabular_scope(&warehouse, &hierarchy, &table_info),
+                [CatalogTableAction::ReadData],
             )
             .await
             .unwrap()
@@ -5855,17 +6089,15 @@ pub mod tests {
             )
             .as_str(),
         );
-        let allowed = authz
-            .is_allowed_table_action(
+        let [allowed] = authz
+            .are_allowed_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &table_info,
-                CatalogTableAction::Drop {
+                &tabular_scope(&warehouse, &hierarchy, &table_info),
+                [CatalogTableAction::Drop {
                     force: false,
                     purge: false,
-                },
+                }],
             )
             .await
             .unwrap()
@@ -5909,14 +6141,12 @@ pub mod tests {
         let view_info = crate::service::ViewInfo::new_random(Uuid::nil().into());
 
         // Select is blocked → instance admin gets denied (data-plane is NOT bypassed).
-        let allowed = authz
-            .is_allowed_view_action(
+        let [allowed] = authz
+            .are_allowed_view_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &view_info,
-                CatalogViewAction::Select,
+                &tabular_scope(&warehouse, &hierarchy, &view_info),
+                [CatalogViewAction::Select],
             )
             .await
             .unwrap()
@@ -5929,14 +6159,12 @@ pub mod tests {
         // GetMetadata (control-plane) — also block it, and verify instance admin
         // STILL bypasses it.
         authz.block_action(format!("view:{:?}", CatalogViewAction::GetMetadata).as_str());
-        let allowed = authz
-            .is_allowed_view_action(
+        let [allowed] = authz
+            .are_allowed_view_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &view_info,
-                CatalogViewAction::GetMetadata,
+                &tabular_scope(&warehouse, &hierarchy, &view_info),
+                [CatalogViewAction::GetMetadata],
             )
             .await
             .unwrap()
@@ -5984,14 +6212,12 @@ pub mod tests {
         let gt_info = crate::service::GenericTabularInfo::new_random(Uuid::nil().into());
 
         // WriteData is blocked → instance admin gets denied (data-plane is NOT bypassed).
-        let allowed = authz
-            .is_allowed_generic_table_action(
+        let [allowed] = authz
+            .are_allowed_generic_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &gt_info,
-                CatalogGenericTableAction::WriteData,
+                &tabular_scope(&warehouse, &hierarchy, &gt_info),
+                [CatalogGenericTableAction::WriteData],
             )
             .await
             .unwrap()
@@ -6002,14 +6228,12 @@ pub mod tests {
         );
 
         // ReadData same.
-        let allowed = authz
-            .is_allowed_generic_table_action(
+        let [allowed] = authz
+            .are_allowed_generic_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &gt_info,
-                CatalogGenericTableAction::ReadData,
+                &tabular_scope(&warehouse, &hierarchy, &gt_info),
+                [CatalogGenericTableAction::ReadData],
             )
             .await
             .unwrap()
@@ -6031,17 +6255,15 @@ pub mod tests {
             )
             .as_str(),
         );
-        let allowed = authz
-            .is_allowed_generic_table_action(
+        let [allowed] = authz
+            .are_allowed_generic_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &gt_info,
-                CatalogGenericTableAction::Drop {
+                &tabular_scope(&warehouse, &hierarchy, &gt_info),
+                [CatalogGenericTableAction::Drop {
                     force: false,
                     purge: false,
-                },
+                }],
             )
             .await
             .unwrap()
@@ -6082,14 +6304,12 @@ pub mod tests {
         };
         let gt_info = crate::service::GenericTabularInfo::new_random(Uuid::nil().into());
 
-        let allowed = authz
-            .is_allowed_generic_table_action(
+        let [allowed] = authz
+            .are_allowed_generic_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &gt_info,
-                CatalogGenericTableAction::WriteData,
+                &tabular_scope(&warehouse, &hierarchy, &gt_info),
+                [CatalogGenericTableAction::WriteData],
             )
             .await
             .unwrap()
@@ -6128,14 +6348,12 @@ pub mod tests {
         };
         let view_info = crate::service::ViewInfo::new_random(Uuid::nil().into());
 
-        let allowed = authz
-            .is_allowed_view_action(
+        let [allowed] = authz
+            .are_allowed_view_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &view_info,
-                CatalogViewAction::Select,
+                &tabular_scope(&warehouse, &hierarchy, &view_info),
+                [CatalogViewAction::Select],
             )
             .await
             .unwrap()
@@ -6174,14 +6392,12 @@ pub mod tests {
         };
         let table_info = crate::service::TableInfo::new_random(Uuid::nil().into());
 
-        let allowed = authz
-            .is_allowed_table_action(
+        let [allowed] = authz
+            .are_allowed_table_actions_arr(
                 &md,
                 None,
-                &warehouse,
-                &hierarchy,
-                &table_info,
-                CatalogTableAction::WriteData,
+                &tabular_scope(&warehouse, &hierarchy, &table_info),
+                [CatalogTableAction::WriteData],
             )
             .await
             .unwrap()

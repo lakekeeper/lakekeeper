@@ -31,16 +31,18 @@ use crate::{
         DroppedTabular, DroppedTabularState, NamedEntity, NamespaceHierarchy, NamespaceId,
         ResolvedWarehouse, State, TabularId, Transaction, WriteTransaction,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
-            GrantResource, NamespaceParent, emit_bootstrap_grants_async, write_bootstrap_grants,
+            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            CatalogWarehouseAction, GrantResource, NamespaceParent, emit_bootstrap_grants_async,
+            write_bootstrap_grants,
         },
         events::{
             APIEventContext, EventDispatcher, NamespaceOrWarehouseAPIContext,
-            context::{
-                ResolvedNamespace, Unresolved, UserProvidedNamespace, authz_to_error_no_audit,
-            },
+            context::{ResolvedNamespace, Unresolved, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
+        requested_objects::{
+            NamespaceDecisionScope, resolve_namespace_by_name, resolve_namespace_page,
+        },
         secrets::SecretStore,
         storage::storage_layout::{NamespaceNameContext, NamespacePath},
         tasks::{
@@ -83,28 +85,27 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let return_uuids = *return_uuids;
 
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = create_namespace_or_warehouse_event_context(
             parent.clone(),
             request_metadata,
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             CatalogNamespaceAction::ListNamespaces,
             CatalogWarehouseAction::ListNamespaces,
         );
 
-        let authz_result = list::authorize_namespace_list::<C, A>(
-            authorizer.clone(),
+        let authz_result = list::authorize_namespace_list(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             parent.as_ref(),
-            state.v1_state.catalog.clone(),
         )
         .await;
+        let v1_state = state.v1_state.clone();
+        let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (can_list_everything, warehouse, _parent_namespace)) =
-            event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (can_list_everything, warehouse)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let (idents, ids, next_page_token) = server::fetch_until_full_page::<_, _, _, C>(
@@ -127,6 +128,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             },
             |ps, list_namespaces| {
                 let authorizer = authorizer.clone();
+                let v1_state = v1_state.clone();
                 let warehouse = warehouse.clone();
                 let request_metadata = event_ctx.request_metadata().clone();
                 async move {
@@ -145,16 +147,20 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                         // be listed.
                         vec![true; ids.len()]
                     } else {
+                        let batch = resolve_namespace_page(
+                            &v1_state,
+                            &warehouse,
+                            parent_namespaces,
+                            &responses,
+                        )
+                        .await
+                        .map_err(ErrorModel::from)?;
                         authorizer
-                            .are_allowed_namespace_actions_vec(
+                            .are_allowed_namespace_actions_in_batch(
                                 request_metadata,
-                                None,
-                                &warehouse,
-                                &parent_namespaces,
-                                &responses
-                                    .iter()
-                                    .map(|id| (id, CatalogNamespaceAction::IncludeInList))
-                                    .collect::<Vec<_>>(),
+                                &batch,
+                                &responses,
+                                CatalogNamespaceAction::IncludeInList,
                             )
                             .await
                             .map_err(authz_to_error_no_audit)?
@@ -273,7 +279,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let event_ctx = create_namespace_or_warehouse_event_context(
             namespace.parent().clone(),
             request_metadata,
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             CatalogNamespaceAction::CreateNamespace {
                 name: Some(namespace_name.clone()),
@@ -285,17 +291,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             },
         );
 
-        let authz_result = create::authorize_namespace_create::<C, _>(
-            &authorizer,
+        let authz_result = create::authorize_namespace_create(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             namespace,
-            state.v1_state.catalog.clone(),
             properties_btree,
         )
         .await;
 
-        let (event_ctx, (warehouse, parent_namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, parent_namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = match (&parent_namespace, event_ctx) {
             (Some(parent_namespace), NamespaceOrWarehouseAPIContext::Namespace(ctx)) => NamespaceOrWarehouseAPIContext::Namespace(ctx
@@ -410,30 +416,27 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         validate_namespace_ident(&parameters.namespace)?;
 
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             CatalogNamespaceAction::GetMetadata,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                UserProvidedNamespace {
-                    warehouse_id,
-                    namespace: parameters.namespace.into(),
-                },
-                event_ctx.action().clone(),
-                CachePolicy::Skip,
-                state.v1_state.catalog,
-            )
-            .await;
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Skip,
+            warehouse_id,
+            &parameters.namespace,
+            event_ctx.action().clone(),
+        )
+        .await
+        .map(NamespaceDecisionScope::into_parts);
 
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
@@ -467,27 +470,24 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             CatalogNamespaceAction::GetMetadata,
         );
 
-        let authorizer = state.v1_state.authz;
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                UserProvidedNamespace {
-                    warehouse_id,
-                    namespace: parameters.namespace.into(),
-                },
-                event_ctx.action().clone(),
-                CachePolicy::Skip,
-                state.v1_state.catalog,
-            )
-            .await;
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Skip,
+            warehouse_id,
+            &parameters.namespace,
+            event_ctx.action().clone(),
+        )
+        .await
+        .map(NamespaceDecisionScope::into_parts);
 
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         Ok(())
     }
@@ -522,7 +522,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let request_metadata = Arc::new(request_metadata);
         let event_ctx = APIEventContext::for_namespace(
             Arc::clone(&request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             CatalogNamespaceAction::Delete {
@@ -548,32 +548,29 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
 
         //  ------------------- AUTHZ -------------------
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Skip,
+            warehouse_id,
+            &parameters.namespace,
+            event_ctx.action().clone(),
+        )
+        .await;
+        let (event_ctx, namespace) = event_ctx.record_authorization_result(authz_result)?;
         let authorizer = state.v1_state.authz;
-
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                UserProvidedNamespace {
-                    warehouse_id,
-                    namespace: parameters.namespace.into(),
-                },
-                event_ctx.action().clone(),
-                CachePolicy::Skip,
-                state.v1_state.catalog.clone(),
-            )
-            .await;
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
         // Namespaces have no soft-deleted state, so a recursive delete hard-deletes every
         // tabular below, dropped ones included.
-        if flags.recursive && warehouse.tabular_delete_profile.is_soft() {
+        if flags.recursive && namespace.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
                 event_ctx.request_metadata_arc(),
                 event_ctx.dispatcher().clone(),
-                &warehouse,
+                &namespace.to_warehouse_scope(),
             )
             .await?;
         }
+        let (warehouse, namespace) = namespace.into_parts();
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse: warehouse.clone(),
@@ -684,34 +681,31 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
 
         //  ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let action = CatalogNamespaceAction::UpdateProperties {
             updated_properties: Arc::new(updates.clone().into_iter().collect()),
             removed_properties: Arc::new(removals.clone()),
         };
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             action,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                UserProvidedNamespace {
-                    warehouse_id,
-                    namespace: parameters.namespace.into(),
-                },
-                event_ctx.action().clone(),
-                CachePolicy::Skip,
-                state.v1_state.catalog.clone(),
-            )
-            .await;
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Skip,
+            warehouse_id,
+            &parameters.namespace,
+            event_ctx.action().clone(),
+        )
+        .await
+        .map(NamespaceDecisionScope::into_parts);
 
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,
@@ -756,6 +750,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         Ok(r)
     }
+}
+
+/// Requires `action` on the namespace `namespace` of the warehouse `warehouse_id`, read with
+/// `cache_policy`.
+pub(crate) async fn require_namespace_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    request_metadata: &RequestMetadata,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    namespace: &NamespaceIdent,
+    action: CatalogNamespaceAction,
+) -> std::result::Result<NamespaceDecisionScope, AuthZError> {
+    let namespace = resolve_namespace_by_name(state, cache_policy, warehouse_id, namespace).await?;
+    Ok(state
+        .authz
+        .require_namespace_action(request_metadata, namespace, action)
+        .await?)
 }
 
 async fn drop_empty_namespace<A: Authorizer, C: CatalogStore>(

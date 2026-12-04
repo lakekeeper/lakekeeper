@@ -6019,4 +6019,56 @@ pub mod tests {
             "the contained table's denormalised namespace path must follow the move"
         );
     }
+
+    /// The namespace cache is keyed by id alone. A namespace cached for its warehouse is not
+    /// found by id in another warehouse, by any of the reads by id, as when the store answers.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_a_cached_namespace_is_not_found_by_id_in_another_warehouse(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let other_project = lakekeeper::ProjectId::from(Uuid::now_v7());
+        let (_, other_warehouse_id) =
+            initialize_warehouse(state.clone(), None, Some(&other_project), None, true).await;
+        let namespace = NamespaceIdent::from_vec(vec!["ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+        let cached = PostgresBackend::get_namespace(warehouse_id, namespace_id, state.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            cached.map(|cached| cached.namespace_id()),
+            Some(namespace_id)
+        );
+
+        let by_id = PostgresBackend::get_namespace(other_warehouse_id, namespace_id, state.clone())
+            .await
+            .unwrap();
+        assert!(by_id.is_none());
+        let in_a_batch = PostgresBackend::get_namespaces_by_id(
+            other_warehouse_id,
+            &[namespace_id],
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(in_a_batch.is_empty());
+        let at_least = PostgresBackend::get_namespaces_by_id_at_least(
+            other_warehouse_id,
+            &HashMap::from([(namespace_id, 0.into())]),
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(at_least.is_empty());
+        let at_a_version = PostgresBackend::get_namespace_cache_aware(
+            other_warehouse_id,
+            namespace_id,
+            CachePolicy::RequireMinimumVersion(0),
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(at_a_version.is_none());
+    }
 }

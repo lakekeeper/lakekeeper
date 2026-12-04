@@ -22,7 +22,11 @@ use crate::{
         },
     },
     request_metadata::RequestMetadata,
-    service::{CatalogStore, SecretStore, State, authz::Authorizer},
+    service::{
+        CachePolicy, CatalogStore, SecretStore, State, TableIdent, TabularListFlags, WarehouseId,
+        authz::{AuthZError, AuthZViewOps, Authorizer, CatalogViewAction},
+        requested_objects::{ViewDecisionScope, resolve_view_by_name},
+    },
 };
 
 #[async_trait::async_trait]
@@ -120,6 +124,28 @@ where
     I: IntoIterator<Item = &'a String>,
 {
     validate_table_properties(properties)
+}
+
+/// Requires `action` on the active view `view`.
+async fn require_view_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    request_metadata: &RequestMetadata,
+    warehouse_id: WarehouseId,
+    view: &TableIdent,
+    action: CatalogViewAction,
+) -> std::result::Result<ViewDecisionScope, AuthZError> {
+    let view = resolve_view_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        view,
+        TabularListFlags::active(),
+    )
+    .await?;
+    Ok(state
+        .authz
+        .require_view_action(request_metadata, view, action)
+        .await?)
 }
 
 fn validate_view_updates(updates: &Vec<ViewUpdate>) -> Result<()> {

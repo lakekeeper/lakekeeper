@@ -17,14 +17,16 @@ use crate::{
         TagDefinitionId, ViewId, WarehouseId,
         authn::UserId,
         authz::{
-            ActionOnGenericTable, ActionOnTable, ActionOnView, AuthorizationDecision, Authorizer,
-            AuthzBackendErrorOrBadRequest, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogProjectAction, CatalogRoleAction, CatalogServerAction, CatalogTableAction,
-            CatalogTagAction, CatalogUserAction, CatalogViewAction, CatalogWarehouseAction,
-            EventAction, GrantAuthorityCheck, GrantTarget, IsAllowedActionError,
-            ListProjectsResponse, NamespaceParent, PrivilegeDescriptor, ResourceType, UserOrRole,
+            ActingPrincipal, ActionOnGenericTable, ActionOnTable, ActionOnView,
+            AuthorizationDecision, Authorizer, AuthzBackendErrorOrBadRequest,
+            CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
+            CatalogRoleAction, CatalogServerAction, CatalogTableAction, CatalogTagAction,
+            CatalogUserAction, CatalogViewAction, CatalogWarehouseAction, EventAction,
+            GrantAuthorityCheck, GrantTarget, IsAllowedActionError, ListProjectsResponse,
+            NamespaceParent, PrivilegeDescriptor, ResourceType, UserOrRole,
         },
         health::{Health, HealthExt},
+        requested_objects::TagsOfRequestedObjects,
     },
 };
 
@@ -211,6 +213,7 @@ impl Authorizer for AllowAllAuthorizer {
         _metadata: &RequestMetadata,
         _for_user: Option<&UserOrRole>,
         warehouses_with_actions: &[(&ResolvedWarehouse, Self::WarehouseAction)],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![
             AuthorizationDecision::allow();
@@ -225,6 +228,7 @@ impl Authorizer for AllowAllAuthorizer {
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(&impl AuthZNamespaceInfo, Self::NamespaceAction)],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::allow(); actions.len()])
     }
@@ -232,12 +236,14 @@ impl Authorizer for AllowAllAuthorizer {
     async fn are_allowed_table_actions_impl<A: Into<Self::TableAction> + Send + Clone + Sync>(
         &self,
         _metadata: &RequestMetadata,
+        _principal: &ActingPrincipal,
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnTable<'_, '_, impl AuthZTableInfo, A>,
+            ActionOnTable<'_, impl AuthZTableInfo, A>,
         )],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::allow(); actions.len()])
     }
@@ -245,12 +251,14 @@ impl Authorizer for AllowAllAuthorizer {
     async fn are_allowed_view_actions_impl<A: Into<Self::ViewAction> + Send + Clone + Sync>(
         &self,
         _metadata: &RequestMetadata,
+        _principal: &ActingPrincipal,
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnView<'_, '_, impl AuthZViewInfo, A>,
+            ActionOnView<'_, impl AuthZViewInfo, A>,
         )],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::allow(); actions.len()])
     }
@@ -260,12 +268,14 @@ impl Authorizer for AllowAllAuthorizer {
     >(
         &self,
         _metadata: &RequestMetadata,
+        _principal: &ActingPrincipal,
         _warehouse: &ResolvedWarehouse,
         _parent_namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
         actions: &[(
             &NamespaceWithParent,
-            ActionOnGenericTable<'_, '_, impl AuthZGenericTableInfo, A>,
+            ActionOnGenericTable<'_, impl AuthZGenericTableInfo, A>,
         )],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::allow(); actions.len()])
     }
@@ -292,6 +302,7 @@ impl Authorizer for AllowAllAuthorizer {
         _for_user: Option<&UserOrRole>,
         _target: &GrantTarget<'_>,
         checks: &[GrantAuthorityCheck<'_>],
+        _tags: &TagsOfRequestedObjects,
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
         Ok(vec![AuthorizationDecision::allow(); checks.len()])
     }
@@ -457,9 +468,10 @@ fn build_vocabulary(resource_type: ResourceType) -> Vec<PrivilegeDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::super::{AuthZGrantOps, GrantOp, InvalidGrantPrivilege},
+        super::super::{AuthZGrantOps, GrantOp, InvalidGrantPrivilege, RequestedGrantTarget},
         *,
     };
+    use crate::service::requested_objects::WarehouseDecisionScope;
 
     fn privilege_names(resource_type: ResourceType) -> Vec<String> {
         AllowAllAuthorizer::default()
@@ -574,13 +586,15 @@ mod tests {
     async fn grant_authority_is_allowed_for_every_privilege() {
         let authorizer = AllowAllAuthorizer::default();
         let warehouse = ResolvedWarehouse::new_random();
-        let target = GrantTarget::Warehouse(&warehouse);
+        let target = RequestedGrantTarget::Warehouse(
+            WarehouseDecisionScope::new(std::sync::Arc::new(warehouse)).into(),
+        );
         let bob = UserOrRole::User(UserId::new_unchecked("oidc", "bob"));
         let decisions = authorizer
             .are_allowed_grants(
                 &RequestMetadata::new_unauthenticated(),
                 None,
-                &target,
+                target,
                 &[
                     GrantAuthorityCheck::entry("get_metadata", Some(&bob), GrantOp::Grant),
                     GrantAuthorityCheck::grantable("not_a_privilege"),

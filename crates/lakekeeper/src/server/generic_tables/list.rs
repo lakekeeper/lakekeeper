@@ -1,29 +1,33 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use futures::FutureExt;
 use itertools::Itertools;
 
 use crate::{
     api::{
-        ApiContext,
+        ApiContext, ErrorModel,
         data::v1::generic_tables::{
             GenericTableIdentifier, ListGenericTablesQuery, ListGenericTablesResponse,
         },
         iceberg::v1::{PageToken, PaginatedMapping, namespace::NamespaceParameters},
     },
     request_metadata::RequestMetadata,
-    server::{UnfilteredPage, fetch_until_full_page, require_warehouse_id},
+    server::{
+        UnfilteredPage, fetch_until_full_page, namespace::require_namespace_by_name,
+        require_warehouse_id,
+    },
     service::{
         CachePolicy, CatalogGenericTableOps, CatalogStore, GenericTableId, GenericTableListEntry,
-        NamespaceHierarchy, ResolvedWarehouse, Result, SecretStore, State,
+        Result, SecretStore, State, TabularId,
         authz::{
-            ActionOnGenericTable, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogGenericTableAction, CatalogNamespaceAction,
+            AuthZGenericTableOps, Authorizer, AuthzNamespaceOps, CatalogGenericTableAction,
+            CatalogNamespaceAction,
         },
         events::{
             APIEventContext,
-            context::{ResolvedNamespace, UserProvidedNamespace, authz_to_error_no_audit},
+            context::{ResolvedNamespace, authz_to_error_no_audit},
         },
+        requested_objects::{ObjectBatchDecisionScope, resolve_listed_tabulars},
     },
 };
 
@@ -47,34 +51,33 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
         CatalogNamespaceAction::ListGenericTables,
     );
 
-    let (event_ctx, (warehouse, ns)) = event_ctx.emit_authz(
-        authorizer
-            .load_and_authorize_namespace_action::<C>(
-                &request_metadata,
-                UserProvidedNamespace::new(warehouse_id, namespace.clone()),
-                CatalogNamespaceAction::ListGenericTables,
-                CachePolicy::Use,
-                state.v1_state.catalog.clone(),
-            )
-            .await,
+    let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
+        require_namespace_by_name(
+            &state.v1_state,
+            &request_metadata,
+            CachePolicy::Use,
+            warehouse_id,
+            namespace,
+            CatalogNamespaceAction::ListGenericTables,
+        )
+        .await,
     )?;
+    let batch = namespace_scope.to_batch();
 
     let _event_ctx = event_ctx.resolve(ResolvedNamespace {
-        warehouse: warehouse.clone(),
-        namespace: ns.namespace.clone(),
+        warehouse: namespace_scope.warehouse().clone(),
+        namespace: namespace_scope.namespace().namespace.clone(),
     });
 
-    let namespace_id = ns.namespace.namespace_id();
+    let namespace_id = namespace_scope.namespace().namespace.namespace_id();
 
     // ------------------- AUTHZ: per-entry IncludeInList filtering -------------------
-    let can_list_everything = authorizer
-        .is_allowed_namespace_action(
+    let [can_list_everything] = authorizer
+        .are_allowed_namespace_actions_arr(
             &request_metadata,
             None,
-            &warehouse,
-            &ns.parents,
-            &ns.namespace,
-            CatalogNamespaceAction::ListEverything,
+            &namespace_scope,
+            [CatalogNamespaceAction::ListEverything],
         )
         .await
         .map_err(authz_to_error_no_audit)?
@@ -85,6 +88,7 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
         .page_token
         .map_or(PageToken::Empty, PageToken::new_present);
 
+    let v1_state = state.v1_state.clone();
     let (entries, _, next_page_token) = fetch_until_full_page::<_, _, _, C>(
         query.page_size,
         page_token,
@@ -106,10 +110,9 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
         },
         |page_size, page| {
             authorize_page(
-                authorizer,
+                &v1_state,
                 &request_metadata,
-                &warehouse,
-                &ns,
+                &batch,
                 can_list_everything,
                 page_size,
                 page,
@@ -135,12 +138,12 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
     })
 }
 
-/// Marks the entries of one page that the caller may see in the listing.
-async fn authorize_page<A: Authorizer>(
-    authorizer: &A,
+/// Marks the entries of one page that the caller may see in the listing, with the tags of the
+/// page's entries.
+async fn authorize_page<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    warehouse: &ResolvedWarehouse,
-    ns: &NamespaceHierarchy,
+    batch: &ObjectBatchDecisionScope,
     can_list_everything: bool,
     page_size: i64,
     page: PaginatedMapping<GenericTableId, GenericTableListEntry>,
@@ -150,27 +153,18 @@ async fn authorize_page<A: Authorizer>(
     let masks = if can_list_everything {
         vec![true; entries.len()]
     } else {
-        let actions: Vec<_> = entries
-            .iter()
-            .map(|entry| {
-                (
-                    &ns.namespace,
-                    ActionOnGenericTable {
-                        info: entry,
-                        action: CatalogGenericTableAction::IncludeInList,
-                        user: None,
-                        is_delegated_execution: false,
-                    },
-                )
-            })
-            .collect();
-        let parents: HashMap<_, _> = ns
-            .parents
-            .iter()
-            .map(|n| (n.namespace_id(), n.clone()))
-            .collect();
-        authorizer
-            .are_allowed_generic_table_actions_vec(request_metadata, warehouse, &parents, &actions)
+        let listed: Vec<TabularId> = ids.iter().copied().map(TabularId::GenericTable).collect();
+        let batch = resolve_listed_tabulars(state, batch, listed)
+            .await
+            .map_err(ErrorModel::from)?;
+        state
+            .authz
+            .are_allowed_generic_table_actions_in_batch(
+                request_metadata,
+                &batch,
+                &entries,
+                CatalogGenericTableAction::IncludeInList,
+            )
             .await
             .map_err(authz_to_error_no_audit)?
             .into_allowed()

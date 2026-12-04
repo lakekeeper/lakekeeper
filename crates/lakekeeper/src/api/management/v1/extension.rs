@@ -27,11 +27,12 @@ const MANAGEMENT_V1_PREFIX: &str = "/management/v1/";
 pub type ArcManagementApiExtension<A, C, S> = Arc<dyn ManagementApiExtension<A, C, S>>;
 
 /// Adds routes to the management API, behind the same layers as Lakekeeper's management routes,
-/// authentication included. Each handler authorizes and audits its request, with [`APIEventContext`]
-/// and its [`emit_authz`]. Every router built in one process, e.g. a test binary, uses one set.
+/// authentication included. Each handler authorizes and audits its request, with
+/// [`APIEventContext`] and its [`record_authorization_result`]. Every router built in one
+/// process, e.g. a test binary, uses one set.
 ///
 /// [`APIEventContext`]: crate::service::events::APIEventContext
-/// [`emit_authz`]: crate::service::events::APIEventContext::emit_authz
+/// [`record_authorization_result`]: crate::service::events::APIEventContext::record_authorization_result
 pub trait ManagementApiExtension<A: Authorizer, C: CatalogStore, S: SecretStore>:
     Debug + Send + Sync + 'static
 {

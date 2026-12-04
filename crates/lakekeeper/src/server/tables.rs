@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     request_metadata::ArcRequestMetadata,
+    server::namespace::require_namespace_by_name,
     service::events::{
         EventDispatcher,
         context::{HandlerContextKey, InvokingOperation},
@@ -50,7 +51,7 @@ use super::{
     require_warehouse_id,
 };
 use crate::{
-    CONFIG, WarehouseId, XXHashSet,
+    WarehouseId, XXHashSet,
     api::{
         endpoints::EndpointFlat,
         iceberg::{
@@ -59,8 +60,7 @@ use crate::{
                 ApiContext, CommitTableRequest, CommitTableResponse, CommitTransactionRequest,
                 CreateTableRequest, DataAccess, ErrorModel, ListTablesQuery, ListTablesResponse,
                 LoadTableResult, LoadTableResultOrNotModified, NamespaceParameters, Prefix,
-                ReferencingView, RegisterTableRequest, RenameTableRequest, Result, TableIdent,
-                TableParameters,
+                RegisterTableRequest, RenameTableRequest, Result, TableIdent, TableParameters,
                 tables::{
                     DataAccessMode, LoadTableCredentialsRequest, LoadTableFilters, LoadTableRequest,
                 },
@@ -73,35 +73,33 @@ use crate::{
         self, authorize_soft_deletion_skip,
         compression_codec::{CompressionCodec, PROPERTY_METADATA_COMPRESSION_CODEC},
         tabular::{
-            authorize_entities, authorize_register_on_warehouse, claim_idempotency_key,
+            authorize_entities, authorize_register, claim_idempotency_key,
             claim_no_content_idempotency_key, fetch_entities, read_registered_metadata,
         },
     },
     service::{
         ArcResolvedWarehouse, AuthZTableInfo, CONCURRENT_UPDATE_ERROR_TYPE, CachePolicy,
-        CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTableOps,
-        CatalogTabularOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
-        NamedEntity, NamespaceHierarchy, ResolvedWarehouse, State, TableCommit, TableCreation,
-        TableId, TableIdentOrId, TableInfo, TabularId, TabularIdentBorrowed, TabularInfo,
-        TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
+        CatalogIdempotencyOps, CatalogStore, CatalogTableOps, CatalogTabularOps,
+        LoadTableResponse as CatalogLoadTableResult, NamedEntity, ResolvedWarehouse, State,
+        TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo, TabularId,
+        TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
         authz::{
-            ActionOnTableOrView, AuthZCannotSeeTable, AuthZCannotSeeView, AuthZError,
-            AuthZTableActionForbidden, AuthZTableOps, AuthorizationCountMismatch, Authorizer,
-            AuthzNamespaceOps, AuthzWarehouseOps, BackendUnavailableOrCountMismatch,
+            AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
             CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction, GrantResource,
-            RequireNamespaceActionError, RequireTableActionError, emit_bootstrap_grants_async,
-            write_bootstrap_grants,
+            emit_bootstrap_grants_async, write_bootstrap_grants,
         },
-        build_namespace_hierarchy,
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
             APIEventCommitContext, APIEventContext, CommitTransactionEvent,
             context::{ResolvedNamespace, ResolvedTable, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
-        require_namespace_for_tabular,
+        requested_objects::{
+            RequestedLoadChain, TableDecisionScope, TargetTags, WarehouseDecisionScope,
+            resolve_created_table, resolve_found_tabular_in_warehouse, resolve_load_chain,
+            resolve_table_batch_by_name, resolve_table_by_name,
+        },
         secrets::SecretStore,
-        storage::StoragePermissions,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
             tabular_expiration_queue::{TabularExpirationPayload, TabularExpirationTask},
@@ -151,7 +149,7 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
         state,
         request_metadata,
         list_flags,
-        load_table::TableLabels::Omit,
+        TargetTags::Skip,
     )
     .await
     // Keep the load's own status. Wrapping everything as internal turned the two
@@ -236,53 +234,61 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         validate_namespace_ident(&provided_namespace)?;
 
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             provided_namespace.clone(),
             CatalogNamespaceAction::ListTables,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity().clone(),
-                event_ctx.action().clone(),
-                CachePolicy::Use,
-                state.v1_state.catalog.clone(),
-            )
-            .await;
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Use,
+            warehouse_id,
+            &provided_namespace,
+            event_ctx.action().clone(),
+        )
+        .await
+        .map(|namespace| (namespace.to_batch(), namespace));
+        let v1_state = state.v1_state.clone();
+        let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (batch, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
-            warehouse: warehouse.clone(),
-            namespace: namespace.namespace.clone(),
+            warehouse: namespace.warehouse().clone(),
+            namespace: namespace.namespace().namespace.clone(),
         }));
 
         // ------------------- BUSINESS LOGIC -------------------
-        let can_list_everything = authorizer
-            .is_allowed_namespace_action(
+        let [can_list_everything] = authorizer
+            .are_allowed_namespace_actions_arr(
                 event_ctx.request_metadata(),
                 None,
-                &warehouse,
-                &namespace.parents,
-                &namespace.namespace,
-                CatalogNamespaceAction::ListEverything,
+                &namespace,
+                [CatalogNamespaceAction::ListEverything],
             )
             .await
             .map_err(authz_to_error_no_audit)?
             .into_inner();
+        let (_, namespace) = namespace.into_parts();
         let (table_infos, table_uuids, next_page_token) =
             server::fetch_until_full_page::<_, _, _, C>(
                 query.page_size,
                 query.page_token,
                 state.v1_state.catalog,
-                fetch_entities!(list_tables, namespace, can_list_everything),
-                authorize_entities!(Table, warehouse, authorizer, event_ctx),
+                fetch_entities!(list_tables, namespace),
+                authorize_entities!(
+                    Table,
+                    batch,
+                    can_list_everything,
+                    v1_state,
+                    authorizer,
+                    event_ctx
+                ),
             )
             .await?;
         let mut identifiers = Vec::with_capacity(table_infos.len());
@@ -365,7 +371,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             // Preliminary action, updated after Metadata is read
@@ -376,38 +382,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             },
         );
 
-        let (warehouse, namespace) = tokio::join!(
-            C::get_active_warehouse_by_id(warehouse_id, state.v1_state.catalog.clone()),
-            C::get_namespace(warehouse_id, provided_ns, state.v1_state.catalog.clone())
-        );
-        let warehouse = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
-                warehouse_id,
-                warehouse,
-                CatalogWarehouseAction::Use,
-            )
-            .await
-            .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
         // Before any storage read. `CreateTable` is checked after the read: its properties
         // and table id are only known from the metadata file.
-        authorize_register_on_warehouse(
-            &authorizer,
+        let (warehouse, namespace) = authorize_register(
+            &state.v1_state,
             &event_ctx,
-            &warehouse,
+            warehouse_id,
+            provided_ns,
             CatalogWarehouseAction::RegisterTable,
         )
         .await?;
-        let namespace = authorizer
-            .require_namespace_action(
-                event_ctx.request_metadata(),
-                &warehouse,
-                provided_ns,
-                namespace,
-                CatalogNamespaceAction::GetMetadata,
-            )
-            .await
-            .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
+        let warehouse = warehouse.into_warehouse();
 
         // ------------------- BUSINESS LOGIC -------------------
         let storage_profile = &warehouse.storage_profile;
@@ -436,15 +421,11 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         event_ctx.override_action(action.clone());
 
         let authz_result = authorizer
-            .require_namespace_action(
-                event_ctx.request_metadata(),
-                &warehouse,
-                provided_ns,
-                Ok(Some(namespace)),
-                action,
-            )
+            .require_namespace_action(event_ctx.request_metadata(), namespace.into(), action)
             .await;
-        let (event_ctx, namespace) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(authz_result)?;
+        let warehouse_scope = namespace_scope.to_warehouse_scope();
+        let namespace = namespace_scope.namespace();
 
         let table_location = parse_location(table_metadata.location(), StatusCode::BAD_REQUEST)?;
         validate_table_properties(table_metadata.properties().keys())?;
@@ -476,23 +457,21 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await?;
 
         let previous_table_to_drop = if request.overwrite {
-            authorize_register_overwrite::<C, A>(
-                &authorizer,
+            authorize_register_overwrite(
+                &state.v1_state,
                 event_ctx.request_metadata_arc(),
                 event_ctx.dispatcher().clone(),
                 RegisterOverwriteTarget::builder()
-                    .warehouse(&warehouse)
-                    .namespace(&namespace)
+                    .warehouse(&warehouse_scope)
                     .table_ident(&table_ident)
                     .registered_metadata(&table_metadata)
                     .build(),
-                state.v1_state.catalog.clone(),
             )
             .await?
         } else {
             None
         };
-        let mut t_write = C::Transaction::begin_write(state.v1_state.catalog).await?;
+        let mut t_write = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
         if let Some(previous_table_to_drop) = &previous_table_to_drop {
             // `force = false` even where the drop was authorized as forced: protection holds.
             let _previous_table_location = C::drop_tabular(
@@ -628,14 +607,24 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             bootstrap_grants,
         );
 
+        let table = resolve_created_table(&state.v1_state, &namespace_scope, table_info).await;
+        let table = table.map_err(|error| {
+            let refusal = AuthZError::from(error);
+            register_table::record_refused_load(
+                &grant_request_metadata,
+                &grant_dispatcher,
+                warehouse_id,
+                &table_ident,
+                refusal,
+            )
+        })?;
         register_table::registered_table_result(
             register_table::RegisteredTable::builder()
                 .authorizer(&authorizer)
                 .request_metadata(&grant_request_metadata)
                 .dispatcher(&grant_dispatcher)
                 .warehouse(&warehouse)
-                .namespace(&namespace)
-                .table_info(&table_info)
+                .table(&table)
                 .table_metadata(table_metadata)
                 .metadata_location(metadata_location_str)
                 .table_location(&table_location)
@@ -669,43 +658,50 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         // ------------------- VALIDATIONS -------------------
         let TableParameters { prefix, table } = parameters;
         let warehouse_id = require_warehouse_id(prefix.as_ref())?;
-        validate_referenced_by(
+        let chain = RequestedLoadChain::new(
+            &request_metadata,
+            warehouse_id,
+            TabularIdentBorrowed::Table(&table),
             referenced_by.as_deref(),
-            &table,
-            CONFIG.referenced_by.max_nesting_depth,
         )?;
 
         let event_ctx = APIEventContext::for_table(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             table.clone(),
             CatalogTableAction::ReadData,
         );
 
-        let authz_result = match authorize_load_table::<C, A>(
-            event_ctx.request_metadata(),
-            table.clone(),
-            warehouse_id,
-            TabularListFlags::active_and_staged(),
-            state.v1_state.authz,
-            state.v1_state.catalog.clone(),
-            referenced_by.as_deref(),
-        )
-        .await
-        {
-            Err(e) => Err(e),
-            Ok((_, _, None)) => Err(AuthZTableActionForbidden::new(
-                warehouse_id,
-                table.clone(),
-                &CatalogTableAction::ReadData,
+        let authz_result = async {
+            let flags = TabularListFlags::active_and_staged();
+            let chain = resolve_load_chain(
+                &state.v1_state,
+                CachePolicy::Use,
+                &chain,
+                flags,
+                TargetTags::Skip,
             )
-            .into()),
-            Ok((a, b, Some(c))) => Ok((a, b, c)),
-        };
+            .await?;
+            let metadata = event_ctx.request_metadata();
+            let (table_scope, storage_permissions) = state
+                .v1_state
+                .authz
+                .require_table_load(metadata, chain)
+                .await?;
+            let storage_permissions = storage_permissions.ok_or_else(|| {
+                AuthZTableActionForbidden::new(
+                    warehouse_id,
+                    table.clone(),
+                    &CatalogTableAction::ReadData,
+                )
+            })?;
+            Ok::<_, AuthZError>((table_scope.into_parts(), storage_permissions))
+        }
+        .await;
 
-        let (event_ctx, (warehouse, tabular_info, storage_permissions)) =
-            event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ((warehouse, _, tabular_info), storage_permissions)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = event_ctx.resolve(ResolvedTable {
             warehouse,
@@ -838,7 +834,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let idempotency_key = request_metadata.idempotency_key().copied();
         let event_ctx = APIEventContext::for_table(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             table.clone(),
             CatalogTableAction::Drop {
@@ -863,27 +859,26 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
 
         // ------------------- AUTHZ + BUSINESS LOGIC -------------------
+        let authz_result = require_table_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            warehouse_id,
+            table,
+            event_ctx.action().clone(),
+        )
+        .await;
         let authorizer = state.v1_state.authz;
-
-        let authz_result = authorizer
-            .load_and_authorize_table_operation::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity(),
-                TabularListFlags::active(),
-                event_ctx.action().clone(),
-                state.v1_state.catalog.clone(),
-            )
-            .await;
-        let (event_ctx, (warehouse, _ns, table_info)) = event_ctx.emit_authz(authz_result)?;
-        if force && warehouse.tabular_delete_profile.is_soft() {
+        let (event_ctx, table_scope) = event_ctx.record_authorization_result(authz_result)?;
+        if force && table_scope.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
                 event_ctx.request_metadata_arc(),
                 event_ctx.dispatcher().clone(),
-                &warehouse,
+                &table_scope.to_warehouse_scope(),
             )
             .await?;
         }
+        let (warehouse, _ns, table_info) = table_scope.into_parts();
 
         let table_id = table_info.table_id();
         let event_ctx = event_ctx.resolve(ResolvedTable {
@@ -1011,26 +1006,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         validate_table_or_view_ident(&table)?;
 
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = APIEventContext::for_table(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             table.clone(),
             CatalogTableAction::GetMetadata,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_table_operation::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity(),
-                TabularListFlags::active(),
-                event_ctx.action().clone(),
-                state.v1_state.catalog.clone(),
-            )
-            .await;
-        let _ = event_ctx.emit_authz(authz_result)?;
+        let authz_result = require_table_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            warehouse_id,
+            &table,
+            event_ctx.action().clone(),
+        )
+        .await;
+        let _ = event_ctx.record_authorization_result(authz_result)?;
 
         Ok(())
     }
@@ -1142,11 +1134,33 @@ async fn ensure_registered_uuid_is_free<C: CatalogStore>(
     .into())
 }
 
+/// Requires `action` on the active table `table`.
+async fn require_table_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    request_metadata: &RequestMetadata,
+    warehouse_id: WarehouseId,
+    table: &TableIdent,
+    action: CatalogTableAction,
+) -> std::result::Result<TableDecisionScope, AuthZError> {
+    let table = resolve_table_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        table,
+        TabularListFlags::active(),
+    )
+    .await?;
+    Ok(state
+        .authz
+        .require_table_action(request_metadata, table, action)
+        .await?)
+}
+
 /// Where a register with `overwrite` puts the table.
 #[derive(typed_builder::TypedBuilder)]
 struct RegisterOverwriteTarget<'a> {
-    warehouse: &'a ResolvedWarehouse,
-    namespace: &'a NamespaceHierarchy,
+    /// The warehouse the register was allowed in.
+    warehouse: &'a WarehouseDecisionScope,
     table_ident: &'a TableIdent,
     /// Metadata file being registered.
     registered_metadata: &'a TableMetadata,
@@ -1160,37 +1174,37 @@ struct RegisterOverwriteTarget<'a> {
 /// `ModifySoftDeletion`. Registering a metadata file of the same table keeps the table id; its
 /// drop is recorded with `force: false` and needs no `ModifySoftDeletion`. The caller deletes
 /// the row with `force = false`, so protection still holds.
-async fn authorize_register_overwrite<C: CatalogStore, A: Authorizer>(
-    authorizer: &A,
+async fn authorize_register_overwrite<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: ArcRequestMetadata,
     dispatcher: EventDispatcher,
     target: RegisterOverwriteTarget<'_>,
-    catalog_state: C::State,
 ) -> Result<Option<TableInfo>> {
     let RegisterOverwriteTarget {
         warehouse,
-        namespace,
         table_ident,
         registered_metadata,
     } = target;
+    let warehouse_id = warehouse.warehouse().warehouse_id;
     let previous_table_info = C::get_table_info(
-        warehouse.warehouse_id,
+        warehouse_id,
         table_ident.clone(),
         TabularListFlags::active_and_staged(),
-        catalog_state,
+        state.catalog.clone(),
     )
     .await;
-    let Ok(Some(previous_table)) = &previous_table_info else {
+    let Ok(Some(previous_table)) = previous_table_info else {
         return Ok(None);
     };
     let same_table = previous_table.table_id() == TableId::from(registered_metadata.uuid());
-    let skips_window =
-        warehouse.tabular_delete_profile.is_soft() && !previous_table.is_staged() && !same_table;
+    let skips_window = warehouse.warehouse().tabular_delete_profile.is_soft()
+        && !previous_table.is_staged()
+        && !same_table;
 
     let mut event_ctx = APIEventContext::for_table(
         request_metadata,
         dispatcher,
-        warehouse.warehouse_id,
+        warehouse_id,
         table_ident.clone(),
         CatalogTableAction::Drop {
             force: skips_window,
@@ -1200,20 +1214,26 @@ async fn authorize_register_overwrite<C: CatalogStore, A: Authorizer>(
     event_ctx.push_extra_context(HandlerContextKey::InvokedBy(
         InvokingOperation::RegisterTableOverwrite.as_wire(),
     ));
-    let authz_result = authorizer
-        .require_table_action(
-            event_ctx.request_metadata(),
-            warehouse,
-            namespace,
-            event_ctx.user_provided_entity().table.clone(),
-            previous_table_info,
-            event_ctx.action().clone(),
-        )
-        .await;
-    let (event_ctx, previous_table) = event_ctx.emit_authz(authz_result)?;
+    let authz_result = async {
+        let requested = event_ctx.user_provided_entity().table.clone();
+        let previous_table =
+            resolve_found_tabular_in_warehouse(state, warehouse, requested, previous_table).await?;
+        let previous_table = state
+            .authz
+            .require_table_action(
+                event_ctx.request_metadata(),
+                previous_table,
+                event_ctx.action().clone(),
+            )
+            .await?;
+        let (_, _, previous_table) = previous_table.into_parts();
+        Ok::<_, AuthZError>(previous_table)
+    }
+    .await;
+    let (event_ctx, previous_table) = event_ctx.record_authorization_result(authz_result)?;
     if skips_window {
         authorize_soft_deletion_skip(
-            authorizer,
+            &state.authz,
             event_ctx.request_metadata_arc(),
             event_ctx.dispatcher().clone(),
             warehouse,
@@ -1223,200 +1243,9 @@ async fn authorize_register_overwrite<C: CatalogStore, A: Authorizer>(
 
     tracing::debug!(
         "Register Table: Dropping existing table '{table_ident}' of warehouse '{}' for overwrite operation",
-        warehouse.name
+        warehouse.warehouse().name
     );
     Ok(Some(previous_table))
-}
-
-async fn authorize_load_table<C: CatalogStore, A: Authorizer + Clone>(
-    request_metadata: &RequestMetadata,
-    table: TableIdent,
-    warehouse_id: WarehouseId,
-    list_flags: TabularListFlags,
-    authorizer: A,
-    state: C::State,
-    referenced_by: Option<&[ReferencingView]>,
-) -> Result<(ArcResolvedWarehouse, TableInfo, Option<StoragePermissions>), AuthZError> {
-    let engines = request_metadata.engines();
-    let referenced_by = effective_referenced_by(referenced_by, engines);
-
-    // 1. Collect all relevant namespace idents
-    let user_provided_namespaces = get_relevant_namespaces_to_authorize_load_tabular(
-        &TabularIdentBorrowed::Table(&table),
-        referenced_by,
-    );
-
-    // 2. Collect all relevant tabular idents
-    let user_provided_tabulars = get_relevant_tabulars_to_authorize_load_tabular(
-        TabularIdentBorrowed::Table(&table),
-        referenced_by,
-    );
-
-    // 3. Load objects concurrently
-    let AuthorizeLoadTabularObjects {
-        warehouse,
-        namespaces,
-        tabulars,
-    } = load_objects_to_authorize_load_tabular::<C>(
-        warehouse_id,
-        user_provided_namespaces.clone().into_iter().collect(),
-        user_provided_tabulars.clone().into_iter().collect(),
-        list_flags,
-        state.clone(),
-    )
-    .await;
-
-    // 4. Check objects presence
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-    let tabulars =
-        check_required_tabulars(warehouse_id, user_provided_tabulars, tabulars, &authorizer)?;
-    let namespaces =
-        check_required_namespaces(warehouse_id, &user_provided_namespaces, namespaces)?;
-
-    // 5. Build NamespaceHierarchy
-    let namespaces_with_hierarchy = namespaces
-        .iter()
-        .map(|(namespace_id, namespace)| {
-            (
-                *namespace_id,
-                build_namespace_hierarchy(namespace, &namespaces),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-
-    // 6. Sort tabulars by comparing initial referenced_by list plus appended table/view
-    let sorted_tabulars =
-        sort_tabulars_for_authorize_load_tabular(&tabulars, referenced_by, &table);
-
-    // 7. Connect tabular with namespaces by using namespace_id
-    let sorted_tabulars = add_namespace_to_tabulars_for_authorize_load_tabular(
-        warehouse_id,
-        sorted_tabulars,
-        &namespaces_with_hierarchy,
-    )?;
-
-    // 8. Resolve owners and assign the current user for each tabular in the chain.
-    //    A DEFINER view switches current_user to its owner for the following tabulars,
-    //    an INVOKER view switches it back to the request actor.
-    let token_idp_id = request_metadata
-        .authentication()
-        .and_then(|a| a.subject().idp_id());
-    let sorted_tabulars_with_full_info = resolve_users_for_authorize_load_tabular(
-        &sorted_tabulars,
-        request_metadata.actor(),
-        engines,
-        token_idp_id,
-    )?;
-
-    // 9. Build actions and decide them one acting principal at a time.
-    let actions = build_actions_from_sorted_tabulars_for_authorize_load_tabular(
-        &sorted_tabulars_with_full_info,
-        &table,
-    );
-    let authz_results = are_allowed_load_chain_actions(
-        &authorizer,
-        request_metadata,
-        &warehouse,
-        &namespaces,
-        &actions,
-    )
-    .await?;
-
-    // 10. Interpret authorization results.
-    let (table_info, storage_permissions) =
-        interpret_authz_results_for_load_table(&actions, &authz_results, warehouse_id, &table)?;
-
-    Ok((warehouse, table_info, storage_permissions))
-}
-
-/// Interpret the flat `Vec<bool>` authorization results by matching each result
-/// to its corresponding action. This avoids relying on positional indices.
-///
-/// Returns `(TableInfo, Option<StoragePermissions>)` for the target table.
-pub(crate) fn interpret_authz_results_for_load_table(
-    actions: &[TabularAuthzAction<'_>],
-    authz_results: &LoadChainDecisions,
-    warehouse_id: WarehouseId,
-    table: &TableIdent,
-) -> Result<(TableInfo, Option<StoragePermissions>), AuthZError> {
-    if actions.len() != authz_results.len() {
-        return Err(
-            BackendUnavailableOrCountMismatch::from(AuthorizationCountMismatch::new(
-                actions.len(),
-                authz_results.len(),
-                "load_table",
-            ))
-            .into(),
-        );
-    }
-
-    let mut table_info: Option<TableInfo> = None;
-    let mut table_is_delegated = false;
-    let mut can_get_metadata = None;
-    let mut can_read = None;
-    let mut can_write = None;
-
-    for ((_ns, action), allowed) in actions.iter().zip(authz_results.iter()) {
-        match action {
-            ActionOnTableOrView::Table(table_action) => {
-                if let Some(existing) = &table_info {
-                    if existing.tabular_id != table_action.info.tabular_id {
-                        return Err(BackendUnavailableOrCountMismatch::from(
-                            AuthorizationCountMismatch::new(1, 2, "tables_in_chain"),
-                        )
-                        .into());
-                    }
-                } else {
-                    table_info = Some(table_action.info.clone());
-                    table_is_delegated = table_action.is_delegated_execution;
-                }
-                match &table_action.action {
-                    CatalogTableAction::GetMetadata => can_get_metadata = Some(allowed),
-                    CatalogTableAction::ReadData => can_read = Some(allowed),
-                    CatalogTableAction::WriteData => can_write = Some(allowed),
-                    _ => {}
-                }
-            }
-            ActionOnTableOrView::View(view_action) => {
-                if !allowed {
-                    return Err(AuthZCannotSeeView::new_forbidden(
-                        warehouse_id,
-                        view_action.info.tabular_ident.clone(),
-                    )
-                    .with_delegated_execution(view_action.is_delegated_execution)
-                    .into());
-                }
-            }
-            ActionOnTableOrView::GenericTable(_) => {
-                // Unreachable: loadTable authz chain only resolves tables and
-                // intermediate views. Fail closed if the invariant breaks in
-                // release — silent fall-through would let an unexpected
-                // entry bypass authorization checks.
-                return Err(BackendUnavailableOrCountMismatch::from(
-                    AuthorizationCountMismatch::new(0, 0, "generic_table_in_load_table_chain"),
-                )
-                .into());
-            }
-        }
-    }
-
-    let table_info = table_info
-        .ok_or_else(|| AuthZCannotSeeTable::new_not_found(warehouse_id, table.clone()))?;
-
-    if !can_get_metadata.unwrap_or(false) {
-        return Err(
-            AuthZCannotSeeTable::new_forbidden(warehouse_id, table.clone())
-                .with_delegated_execution(table_is_delegated)
-                .into(),
-        );
-    }
-
-    let storage_permissions = StoragePermissions::from_data_privileges(
-        can_read.unwrap_or(false),
-        can_write.unwrap_or(false),
-    );
-
-    Ok((table_info, storage_permissions))
 }
 
 /// Validate commit table requests
@@ -1580,7 +1409,6 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
     commit_tables_validate(&request)?;
 
     // ------------------- AUTHZ (+ parallel idempotency check) -------------------
-    let authorizer = state.v1_state.authz.clone();
     let request_metadata = Arc::new(request_metadata);
 
     let (identifiers, actions): (Vec<_>, Vec<_>) = request
@@ -1603,12 +1431,11 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
 
     // Run authz and idempotency check in parallel.
     let (authz_result, idempotency_check) = tokio::join!(
-        commit_tables_authz::<A, C>(
-            authorizer,
+        commit_tables_authz(
+            &state.v1_state,
             warehouse_id,
             &event_ctx.user_provided_entity().tables,
             &actions,
-            state.v1_state.catalog.clone(),
             event_ctx.request_metadata(),
         ),
         async {
@@ -1626,7 +1453,7 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
         }
     );
     let idempotency_check = idempotency_check?;
-    let (event_ctx, authz_result) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, authz_result) = event_ctx.record_authorization_result(authz_result)?;
 
     // If the idempotency check determined this is a replay, return early.
     if idempotency_check.is_replay() {
@@ -1634,12 +1461,7 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
     }
 
     let warehouse = authz_result.warehouse;
-    let table_infos = authz_result
-        .table_infos_with_actions
-        .into_iter()
-        .map(|(ident, (info, _action))| (ident, info))
-        .collect::<HashMap<_, _>>();
-    let event_ctx = event_ctx.resolve(table_infos);
+    let event_ctx = event_ctx.resolve(authz_result.table_infos);
 
     // ------------------- BUSINESS LOGIC -------------------
     let commits =
@@ -1647,9 +1469,8 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
     Ok(CommitTablesResult::Committed(commits))
 }
 
-struct CommitAuthorizationResult<'a> {
-    table_infos_with_actions:
-        HashMap<TableIdent, (Arc<TabularInfo<TableId>>, &'a CatalogTableAction)>,
+struct CommitAuthorizationResult {
+    table_infos: HashMap<TableIdent, Arc<TableInfo>>,
     warehouse: ArcResolvedWarehouse,
 }
 
@@ -1682,85 +1503,40 @@ impl CommitTablesResult {
     }
 }
 
-async fn commit_tables_authz<'a, A: Authorizer + Clone, C: CatalogStore>(
-    authorizer: A,
+/// Requires the commit of each table the request names, in request order: the first missing or
+/// hidden table answers "not found", before a table the caller may see but not commit to.
+async fn commit_tables_authz<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     warehouse_id: WarehouseId,
     identifiers: &[TableIdent],
-    actions: &'a Vec<CatalogTableAction>,
-    catalog_state: C::State,
+    actions: &[CatalogTableAction],
     request_metadata: &RequestMetadata,
-) -> Result<CommitAuthorizationResult<'a>, AuthZError> {
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
-    let mut warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let (idents_ref, ns_ref): (Vec<_>, Vec<_>) =
-        identifiers.iter().map(|i| (i, &i.namespace)).unzip();
-
-    let (table_infos, namespaces) = tokio::join!(
-        C::get_table_infos_by_ident(
-            warehouse_id,
-            &idents_ref,
-            TabularListFlags::active_and_staged(),
-            catalog_state.clone(),
-        ),
-        C::get_namespaces_by_ident(warehouse_id, &ns_ref, catalog_state.clone())
-    );
-
-    // Don't map anymore
-    let table_infos = table_infos.map_err(RequireTableActionError::from)?;
-
-    let mut table_ident_to_info = table_infos
-        .into_iter()
-        .map(|ti| (ti.tabular_ident.clone(), Arc::new(ti)))
-        .collect::<HashMap<_, _>>();
-
-    let table_infos_with_actions = identifiers
-        .iter()
-        .zip(actions)
-        .map(|(ti, action)| {
-            let table_info = table_ident_to_info
-                .remove(ti)
-                .ok_or_else(|| AuthZCannotSeeTable::new_not_found(warehouse_id, (*ti).clone()))?;
-            Ok(((*ti).clone(), (table_info, action)))
-        })
-        .collect::<Result<HashMap<_, _>, AuthZCannotSeeTable>>()?;
-
-    drop(table_ident_to_info); // No longer needed
-
-    let namespaces = namespaces.map_err(RequireNamespaceActionError::from)?;
-
-    // Refresh warehouse if required
-    if let Some(required_version) = table_infos_with_actions
-        .values()
-        .map(|ti| ti.0.warehouse_version)
-        .max()
-        && warehouse.version < required_version
-    {
-        let refreshed_warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active(),
-            CachePolicy::RequireMinimumVersion(*required_version),
-            catalog_state.clone(),
-        )
-        .await;
-        warehouse = authorizer.require_warehouse_presence(warehouse_id, refreshed_warehouse)?;
-    }
-
-    let mut required = Vec::with_capacity(table_infos_with_actions.len());
-    for (info, action) in table_infos_with_actions.values() {
-        let namespace = require_namespace_for_tabular(&namespaces, &**info)?;
-        required.push((namespace, &**info, (**action).clone().on_table(info)));
-    }
-    authorizer
-        .require_table_actions(request_metadata, &warehouse, &namespaces, &required)
+) -> Result<CommitAuthorizationResult, AuthZError> {
+    let tables = resolve_table_batch_by_name(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        identifiers,
+        TabularListFlags::active_and_staged(),
+    )
+    .await?;
+    let tables = state
+        .authz
+        .require_table_commits(request_metadata, tables, actions)
         .await?;
-
+    let table_infos = identifiers
+        .iter()
+        .zip(tables.named_tabulars())
+        .filter_map(|(ident, named)| {
+            let table = named.found()?.into_table_info()?;
+            Some((ident.clone(), Arc::new(table)))
+        })
+        .collect();
     Ok(CommitAuthorizationResult {
-        table_infos_with_actions,
-        warehouse,
+        table_infos,
+        warehouse: tables.warehouse().clone(),
     })
 }
-
 /// What a commit attempt did to the catalog.
 enum CommitOutcome {
     /// Every table got a new metadata file, which is now current.
@@ -2596,10 +2372,6 @@ mod unit_tests {
             "the storage config must survive the merge: {merged:?}"
         );
     }
-    use crate::{
-        WarehouseId,
-        service::{Actor, NamespaceHierarchy, UserId, ViewInfo, ViewOrTableInfo},
-    };
 
     #[test]
     fn test_parse_table_property_updates() {
@@ -2896,173 +2668,5 @@ mod unit_tests {
             ),
             vec!["wasbs://fs@account.dfs.core.windows.net/wh/tbl/metadata/00000-a.metadata.json"]
         );
-    }
-
-    // ---- interpret_authz_results tests ----
-
-    fn resolved(
-        tabular: ViewOrTableInfo,
-        actor: &Actor,
-        namespace: NamespaceHierarchy,
-    ) -> ResolvedTabular {
-        ResolvedTabular {
-            tabular,
-            user: actor.to_user_or_role(),
-            is_delegated_execution: false,
-            namespace,
-        }
-    }
-
-    #[test]
-    fn test_interpret_authz_results_table_all_allowed() {
-        let warehouse_id = WarehouseId::new_random();
-        let table = TableInfo::new_random(warehouse_id);
-        let namespace = NamespaceHierarchy::new_with_id(warehouse_id, table.namespace_id);
-        let actor = Actor::Principal(UserId::new_unchecked("test", "user"));
-
-        let tabulars = vec![resolved(table.clone().into(), &actor, namespace)];
-        let actions = build_actions_from_sorted_tabulars_for_authorize_load_tabular(
-            &tabulars,
-            &table.tabular_ident,
-        );
-        let results = LoadChainDecisions::from(vec![true, true, true]);
-
-        let (info, perms) = interpret_authz_results_for_load_table(
-            &actions,
-            &results,
-            warehouse_id,
-            &table.tabular_ident,
-        )
-        .unwrap();
-
-        assert_eq!(info.tabular_id, table.tabular_id);
-        assert_eq!(perms, Some(StoragePermissions::ReadWriteDelete));
-    }
-
-    #[test]
-    fn test_interpret_authz_results_table_read_only() {
-        let warehouse_id = WarehouseId::new_random();
-        let table = TableInfo::new_random(warehouse_id);
-        let namespace = NamespaceHierarchy::new_with_id(warehouse_id, table.namespace_id);
-        let actor = Actor::Principal(UserId::new_unchecked("test", "user"));
-
-        let tabulars = vec![resolved(table.clone().into(), &actor, namespace)];
-        let actions = build_actions_from_sorted_tabulars_for_authorize_load_tabular(
-            &tabulars,
-            &table.tabular_ident,
-        );
-        let results = LoadChainDecisions::from(vec![true, true, false]);
-
-        let (_, perms) = interpret_authz_results_for_load_table(
-            &actions,
-            &results,
-            warehouse_id,
-            &table.tabular_ident,
-        )
-        .unwrap();
-
-        assert_eq!(perms, Some(StoragePermissions::Read));
-    }
-
-    /// Write credentials can read, so write without read vends nothing.
-    #[test]
-    fn test_interpret_authz_results_table_no_read() {
-        let warehouse_id = WarehouseId::new_random();
-        let table = TableInfo::new_random(warehouse_id);
-        let namespace = NamespaceHierarchy::new_with_id(warehouse_id, table.namespace_id);
-        let actor = Actor::Principal(UserId::new_unchecked("test", "user"));
-
-        let tabulars = vec![resolved(table.clone().into(), &actor, namespace)];
-        let actions = build_actions_from_sorted_tabulars_for_authorize_load_tabular(
-            &tabulars,
-            &table.tabular_ident,
-        );
-        for can_write in [false, true] {
-            let results = LoadChainDecisions::from(vec![true, false, can_write]);
-
-            let (_, perms) = interpret_authz_results_for_load_table(
-                &actions,
-                &results,
-                warehouse_id,
-                &table.tabular_ident,
-            )
-            .unwrap();
-
-            assert_eq!(perms, None, "can_write: {can_write}");
-        }
-    }
-
-    #[test]
-    fn test_interpret_authz_results_table_not_visible() {
-        let warehouse_id = WarehouseId::new_random();
-        let table = TableInfo::new_random(warehouse_id);
-        let namespace = NamespaceHierarchy::new_with_id(warehouse_id, table.namespace_id);
-        let actor = Actor::Principal(UserId::new_unchecked("test", "user"));
-
-        let tabulars = vec![resolved(table.clone().into(), &actor, namespace)];
-        let actions = build_actions_from_sorted_tabulars_for_authorize_load_tabular(
-            &tabulars,
-            &table.tabular_ident,
-        );
-        let results = LoadChainDecisions::from(vec![false, false, false]);
-
-        let result = interpret_authz_results_for_load_table(
-            &actions,
-            &results,
-            warehouse_id,
-            &table.tabular_ident,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_interpret_authz_results_view_denied_in_chain() {
-        let warehouse_id = WarehouseId::new_random();
-        let view = ViewInfo::new_random(warehouse_id);
-        let view_ns = NamespaceHierarchy::new_with_id(warehouse_id, view.namespace_id);
-        let table = TableInfo::new_random(warehouse_id);
-        let table_ns = NamespaceHierarchy::new_with_id(warehouse_id, table.namespace_id);
-        let actor = Actor::Principal(UserId::new_unchecked("test", "user"));
-
-        let tabulars = vec![
-            resolved(view.into(), &actor, view_ns),
-            resolved(table.clone().into(), &actor, table_ns),
-        ];
-        let actions = build_actions_from_sorted_tabulars_for_authorize_load_tabular(
-            &tabulars,
-            &table.tabular_ident,
-        );
-        let results = LoadChainDecisions::from(vec![false, true, true, true]);
-
-        let result = interpret_authz_results_for_load_table(
-            &actions,
-            &results,
-            warehouse_id,
-            &table.tabular_ident,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_interpret_authz_results_count_mismatch() {
-        let warehouse_id = WarehouseId::new_random();
-        let table = TableInfo::new_random(warehouse_id);
-        let namespace = NamespaceHierarchy::new_with_id(warehouse_id, table.namespace_id);
-        let actor = Actor::Principal(UserId::new_unchecked("test", "user"));
-
-        let tabulars = vec![resolved(table.clone().into(), &actor, namespace)];
-        let actions = build_actions_from_sorted_tabulars_for_authorize_load_tabular(
-            &tabulars,
-            &table.tabular_ident,
-        );
-        let results = LoadChainDecisions::from(vec![true, true]); // Only 2 results for 3 actions
-
-        let result = interpret_authz_results_for_load_table(
-            &actions,
-            &results,
-            warehouse_id,
-            &table.tabular_ident,
-        );
-        assert!(result.is_err());
     }
 }

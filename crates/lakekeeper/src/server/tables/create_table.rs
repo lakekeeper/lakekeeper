@@ -26,6 +26,7 @@ use crate::{
     request_metadata::RequestMetadata,
     server::{
         compression_codec::CompressionCodec,
+        namespace::require_namespace_by_name,
         tables::validate_table_or_view_ident_creation,
         tabular::{determine_tabular_location, file_io_if_empty},
     },
@@ -34,15 +35,13 @@ use crate::{
         CatalogStore, CatalogTableOps, State, TableCreation, TableId, TabularId, TabularListFlags,
         Transaction,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, GrantResource,
-            emit_bootstrap_grants_async, write_bootstrap_grants,
+            Authorizer, CatalogNamespaceAction, GrantResource, emit_bootstrap_grants_async,
+            write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
-        events::{
-            APIEventContext,
-            context::{ResolvedNamespace, UserProvidedNamespace},
-        },
+        events::{APIEventContext, context::ResolvedNamespace},
         idempotency::{IdempotencyInfo, IdempotencyKey},
+        requested_objects::NamespaceDecisionScope,
         secrets::SecretStore,
         storage::{StoragePermissions, credential_revalidate_after_ms},
     },
@@ -243,22 +242,23 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
     let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_namespace(
         Arc::clone(&request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         provided_ns.clone(),
         action.clone(),
     );
 
-    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.emit_authz(
-        authorizer
-            .load_and_authorize_namespace_action::<C>(
-                &request_metadata,
-                UserProvidedNamespace::new(warehouse_id, provided_ns.clone()),
-                action.clone(),
-                CachePolicy::Use,
-                state.v1_state.catalog.clone(),
-            )
-            .await,
+    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.record_authorization_result(
+        require_namespace_by_name(
+            &state.v1_state,
+            &request_metadata,
+            CachePolicy::Use,
+            warehouse_id,
+            &provided_ns,
+            action.clone(),
+        )
+        .await
+        .map(NamespaceDecisionScope::into_parts),
     )?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {

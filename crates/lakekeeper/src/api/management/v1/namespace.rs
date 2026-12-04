@@ -10,14 +10,15 @@ use crate::{
     server::namespace::validate_namespace_ident_creation,
     service::{
         ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogNamespaceOps,
-        CatalogStore, CatalogWarehouseOps, NamespaceHierarchy, NamespaceId, NamespaceIdent,
-        ResolvedWarehouse, SecretStore, State, WriteTransaction,
+        CatalogStore, NamespaceHierarchy, NamespaceId, NamespaceIdent, ResolvedWarehouse,
+        SecretStore, State, WriteTransaction,
         authz::{
-            Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
+            AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
             CatalogWarehouseAction, NamespaceParent,
         },
         events::{APIEventContext, context::ResolvedNamespace},
         is_same_namespace_path_ignoring_ascii_case,
+        requested_objects::{resolve_namespace_by_id, resolve_namespace_by_name},
     },
 };
 
@@ -41,45 +42,32 @@ fn move_namespace_action(destination: &NamespaceIdent, force: bool) -> CatalogNa
 /// Authorize a namespace move: `Move` on the namespace, plus `CreateNamespace` **and**
 /// `AcceptMovedNamespace` on the destination parent.
 ///
-/// Both checks live in one function so a single `emit_authz` covers them — the destination
-/// decision is as much a part of the audit trail as the source one.
+/// Both checks live in one function so a single `record_authorization_result` covers them — the
+/// destination decision is as much a part of the audit trail as the source one.
 ///
 /// Deliberately does not accept the action as a parameter: it derives it from `destination`
 /// and `force` via [`move_namespace_action`], so a caller cannot authorize a move against
 /// some other namespace action, nor pass an action whose `destination` disagrees with the
 /// destination actually being checked.
-async fn authorize_namespace_move<C: CatalogStore, A: Authorizer>(
-    authorizer: &A,
+async fn authorize_namespace_move<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
     destination: &NamespaceIdent,
     force: bool,
-    catalog_state: C::State,
 ) -> std::result::Result<
     (ArcResolvedWarehouse, NamespaceHierarchy),
     crate::service::authz::AuthZError,
 > {
+    let authorizer = &state.authz;
     let action = move_namespace_action(destination, force);
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
 
     // Cold path: read authoritative state rather than a possibly-lagging cached copy.
-    let namespace = C::get_namespace_cache_aware(
-        warehouse_id,
-        namespace_id,
-        CachePolicy::Skip,
-        catalog_state.clone(),
-    )
-    .await;
+    let namespace =
+        resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id).await?;
     let namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            &warehouse,
-            namespace_id,
-            namespace,
-            action,
-        )
+        .require_namespace_action(request_metadata, namespace, action)
         .await?;
 
     // Two checks at the destination, not one.
@@ -94,63 +82,45 @@ async fn authorize_namespace_move<C: CatalogStore, A: Authorizer>(
     // root needs the same treatment: a `managed_access` warehouse is equally a destination
     // whose grants are meant to be centrally controlled.
     let destination_name = destination.as_ref().last().cloned().unwrap_or_default();
-    let source_path = Arc::new(namespace.namespace_ident().as_ref().clone());
+    let source_path = Arc::new(namespace.namespace().namespace_ident().as_ref().clone());
     if let Some(destination_parent) = destination.parent() {
-        let parent_namespace = C::get_namespace_cache_aware(
-            warehouse_id,
-            destination_parent.clone(),
-            CachePolicy::Skip,
-            catalog_state,
-        )
-        .await;
-        let parent_namespace = authorizer
-            .require_namespace_action(
-                request_metadata,
-                &warehouse,
-                destination_parent.clone(),
-                parent_namespace,
-                CatalogNamespaceAction::CreateNamespace {
-                    name: Some(destination_name),
-                    properties: Arc::new(std::collections::BTreeMap::new()),
-                },
-            )
-            .await?;
+        let parent_namespace =
+            resolve_namespace_by_name(state, CachePolicy::Skip, warehouse_id, &destination_parent)
+                .await?;
         authorizer
-            .require_namespace_action(
+            .require_namespace_actions(
                 request_metadata,
-                &warehouse,
-                destination_parent,
-                Ok(Some(parent_namespace)),
-                CatalogNamespaceAction::AcceptMovedNamespace {
-                    source: source_path,
-                },
+                parent_namespace,
+                &[
+                    CatalogNamespaceAction::CreateNamespace {
+                        name: Some(destination_name),
+                        properties: Arc::new(std::collections::BTreeMap::new()),
+                    },
+                    CatalogNamespaceAction::AcceptMovedNamespace {
+                        source: source_path,
+                    },
+                ],
             )
             .await?;
     } else {
         authorizer
-            .require_warehouse_action(
+            .require_warehouse_actions(
                 request_metadata,
-                warehouse_id,
-                Ok(Some(warehouse.clone())),
-                CatalogWarehouseAction::CreateNamespace {
-                    name: Some(destination_name),
-                    properties: Arc::new(std::collections::BTreeMap::new()),
-                },
-            )
-            .await?;
-        authorizer
-            .require_warehouse_action(
-                request_metadata,
-                warehouse_id,
-                Ok(Some(warehouse.clone())),
-                CatalogWarehouseAction::AcceptMovedNamespace {
-                    source: source_path,
-                },
+                namespace.to_warehouse_scope().into(),
+                &[
+                    CatalogWarehouseAction::CreateNamespace {
+                        name: Some(destination_name),
+                        properties: Arc::new(std::collections::BTreeMap::new()),
+                    },
+                    CatalogWarehouseAction::AcceptMovedNamespace {
+                        source: source_path,
+                    },
+                ],
             )
             .await?;
     }
 
-    Ok((warehouse, namespace))
+    Ok(namespace.into_parts())
 }
 
 /// Refuse the move when the warehouse's storage layout would end up disagreeing with the
@@ -273,7 +243,6 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<ProtectionResponse> {
         //  ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
         let state_catalog = state.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_namespace(
@@ -284,16 +253,28 @@ where
             CatalogNamespaceAction::SetProtection,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity().clone(),
-                event_ctx.action().clone(),
+        let authz_result = async {
+            let namespace = resolve_namespace_by_id(
+                &state.v1_state,
                 CachePolicy::Skip,
-                state_catalog.clone(),
+                warehouse_id,
+                namespace_id,
             )
-            .await;
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+            .await?;
+            let namespace = state
+                .v1_state
+                .authz
+                .require_namespace_action(
+                    event_ctx.request_metadata(),
+                    namespace,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(namespace.into_parts())
+        }
+        .await;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,
@@ -390,18 +371,18 @@ where
         );
 
         // Both decisions are produced before emitting, so a denial at *either* end is
-        // recorded by the single `emit_authz` below rather than escaping unaudited.
-        let authz_result = authorize_namespace_move::<C, A>(
-            &authorizer,
+        // recorded by the single `record_authorization_result` below.
+        let authz_result = authorize_namespace_move(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             namespace_id,
             &destination,
             force,
-            state_catalog.clone(),
         )
         .await;
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- STORAGE LAYOUT -------------------
         // `canonical_ident`, not `namespace_ident`: the latter carries the casing of whichever
@@ -507,8 +488,6 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<ProtectionResponse> {
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
             state.v1_state.events.clone(),
@@ -517,16 +496,28 @@ where
             CatalogNamespaceAction::GetMetadata,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity().clone(),
-                event_ctx.action().clone(),
+        let authz_result = async {
+            let namespace = resolve_namespace_by_id(
+                &state.v1_state,
                 CachePolicy::Skip,
-                state.v1_state.catalog,
+                warehouse_id,
+                namespace_id,
             )
-            .await;
-        let (_event_ctx, (_warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+            .await?;
+            let namespace = state
+                .v1_state
+                .authz
+                .require_namespace_action(
+                    event_ctx.request_metadata(),
+                    namespace,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(namespace.into_parts())
+        }
+        .await;
+        let (_event_ctx, (_warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         Ok(ProtectionResponse {
             protected: namespace.is_protected(),

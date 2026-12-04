@@ -13,6 +13,7 @@ pub mod idempotency;
 pub mod maintenance;
 pub mod maintenance_mode;
 pub(crate) mod request_project;
+pub mod requested_objects;
 pub mod secrets;
 pub mod storage;
 pub mod task_configs;

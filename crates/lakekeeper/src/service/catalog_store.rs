@@ -1334,8 +1334,9 @@ where
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError>;
 
-    /// The direct tags on each of `targets`, with the definition's name. Each row echoes the
-    /// `targets` entry it belongs to.
+    /// The direct tags of each of `reads`, with the definition's name. A row of a
+    /// [`TagsToRead::Target`] echoes that target; a row of a [`TagsToRead::AllColumnsOf`] comes
+    /// back as a [`TagTarget::Column`] carrying the kind given there.
     ///
     /// The batched form of [`list_tags_for_target_impl`](Self::list_tags_for_target_impl):
     /// one round trip for a whole containment chain instead of one per object.
@@ -1345,15 +1346,18 @@ where
     /// [`resolve_effective_tags_from_chain`], one object at a time. An ancestor left out
     /// silently costs that object the tags it would inherit.
     ///
-    /// A tabular carries only its own tags; its columns are separate targets.
+    /// A tabular carries only its own tags; its columns are separate targets, or are read
+    /// all at once with [`TagsToRead::AllColumnsOf`].
     ///
-    /// Unpaginated and unordered, with no cap: the row count is the sum over `targets` of
-    /// the definitions on each, and definitions are customer data. The caller bounds the
-    /// batch. Repeating a target is harmless. Naming one tabular under two kinds is not: the
-    /// later entry takes all its rows. A target that does not exist gives no rows rather
-    /// than an error, and a soft-deleted tabular keeps its tags.
+    /// Unpaginated and unordered, with no cap: the row count is the sum over `reads` of the
+    /// definitions on each, and definitions are customer data. The caller bounds the batch.
+    /// Repeating a read is harmless: each row comes back once. Naming one tabular under two
+    /// kinds is not: of two entries of the same shape the later one takes the rows, and a
+    /// column named on its own keeps its kind over a [`TagsToRead::AllColumnsOf`] of the same
+    /// tabular. A target that does not exist gives no rows, and a soft-deleted tabular keeps
+    /// its tags.
     async fn list_tags_on_targets_impl(
-        targets: &[TagTarget],
+        reads: &[TagsToRead],
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError>;
 

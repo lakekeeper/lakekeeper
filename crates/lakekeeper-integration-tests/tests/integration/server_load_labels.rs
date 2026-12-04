@@ -40,6 +40,7 @@ use lakekeeper::{
     service::{
         CatalogNamespaceOps as _, NamespaceId, State, TableId, TagScope, TagValueKind, ViewId,
         authz::AllowAllAuthorizer, idempotency::IdempotencyKey,
+        requested_objects::count_tag_statements,
     },
 };
 use lakekeeper_integration_tests::{
@@ -538,16 +539,19 @@ async fn test_create_table_replay_carries_no_labels(pool: PgPool) {
         metadata
     };
     let first = f.create_table_as(with_key()).await;
-    let replay = f.create_table_as(with_key()).await;
+    let (replay, statements) = count_tag_statements(f.create_table_as(with_key())).await;
     assert_eq!(first.metadata.uuid(), replay.metadata.uuid());
     assert_eq!(replay.labels, None);
     assert_eq!(replay.etag(), first.etag());
+    assert_eq!(statements, 0, "a replay reads no tags");
 
-    // A load of the same table returns its labels.
+    // A load of the same table returns its labels, read in one statement.
+    let (loaded, statements) = count_tag_statements(f.load_table()).await;
     assert_eq!(
-        f.load_table().await.labels,
+        loaded.labels,
         Labels::from_maps(label_map(&[("domain", "payments")]), BTreeMap::new())
     );
+    assert_eq!(statements, 1);
 }
 
 /// A conditional load returns `304` while the labels hold and a body once a tag on

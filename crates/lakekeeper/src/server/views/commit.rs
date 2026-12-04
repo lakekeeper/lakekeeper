@@ -35,16 +35,16 @@ use crate::{
         tabular::require_empty_location,
         views::{
             owner_property::{self, PropertyWrites},
-            security_mode::{self, SecurityModeSwitches, SwitchRecords, SwitchTarget},
+            security_mode::{self, SecurityModeSwitches, SwitchRecords},
             validate_view_updates,
         },
     },
     service::{
         ArcResolvedWarehouse, AuthZViewInfo, CONCURRENT_UPDATE_ERROR_TYPE, CatalogBackendError,
         CatalogIdempotencyOps, CatalogStore, CatalogView, CatalogViewOps,
-        InternalParseLocationError, ReadTransaction, State, TabularListFlags, Transaction,
-        ViewCommit, ViewId, ViewInfo,
-        authz::{AuthZError, AuthZViewOps, Authorizer, CatalogViewAction, RequireViewActionError},
+        InternalParseLocationError, ReadTransaction, State, TableIdent, Transaction, ViewCommit,
+        ViewId, ViewInfo,
+        authz::{AuthZError, Authorizer, CatalogViewAction, RequireViewActionError},
         contract_verification::ContractVerification,
         events::{
             APIEventContext, ViewEventTransition,
@@ -101,8 +101,6 @@ pub async fn commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     }
 
     // ------------------- AUTHZ + BUSINESS LOGIC -------------------
-    let authorizer = state.v1_state.authz.clone();
-
     let (updated_properties, removed_properties) = parse_view_property_updates(&request.updates);
     let (updated_properties, removed_properties) =
         (Arc::new(updated_properties), Arc::new(removed_properties));
@@ -110,7 +108,7 @@ pub async fn commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         Arc::new(request_metadata),
         state.v1_state.events.clone(),
         warehouse_id,
-        parameters.view,
+        parameters.view.clone(),
         CatalogViewAction::Commit {
             updated_properties: updated_properties.clone(),
             removed_properties: removed_properties.clone(),
@@ -133,14 +131,14 @@ pub async fn commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         rules.protected_properties,
         rules.engines,
     )
-    .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
+    .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
 
-    let (event_ctx, warehouse, view_info, security_mode_switches) = authorize_commit::<C, A>(
-        &authorizer,
+    let (event_ctx, warehouse, view_info, security_mode_switches) = authorize_commit(
+        &state.v1_state,
         event_ctx,
+        &parameters.view,
         &request,
         rules,
-        state.v1_state.catalog.clone(),
     )
     .await?;
 
@@ -171,53 +169,51 @@ pub async fn commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 /// Authorizes the commit and, if it switches the view's security mode, the switch. Which
 /// further checks the commit needs depends on the switch, so it is decided on the stored view
 /// before the commit is recorded.
-async fn authorize_commit<C: CatalogStore, A: Authorizer>(
-    authorizer: &A,
+async fn authorize_commit<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     event_ctx: APIEventContext<UserProvidedView, Unresolved, CatalogViewAction>,
+    view: &TableIdent,
     request: &Arc<CommitViewRequest>,
     rules: OwnerPropertyRules<'_>,
-    catalog_state: C::State,
 ) -> Result<(
     APIEventContext<UserProvidedView, Unresolved, CatalogViewAction, AuthzChecked>,
     ArcResolvedWarehouse,
     ViewInfo,
     SecurityModeSwitches,
 )> {
-    let authz_result = authorizer
-        .load_and_authorize_view_operation::<C>(
-            event_ctx.request_metadata(),
-            event_ctx.user_provided_entity(),
-            TabularListFlags::active(),
-            event_ctx.action().clone(),
-            catalog_state.clone(),
-        )
-        .await;
+    let authz_result = super::require_view_by_name(
+        state,
+        event_ctx.request_metadata(),
+        event_ctx.user_provided_entity().warehouse_id,
+        view,
+        event_ctx.action().clone(),
+    )
+    .await;
     let authz_result = match authz_result {
-        Ok((warehouse, namespace, view_info)) => {
-            decide_security_mode_switches::<C>(request, rules, &view_info, catalog_state)
-                .await
-                .map(|switches| (warehouse, namespace, view_info, switches))
-        }
+        Ok(view) => decide_security_mode_switches::<C>(
+            request,
+            rules,
+            view.tabular(),
+            state.catalog.clone(),
+        )
+        .await
+        .map(|switches| (view, switches)),
         Err(e) => Err(e),
     };
 
-    let (event_ctx, (warehouse, namespace, view_info, switches)) =
-        event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (view, switches)) = event_ctx.record_authorization_result(authz_result)?;
     security_mode::authorize_security_mode_switches(
-        authorizer,
+        &state.authz,
         SwitchRecords {
             request_metadata: &event_ctx.request_metadata_arc(),
             dispatcher: event_ctx.dispatcher(),
             view: &event_ctx.user_provided_entity_arc(),
         },
-        SwitchTarget {
-            warehouse: &warehouse,
-            namespace: &namespace,
-            view: &view_info,
-        },
+        &view,
         &switches,
     )
     .await?;
+    let (warehouse, _, view_info) = view.into_parts();
     Ok((event_ctx, warehouse, view_info, switches))
 }
 
@@ -429,7 +425,7 @@ fn build_committed_metadata(
     previous_metadata: &ViewMetadata,
 ) -> Result<CommittedMetadata> {
     let committed = apply_owner_property_rules(ctx.request, previous_metadata, ctx.rules, |e| {
-        ctx.event_ctx.emit_late_authz_failure(e)
+        ctx.event_ctx.record_late_authorization_failure(e)
     })?;
     if let Some(protected_properties) = ctx.rules.protected_properties {
         let switches = security_mode::security_mode_switches(
