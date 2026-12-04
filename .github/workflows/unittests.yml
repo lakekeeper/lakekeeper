@@ -37,6 +37,7 @@ jobs:
       - msrv-check
       - unused-deps
       - check-audit-format
+      - release-check
     steps:
       - name: Check results
         env:
@@ -83,6 +84,25 @@ jobs:
         run: cargo check --workspace
         env:
           SQLX_OFFLINE: "true"
+
+  # The Release workflow builds with `--release` and denies warnings, and it runs after the
+  # merge. Code under `cfg(debug_assertions)` is missing from that build, so an import that
+  # only such code uses fails there and nowhere else.
+  release-check:
+    name: Release build check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          # The release profile shares no build output with the other jobs, and their caches
+          # use up the repository's cache budget.
+          cache: false
+      - name: cargo check --release
+        run: cargo check --all-features --release --locked
 
   unused-deps:
     name: Unused dependencies
