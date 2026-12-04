@@ -26,7 +26,6 @@ compile_error!(
 extern crate self as lakekeeper;
 
 mod config;
-pub mod operations;
 pub mod server;
 pub mod service;
 pub use config::{
@@ -34,6 +33,13 @@ pub use config::{
     SecretBackend, TrinoEngineConfig, TrustedEngine,
 };
 pub use service::{ProjectId, SecretId, WarehouseId};
+
+/// The parse slots of this process. Every `ManifestReader` must use these, so the limit holds
+/// for the whole process.
+pub static PARSE_SLOTS: std::sync::LazyLock<lakekeeper_manifest::parse_gate::ParseSlots> =
+    std::sync::LazyLock::new(|| {
+        lakekeeper_manifest::parse_gate::ParseSlots::new(CONFIG.serve_http_api)
+    });
 
 #[cfg(feature = "router")]
 #[cfg_attr(docsrs, doc(cfg(feature = "router")))]

@@ -3882,7 +3882,6 @@ name = "lakekeeper"
 version = "0.15.0"
 dependencies = [
  "anyhow",
- "apache-avro",
  "assert-json-diff",
  "async-trait",
  "aws-config",
@@ -3925,6 +3924,7 @@ dependencies = [
  "lakekeeper",
  "lakekeeper-audit-macros",
  "lakekeeper-io",
+ "lakekeeper-manifest",
  "lazy-regex",
  "limes",
  "maplit",
@@ -3958,7 +3958,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
- "tryhard",
  "typed-builder 0.23.2",
  "unicase",
  "url",
@@ -4197,6 +4196,23 @@ dependencies = [
  "uuid",
  "veil",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "lakekeeper-manifest"
+version = "0.15.0"
+dependencies = [
+ "apache-avro",
+ "fastrand",
+ "futures",
+ "iceberg",
+ "lakekeeper-io",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tryhard",
 ]
 
 [[package]]

@@ -15,7 +15,7 @@ use apache_avro::{
 };
 use iceberg::spec::{DataContentType, Manifest, ManifestContentType, ManifestStatus};
 
-use crate::operations::error::{ParseError, ReadError};
+use crate::error::{ParseError, ReadError};
 
 #[cfg(test)]
 mod tests;

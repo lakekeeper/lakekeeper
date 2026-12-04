@@ -1,21 +1,22 @@
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, LazyLock},
-};
+use std::{num::NonZeroUsize, sync::Arc};
 
 use tokio::sync::Semaphore;
 
-use crate::operations::error::{InternalError, RetryableErrorKind};
+use crate::error::{InternalError, RetryableErrorKind};
 
-/// Parses that may run at once in this process: half the cores when it also serves the API, so
-/// parsing cannot starve requests, all cores in a worker-only process.
-static PARSE_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
-    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    Arc::new(Semaphore::new(parse_slots(
-        cores,
-        crate::CONFIG.serve_http_api,
-    )))
-});
+/// Parses that may run at once. Share one per process, so the limit holds for the whole process.
+#[derive(Debug, Clone)]
+pub struct ParseSlots(Arc<Semaphore>);
+
+impl ParseSlots {
+    /// Half the cores when the process also serves the API, so parsing cannot starve requests,
+    /// all cores in a worker-only process.
+    #[must_use]
+    pub fn new(serves_api: bool) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        Self(Arc::new(Semaphore::new(parse_slots(cores, serves_api))))
+    }
+}
 
 fn parse_slots(cores: usize, serves_api: bool) -> usize {
     if serves_api {
@@ -34,18 +35,16 @@ fn parse_slots(cores: usize, serves_api: bool) -> usize {
 /// Returns a permanent [`InternalError`] if `parse` panicked, a temporary one if the runtime shut
 /// down first.
 pub async fn run_parse<R: Send + 'static>(
+    slots: &ParseSlots,
     path: &str,
     parse: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, InternalError> {
-    let permit = Arc::clone(&PARSE_SLOTS)
-        .acquire_owned()
-        .await
-        .map_err(|e| {
-            InternalError::new(
-                format!("Parse slots are closed: {e}"),
-                RetryableErrorKind::Temporary,
-            )
-        })?;
+    let permit = Arc::clone(&slots.0).acquire_owned().await.map_err(|e| {
+        InternalError::new(
+            format!("Parse slots are closed: {e}"),
+            RetryableErrorKind::Temporary,
+        )
+    })?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         parse()
@@ -75,9 +74,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicking_parse_is_a_permanent_error_naming_the_file() {
-        let err = run_parse("s3://b/t/m.avro", || -> u8 { panic!("corrupt") })
-            .await
-            .unwrap_err();
+        let err = run_parse(&ParseSlots::new(false), "s3://b/t/m.avro", || -> u8 {
+            panic!("corrupt")
+        })
+        .await
+        .unwrap_err();
         assert_eq!(err.retryable, RetryableErrorKind::Permanent);
         // The task id in the join error varies.
         let message = err.to_string();
@@ -90,6 +91,11 @@ mod tests {
 
     #[tokio::test]
     async fn returns_the_parse_result() {
-        assert_eq!(run_parse("s3://b/t/m.avro", || 42).await.unwrap(), 42);
+        assert_eq!(
+            run_parse(&ParseSlots::new(false), "s3://b/t/m.avro", || 42)
+                .await
+                .unwrap(),
+            42
+        );
     }
 }

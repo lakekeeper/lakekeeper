@@ -5,10 +5,10 @@ use iceberg::spec::SnapshotRef;
 use lakekeeper_io::{LakekeeperStorage, RetryableError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-use crate::operations::{
+use crate::{
     error::{CancelledError, InternalError, ReadError, RetryableErrorKind},
     manifest_decode::visit_manifest_list,
-    parse_gate::run_parse,
+    parse_gate::{ParseSlots, run_parse},
     progress_tracker::ProgressTracker,
     task::ExtendedExponentialBackoff,
 };
@@ -160,12 +160,16 @@ pub struct Read<R> {
 #[derive(Debug, Clone)]
 pub struct ManifestReader<P: LakekeeperIoProvider + Clone> {
     provider: P,
+    parse_slots: ParseSlots,
 }
 
 impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
     #[must_use]
-    pub fn new(provider: P) -> Self {
-        Self { provider }
+    pub fn new(provider: P, parse_slots: ParseSlots) -> Self {
+        Self {
+            provider,
+            parse_slots,
+        }
     }
 
     /// The storage provider this reader reads with, usually the table's operations.
@@ -186,10 +190,12 @@ impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
         F: Fn(&[u8], &SnapshotRef) -> Result<R, ReadError> + Clone + Send + Sync + 'static,
     {
         let provider = self.provider.clone();
+        let parse_slots = self.parse_slots.clone();
         let budget = Arc::new(ListBudget::new());
         stream::iter(snapshots.into_iter().enumerate())
             .map(move |(i, snapshot)| {
                 let provider = provider.clone();
+                let parse_slots = parse_slots.clone();
                 let progress_tracker = progress_tracker.clone();
                 let parse = parse.clone();
                 let budget = Arc::clone(&budget);
@@ -214,11 +220,12 @@ impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
                     let actual_length = byte_count(&bytes);
                     let parsed_snapshot = Arc::clone(&snapshot);
                     // The permit comes back with the result and goes once it is handed out.
-                    let (result, _permit) = run_parse(snapshot.manifest_list(), move || {
-                        (parse(bytes.as_ref(), &parsed_snapshot), permit)
-                    })
-                    .await
-                    .map_err(ReadError::from)?;
+                    let (result, _permit) =
+                        run_parse(&parse_slots, snapshot.manifest_list(), move || {
+                            (parse(bytes.as_ref(), &parsed_snapshot), permit)
+                        })
+                        .await
+                        .map_err(ReadError::from)?;
                     let value = result?;
                     progress_tracker.increment(1);
                     Ok((
@@ -245,10 +252,12 @@ impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
         F: Fn(&[u8], &ManifestRef) -> Result<R, ReadError> + Clone + Send + Sync + 'static,
     {
         let provider = self.provider.clone();
+        let parse_slots = self.parse_slots.clone();
         let bytes_in_flight = Arc::new(Semaphore::new(KIB_IN_FLIGHT as usize));
         stream::iter(manifests)
             .map(move |manifest| {
                 let provider = provider.clone();
+                let parse_slots = parse_slots.clone();
                 let progress_tracker = progress_tracker.clone();
                 let parse = parse.clone();
                 let bytes_in_flight = Arc::clone(&bytes_in_flight);
@@ -270,7 +279,7 @@ impl<P: LakekeeperIoProvider + Clone + 'static> ManifestReader<P> {
                     let actual_length = byte_count(&bytes);
                     let parsed_manifest = manifest.clone();
                     // The permit comes back with the result and goes once it is handed out.
-                    let (result, _permit) = run_parse(&manifest.path, move || {
+                    let (result, _permit) = run_parse(&parse_slots, &manifest.path, move || {
                         (parse(bytes.as_ref(), &parsed_manifest), permit)
                     })
                     .await
@@ -438,7 +447,7 @@ mod tests {
         let io = MemoryStorage::new_isolated();
         let path = "memory://t/metadata/m0.avro".to_string();
         io.write(&path, vec![0; 3000].into()).await.unwrap();
-        let reader = ManifestReader::new(MemoryIo(io));
+        let reader = ManifestReader::new(MemoryIo(io), ParseSlots::new(false));
         let manifest = ManifestRef {
             path,
             length: Some(10),
@@ -510,7 +519,7 @@ mod tests {
         let alive = Arc::new(AtomicUsize::new(0));
         let most_alive = Arc::new(AtomicUsize::new(0));
         let (counter, most) = (Arc::clone(&alive), Arc::clone(&most_alive));
-        let reader = ManifestReader::new(MemoryIo(io));
+        let reader = ManifestReader::new(MemoryIo(io), ParseSlots::new(false));
         let mut results =
             pin!(
                 reader.visit_manifests(manifests, ProgressTracker::default(), move |_, _| {
