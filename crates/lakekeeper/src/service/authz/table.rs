@@ -1,19 +1,23 @@
-use std::{collections::HashMap, sync::Arc};
+#[cfg(debug_assertions)]
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use iceberg_ext::catalog::rest::ErrorModel;
 use lakekeeper_io::s3::S3Location;
 
 #[cfg(feature = "test-utils")]
 use crate::service::authz::tabular::decide_actions_on_scope;
+#[cfg(debug_assertions)]
+use crate::service::{NamespaceId, NamespaceWithParent};
 use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::{
         AuthZGenericTableInfo, AuthZTableInfo, AuthZViewInfo, CatalogBackendError,
         CatalogGetNamespaceError, GenericTabularInfo, GetTabularInfoByLocationError,
-        GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier, NamespaceId,
-        NamespaceWithParent, SerializationError, TableIdentOrId, TableInfo, TabularNotFound,
-        TaskNotFoundError, UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo,
+        GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier,
+        SerializationError, TableIdentOrId, TableInfo, TabularNotFound, TaskNotFoundError,
+        UnexpectedTabularInResponse, ViewInfo, ViewOrTableInfo,
         authz::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
