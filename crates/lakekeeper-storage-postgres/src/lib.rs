@@ -317,8 +317,8 @@ impl DynAppConfig {
                 .test_before_acquire(self.pg_test_before_acquire)
                 .acquire_timeout(core::time::Duration::from_secs(self.pg_acquire_timeout))
                 .max_lifetime(
-                    self.pg_connection_max_lifetime
-                        .map(core::time::Duration::from_secs),
+                    (self.pg_connection_max_lifetime > 0)
+                        .then(|| core::time::Duration::from_secs(self.pg_connection_max_lifetime)),
                 ),
             self.pg_schema.as_ref(),
         )
