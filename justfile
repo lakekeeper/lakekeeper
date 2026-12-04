@@ -98,7 +98,10 @@ normalize-rest-error-responses:
       ) = "#/components/schemas/IcebergErrorResponse" |
       .components.responses.ClientErrorResponse = {
         "description": "Client error. Request rejections may have a plain text or empty body.",
-        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IcebergErrorResponse"}}}
+        "content": {
+          "application/json": {"schema": {"$ref": "#/components/schemas/IcebergErrorResponse"}},
+          "text/plain": {"schema": {"type": "string"}}
+        }
       } |
       (.paths[] | select(key != "/v1/oauth/tokens") | .[] |
         select(key != "head" and tag == "!!map" and has("responses")) | .responses | select(has("4XX") | not)) +=
