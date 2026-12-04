@@ -653,6 +653,48 @@ fn bytes_that_are_no_avro_file_are_a_parse_error() {
     }
 }
 
+/// An Avro file of one record, then of 64 more, whose block count takes two bytes, and where
+/// the first block ends. Its sync marker is all continuation bytes, as the first byte of that
+/// count is, so a file cut after that byte still ends with the marker.
+fn two_blocks(schema: &str, record_at: impl Fn(usize) -> Value) -> (Vec<u8>, usize) {
+    let schema = AvroSchema::parse_str(schema).unwrap();
+    let mut writer = Writer::builder()
+        .schema(&schema)
+        .writer(Vec::new())
+        .marker([0x80; 16])
+        .build()
+        .unwrap();
+    writer.append_value(record_at(0)).unwrap();
+    writer.flush().unwrap();
+    let first_block_end = writer.get_ref().len();
+    for i in 1..=64 {
+        writer.append_value(record_at(i)).unwrap();
+    }
+    (writer.into_inner().unwrap(), first_block_end)
+}
+
+const CUT_SHORT: &str = "a block of the file is cut short or does not end with its sync marker";
+
+#[test]
+fn a_list_cut_inside_a_block_count_is_a_parse_error() {
+    let (bytes, first_block_end) = two_blocks(
+        r#"{"type": "record", "name": "manifest_file", "fields": [
+            {"name": "manifest_path", "type": "string"}
+        ]}"#,
+        |i| record(&[("manifest_path", Value::String(format!("s3://b/m{i}.avro")))]),
+    );
+
+    assert_eq!(list_entries(&bytes).unwrap().len(), 65);
+    assert_eq!(
+        list_entries(&bytes[..first_block_end]).unwrap(),
+        vec![listed("s3://b/m0.avro", None, None)]
+    );
+    assert_eq!(
+        parse_reason(list_entries(&bytes[..=first_block_end])),
+        CUT_SHORT
+    );
+}
+
 // ---------- manifests ----------
 
 #[tokio::test]
@@ -1022,6 +1064,17 @@ async fn a_manifest_cut_short_yields_a_prefix_of_its_entries_or_fails() {
     }
     // Cuts at block boundaries read as shorter manifests.
     assert!(shorter > 0);
+}
+
+#[test]
+fn a_manifest_cut_inside_a_block_count_is_a_parse_error() {
+    let (bytes, first_block_end) = two_blocks(&entry_schema("", PATH_FIELD, "RECORD"), |i| {
+        record(&entry(None, path(&format!("s3://b/{i}.parquet"))))
+    });
+
+    assert_eq!(visited(&bytes).unwrap().len(), 65);
+    assert_eq!(visited(&bytes[..first_block_end]).unwrap().len(), 1);
+    assert_eq!(parse_reason(visited(&bytes[..=first_block_end])), CUT_SHORT);
 }
 
 #[tokio::test]

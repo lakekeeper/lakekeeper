@@ -9,6 +9,7 @@
 use apache_avro::{
     Reader, Schema,
     error::Details,
+    reader::datum::GenericDatumReader,
     schema::{RecordField, UnionSchema},
     types::Value,
 };
@@ -223,6 +224,7 @@ pub fn visit_manifest_list_full(
 ) -> Result<(), ReadError> {
     let parse_error = parse_error("Manifest List", path);
     let reader = Reader::new(bytes).map_err(|e| parse_error(e.to_string()))?;
+    check_block_framing(bytes).map_err(&parse_error)?;
     let layout = ListLayout::of(reader.writer_schema()).map_err(&parse_error)?;
     for record in reader {
         let record = record.map_err(|e| parse_error(e.to_string()))?;
@@ -273,6 +275,7 @@ pub fn visit_manifest_stats(
         }
         Err(e) => return Err(parse_error(e.to_string()).into()),
     };
+    check_block_framing(bytes).map_err(&parse_error)?;
     let layout = EntryLayout::of(reader.writer_schema()).map_err(&parse_error)?;
     for record in reader {
         let record = record.map_err(|e| parse_error(e.to_string()))?;
@@ -300,6 +303,7 @@ fn visit_parsed_manifest(
 ) -> Result<(), ReadError> {
     let (_metadata, entries) = Manifest::try_from_avro_bytes(bytes, Some(path))
         .map_err(|e| parse_error("Manifest (Avro)", path)(e.to_string()))?;
+    check_block_framing(bytes).map_err(parse_error("Manifest (Avro)", path))?;
     for entry in &entries {
         let data_file = entry.data_file();
         let referenced_data_file = data_file.referenced_data_file();
@@ -314,6 +318,42 @@ fn visit_parsed_manifest(
             content_offset: data_file.content_offset(),
             content_size_in_bytes: data_file.content_size_in_bytes(),
         })?;
+    }
+    Ok(())
+}
+
+/// Fails unless the Avro file in `bytes` is its header and whole blocks up to its end: each a
+/// record count, a byte size, that many bytes and the sync marker of the header. apache-avro reads
+/// a file cut inside a block count as one that ends there, which would drop the entries of the
+/// blocks cut off.
+fn check_block_framing(bytes: &[u8]) -> Result<(), String> {
+    // An Avro file header: the magic, a map of metadata and the sync marker.
+    const MAGIC: &[u8] = b"Obj\x01";
+    const SYNC_MARKER_LEN: usize = 16;
+    let cut_short = || "a block of the file is cut short or does not end with its sync marker";
+
+    let mut rest = bytes.strip_prefix(MAGIC).ok_or_else(cut_short)?;
+    let metadata_schema = Schema::map(Schema::Bytes).build();
+    let metadata = GenericDatumReader::builder(&metadata_schema).build();
+    let long = GenericDatumReader::builder(&Schema::Long).build();
+    let (Ok(metadata), Ok(long)) = (metadata, long) else {
+        return Err(cut_short().to_string());
+    };
+    metadata.read_value(&mut rest).map_err(|_| cut_short())?;
+    let (marker, mut rest) = rest
+        .split_first_chunk::<SYNC_MARKER_LEN>()
+        .ok_or_else(cut_short)?;
+    while !rest.is_empty() {
+        let (Ok(Value::Long(_count)), Ok(Value::Long(size))) =
+            (long.read_value(&mut rest), long.read_value(&mut rest))
+        else {
+            return Err(cut_short().to_string());
+        };
+        rest = usize::try_from(size)
+            .ok()
+            .and_then(|size| rest.get(size..))
+            .and_then(|after_block| after_block.strip_prefix(marker))
+            .ok_or_else(cut_short)?;
     }
     Ok(())
 }
