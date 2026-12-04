@@ -386,23 +386,44 @@ struct ListLayout {
 impl ListLayout {
     fn of(schema: &Schema) -> Result<Self, String> {
         let fields = record_fields(schema).ok_or("a manifest list entry is not a record")?;
+        let fields = Fields::new(
+            fields,
+            &[
+                MANIFEST_PATH,
+                MANIFEST_LENGTH,
+                PARTITION_SPEC_ID,
+                CONTENT_OF_MANIFEST,
+                SEQUENCE_NUMBER,
+                ADDED_SNAPSHOT_ID,
+                ADDED_FILES_COUNT,
+                EXISTING_FILES_COUNT,
+                DELETED_FILES_COUNT,
+                ADDED_ROWS_COUNT,
+                EXISTING_ROWS_COUNT,
+                DELETED_ROWS_COUNT,
+            ],
+        );
         Ok(Self {
-            manifest_path: position(fields, MANIFEST_PATH)
+            manifest_path: fields
+                .position(MANIFEST_PATH)
                 .ok_or("missing field `manifest_path`")?,
-            manifest_length: position(fields, MANIFEST_LENGTH),
-            partition_spec_id: position(fields, PARTITION_SPEC_ID),
-            content: position(fields, CONTENT_OF_MANIFEST),
-            sequence_number: position(fields, SEQUENCE_NUMBER),
-            added_snapshot_id: position(fields, ADDED_SNAPSHOT_ID),
-            added_files_count: position(fields, ADDED_FILES_COUNT)
-                .or_else(|| position_of_name(fields, ADDED_FILES_COUNT_V1)),
-            existing_files_count: position(fields, EXISTING_FILES_COUNT)
-                .or_else(|| position_of_name(fields, EXISTING_FILES_COUNT_V1)),
-            deleted_files_count: position(fields, DELETED_FILES_COUNT)
-                .or_else(|| position_of_name(fields, DELETED_FILES_COUNT_V1)),
-            added_rows_count: position(fields, ADDED_ROWS_COUNT),
-            existing_rows_count: position(fields, EXISTING_ROWS_COUNT),
-            deleted_rows_count: position(fields, DELETED_ROWS_COUNT),
+            manifest_length: fields.position(MANIFEST_LENGTH),
+            partition_spec_id: fields.position(PARTITION_SPEC_ID),
+            content: fields.position(CONTENT_OF_MANIFEST),
+            sequence_number: fields.position(SEQUENCE_NUMBER),
+            added_snapshot_id: fields.position(ADDED_SNAPSHOT_ID),
+            added_files_count: fields
+                .position(ADDED_FILES_COUNT)
+                .or_else(|| fields.position_of_name(ADDED_FILES_COUNT_V1)),
+            existing_files_count: fields
+                .position(EXISTING_FILES_COUNT)
+                .or_else(|| fields.position_of_name(EXISTING_FILES_COUNT_V1)),
+            deleted_files_count: fields
+                .position(DELETED_FILES_COUNT)
+                .or_else(|| fields.position_of_name(DELETED_FILES_COUNT_V1)),
+            added_rows_count: fields.position(ADDED_ROWS_COUNT),
+            existing_rows_count: fields.position(EXISTING_ROWS_COUNT),
+            deleted_rows_count: fields.position(DELETED_ROWS_COUNT),
         })
     }
 
@@ -466,20 +487,36 @@ struct Entry {
 impl EntryLayout {
     fn of(schema: &Schema) -> Result<Self, String> {
         let fields = record_fields(schema).ok_or("a manifest entry is not a record")?;
-        let data_file = position(fields, DATA_FILE).ok_or("missing field `data_file`")?;
-        let data_file_fields =
-            record_fields(&fields[data_file].schema).ok_or("field `data_file` is not a record")?;
+        let fields = Fields::new(fields, &[STATUS, DATA_FILE]);
+        let data_file = fields
+            .position(DATA_FILE)
+            .ok_or("missing field `data_file`")?;
+        let data_file_fields = record_fields(&fields.fields[data_file].schema)
+            .ok_or("field `data_file` is not a record")?;
+        let data_file_fields = Fields::new(
+            data_file_fields,
+            &[
+                CONTENT,
+                FILE_PATH,
+                REFERENCED_DATA_FILE,
+                RECORD_COUNT,
+                FILE_SIZE_IN_BYTES,
+                CONTENT_OFFSET,
+                CONTENT_SIZE_IN_BYTES,
+            ],
+        );
         Ok(Self {
-            status: position(fields, STATUS),
+            status: fields.position(STATUS),
             data_file,
-            content: position(data_file_fields, CONTENT),
-            file_path: position(data_file_fields, FILE_PATH)
+            content: data_file_fields.position(CONTENT),
+            file_path: data_file_fields
+                .position(FILE_PATH)
                 .ok_or("missing field `data_file.file_path`")?,
-            referenced_data_file: position(data_file_fields, REFERENCED_DATA_FILE),
-            record_count: position(data_file_fields, RECORD_COUNT),
-            file_size_in_bytes: position(data_file_fields, FILE_SIZE_IN_BYTES),
-            content_offset: position(data_file_fields, CONTENT_OFFSET),
-            content_size_in_bytes: position(data_file_fields, CONTENT_SIZE_IN_BYTES),
+            referenced_data_file: data_file_fields.position(REFERENCED_DATA_FILE),
+            record_count: data_file_fields.position(RECORD_COUNT),
+            file_size_in_bytes: data_file_fields.position(FILE_SIZE_IN_BYTES),
+            content_offset: data_file_fields.position(CONTENT_OFFSET),
+            content_size_in_bytes: data_file_fields.position(CONTENT_SIZE_IN_BYTES),
         })
     }
 
@@ -547,18 +584,40 @@ fn union_record_fields(union: &UnionSchema) -> Option<&[RecordField]> {
     })
 }
 
-/// The position of `field` among the writer's `fields`: the field of its field id, which the
-/// spec makes authoritative, else the field of its name.
-fn position(fields: &[RecordField], field: SpecField) -> Option<usize> {
-    fields
-        .iter()
-        .position(|f| field_id(f) == Some(field.id))
-        .or_else(|| fields.iter().position(|f| f.name == field.name))
+/// The fields of a writer's record, with the positions that the field ids of the spec fields a
+/// layout reads claim.
+struct Fields<'a> {
+    fields: &'a [RecordField],
+    claimed: Vec<usize>,
 }
 
-/// The position of the field named `name`, for names an older format version used.
-fn position_of_name(fields: &[RecordField], name: &str) -> Option<usize> {
-    fields.iter().position(|f| f.name == name)
+impl<'a> Fields<'a> {
+    fn new(fields: &'a [RecordField], read: &[SpecField]) -> Self {
+        let claimed = read
+            .iter()
+            .filter_map(|&field| by_id(fields, field))
+            .collect();
+        Self { fields, claimed }
+    }
+
+    /// The position of `field`: the field of its field id, which the spec makes authoritative,
+    /// else the field of its name.
+    fn position(&self, field: SpecField) -> Option<usize> {
+        by_id(self.fields, field).or_else(|| self.position_of_name(field.name))
+    }
+
+    /// The position of the field named `name`, also for names an older format version used,
+    /// unless a field id claims it.
+    fn position_of_name(&self, name: &str) -> Option<usize> {
+        self.fields
+            .iter()
+            .position(|f| f.name == name)
+            .filter(|i| !self.claimed.contains(i))
+    }
+}
+
+fn by_id(fields: &[RecordField], field: SpecField) -> Option<usize> {
+    fields.iter().position(|f| field_id(f) == Some(field.id))
 }
 
 fn field_id(field: &RecordField) -> Option<i64> {

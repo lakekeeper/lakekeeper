@@ -859,6 +859,33 @@ fn a_field_without_its_field_id_is_found_by_name() {
 }
 
 #[test]
+fn a_name_does_not_find_a_field_another_field_id_claims() {
+    // Id 104 is `file_size_in_bytes`. No field has id 103, the id of `record_count`.
+    let schema = entry_schema(
+        "",
+        r#"{"name": "file_path", "type": "string", "field-id": 100},
+           {"name": "record_count", "type": "long", "field-id": 104}"#,
+        "RECORD",
+    );
+    let bytes = avro_file(
+        &schema,
+        &[&entry(
+            None,
+            record(&[
+                ("file_path", "s3://b/a.parquet".into()),
+                ("record_count", Value::Long(3456)),
+            ]),
+        )],
+    );
+
+    let rows = stats(&bytes).unwrap();
+    let (_alive, (_status, _content, _path, file_size_in_bytes, record_count, ..)) = &rows[0];
+
+    assert_eq!(*file_size_in_bytes, Some(3456));
+    assert_eq!(*record_count, None);
+}
+
+#[test]
 fn a_missing_or_unknown_status_keeps_the_file_alive() {
     let without_status = avro_file(
         &entry_schema("", PATH_FIELD, "RECORD"),
@@ -1266,6 +1293,26 @@ fn finds_list_counts_by_their_format_version_1_names() {
             deleted_rows_count: None,
         }]
     );
+}
+
+#[test]
+fn a_format_version_1_name_does_not_find_a_field_another_field_id_claims() {
+    // Id 505 is `existing_files_count`. No field has id 504, the id of `added_files_count`.
+    let bytes = avro_file(
+        r#"{"type": "record", "name": "manifest_file", "fields": [
+            {"name": "manifest_path", "type": "string"},
+            {"name": "added_data_files_count", "type": "int", "field-id": 505}
+        ]}"#,
+        &[&[
+            ("manifest_path", "s3://b/m0.avro".into()),
+            ("added_data_files_count", Value::Int(4)),
+        ]],
+    );
+
+    let entries = full_list_entries(&bytes).unwrap();
+
+    assert_eq!(entries[0].added_files_count, None);
+    assert_eq!(entries[0].existing_files_count, Some(4));
 }
 
 #[tokio::test]
