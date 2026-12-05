@@ -485,16 +485,18 @@ impl LakekeeperStorage for S3Storage {
             .await
             .map_err(|e| parse_get_object_error(e, &s3_location))?;
 
-        let body = response.body.collect().await.map_err(|e| {
-            IOError::new(
-                ErrorKind::Unexpected,
-                format!("Error in S3 get bytestream: {e}"),
-                s3_location.to_string(),
-            )
-            .set_source(anyhow::anyhow!(e))
-        })?;
+        let bytes = read_body(response.body, response.content_length)
+            .await
+            .map_err(|e| {
+                IOError::new(
+                    ErrorKind::Unexpected,
+                    format!("Error in S3 get bytestream: {e}"),
+                    s3_location.to_string(),
+                )
+                .set_source(anyhow::anyhow!(e))
+            })?;
 
-        Ok(body.into_bytes())
+        Ok(bytes)
     }
 
     async fn metadata(&self, path: &str) -> Result<FileInfo, ReadError> {
@@ -900,18 +902,17 @@ async fn get_object(
     .with_e_tag(response.e_tag().map(ToString::to_string))
     .with_version(reported_version(response.version_id()));
 
-    let body = response.body.collect().await.map_err(|e| {
-        IOError::new(
-            ErrorKind::Unexpected,
-            format!("Error collecting S3 object bytestream: {e}"),
-            location.to_string(),
-        )
-        .set_source(anyhow::anyhow!(e))
-    })?;
-    Ok(ObjectRead {
-        bytes: body.into_bytes(),
-        info,
-    })
+    let bytes = read_body(response.body, response.content_length)
+        .await
+        .map_err(|e| {
+            IOError::new(
+                ErrorKind::Unexpected,
+                format!("Error collecting S3 object bytestream: {e}"),
+                location.to_string(),
+            )
+            .set_source(anyhow::anyhow!(e))
+        })?;
+    Ok(ObjectRead { bytes, info })
 }
 
 async fn fetch_range(
@@ -937,7 +938,12 @@ async fn fetch_range(
         .map_err(|e| version_error(e, version, location.as_str(), parse_get_object_error))?;
     check_version(version, response.version_id(), location)?;
 
-    let body = response.body.collect().await.map_err(|e| {
+    // Reserves at most the range; the buffer grows if the response is longer.
+    let requested = i64::try_from(range.end - range.start).unwrap_or(i64::MAX);
+    let len = response
+        .content_length
+        .map_or(requested, |declared| declared.min(requested));
+    let bytes = read_body(response.body, Some(len)).await.map_err(|e| {
         IOError::new(
             ErrorKind::Unexpected,
             format!("Error collecting S3 range bytestream: {e}"),
@@ -945,7 +951,28 @@ async fn fetch_range(
         )
         .set_source(anyhow::anyhow!(e))
     })?;
-    Ok(body.into_bytes())
+    Ok(bytes)
+}
+
+/// Reads `body` into one buffer, reserved up front for the `len` bytes expected. A length
+/// the allocator refuses is not reserved, and the buffer grows as the bytes arrive.
+async fn read_body(
+    mut body: aws_sdk_s3::primitives::ByteStream,
+    len: Option<i64>,
+) -> Result<Bytes, aws_sdk_s3::primitives::ByteStreamError> {
+    let mut buffer = Vec::new();
+    if let Some(len) = len.and_then(|len| usize::try_from(len).ok()) {
+        // Fallible, so a bogus length cannot abort the process.
+        let _ = buffer.try_reserve_exact(len);
+    }
+    while let Some(chunk) = body.try_next().await? {
+        buffer.extend_from_slice(&chunk);
+    }
+    // `Bytes` keeps the whole capacity of the buffer it takes over.
+    if buffer.len() < buffer.capacity() {
+        buffer.shrink_to_fit();
+    }
+    Ok(Bytes::from(buffer))
 }
 
 async fn head(
@@ -1734,6 +1761,16 @@ mod tests {
         headers: &'static str,
         body: &'static str,
     ) -> S3Storage {
+        storage_sending(format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await
+    }
+
+    /// Storage whose endpoint answers every request with the raw HTTP `response`, then
+    /// closes the connection.
+    async fn storage_sending(response: String) -> S3Storage {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1742,10 +1779,6 @@ mod tests {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = [0; 4096];
                 let _ = socket.read(&mut request).await;
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
@@ -2608,6 +2641,84 @@ mod tests {
             storage.bucket_policy("my-bucket").await.unwrap().as_deref(),
             Some(r#"{"Statement":[]}"#)
         );
+    }
+
+    #[tokio::test]
+    async fn a_body_shorter_than_declared_fails_the_read() {
+        let storage = storage_sending(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbody".to_string(),
+        )
+        .await;
+        let errors = [
+            storage.read_single("s3://bucket/key").await.unwrap_err(),
+            storage.read("s3://bucket/key").await.unwrap_err(),
+            storage
+                .read_range("s3://bucket/key", 0..10)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(
+                read_error_kind(&error),
+                Some(ErrorKind::Unexpected),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_length_too_large_to_reserve_fails_only_the_read() {
+        // The declared length is too large to reserve, and the body is shorter.
+        let storage = storage_sending(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\nbody",
+            i64::MAX
+        ))
+        .await;
+        // `read` plans a parallel download of the length the `HEAD` declares.
+        let errors = [
+            storage.read_single("s3://bucket/key").await.unwrap_err(),
+            storage.read("s3://bucket/key").await.unwrap_err(),
+            storage
+                .read_range("s3://bucket/key", 0..4)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(
+                read_error_kind(&error),
+                Some(ErrorKind::Unexpected),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_declared_length_is_read_whole() {
+        let storage = storage_sending(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(
+            &storage.read_single("s3://bucket/key").await.unwrap()[..],
+            b"body"
+        );
+        assert_eq!(
+            &storage.read("s3://bucket/key").await.unwrap().bytes[..],
+            b"body"
+        );
+        assert_eq!(
+            &storage.read_range("s3://bucket/key", 0..4).await.unwrap()[..],
+            b"body"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_read_holds_no_spare_capacity() {
+        // Without a declared length, the buffer grows past the 4 bytes of the body.
+        let body = aws_sdk_s3::primitives::ByteStream::from_static(b"body");
+        let bytes = read_body(body, None).await.unwrap();
+        assert_eq!(bytes.try_into_mut().unwrap().capacity(), 4);
     }
 
     #[tokio::test]
