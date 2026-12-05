@@ -1374,7 +1374,9 @@ pub(crate) fn calculate_ranges(total_size: usize, chunksize: usize) -> Vec<(usiz
 
 /// Helper function to assemble downloaded chunks into a final buffer.
 /// Takes a stream of results containing `(chunk_index, chunk_data)` pairs and assembles them
-/// into a pre-allocated buffer of the specified total size.
+/// into `combined_data`, which has room for `total_size` bytes. The buffer is zero-filled
+/// only up to the chunks that arrived, so memory the allocator granted for a bogus size
+/// stays untouched when the download fails.
 #[cfg(any(
     feature = "storage-s3",
     feature = "storage-gcs",
@@ -1382,25 +1384,27 @@ pub(crate) fn calculate_ranges(total_size: usize, chunksize: usize) -> Vec<(usiz
 ))]
 pub(crate) async fn assemble_chunks<S, E>(
     mut chunk_stream: S,
+    mut combined_data: Vec<u8>,
     total_size: usize,
     chunk_size: usize,
 ) -> Result<bytes::Bytes, E>
 where
     S: futures::StreamExt<Item = Result<(usize, bytes::Bytes), E>> + Unpin,
 {
-    // Pre-allocate buffer with exact size
-    let mut combined_data = vec![0u8; total_size];
-
     while let Some(result) = chunk_stream.next().await {
         let (chunk_index, chunk_data) = result?;
 
         // Calculate the offset for this chunk
         let offset = chunk_index * chunk_size;
-        let end_offset = std::cmp::min(offset + chunk_data.len(), combined_data.len());
+        let end_offset = std::cmp::min(offset + chunk_data.len(), total_size);
+        if combined_data.len() < end_offset {
+            combined_data.resize(end_offset, 0);
+        }
 
         // Write directly to the pre-allocated buffer
         combined_data[offset..end_offset].copy_from_slice(&chunk_data);
     }
+    combined_data.resize(total_size, 0);
 
     let bytes = bytes::Bytes::from(combined_data);
     Ok(bytes)
@@ -1423,6 +1427,16 @@ where
     Fut: Future<Output = Result<(usize, bytes::Bytes), ReadError>> + Send + 'static,
 {
     use futures::StreamExt as _;
+
+    // Fallible, so a bogus size fails the read and cannot abort the process.
+    let mut combined_data = Vec::new();
+    combined_data.try_reserve_exact(range_size).map_err(|e| {
+        ReadError::IOError(IOError::new(
+            ErrorKind::Unexpected,
+            format!("Cannot reserve {range_size} bytes for a parallel download: {e}"),
+            error_context.to_string(),
+        ))
+    })?;
 
     let chunks = calculate_ranges(range_size, chunk_size);
     let download_futures =
@@ -1448,7 +1462,7 @@ where
                 .and_then(|inner| inner)
         });
     tokio::pin!(download_stream);
-    assemble_chunks(download_stream, range_size, chunk_size).await
+    assemble_chunks(download_stream, combined_data, range_size, chunk_size).await
 }
 
 /// Pages of a listing, each with the entries of one response.
@@ -1561,6 +1575,20 @@ mod tests {
         // Very small chunk size
         let result = calculate_ranges(5, 1);
         assert_eq!(result, vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]);
+    }
+
+    #[tokio::test]
+    async fn test_assemble_chunks_out_of_order() {
+        // Chunks arrive in completion order. Chunk 1 is short, so its tail stays zero.
+        let chunks = futures::stream::iter([
+            Ok::<_, std::convert::Infallible>((2, bytes::Bytes::from_static(b"ij"))),
+            Ok((0, bytes::Bytes::from_static(b"abcd"))),
+            Ok((1, bytes::Bytes::from_static(b"ef"))),
+        ]);
+        let assembled = assemble_chunks(chunks, Vec::with_capacity(10), 10, 4)
+            .await
+            .unwrap();
+        assert_eq!(&assembled[..], b"abcdef\0\0ij");
     }
 
     #[tokio::test]
