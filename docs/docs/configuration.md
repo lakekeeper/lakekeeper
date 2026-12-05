@@ -77,7 +77,7 @@ Lakekeeper supports configuring separate database URLs for read and write operat
 | `LAKEKEEPER__PG_SSL_ROOT_CERT` | `/path/to/root/cert` | — | Path to a file with the CA certificates that sign the database's certificate. With `verify-ca` or `verify-full`, Lakekeeper then trusts only these certificates. If no root certificate is set, here or as `sslrootcert` in a connection string, these modes trust the public certificate authorities built into Lakekeeper. |
 | `LAKEKEEPER__PG_ENABLE_STATEMENT_LOGGING` | `true` | — | Enable SQL statement logging |
 | `LAKEKEEPER__PG_TEST_BEFORE_ACQUIRE` | `true` | — | Test connections before acquiring from the pool |
-| `LAKEKEEPER__PG_CONNECTION_MAX_LIFETIME` | `1800` | — | Maximum lifetime of connections in seconds |
+| `LAKEKEEPER__PG_CONNECTION_MAX_LIFETIME` | `1800` | `1800` | Seconds after which Lakekeeper closes a database connection and opens a new one. This frees memory that a connection keeps after reading large table metadata. `0` turns the limit off. |
 | `LAKEKEEPER__PG_ACQUIRE_TIMEOUT` | `10` | `5` | Timeout to acquire a new postgres connection in seconds. |
 
 #### Required Postgres extensions
