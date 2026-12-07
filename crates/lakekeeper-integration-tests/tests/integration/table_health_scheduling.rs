@@ -10,13 +10,15 @@ use iceberg::{
     TableIdent, TableUpdate,
     spec::{Operation, Snapshot, Summary},
 };
-use iceberg_ext::catalog::rest::{CommitTableRequest, CommitTransactionRequest};
+use iceberg_ext::catalog::rest::{
+    CommitTableRequest, CommitTransactionRequest, RegisterTableRequest,
+};
 use lakekeeper::{
     api::{
         ApiContext, RequestMetadata,
         iceberg::{
-            types::Prefix,
-            v1::{DataAccess, NamespaceParameters, tables::TablesService as _},
+            types::{DropParams, Prefix},
+            v1::{DataAccess, NamespaceParameters, TableParameters, tables::TablesService as _},
         },
         management::v1::{
             ApiServer,
@@ -50,6 +52,7 @@ use uuid::Uuid;
 type Ctx = ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>;
 
 struct Setup {
+    pool: PgPool,
     ctx: Ctx,
     ns_params: NamespaceParameters,
     project_id: ArcProjectId,
@@ -58,7 +61,7 @@ struct Setup {
 
 async fn setup(pool: PgPool) -> Setup {
     let (ctx, warehouse) = setup_simple(
-        pool,
+        pool.clone(),
         memory_io_profile(),
         None,
         AllowAllAuthorizer::default(),
@@ -71,6 +74,7 @@ async fn setup(pool: PgPool) -> Setup {
         .await
         .namespace;
     Setup {
+        pool,
         ctx,
         ns_params: NamespaceParameters {
             prefix: Some(Prefix(prefix)),
@@ -85,13 +89,29 @@ async fn create_table(setup: &Setup, name: &str) -> TableId {
     create_table_with_properties(setup, name, &[]).await
 }
 
-/// Create a table with the given properties.
+/// Create a table. The measurement its creation schedules is deleted, so a test starts without
+/// tasks.
 async fn create_table_with_properties(
     setup: &Setup,
     name: &str,
     properties: &[(&str, &str)],
 ) -> TableId {
-    let mut request = create_table_request(Some(name.to_string()), Some(false));
+    let table_id = create_table_keeping_tasks(setup, name, properties, false).await;
+    sqlx::query("DELETE FROM task WHERE queue_name = 'table_health' AND entity_id = $1")
+        .bind(*table_id)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+    table_id
+}
+
+async fn create_table_keeping_tasks(
+    setup: &Setup,
+    name: &str,
+    properties: &[(&str, &str)],
+    staged: bool,
+) -> TableId {
+    let mut request = create_table_request(Some(name.to_string()), Some(staged));
     request.properties = Some(
         properties
             .iter()
@@ -489,6 +509,73 @@ async fn test_commit_schedules_one_measurement_per_table(pool: PgPool) {
     // A second commit keeps the waiting task and its time.
     commit(&setup, &["t1"]).await;
     assert_eq!(health_tasks(&pool).await, tasks);
+}
+
+/// Creating or registering a table schedules a measurement due at once. A staged table waits for
+/// its first commit, and a table whose property is false is not measured.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_new_tables_are_measured_at_once(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let before = Utc::now();
+    let created = create_table_keeping_tasks(&setup, "created", &[], false).await;
+    create_table_keeping_tasks(&setup, "staged", &[], true).await;
+    create_table_keeping_tasks(&setup, "off", &[(PROPERTY_HEALTH_ENABLED, "false")], false).await;
+    let after = Utc::now();
+    let tasks = health_tasks(&pool).await;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| (task.entity_id, task.payload.clone()))
+            .collect::<Vec<_>>(),
+        vec![(*created, serde_json::json!({ "reason": "commit" }))]
+    );
+    assert!(tasks[0].scheduled_for >= before);
+    assert!(tasks[0].scheduled_for <= after);
+
+    // Register the created table's metadata file again, as a new table.
+    let location = metadata_location(&pool, created).await;
+    CatalogServer::drop_table(
+        TableParameters {
+            prefix: setup.ns_params.prefix.clone(),
+            table: TableIdent::new(setup.ns_params.namespace.clone(), "created".to_string()),
+        },
+        DropParams::builder()
+            .purge_requested(false)
+            .force(false)
+            .build(),
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM task WHERE queue_name = 'table_health'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = Utc::now();
+    CatalogServer::register_table(
+        setup.ns_params.clone(),
+        RegisterTableRequest::builder()
+            .name("registered".to_string())
+            .metadata_location(location)
+            .build(),
+        DataAccess::not_specified(),
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    let after = Utc::now();
+    let tasks = health_tasks(&pool).await;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| (task.entity_id, task.payload.clone()))
+            .collect::<Vec<_>>(),
+        vec![(*created, serde_json::json!({ "reason": "commit" }))]
+    );
+    assert!(tasks[0].scheduled_for >= before);
+    assert!(tasks[0].scheduled_for <= after);
 }
 
 /// Apply `updates` to the named table in one commit.

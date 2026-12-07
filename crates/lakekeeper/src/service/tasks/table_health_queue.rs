@@ -254,6 +254,24 @@ pub(crate) async fn schedule_after_commit<C: CatalogStore>(
     schedule_measurements::<C>(project_id, warehouse_id, tables.collect(), transaction).await
 }
 
+/// Schedule a measurement of a created or registered table where health is on, in the
+/// transaction that creates it. A staged table is measured after its first commit.
+///
+/// # Errors
+/// Returns an error if the table's health cannot be read or scheduled.
+pub(crate) async fn schedule_new_table<C: CatalogStore>(
+    project_id: &ArcProjectId,
+    table: &TableInfo,
+    metadata: &TableMetadata,
+    transaction: &mut C::Transaction,
+) -> Result<()> {
+    if table.metadata_location.is_none() {
+        return Ok(());
+    }
+    let tables = vec![(table, metadata.properties(), false)];
+    schedule_measurements::<C>(project_id, table.warehouse_id, tables, transaction).await
+}
+
 /// Apply a change of the warehouse switch, before the config save stores it: turning it off
 /// cancels the waiting measurements of tables where health is then off. Stored results stay.
 ///

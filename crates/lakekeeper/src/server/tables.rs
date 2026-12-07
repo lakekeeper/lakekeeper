@@ -518,29 +518,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await?;
 
+        table_health_queue::schedule_new_table::<C>(
+            &warehouse.project_id,
+            &table_info,
+            &table_metadata,
+            &mut t_write,
+        )
+        .await?;
         // Insert idempotency key in the same transaction.
-        if let Some(ref key) = idempotency_key
-            && !C::try_insert_idempotency_key(
-                warehouse_id,
-                &IdempotencyInfo::builder()
-                    .key(*key)
-                    .endpoint(EndpointFlat::CatalogV1RegisterTable)
-                    .http_status(StatusCode::OK)
-                    .build(),
-                t_write.transaction(),
-            )
-            .await?
-        {
-            // Concurrent request committed the same key.
-            t_write
-                .rollback()
-                .await
-                .inspect_err(|e| {
-                    tracing::warn!("Rollback failed after idempotency conflict: {e}");
-                })
-                .ok();
-            return Err(ErrorModel::request_in_progress().into());
-        }
+        let idempotency = idempotency_key.map(|key| {
+            IdempotencyInfo::builder()
+                .key(key)
+                .endpoint(EndpointFlat::CatalogV1RegisterTable)
+                .http_status(StatusCode::OK)
+                .build()
+        });
+        let mut t_write =
+            claim_idempotency_key::<C>(t_write, warehouse_id, idempotency.as_ref()).await?;
 
         let mut auth_needs_delete = false;
         // Delete the previous table from authorizer if it exists and differs from the new one

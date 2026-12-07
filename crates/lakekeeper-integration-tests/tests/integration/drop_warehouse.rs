@@ -614,10 +614,12 @@ async fn test_protected_warehouse_delete_keeps_cancel_queue_tasks(pool: PgPool) 
     assert_eq!(task_rows(&pool, warehouse.warehouse_id).await, vec![]);
 }
 
-/// `(task_id, status, attempt)` of every task row of the warehouse, sorted by status.
+/// `(task_id, status, attempt)` of every task row of the warehouse, sorted by status. Leaves out
+/// the `table_health` task that creating a table schedules.
 async fn task_attempts(pool: &PgPool, warehouse_id: WarehouseId) -> Vec<(Uuid, String, i32)> {
     sqlx::query_as(
-        r#"SELECT task_id, status::text, attempt FROM task WHERE warehouse_id = $1
+        r#"SELECT task_id, status::text, attempt FROM task
+           WHERE warehouse_id = $1 AND queue_name <> 'table_health'
            ORDER BY status::text COLLATE "C""#,
     )
     .bind(*warehouse_id)
