@@ -257,6 +257,15 @@ where
         ORDER BY attempt desc 
         LIMIT $4 + 1
         )) as combined
+        -- An id freed by a hard delete can be taken by a later tabular: a task of an earlier
+        -- tabular with the same id is not found.
+        WHERE NOT EXISTS (
+            SELECT 1 FROM tabular ta
+            WHERE combined.entity_type IN ('table', 'view', 'generic-table')
+                AND ta.warehouse_id = combined.warehouse_id
+                AND ta.tabular_id = combined.entity_id
+                AND ta.created_at > combined.task_created_at
+        )
         "#,
         *task_id,
         project_id.as_str(),

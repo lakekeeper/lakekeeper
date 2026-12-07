@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::LazyLock};
 
 use futures::future::join_all;
 use iceberg::{NamespaceIdent, TableIdent};
-use iceberg_ext::catalog::rest::CreateNamespaceRequest;
+use iceberg_ext::catalog::rest::{CreateNamespaceRequest, RegisterTableRequest};
 use lakekeeper::{
     WarehouseId,
     api::{
@@ -10,8 +10,8 @@ use lakekeeper::{
         iceberg::{
             types::Prefix,
             v1::{
-                DropParams, ListTablesQuery, LoadTableResultOrNotModified, NamespaceParameters,
-                TableParameters, ViewParameters,
+                DataAccess, DropParams, ListTablesQuery, LoadTableResultOrNotModified,
+                NamespaceParameters, TableParameters, ViewParameters,
                 namespace::NamespaceService,
                 tables::{LoadTableRequest, TablesService},
                 views::ViewService,
@@ -30,15 +30,16 @@ use lakekeeper::{
     },
     server::{CatalogServer, NAMESPACE_ID_PROPERTY},
     service::{
-        ArcProjectId, CatalogStore, GenericTableId, NamespaceId, State, TableId, TabularId,
-        Transaction as _, UserId, ViewId,
+        ArcProjectId, CatalogStore, CatalogTaskOps as _, GenericTableId, NamespaceId, State,
+        TableId, TabularId, Transaction as _, UserId, ViewId,
         authz::{AllowAllAuthorizer, tests::HidingAuthorizer},
         events::{
             AuthorizationFailureReason, EventListener, context::EntityType,
             tabular::UndropTabularEvent,
         },
         tasks::{
-            ScheduleTaskMetadata, TaskEntity, TaskId, WarehouseTaskEntityId,
+            ScheduleTaskMetadata, TaskEntity, TaskId, TaskInput, TaskQueueName,
+            WarehouseTaskEntityId,
             tabular_expiration_queue::{
                 QUEUE_NAME as EXPIRATION_QUEUE_NAME, TabularExpirationTask,
             },
@@ -1187,6 +1188,187 @@ async fn a_hidden_task_answers_before_a_forbidden_one(pool: PgPool) {
             None,
         ]
     );
+}
+
+/// A queue no worker serves, so its tasks stay scheduled.
+static IDLE_QUEUE_NAME: LazyLock<TaskQueueName> = LazyLock::new(|| "test_idle".into());
+
+async fn listed_tasks(
+    ctx: &HidingCtx,
+    warehouse_id: WarehouseId,
+    request: ListTasksRequest,
+) -> Vec<TaskId> {
+    ApiServer::list_tasks(
+        warehouse_id,
+        request,
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap()
+    .tasks
+    .into_iter()
+    .map(|t| t.task_id)
+    .collect()
+}
+
+async fn task_entity_name(
+    ctx: &HidingCtx,
+    warehouse_id: WarehouseId,
+    task_id: TaskId,
+) -> Option<Vec<String>> {
+    ApiServer::get_task_details(
+        warehouse_id,
+        task_id,
+        GetTaskDetailsQuery { num_attempts: None },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap()
+    .task
+    .entity_name
+    .clone()
+}
+
+/// A table registered under the id of a table dropped for good shows only its own tasks: the
+/// past and the still scheduled tasks of the dropped table are missing from the table's list,
+/// and their details answer "task not found" to every caller. A caller who may see every task
+/// of the warehouse keeps them in the warehouse's list.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_table_registered_under_a_dropped_tables_id_shows_only_its_own_tasks(pool: PgPool) {
+    let SoftDeletedTable {
+        ctx,
+        authz,
+        project_id,
+        warehouse_id,
+        table_id,
+        task_id: cancelled_task,
+    } = soft_deleted_table_with_task(pool).await;
+    let prefix = warehouse_id.to_string();
+    // Cancels the soft-deletion task, which stays in the task history.
+    undrop_tbl(&ctx, warehouse_id, table_id).await.unwrap();
+    let mut t =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    let scheduled_task = PostgresBackend::enqueue_task(
+        &IDLE_QUEUE_NAME,
+        TaskInput {
+            task_metadata: ScheduleTaskMetadata {
+                resource_demand: None,
+                project_id,
+                parent_task_id: None,
+                scheduled_for: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                entity: TaskEntity::EntityInWarehouse {
+                    warehouse_id,
+                    entity_id: WarehouseTaskEntityId::Table { table_id },
+                    entity_name: vec!["ns".to_string(), "tbl".to_string()],
+                },
+            },
+            payload: serde_json::json!({}),
+        },
+        t.transaction(),
+    )
+    .await
+    .unwrap()
+    .inserted()
+    .unwrap();
+    t.commit().await.unwrap();
+    let LoadTableResultOrNotModified::LoadTableResult(table) = CatalogServer::load_table(
+        TableParameters {
+            prefix: Some(Prefix(prefix.clone())),
+            table: TableIdent::new(NamespaceIdent::new("ns".to_string()), "tbl".to_string()),
+        },
+        LoadTableRequest::builder().build(),
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap() else {
+        panic!("Expected LoadTableResult, got NotModified");
+    };
+    // Dropped for good, keeping its files.
+    lakekeeper_integration_tests::drop_table(ctx.clone(), &prefix, "ns", "tbl", Some(false), true)
+        .await
+        .unwrap();
+    create_ns(ctx.clone(), prefix.clone(), "other".to_string()).await;
+    let registered = CatalogServer::register_table(
+        NamespaceParameters {
+            prefix: Some(Prefix(prefix.clone())),
+            namespace: NamespaceIdent::new("other".to_string()),
+        },
+        RegisterTableRequest::builder()
+            .name("later".to_string())
+            .metadata_location(table.metadata_location.unwrap())
+            .build(),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(TableId::from(registered.metadata.uuid()), table_id);
+    // Schedules the soft-deletion task of the registered table.
+    lakekeeper_integration_tests::drop_table(
+        ctx.clone(),
+        &prefix,
+        "other",
+        "later",
+        Some(false),
+        false,
+    )
+    .await
+    .unwrap();
+    let own_tasks = scheduled_tasks(&ctx, warehouse_id, &EXPIRATION_QUEUE_NAME).await;
+    assert_eq!(own_tasks.len(), 1);
+    let own_task = own_tasks[0];
+    let table_tasks = ListTasksRequest {
+        entities: Some(vec![WarehouseTaskEntityFilter::Table { table_id }]),
+        ..Default::default()
+    };
+
+    authz.block_action("warehouse:ListEverything");
+    authz.block_action("warehouse:GetAllTasks");
+    assert_eq!(
+        listed_tasks(&ctx, warehouse_id, table_tasks.clone()).await,
+        vec![own_task]
+    );
+    assert_eq!(
+        task_entity_name(&ctx, warehouse_id, own_task).await,
+        Some(vec!["other".to_string(), "later".to_string()])
+    );
+    for task_id in [scheduled_task, cancelled_task] {
+        let error = task_details(&ctx, warehouse_id, task_id)
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (error.code, error.r#type, error.message),
+            task_not_found(task_id)
+        );
+    }
+
+    authz.unblock_action("warehouse:ListEverything");
+    authz.unblock_action("warehouse:GetAllTasks");
+    assert_eq!(
+        listed_tasks(&ctx, warehouse_id, ListTasksRequest::default()).await,
+        vec![own_task, scheduled_task, cancelled_task]
+    );
+    assert_eq!(
+        listed_tasks(&ctx, warehouse_id, table_tasks).await,
+        vec![own_task]
+    );
+    for task_id in [scheduled_task, cancelled_task] {
+        let error = task_details(&ctx, warehouse_id, task_id)
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (error.code, error.r#type, error.message),
+            task_not_found(task_id)
+        );
+    }
 }
 
 /// Undropping several tabulars answers "not found" for the first tabular of the request that
