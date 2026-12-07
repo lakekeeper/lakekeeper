@@ -954,16 +954,30 @@ async fn fetch_range(
     Ok(bytes)
 }
 
+/// Why [`read_body`] failed.
+#[derive(Debug, thiserror::Error)]
+enum ReadBodyError {
+    #[error("Cannot reserve {len} bytes for the declared length")]
+    Reserve {
+        len: usize,
+        source: std::collections::TryReserveError,
+    },
+    #[error(transparent)]
+    Stream(#[from] aws_sdk_s3::primitives::ByteStreamError),
+}
+
 /// Reads `body` into one buffer, reserved up front for the `len` bytes expected. A length
-/// the allocator refuses is not reserved, and the buffer grows as the bytes arrive.
+/// the allocator refuses fails the read before any byte is read.
 async fn read_body(
     mut body: aws_sdk_s3::primitives::ByteStream,
     len: Option<i64>,
-) -> Result<Bytes, aws_sdk_s3::primitives::ByteStreamError> {
+) -> Result<Bytes, ReadBodyError> {
     let mut buffer = Vec::new();
     if let Some(len) = len.and_then(|len| usize::try_from(len).ok()) {
         // Fallible, so a bogus length cannot abort the process.
-        let _ = buffer.try_reserve_exact(len);
+        buffer
+            .try_reserve_exact(len)
+            .map_err(|source| ReadBodyError::Reserve { len, source })?;
     }
     while let Some(chunk) = body.try_next().await? {
         buffer.extend_from_slice(&chunk);
@@ -2693,6 +2707,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_short_part_fails_a_parallel_range_read() {
+        // Every part of the range read answers with the same 4 bytes.
+        let storage = storage_sending(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+                .to_string(),
+        )
+        .await;
+        let end = u64::try_from(MAX_BYTES_PER_REQUEST).unwrap() + 1;
+        let error = storage
+            .read_range("s3://bucket/key", 0..end)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            read_error_kind(&error),
+            Some(ErrorKind::Unexpected),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_body_without_a_declared_length_is_read_whole() {
         let storage = storage_sending(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
@@ -2719,6 +2753,16 @@ mod tests {
         let body = aws_sdk_s3::primitives::ByteStream::from_static(b"body");
         let bytes = read_body(body, None).await.unwrap();
         assert_eq!(bytes.try_into_mut().unwrap().capacity(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_length_too_large_to_reserve_fails_before_the_body_is_read() {
+        let body = aws_sdk_s3::primitives::ByteStream::from_static(b"body");
+        let error = read_body(body, Some(i64::MAX)).await.unwrap_err();
+        assert!(
+            matches!(error, ReadBodyError::Reserve { len, .. } if len == usize::try_from(i64::MAX).unwrap()),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
