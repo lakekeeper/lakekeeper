@@ -2613,6 +2613,65 @@ pub mod tests {
         );
     }
 
+    /// A recursive drop reads `view_version` only through indexes: when it clears the dropped
+    /// namespaces as view defaults, and when Postgres checks
+    /// `view_version_default_namespace_id_fkey` for each deleted namespace.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_dropping_namespaces_reads_view_versions_through_indexes(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let parent = NamespaceIdent::from_vec(vec!["parent".to_string()]).unwrap();
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &parent, None)
+            .await
+            .namespace_id();
+        let child =
+            NamespaceIdent::from_vec(vec!["parent".to_string(), "child".to_string()]).unwrap();
+        initialize_namespace(state.clone(), warehouse_id, &child, None).await;
+        let other = NamespaceIdent::from_vec(vec!["other".to_string()]).unwrap();
+        let other_id = initialize_namespace(state.clone(), warehouse_id, &other, None)
+            .await
+            .namespace_id();
+        let view_id =
+            create_view_with_default_namespace(&pool, warehouse_id, other_id, "v", &child).await;
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        // A read without a usable index then still scans the table sequentially.
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut **transaction.transaction())
+            .await
+            .unwrap();
+        let seq_scans = async |transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>| -> i64 {
+            sqlx::query_scalar(
+                "SELECT seq_scan FROM pg_stat_xact_user_tables WHERE relid = 'view_version'::regclass",
+            )
+            .fetch_one(&mut **transaction)
+            .await
+            .unwrap()
+        };
+        let before = seq_scans(transaction.transaction()).await;
+        drop_namespace(
+            warehouse_id,
+            parent_id,
+            NamespaceDropFlags {
+                force: false,
+                purge: false,
+                recursive: true,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seq_scans(transaction.transaction()).await, before);
+        transaction.commit().await.unwrap();
+
+        assert_eq!(
+            stored_default_namespace_ids(&pool, view_id).await,
+            vec![None; 2]
+        );
+    }
+
     /// The delete triggers of `tabular`'s two keys on `namespace` fire in name order, and each
     /// name ends in the trigger's OID. Re-creating the keys puts the non-cascading one first,
     /// the order in which a namespace delete left to the cascade fails.
