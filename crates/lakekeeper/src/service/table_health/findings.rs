@@ -1,6 +1,9 @@
 //! The rules that turn what a scan read into [`Finding`]s. No I/O.
 
 use iceberg::spec::{DataContentType, Snapshot, TableMetadata};
+use lakekeeper_maintenance_rules::rewrite_manifests::{
+    MIN_INPUT_MANIFESTS, has_work, manifest_target_count,
+};
 use lakekeeper_manifest::manifest_decode::ManifestEntryStats;
 use serde_json::json;
 
@@ -226,6 +229,42 @@ pub(super) fn manifest_length_mismatch(mut mismatches: Vec<LengthMismatch>) -> O
     })
 }
 
+/// [`FindingKind::ManifestFragmentation`] if a manifest rewrite at `target` bytes would pack the
+/// `small` manifests (path and bytes) into fewer. The evidence names their number and bytes, the
+/// fewest manifests they pack into, and the first [`MAX_EXAMPLES`] by path.
+pub(super) fn manifest_fragmentation(
+    mut small: Vec<(String, u64)>,
+    target: u64,
+) -> Option<Finding> {
+    let bytes = small
+        .iter()
+        .fold(0_u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+    let total_len = i64::try_from(bytes).unwrap_or(i64::MAX);
+    if !has_work(small.len(), total_len, target, MIN_INPUT_MANIFESTS) {
+        return None;
+    }
+    small.sort_unstable();
+    let examples: Vec<_> = small
+        .iter()
+        .take(MAX_EXAMPLES)
+        .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
+        .collect();
+    Some(Finding {
+        kind: FindingKind::ManifestFragmentation,
+        severity: Severity::Info,
+        evidence: json!({
+            "count": small.len(),
+            "bytes": bytes,
+            "manifests-after-rewrite": manifest_target_count(total_len, target),
+            "examples": examples,
+        }),
+        thresholds: json!({
+            "target-manifest-size-bytes": target,
+            "min-manifests": MIN_INPUT_MANIFESTS,
+        }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +322,40 @@ mod tests {
                 thresholds: json!({}),
             }
         );
+    }
+
+    #[test]
+    fn small_manifests_that_pack_into_fewer_are_a_finding_with_the_first_five_by_path() {
+        let small = (0..7).rev().map(|i| (format!("m{i}"), 1000)).collect();
+
+        let finding = manifest_fragmentation(small, 8000).unwrap();
+
+        assert_eq!(
+            finding,
+            Finding {
+                kind: FindingKind::ManifestFragmentation,
+                severity: Severity::Info,
+                evidence: json!({
+                    "count": 7,
+                    "bytes": 7000,
+                    "manifests-after-rewrite": 1,
+                    "examples": (0..5)
+                        .map(|i| json!({"path": format!("m{i}"), "bytes": 1000}))
+                        .collect::<Vec<_>>(),
+                }),
+                thresholds: json!({
+                    "target-manifest-size-bytes": 8000,
+                    "min-manifests": 5,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn too_few_small_manifests_are_no_finding() {
+        let small = (0..4).map(|i| (format!("m{i}"), 1000)).collect();
+
+        assert_eq!(manifest_fragmentation(small, 8000), None);
     }
 
     #[test]

@@ -46,6 +46,9 @@ pub enum FindingKind {
     ManifestLengthMismatch,
     /// A total in the current snapshot's summary is missing or differs from the manifests.
     InconsistentSnapshotSummary,
+    /// Enough small data manifests of the current partition spec that a manifest rewrite would
+    /// pack them into fewer.
+    ManifestFragmentation,
 }
 
 /// Severity of a [`Finding`].

@@ -1,13 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use futures::{StreamExt, TryStreamExt};
-use iceberg::spec::{DataContentType, TableMetadata, TableProperties};
+use iceberg::spec::{DataContentType, SnapshotRef, TableMetadata, TableProperties};
 use lakekeeper_io::{ErrorKind, LakekeeperStorage, Location};
+use lakekeeper_maintenance_rules::rewrite_manifests::{
+    DEFAULT_TARGET_MANIFEST_SIZE_BYTES, is_rewritable, is_small, table_target_size_bytes,
+};
 use lakekeeper_manifest::{
     error::{CancelledError, InternalError, ReadError, RetryableErrorKind},
-    manifest_decode::{ManifestEntryStats, visit_manifest_stats},
+    manifest_decode::{
+        ManifestEntryStats, ManifestListEntryFull, visit_manifest_list_full, visit_manifest_stats,
+    },
     manifest_reader::{
-        LakekeeperIoProvider, ManifestReader, ManifestReaderError, manifest_refs_of_list,
+        LakekeeperIoProvider, ManifestReader, ManifestReaderError, ManifestRef,
         with_storage_retries,
     },
     progress_tracker::ProgressTracker,
@@ -16,7 +21,8 @@ use lakekeeper_manifest::{
 use super::{
     MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
     findings::{
-        LengthMismatch, ScannedTotals, inconsistent_snapshot_summary, manifest_length_mismatch,
+        LengthMismatch, ScannedTotals, inconsistent_snapshot_summary, manifest_fragmentation,
+        manifest_length_mismatch,
     },
 };
 
@@ -119,7 +125,7 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         .visit_manifest_lists(
             vec![snapshot.clone()],
             tracker.clone(),
-            manifest_refs_of_list,
+            manifest_list_entries,
         )
         .try_collect()
         .await?;
@@ -130,12 +136,16 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         ))
         .into());
     };
-    let manifests = list.value;
+    let (manifests, mut rewritable) =
+        manifest_refs(list.value, metadata.default_partition_spec_id());
     let manifests_read = u64::try_from(manifests.len()).unwrap_or(u64::MAX);
+    let target_manifest_bytes = table_target_size_bytes(metadata.properties())
+        .unwrap_or(DEFAULT_TARGET_MANIFEST_SIZE_BYTES);
 
     let mut totals = ManifestTotals::default();
     let mut manifest_bytes = 0_u64;
     let mut length_mismatches = Vec::new();
+    let mut small_manifests = Vec::new();
     let mut reads =
         std::pin::pin!(
             reader.visit_manifests(manifests, tracker.clone(), |bytes, manifest| {
@@ -155,6 +165,11 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
             manifest.length,
             read.actual_length,
         ));
+        if rewritable.remove(&manifest.path)
+            && is_small(to_i64(read.actual_length), target_manifest_bytes)
+        {
+            small_manifests.push((manifest.path, read.actual_length));
+        }
         totals.merge(read.value);
     }
 
@@ -164,18 +179,10 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         ));
     }
 
-    let statistics_bytes = metadata
-        .statistics_for_snapshot(snapshot_id)
-        .map_or(0, |file| file.file_size_in_bytes)
-        .saturating_add(
-            metadata
-                .partition_statistics_for_snapshot(snapshot_id)
-                .map_or(0, |file| file.file_size_in_bytes),
-        );
     let live_metadata_bytes = metadata_file_bytes
         .saturating_add(to_i64(list.actual_length))
         .saturating_add(to_i64(manifest_bytes))
-        .saturating_add(statistics_bytes);
+        .saturating_add(statistics_bytes(metadata, snapshot_id));
 
     Ok(MeasureOutcome::Measured(Measurement {
         sizes: Sizes {
@@ -186,10 +193,64 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         findings: manifest_length_mismatch(length_mismatches)
             .into_iter()
             .chain(inconsistent_snapshot_summary(metadata, totals.summary))
+            .chain(manifest_fragmentation(
+                small_manifests,
+                target_manifest_bytes,
+            ))
             .collect(),
         snapshot_id: Some(snapshot_id),
         manifests_read,
     }))
+}
+
+/// Sizes of the statistics and partition statistics files of a snapshot.
+fn statistics_bytes(metadata: &TableMetadata, snapshot_id: i64) -> i64 {
+    metadata
+        .statistics_for_snapshot(snapshot_id)
+        .map_or(0, |file| file.file_size_in_bytes)
+        .saturating_add(
+            metadata
+                .partition_statistics_for_snapshot(snapshot_id)
+                .map_or(0, |file| file.file_size_in_bytes),
+        )
+}
+
+/// Every entry of a manifest list. A parse function for [`ManifestReader::visit_manifest_lists`].
+fn manifest_list_entries(
+    bytes: &[u8],
+    snapshot: &SnapshotRef,
+) -> Result<Vec<ManifestListEntryFull>, ReadError> {
+    let mut entries = Vec::new();
+    visit_manifest_list_full(bytes, snapshot.manifest_list(), |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
+    Ok(entries)
+}
+
+/// The manifests to read, and the paths of those a manifest rewrite considers.
+fn manifest_refs(
+    entries: Vec<ManifestListEntryFull>,
+    default_spec_id: i32,
+) -> (Vec<ManifestRef>, HashSet<String>) {
+    let mut rewritable = HashSet::new();
+    let manifests = entries
+        .into_iter()
+        .map(|entry| {
+            let has_live_files = entry.added_files_count.is_none_or(|count| count > 0)
+                || entry.existing_files_count.is_none_or(|count| count > 0);
+            if entry.partition_spec_id.is_some_and(|spec_id| {
+                is_rewritable(entry.content, spec_id, has_live_files, default_spec_id)
+            }) {
+                rewritable.insert(entry.manifest_path.clone());
+            }
+            ManifestRef {
+                path: entry.manifest_path,
+                length: entry.manifest_length,
+            }
+        })
+        .collect();
+    (manifests, rewritable)
 }
 
 /// Size of the file at `location` from its storage metadata, without reading it. `None` if the
@@ -752,6 +813,91 @@ mod tests {
                 manifests_read: 1,
             })
         );
+    }
+
+    /// Five data manifests of the current spec with one data file of 1000 bytes each are small at
+    /// the default target, and none is small at a 1000-byte table target.
+    #[tokio::test]
+    async fn small_data_manifests_are_a_fragmentation_finding() {
+        let file_io = FileIO::new_with_memory();
+        let storage = storage().await;
+        let mut manifests = Vec::new();
+        for i in 0..5 {
+            let path = format!("memory://t/metadata/data-m{i}.avro");
+            let mut writer = ManifestWriterBuilder::new(
+                file_io.new_output(&path).unwrap(),
+                Some(SNAPSHOT_ID),
+                Arc::new(schema()),
+                spec(),
+            )
+            .build_v2_data();
+            writer
+                .add_file(
+                    file(
+                        DataContentType::Data,
+                        &format!("memory://t/data/{i}.parquet"),
+                        1000,
+                    )
+                    .build()
+                    .unwrap(),
+                    1,
+                )
+                .unwrap();
+            manifests.push(writer.write_manifest_file().await.unwrap());
+        }
+        manifest_list(&file_io, manifests.clone()).await;
+        copy(&file_io, &storage, LIST_PATH).await;
+        let mut examples = Vec::new();
+        for manifest in &manifests {
+            let bytes = copy(&file_io, &storage, &manifest.manifest_path)
+                .await
+                .len();
+            examples.push(serde_json::json!({"path": manifest.manifest_path, "bytes": bytes}));
+        }
+        let bytes: u64 = examples.iter().map(|e| e["bytes"].as_u64().unwrap()).sum();
+        let summary = Some(summary([5, 0, 50, 5000, 0, 0]));
+        let target_property = HashMap::from([(
+            TableProperties::PROPERTY_COMMIT_MANIFEST_TARGET_SIZE_BYTES.to_string(),
+            "1000".to_string(),
+        )]);
+
+        let default_target = measured(
+            &metadata_with_summary(HashMap::new(), summary.clone()),
+            storage.clone(),
+            &ProgressTracker::new(),
+        )
+        .await
+        .unwrap();
+        let table_target = measured(
+            &metadata_with_summary(target_property, summary),
+            storage,
+            &ProgressTracker::new(),
+        )
+        .await
+        .unwrap();
+
+        let findings = |outcome| match outcome {
+            MeasureOutcome::Measured(measurement) => measurement.findings,
+            MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
+        };
+        assert_eq!(
+            findings(default_target),
+            vec![Finding {
+                kind: FindingKind::ManifestFragmentation,
+                severity: Severity::Info,
+                evidence: serde_json::json!({
+                    "count": 5,
+                    "bytes": bytes,
+                    "manifests-after-rewrite": 1,
+                    "examples": examples,
+                }),
+                thresholds: serde_json::json!({
+                    "target-manifest-size-bytes": 8 * 1024 * 1024,
+                    "min-manifests": 5,
+                }),
+            }]
+        );
+        assert_eq!(findings(table_target), Vec::new());
     }
 
     #[tokio::test]
