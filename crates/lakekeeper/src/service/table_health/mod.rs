@@ -44,6 +44,8 @@ pub enum FindingKind {
     /// The `manifest_length` in the manifest list differs from the bytes of the manifest, or is
     /// missing.
     ManifestLengthMismatch,
+    /// A total in the current snapshot's summary is missing or differs from the manifests.
+    InconsistentSnapshotSummary,
 }
 
 /// Severity of a [`Finding`].

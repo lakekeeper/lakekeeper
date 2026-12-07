@@ -15,7 +15,9 @@ use lakekeeper_manifest::{
 
 use super::{
     MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
-    findings::{LengthMismatch, manifest_length_mismatch},
+    findings::{
+        LengthMismatch, ScannedTotals, inconsistent_snapshot_summary, manifest_length_mismatch,
+    },
 };
 
 /// Error that ends a measurement without an outcome.
@@ -183,6 +185,7 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         },
         findings: manifest_length_mismatch(length_mismatches)
             .into_iter()
+            .chain(inconsistent_snapshot_summary(metadata, totals.summary))
             .collect(),
         snapshot_id: Some(snapshot_id),
         manifests_read,
@@ -229,6 +232,8 @@ struct ManifestTotals {
     deletion_vector_files: HashMap<String, i64>,
     /// The first alive entry without a valid file size.
     missing_file_size: Option<String>,
+    /// The snapshot summary's totals as the alive entries give them.
+    summary: ScannedTotals,
 }
 
 impl ManifestTotals {
@@ -241,6 +246,7 @@ impl ManifestTotals {
                 .get_or_insert_with(|| entry.file_path.to_string());
             return;
         };
+        self.summary.add(entry, size);
         match entry.content {
             DataContentType::Data => self.data_bytes = self.data_bytes.saturating_add(size),
             DataContentType::PositionDeletes if entry.content_offset.is_some() => {
@@ -263,6 +269,7 @@ impl ManifestTotals {
         if self.missing_file_size.is_none() {
             self.missing_file_size = other.missing_file_size;
         }
+        self.summary.merge(other.summary);
     }
 
     fn delete_bytes(&self) -> i64 {
@@ -453,6 +460,36 @@ mod tests {
     }
 
     fn metadata(properties: HashMap<String, String>, with_snapshot: bool) -> TableMetadata {
+        metadata_with_summary(properties, with_snapshot.then(HashMap::new))
+    }
+
+    /// The summary of a first snapshot that records these totals of data files, delete files,
+    /// records, file sizes, position deletes and equality deletes.
+    fn summary(totals: [i64; 6]) -> HashMap<String, String> {
+        [
+            "data-files",
+            "delete-files",
+            "records",
+            "files-size",
+            "position-deletes",
+            "equality-deletes",
+        ]
+        .into_iter()
+        .zip(totals)
+        .flat_map(|(key, total)| {
+            [
+                (format!("total-{key}"), total.to_string()),
+                (format!("added-{key}"), total.to_string()),
+            ]
+        })
+        .collect()
+    }
+
+    /// Metadata with a current snapshot with `summary`, or without a snapshot.
+    fn metadata_with_summary(
+        properties: HashMap<String, String>,
+        summary: Option<HashMap<String, String>>,
+    ) -> TableMetadata {
         let builder = TableMetadataBuilder::new(
             schema(),
             spec(),
@@ -462,9 +499,9 @@ mod tests {
             properties,
         )
         .unwrap();
-        if !with_snapshot {
+        let Some(summary) = summary else {
             return builder.build().unwrap().metadata;
-        }
+        };
         let snapshot = Snapshot::builder()
             .with_snapshot_id(SNAPSHOT_ID)
             .with_sequence_number(1)
@@ -473,7 +510,7 @@ mod tests {
             .with_manifest_list(LIST_PATH.to_string())
             .with_summary(Summary {
                 operation: Operation::Append,
-                additional_properties: HashMap::new(),
+                additional_properties: summary,
             })
             .build();
         builder
@@ -537,8 +574,9 @@ mod tests {
             + copy(&file_io, &storage, DELETE_MANIFEST_PATH).await.len();
         let list_bytes = copy(&file_io, &storage, LIST_PATH).await.len();
 
+        // The deletion vectors count at their 40 bytes of content in `total-files-size`.
         let outcome = measured(
-            &metadata(HashMap::new(), true),
+            &metadata_with_summary(HashMap::new(), Some(summary([2, 5, 20, 3420, 40, 10]))),
             storage,
             &ProgressTracker::new(),
         )
@@ -680,7 +718,7 @@ mod tests {
         let list_bytes = copy(&file_io, &storage, LIST_PATH).await.len();
 
         let outcome = measured(
-            &metadata(HashMap::new(), true),
+            &metadata_with_summary(HashMap::new(), Some(summary([2, 0, 20, 3000, 0, 0]))),
             storage,
             &ProgressTracker::new(),
         )
