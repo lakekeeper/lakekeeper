@@ -72,7 +72,10 @@ use lakekeeper::{
         cache_invalidation::{BoxedCacheChangeLog, ChangeSet},
         idempotency::{IdempotencyCheck, IdempotencyInfo, IdempotencyKey},
         storage::StorageProfile,
-        table_health::{TableHealthWrite, TableHealthWriteOutcome},
+        table_health::{
+            EarlierMeasurement, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
+            WaitingMeasurement,
+        },
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, MaterializedTick, PickTaskRequest,
@@ -453,6 +456,42 @@ impl CatalogStore for super::PostgresBackend {
         state: CatalogState,
     ) -> Result<lakekeeper::api::management::v1::health::WarehouseHealthTotalsResponse> {
         crate::table_health::get_warehouse_health_totals(warehouse_id, &state.read_pool()).await
+    }
+
+    async fn health_not_before_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_ids: &[TableId],
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<HealthCommitState> {
+        crate::table_health::health_not_before(warehouse_id, table_ids, transaction).await
+    }
+
+    async fn delete_table_health_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_ids: &[TableId],
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<()> {
+        crate::table_health::delete_table_health(warehouse_id, table_ids, transaction).await
+    }
+
+    async fn list_waiting_health_measurements_impl<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<Vec<WaitingMeasurement>> {
+        crate::table_health::list_waiting_health_measurements(warehouse_id, transaction).await
+    }
+
+    async fn move_health_measurements_earlier_impl<'a>(
+        warehouse_id: WarehouseId,
+        measurements: &[EarlierMeasurement],
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<()> {
+        crate::table_health::move_health_measurements_earlier(
+            warehouse_id,
+            measurements,
+            transaction,
+        )
+        .await
     }
 
     // ---------------- Role Management API ----------------

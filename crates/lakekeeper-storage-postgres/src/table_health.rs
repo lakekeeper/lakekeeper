@@ -14,8 +14,10 @@ use lakekeeper::{
     service::{
         InvalidPaginationToken, TableId,
         table_health::{
-            self, MeasureOutcome, NextRun, Severity, TableHealthWrite, TableHealthWriteOutcome,
+            self, EarlierMeasurement, HealthCommitState, HealthSwitch, MeasureOutcome, NextRun,
+            Severity, TableHealthWrite, TableHealthWriteOutcome, WaitingMeasurement,
         },
+        tasks::table_health_queue,
     },
 };
 use serde::Deserialize;
@@ -72,6 +74,30 @@ pub(crate) async fn write_table_health(
     else {
         return Ok(TableHealthWriteOutcome::TableGone);
     };
+    let switch = sqlx::query!(
+        r#"
+        SELECT coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
+                         FROM task_config
+                         WHERE warehouse_id = $1 AND queue_name = $3), false) AS "warehouse_enabled!",
+               (SELECT value FROM table_properties
+                WHERE warehouse_id = $1 AND table_id = $2 AND key = $4) AS "property?"
+        "#,
+        *write.warehouse_id,
+        *write.table_id,
+        table_health_queue::QUEUE_NAME.as_str(),
+        table_health::PROPERTY_HEALTH_ENABLED,
+    )
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error reading the table health switches".to_string()))?;
+    match table_health::health_switch(switch.warehouse_enabled, switch.property.as_deref()) {
+        HealthSwitch::On => {}
+        HealthSwitch::OffForTable => {
+            delete_table_health(write.warehouse_id, &[write.table_id], transaction).await?;
+            return Ok(TableHealthWriteOutcome::Skipped);
+        }
+        HealthSwitch::OffForWarehouse => return Ok(TableHealthWriteOutcome::Skipped),
+    }
     // Rounded to what Postgres stores, so the returned time equals the stored one.
     let measured_at = Utc::now().trunc_subsecs(6);
     let next_run = NextRun {
@@ -139,6 +165,126 @@ pub(crate) async fn write_table_health(
     } else {
         TableHealthWriteOutcome::NewerExists(next_run)
     })
+}
+
+/// The warehouse switch and the `next_not_before` of the given tables, in one statement.
+pub(crate) async fn health_not_before(
+    warehouse_id: WarehouseId,
+    table_ids: &[TableId],
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<HealthCommitState> {
+    let table_ids = table_ids.iter().map(|id| **id).collect::<Vec<_>>();
+    let rows = sqlx::query!(
+        r#"
+        SELECT s.enabled AS "warehouse_enabled!",
+               h.table_id AS "table_id?",
+               h.next_not_before AS "next_not_before?"
+        FROM (SELECT coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
+                               FROM task_config
+                               WHERE warehouse_id = $1 AND queue_name = $3), false) AS enabled) s
+        LEFT JOIN health_iceberg_table h
+               ON h.warehouse_id = $1 AND h.table_id = ANY($2::uuid[])
+        "#,
+        *warehouse_id,
+        &table_ids,
+        table_health_queue::QUEUE_NAME.as_str(),
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error reading table health before a commit".to_string()))?;
+
+    Ok(HealthCommitState {
+        warehouse_enabled: rows.first().is_some_and(|row| row.warehouse_enabled),
+        next_not_before: rows
+            .into_iter()
+            .filter_map(|row| Some((TableId::from(row.table_id?), row.next_not_before?)))
+            .collect(),
+    })
+}
+
+pub(crate) async fn delete_table_health(
+    warehouse_id: WarehouseId,
+    table_ids: &[TableId],
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<()> {
+    let table_ids = table_ids.iter().map(|id| **id).collect::<Vec<_>>();
+    sqlx::query!(
+        "DELETE FROM health_iceberg_table WHERE warehouse_id = $1 AND table_id = ANY($2::uuid[])",
+        *warehouse_id,
+        &table_ids,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error deleting table health".to_string()))?;
+    Ok(())
+}
+
+pub(crate) async fn list_waiting_health_measurements(
+    warehouse_id: WarehouseId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<WaitingMeasurement>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT t.task_id AS "task_id!", p.value AS "health_property?"
+        FROM task t
+        LEFT JOIN table_properties p
+               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.entity_id AND p.key = $3
+        WHERE t.warehouse_id = $1
+          AND t.queue_name = $2
+          AND t.entity_type = 'table'
+          AND t.status = 'scheduled'
+        "#,
+        *warehouse_id,
+        table_health_queue::QUEUE_NAME.as_str(),
+        table_health::PROPERTY_HEALTH_ENABLED,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error listing waiting table health tasks".to_string()))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| WaitingMeasurement {
+            task_id: row.task_id.into(),
+            health_property: row.health_property,
+        })
+        .collect())
+}
+
+/// A task that was never picked has attempt 0; a waiting retry has a higher one.
+pub(crate) async fn move_health_measurements_earlier(
+    warehouse_id: WarehouseId,
+    measurements: &[EarlierMeasurement],
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<()> {
+    if measurements.is_empty() {
+        return Ok(());
+    }
+    let table_ids = measurements.iter().map(|m| *m.table_id).collect::<Vec<_>>();
+    let dues = measurements.iter().map(|m| m.due).collect::<Vec<_>>();
+    let retries = measurements.iter().map(|m| m.retry).collect::<Vec<_>>();
+    sqlx::query!(
+        r#"
+        UPDATE task t SET scheduled_for = m.due
+        FROM unnest($2::uuid[], $3::timestamptz[], $4::bool[]) AS m(table_id, due, retry)
+        WHERE t.warehouse_id = $1
+          AND t.queue_name = $5
+          AND t.entity_type = 'table'
+          AND t.entity_id = m.table_id
+          AND t.status = 'scheduled'
+          AND t.scheduled_for > m.due
+          AND (t.attempt = 0 OR m.retry)
+        "#,
+        *warehouse_id,
+        &table_ids,
+        &dues,
+        &retries,
+        table_health_queue::QUEUE_NAME.as_str(),
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error moving table health measurements".to_string()))?;
+    Ok(())
 }
 
 /// Position in the ranking: the last row's sort keys.
@@ -294,7 +440,7 @@ pub(crate) async fn list_table_health(
 }
 
 /// The `result` column as the detail route reads it. Keys a newer version adds are ignored.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct StoredResult {
     not_measurable: Option<NotMeasurableReason>,
@@ -401,10 +547,14 @@ pub(crate) async fn get_warehouse_health_totals(
                       FROM t
                       WHERE measurement_version IS NOT NULL
                       GROUP BY measurement_version) v
-               ) AS "measurement_versions!: Json<Vec<MeasurementVersionCount>>"
+               ) AS "measurement_versions!: Json<Vec<MeasurementVersionCount>>",
+               coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
+                         FROM task_config
+                         WHERE warehouse_id = $1 AND queue_name = $2), false) AS "enabled!"
         FROM t
         "#,
         *warehouse_id,
+        table_health_queue::QUEUE_NAME.as_str(),
     )
     .fetch_one(connection)
     .await
@@ -425,6 +575,7 @@ pub(crate) async fn get_warehouse_health_totals(
             live_metadata_bytes: row.soft_deleted_live_metadata_bytes,
         },
         measurement_versions: row.measurement_versions.0,
+        enabled: row.enabled,
     })
 }
 
@@ -455,7 +606,7 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use super::{get_table_health, list_table_health, write_table_health};
+    use super::{StoredResult, get_table_health, list_table_health, write_table_health};
     use crate::{
         CatalogState,
         tabular::{
@@ -544,6 +695,7 @@ mod tests {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
         let table = initialize_table(warehouse_id, state.clone(), false, None, None, None).await;
+        set_warehouse_switch(pool, warehouse_id, true).await;
         // The location the writes in these tests measured.
         sqlx::query("UPDATE tabular SET metadata_location = $1 WHERE tabular_id = $2")
             .bind(MEASURED_LOCATION)
@@ -552,6 +704,61 @@ mod tests {
             .await
             .unwrap();
         (state, warehouse_id, table)
+    }
+
+    /// Store the warehouse's `table_health` queue config with the switch `enabled`.
+    async fn set_warehouse_switch(pool: &sqlx::PgPool, warehouse_id: WarehouseId, enabled: bool) {
+        sqlx::query(
+            "INSERT INTO task_config (queue_name, project_id, warehouse_id, config) \
+             SELECT 'table_health', project_id, warehouse_id, \
+                    jsonb_build_object('enable-table-health', $2) \
+             FROM warehouse WHERE warehouse_id = $1 \
+             ON CONFLICT (queue_name, project_id, warehouse_id) DO UPDATE SET config = excluded.config",
+        )
+        .bind(*warehouse_id)
+        .bind(enabled)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Health off for the table: the warehouse switch keeps the stored row, the table property
+    /// false deletes it. The property true wins over the warehouse switch.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_table_where_health_is_off_stores_nothing(pool: sqlx::PgPool) {
+        let (_, warehouse_id, table) = setup(&pool).await;
+        let health = health_write(warehouse_id, table.table_id, 1, measured_with_finding());
+        written(write(&pool, &health).await);
+        let stored_before = stored(&pool, table.table_id).await;
+
+        set_warehouse_switch(&pool, warehouse_id, false).await;
+        assert_eq!(
+            write(&pool, &health).await,
+            TableHealthWriteOutcome::Skipped
+        );
+        assert_eq!(stored(&pool, table.table_id).await, stored_before);
+
+        let set_property = |value: &'static str| {
+            sqlx::query(
+                "INSERT INTO table_properties (warehouse_id, table_id, key, value) \
+                 VALUES ($1, $2, 'lakekeeper.health.enabled', $3) \
+                 ON CONFLICT (warehouse_id, table_id, key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(*warehouse_id)
+            .bind(*table.table_id)
+            .bind(value)
+            .execute(&pool)
+        };
+        set_property("on").await.unwrap();
+        written(write(&pool, &health).await);
+
+        set_warehouse_switch(&pool, warehouse_id, true).await;
+        set_property("false").await.unwrap();
+        assert_eq!(
+            write(&pool, &health).await,
+            TableHealthWriteOutcome::Skipped
+        );
+        assert_eq!(row_count(&pool, *table.table_id).await, 0);
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -1243,6 +1450,69 @@ mod tests {
                 Some(FindingSeverity::Critical),
                 None
             )
+        );
+    }
+
+    /// Rows outlive the code that wrote them: every past layout of `result` is still read. Add a
+    /// sample for each new layout.
+    #[test]
+    fn past_result_layouts_are_read() {
+        // Measurement version 1.
+        let measured = json!({
+            "not-measurable": null,
+            "findings": [{
+                "kind": "manifest-length-mismatch",
+                "severity": "warning",
+                "evidence": {
+                    "count": 1,
+                    "examples": [{ "path": "s3://b/m.avro", "recorded": 7000, "actual": 7012 }],
+                },
+                "thresholds": {},
+            }],
+            "metadata-location": "s3://b/00001.metadata.json",
+            "snapshot-id": 123,
+            "scan-duration-ms": 4100,
+            "manifests-read": 12,
+        });
+        let not_measurable = json!({
+            "not-measurable": { "reason": "missing-file-size", "path": "s3://b/f.parquet" },
+            "findings": [],
+            "metadata-location": "s3://b/00002.metadata.json",
+            "snapshot-id": null,
+            "scan-duration-ms": 20,
+            "manifests-read": null,
+        });
+        assert_eq!(
+            serde_json::from_value::<StoredResult>(measured).unwrap(),
+            StoredResult {
+                not_measurable: None,
+                findings: vec![TableHealthFinding {
+                    kind: "manifest-length-mismatch".to_string(),
+                    severity: FindingSeverity::Warning,
+                    evidence: json!({
+                        "count": 1,
+                        "examples": [{ "path": "s3://b/m.avro", "recorded": 7000, "actual": 7012 }],
+                    }),
+                    thresholds: json!({}),
+                }],
+                metadata_location: Some("s3://b/00001.metadata.json".to_string()),
+                snapshot_id: Some(123),
+                scan_duration_ms: Some(4100),
+                manifests_read: Some(12),
+            }
+        );
+        assert_eq!(
+            serde_json::from_value::<StoredResult>(not_measurable).unwrap(),
+            StoredResult {
+                not_measurable: Some(ApiReason::MissingFileSize {
+                    path: "s3://b/f.parquet".to_string(),
+                }),
+                findings: vec![],
+                metadata_location: Some("s3://b/00002.metadata.json".to_string()),
+                snapshot_id: None,
+                scan_duration_ms: Some(20),
+                manifests_read: None,
+            }
         );
     }
 }

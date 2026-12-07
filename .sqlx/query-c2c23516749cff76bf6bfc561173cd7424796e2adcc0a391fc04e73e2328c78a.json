@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM health_iceberg_table WHERE warehouse_id = $1 AND table_id = ANY($2::uuid[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c2c23516749cff76bf6bfc561173cd7424796e2adcc0a391fc04e73e2328c78a"
+}

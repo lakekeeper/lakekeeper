@@ -324,6 +324,9 @@ pub struct WarehouseHealthTotalsResponse {
     pub soft_deleted: SoftDeletedHealthTotals,
     /// Measurement versions in use, with the number of tables measured by each
     pub measurement_versions: Vec<MeasurementVersionCount>,
+    /// The warehouse switch `enable-table-health` of the `table_health` queue config. A table
+    /// with the property `lakekeeper.health.enabled=true` is measured even if it is off.
+    pub enabled: bool,
 }
 
 impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore> TableHealthService<C, A, S>

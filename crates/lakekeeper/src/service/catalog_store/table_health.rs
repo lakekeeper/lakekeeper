@@ -9,7 +9,10 @@ use crate::{
     },
     service::{
         CatalogStore, TableId, Transaction,
-        table_health::{TableHealthWrite, TableHealthWriteOutcome},
+        table_health::{
+            EarlierMeasurement, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
+            WaitingMeasurement,
+        },
     },
 };
 
@@ -26,9 +29,10 @@ where
     ///
     /// Replaces the table's stored result unless that comes from a newer measurement version
     /// ([`TableHealthWriteOutcome::NewerExists`]), the table is gone or staged
-    /// ([`TableHealthWriteOutcome::TableGone`]), or a file was missing and the table's metadata
-    /// location changed during the run ([`TableHealthWriteOutcome::Raced`]). Soft-deleted tables
-    /// are stored.
+    /// ([`TableHealthWriteOutcome::TableGone`]), health is off for the table
+    /// ([`TableHealthWriteOutcome::Skipped`]; its property turned off deletes the stored result),
+    /// or a file was missing and the table's metadata location changed during the run
+    /// ([`TableHealthWriteOutcome::Raced`]). Soft-deleted tables are stored.
     async fn write_table_health(
         write: &TableHealthWrite,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
@@ -70,6 +74,42 @@ where
         state: Self::State,
     ) -> super::Result<WarehouseHealthTotalsResponse> {
         Self::get_warehouse_health_totals_impl(warehouse_id, state).await
+    }
+
+    /// The warehouse switch and the `next_not_before` of the given tables, in one read.
+    async fn health_not_before(
+        warehouse_id: WarehouseId,
+        table_ids: &[TableId],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<HealthCommitState> {
+        Self::health_not_before_impl(warehouse_id, table_ids, transaction).await
+    }
+
+    /// Delete the stored health of the given tables.
+    async fn delete_table_health(
+        warehouse_id: WarehouseId,
+        table_ids: &[TableId],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<()> {
+        Self::delete_table_health_impl(warehouse_id, table_ids, transaction).await
+    }
+
+    /// The waiting `table_health` measurements of the warehouse's tables, retries included.
+    async fn list_waiting_health_measurements(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<Vec<WaitingMeasurement>> {
+        Self::list_waiting_health_measurements_impl(warehouse_id, transaction).await
+    }
+
+    /// Move each table's waiting `table_health` measurement to its `due` time if it waits
+    /// longer. A waiting retry of a failed run moves only if `retry` is set.
+    async fn move_health_measurements_earlier(
+        warehouse_id: WarehouseId,
+        measurements: &[EarlierMeasurement],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<()> {
+        Self::move_health_measurements_earlier_impl(warehouse_id, measurements, transaction).await
     }
 }
 

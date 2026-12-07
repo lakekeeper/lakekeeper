@@ -2057,8 +2057,9 @@ async fn write_commits<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
         .await?;
         table_health_queue::schedule_after_commit::<C>(
             &warehouse.project_id,
-            commits.iter().map(|commit| &*commit.table_info),
-            transaction.transaction(),
+            warehouse_id,
+            &commits,
+            &mut transaction,
         )
         .await?;
 

@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use iceberg::spec::TableMetadata;
+use iceberg::{
+    TableUpdate,
+    spec::{Operation, TableMetadata},
+};
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use lakekeeper_io::{Location, StorageBackend};
 use lakekeeper_manifest::{
@@ -21,21 +24,26 @@ use tracing::Instrument;
 use utoipa::{PartialSchema, ToSchema};
 
 use super::{
-    FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope, RetryDecision,
-    ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData, TaskEntity,
-    TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration, UserScheduling,
-    WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
+    CancelTasksFilter, FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope,
+    RetryDecision, ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData,
+    TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration,
+    UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
 };
 use crate::{
-    CONFIG, CancellationToken,
-    api::{Result, iceberg::v1::tables::LoadTableFilters},
-    server::maybe_get_secret,
+    CONFIG, CancellationToken, WarehouseId,
+    api::{
+        Result,
+        iceberg::v1::tables::LoadTableFilters,
+        management::v1::task_queue::{QueueConfig, SetTaskQueueConfigRequest},
+    },
+    server::{maybe_get_secret, tables::CommitContext},
     service::{
-        ArcProjectId, CatalogStore, CatalogTableHealthOps, CatalogTableOps, CatalogWarehouseOps,
-        NamedEntity, SecretStore, TableInfo, Transaction, WarehouseStatus,
+        ArcProjectId, CatalogStore, CatalogTableHealthOps, CatalogTableOps, CatalogTaskOps,
+        CatalogWarehouseOps, NamedEntity, SecretStore, TableInfo, Transaction, WarehouseStatus,
         table_health::{
-            MEASUREMENT_VERSION, MeasureError, MeasureOutcome, NotMeasurableReason,
-            TableHealthWrite, TableHealthWriteOutcome, measure,
+            EarlierMeasurement, HealthSwitch, MEASUREMENT_VERSION, MeasureError, MeasureOutcome,
+            NotMeasurableReason, PROPERTY_HEALTH_ENABLED, TableHealthWrite,
+            TableHealthWriteOutcome, health_switch, measure,
         },
     },
 };
@@ -56,9 +64,15 @@ pub(crate) static API_CONFIG: LazyLock<super::QueueApiConfig> =
         user_configuration: super::UserConfiguration::Enabled,
     });
 
-/// How long after a commit the table's measurement is due. All commits within it lead to one
-/// measurement.
-const COMMIT_DELAY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+/// Shortest time between two runs of a table. All commits within it lead to one measurement.
+const MIN_INTERVAL: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+/// Longest time between two runs of a table, and the time after a run that hit its time limit.
+const MAX_INTERVAL: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+/// The time between two runs is this many times the scan time, within [`MIN_INTERVAL`] and
+/// [`MAX_INTERVAL`], so a table costs at most about 0.3% of a worker.
+const INTERVAL_PER_SCAN_TIME: u32 = 360;
+/// Longest wait for a measurement after a commit that replaces files or removes snapshots.
+const MAINTENANCE_DELAY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 /// Run time limit of a measurement if the queue config sets none.
 const DEFAULT_MAX_RUN_SECONDS: u64 = 900;
 /// How often a running measurement renews its heartbeat, well within
@@ -74,6 +88,11 @@ pub type TableHealthTask =
 #[cfg_attr(feature = "open-api", derive(ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct HealthQueueConfig {
+    /// Measure the tables of this warehouse. A table overrides it with the table property
+    /// `lakekeeper.health.enabled`. New warehouses start with `true`.
+    #[serde(default)]
+    #[cfg_attr(feature = "open-api", schema(value_type = Option<bool>, default = "false"))]
+    pub enable_table_health: bool,
     /// How long one measurement may run, in seconds. A table whose scan takes longer is reported
     /// as not measurable. Default: 900
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,12 +130,38 @@ impl TaskConfig for HealthQueueConfig {
     }
 
     fn check_schedule_eligibility(
-        _config: &Self,
-        _entity_properties: &std::collections::HashMap<String, String>,
+        config: &Self,
+        entity_properties: &std::collections::HashMap<String, String>,
         entity: WarehouseTaskEntityId,
     ) -> Result<(), ErrorModel> {
         match entity {
-            WarehouseTaskEntityId::Table { .. } => Ok(()),
+            WarehouseTaskEntityId::Table { .. } => match health_switch(
+                config.enable_table_health,
+                entity_properties
+                    .get(PROPERTY_HEALTH_ENABLED)
+                    .map(String::as_str),
+            ) {
+                HealthSwitch::On => Ok(()),
+                HealthSwitch::OffForTable => Err(ErrorModel::bad_request(
+                    format!(
+                        "Table has `{PROPERTY_HEALTH_ENABLED}={}`; table health is off for this \
+                         table. Set the property to true or remove it to measure the table.",
+                        entity_properties[PROPERTY_HEALTH_ENABLED]
+                    ),
+                    "TableHealthDisabledOnTable",
+                    None,
+                )),
+                HealthSwitch::OffForWarehouse => Err(ErrorModel::bad_request(
+                    format!(
+                        "Queue `{QN_STR}` is not enabled for this warehouse and the table has no \
+                         explicit per-table enable. Either POST .../task-queue/{QN_STR}/config \
+                         with `enable-table-health: true`, or set \
+                         `{PROPERTY_HEALTH_ENABLED}=true` on the table."
+                    ),
+                    "QueueDisabledForWarehouse",
+                    None,
+                )),
+            },
             WarehouseTaskEntityId::View { .. } => Err(ErrorModel::bad_request(
                 "table_health measures tables only; views have no data files.",
                 "EntityTypeUnsupported",
@@ -148,6 +193,8 @@ pub enum HealthRunReason {
     Setting,
 }
 
+/// The payload of a measurement of a table. Unknown fields are ignored, so a server reads the
+/// tasks a newer server wrote.
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub struct HealthQueuePayload {
@@ -186,25 +233,121 @@ impl TryFrom<serde_json::Map<String, serde_json::Value>> for ManualHealthPayload
 
 impl TaskData for ManualHealthPayload {}
 
-/// Schedule a measurement of each committed table, due [`COMMIT_DELAY`] after the commit, in the
-/// commit's transaction. A table that already has an active measurement task keeps it.
+/// Schedule a measurement of each committed table where health is on, in the commit's
+/// transaction. See [`schedule_measurements`].
 ///
 /// # Errors
-/// Returns an error if the tasks cannot be scheduled.
-pub(crate) async fn schedule_after_commit<'t, C: CatalogStore>(
+/// Returns an error if the tables' health cannot be read, deleted or scheduled.
+pub(crate) async fn schedule_after_commit<C: CatalogStore>(
     project_id: &ArcProjectId,
-    tables: impl Iterator<Item = &'t TableInfo>,
-    transaction: <C::Transaction as Transaction<C::State>>::Transaction<'_>,
-) -> Result<(), ErrorModel> {
-    let scheduled_for = chrono::Utc::now() + COMMIT_DELAY;
-    let tasks = tables.map(|table| {
+    warehouse_id: WarehouseId,
+    commits: &[CommitContext],
+    transaction: &mut C::Transaction,
+) -> Result<()> {
+    let tables = commits.iter().map(|commit| {
         (
+            &*commit.table_info,
+            commit.new_metadata.properties(),
+            fixes_or_expires(&commit.updates),
+        )
+    });
+    schedule_measurements::<C>(project_id, warehouse_id, tables.collect(), transaction).await
+}
+
+/// Apply a change of the warehouse switch, before the config save stores it: turning it off
+/// cancels the waiting measurements of tables where health is then off. Stored results stay.
+///
+/// # Errors
+/// Returns an error if the config can't be read or a store call fails.
+pub(crate) async fn apply_queue_config<C: CatalogStore>(
+    warehouse_id: WarehouseId,
+    config: &serde_json::Value,
+    transaction: &mut C::Transaction,
+) -> Result<()> {
+    let enabled = serde_json::from_value::<HealthQueueConfig>(config.clone())
+        .map_err(|e| {
+            ErrorModel::bad_request(
+                format!("Failed to read the `{QN_STR}` queue config."),
+                "InvalidQueueConfig",
+                Some(Box::new(e)),
+            )
+        })?
+        .enable_table_health;
+    let was_enabled = C::health_not_before(warehouse_id, &[], transaction.transaction())
+        .await?
+        .warehouse_enabled;
+    if was_enabled && !enabled {
+        let task_ids = C::list_waiting_health_measurements(warehouse_id, transaction.transaction())
+            .await?
+            .into_iter()
+            .filter(|waiting| {
+                health_switch(false, waiting.health_property.as_deref()) != HealthSwitch::On
+            })
+            .map(|waiting| waiting.task_id)
+            .collect::<Vec<_>>();
+        if !task_ids.is_empty() {
+            C::cancel_scheduled_tasks(
+                Some(&QUEUE_NAME),
+                &[],
+                CancelTasksFilter::TaskIds(task_ids),
+                false,
+                transaction.transaction(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Schedule a measurement of each table where health is on: `(table, properties, maintenance)`.
+/// It is due at the table's `next_not_before`, at once for a table never measured, and within
+/// [`MAINTENANCE_DELAY`] after maintenance, a commit that replaces files or removes snapshots. A
+/// waiting measurement due later moves earlier; a running one is followed up by its finish. A
+/// table whose property turns health off loses its stored result.
+async fn schedule_measurements<C: CatalogStore>(
+    project_id: &ArcProjectId,
+    warehouse_id: WarehouseId,
+    tables: Vec<(&TableInfo, &std::collections::HashMap<String, String>, bool)>,
+    transaction: &mut C::Transaction,
+) -> Result<()> {
+    let table_ids = tables
+        .iter()
+        .map(|(table, _, _)| table.tabular_id)
+        .collect::<Vec<_>>();
+    let state = C::health_not_before(warehouse_id, &table_ids, transaction.transaction()).await?;
+    let now = chrono::Utc::now();
+    let mut off_for_table = vec![];
+    let mut tasks = vec![];
+    let mut earlier = vec![];
+    for (table, properties, maintenance) in tables {
+        let property = properties.get(PROPERTY_HEALTH_ENABLED);
+        match health_switch(state.warehouse_enabled, property.map(String::as_str)) {
+            HealthSwitch::On => {}
+            HealthSwitch::OffForTable => {
+                off_for_table.push(table.tabular_id);
+                continue;
+            }
+            HealthSwitch::OffForWarehouse => continue,
+        }
+        let due = state
+            .next_not_before
+            .get(&table.tabular_id)
+            .map_or(now, |not_before| (*not_before).max(now));
+        let (due, reason) = if maintenance {
+            (
+                due.min(now + MAINTENANCE_DELAY),
+                HealthRunReason::Maintenance,
+            )
+        } else {
+            (due, HealthRunReason::Commit)
+        };
+        tasks.push((
             ScheduleTaskMetadata {
                 project_id: project_id.clone(),
                 parent_task_id: None,
-                scheduled_for: Some(scheduled_for),
+                scheduled_for: Some(due),
                 entity: TaskEntity::EntityInWarehouse {
-                    warehouse_id: table.warehouse_id,
+                    warehouse_id,
                     entity_id: WarehouseTaskEntityId::Table {
                         table_id: table.tabular_id,
                     },
@@ -212,11 +355,57 @@ pub(crate) async fn schedule_after_commit<'t, C: CatalogStore>(
                 },
                 resource_demand: None,
             },
-            HealthQueuePayload::new(HealthRunReason::Commit),
-        )
-    });
-    TableHealthTask::schedule_tasks::<C>(tasks, transaction).await?;
+            HealthQueuePayload::new(reason),
+        ));
+        earlier.push(EarlierMeasurement {
+            table_id: table.tabular_id,
+            due,
+            retry: maintenance,
+        });
+    }
+    if !off_for_table.is_empty() {
+        C::delete_table_health(warehouse_id, &off_for_table, transaction.transaction()).await?;
+    }
+    TableHealthTask::schedule_tasks::<C>(tasks.into_iter(), transaction.transaction()).await?;
+    C::move_health_measurements_earlier(warehouse_id, &earlier, transaction.transaction()).await?;
     Ok(())
+}
+
+/// Whether a commit replaces files or removes snapshots, as maintenance does.
+fn fixes_or_expires(updates: &[TableUpdate]) -> bool {
+    updates.iter().any(|update| match update {
+        TableUpdate::AddSnapshot { snapshot } => snapshot.summary().operation == Operation::Replace,
+        TableUpdate::RemoveSnapshots { snapshot_ids } => !snapshot_ids.is_empty(),
+        _ => false,
+    })
+}
+
+/// Turn table health on for a new warehouse, in the transaction that creates it.
+///
+/// # Errors
+/// Returns an error if the queue config cannot be stored.
+pub(crate) async fn enable_for_new_warehouse<C: CatalogStore>(
+    project_id: ArcProjectId,
+    warehouse_id: WarehouseId,
+    transaction: <C::Transaction as Transaction<C::State>>::Transaction<'_>,
+) -> Result<()> {
+    let config = HealthQueueConfig {
+        enable_table_health: true,
+        ..HealthQueueConfig::default()
+    };
+    C::set_task_queue_config(
+        project_id,
+        Some(warehouse_id),
+        &QUEUE_NAME,
+        &SetTaskQueueConfigRequest {
+            queue_config: QueueConfig::from_json(
+                serde_json::to_value(config).expect("the config serializes"),
+            ),
+            max_seconds_since_last_heartbeat: None,
+        },
+        transaction,
+    )
+    .await
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
@@ -407,7 +596,7 @@ async fn finish_in_transaction<C: CatalogStore>(
         table_id,
         measurement_version: MEASUREMENT_VERSION,
         // Counted from after a running commit: the next run is due at least this long after it.
-        next_run_delay: COMMIT_DELAY,
+        next_run_delay: next_run_delay(&scan.outcome, scan.scan_duration),
         outcome: scan.outcome,
         metadata_location: scan.metadata_location,
         scan_duration: scan.scan_duration,
@@ -429,6 +618,10 @@ async fn finish_in_transaction<C: CatalogStore>(
     let follow_up = match outcome {
         TableHealthWriteOutcome::TableGone => {
             message = "Not stored: the table no longer exists.".to_string();
+            None
+        }
+        TableHealthWriteOutcome::Skipped => {
+            message = "Not stored: table health is off for the table.".to_string();
             None
         }
         // The commit can have deleted the missing file; the follow-up measures the new metadata.
@@ -464,6 +657,20 @@ async fn finish_in_transaction<C: CatalogStore>(
     }
     transaction.commit().await?;
     Ok(())
+}
+
+/// Time from the end of a run to the earliest next run: [`INTERVAL_PER_SCAN_TIME`] times the scan
+/// time, within [`MIN_INTERVAL`] and [`MAX_INTERVAL`]; [`MAX_INTERVAL`] after the time limit.
+fn next_run_delay(outcome: &MeasureOutcome, scan_duration: Duration) -> chrono::TimeDelta {
+    if matches!(
+        outcome,
+        MeasureOutcome::NotMeasurable(NotMeasurableReason::TimeLimit)
+    ) {
+        return MAX_INTERVAL;
+    }
+    chrono::TimeDelta::from_std(scan_duration.saturating_mul(INTERVAL_PER_SCAN_TIME))
+        .unwrap_or(MAX_INTERVAL)
+        .clamp(MIN_INTERVAL, MAX_INTERVAL)
 }
 
 /// A scan that ended with an outcome.
@@ -663,6 +870,50 @@ mod tests {
 
         let stored: HealthQueuePayload = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(stored.reason, HealthRunReason::Manual);
+    }
+
+    /// The next run waits 360 times the scan time, from an hour to a day, and a day after the
+    /// time limit.
+    #[test]
+    fn the_interval_grows_with_the_scan_time() {
+        let measured = MeasureOutcome::Measured(crate::service::table_health::Measurement {
+            sizes: crate::service::table_health::Sizes::default(),
+            findings: vec![],
+            snapshot_id: None,
+            manifests_read: 0,
+        });
+        let delay = |seconds| next_run_delay(&measured, Duration::from_secs(seconds));
+        let hours = chrono::TimeDelta::hours;
+        assert_eq!(delay(0), hours(1));
+        assert_eq!(delay(10), hours(1));
+        assert_eq!(delay(100), hours(10));
+        assert_eq!(delay(240), hours(24));
+        assert_eq!(delay(10_000), hours(24));
+        assert_eq!(
+            next_run_delay(
+                &MeasureOutcome::NotMeasurable(NotMeasurableReason::TimeLimit),
+                Duration::from_secs(1)
+            ),
+            hours(24)
+        );
+        assert_eq!(
+            next_run_delay(
+                &MeasureOutcome::NotMeasurable(NotMeasurableReason::Encrypted),
+                Duration::from_secs(1)
+            ),
+            hours(1)
+        );
+    }
+
+    /// Removing snapshots counts as maintenance; removing none or changing properties does not.
+    #[test]
+    fn removing_snapshots_counts_as_maintenance() {
+        let remove = |snapshot_ids| TableUpdate::RemoveSnapshots { snapshot_ids };
+        assert!(fixes_or_expires(&[remove(vec![1])]));
+        assert!(!fixes_or_expires(&[remove(vec![])]));
+        assert!(!fixes_or_expires(&[TableUpdate::SetProperties {
+            updates: std::collections::HashMap::new(),
+        }]));
     }
 
     /// A failed measurement is retried with no limit on attempts; the wait doubles from 30 s up

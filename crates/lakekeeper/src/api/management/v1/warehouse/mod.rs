@@ -64,7 +64,7 @@ use crate::{
         },
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, RegisteredTaskQueues, TaskQueueName,
+            CancelTasksFilter, RegisteredTaskQueues, TaskQueueName, table_health_queue,
             tabular_expiration_queue::TabularExpirationTask,
         },
     },
@@ -678,6 +678,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     .managed_by(managed_by)
                     .build(),
                 &mut transaction,
+            )
+            .await?;
+            table_health_queue::enable_for_new_warehouse::<C>(
+                Arc::new(project_id.clone()),
+                resolved_warehouse.warehouse_id,
+                transaction.transaction(),
             )
             .await?;
             authorizer

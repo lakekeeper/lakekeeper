@@ -12,7 +12,8 @@ use crate::{
         authz::Authorizer,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            EnqueueOutcome, TaskId, TaskQueueName, WarehouseTaskEntityId, task_log_cleanup_queue,
+            EnqueueOutcome, TaskId, TaskQueueName, WarehouseTaskEntityId, table_health_queue,
+            task_log_cleanup_queue,
         },
     },
 };
@@ -111,6 +112,16 @@ pub(crate) async fn set_task_queue_config<C: CatalogStore, A: Authorizer, S: Sec
         config_check_fn(request.queue_config.0.clone())?;
     }
     let mut transaction = C::Transaction::begin_write(context.v1_state.catalog).await?;
+    if let Some(warehouse_id) = warehouse_id
+        && queue_name == &*table_health_queue::QUEUE_NAME
+    {
+        table_health_queue::apply_queue_config::<C>(
+            warehouse_id,
+            &request.queue_config.0,
+            &mut transaction,
+        )
+        .await?;
+    }
     C::set_task_queue_config(
         project_id.clone(),
         warehouse_id,

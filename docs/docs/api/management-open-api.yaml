@@ -10942,6 +10942,14 @@ components:
     HealthQueueConfig:
       type: object
       properties:
+        enable-table-health:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Measure the tables of this warehouse. A table overrides it with the table property
+            `lakekeeper.health.enabled`. New warehouses start with `true`.
+          default: 'false'
         max-run-seconds:
           type:
             - integer
@@ -18971,7 +18979,13 @@ components:
         - live-metadata-bytes
         - soft-deleted
         - measurement-versions
+        - enabled
       properties:
+        enabled:
+          type: boolean
+          description: |-
+            The warehouse switch `enable-table-health` of the `table_health` queue config. A table
+            with the property `lakekeeper.health.enabled=true` is measured even if it is off.
         live-data-bytes:
           type: integer
           format: int64

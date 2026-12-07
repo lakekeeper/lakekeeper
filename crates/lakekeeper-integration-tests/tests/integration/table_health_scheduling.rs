@@ -1,11 +1,15 @@
-//! A table commit schedules a table health measurement in the commit's transaction, due an hour
-//! later. A commit that lands while a measurement runs leads to another measurement. A measurement
-//! stores its result in the same transaction that records the task's success.
+//! A table commit schedules a table health measurement in the commit's transaction, due at the
+//! table's next run time. A commit that lands while a measurement runs leads to another
+//! measurement. A measurement stores its result in the same transaction that records the task's
+//! success.
 
 use std::{collections::HashMap, time::Duration};
 
-use chrono::{DateTime, Utc};
-use iceberg::{TableIdent, TableUpdate};
+use chrono::{DateTime, SubsecRound as _, Utc};
+use iceberg::{
+    TableIdent, TableUpdate,
+    spec::{Operation, Snapshot, Summary},
+};
 use iceberg_ext::catalog::rest::{CommitTableRequest, CommitTransactionRequest};
 use lakekeeper::{
     api::{
@@ -15,8 +19,10 @@ use lakekeeper::{
             v1::{DataAccess, NamespaceParameters, tables::TablesService as _},
         },
         management::v1::{
-            ApiServer, task_queue::ScheduleTaskRequest, tasks::Service as _,
-            warehouse::TabularDeleteProfile,
+            ApiServer,
+            task_queue::{QueueConfig, ScheduleTaskRequest, SetTaskQueueConfigRequest},
+            tasks::Service as _,
+            warehouse::{Service as _, TabularDeleteProfile},
         },
     },
     server::CatalogServer,
@@ -24,6 +30,7 @@ use lakekeeper::{
         ArcProjectId, CatalogStore, GenericTableId, NamedEntity as _, State, TableId, Transaction,
         ViewId, WarehouseId,
         authz::AllowAllAuthorizer,
+        table_health::PROPERTY_HEALTH_ENABLED,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
             table_health_queue::{
@@ -75,9 +82,25 @@ async fn setup(pool: PgPool) -> Setup {
 }
 
 async fn create_table(setup: &Setup, name: &str) -> TableId {
+    create_table_with_properties(setup, name, &[]).await
+}
+
+/// Create a table with the given properties.
+async fn create_table_with_properties(
+    setup: &Setup,
+    name: &str,
+    properties: &[(&str, &str)],
+) -> TableId {
+    let mut request = create_table_request(Some(name.to_string()), Some(false));
+    request.properties = Some(
+        properties
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+    );
     let table = CatalogServer::create_table(
         setup.ns_params.clone(),
-        create_table_request(Some(name.to_string()), Some(false)),
+        request,
         DataAccess::not_specified(),
         setup.ctx.clone(),
         RequestMetadata::new_unauthenticated(),
@@ -121,11 +144,11 @@ struct HealthTask {
     payload: serde_json::Value,
 }
 
-/// The active `table_health` tasks, by table id.
+/// The active `table_health` tasks on tables, by table id.
 async fn health_tasks(pool: &PgPool) -> Vec<HealthTask> {
     sqlx::query_as::<_, (Uuid, Uuid, DateTime<Utc>, serde_json::Value)>(
         "SELECT task_id, entity_id, scheduled_for, task_data FROM task \
-         WHERE queue_name = 'table_health' ORDER BY entity_id",
+         WHERE queue_name = 'table_health' AND entity_type = 'table' ORDER BY entity_id",
     )
     .fetch_all(pool)
     .await
@@ -378,6 +401,67 @@ async fn test_manual_schedule_refuses_views_and_generic_tables(pool: PgPool) {
     assert_eq!(health_tasks(&pool).await, vec![]);
 }
 
+/// Store the warehouse's `table_health` queue config through the config route.
+async fn set_health_config(setup: &Setup, config: serde_json::Value) {
+    ApiServer::set_task_queue_config(
+        setup.warehouse_id,
+        &QUEUE_NAME,
+        SetTaskQueueConfigRequest {
+            queue_config: QueueConfig::from_json(config),
+            max_seconds_since_last_heartbeat: None,
+        },
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+}
+
+/// A new warehouse measures its tables. A manual schedule is refused where health is off: the
+/// table property wins over the warehouse switch.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_manual_schedule_follows_the_switches(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let config = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT config FROM task_config WHERE queue_name = 'table_health' AND warehouse_id = $1",
+    )
+    .bind(*setup.warehouse_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(config, serde_json::json!({ "enable-table-health": true }));
+
+    let off = create_table_with_properties(&setup, "off", &[(PROPERTY_HEALTH_ENABLED, "no")]).await;
+    let on = create_table_with_properties(&setup, "on", &[(PROPERTY_HEALTH_ENABLED, "TRUE")]).await;
+    let unset = create_table(&setup, "unset").await;
+    let err = schedule_manually(&setup, table(off), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (400, "TableHealthDisabledOnTable")
+    );
+
+    set_health_config(&setup, serde_json::json!({})).await;
+    let err = schedule_manually(&setup, table(unset), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (400, "QueueDisabledForWarehouse")
+    );
+    let task_id = schedule_manually(&setup, table(on), None).await.unwrap();
+    assert_eq!(
+        health_tasks(&pool)
+            .await
+            .iter()
+            .map(|task| (task.task_id, task.entity_id))
+            .collect::<Vec<_>>(),
+        vec![(task_id, *on)]
+    );
+}
+
+/// A commit schedules a measurement of each table, due at once for a table never measured.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_commit_schedules_one_measurement_per_table(pool: PgPool) {
     let setup = setup(pool.clone()).await;
@@ -397,14 +481,179 @@ async fn test_commit_schedules_one_measurement_per_table(pool: PgPool) {
         table_ids
     );
     for task in &tasks {
-        assert!(task.scheduled_for >= before + chrono::TimeDelta::hours(1));
-        assert!(task.scheduled_for <= after + chrono::TimeDelta::hours(1));
+        assert!(task.scheduled_for >= before);
+        assert!(task.scheduled_for <= after);
         assert_eq!(task.payload, serde_json::json!({ "reason": "commit" }));
     }
 
-    // A second commit within the delay keeps the waiting task and its time.
+    // A second commit keeps the waiting task and its time.
     commit(&setup, &["t1"]).await;
     assert_eq!(health_tasks(&pool).await, tasks);
+}
+
+/// Apply `updates` to the named table in one commit.
+async fn commit_updates(setup: &Setup, name: &str, updates: Vec<TableUpdate>) {
+    CatalogServer::commit_transaction(
+        setup.ns_params.prefix.clone(),
+        CommitTransactionRequest {
+            table_changes: vec![CommitTableRequest {
+                identifier: Some(TableIdent::new(
+                    setup.ns_params.namespace.clone(),
+                    name.to_string(),
+                )),
+                requirements: vec![],
+                updates,
+            }],
+        },
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+}
+
+/// Add a `replace` snapshot to a table without snapshots, as a compaction does.
+async fn replace_files(setup: &Setup, pool: &PgPool, name: &str, table_id: TableId) {
+    let location = metadata_location(pool, table_id).await;
+    let (metadata_dir, _) = location.rsplit_once('/').unwrap();
+    let snapshot = Snapshot::builder()
+        .with_snapshot_id(1)
+        .with_parent_snapshot_id(None)
+        .with_timestamp_ms(Utc::now().timestamp_millis())
+        .with_sequence_number(1)
+        .with_schema_id(0)
+        .with_manifest_list(format!("{metadata_dir}/snap-1.avro"))
+        .with_summary(Summary {
+            operation: Operation::Replace,
+            additional_properties: HashMap::new(),
+        })
+        .build();
+    commit_updates(setup, name, vec![TableUpdate::AddSnapshot { snapshot }]).await;
+}
+
+/// Store a measured result of the table whose next run is not before `next_not_before`.
+async fn insert_health_row(
+    pool: &PgPool,
+    setup: &Setup,
+    table_id: TableId,
+    next_not_before: DateTime<Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO health_iceberg_table (warehouse_id, table_id, measurement_version, status, \
+         measured_at, next_not_before, result, live_data_bytes, live_delete_bytes, \
+         live_metadata_bytes) \
+         VALUES ($1, $2, 1, 'measured', now(), $3, '{}', 0, 0, 1)",
+    )
+    .bind(*setup.warehouse_id)
+    .bind(*table_id)
+    .bind(next_not_before)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A commit is due at the table's next run time. A commit that replaces files is due within an
+/// hour and moves a waiting measurement earlier, a waiting retry included; another commit moves
+/// neither.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_commit_waits_for_the_next_run_time(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let waiting = create_table(&setup, "waiting").await;
+    let replaced = create_table(&setup, "replaced").await;
+    let not_before = (Utc::now() + chrono::TimeDelta::hours(5)).trunc_subsecs(6);
+    insert_health_row(&pool, &setup, waiting, not_before).await;
+    insert_health_row(&pool, &setup, replaced, not_before).await;
+
+    commit(&setup, &["waiting"]).await;
+    let tasks = health_tasks(&pool).await;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| (task.entity_id, task.scheduled_for, task.payload.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            *waiting,
+            not_before,
+            serde_json::json!({ "reason": "commit" })
+        )]
+    );
+
+    // A waiting retry of a failed run.
+    sqlx::query("UPDATE task SET attempt = 1, scheduled_for = $2 WHERE task_id = $1")
+        .bind(tasks[0].task_id)
+        .bind(not_before + chrono::TimeDelta::hours(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let retry = health_tasks(&pool).await;
+    commit(&setup, &["waiting"]).await;
+    assert_eq!(health_tasks(&pool).await, retry);
+
+    let before = Utc::now();
+    replace_files(&setup, &pool, "waiting", waiting).await;
+    replace_files(&setup, &pool, "replaced", replaced).await;
+    let after = Utc::now();
+    let tasks = health_tasks(&pool).await;
+    let mut expected = vec![
+        (
+            *waiting,
+            retry[0].task_id,
+            serde_json::json!({ "reason": "commit" }),
+        ),
+        (
+            *replaced,
+            tasks
+                .iter()
+                .find(|task| task.entity_id == *replaced)
+                .unwrap()
+                .task_id,
+            serde_json::json!({ "reason": "maintenance" }),
+        ),
+    ];
+    expected.sort_by_key(|(table_id, _, _)| *table_id);
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| (task.entity_id, task.task_id, task.payload.clone()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for task in &tasks {
+        assert!(task.scheduled_for >= before + chrono::TimeDelta::hours(1));
+        assert!(task.scheduled_for <= after + chrono::TimeDelta::hours(1));
+    }
+}
+
+/// A table property false deletes the stored result and schedules nothing. A warehouse that is
+/// off schedules only the tables with the property true.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_commit_follows_the_switches(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let off = create_table(&setup, "off").await;
+    insert_health_row(&pool, &setup, off, Utc::now()).await;
+    commit_updates(
+        &setup,
+        "off",
+        vec![TableUpdate::SetProperties {
+            updates: HashMap::from([(PROPERTY_HEALTH_ENABLED.to_string(), "false".to_string())]),
+        }],
+    )
+    .await;
+    assert_eq!(health_row(&pool, off).await, None);
+    assert_eq!(health_tasks(&pool).await, vec![]);
+
+    set_health_config(&setup, serde_json::json!({})).await;
+    create_table(&setup, "unset").await;
+    let on = create_table_with_properties(&setup, "on", &[(PROPERTY_HEALTH_ENABLED, "true")]).await;
+    commit(&setup, &["unset", "on"]).await;
+    assert_eq!(
+        health_tasks(&pool)
+            .await
+            .iter()
+            .map(|task| task.entity_id)
+            .collect::<Vec<_>>(),
+        vec![*on]
+    );
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -438,6 +687,56 @@ async fn test_finish_without_commit_schedules_nothing(pool: PgPool) {
         (&details["measurement-version"], &details["manifests-read"]),
         (&serde_json::json!(1), &serde_json::json!(0))
     );
+    cancellation_token.cancel();
+}
+
+/// A run of a table where health is off stores nothing: the warehouse switch keeps the stored
+/// result, the table property deletes it.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_finish_where_health_is_off_stores_nothing(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let kept = create_table(&setup, "kept").await;
+    let deleted = create_table(&setup, "deleted").await;
+    let not_before = Utc::now().trunc_subsecs(6);
+    insert_health_row(&pool, &setup, kept, not_before).await;
+    insert_health_row(&pool, &setup, deleted, not_before).await;
+    set_health_config(&setup, serde_json::json!({})).await;
+    // Stands in for a commit that set the property after the measurement was scheduled.
+    sqlx::query(
+        "INSERT INTO table_properties (warehouse_id, table_id, key, value) \
+         VALUES ($1, $2, $3, 'false')",
+    )
+    .bind(*setup.warehouse_id)
+    .bind(*deleted)
+    .bind(PROPERTY_HEALTH_ENABLED)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let kept_task = schedule_measurement_now(&setup, kept, "kept").await;
+    let deleted_task = schedule_measurement_now(&setup, deleted, "deleted").await;
+
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let _queues = spawn_build_in_queues(
+        &setup.ctx,
+        Some(Duration::from_millis(100)),
+        cancellation_token.clone(),
+    )
+    .await;
+    for task_id in [kept_task, deleted_task] {
+        assert_eq!(wait_for_final_status(&pool, task_id).await, "success");
+        assert_eq!(
+            task_message(&pool, task_id).await.as_deref(),
+            Some("Not stored: table health is off for the table.")
+        );
+    }
+    assert_eq!(
+        health_row(&pool, kept)
+            .await
+            .map(|row| (row.next_not_before, row.result)),
+        Some((not_before, serde_json::json!({})))
+    );
+    assert_eq!(health_row(&pool, deleted).await, None);
+    assert_eq!(health_tasks(&pool).await, vec![]);
     cancellation_token.cancel();
 }
 
@@ -605,4 +904,46 @@ async fn test_missing_metadata_after_a_commit_is_not_stored(pool: PgPool) {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].payload, serde_json::json!({ "reason": "commit" }));
     cancellation_token.cancel();
+}
+
+/// Turning the warehouse switch off cancels the waiting measurements of tables without the
+/// property true, retries included. Stored results stay.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_turning_health_off_cancels_waiting_measurements(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let unset = create_table(&setup, "unset").await;
+    let retried = create_table(&setup, "retried").await;
+    let on = create_table_with_properties(&setup, "on", &[(PROPERTY_HEALTH_ENABLED, "1")]).await;
+    let not_before = Utc::now().trunc_subsecs(6);
+    insert_health_row(&pool, &setup, unset, not_before).await;
+    let unset_task = schedule_measurement_now(&setup, unset, "unset").await;
+    let retried_task = schedule_measurement_now(&setup, retried, "retried").await;
+    let on_task = schedule_measurement_now(&setup, on, "on").await;
+    sqlx::query("UPDATE task SET attempt = 1 WHERE task_id = $1")
+        .bind(retried_task)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    set_health_config(&setup, serde_json::json!({})).await;
+    assert_eq!(
+        health_tasks(&pool)
+            .await
+            .iter()
+            .map(|task| task.task_id)
+            .collect::<Vec<_>>(),
+        vec![on_task]
+    );
+    for task_id in [unset_task, retried_task] {
+        assert_eq!(
+            final_status(&pool, task_id).await.as_deref(),
+            Some("cancelled")
+        );
+    }
+    assert_eq!(
+        health_row(&pool, unset)
+            .await
+            .map(|row| row.next_not_before),
+        Some(not_before)
+    );
 }

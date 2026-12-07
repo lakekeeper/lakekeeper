@@ -999,6 +999,33 @@ where
         state: Self::State,
     ) -> Result<crate::api::management::v1::health::WarehouseHealthTotalsResponse>;
 
+    /// See [`CatalogTableHealthOps::health_not_before`].
+    async fn health_not_before_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_ids: &[TableId],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<crate::service::table_health::HealthCommitState>;
+
+    /// See [`CatalogTableHealthOps::delete_table_health`].
+    async fn delete_table_health_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_ids: &[TableId],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<()>;
+
+    /// See [`CatalogTableHealthOps::list_waiting_health_measurements`].
+    async fn list_waiting_health_measurements_impl<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Vec<crate::service::table_health::WaitingMeasurement>>;
+
+    /// See [`CatalogTableHealthOps::move_health_measurements_earlier`].
+    async fn move_health_measurements_earlier_impl<'a>(
+        warehouse_id: WarehouseId,
+        measurements: &[crate::service::table_health::EarlierMeasurement],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<()>;
+
     // ---------------- View Management ----------------
     async fn create_view_impl<'a>(
         warehouse_id: WarehouseId,

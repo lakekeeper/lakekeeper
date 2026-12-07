@@ -381,8 +381,8 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
 }
 
 /// Sums include soft-deleted tables, and break them out. A table without a row and a
-/// not-measurable table have no value. An inactive warehouse has totals too, and they need
-/// `GetTableHealthTotals` on the warehouse.
+/// not-measurable table have no value. `enabled` is the warehouse switch. An inactive warehouse
+/// has totals too, and they need `GetTableHealthTotals` on the warehouse.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_totals_sum_the_sizes(pool: PgPool) {
     let setup = setup(pool.clone()).await;
@@ -421,8 +421,23 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
                 version: 1,
                 tables: 3
             }],
+            enabled: true,
         }
     );
+
+    sqlx::query(
+        "UPDATE task_config SET config = '{}' \
+         WHERE warehouse_id = $1 AND queue_name = 'table_health'",
+    )
+    .bind(*setup.warehouse_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let measured_totals = WarehouseHealthTotalsResponse {
+        enabled: false,
+        ..measured_totals
+    };
+    assert_eq!(totals(&setup).await.unwrap(), measured_totals);
 
     // An inactive warehouse still holds its data.
     Api::deactivate_warehouse(
