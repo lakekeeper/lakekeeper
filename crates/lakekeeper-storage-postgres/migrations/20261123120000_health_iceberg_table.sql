@@ -1,3 +1,9 @@
+-- The foreign key to "table" needs this lock. Gives up after 5 s, so a long-held lock does not
+-- queue table commits behind the migration; the next run retries.
+SET LOCAL lock_timeout = '5s';
+LOCK TABLE "table" IN SHARE ROW EXCLUSIVE MODE;
+SET LOCAL lock_timeout TO DEFAULT;
+
 create type health_status as enum ('measured', 'not-measurable');
 
 -- The latest health measurement of an Iceberg table: one row per table, written at the end of

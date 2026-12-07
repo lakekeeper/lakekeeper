@@ -3506,6 +3506,7 @@ pub mod tests {
         let (table, other) = SchemalessSnapshotTable::pair(pool.clone()).await;
         hard_drop(&table).await;
         assert_eq!(table.snapshot_rows().await, (1, 1, 0, 0));
+        apply_migrations(&pool, |version| version >= KEY_MIGRATION).await;
 
         let mut writer = pool.begin().await.unwrap();
         sqlx::query(r#"LOCK TABLE table_snapshot, "table" IN ROW EXCLUSIVE MODE"#)
