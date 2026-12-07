@@ -46,6 +46,7 @@ Clippy runs with multiple feature flag combinations — don't just run `cargo cl
 | lakekeeper-events-nats | crates/lakekeeper-events-nats | NATS cloud-events publisher |
 | lakekeeper-secrets-kv2 | crates/lakekeeper-secrets-kv2 | Vault KV2 secrets backend |
 | lakekeeper-integration-tests | crates/lakekeeper-integration-tests | Service-layer tests against a storage backend (Postgres) |
+| lakekeeper-connections-postgres | crates/connections-postgres | Reads the system catalogs of a Postgres database that a connection governs |
 
 ## Authz
 

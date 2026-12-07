@@ -13,11 +13,13 @@ on:
       - main
       - "manual-release-*"
       - "rel-*"
+      - "ct/connections-base"
   pull_request:
     branches:
       - main
       - "manual-release-*"
       - "rel-*"
+      - "ct/connections-base"
 
 env:
   CARGO_TERM_COLOR: always

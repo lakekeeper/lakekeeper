@@ -3912,6 +3912,7 @@ dependencies = [
  "kube",
  "lakekeeper",
  "lakekeeper-audit-macros",
+ "lakekeeper-connections-postgres",
  "lakekeeper-io",
  "lazy-regex",
  "limes",
@@ -4032,6 +4033,16 @@ dependencies = [
  "serde",
  "tikv-jemallocator",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lakekeeper-connections-postgres"
+version = "0.15.0"
+dependencies = [
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4226,6 +4237,7 @@ dependencies = [
  "iso8601",
  "itertools 0.14.0",
  "lakekeeper",
+ "lakekeeper-connections-postgres",
  "lakekeeper-io",
  "lakekeeper-storage-postgres",
  "lakekeeper-test-macros",
