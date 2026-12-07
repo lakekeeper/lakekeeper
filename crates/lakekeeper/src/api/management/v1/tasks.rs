@@ -1269,16 +1269,21 @@ async fn check_get_task_details_authorization<
     let warehouse = warehouse.into_warehouse();
     // -------------------- Business Logic --------------------
     let num_attempts = query.num_attempts.unwrap_or(DEFAULT_ATTEMPTS);
-    let r = C::get_task_details(
-        task_id,
+    let project_id = warehouse.project_id.clone();
+    // Without `GetAllTasks`, a task is authorized through the tabular holding its id now,
+    // so the task of an earlier tabular with that id is left out.
+    let scope = if authz_get_all_warehouse {
         TaskDetailsScope::Warehouse {
-            project_id: warehouse.project_id.clone(),
+            project_id,
             warehouse_id,
-        },
-        num_attempts,
-        catalog_state.clone(),
-    )
-    .await?;
+        }
+    } else {
+        TaskDetailsScope::WarehouseCurrentTabulars {
+            project_id,
+            warehouse_id,
+        }
+    };
+    let r = C::get_task_details(task_id, scope, num_attempts, catalog_state.clone()).await?;
     let task_details = r.ok_or_else(|| TaskNotFoundError {
         task_id,
         stack: Vec::new(),

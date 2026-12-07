@@ -1233,8 +1233,9 @@ async fn task_entity_name(
 
 /// A table registered under the id of a table dropped for good shows only its own tasks: the
 /// past and the still scheduled tasks of the dropped table are missing from the table's list,
-/// and their details answer "task not found" to every caller. A caller who may see every task
-/// of the warehouse keeps them in the warehouse's list.
+/// and their details answer "task not found" to a caller who may not see every task of the
+/// warehouse. A caller who may see every task keeps them in the warehouse's list and gets
+/// their details.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_table_registered_under_a_dropped_tables_id_shows_only_its_own_tasks(pool: PgPool) {
     let SoftDeletedTable {
@@ -1360,13 +1361,9 @@ async fn a_table_registered_under_a_dropped_tables_id_shows_only_its_own_tasks(p
         vec![own_task]
     );
     for task_id in [scheduled_task, cancelled_task] {
-        let error = task_details(&ctx, warehouse_id, task_id)
-            .await
-            .unwrap_err()
-            .error;
         assert_eq!(
-            (error.code, error.r#type, error.message),
-            task_not_found(task_id)
+            task_entity_name(&ctx, warehouse_id, task_id).await,
+            Some(vec!["ns".to_string(), "tbl".to_string()])
         );
     }
 }
