@@ -12,6 +12,7 @@ members = [
     "crates/lakekeeper-integration-tests",
     "crates/lakekeeper-secrets-kv2",
     "crates/lakekeeper-storage-postgres",
+    "crates/maintenance-rules",
     "crates/manifest",
     "crates/test-macros",
 ]
