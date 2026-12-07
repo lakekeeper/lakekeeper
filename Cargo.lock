@@ -3924,6 +3924,7 @@ dependencies = [
  "lakekeeper",
  "lakekeeper-audit-macros",
  "lakekeeper-io",
+ "lakekeeper-manifest",
  "lazy-regex",
  "limes",
  "maplit",
@@ -4195,6 +4196,23 @@ dependencies = [
  "uuid",
  "veil",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "lakekeeper-manifest"
+version = "0.15.0"
+dependencies = [
+ "apache-avro",
+ "fastrand",
+ "futures",
+ "iceberg",
+ "lakekeeper-io",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tryhard",
 ]
 
 [[package]]

@@ -34,6 +34,13 @@ pub use config::{
 };
 pub use service::{ProjectId, SecretId, WarehouseId};
 
+/// The parse slots of this process. Every `ManifestReader` must use these, so the limit holds
+/// for the whole process.
+pub static PARSE_SLOTS: std::sync::LazyLock<lakekeeper_manifest::parse_gate::ParseSlots> =
+    std::sync::LazyLock::new(|| {
+        lakekeeper_manifest::parse_gate::ParseSlots::new(CONFIG.serve_http_api)
+    });
+
 #[cfg(feature = "router")]
 #[cfg_attr(docsrs, doc(cfg(feature = "router")))]
 pub mod serve;
