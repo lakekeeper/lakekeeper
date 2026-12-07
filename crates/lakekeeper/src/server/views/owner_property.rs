@@ -261,6 +261,7 @@ mod tests {
         TrustedEngine::Trino(TrinoEngineConfig {
             owner_property: owner_property.to_string(),
             identities: HashMap::new(),
+            skip_authorization: false,
         })
     }
 

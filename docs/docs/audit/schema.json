@@ -1774,14 +1774,16 @@
       "x-audit-values": [
         "authorizer",
         "instance_admin",
-        "internal"
+        "internal",
+        "trusted_engine"
       ],
       "x-audit-kind": "enum",
       "x-audit-field": "privilege_source",
       "x-audit-descriptions": {
         "authorizer": "Decision came from the configured authorizer (OpenFGA, Cedar, allow-all, ...).",
         "instance_admin": "Principal listed in `LAKEKEEPER__INSTANCE_ADMINS`. Control-plane bypass\nonly; data-plane actions still route through the configured authorizer.",
-        "internal": "A call the catalog made to itself, with no client request behind it. Full bypass,\nincluding data-plane actions."
+        "internal": "A call the catalog made to itself, with no client request behind it. Full bypass,\nincluding data-plane actions.",
+        "trusted_engine": "A trusted engine configured with `skip_authorization` sent the request to a catalog\nendpoint. Full bypass on that endpoint, including data-plane actions: the engine\nenforces access itself."
       }
     },
     "RecordType": {

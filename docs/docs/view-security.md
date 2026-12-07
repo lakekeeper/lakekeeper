@@ -83,6 +83,8 @@ When a trusted engine sends a `loadTable` or `loadView` request with the `refere
 
 Without a trusted engine, the `referenced-by` parameter is ignored and only the calling user's permissions on the target resource are checked (standard behavior).
 
+The `referenced-by` parameter is also ignored for a trusted engine that [skips authorization](./configuration.md#skipping-authorization-for-a-trusted-engine). Lakekeeper allows the load without checking permissions, and the engine enforces the security model of its views.
+
 ### Chain Depth
 
 The number of views a client may declare in one `referenced-by` chain is capped by [`LAKEKEEPER__REFERENCED_BY__MAX_NESTING_DEPTH`](./configuration.md#referenced-by-chains) (default `10`). Every entry widens the authorization work for that single request, so a deeper chain is rejected with `ReferencedByDepthExceeded` (HTTP 400) — the request is malformed, not unauthorized. The cap is applied to the raw list the client sent, so it holds whether or not a trusted engine matched. Every entry is validated like the target of the request — same maximum namespace depth, same restrictions on identifier parts.
