@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT system_identifier, database_oid, wal_position\n        FROM connection_postgres_database\n        WHERE connection_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "system_identifier",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "connection_postgres_database",
+            "name": "system_identifier"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "database_oid",
+        "type_info": "Oid",
+        "origin": {
+          "Table": {
+            "table": "connection_postgres_database",
+            "name": "database_oid"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "wal_position",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "connection_postgres_database",
+            "name": "wal_position"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "dbc0e7d76dbab066c529dfb95ac1a616e7d1d92c6c4da73b4174aa44e67d5fe1"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO connection_postgres_schema (database_schema_id, oid)\n        SELECT * FROM UNNEST($1::uuid[], $2::oid[])\n        ON CONFLICT (database_schema_id) DO UPDATE SET oid = EXCLUDED.oid\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "OidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ce7384838c5e18db2f5045f9764cc1c3459d94c37b9371800502bef081b94858"
+}

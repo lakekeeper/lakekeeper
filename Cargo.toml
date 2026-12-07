@@ -3,6 +3,7 @@ members = [
     "crates/alloc",
     "crates/audit-macros",
     "crates/authz-openfga",
+    "crates/connections-postgres",
     "crates/iceberg-ext",
     "crates/io",
     "crates/lakekeeper",

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO connection_database_schema\n            (database_schema_id, connection_id, name, comment, missing_since)\n        SELECT t.database_schema_id, $1, t.name, t.comment, t.missing_since\n        FROM UNNEST($2::uuid[], $3::text[], $4::text[], $5::timestamptz[])\n            AS t(database_schema_id, name, comment, missing_since)\n        ON CONFLICT (database_schema_id) DO UPDATE SET\n            name = EXCLUDED.name, comment = EXCLUDED.comment,\n            missing_since = EXCLUDED.missing_since\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "TimestamptzArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4e9ac69beb8572e3ce94c12a67bb8858808c3a35913ce3fe0af83619c990915a"
+}

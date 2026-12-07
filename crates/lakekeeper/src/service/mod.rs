@@ -5,6 +5,7 @@ pub mod cache_invalidation;
 pub mod cache_metrics;
 pub(crate) mod cache_ttl;
 mod catalog_store;
+pub mod connections;
 pub mod contract_verification;
 pub mod endpoint_statistics;
 pub mod events;

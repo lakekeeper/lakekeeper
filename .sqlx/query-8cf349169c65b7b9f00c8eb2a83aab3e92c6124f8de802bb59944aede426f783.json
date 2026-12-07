@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT r.relation_id, r.database_schema_id, r.name, p.oid,\n            p.kind AS \"kind: connections::PostgresRelationKind\", r.comment, r.missing_since\n        FROM connection_relation r\n        JOIN connection_postgres_relation p ON p.relation_id = r.relation_id\n        JOIN connection_database_schema s ON s.database_schema_id = r.database_schema_id\n        WHERE s.connection_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "relation_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "connection_relation",
+            "name": "relation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "database_schema_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "connection_relation",
+            "name": "database_schema_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connection_relation",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "oid",
+        "type_info": "Oid",
+        "origin": {
+          "Table": {
+            "table": "connection_postgres_relation",
+            "name": "oid"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kind: connections::PostgresRelationKind",
+        "type_info": {
+          "Custom": {
+            "name": "connection_postgres_relation_kind",
+            "kind": {
+              "Enum": [
+                "table",
+                "partitioned-table",
+                "view",
+                "materialized-view",
+                "foreign-table"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "connection_postgres_relation",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "comment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connection_relation",
+            "name": "comment"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "missing_since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "connection_relation",
+            "name": "missing_since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "8cf349169c65b7b9f00c8eb2a83aab3e92c6124f8de802bb59944aede426f783"
+}
