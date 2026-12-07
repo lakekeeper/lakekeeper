@@ -16,7 +16,7 @@ apache-avro = { workspace = true }
 fastrand = { workspace = true }
 futures = { workspace = true }
 iceberg = { workspace = true }
-lakekeeper-io = { path = "../io" }
+lakekeeper-io = { path = "../io", default-features = false }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true }
@@ -24,5 +24,7 @@ tracing = { workspace = true }
 tryhard = { workspace = true }
 
 [dev-dependencies]
-lakekeeper-io = { path = "../io", features = ["storage-in-memory"] }
+lakekeeper-io = { path = "../io", default-features = false, features = [
+    "storage-in-memory",
+] }
 serde_json = { workspace = true }
