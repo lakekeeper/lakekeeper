@@ -10,3 +10,4 @@
 #![forbid(unsafe_code)]
 
 pub mod rewrite_manifests;
+pub mod table_properties;

@@ -1,8 +1,11 @@
 //! The rules that turn what a scan read into [`Finding`]s. No I/O.
 
+use std::collections::HashMap;
+
 use iceberg::spec::{DataContentType, Snapshot, TableMetadata};
-use lakekeeper_maintenance_rules::rewrite_manifests::{
-    MIN_INPUT_MANIFESTS, has_work, manifest_target_count,
+use lakekeeper_maintenance_rules::{
+    rewrite_manifests::{MIN_INPUT_MANIFESTS, has_work, manifest_target_count},
+    table_properties::property_warnings,
 };
 use lakekeeper_manifest::manifest_decode::ManifestEntryStats;
 use serde_json::json;
@@ -265,9 +268,129 @@ pub(super) fn manifest_fragmentation(
     })
 }
 
+/// Longest property value the evidence repeats, so that a huge value can't push the stored result
+/// past its size limit.
+const MAX_VALUE_CHARS: usize = 256;
+
+/// [`FindingKind::TablePropertiesNotUnderstood`] if an Iceberg table property that maintenance
+/// reads has a value that isn't used as written, see [`property_warnings`]. The
+/// evidence names the number of such properties and the first [`MAX_EXAMPLES`]: each key, its
+/// value (cut to [`MAX_VALUE_CHARS`]) and what happens instead.
+pub(super) fn table_properties_not_understood(
+    properties: &HashMap<String, String>,
+) -> Option<Finding> {
+    let warnings = property_warnings(properties);
+    if warnings.is_empty() {
+        return None;
+    }
+    let examples: Vec<_> = warnings
+        .iter()
+        .take(MAX_EXAMPLES)
+        .map(|warning| {
+            json!({
+                "key": warning.key,
+                "value": warning.value.chars().take(MAX_VALUE_CHARS).collect::<String>(),
+                "effect": warning.effect,
+            })
+        })
+        .collect();
+    Some(Finding {
+        kind: FindingKind::TablePropertiesNotUnderstood,
+        severity: Severity::Warning,
+        evidence: json!({
+            "count": warnings.len(),
+            "examples": examples,
+        }),
+        thresholds: json!({}),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use iceberg::spec::TableProperties;
+
     use super::*;
+
+    fn properties(key: &str, value: &str) -> HashMap<String, String> {
+        HashMap::from([(key.to_string(), value.to_string())])
+    }
+
+    #[test]
+    fn a_manifest_target_that_is_no_positive_whole_number_is_not_understood() {
+        let key = TableProperties::PROPERTY_COMMIT_MANIFEST_TARGET_SIZE_BYTES;
+
+        assert_eq!(
+            table_properties_not_understood(&properties(key, "8MB")),
+            Some(Finding {
+                kind: FindingKind::TablePropertiesNotUnderstood,
+                severity: Severity::Warning,
+                evidence: json!({
+                    "count": 1,
+                    "examples": [{
+                        "key": key,
+                        "value": "8MB",
+                        "effect": "not a positive whole number, so the default of 8388608 bytes \
+                                   is used",
+                    }],
+                }),
+                thresholds: json!({}),
+            })
+        );
+        for value in ["0", "-1", ""] {
+            assert!(
+                table_properties_not_understood(&properties(key, value)).is_some(),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            table_properties_not_understood(&properties(key, "1048576")),
+            None
+        );
+        assert_eq!(table_properties_not_understood(&HashMap::new()), None);
+        assert_eq!(
+            table_properties_not_understood(&properties("other", "8MB")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_value_not_understood_is_cut_in_the_evidence() {
+        let key = TableProperties::PROPERTY_COMMIT_MANIFEST_TARGET_SIZE_BYTES;
+
+        let finding =
+            table_properties_not_understood(&properties(key, &"x".repeat(10_000))).unwrap();
+
+        assert_eq!(
+            finding.evidence["examples"][0]["value"],
+            "x".repeat(MAX_VALUE_CHARS)
+        );
+    }
+
+    #[test]
+    fn the_finding_names_every_property_not_understood_in_order() {
+        let keys = [
+            TableProperties::PROPERTY_COMMIT_MANIFEST_TARGET_SIZE_BYTES,
+            TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES,
+            TableProperties::PROPERTY_MAX_SNAPSHOT_AGE_MS,
+            TableProperties::PROPERTY_MAX_REF_AGE_MS,
+            TableProperties::PROPERTY_MIN_SNAPSHOTS_TO_KEEP,
+        ];
+        let properties = keys
+            .iter()
+            .map(|key| ((*key).to_string(), "x".to_string()))
+            .collect();
+
+        let finding = table_properties_not_understood(&properties).unwrap();
+
+        assert_eq!(finding.evidence["count"], 5);
+        let named: Vec<_> = finding.evidence["examples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|example| example["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(named, keys);
+    }
 
     #[test]
     fn a_length_equal_to_the_bytes_is_correct() {

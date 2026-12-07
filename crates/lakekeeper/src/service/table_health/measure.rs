@@ -22,7 +22,7 @@ use super::{
     MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
     findings::{
         LengthMismatch, ScannedTotals, inconsistent_snapshot_summary, manifest_fragmentation,
-        manifest_length_mismatch,
+        manifest_length_mismatch, table_properties_not_understood,
     },
 };
 
@@ -59,6 +59,12 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
         ));
     }
     match scan(metadata, metadata_location, reader, tracker).await {
+        Ok(MeasureOutcome::Measured(mut measurement)) => {
+            measurement
+                .findings
+                .extend(table_properties_not_understood(metadata.properties()));
+            Ok(MeasureOutcome::Measured(measurement))
+        }
         Ok(outcome) => Ok(outcome),
         Err(ManifestReaderError::Cancelled(_)) => Err(MeasureError::Cancelled),
         Err(ManifestReaderError::ReadFailed(ReadError::ParseError(e))) => Ok(

@@ -49,6 +49,8 @@ pub enum FindingKind {
     /// Enough small data manifests of the current partition spec that a manifest rewrite would
     /// pack them into fewer.
     ManifestFragmentation,
+    /// A table property that health reads has a value that health doesn't use as written.
+    TablePropertiesNotUnderstood,
 }
 
 /// Severity of a [`Finding`].
