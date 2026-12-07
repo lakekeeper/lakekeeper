@@ -15,7 +15,8 @@ use lakekeeper::{
         InvalidPaginationToken, TableId,
         table_health::{
             self, EarlierMeasurement, HealthCommitState, HealthSwitch, MeasureOutcome, NextRun,
-            Severity, TableHealthWrite, TableHealthWriteOutcome, WaitingMeasurement,
+            Severity, TableHealthWrite, TableHealthWriteOutcome, TableNeedingMeasurement,
+            WaitingMeasurement, WarehouseToEnumerate,
         },
         tasks::table_health_queue,
     },
@@ -219,6 +220,75 @@ pub(crate) async fn delete_table_health(
     Ok(())
 }
 
+pub(crate) async fn list_tables_needing_measurement(
+    warehouse_id: WarehouseId,
+    version: i32,
+    after: Option<TableId>,
+    limit: i64,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<TableNeedingMeasurement>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT t.tabular_id AS table_id,
+               t.tabular_namespace_name AS namespace,
+               t.name,
+               p.value AS "health_property?"
+        FROM tabular t
+        LEFT JOIN health_iceberg_table h
+               ON h.warehouse_id = t.warehouse_id AND h.table_id = t.tabular_id
+        LEFT JOIN table_properties p
+               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.tabular_id AND p.key = $4
+        WHERE t.warehouse_id = $1
+          AND t.typ = 'table'
+          AND t.metadata_location IS NOT NULL
+          AND (h.table_id IS NULL OR h.measurement_version < $2)
+          AND ($3::uuid IS NULL OR t.tabular_id > $3)
+        ORDER BY t.tabular_id
+        LIMIT $5
+        "#,
+        *warehouse_id,
+        version,
+        after.map(|id| *id),
+        table_health::PROPERTY_HEALTH_ENABLED,
+        limit,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error listing tables to measure".to_string()))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| TableNeedingMeasurement {
+            table_id: TableId::from(row.table_id),
+            name: row.namespace.into_iter().chain([row.name]).collect(),
+            health_property: row.health_property,
+        })
+        .collect())
+}
+
+pub(crate) async fn set_health_enumerated(
+    warehouse_id: WarehouseId,
+    version: i32,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO health_warehouse (warehouse_id, enumerated_version, enumerated_at)
+        VALUES ($1, $2, now())
+        ON CONFLICT (warehouse_id) DO UPDATE SET
+            enumerated_version = greatest(health_warehouse.enumerated_version,
+                                          excluded.enumerated_version),
+            enumerated_at = excluded.enumerated_at
+        "#,
+        *warehouse_id,
+        version,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error recording a table health enumeration".to_string()))?;
+    Ok(())
+}
+
 pub(crate) async fn list_waiting_health_measurements(
     warehouse_id: WarehouseId,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -247,6 +317,45 @@ pub(crate) async fn list_waiting_health_measurements(
         .map(|row| WaitingMeasurement {
             task_id: row.task_id.into(),
             health_property: row.health_property,
+        })
+        .collect())
+}
+
+pub(crate) async fn list_warehouses_to_enumerate(
+    version: i32,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<WarehouseToEnumerate>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT w.project_id AS "project_id!",
+               w.warehouse_id AS "warehouse_id!",
+               coalesce(c.config -> 'enable-table-health' = 'true'::jsonb, false)
+                   AS "warehouse_enabled!",
+               array(SELECT DISTINCT p.value FROM table_properties p
+                     WHERE p.warehouse_id = w.warehouse_id AND p.key = $3)
+                   AS "health_properties!"
+        FROM warehouse w
+        LEFT JOIN health_warehouse h ON h.warehouse_id = w.warehouse_id
+        LEFT JOIN task_config c ON c.warehouse_id = w.warehouse_id AND c.queue_name = $2
+        WHERE h.warehouse_id IS NULL OR h.enumerated_version < $1
+        "#,
+        version,
+        table_health_queue::QUEUE_NAME.as_str(),
+        table_health::PROPERTY_HEALTH_ENABLED,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error listing warehouses to enumerate".to_string()))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| WarehouseToEnumerate {
+            project_id: std::sync::Arc::new(lakekeeper::ProjectId::from_db_unchecked(
+                row.project_id,
+            )),
+            warehouse_id: row.warehouse_id.into(),
+            warehouse_enabled: row.warehouse_enabled,
+            health_properties: row.health_properties,
         })
         .collect())
 }

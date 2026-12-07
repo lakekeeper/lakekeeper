@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     WarehouseId,
-    service::{TableId, tasks::TaskId},
+    service::{ArcProjectId, TableId, tasks::TaskId},
 };
 
 /// Version of the measurement code. Stored with every result and in the task's execution details.
@@ -270,12 +270,33 @@ pub struct EarlierMeasurement {
     pub retry: bool,
 }
 
+/// A table that an enumeration measures if health is on for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableNeedingMeasurement {
+    pub table_id: TableId,
+    /// Namespace and table name.
+    pub name: Vec<String>,
+    /// The table's [`PROPERTY_HEALTH_ENABLED`], if set.
+    pub health_property: Option<String>,
+}
+
 /// A waiting measurement of a table, as turning the warehouse switch off sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingMeasurement {
     pub task_id: TaskId,
     /// The table's [`PROPERTY_HEALTH_ENABLED`], if set.
     pub health_property: Option<String>,
+}
+
+/// A warehouse whose tables were not enumerated for the current measurement version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarehouseToEnumerate {
+    pub project_id: ArcProjectId,
+    pub warehouse_id: WarehouseId,
+    /// The warehouse switch `enable-table-health`.
+    pub warehouse_enabled: bool,
+    /// The distinct values of [`PROPERTY_HEALTH_ENABLED`] on the warehouse's tables.
+    pub health_properties: Vec<String>,
 }
 
 /// Whether a run's result was stored.

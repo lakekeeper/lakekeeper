@@ -11,7 +11,7 @@ use crate::{
         CatalogStore, TableId, Transaction,
         table_health::{
             EarlierMeasurement, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
-            WaitingMeasurement,
+            TableNeedingMeasurement, WaitingMeasurement, WarehouseToEnumerate,
         },
     },
 };
@@ -94,12 +94,44 @@ where
         Self::delete_table_health_impl(warehouse_id, table_ids, transaction).await
     }
 
+    /// A page of the warehouse's Iceberg tables, soft-deleted ones included and staged ones
+    /// left out, that have no stored result or one of a version older than `version`. Ordered by
+    /// table id, starting after `after`.
+    async fn list_tables_needing_measurement(
+        warehouse_id: WarehouseId,
+        version: i32,
+        after: Option<TableId>,
+        limit: i64,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<Vec<TableNeedingMeasurement>> {
+        Self::list_tables_needing_measurement_impl(warehouse_id, version, after, limit, transaction)
+            .await
+    }
+
+    /// Record that the warehouse's tables were enumerated for `version`. A newer recorded
+    /// version is kept.
+    async fn set_health_enumerated(
+        warehouse_id: WarehouseId,
+        version: i32,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<()> {
+        Self::set_health_enumerated_impl(warehouse_id, version, transaction).await
+    }
+
     /// The waiting `table_health` measurements of the warehouse's tables, retries included.
     async fn list_waiting_health_measurements(
         warehouse_id: WarehouseId,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> super::Result<Vec<WaitingMeasurement>> {
         Self::list_waiting_health_measurements_impl(warehouse_id, transaction).await
+    }
+
+    /// The warehouses without a recorded enumeration of `version` or a newer one.
+    async fn list_warehouses_to_enumerate(
+        version: i32,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<Vec<WarehouseToEnumerate>> {
+        Self::list_warehouses_to_enumerate_impl(version, transaction).await
     }
 
     /// Move each table's waiting `table_health` measurement to its `due` time if it waits

@@ -1013,11 +1013,33 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<()>;
 
+    /// See [`CatalogTableHealthOps::list_tables_needing_measurement`].
+    async fn list_tables_needing_measurement_impl<'a>(
+        warehouse_id: WarehouseId,
+        version: i32,
+        after: Option<TableId>,
+        limit: i64,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Vec<crate::service::table_health::TableNeedingMeasurement>>;
+
+    /// See [`CatalogTableHealthOps::set_health_enumerated`].
+    async fn set_health_enumerated_impl<'a>(
+        warehouse_id: WarehouseId,
+        version: i32,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<()>;
+
     /// See [`CatalogTableHealthOps::list_waiting_health_measurements`].
     async fn list_waiting_health_measurements_impl<'a>(
         warehouse_id: WarehouseId,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Vec<crate::service::table_health::WaitingMeasurement>>;
+
+    /// See [`CatalogTableHealthOps::list_warehouses_to_enumerate`].
+    async fn list_warehouses_to_enumerate_impl<'a>(
+        version: i32,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Vec<crate::service::table_health::WarehouseToEnumerate>>;
 
     /// See [`CatalogTableHealthOps::move_health_measurements_earlier`].
     async fn move_health_measurements_earlier_impl<'a>(
