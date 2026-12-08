@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use iceberg::spec::{DataContentType, Snapshot, TableMetadata};
 use lakekeeper_maintenance_rules::{
+    DELETE_FILE_THRESHOLD,
+    compaction::{adds_delete_files, since_last_rewrite},
     expire_snapshots::{
         ExpireSnapshotsSettings, MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT, RetentionPolicy,
         is_expire_snapshots_enabled, is_gc_enabled, keeps_paimon_snapshot, snapshots_to_retain,
@@ -372,6 +374,93 @@ pub(super) fn snapshots_past_retention(metadata: &TableMetadata, now_ms: i64) ->
             "min-snapshots-to-keep": policy.min_snapshots_to_keep,
             "warning-count": MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT,
         }),
+    })
+}
+
+/// The alive equality-delete files of a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EqualityDeleteFiles {
+    count: u64,
+    /// `None` once a file lacks its record count.
+    records: Option<i64>,
+    bytes: i64,
+    /// The first [`MAX_EXAMPLES`] by path, with their bytes.
+    examples: Vec<(String, i64)>,
+}
+
+impl Default for EqualityDeleteFiles {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            records: Some(0),
+            bytes: 0,
+            examples: Vec::new(),
+        }
+    }
+}
+
+impl EqualityDeleteFiles {
+    /// Count an alive equality-delete entry whose file has `bytes` bytes.
+    pub(super) fn add(&mut self, entry: &ManifestEntryStats<'_>, bytes: i64) {
+        self.count += 1;
+        add(
+            &mut self.records,
+            entry.record_count.filter(|count| *count >= 0),
+        );
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.add_examples([(entry.file_path.to_string(), bytes)]);
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        add(&mut self.records, other.records);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.add_examples(other.examples);
+    }
+
+    fn add_examples(&mut self, examples: impl IntoIterator<Item = (String, i64)>) {
+        self.examples.extend(examples);
+        self.examples.sort_unstable();
+        self.examples.truncate(MAX_EXAMPLES);
+    }
+}
+
+/// [`FindingKind::EqualityDeletes`] if the current snapshot has live equality-delete `files`.
+/// The evidence names their number, records and bytes, the first [`MAX_EXAMPLES`] by path, and
+/// the commits since the last rewrite that added delete files other than deletion vectors
+/// ([`adds_delete_files`]). A `warning` from [`DELETE_FILE_THRESHOLD`] such commits on, the
+/// delete-commit trigger of compaction: a data file collects about one delete file per commit,
+/// and compaction rewrites a file with that many.
+pub(super) fn equality_deletes(
+    metadata: &TableMetadata,
+    files: &EqualityDeleteFiles,
+) -> Option<Finding> {
+    if files.count == 0 {
+        return None;
+    }
+    let commits = since_last_rewrite(metadata)
+        .filter(|snapshot| adds_delete_files(snapshot))
+        .count();
+    let severity = if commits >= DELETE_FILE_THRESHOLD as usize {
+        Severity::Warning
+    } else {
+        Severity::Info
+    };
+    Some(Finding {
+        kind: FindingKind::EqualityDeletes,
+        severity,
+        evidence: json!({
+            "count": files.count,
+            "records": files.records,
+            "bytes": files.bytes,
+            "delete-commits": commits,
+            "examples": files
+                .examples
+                .iter()
+                .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
+                .collect::<Vec<_>>(),
+        }),
+        thresholds: json!({"delete-file-threshold": DELETE_FILE_THRESHOLD}),
     })
 }
 
@@ -945,5 +1034,139 @@ mod tests {
 
         assert_eq!(severity(19), Severity::Info);
         assert_eq!(severity(20), Severity::Warning);
+    }
+
+    /// A snapshot's id, parent, operation and summary.
+    type Commit<'a> = (i64, Option<i64>, &'a str, &'a [(&'a str, &'a str)]);
+
+    /// A table whose `main` is the first of `commits`.
+    fn commits_metadata(commits: &[Commit<'_>]) -> TableMetadata {
+        serde_json::from_value(json!({
+            "format-version": 2,
+            "table-uuid": "fb072c92-a02b-11e9-ae9c-1bb7bc9eca94",
+            "location": "memory://t",
+            "last-sequence-number": commits.iter().map(|(id, ..)| *id).max(),
+            "last-updated-ms": NOW_MS,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "current-snapshot-id": commits[0].0,
+            "snapshots": commits.iter().map(|(id, parent, operation, summary)| {
+                let mut summary: serde_json::Map<_, _> = summary
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), json!(value)))
+                    .collect();
+                summary.insert("operation".to_string(), json!(operation));
+                json!({
+                    "snapshot-id": id,
+                    "parent-snapshot-id": parent,
+                    "sequence-number": id,
+                    "timestamp-ms": NOW_MS,
+                    "manifest-list": format!("memory://t/snap-{id}.avro"),
+                    "summary": summary,
+                    "schema-id": 0,
+                })
+            }).collect::<Vec<_>>(),
+            "refs": {"main": {"snapshot-id": commits[0].0, "type": "branch"}},
+        }))
+        .unwrap()
+    }
+
+    const ADDS_DELETES: &[(&str, &str)] = &[("added-delete-files", "1")];
+
+    fn equality_delete_files(paths: &[&str]) -> EqualityDeleteFiles {
+        let mut files = EqualityDeleteFiles::default();
+        for path in paths {
+            files.add(
+                &ManifestEntryStats {
+                    file_path: path,
+                    ..entry(DataContentType::EqualityDeletes, Some(10))
+                },
+                100,
+            );
+        }
+        files
+    }
+
+    #[test]
+    fn no_equality_delete_files_are_no_finding() {
+        let metadata = commits_metadata(&[(1, None, "append", ADDS_DELETES)]);
+
+        assert_eq!(
+            equality_deletes(&metadata, &EqualityDeleteFiles::default()),
+            None
+        );
+    }
+
+    /// Only 6 counts: the `replace` 5 doesn't, 3 added only a deletion vector, and 2 is before
+    /// the rewrite 4.
+    #[test]
+    fn equality_delete_files_are_a_finding_with_the_commits_since_the_last_rewrite() {
+        let metadata = commits_metadata(&[
+            (6, Some(5), "overwrite", ADDS_DELETES),
+            (5, Some(4), "replace", ADDS_DELETES),
+            (4, Some(3), "replace", &[("deleted-data-files", "3")]),
+            (
+                3,
+                Some(2),
+                "delete",
+                &[("added-delete-files", "1"), ("added-dvs", "1")],
+            ),
+            (2, None, "append", ADDS_DELETES),
+        ]);
+
+        assert_eq!(
+            equality_deletes(&metadata, &equality_delete_files(&["b", "a"])),
+            Some(Finding {
+                kind: FindingKind::EqualityDeletes,
+                severity: Severity::Info,
+                evidence: json!({
+                    "count": 2,
+                    "records": 20,
+                    "bytes": 200,
+                    "delete-commits": 1,
+                    "examples": [{"path": "a", "bytes": 100}, {"path": "b", "bytes": 100}],
+                }),
+                thresholds: json!({"delete-file-threshold": 3}),
+            })
+        );
+    }
+
+    #[test]
+    fn three_delete_commits_since_the_last_rewrite_are_a_warning() {
+        let metadata = commits_metadata(&[
+            (4, Some(3), "append", ADDS_DELETES),
+            (3, Some(2), "overwrite", ADDS_DELETES),
+            (2, Some(1), "delete", ADDS_DELETES),
+            (1, None, "append", &[]),
+        ]);
+
+        let finding = equality_deletes(&metadata, &equality_delete_files(&["a"])).unwrap();
+
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.evidence["delete-commits"], 3);
+    }
+
+    #[test]
+    fn merged_files_keep_the_first_five_by_path_and_a_missing_record_count_is_null() {
+        let mut files = equality_delete_files(&["f", "d", "b"]);
+        let mut other = equality_delete_files(&["e", "c", "a", "g"]);
+        other.add(&entry(DataContentType::EqualityDeletes, None), 100);
+        files.merge(other);
+
+        let metadata = commits_metadata(&[(1, None, "append", &[])]);
+        let finding = equality_deletes(&metadata, &files).unwrap();
+
+        assert_eq!(finding.evidence["count"], 8);
+        assert_eq!(finding.evidence["records"], serde_json::Value::Null);
+        assert_eq!(
+            finding.evidence["examples"],
+            json!(["a", "b", "c", "d", "e"].map(|path| json!({"path": path, "bytes": 100})))
+        );
     }
 }

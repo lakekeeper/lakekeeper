@@ -19,10 +19,11 @@ use lakekeeper_manifest::{
 };
 
 use super::{
-    MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
+    Finding, MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
     findings::{
-        LengthMismatch, ScannedTotals, inconsistent_snapshot_summary, manifest_fragmentation,
-        manifest_length_mismatch, snapshots_past_retention, table_properties_not_understood,
+        EqualityDeleteFiles, LengthMismatch, ScannedTotals, equality_deletes,
+        inconsistent_snapshot_summary, manifest_fragmentation, manifest_length_mismatch,
+        snapshots_past_retention, table_properties_not_understood,
     },
 };
 
@@ -200,17 +201,35 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
             live_delete_bytes: totals.delete_bytes(),
             live_metadata_bytes,
         },
-        findings: manifest_length_mismatch(length_mismatches)
-            .into_iter()
-            .chain(inconsistent_snapshot_summary(metadata, totals.summary))
-            .chain(manifest_fragmentation(
-                small_manifests,
-                target_manifest_bytes,
-            ))
-            .collect(),
+        findings: scan_findings(
+            metadata,
+            &totals,
+            length_mismatches,
+            small_manifests,
+            target_manifest_bytes,
+        ),
         snapshot_id: Some(snapshot_id),
         manifests_read,
     }))
+}
+
+/// The findings of a scan of the current snapshot.
+fn scan_findings(
+    metadata: &TableMetadata,
+    totals: &ManifestTotals,
+    length_mismatches: Vec<LengthMismatch>,
+    small_manifests: Vec<(String, u64)>,
+    target_manifest_bytes: u64,
+) -> Vec<Finding> {
+    manifest_length_mismatch(length_mismatches)
+        .into_iter()
+        .chain(inconsistent_snapshot_summary(metadata, totals.summary))
+        .chain(manifest_fragmentation(
+            small_manifests,
+            target_manifest_bytes,
+        ))
+        .chain(equality_deletes(metadata, &totals.equality_deletes))
+        .collect()
 }
 
 /// Sizes of the statistics and partition statistics files of a snapshot.
@@ -305,6 +324,7 @@ struct ManifestTotals {
     missing_file_size: Option<String>,
     /// The snapshot summary's totals as the alive entries give them.
     summary: ScannedTotals,
+    equality_deletes: EqualityDeleteFiles,
 }
 
 impl ManifestTotals {
@@ -324,8 +344,12 @@ impl ManifestTotals {
                 self.deletion_vector_files
                     .insert(entry.file_path.to_string(), size);
             }
-            DataContentType::PositionDeletes | DataContentType::EqualityDeletes => {
+            DataContentType::PositionDeletes => {
                 self.delete_file_bytes = self.delete_file_bytes.saturating_add(size);
+            }
+            DataContentType::EqualityDeletes => {
+                self.delete_file_bytes = self.delete_file_bytes.saturating_add(size);
+                self.equality_deletes.add(entry, size);
             }
         }
     }
@@ -341,6 +365,7 @@ impl ManifestTotals {
             self.missing_file_size = other.missing_file_size;
         }
         self.summary.merge(other.summary);
+        self.equality_deletes.merge(other.equality_deletes);
     }
 
     fn delete_bytes(&self) -> i64 {
@@ -665,7 +690,18 @@ mod tests {
                     live_delete_bytes: 420,
                     live_metadata_bytes: expected_metadata_bytes,
                 },
-                findings: Vec::new(),
+                findings: vec![Finding {
+                    kind: FindingKind::EqualityDeletes,
+                    severity: Severity::Info,
+                    evidence: serde_json::json!({
+                        "count": 1,
+                        "records": 10,
+                        "bytes": 200,
+                        "delete-commits": 1,
+                        "examples": [{"path": "memory://t/data/e.parquet", "bytes": 200}],
+                    }),
+                    thresholds: serde_json::json!({"delete-file-threshold": 3}),
+                }],
                 snapshot_id: Some(SNAPSHOT_ID),
                 manifests_read: 2,
             })

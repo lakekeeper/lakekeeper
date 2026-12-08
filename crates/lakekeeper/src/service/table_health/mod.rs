@@ -53,6 +53,9 @@ pub enum FindingKind {
     TablePropertiesNotUnderstood,
     /// Snapshots or refs that snapshot expiry would remove under the table's retention.
     SnapshotsPastRetention,
+    /// Live equality-delete files, which every read of an older data file in their partition
+    /// applies.
+    EqualityDeletes,
 }
 
 /// Severity of a [`Finding`].
