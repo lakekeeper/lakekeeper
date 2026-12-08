@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use iceberg::spec::{DataContentType, Snapshot, TableMetadata};
 use lakekeeper_maintenance_rules::{
-    DELETE_FILE_THRESHOLD,
+    DEFAULT_MIN_INPUT_FILES, DELETE_FILE_THRESHOLD,
     compaction::{adds_delete_files, default_min_file_size_bytes, since_last_rewrite},
     expire_snapshots::{
         ExpireSnapshotsSettings, MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT, RetentionPolicy,
@@ -534,6 +534,62 @@ pub(super) fn small_files_to_repartition(
         thresholds: json!({
             "target-file-size-bytes": target,
             "min-file-size-bytes": default_min_file_size_bytes(target),
+        }),
+    })
+}
+
+/// The alive data files of a scan below the min file size.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct SmallFilesToCompact {
+    count: u64,
+    bytes: i64,
+    /// The first [`MAX_EXAMPLES`] by path, with their bytes.
+    examples: Vec<(String, i64)>,
+}
+
+impl SmallFilesToCompact {
+    /// Count `entry` if it is a data file of `bytes` below `min_file_size`.
+    pub(super) fn add(&mut self, entry: &ManifestEntryStats<'_>, bytes: i64, min_file_size: u64) {
+        if entry.content != DataContentType::Data
+            || u64::try_from(bytes).is_ok_and(|bytes| bytes >= min_file_size)
+        {
+            return;
+        }
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        keep_first_examples(&mut self.examples, [(entry.file_path.to_string(), bytes)]);
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        keep_first_examples(&mut self.examples, other.examples);
+    }
+}
+
+/// [`FindingKind::SmallFilesToCompact`] if the current snapshot has at least
+/// [`DEFAULT_MIN_INPUT_FILES`] small `files`, at `target` bytes. The evidence names their number,
+/// bytes and the first [`MAX_EXAMPLES`] by path.
+pub(super) fn small_files_to_compact(files: &SmallFilesToCompact, target: u64) -> Option<Finding> {
+    if files.count < u64::from(DEFAULT_MIN_INPUT_FILES) {
+        return None;
+    }
+    Some(Finding {
+        kind: FindingKind::SmallFilesToCompact,
+        severity: Severity::Info,
+        evidence: json!({
+            "count": files.count,
+            "bytes": files.bytes,
+            "examples": files
+                .examples
+                .iter()
+                .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
+                .collect::<Vec<_>>(),
+        }),
+        thresholds: json!({
+            "target-file-size-bytes": target,
+            "min-file-size-bytes": default_min_file_size_bytes(target),
+            "min-files": DEFAULT_MIN_INPUT_FILES,
         }),
     })
 }
@@ -1278,6 +1334,57 @@ mod tests {
         assert_eq!(
             small_files_to_repartition(&SmallFilesToRepartition::default(), 128),
             None
+        );
+    }
+
+    #[test]
+    fn five_small_data_files_are_a_finding_with_the_first_five_by_path() {
+        let data = |path| ManifestEntryStats {
+            file_path: path,
+            ..entry(DataContentType::Data, Some(1))
+        };
+        let mut files = SmallFilesToCompact::default();
+        for path in ["f", "d", "b"] {
+            files.add(&data(path), 10, 96);
+        }
+        files.add(&data("at-the-min"), 96, 96);
+        files.add(&entry(DataContentType::PositionDeletes, Some(1)), 10, 96);
+        let mut other = SmallFilesToCompact::default();
+        for path in ["e", "c", "a"] {
+            other.add(&data(path), 20, 96);
+        }
+
+        let mut four = files.clone();
+        four.merge(SmallFilesToCompact {
+            count: 1,
+            bytes: 20,
+            examples: vec![("a".to_string(), 20)],
+        });
+        assert_eq!(small_files_to_compact(&four, 128), None);
+
+        files.merge(other);
+        assert_eq!(
+            small_files_to_compact(&files, 128),
+            Some(Finding {
+                kind: FindingKind::SmallFilesToCompact,
+                severity: Severity::Info,
+                evidence: json!({
+                    "count": 6,
+                    "bytes": 90,
+                    "examples": [
+                        {"path": "a", "bytes": 20},
+                        {"path": "b", "bytes": 10},
+                        {"path": "c", "bytes": 20},
+                        {"path": "d", "bytes": 10},
+                        {"path": "e", "bytes": 20},
+                    ],
+                }),
+                thresholds: json!({
+                    "target-file-size-bytes": 128,
+                    "min-file-size-bytes": 96,
+                    "min-files": 5,
+                }),
+            })
         );
     }
 }

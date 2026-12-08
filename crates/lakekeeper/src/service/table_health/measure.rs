@@ -28,10 +28,10 @@ use lakekeeper_manifest::{
 use super::{
     Finding, MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
     findings::{
-        EqualityDeleteFiles, LengthMismatch, ScannedTotals, SmallFilesToRepartition,
-        equality_deletes, inconsistent_snapshot_summary, manifest_fragmentation,
-        manifest_length_mismatch, small_files_to_repartition, snapshots_past_retention,
-        table_properties_not_understood,
+        EqualityDeleteFiles, LengthMismatch, ScannedTotals, SmallFilesToCompact,
+        SmallFilesToRepartition, equality_deletes, inconsistent_snapshot_summary,
+        manifest_fragmentation, manifest_length_mismatch, small_files_to_compact,
+        small_files_to_repartition, snapshots_past_retention, table_properties_not_understood,
     },
 };
 
@@ -236,6 +236,10 @@ fn scan_findings(
             &totals.small_files_to_repartition,
             target_file_bytes(metadata),
         ))
+        .chain(small_files_to_compact(
+            &totals.small_files_to_compact,
+            target_file_bytes(metadata),
+        ))
         .collect()
 }
 
@@ -246,20 +250,18 @@ fn target_file_bytes(metadata: &TableMetadata) -> u64 {
         .unwrap_or(DEFAULT_TARGET_FILE_SIZE_BYTES)
 }
 
-/// The [`ManifestTotals`] of `manifest`. `to_repartition` maps the manifests whose files need
-/// re-partitioning to their spec ids.
+/// The [`ManifestTotals`] of `manifest`, with data files below `min_file_bytes` small.
+/// `to_repartition` maps the manifests whose files need re-partitioning to their spec ids.
 fn manifest_totals(
     bytes: &[u8],
     manifest: &ManifestRef,
     to_repartition: &HashMap<String, i32>,
     min_file_bytes: u64,
 ) -> Result<ManifestTotals, ReadError> {
-    let to_repartition = to_repartition
-        .get(&manifest.path)
-        .map(|spec_id| (*spec_id, min_file_bytes));
+    let repartition_spec_id = to_repartition.get(&manifest.path).copied();
     let mut totals = ManifestTotals::default();
     visit_manifest_stats(bytes, &manifest.path, |entry| {
-        totals.add(&entry, to_repartition);
+        totals.add(&entry, min_file_bytes, repartition_spec_id);
         Ok(())
     })?;
     Ok(totals)
@@ -368,12 +370,18 @@ struct ManifestTotals {
     summary: ScannedTotals,
     equality_deletes: EqualityDeleteFiles,
     small_files_to_repartition: SmallFilesToRepartition,
+    small_files_to_compact: SmallFilesToCompact,
 }
 
 impl ManifestTotals {
-    /// Count `entry`. `to_repartition` is the spec id and min file size if the entry's manifest
-    /// needs re-partitioning.
-    fn add(&mut self, entry: &ManifestEntryStats<'_>, to_repartition: Option<(i32, u64)>) {
+    /// Count `entry`, a small data file if below `min_file_size`. `repartition_spec_id` is the
+    /// spec id if the entry's manifest needs re-partitioning.
+    fn add(
+        &mut self,
+        entry: &ManifestEntryStats<'_>,
+        min_file_size: u64,
+        repartition_spec_id: Option<i32>,
+    ) {
         if !entry.alive {
             return;
         }
@@ -386,7 +394,8 @@ impl ManifestTotals {
         match entry.content {
             DataContentType::Data => {
                 self.data_bytes = self.data_bytes.saturating_add(size);
-                if let Some((spec_id, min_file_size)) = to_repartition {
+                self.small_files_to_compact.add(entry, size, min_file_size);
+                if let Some(spec_id) = repartition_spec_id {
                     self.small_files_to_repartition
                         .add(entry, size, spec_id, min_file_size);
                 }
@@ -419,6 +428,8 @@ impl ManifestTotals {
         self.equality_deletes.merge(other.equality_deletes);
         self.small_files_to_repartition
             .merge(other.small_files_to_repartition);
+        self.small_files_to_compact
+            .merge(other.small_files_to_compact);
     }
 
     fn delete_bytes(&self) -> i64 {
@@ -916,7 +927,8 @@ mod tests {
     }
 
     /// Five data manifests of the current spec with one data file of 1000 bytes each are small at
-    /// the default target, and none is small at a 1000-byte table target.
+    /// the default target, and none is small at a 1000-byte table target. Their five data files
+    /// are small either way.
     #[tokio::test]
     async fn small_data_manifests_are_a_fragmentation_finding() {
         let file_io = FileIO::new_with_memory();
@@ -980,24 +992,43 @@ mod tests {
             MeasureOutcome::Measured(measurement) => measurement.findings,
             MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
         };
+        let small_files = Finding {
+            kind: FindingKind::SmallFilesToCompact,
+            severity: Severity::Info,
+            evidence: serde_json::json!({
+                "count": 5,
+                "bytes": 5000,
+                "examples": (0..5)
+                    .map(|i| serde_json::json!({"path": format!("memory://t/data/{i}.parquet"), "bytes": 1000}))
+                    .collect::<Vec<_>>(),
+            }),
+            thresholds: serde_json::json!({
+                "target-file-size-bytes": 512 * 1024 * 1024,
+                "min-file-size-bytes": 384 * 1024 * 1024,
+                "min-files": 5,
+            }),
+        };
         assert_eq!(
             findings(default_target),
-            vec![Finding {
-                kind: FindingKind::ManifestFragmentation,
-                severity: Severity::Info,
-                evidence: serde_json::json!({
-                    "count": 5,
-                    "bytes": bytes,
-                    "manifests-after-rewrite": 1,
-                    "examples": examples,
-                }),
-                thresholds: serde_json::json!({
-                    "target-manifest-size-bytes": 8 * 1024 * 1024,
-                    "min-manifests": 5,
-                }),
-            }]
+            vec![
+                Finding {
+                    kind: FindingKind::ManifestFragmentation,
+                    severity: Severity::Info,
+                    evidence: serde_json::json!({
+                        "count": 5,
+                        "bytes": bytes,
+                        "manifests-after-rewrite": 1,
+                        "examples": examples,
+                    }),
+                    thresholds: serde_json::json!({
+                        "target-manifest-size-bytes": 8 * 1024 * 1024,
+                        "min-manifests": 5,
+                    }),
+                },
+                small_files.clone()
+            ]
         );
-        assert_eq!(findings(table_target), Vec::new());
+        assert_eq!(findings(table_target), vec![small_files]);
     }
 
     /// The data manifest's live files of 1000 and 2000 bytes are under spec 0, and the current
@@ -1092,6 +1123,7 @@ mod tests {
                 "deleted",
                 None,
             ),
+            0,
             None,
         );
         assert_eq!(totals.missing_file_size, None);
@@ -1103,6 +1135,7 @@ mod tests {
                 "negative",
                 Some(-1),
             ),
+            0,
             None,
         );
         totals.add(
@@ -1112,6 +1145,7 @@ mod tests {
                 "missing",
                 None,
             ),
+            0,
             None,
         );
 
@@ -1131,9 +1165,9 @@ mod tests {
             )
         };
         let mut first = ManifestTotals::default();
-        first.add(&deletion_vector(4), None);
+        first.add(&deletion_vector(4), 0, None);
         let mut second = ManifestTotals::default();
-        second.add(&deletion_vector(44), None);
+        second.add(&deletion_vector(44), 0, None);
         second.add(
             &entry(
                 ManifestStatus::Added,
@@ -1141,6 +1175,7 @@ mod tests {
                 "e.parquet",
                 Some(200),
             ),
+            0,
             None,
         );
 

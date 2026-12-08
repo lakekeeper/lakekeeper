@@ -59,6 +59,8 @@ pub enum FindingKind {
     /// Data files below the min file size, written under an earlier partition spec than the
     /// current partitioned one: compaction re-partitions them.
     SmallFilesToRepartition,
+    /// At least as many data files below the min file size as a compaction group needs.
+    SmallFilesToCompact,
 }
 
 /// Severity of a [`Finding`].
