@@ -559,7 +559,14 @@ async fn scan<C: CatalogStore>(
     );
     let started = tokio::time::Instant::now();
     let scan = async {
-        let mut measured = std::pin::pin!(measure(metadata, metadata_location, reader, &tracker));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut measured = std::pin::pin!(measure(
+            metadata,
+            metadata_location,
+            reader,
+            &tracker,
+            now_ms,
+        ));
         tokio::select! {
             result = &mut measured => (result, false),
             () = tokio::time::sleep(max_run_time) => {

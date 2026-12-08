@@ -22,7 +22,7 @@ use super::{
     MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
     findings::{
         LengthMismatch, ScannedTotals, inconsistent_snapshot_summary, manifest_fragmentation,
-        manifest_length_mismatch, table_properties_not_understood,
+        manifest_length_mismatch, snapshots_past_retention, table_properties_not_understood,
     },
 };
 
@@ -42,7 +42,7 @@ pub enum MeasureError {
 /// Reads the size of `metadata_location`, the current snapshot's manifest list and its manifests
 /// through `reader`. Never lists storage. An encrypted table, an alive file without a size, a
 /// file that can't be parsed and a file that doesn't exist end as
-/// [`MeasureOutcome::NotMeasurable`].
+/// [`MeasureOutcome::NotMeasurable`]. Snapshot retention is checked at `now_ms`.
 ///
 /// # Errors
 /// [`MeasureError::Cancelled`] once `tracker` is cancelled; [`MeasureError::Read`] for storage
@@ -52,6 +52,7 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
     metadata_location: &Location,
     reader: &ManifestReader<P>,
     tracker: &ProgressTracker,
+    now_ms: i64,
 ) -> Result<MeasureOutcome, MeasureError> {
     if is_encrypted(metadata) {
         return Ok(MeasureOutcome::NotMeasurable(
@@ -63,6 +64,9 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
             measurement
                 .findings
                 .extend(table_properties_not_understood(metadata.properties()));
+            measurement
+                .findings
+                .extend(snapshots_past_retention(metadata, now_ms));
             Ok(MeasureOutcome::Measured(measurement))
         }
         Ok(outcome) => Ok(outcome),
@@ -624,6 +628,7 @@ mod tests {
                 lakekeeper_manifest::parse_gate::ParseSlots::new(false),
             ),
             tracker,
+            chrono::Utc::now().timestamp_millis(),
         )
         .await
     }

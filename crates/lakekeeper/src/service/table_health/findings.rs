@@ -4,6 +4,10 @@ use std::collections::HashMap;
 
 use iceberg::spec::{DataContentType, Snapshot, TableMetadata};
 use lakekeeper_maintenance_rules::{
+    expire_snapshots::{
+        ExpireSnapshotsSettings, MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT, RetentionPolicy,
+        is_expire_snapshots_enabled, is_gc_enabled, keeps_paimon_snapshot, snapshots_to_retain,
+    },
     rewrite_manifests::{MIN_INPUT_MANIFESTS, has_work, manifest_target_count},
     table_properties::property_warnings,
 };
@@ -302,6 +306,72 @@ pub(super) fn table_properties_not_understood(
             "examples": examples,
         }),
         thresholds: json!({}),
+    })
+}
+
+/// [`FindingKind::SnapshotsPastRetention`] if snapshot expiry would remove snapshots or refs at
+/// `now_ms`, under the table's retention properties and Iceberg's defaults. None for a table that
+/// expiry refuses: `gc.enabled` or the Lakekeeper expire switch off, a snapshot written by Paimon,
+/// or a retention value that isn't used as written (see [`table_properties_not_understood`]).
+///
+/// The evidence names the number of such snapshots and the oldest [`MAX_EXAMPLES`], and the
+/// number of such refs and the first [`MAX_EXAMPLES`] by name. A `warning` from
+/// [`MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT`] snapshots on, at which an expiry is due.
+pub(super) fn snapshots_past_retention(metadata: &TableMetadata, now_ms: i64) -> Option<Finding> {
+    let properties = metadata.properties();
+    if !is_gc_enabled(properties)
+        || is_expire_snapshots_enabled(properties) == Some(false)
+        || keeps_paimon_snapshot(metadata)
+    {
+        return None;
+    }
+    let policy = RetentionPolicy::resolve(properties, &ExpireSnapshotsSettings::default())
+        .ok()
+        .filter(|policy| policy.min_snapshots_to_keep >= 1)?;
+    let (retained_refs, retained) = snapshots_to_retain(metadata, &policy, now_ms);
+    let mut snapshots: Vec<_> = metadata
+        .snapshots()
+        .filter(|snapshot| !retained.contains(&snapshot.snapshot_id()))
+        .collect();
+    let mut refs: Vec<_> = metadata
+        .refs()
+        .keys()
+        .filter(|name| !retained_refs.contains_key(*name))
+        .collect();
+    if snapshots.is_empty() && refs.is_empty() {
+        return None;
+    }
+    snapshots.sort_unstable_by_key(|snapshot| (snapshot.timestamp_ms(), snapshot.snapshot_id()));
+    refs.sort_unstable();
+    let severity = if snapshots.len() >= MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT as usize {
+        Severity::Warning
+    } else {
+        Severity::Info
+    };
+    Some(Finding {
+        kind: FindingKind::SnapshotsPastRetention,
+        severity,
+        evidence: json!({
+            "count": snapshots.len(),
+            "examples": snapshots
+                .iter()
+                .take(MAX_EXAMPLES)
+                .map(|s| json!({"snapshot-id": s.snapshot_id(), "timestamp-ms": s.timestamp_ms()}))
+                .collect::<Vec<_>>(),
+            "ref-count": refs.len(),
+            // A ref name can be long; cut it like a property value.
+            "ref-examples": refs
+                .iter()
+                .take(MAX_EXAMPLES)
+                .map(|name| name.chars().take(MAX_VALUE_CHARS).collect::<String>())
+                .collect::<Vec<_>>(),
+        }),
+        thresholds: json!({
+            "max-snapshot-age-ms": policy.max_snapshot_age_ms,
+            "max-ref-age-ms": policy.max_ref_age_ms,
+            "min-snapshots-to-keep": policy.min_snapshots_to_keep,
+            "warning-count": MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT,
+        }),
     })
 }
 
@@ -681,5 +751,199 @@ mod tests {
                 .unwrap();
 
         assert_eq!(finding.evidence["commit-adds-up"], json!(null));
+    }
+
+    const NOW_MS: i64 = 1_700_000_000_000;
+    const DAY_MS: i64 = 86_400_000;
+
+    /// A table with a snapshot per `(id, parent, age in ms)`, `main` on the first one, and `refs`
+    /// as JSON. Built from JSON: the metadata builder refuses snapshots older than the table.
+    fn retention_metadata(
+        properties: &[(&str, &str)],
+        snapshots: &[(i64, Option<i64>, i64)],
+        refs: serde_json::Value,
+    ) -> TableMetadata {
+        let mut refs = refs;
+        refs["main"] = json!({"snapshot-id": snapshots[0].0, "type": "branch"});
+        serde_json::from_value(json!({
+            "format-version": 2,
+            "table-uuid": "fb072c92-a02b-11e9-ae9c-1bb7bc9eca94",
+            "location": "memory://t",
+            "last-sequence-number": snapshots.iter().map(|(id, ..)| *id).max(),
+            "last-updated-ms": NOW_MS,
+            "last-column-id": 0,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": properties.iter().copied().collect::<HashMap<_, _>>(),
+            "current-snapshot-id": snapshots[0].0,
+            "snapshots": snapshots.iter().map(|(id, parent, age)| json!({
+                "snapshot-id": id,
+                "parent-snapshot-id": parent,
+                "sequence-number": id,
+                "timestamp-ms": NOW_MS - age,
+                "manifest-list": format!("memory://t/snap-{id}.avro"),
+                "summary": {"operation": "append"},
+                "schema-id": 0,
+            })).collect::<Vec<_>>(),
+            "refs": refs,
+        }))
+        .unwrap()
+    }
+
+    /// `main` at 3, one hour old; its ancestors 2 and 1 are six and seven days old.
+    const CHAIN: [(i64, Option<i64>, i64); 3] = [
+        (3, Some(2), DAY_MS / 24),
+        (2, Some(1), 6 * DAY_MS),
+        (1, None, 7 * DAY_MS),
+    ];
+
+    #[test]
+    fn snapshots_older_than_the_retention_are_a_finding_oldest_first() {
+        let metadata = retention_metadata(&[], &CHAIN, json!({}));
+
+        assert_eq!(
+            snapshots_past_retention(&metadata, NOW_MS),
+            Some(Finding {
+                kind: FindingKind::SnapshotsPastRetention,
+                severity: Severity::Info,
+                evidence: json!({
+                    "count": 2,
+                    "examples": [
+                        {"snapshot-id": 1, "timestamp-ms": NOW_MS - 7 * DAY_MS},
+                        {"snapshot-id": 2, "timestamp-ms": NOW_MS - 6 * DAY_MS},
+                    ],
+                    "ref-count": 0,
+                    "ref-examples": [],
+                }),
+                thresholds: json!({
+                    "max-snapshot-age-ms": 5 * DAY_MS,
+                    "max-ref-age-ms": i64::MAX,
+                    "min-snapshots-to-keep": 1,
+                    "warning-count": 20,
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn a_ref_past_its_max_age_is_a_finding_and_a_ref_keeps_its_snapshot() {
+        let metadata = retention_metadata(
+            &[],
+            &CHAIN,
+            json!({
+                "old": {"snapshot-id": 1, "type": "tag", "max-ref-age-ms": DAY_MS},
+                "kept": {"snapshot-id": 2, "type": "tag"},
+            }),
+        );
+
+        let finding = snapshots_past_retention(&metadata, NOW_MS).unwrap();
+
+        assert_eq!(
+            finding.evidence,
+            json!({
+                "count": 1,
+                "examples": [{"snapshot-id": 1, "timestamp-ms": NOW_MS - 7 * DAY_MS}],
+                "ref-count": 1,
+                "ref-examples": ["old"],
+            })
+        );
+    }
+
+    #[test]
+    fn table_properties_set_the_retention() {
+        let metadata = retention_metadata(
+            &[
+                (TableProperties::PROPERTY_MAX_SNAPSHOT_AGE_MS, "604800001"),
+                (TableProperties::PROPERTY_MIN_SNAPSHOTS_TO_KEEP, "2"),
+            ],
+            &CHAIN,
+            json!({}),
+        );
+
+        assert_eq!(snapshots_past_retention(&metadata, NOW_MS), None);
+    }
+
+    /// A table value below a day is raised to a day, unless the table's switch allows it.
+    #[test]
+    fn the_floor_keeps_snapshots_younger_than_a_day() {
+        let chain = [(2, Some(1), 1), (1, None, DAY_MS / 2)];
+        let short = (TableProperties::PROPERTY_MAX_SNAPSHOT_AGE_MS, "1");
+
+        let raised = retention_metadata(&[short], &chain, json!({}));
+        assert_eq!(snapshots_past_retention(&raised, NOW_MS), None);
+
+        let switch = ("lakekeeper.history.expire.disable-min-age-check", "true");
+        let allowed = retention_metadata(&[short, switch], &chain, json!({}));
+        let finding = snapshots_past_retention(&allowed, NOW_MS).unwrap();
+        assert_eq!(finding.evidence["count"], 1);
+        assert_eq!(finding.thresholds["max-snapshot-age-ms"], 1);
+    }
+
+    #[test]
+    fn nothing_past_retention_is_no_finding() {
+        let metadata = retention_metadata(&[], &CHAIN, json!({}));
+
+        assert_eq!(
+            snapshots_past_retention(&metadata, NOW_MS - 6 * DAY_MS),
+            None
+        );
+        assert_eq!(
+            snapshots_past_retention(&retention_metadata(&[], &CHAIN[..1], json!({})), NOW_MS),
+            None
+        );
+    }
+
+    #[test]
+    fn a_table_that_expiry_refuses_is_no_finding() {
+        for properties in [
+            [(TableProperties::PROPERTY_GC_ENABLED, "false")],
+            [("lakekeeper.history.expire.enabled", "false")],
+            [(TableProperties::PROPERTY_MAX_SNAPSHOT_AGE_MS, "5d")],
+            [(TableProperties::PROPERTY_MIN_SNAPSHOTS_TO_KEEP, "0")],
+        ] {
+            let metadata = retention_metadata(&properties, &CHAIN, json!({}));
+            assert_eq!(
+                snapshots_past_retention(&metadata, NOW_MS),
+                None,
+                "{properties:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_snapshot_written_by_paimon_is_no_finding() {
+        let mut metadata =
+            serde_json::to_value(retention_metadata(&[], &CHAIN, json!({}))).unwrap();
+        metadata["snapshots"][2]["summary"]["paimon-commit-identity"] = json!("1");
+        let metadata: TableMetadata = serde_json::from_value(metadata).unwrap();
+
+        assert_eq!(snapshots_past_retention(&metadata, NOW_MS), None);
+    }
+
+    #[test]
+    fn twenty_snapshots_past_retention_are_a_warning() {
+        let chain = |old: i64| {
+            let mut chain = vec![(old + 1, Some(old), 0)];
+            chain.extend(
+                (1..=old)
+                    .rev()
+                    .map(|id| (id, (id > 1).then(|| id - 1), 6 * DAY_MS)),
+            );
+            chain
+        };
+
+        let severity = |old| {
+            snapshots_past_retention(&retention_metadata(&[], &chain(old), json!({})), NOW_MS)
+                .unwrap()
+                .severity
+        };
+
+        assert_eq!(severity(19), Severity::Info);
+        assert_eq!(severity(20), Severity::Warning);
     }
 }

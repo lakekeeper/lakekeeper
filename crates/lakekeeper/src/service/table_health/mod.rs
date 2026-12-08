@@ -51,6 +51,8 @@ pub enum FindingKind {
     ManifestFragmentation,
     /// A table property that health reads has a value that health doesn't use as written.
     TablePropertiesNotUnderstood,
+    /// Snapshots or refs that snapshot expiry would remove under the table's retention.
+    SnapshotsPastRetention,
 }
 
 /// Severity of a [`Finding`].
