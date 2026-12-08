@@ -119,6 +119,7 @@ impl CompressionCodec {
         }
     }
 
+    #[must_use]
     pub fn as_file_extension(self) -> &'static str {
         match self {
             CompressionCodec::None => "",
