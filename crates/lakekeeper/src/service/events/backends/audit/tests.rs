@@ -9,11 +9,17 @@ use super::{
     *,
 };
 use crate::{
-    api::management::v1::{
-        check::UserOrRole as AuthzUserOrRole,
-        grant::{ApplyGrants, ApplyGrantsRequest, RevokeSubtreeGrants, RevokeSubtreeGrantsRequest},
+    api::{
+        endpoints::{CatalogV1Endpoint, Endpoint},
+        management::v1::{
+            check::UserOrRole as AuthzUserOrRole,
+            grant::{
+                ApplyGrants, ApplyGrantsRequest, RevokeSubtreeGrants, RevokeSubtreeGrantsRequest,
+            },
+        },
     },
     audit::validate::contract_fields,
+    config::{MatchedEngines, TrinoEngineConfig, TrustedEngine},
     request_metadata::{RequestMetadata, RequestMetadataTestBuilder, UserAgent},
     server::views::{
         owner_property::{ProtectedPropertyModification, ProtectedViewVersionChange},
@@ -562,6 +568,7 @@ fn fixture_error() -> Arc<crate::service::events::AuthorizationError> {
 const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_single",
     "authz_succeeded_break_glass",
+    "authz_succeeded_trusted_engine",
     "authz_succeeded_plural",
     "authz_succeeded_action_entities",
     "authz_succeeded_actions_entity",
@@ -789,6 +796,43 @@ fn fixture_authz_succeeded_break_glass() {
     });
 
     assert_matches_fixture("authz_succeeded_break_glass", &contract_fields(record));
+}
+
+/// A trusted engine that skips authorization, on a catalog endpoint: the record names the
+/// engine as the source of the caller's privilege.
+#[test]
+fn fixture_authz_succeeded_trusted_engine() {
+    let endpoint = Endpoint::from(CatalogV1Endpoint::LoadTable);
+    let mut metadata = RequestMetadataTestBuilder::builder()
+        .actor(Actor::Principal(
+            UserId::try_from("oidc~trino").expect("valid test user id"),
+        ))
+        .matched_path(Some(Arc::from(endpoint.path())))
+        .request_method(endpoint.method())
+        .request_id(
+            FIXTURE_REQUEST_ID
+                .parse::<uuid::Uuid>()
+                .expect("fixed test uuid"),
+        )
+        .build();
+    metadata.set_engines(MatchedEngines::single(TrustedEngine::Trino(
+        TrinoEngineConfig {
+            owner_property: "trino.run-as-owner".to_string(),
+            identities: std::collections::HashMap::new(),
+            skip_authorization: true,
+        },
+    )));
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            metadata,
+            EventEntities::one(fixture_table_entity()),
+            vec![fixture_read_action()],
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_eq!(record["privilege_source"], "trusted_engine");
+    assert_matches_fixture("authz_succeeded_trusted_engine", &contract_fields(record));
 }
 
 /// Several actions and several entities in the same lists the single-item case uses. Also

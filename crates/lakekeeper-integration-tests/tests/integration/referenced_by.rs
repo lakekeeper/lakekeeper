@@ -468,10 +468,10 @@ async fn test_engine_skipping_authorization_loads_hidden_table(pool: PgPool) {
     );
     load(skipping_authorization).await.unwrap();
 
-    assert!(
-        load(request_with_engine()).await.is_err(),
-        "an engine that does not skip authorization is refused the hidden table"
-    );
+    // The chain is decided in chain order, so the hidden view answers for the engine that
+    // does not skip authorization.
+    let err = load(request_with_engine()).await.unwrap_err();
+    assert_view_not_found(&err);
 }
 
 // ---- DEFINER delegation tests ----

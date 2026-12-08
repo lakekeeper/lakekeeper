@@ -875,7 +875,8 @@ If a request matches an engine with `SKIP_AUTHORIZATION=true`, Lakekeeper allows
 - The setting covers the catalog API: the Iceberg REST API, the generic table API and S3 remote signing. Requests to the management API are authorized as before.
 - The setting covers reading and writing data. A matching request receives storage credentials and signed storage requests for every table in every project.
 - Lakekeeper does not evaluate `referenced-by` chains for such an engine. The engine enforces the security model of its views. The rules for the owner property are unchanged.
-- Lakekeeper still tells the authorizer about each namespace, table and view the engine creates or drops, so that the permissions of other clients keep working. The authorizer must therefore be reachable when the engine creates or drops an object.
+- Lakekeeper still tells the authorizer about each namespace, table and view the engine creates or drops, and about each table or view the engine moves to another namespace, so that the permissions of other clients keep working. The authorizer must therefore be reachable when the engine creates, drops or moves an object.
+- If a request of the engine names a role in the `x-assume-role` header, the authorizer still decides whether the caller may assume that role.
 - The [audit log](./logging.md#audit-logs) records such a request with `privilege_source` set to `trusted_engine`.
 
 Lakekeeper identifies the engine only by its token. Every token that meets the conditions of the engine's identities skips authorization. Configure the identities so that only the engine can send such a token to Lakekeeper:
@@ -883,7 +884,7 @@ Lakekeeper identifies the engine only by its token. Every token that meets the c
 - Match a credential that only the engine holds, for example the subject of the service account with which the engine authenticates.
 - If users can obtain a token that meets the conditions, for example because the engine forwards the token of its user, block such tokens from every other client in your network layer.
 
-Lakekeeper logs a warning at startup for each engine with this setting. The warning lists the conditions of the engine's identities.
+Lakekeeper logs a warning at startup for each engine with this setting. The warning lists the conditions of the engine's identities. An engine without identities matches no token, so the setting has no effect for it. Lakekeeper logs a warning for such an engine as well.
 
 An engine entry that matches more tokens than the engine's own credential must not use this setting. Add a second engine entry with a narrower identity for it. A request can match both entries.
 

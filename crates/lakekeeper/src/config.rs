@@ -402,13 +402,22 @@ fn warn_about_trino_owner_properties(trusted_engines: &HashMap<String, TrustedEn
 
 /// A token that matches an engine with `skip_authorization` is allowed every catalog action, so
 /// the conditions of the engine's identities are all that keeps other callers out. Names each
-/// such engine with those conditions. Claim rules are named, their values are not.
+/// such engine with those conditions. Claim rules are named, their values are not. An engine
+/// without identities matches no token, which is named as well.
 fn warn_about_engines_skipping_authorization(trusted_engines: &HashMap<String, TrustedEngine>) {
     let engines = trusted_engines
         .iter()
         .filter(|(_, engine)| engine.skip_authorization())
         .sorted_unstable_by_key(|(name, _)| *name);
     for (name, engine) in engines {
+        if engine.identities().is_empty() {
+            tracing::warn!(
+                "Trusted engine '{name}' is configured to skip authorization but has no \
+                 identities. No token matches it, so the setting has no effect. Set \
+                 LAKEKEEPER__TRUSTED_ENGINES__{}__IDENTITIES__<IDP_ID>__....",
+                name.to_uppercase()
+            );
+        }
         let identities = engine
             .identities()
             .iter()

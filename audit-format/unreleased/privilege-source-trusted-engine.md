@@ -8,6 +8,6 @@ level: none
 privilege_source: "trusted_engine"
 ```
 
-An authorization record carries it if the caller matched a trusted engine configured with `SKIP_AUTHORIZATION=true` and sent a request to the catalog API. Every action of such a request is allowed without asking the authorizer, including actions that read or write data. `actor` names the principal of the engine's token.
+An authorization record carries it if the caller matched a trusted engine configured with `SKIP_AUTHORIZATION=true` and sent a request to the catalog API. Lakekeeper decides the caller's own actions in such a request without asking the authorizer, including actions that read or write data. The authorizer still decides the `assume_role` action and every action that is checked for another principal. A record with this value can carry a denial: an action on an object of another warehouse than the request's is denied. The value describes the caller, so every record of the request carries it. `actor` names the principal of the engine's token.
 
-**What to do:** Accept the value `trusted_engine` in `privilege_source`. To find requests that were allowed without the authorizer, match it.
+**What to do:** Accept the value `trusted_engine` in `privilege_source`. To find the actions that were allowed without the authorizer, match it together with the `decision` value `allowed`, and leave out the `assume_role` action.
