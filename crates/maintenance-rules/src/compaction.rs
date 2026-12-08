@@ -1,4 +1,4 @@
-//! Which commits compaction looks at: those since the last rewrite.
+//! Which commits compaction looks at, and which files it rewrites.
 
 use iceberg::spec::{Operation, Snapshot, SnapshotRef, TableMetadata};
 
@@ -47,11 +47,91 @@ pub fn since_last_rewrite(metadata: &TableMetadata) -> impl Iterator<Item = &Sna
     ancestors(metadata).take_while(|snapshot| !is_rewrite(snapshot))
 }
 
+/// Default size below which a data file is rewritten: 3/4 of the target, rounded down,
+/// as Java's `SizeBasedFileRewritePlanner`. Computed without overflow.
+#[must_use]
+pub fn default_min_file_size_bytes(target_file_size_bytes: u64) -> u64 {
+    target_file_size_bytes - target_file_size_bytes.div_ceil(4)
+}
+
+/// Whether compaction re-partitions a data file of `spec_id`: the file was written under a spec
+/// other than the current one, and the current spec is partitioned. Under an unpartitioned
+/// current spec every file falls into its single partition.
+#[must_use]
+pub fn needs_repartitioning(metadata: &TableMetadata, spec_id: i32) -> bool {
+    spec_id != metadata.default_partition_spec_id()
+        && !metadata.default_partition_spec().is_unpartitioned()
+}
+
 #[cfg(test)]
 mod tests {
-    use iceberg::spec::{Operation, Snapshot, Summary};
+    use std::{collections::HashMap, sync::Arc};
+
+    use iceberg::spec::{
+        FormatVersion, NestedField, Operation, PartitionSpec, PrimitiveType, Schema, Snapshot,
+        SortOrder, Summary, TableMetadataBuilder, Transform, Type,
+    };
 
     use super::*;
+
+    /// A table created with spec 0 whose current spec is spec 1, each partitioned by `id` or
+    /// unpartitioned.
+    fn metadata(spec_0_partitioned: bool, spec_1_partitioned: bool) -> TableMetadata {
+        let schema = Schema::builder()
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Long),
+            ))])
+            .build()
+            .unwrap();
+        let spec = |partitioned| {
+            let builder = PartitionSpec::builder(schema.clone());
+            let builder = if partitioned {
+                builder
+                    .add_partition_field("id", "id", Transform::Identity)
+                    .unwrap()
+            } else {
+                builder
+            };
+            builder.build().unwrap().into_unbound()
+        };
+        TableMetadataBuilder::new(
+            schema.clone(),
+            spec(spec_0_partitioned),
+            SortOrder::unsorted_order(),
+            "memory://t".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata
+        .into_builder(None)
+        .add_default_partition_spec(spec(spec_1_partitioned))
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata
+    }
+
+    #[test]
+    fn a_file_of_an_earlier_spec_needs_repartitioning_under_a_partitioned_current_spec() {
+        let metadata = metadata(false, true);
+        assert_eq!(metadata.default_partition_spec_id(), 1);
+
+        assert!(needs_repartitioning(&metadata, 0));
+        assert!(!needs_repartitioning(&metadata, 1));
+    }
+
+    #[test]
+    fn no_file_needs_repartitioning_under_an_unpartitioned_current_spec() {
+        let metadata = metadata(true, false);
+        assert_eq!(metadata.default_partition_spec_id(), 1);
+
+        assert!(!needs_repartitioning(&metadata, 0));
+    }
 
     fn snapshot(operation: Operation, summary: &[(&str, &str)]) -> Snapshot {
         Snapshot::builder()
@@ -67,6 +147,19 @@ mod tests {
                     .collect(),
             })
             .build()
+    }
+
+    #[test]
+    fn default_min_file_size_is_three_quarters_of_the_target_rounded_down() {
+        assert_eq!(
+            default_min_file_size_bytes(512 * 1024 * 1024),
+            384 * 1024 * 1024
+        );
+        assert_eq!(default_min_file_size_bytes(7), 5);
+        assert_eq!(
+            default_min_file_size_bytes(u64::MAX),
+            13_835_058_055_282_163_711
+        );
     }
 
     #[test]
