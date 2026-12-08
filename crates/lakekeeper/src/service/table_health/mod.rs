@@ -56,6 +56,9 @@ pub enum FindingKind {
     /// Live equality-delete files, which every read of an older data file in their partition
     /// applies.
     EqualityDeletes,
+    /// Data files below the min file size, written under an earlier partition spec than the
+    /// current partitioned one: compaction re-partitions them.
+    SmallFilesToRepartition,
 }
 
 /// Severity of a [`Finding`].

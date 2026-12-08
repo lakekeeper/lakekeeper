@@ -1,11 +1,11 @@
 //! The rules that turn what a scan read into [`Finding`]s. No I/O.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use iceberg::spec::{DataContentType, Snapshot, TableMetadata};
 use lakekeeper_maintenance_rules::{
     DELETE_FILE_THRESHOLD,
-    compaction::{adds_delete_files, since_last_rewrite},
+    compaction::{adds_delete_files, default_min_file_size_bytes, since_last_rewrite},
     expire_snapshots::{
         ExpireSnapshotsSettings, MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT, RetentionPolicy,
         is_expire_snapshots_enabled, is_gc_enabled, keeps_paimon_snapshot, snapshots_to_retain,
@@ -408,21 +408,22 @@ impl EqualityDeleteFiles {
             entry.record_count.filter(|count| *count >= 0),
         );
         self.bytes = self.bytes.saturating_add(bytes);
-        self.add_examples([(entry.file_path.to_string(), bytes)]);
+        keep_first_examples(&mut self.examples, [(entry.file_path.to_string(), bytes)]);
     }
 
     pub(super) fn merge(&mut self, other: Self) {
         self.count += other.count;
         add(&mut self.records, other.records);
         self.bytes = self.bytes.saturating_add(other.bytes);
-        self.add_examples(other.examples);
+        keep_first_examples(&mut self.examples, other.examples);
     }
+}
 
-    fn add_examples(&mut self, examples: impl IntoIterator<Item = (String, i64)>) {
-        self.examples.extend(examples);
-        self.examples.sort_unstable();
-        self.examples.truncate(MAX_EXAMPLES);
-    }
+/// Adds `more` to `examples` and keeps the first [`MAX_EXAMPLES`].
+fn keep_first_examples<T: Ord>(examples: &mut Vec<T>, more: impl IntoIterator<Item = T>) {
+    examples.extend(more);
+    examples.sort_unstable();
+    examples.truncate(MAX_EXAMPLES);
 }
 
 /// [`FindingKind::EqualityDeletes`] if the current snapshot has live equality-delete `files`.
@@ -461,6 +462,79 @@ pub(super) fn equality_deletes(
                 .collect::<Vec<_>>(),
         }),
         thresholds: json!({"delete-file-threshold": DELETE_FILE_THRESHOLD}),
+    })
+}
+
+/// The alive data files of a scan that compaction re-partitions and that are below the min file
+/// size, see [`lakekeeper_maintenance_rules::compaction::needs_repartitioning`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct SmallFilesToRepartition {
+    count: u64,
+    bytes: i64,
+    spec_ids: BTreeSet<i32>,
+    /// The first [`MAX_EXAMPLES`] by path, with their bytes and spec id.
+    examples: Vec<(String, i64, i32)>,
+}
+
+impl SmallFilesToRepartition {
+    /// Count `entry` of a manifest of `spec_id` that needs re-partitioning, if it is an alive data
+    /// file of `bytes` below `min_file_size`.
+    pub(super) fn add(
+        &mut self,
+        entry: &ManifestEntryStats<'_>,
+        bytes: i64,
+        spec_id: i32,
+        min_file_size: u64,
+    ) {
+        if entry.content != DataContentType::Data
+            || u64::try_from(bytes).is_ok_and(|bytes| bytes >= min_file_size)
+        {
+            return;
+        }
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.spec_ids.insert(spec_id);
+        keep_first_examples(
+            &mut self.examples,
+            [(entry.file_path.to_string(), bytes, spec_id)],
+        );
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.spec_ids.extend(other.spec_ids);
+        keep_first_examples(&mut self.examples, other.examples);
+    }
+}
+
+/// [`FindingKind::SmallFilesToRepartition`] if the current snapshot has `files`, at `target`
+/// bytes. The evidence names their number, bytes, spec ids, and the first [`MAX_EXAMPLES`] by
+/// path.
+pub(super) fn small_files_to_repartition(
+    files: &SmallFilesToRepartition,
+    target: u64,
+) -> Option<Finding> {
+    if files.count == 0 {
+        return None;
+    }
+    Some(Finding {
+        kind: FindingKind::SmallFilesToRepartition,
+        severity: Severity::Info,
+        evidence: json!({
+            "count": files.count,
+            "bytes": files.bytes,
+            "spec-ids": files.spec_ids,
+            "examples": files
+                .examples
+                .iter()
+                .map(|(path, bytes, spec_id)| json!({"path": path, "bytes": bytes, "spec-id": spec_id}))
+                .collect::<Vec<_>>(),
+        }),
+        thresholds: json!({
+            "target-file-size-bytes": target,
+            "min-file-size-bytes": default_min_file_size_bytes(target),
+        }),
     })
 }
 
@@ -1167,6 +1241,43 @@ mod tests {
         assert_eq!(
             finding.evidence["examples"],
             json!(["a", "b", "c", "d", "e"].map(|path| json!({"path": path, "bytes": 100})))
+        );
+    }
+
+    #[test]
+    fn small_data_files_to_repartition_are_a_finding_with_their_spec_ids() {
+        let data = |path| ManifestEntryStats {
+            file_path: path,
+            ..entry(DataContentType::Data, Some(1))
+        };
+        let mut files = SmallFilesToRepartition::default();
+        files.add(&data("b"), 100, 2, 101);
+        files.add(&data("at-the-min"), 101, 2, 101);
+        files.add(&entry(DataContentType::EqualityDeletes, Some(1)), 1, 2, 101);
+        let mut other = SmallFilesToRepartition::default();
+        other.add(&data("a"), 50, 0, 101);
+        files.merge(other);
+
+        assert_eq!(
+            small_files_to_repartition(&files, 128),
+            Some(Finding {
+                kind: FindingKind::SmallFilesToRepartition,
+                severity: Severity::Info,
+                evidence: json!({
+                    "count": 2,
+                    "bytes": 150,
+                    "spec-ids": [0, 2],
+                    "examples": [
+                        {"path": "a", "bytes": 50, "spec-id": 0},
+                        {"path": "b", "bytes": 100, "spec-id": 2},
+                    ],
+                }),
+                thresholds: json!({"target-file-size-bytes": 128, "min-file-size-bytes": 96}),
+            })
+        );
+        assert_eq!(
+            small_files_to_repartition(&SmallFilesToRepartition::default(), 128),
+            None
         );
     }
 }

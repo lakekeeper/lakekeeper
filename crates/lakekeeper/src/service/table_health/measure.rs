@@ -1,10 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
 use futures::{StreamExt, TryStreamExt};
-use iceberg::spec::{DataContentType, SnapshotRef, TableMetadata, TableProperties};
+use iceberg::spec::{
+    DataContentType, ManifestContentType, SnapshotRef, TableMetadata, TableProperties,
+};
 use lakekeeper_io::{ErrorKind, LakekeeperStorage, Location};
-use lakekeeper_maintenance_rules::rewrite_manifests::{
-    DEFAULT_TARGET_MANIFEST_SIZE_BYTES, is_rewritable, is_small, table_target_size_bytes,
+use lakekeeper_maintenance_rules::{
+    DEFAULT_TARGET_FILE_SIZE_BYTES,
+    compaction::{default_min_file_size_bytes, needs_repartitioning},
+    rewrite_manifests::{
+        DEFAULT_TARGET_MANIFEST_SIZE_BYTES, is_rewritable, is_small, table_target_size_bytes,
+    },
+    table_properties::table_target_file_size,
 };
 use lakekeeper_manifest::{
     error::{CancelledError, InternalError, ReadError, RetryableErrorKind},
@@ -21,9 +28,10 @@ use lakekeeper_manifest::{
 use super::{
     Finding, MeasureOutcome, Measurement, NotMeasurableReason, Sizes,
     findings::{
-        EqualityDeleteFiles, LengthMismatch, ScannedTotals, equality_deletes,
-        inconsistent_snapshot_summary, manifest_fragmentation, manifest_length_mismatch,
-        snapshots_past_retention, table_properties_not_understood,
+        EqualityDeleteFiles, LengthMismatch, ScannedTotals, SmallFilesToRepartition,
+        equality_deletes, inconsistent_snapshot_summary, manifest_fragmentation,
+        manifest_length_mismatch, small_files_to_repartition, snapshots_past_retention,
+        table_properties_not_understood,
     },
 };
 
@@ -147,27 +155,22 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         ))
         .into());
     };
-    let (manifests, mut rewritable) =
-        manifest_refs(list.value, metadata.default_partition_spec_id());
+    let (manifests, mut rewritable, to_repartition) = manifest_refs(list.value, metadata);
+    let to_repartition = std::sync::Arc::new(to_repartition);
     let manifests_read = u64::try_from(manifests.len()).unwrap_or(u64::MAX);
     let target_manifest_bytes = table_target_size_bytes(metadata.properties())
         .unwrap_or(DEFAULT_TARGET_MANIFEST_SIZE_BYTES);
+    let min_file_bytes = default_min_file_size_bytes(target_file_bytes(metadata));
 
     let mut totals = ManifestTotals::default();
     let mut manifest_bytes = 0_u64;
     let mut length_mismatches = Vec::new();
     let mut small_manifests = Vec::new();
-    let mut reads =
-        std::pin::pin!(
-            reader.visit_manifests(manifests, tracker.clone(), |bytes, manifest| {
-                let mut totals = ManifestTotals::default();
-                visit_manifest_stats(bytes, &manifest.path, |entry| {
-                    totals.add(&entry);
-                    Ok(())
-                })?;
-                Ok(totals)
-            },)
-        );
+    let mut reads = std::pin::pin!(reader.visit_manifests(
+        manifests,
+        tracker.clone(),
+        move |bytes, manifest| manifest_totals(bytes, manifest, &to_repartition, min_file_bytes),
+    ));
     while let Some(read) = reads.next().await {
         let (manifest, read) = read?;
         manifest_bytes = manifest_bytes.saturating_add(read.actual_length);
@@ -229,7 +232,37 @@ fn scan_findings(
             target_manifest_bytes,
         ))
         .chain(equality_deletes(metadata, &totals.equality_deletes))
+        .chain(small_files_to_repartition(
+            &totals.small_files_to_repartition,
+            target_file_bytes(metadata),
+        ))
         .collect()
+}
+
+/// The table's target data file size: `write.target-file-size-bytes` within the accepted bounds,
+/// otherwise the default.
+fn target_file_bytes(metadata: &TableMetadata) -> u64 {
+    table_target_file_size(metadata.properties(), &mut Vec::new())
+        .unwrap_or(DEFAULT_TARGET_FILE_SIZE_BYTES)
+}
+
+/// The [`ManifestTotals`] of `manifest`. `to_repartition` maps the manifests whose files need
+/// re-partitioning to their spec ids.
+fn manifest_totals(
+    bytes: &[u8],
+    manifest: &ManifestRef,
+    to_repartition: &HashMap<String, i32>,
+    min_file_bytes: u64,
+) -> Result<ManifestTotals, ReadError> {
+    let to_repartition = to_repartition
+        .get(&manifest.path)
+        .map(|spec_id| (*spec_id, min_file_bytes));
+    let mut totals = ManifestTotals::default();
+    visit_manifest_stats(bytes, &manifest.path, |entry| {
+        totals.add(&entry, to_repartition);
+        Ok(())
+    })?;
+    Ok(totals)
 }
 
 /// Sizes of the statistics and partition statistics files of a snapshot.
@@ -257,12 +290,15 @@ fn manifest_list_entries(
     Ok(entries)
 }
 
-/// The manifests to read, and the paths of those a manifest rewrite considers.
+/// The manifests to read, the paths of those a manifest rewrite considers, and the data manifests
+/// whose files compaction re-partitions, with their spec ids.
 fn manifest_refs(
     entries: Vec<ManifestListEntryFull>,
-    default_spec_id: i32,
-) -> (Vec<ManifestRef>, HashSet<String>) {
+    metadata: &TableMetadata,
+) -> (Vec<ManifestRef>, HashSet<String>, HashMap<String, i32>) {
+    let default_spec_id = metadata.default_partition_spec_id();
     let mut rewritable = HashSet::new();
+    let mut to_repartition = HashMap::new();
     let manifests = entries
         .into_iter()
         .map(|entry| {
@@ -273,13 +309,19 @@ fn manifest_refs(
             }) {
                 rewritable.insert(entry.manifest_path.clone());
             }
+            if let Some(spec_id) = entry.partition_spec_id.filter(|spec_id| {
+                entry.content == ManifestContentType::Data
+                    && needs_repartitioning(metadata, *spec_id)
+            }) {
+                to_repartition.insert(entry.manifest_path.clone(), spec_id);
+            }
             ManifestRef {
                 path: entry.manifest_path,
                 length: entry.manifest_length,
             }
         })
         .collect();
-    (manifests, rewritable)
+    (manifests, rewritable, to_repartition)
 }
 
 /// Size of the file at `location` from its storage metadata, without reading it. `None` if the
@@ -325,10 +367,13 @@ struct ManifestTotals {
     /// The snapshot summary's totals as the alive entries give them.
     summary: ScannedTotals,
     equality_deletes: EqualityDeleteFiles,
+    small_files_to_repartition: SmallFilesToRepartition,
 }
 
 impl ManifestTotals {
-    fn add(&mut self, entry: &ManifestEntryStats<'_>) {
+    /// Count `entry`. `to_repartition` is the spec id and min file size if the entry's manifest
+    /// needs re-partitioning.
+    fn add(&mut self, entry: &ManifestEntryStats<'_>, to_repartition: Option<(i32, u64)>) {
         if !entry.alive {
             return;
         }
@@ -339,7 +384,13 @@ impl ManifestTotals {
         };
         self.summary.add(entry, size);
         match entry.content {
-            DataContentType::Data => self.data_bytes = self.data_bytes.saturating_add(size),
+            DataContentType::Data => {
+                self.data_bytes = self.data_bytes.saturating_add(size);
+                if let Some((spec_id, min_file_size)) = to_repartition {
+                    self.small_files_to_repartition
+                        .add(entry, size, spec_id, min_file_size);
+                }
+            }
             DataContentType::PositionDeletes if entry.content_offset.is_some() => {
                 self.deletion_vector_files
                     .insert(entry.file_path.to_string(), size);
@@ -366,6 +417,8 @@ impl ManifestTotals {
         }
         self.summary.merge(other.summary);
         self.equality_deletes.merge(other.equality_deletes);
+        self.small_files_to_repartition
+            .merge(other.small_files_to_repartition);
     }
 
     fn delete_bytes(&self) -> i64 {
@@ -387,7 +440,7 @@ mod tests {
             DataFile, DataFileBuilder, DataFileFormat, FormatVersion, ManifestFile,
             ManifestListWriter, ManifestStatus, ManifestWriterBuilder, NestedField, Operation,
             PartitionSpec, PartitionStatisticsFile, PrimitiveType, Schema, Snapshot, SortOrder,
-            StatisticsFile, Struct, Summary, TableMetadataBuilder, Type,
+            StatisticsFile, Struct, Summary, TableMetadataBuilder, Transform, Type,
         },
     };
     use lakekeeper_io::memory::MemoryStorage;
@@ -947,6 +1000,59 @@ mod tests {
         assert_eq!(findings(table_target), Vec::new());
     }
 
+    /// The data manifest's live files of 1000 and 2000 bytes are under spec 0, and the current
+    /// spec 1 partitions by `id`.
+    #[tokio::test]
+    async fn small_files_of_an_earlier_spec_are_a_finding() {
+        let file_io = FileIO::new_with_memory();
+        let storage = storage().await;
+        manifest_list(&file_io, vec![data_manifest(&file_io).await]).await;
+        copy(&file_io, &storage, DATA_MANIFEST_PATH).await;
+        copy(&file_io, &storage, LIST_PATH).await;
+        let metadata = metadata_with_summary(HashMap::new(), Some(summary([2, 0, 20, 3000, 0, 0])))
+            .into_builder(None)
+            .add_default_partition_spec(
+                PartitionSpec::builder(schema())
+                    .add_partition_field("id", "id", Transform::Identity)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_unbound(),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        let outcome = measured(&metadata, storage, &ProgressTracker::new())
+            .await
+            .unwrap();
+
+        let MeasureOutcome::Measured(measurement) = outcome else {
+            panic!("not measured: {outcome:?}");
+        };
+        assert_eq!(
+            measurement.findings,
+            vec![Finding {
+                kind: FindingKind::SmallFilesToRepartition,
+                severity: Severity::Info,
+                evidence: serde_json::json!({
+                    "count": 2,
+                    "bytes": 3000,
+                    "spec-ids": [0],
+                    "examples": [
+                        {"path": "memory://t/data/a.parquet", "bytes": 1000, "spec-id": 0},
+                        {"path": "memory://t/data/b.parquet", "bytes": 2000, "spec-id": 0},
+                    ],
+                }),
+                thresholds: serde_json::json!({
+                    "target-file-size-bytes": 512 * 1024 * 1024,
+                    "min-file-size-bytes": 384 * 1024 * 1024,
+                }),
+            }]
+        );
+    }
+
     #[tokio::test]
     async fn a_cancelled_tracker_ends_the_measurement() {
         let tracker = ProgressTracker::new();
@@ -979,26 +1085,35 @@ mod tests {
     #[test]
     fn an_alive_entry_without_a_valid_size_is_reported_and_a_deleted_one_is_not() {
         let mut totals = ManifestTotals::default();
-        totals.add(&entry(
-            ManifestStatus::Deleted,
-            DataContentType::Data,
-            "deleted",
+        totals.add(
+            &entry(
+                ManifestStatus::Deleted,
+                DataContentType::Data,
+                "deleted",
+                None,
+            ),
             None,
-        ));
+        );
         assert_eq!(totals.missing_file_size, None);
 
-        totals.add(&entry(
-            ManifestStatus::Added,
-            DataContentType::Data,
-            "negative",
-            Some(-1),
-        ));
-        totals.add(&entry(
-            ManifestStatus::Existing,
-            DataContentType::Data,
-            "missing",
+        totals.add(
+            &entry(
+                ManifestStatus::Added,
+                DataContentType::Data,
+                "negative",
+                Some(-1),
+            ),
             None,
-        ));
+        );
+        totals.add(
+            &entry(
+                ManifestStatus::Existing,
+                DataContentType::Data,
+                "missing",
+                None,
+            ),
+            None,
+        );
 
         assert_eq!(totals.missing_file_size.as_deref(), Some("negative"));
         assert_eq!(totals.data_bytes, 0);
@@ -1016,15 +1131,18 @@ mod tests {
             )
         };
         let mut first = ManifestTotals::default();
-        first.add(&deletion_vector(4));
+        first.add(&deletion_vector(4), None);
         let mut second = ManifestTotals::default();
-        second.add(&deletion_vector(44));
-        second.add(&entry(
-            ManifestStatus::Added,
-            DataContentType::EqualityDeletes,
-            "e.parquet",
-            Some(200),
-        ));
+        second.add(&deletion_vector(44), None);
+        second.add(
+            &entry(
+                ManifestStatus::Added,
+                DataContentType::EqualityDeletes,
+                "e.parquet",
+                Some(200),
+            ),
+            None,
+        );
 
         first.merge(second);
 
