@@ -13,7 +13,7 @@ use tracing::Instrument;
 
 use super::{
     GenericTableId, NamespaceId, ProjectId, RoleId, RoleIdent, TableId, TagDefinitionId, TagId,
-    ViewId, WarehouseId, storage::StorageProfile,
+    ViewId, WarehouseId, connections, storage::StorageProfile,
 };
 pub use crate::api::iceberg::v1::{
     CreateNamespaceRequest, CreateNamespaceResponse, ListNamespacesQuery, NamespaceIdent, Result,
@@ -1828,4 +1828,31 @@ where
         info: &crate::service::idempotency::IdempotencyInfo,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<bool>;
+
+    // ---------------- Connections (see `service::connections`) ----------------
+    async fn create_connection_impl<'a>(
+        request: connections::CreateConnectionRequest,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<connections::Connection, connections::CreateConnectionError>;
+
+    async fn get_connection_impl(
+        connection_id: connections::ConnectionId,
+        state: Self::State,
+    ) -> Result<Option<connections::Connection>, CatalogBackendError>;
+
+    /// Returns the connection and its stored Postgres objects, missing ones included. Other syncs
+    /// of the connection wait until the transaction ends.
+    async fn load_connection_postgres_objects_impl<'a>(
+        connection_id: connections::ConnectionId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<
+        (connections::Connection, connections::PostgresObjects),
+        connections::StorePostgresDiscoveryError,
+    >;
+
+    async fn apply_connection_postgres_discovery_impl<'a>(
+        connection_id: connections::ConnectionId,
+        changes: &connections::PostgresDiscoveryChanges,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<(), connections::StorePostgresDiscoveryError>;
 }
