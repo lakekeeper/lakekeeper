@@ -4,12 +4,10 @@ use std::{collections::HashMap, hash::BuildHasher, str::FromStr};
 
 use iceberg::spec::TableProperties;
 
-use crate::rewrite_manifests::table_target_size_bytes;
-
-/// Smallest target data file size compaction writes.
-pub const MIN_TARGET_FILE_SIZE_BYTES: u64 = 32 * 1024 * 1024;
-/// Largest target data file size compaction writes.
-pub const MAX_TARGET_FILE_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+use crate::{
+    MAX_TARGET_FILE_SIZE_BYTES, MIN_TARGET_FILE_SIZE_BYTES,
+    rewrite_manifests::table_target_size_bytes,
+};
 
 /// A table property whose value is not used as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
