@@ -102,17 +102,52 @@ fn whole_number<T: FromStr, S: BuildHasher>(
     effect: &'static str,
     warnings: &mut Vec<PropertyWarning>,
 ) -> Option<T> {
-    let value = properties.get(key)?;
-    value
-        .parse()
-        .inspect_err(|_| {
+    whole_number_property(properties, key)
+        .inspect_err(|invalid| {
             warnings.push(PropertyWarning {
                 key,
-                value: value.clone(),
+                value: invalid.value.clone(),
                 effect,
             });
         })
         .ok()
+        .flatten()
+}
+
+/// A table property whose value is not a whole number in the range of its type.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Table property `{key}` has the value `{value}`, which is not a whole number in the allowed range"
+)]
+pub struct InvalidTablePropertyError {
+    pub key: &'static str,
+    pub value: String,
+}
+
+/// The whole-number table property `key`, parsed as Java's Iceberg parses it, or `None` if the
+/// table does not set it.
+///
+/// # Errors
+/// A value that does not parse, which Java's Iceberg refuses as well.
+pub fn whole_number_property<T: FromStr, S: BuildHasher>(
+    properties: &HashMap<String, String, S>,
+    key: &'static str,
+) -> Result<Option<T>, InvalidTablePropertyError> {
+    properties
+        .get(key)
+        .map(|value| {
+            value.parse().map_err(|_| InvalidTablePropertyError {
+                key,
+                value: value.clone(),
+            })
+        })
+        .transpose()
+}
+
+/// Whether a boolean table property's value means true, as Lakekeeper reads it.
+#[must_use]
+pub fn is_truthy(value: &str) -> bool {
+    ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str())
 }
 
 #[cfg(test)]

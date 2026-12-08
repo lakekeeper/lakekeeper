@@ -9,5 +9,6 @@
 #![allow(clippy::module_name_repetitions)]
 #![forbid(unsafe_code)]
 
+pub mod expire_snapshots;
 pub mod rewrite_manifests;
 pub mod table_properties;

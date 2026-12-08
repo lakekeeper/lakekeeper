@@ -13,3 +13,5 @@ The rules by which Lakekeeper maintenance decides what to rewrite
 
 [dependencies]
 iceberg = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

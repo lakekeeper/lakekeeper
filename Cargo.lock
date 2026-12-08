@@ -4204,6 +4204,8 @@ name = "lakekeeper-maintenance-rules"
 version = "0.15.0"
 dependencies = [
  "iceberg",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
