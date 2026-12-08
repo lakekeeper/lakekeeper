@@ -7,7 +7,7 @@ use iceberg::TableIdent;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::generic::{GenericTableId, TableId, ViewId};
+use super::entity_id::{GenericTableId, TableId, ViewId};
 
 /// A table, view or generic table, by id. Keys other than `type` and `id` are refused.
 #[derive(
