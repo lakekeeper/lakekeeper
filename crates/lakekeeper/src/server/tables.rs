@@ -1939,45 +1939,34 @@ pub fn calculate_diffs(
         previous_metadata.snapshots().map(|s| s.snapshot_id()),
         new_metadata.snapshots().map(|s| s.snapshot_id()),
     );
-    let (removed_schemas, added_schemas) = removed_and_added(
-        previous_metadata.schemas_iter().map(|s| s.schema_id()),
-        new_metadata.schemas_iter().map(|s| s.schema_id()),
-    );
-    let replaced_schemas = replaced_ids(
+    let (removed_schemas, added_schemas, replaced_schemas) = removed_added_and_replaced(
         previous_metadata.schemas_iter().map(|s| (s.schema_id(), s)),
-        |id| new_metadata.schema_by_id(*id),
+        new_metadata.schemas_iter().map(|s| (s.schema_id(), s)),
     );
     let new_current_schema_id = (previous_metadata.current_schema_id()
         != new_metadata.current_schema_id())
     .then_some(new_metadata.current_schema_id());
 
-    let (removed_partition_specs, added_partition_specs) = removed_and_added(
-        previous_metadata
-            .partition_specs_iter()
-            .map(|s| s.spec_id()),
-        new_metadata.partition_specs_iter().map(|s| s.spec_id()),
-    );
     // A freed id can come back with other content, for example a partition spec removed and
     // another added in one commit.
-    let replaced_partition_specs = replaced_ids(
-        previous_metadata
-            .partition_specs_iter()
-            .map(|s| (s.spec_id(), s)),
-        |id| new_metadata.partition_spec_by_id(*id),
-    );
+    let (removed_partition_specs, added_partition_specs, replaced_partition_specs) =
+        removed_added_and_replaced(
+            previous_metadata
+                .partition_specs_iter()
+                .map(|s| (s.spec_id(), s)),
+            new_metadata
+                .partition_specs_iter()
+                .map(|s| (s.spec_id(), s)),
+        );
     let default_partition_spec_id = (previous_metadata.default_partition_spec_id()
         != new_metadata.default_partition_spec_id())
     .then_some(new_metadata.default_partition_spec_id());
 
-    let (removed_sort_orders, added_sort_orders) = removed_and_added(
-        previous_metadata.sort_orders_iter().map(|s| s.order_id),
-        new_metadata.sort_orders_iter().map(|s| s.order_id),
-    );
-    let replaced_sort_orders = replaced_ids(
+    let (removed_sort_orders, added_sort_orders, replaced_sort_orders) = removed_added_and_replaced(
         previous_metadata
             .sort_orders_iter()
             .map(|s| (s.order_id, s)),
-        |id| new_metadata.sort_order_by_id(*id),
+        new_metadata.sort_orders_iter().map(|s| (s.order_id, s)),
     );
     let default_sort_order_id = (previous_metadata.default_sort_order_id()
         != new_metadata.default_sort_order_id())
@@ -1993,18 +1982,22 @@ pub fn calculate_diffs(
             .saturating_sub(usize::from(head_of_snapshot_log_changed)),
     );
 
-    let (removed_stats, added_stats) = removed_and_added(
-        previous_metadata.statistics_iter().map(|s| s.snapshot_id),
-        new_metadata.statistics_iter().map(|s| s.snapshot_id),
-    );
-    let (removed_partition_stats, added_partition_stats) = removed_and_added(
+    // Computing the statistics of a snapshot again replaces its file.
+    let (removed_stats, added_stats, replaced_stats) = removed_added_and_replaced(
         previous_metadata
-            .partition_statistics_iter()
-            .map(|s| s.snapshot_id),
-        new_metadata
-            .partition_statistics_iter()
-            .map(|s| s.snapshot_id),
+            .statistics_iter()
+            .map(|s| (s.snapshot_id, s)),
+        new_metadata.statistics_iter().map(|s| (s.snapshot_id, s)),
     );
+    let (removed_partition_stats, added_partition_stats, replaced_partition_stats) =
+        removed_added_and_replaced(
+            previous_metadata
+                .partition_statistics_iter()
+                .map(|s| (s.snapshot_id, s)),
+            new_metadata
+                .partition_statistics_iter()
+                .map(|s| (s.snapshot_id, s)),
+        );
     let (removed_encryption_keys, added_encryption_keys) = removed_and_added(
         previous_metadata
             .encryption_keys_iter()
@@ -2035,8 +2028,10 @@ pub fn calculate_diffs(
         added_metadata_log,
         added_stats,
         removed_stats,
+        replaced_stats,
         added_partition_stats,
         removed_partition_stats,
+        replaced_partition_stats,
         added_encryption_keys,
         removed_encryption_keys,
     }
@@ -2055,15 +2050,22 @@ fn removed_and_added<T: Clone + Eq + std::hash::Hash>(
     )
 }
 
-/// The ids of `previous` under which `new` holds other content.
-fn replaced_ids<'a, K, T: PartialEq + 'a>(
+/// The ids only `previous` holds, the ids only `new` holds, and the ids both hold with other
+/// content.
+fn removed_added_and_replaced<'a, K: Eq + std::hash::Hash, T: PartialEq + 'a>(
     previous: impl Iterator<Item = (K, &'a T)>,
-    new: impl Fn(&K) -> Option<&'a T>,
-) -> Vec<K> {
-    previous
-        .filter(|(id, p)| new(id).is_some_and(|n| n != *p))
-        .map(|(id, _)| id)
-        .collect()
+    new: impl Iterator<Item = (K, &'a T)>,
+) -> (Vec<K>, Vec<K>, Vec<K>) {
+    let mut new = new.collect::<HashMap<K, &T, xxhash_rust::xxh3::Xxh3Builder>>();
+    let (mut removed, mut replaced) = (Vec::new(), Vec::new());
+    for (id, previous) in previous {
+        match new.remove(&id) {
+            None => removed.push(id),
+            Some(new) if new != previous => replaced.push(id),
+            Some(_) => {}
+        }
+    }
+    (removed, new.into_keys().collect(), replaced)
 }
 
 #[derive(Debug, Clone)]
@@ -2091,8 +2093,12 @@ pub struct TableMetadataDiffs {
     pub added_metadata_log: usize,
     pub added_stats: Vec<i64>,
     pub removed_stats: Vec<i64>,
+    /// Snapshots that have statistics in both metadata, with other content.
+    pub replaced_stats: Vec<i64>,
     pub added_partition_stats: Vec<i64>,
     pub removed_partition_stats: Vec<i64>,
+    /// Snapshots that have partition statistics in both metadata, with other content.
+    pub replaced_partition_stats: Vec<i64>,
     pub added_encryption_keys: Vec<String>,
     pub removed_encryption_keys: Vec<String>,
 }
@@ -2419,6 +2425,64 @@ mod unit_tests {
         assert_eq!(diffs.added_partition_specs, Vec::<i32>::new());
         assert_eq!(diffs.removed_partition_specs, vec![2]);
         assert_eq!(diffs.replaced_sort_orders, Vec::<i64>::new());
+    }
+
+    /// A snapshot lands in `replaced_stats` or `replaced_partition_stats` only if both metadata
+    /// hold statistics for it with other content.
+    #[test]
+    fn calculate_diffs_lists_snapshots_with_other_statistics_as_replaced() {
+        use iceberg::spec::{
+            PartitionStatisticsFile, Schema, SortOrder, StatisticsFile, TableMetadataBuilder,
+            UnboundPartitionSpec,
+        };
+
+        let stats = |snapshot_id: i64, path: &str| StatisticsFile {
+            snapshot_id,
+            statistics_path: path.to_string(),
+            file_size_in_bytes: 100,
+            file_footer_size_in_bytes: 10,
+            key_metadata: None,
+            blob_metadata: vec![],
+        };
+        let partition_stats = |snapshot_id: i64, path: &str| PartitionStatisticsFile {
+            snapshot_id,
+            statistics_path: path.to_string(),
+            file_size_in_bytes: 100,
+        };
+        let previous = TableMetadataBuilder::new(
+            Schema::builder().build().unwrap(),
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            "s3://bucket/table".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .set_statistics(stats(1, "s3://bucket/table/1-a.stats"))
+        .set_statistics(stats(2, "s3://bucket/table/2.stats"))
+        .set_partition_statistics(partition_stats(1, "s3://bucket/table/1-a.parquet"))
+        .set_partition_statistics(partition_stats(2, "s3://bucket/table/2.parquet"))
+        .build()
+        .unwrap()
+        .metadata;
+        let new = previous
+            .clone()
+            .into_builder(None)
+            .set_statistics(stats(1, "s3://bucket/table/1-b.stats"))
+            .set_statistics(stats(3, "s3://bucket/table/3.stats"))
+            .set_partition_statistics(partition_stats(1, "s3://bucket/table/1-b.parquet"))
+            .build()
+            .unwrap()
+            .metadata;
+
+        let diffs = calculate_diffs(&new, &previous, 0, 0);
+
+        assert_eq!(diffs.replaced_stats, vec![1]);
+        assert_eq!(diffs.added_stats, vec![3]);
+        assert_eq!(diffs.removed_stats, Vec::<i64>::new());
+        assert_eq!(diffs.replaced_partition_stats, vec![1]);
+        assert_eq!(diffs.added_partition_stats, Vec::<i64>::new());
+        assert_eq!(diffs.removed_partition_stats, Vec::<i64>::new());
     }
 
     #[test]
