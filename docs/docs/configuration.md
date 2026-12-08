@@ -887,7 +887,7 @@ Lakekeeper identifies the engine only by its token. Every token that meets the c
 
 Lakekeeper logs a warning at startup for each engine with this setting. The warning lists the conditions of the engine's identities. An engine without identities matches no token, so the setting has no effect for it. Lakekeeper logs a warning for such an engine as well.
 
-An engine entry that matches more tokens than the engine's own credential must not use this setting. Add a second engine entry with a narrower identity for it. A request can match both entries.
+An engine entry must not use this setting if a client other than the engine can send Lakekeeper a token that meets its conditions. If other clients also send tokens that meet the conditions of an entry, add a second engine entry with a narrower identity and enable the setting only for the second entry. A request can match both entries.
 
 **Example:** Skip authorization for an engine that authenticates with its service account:
 
