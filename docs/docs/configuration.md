@@ -876,7 +876,7 @@ If a request matches an engine with `SKIP_AUTHORIZATION=true`, Lakekeeper allows
 - The setting covers reading and writing data. A matching request receives storage credentials and signed storage requests for every table in every project.
 - Lakekeeper does not evaluate `referenced-by` chains for such an engine. The engine enforces the security model of its views. The rules for the owner property are unchanged.
 - If the engine adds the owner property to an existing view, the authorizer still decides whether the user that the property names may switch the security mode of that view. This user needs the `change_security_mode` permission on the view in Lakekeeper. See [Property Protection](./view-security.md#property-protection).
-- Lakekeeper still tells the authorizer about each namespace, table and view the engine creates or drops, and about each table or view the engine moves to another namespace, so that the permissions of other clients keep working. The authorizer must therefore be reachable when the engine creates, drops or moves an object.
+- Lakekeeper still tells the authorizer about each namespace, table and view the engine creates or drops, and about each table or view the engine moves to another namespace, so that the permissions of other clients keep working. If the authorizer cannot be reached, a request of the engine that creates an object or moves it to another namespace fails. A request that drops an object still succeeds: Lakekeeper logs the failure, and the authorizer keeps its entry for the dropped object.
 - If a request of the engine names a role in the `x-assume-role` header, the authorizer still decides whether the caller may assume that role.
 - The [audit log](./logging.md#audit-logs) records such a request with `privilege_source` set to `trusted_engine`.
 
@@ -885,7 +885,7 @@ Lakekeeper identifies the engine only by its token. Every token that meets the c
 - Match a credential that only the engine holds, for example the subject of the service account with which the engine authenticates.
 - If users can obtain a token that meets the conditions, for example because the engine forwards the token of its user, block such tokens from every other client in your network layer.
 
-Lakekeeper logs a warning at startup for each engine with this setting. The warning lists the conditions of the engine's identities. An engine without identities matches no token, so the setting has no effect for it. Lakekeeper logs a warning for such an engine as well.
+Lakekeeper logs a warning at startup for each engine with this setting. The warning lists the audiences and subjects of each identity of the engine, and the names of its claim rules. It does not list the values of the claim rules. An engine without identities matches no token, so the setting has no effect for it. Lakekeeper logs a warning for such an engine as well.
 
 An engine entry must not use this setting if a client other than the engine can send Lakekeeper a token that meets its conditions. If other clients also send tokens that meet the conditions of an entry, add a second engine entry with a narrower identity and enable the setting only for the second entry. A request can match both entries.
 
