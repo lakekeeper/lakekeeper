@@ -613,6 +613,21 @@ pub trait AuthZTableOps: Authorizer {
             .map(MustUse::from)
     }
 
+    /// Decides, for the caller, each action on its table, all of them in the warehouse of
+    /// `batch`: one call of the authorizer. A table may appear more than once, each time
+    /// with its own action. A table whose namespace is not in `batch`, or is outdated there,
+    /// is refused.
+    async fn are_allowed_per_table_actions_in_batch<T: AuthZTableInfo>(
+        &self,
+        metadata: &RequestMetadata,
+        batch: &ObjectBatchDecisionScope,
+        tables: &[(&T, Self::TableAction)],
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
+        are_allowed_actions_in_batch::<TableKind, Self, T>(self, metadata, batch, tables)
+            .await
+            .map(MustUse::from)
+    }
+
     /// Decides, for the caller, the action of its kind on each of `tabulars`, all of them in
     /// the warehouse of `batch`, such as those of a search: one call of the authorizer per
     /// kind. A tabular whose namespace is not in `batch`, or is outdated there, is refused.
