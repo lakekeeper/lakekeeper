@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.15.2](https://github.com/lakekeeper/lakekeeper/compare/v0.15.1...v0.15.2) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **s3:** same object tagging rules for vended credentials and remote signing ([#2390](https://github.com/lakekeeper/lakekeeper/issues/2390))
+
+### Bug Fixes
+
+* **adls:** delete only the file a failed write created ([#2386](https://github.com/lakekeeper/lakekeeper/issues/2386)) ([30303de](https://github.com/lakekeeper/lakekeeper/commit/30303de69f0b2b5f1b75c35996b245b76f81f86f))
+* an event reaches the listeners registered when it is dispatched ([#2325](https://github.com/lakekeeper/lakekeeper/issues/2325)) ([e3dc444](https://github.com/lakekeeper/lakekeeper/commit/e3dc4449b547f0a196d9c2f9b57afe58612321c6))
+* **catalog:** an undrop fails while the expiration task is already deleting the table ([#2309](https://github.com/lakekeeper/lakekeeper/issues/2309)) ([e6f156f](https://github.com/lakekeeper/lakekeeper/commit/e6f156f28bf4e04f941afcdbb82f5ce2d6d70543))
+* **db:** a configured Postgres root certificate is the only one trusted ([#2352](https://github.com/lakekeeper/lakekeeper/issues/2352)) ([e740cb9](https://github.com/lakekeeper/lakekeeper/commit/e740cb9f05d6e55fcf09b1f3815844cc320d299d))
+* **deps:** update kube to 4.2.1 (RUSTSEC-2026-0600) ([#2349](https://github.com/lakekeeper/lakekeeper/issues/2349)) ([bf21ddc](https://github.com/lakekeeper/lakekeeper/commit/bf21ddc0dd629716323f457e989e960ce08546cf))
+* **deps:** update parquet to 59.3.3 and url to 2.5.9 (RUSTSEC-2026-0595, RUSTSEC-2026-0592) ([#2341](https://github.com/lakekeeper/lakekeeper/issues/2341)) ([5b413f7](https://github.com/lakekeeper/lakekeeper/commit/5b413f7b15cf34ab3b8dcfbfcaea33be3765cfad))
+* **deps:** update serde_json, zstd and pin-project-lite, and ignore RUSTSEC-2026-0620 ([#2377](https://github.com/lakekeeper/lakekeeper/issues/2377)) ([5eccb38](https://github.com/lakekeeper/lakekeeper/commit/5eccb38f52d9fecc588c8b8fed1c80edca27fce4))
+* **examples:** fall back to a Maven Central mirror for Spark packages ([#2360](https://github.com/lakekeeper/lakekeeper/issues/2360)) ([a9715f9](https://github.com/lakekeeper/lakekeeper/commit/a9715f93504c59cfb0fc9d9764ac5d62c69a5dbb))
+* **io:** read an S3 object into one buffer ([#2370](https://github.com/lakekeeper/lakekeeper/issues/2370)) ([5db842e](https://github.com/lakekeeper/lakekeeper/commit/5db842e6e1a029341ab8ee8e273de887bcebb3a5))
+* **namespace:** reject an empty namespace on create with 400 ([#2359](https://github.com/lakekeeper/lakekeeper/issues/2359)) ([1349972](https://github.com/lakekeeper/lakekeeper/commit/1349972bd19aa965a9b53821d8563ff08bd58c4e))
+* **s3-signer:** read object keys byte for byte ([#2348](https://github.com/lakekeeper/lakekeeper/issues/2348)) ([13ca849](https://github.com/lakekeeper/lakekeeper/commit/13ca849c8e3ca471f498ee045ea93fa08bd2ca96))
+* **s3:** abort the multipart upload of a dropped write ([#2369](https://github.com/lakekeeper/lakekeeper/issues/2369)) ([71eefed](https://github.com/lakekeeper/lakekeeper/commit/71eefed9214d3d41e52f569fb8f93f515119e40a))
+* **s3:** same object tagging rules for vended credentials and remote signing ([#2390](https://github.com/lakekeeper/lakekeeper/issues/2390)) ([5cdda14](https://github.com/lakekeeper/lakekeeper/commit/5cdda149f5649832837d79e675d13aac27bfbfa1))
+* **storage:** keep the ADLS storage account on profile updates, and check the credential type for every storage type ([#2311](https://github.com/lakekeeper/lakekeeper/issues/2311)) ([60295d1](https://github.com/lakekeeper/lakekeeper/commit/60295d11b32883eb366fd6f085918cb03684390d))
+* **storage:** S3 and STACKIT profiles of one bucket overlap; bound soft-delete expiration ([#2317](https://github.com/lakekeeper/lakekeeper/issues/2317)) ([6c92796](https://github.com/lakekeeper/lakekeeper/commit/6c92796e46905cde1d6fe047bc0930d6bed552fc))
+* **tables:** a table can remove write.metadata.path ([#2323](https://github.com/lakekeeper/lakekeeper/issues/2323)) ([0304fc3](https://github.com/lakekeeper/lakekeeper/commit/0304fc3d894811bb3df55860c98c4a807c6aa4e7))
+* **tables:** refuse a gzip metadata file that decompresses to more than 512 MiB ([#2322](https://github.com/lakekeeper/lakekeeper/issues/2322)) ([cadb722](https://github.com/lakekeeper/lakekeeper/commit/cadb7225d85dd36dcb18782577bacacb6bc64d53))
+* **tables:** save statistics set again for a snapshot ([#2379](https://github.com/lakekeeper/lakekeeper/issues/2379)) ([c89b32f](https://github.com/lakekeeper/lakekeeper/commit/c89b32f2d09bb4021d557b39e81c388bc037fa6e))
+* **tasks:** a table shows only the tasks of its own lifetime ([#2372](https://github.com/lakekeeper/lakekeeper/issues/2372)) ([d5e38b4](https://github.com/lakekeeper/lakekeeper/commit/d5e38b4c6e01c36562247357a24e7877d29a7fbe))
+* **ui:** serve the console files unchanged and render only index.html per request ([#2346](https://github.com/lakekeeper/lakekeeper/issues/2346)) ([ff7ca52](https://github.com/lakekeeper/lakekeeper/commit/ff7ca5222f94b3a8ceb9774d709d6f3f29f9928a))
+* **ui:** turn off in-app surveys; LAKEKEEPER__UI__ENABLE_SURVEYS is ignored ([#2371](https://github.com/lakekeeper/lakekeeper/issues/2371)) ([120d5ab](https://github.com/lakekeeper/lakekeeper/commit/120d5ab9e3b9e0b3c69332cae7f5a0e44ece6ab8))
+
+
+### Miscellaneous Chores
+
+* **deps:** bump libz-sys and ignore the unreachable zip and chrono advisories ([#2324](https://github.com/lakekeeper/lakekeeper/issues/2324)) ([ff0a223](https://github.com/lakekeeper/lakekeeper/commit/ff0a2235853b8788a887a2023cf4a467d555ab22))
+
 ## [0.15.1](https://github.com/lakekeeper/lakekeeper/compare/v0.15.0...v0.15.1) (2026-11-15)
 
 
