@@ -61,6 +61,12 @@ use crate::{
 /// and the partition that S3-compatible stores expect in policy ARNs.
 const AWS_COMMERCIAL_PARTITION: &str = "aws";
 
+/// Object actions that `allow-object-tagging` grants to writing credentials. Setting tags on
+/// upload needs `PutObjectTagging`. Iceberg reads the existing tags before it adds delete tags.
+const S3_OBJECT_TAGGING_ACTIONS: [&str; 2] = ["s3:GetObjectTagging", "s3:PutObjectTagging"];
+/// The Alibaba Cloud OSS actions matching [`S3_OBJECT_TAGGING_ACTIONS`].
+const OSS_OBJECT_TAGGING_ACTIONS: [&str; 2] = ["oss:GetObjectTagging", "oss:PutObjectTagging"];
+
 static S3_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(lakekeeper_io::CONNECT_TIMEOUT)
@@ -143,6 +149,13 @@ pub struct S3Profile {
     #[serde(default)]
     #[builder(default, setter(strip_option))]
     pub allow_alternative_protocols: Option<bool>,
+    /// Let clients that can write to a table also read and set the tags of its objects, with
+    /// vended credentials and with remote signing. Iceberg needs this for `s3.write.tags.*`
+    /// and `s3.delete.tags.*`. The identities that Lakekeeper uses for the bucket must allow
+    /// tagging too. Cloudflare R2 does not support object tags. Defaults to false.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub allow_object_tagging: Option<bool>,
     /// S3 URL style detection mode for remote signing.
     /// One of `auto`, `path-style`, `virtual-host`.
     /// Default: `auto`. When set to `auto`, Lakekeeper will first try to parse the URL as
@@ -295,6 +308,12 @@ impl S3Profile {
         self.allow_alternative_protocols.unwrap_or_default()
     }
 
+    /// Whether clients that can write to a table may read and set the tags of its objects.
+    #[must_use]
+    pub fn allows_object_tagging(&self) -> bool {
+        self.allow_object_tagging.unwrap_or_default()
+    }
+
     /// Check if a s3 variant is allowed.
     /// By default, only `s3` is allowed.
     /// If `allow_variant_schemes` is set, `s3a` and `s3n` are also allowed.
@@ -426,6 +445,11 @@ impl S3Profile {
             .into());
         }
         Ok(())
+    }
+
+    /// Whether vended credentials with `storage_permissions` may read and set object tags.
+    fn grants_object_tagging(&self, storage_permissions: StoragePermissions) -> bool {
+        self.allows_object_tagging() && storage_permissions != StoragePermissions::Read
     }
 
     /// Check if the profile can be updated with the other profile.
@@ -877,7 +901,7 @@ impl S3Profile {
                 )
             })?;
 
-        let policy = Self::get_aliyun_oss_sts_policy_string(
+        let policy = self.get_aliyun_oss_sts_policy_string(
             &sts_request.table_location,
             sts_request.storage_permissions,
         )?;
@@ -994,6 +1018,7 @@ impl S3Profile {
     /// location. Mirrors [`Self::get_sts_policy_string`] but emits Alibaba Cloud `acs:oss`
     /// resource names and OSS actions instead of AWS S3 ones.
     fn get_aliyun_oss_sts_policy_string(
+        &self,
         table_location: &Location,
         storage_permissions: StoragePermissions,
     ) -> Result<String, CredentialsError> {
@@ -1031,7 +1056,7 @@ impl S3Profile {
         // (`GET /{object}?uploadId=`) and is therefore object-scoped. Mirrors the AWS policy
         // (`permission_to_actions`), which grants the object-scoped `s3:ListMultipartUploadParts`
         // and never the bucket-wide multipart listing.
-        let object_actions = match storage_permissions {
+        let mut object_actions = match storage_permissions {
             StoragePermissions::Read => vec!["oss:GetObject", "oss:GetObjectVersion"],
             StoragePermissions::ReadWrite => vec![
                 "oss:GetObject",
@@ -1049,6 +1074,9 @@ impl S3Profile {
                 "oss:DeleteObject",
             ],
         };
+        if self.grants_object_tagging(storage_permissions) {
+            object_actions.extend(OSS_OBJECT_TAGGING_ACTIONS);
+        }
 
         let policy = json!({
             "Version": "1",
@@ -1398,7 +1426,10 @@ impl S3Profile {
         let key = escape_iam_glob_literal(&format!("{}/", table_location.key().join("/")));
         let key_wildcard = format!("{key}*");
 
-        let actions = Self::permission_to_actions(storage_permissions);
+        let mut actions = Self::permission_to_actions(storage_permissions).to_vec();
+        if self.grants_object_tagging(storage_permissions) {
+            actions.extend(S3_OBJECT_TAGGING_ACTIONS);
+        }
         let mut statements = vec![
             json!({
                 "Sid": "TableAccess",
@@ -2862,14 +2893,67 @@ pub(crate) mod test {
         assert!(!params_empty.contains_key("ExternalId"));
     }
 
+    /// An Alibaba Cloud OSS profile. Its policy takes the bucket from the table location.
+    fn oss_profile() -> S3Profile {
+        S3Profile::builder()
+            .bucket("bucket-name".to_string())
+            .region("cn-hangzhou".to_string())
+            .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
+            .sts_role_arn("acs:ram::123456789012:role/oss-role".to_string())
+            .sts_enabled(true)
+            .flavor(S3Flavor::S3Compat)
+            .build()
+    }
+
+    #[test]
+    fn test_aliyun_oss_policy_grants_object_tagging_to_writing_credentials_if_allowed() {
+        let object_actions = |object_tagging: Option<bool>, permissions| {
+            let mut profile = oss_profile();
+            profile.allow_object_tagging = object_tagging;
+            let policy = profile
+                .get_aliyun_oss_sts_policy_string(
+                    &"s3://bucket-name/wh/db/table".parse().unwrap(),
+                    permissions,
+                )
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&policy).unwrap()["Statement"][0]["Action"]
+                .clone()
+        };
+        let read = vec!["oss:GetObject", "oss:GetObjectVersion"];
+        let write = vec![
+            "oss:GetObject",
+            "oss:GetObjectVersion",
+            "oss:PutObject",
+            "oss:AbortMultipartUpload",
+            "oss:ListParts",
+        ];
+        let write_delete = [write.as_slice(), &["oss:DeleteObject"]].concat();
+        let tagging = ["oss:GetObjectTagging", "oss:PutObjectTagging"];
+
+        assert_eq!(
+            object_actions(None, StoragePermissions::ReadWriteDelete),
+            json!(write_delete)
+        );
+        assert_eq!(
+            object_actions(Some(true), StoragePermissions::Read),
+            json!(read)
+        );
+        assert_eq!(
+            object_actions(Some(true), StoragePermissions::ReadWrite),
+            json!([write.as_slice(), &tagging].concat())
+        );
+        assert_eq!(
+            object_actions(Some(true), StoragePermissions::ReadWriteDelete),
+            json!([write_delete.as_slice(), &tagging].concat())
+        );
+    }
+
     #[test]
     fn test_aliyun_oss_policy_scopes_to_table_prefix() {
         let table_location: Location = "s3://bucket-name/wh/db/table".parse().unwrap();
-        let policy = S3Profile::get_aliyun_oss_sts_policy_string(
-            &table_location,
-            StoragePermissions::ReadWriteDelete,
-        )
-        .unwrap();
+        let policy = oss_profile()
+            .get_aliyun_oss_sts_policy_string(&table_location, StoragePermissions::ReadWriteDelete)
+            .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&policy).unwrap();
         assert_eq!(
             parsed["Statement"][0]["Resource"],
@@ -2909,9 +2993,9 @@ pub(crate) mod test {
         // The bucket statement never grants multipart listing, regardless of permission level; a
         // read-only credential's bucket statement is exactly `oss:GetBucketLocation`.
         let table_location: Location = "s3://bucket-name/wh/db/table".parse().unwrap();
-        let policy =
-            S3Profile::get_aliyun_oss_sts_policy_string(&table_location, StoragePermissions::Read)
-                .unwrap();
+        let policy = oss_profile()
+            .get_aliyun_oss_sts_policy_string(&table_location, StoragePermissions::Read)
+            .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&policy).unwrap();
         assert_eq!(
             parsed["Statement"][2]["Action"],
@@ -2923,11 +3007,9 @@ pub(crate) mod test {
     #[test]
     fn test_aliyun_oss_read_write_policy_grants_writes_but_not_delete() {
         let table_location: Location = "s3://bucket-name/wh/db/table".parse().unwrap();
-        let policy = S3Profile::get_aliyun_oss_sts_policy_string(
-            &table_location,
-            StoragePermissions::ReadWrite,
-        )
-        .unwrap();
+        let policy = oss_profile()
+            .get_aliyun_oss_sts_policy_string(&table_location, StoragePermissions::ReadWrite)
+            .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&policy).unwrap();
         let object_actions = parsed["Statement"][0]["Action"].as_array().unwrap();
         assert!(object_actions.contains(&json!("oss:GetObject")));
@@ -3030,11 +3112,9 @@ pub(crate) mod test {
         // Alibaba Cloud RAM has no escape for a literal `*`, so a location containing one must be
         // rejected rather than emitted as a policy that broadens the granted scope.
         let table_location: Location = "s3://bucket-name/wh/evil*/table".parse().unwrap();
-        let err = S3Profile::get_aliyun_oss_sts_policy_string(
-            &table_location,
-            StoragePermissions::ReadWriteDelete,
-        )
-        .unwrap_err();
+        let err = oss_profile()
+            .get_aliyun_oss_sts_policy_string(&table_location, StoragePermissions::ReadWriteDelete)
+            .unwrap_err();
         assert!(
             matches!(err, CredentialsError::ShortTermCredential { .. }),
             "expected ShortTermCredential error, got: {err:?}"
@@ -3047,11 +3127,9 @@ pub(crate) mod test {
         // to check the policy path itself guards against the RAM wildcard.
         let mut table_location: Location = "s3://bucket-name/wh".parse().unwrap();
         table_location.extend(["ev?l", "table"]);
-        let err = S3Profile::get_aliyun_oss_sts_policy_string(
-            &table_location,
-            StoragePermissions::ReadWriteDelete,
-        )
-        .unwrap_err();
+        let err = oss_profile()
+            .get_aliyun_oss_sts_policy_string(&table_location, StoragePermissions::ReadWriteDelete)
+            .unwrap_err();
         assert!(
             matches!(err, CredentialsError::ShortTermCredential { .. }),
             "expected ShortTermCredential error, got: {err:?}"
@@ -3913,22 +3991,159 @@ pub(crate) mod test {
                 true,
             );
         }
+        /// An S3 client with credentials that AWS STS vends for `profile` under `policy`.
+        async fn vended_s3_client(
+            profile: &S3Profile,
+            cred: &S3Credential,
+            policy: String,
+        ) -> aws_sdk_s3::Client {
+            let sts_creds = profile
+                .assume_role_with_sts(Some(cred), profile.sts_role_arn.as_deref(), Some(policy))
+                .await
+                .unwrap();
+            let s3_creds = aws_credential_types::Credentials::new(
+                sts_creds.access_key_id(),
+                sts_creds.secret_access_key(),
+                Some(sts_creds.session_token().to_string()),
+                None,
+                "lakekeeper-test",
+            );
+            let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .region(aws_config::Region::new(profile.region.clone()))
+                .credentials_provider(s3_creds)
+                .load()
+                .await;
+
+            let mut s3_builder = aws_sdk_s3::config::Config::from(&sdk_config).to_builder();
+            if profile.path_style_access.unwrap_or(false) {
+                s3_builder.set_force_path_style(Some(true));
+            }
+            if let Some(ref endpoint) = profile.endpoint {
+                s3_builder = s3_builder.endpoint_url(endpoint.to_string());
+            }
+            aws_sdk_s3::Client::from_conf(s3_builder.build())
+        }
+
+        fn table_location(profile: &S3Profile) -> lakekeeper_io::Location {
+            format!(
+                "s3://{}/{}",
+                profile.bucket,
+                profile.key_prefix.as_deref().unwrap_or("test")
+            )
+            .parse()
+            .unwrap()
+        }
+
+        /// Iceberg sends the tags of `s3.write.tags.*` with the upload, and for
+        /// `s3.delete.tags.*` reads the existing tags and writes them back with the delete tags.
         #[test]
-        #[allow(clippy::too_many_lines)]
+        fn test_object_tagging_with_vended_credentials() {
+            use aws_sdk_s3::{
+                error::ProvideErrorMetadata,
+                primitives::ByteStream,
+                types::{Tag, Tagging},
+            };
+
+            test_block_on(
+                async {
+                    let (mut profile, cred) = get_storage_profile();
+                    profile.normalize(Some(&cred)).unwrap();
+                    let table_location = table_location(&profile);
+                    let key = format!(
+                        "{}/tagging-test-{}",
+                        profile.key_prefix.as_deref().unwrap_or("test"),
+                        uuid::Uuid::now_v7()
+                    );
+                    let tag = |key: &str, value: &str| {
+                        Tag::builder().key(key).value(value).build().unwrap()
+                    };
+
+                    let policy = profile
+                        .get_sts_policy_string(&table_location, StoragePermissions::ReadWriteDelete)
+                        .unwrap();
+                    let s3_client = vended_s3_client(&profile, &cred, policy).await;
+                    let error = s3_client
+                        .put_object()
+                        .bucket(&profile.bucket)
+                        .key(&key)
+                        .tagging("written-by=lakekeeper-test")
+                        .body(ByteStream::from_static(b"x"))
+                        .send()
+                        .await
+                        .expect_err("a tagged write must be denied without object tagging");
+                    assert_eq!(
+                        error
+                            .as_service_error()
+                            .and_then(ProvideErrorMetadata::code),
+                        Some("AccessDenied")
+                    );
+
+                    profile.allow_object_tagging = Some(true);
+                    let policy = profile
+                        .get_sts_policy_string(&table_location, StoragePermissions::ReadWriteDelete)
+                        .unwrap();
+                    let s3_client = vended_s3_client(&profile, &cred, policy).await;
+                    s3_client
+                        .put_object()
+                        .bucket(&profile.bucket)
+                        .key(&key)
+                        .tagging("written-by=lakekeeper-test")
+                        .body(ByteStream::from_static(b"x"))
+                        .send()
+                        .await
+                        .expect("a tagged write must succeed with object tagging");
+                    s3_client
+                        .put_object_tagging()
+                        .bucket(&profile.bucket)
+                        .key(&key)
+                        .tagging(
+                            Tagging::builder()
+                                .tag_set(tag("written-by", "lakekeeper-test"))
+                                .tag_set(tag("deleted", "true"))
+                                .build()
+                                .unwrap(),
+                        )
+                        .send()
+                        .await
+                        .expect("replacing tags must succeed with object tagging");
+                    let tagging = s3_client
+                        .get_object_tagging()
+                        .bucket(&profile.bucket)
+                        .key(&key)
+                        .send()
+                        .await
+                        .expect("reading tags must succeed with object tagging");
+                    let mut tags = tagging
+                        .tag_set()
+                        .iter()
+                        .map(|t| (t.key(), t.value()))
+                        .collect::<Vec<_>>();
+                    tags.sort_unstable();
+                    assert_eq!(
+                        tags,
+                        vec![("deleted", "true"), ("written-by", "lakekeeper-test")]
+                    );
+
+                    s3_client
+                        .delete_object()
+                        .bucket(&profile.bucket)
+                        .key(&key)
+                        .send()
+                        .await
+                        .unwrap();
+                },
+                true,
+            );
+        }
+
+        #[test]
         fn test_multipart_upload_with_vended_credentials() {
             test_block_on(
                 async {
                     let (profile, cred) = get_storage_profile();
                     let mut profile = profile;
                     profile.normalize(Some(&cred)).unwrap();
-
-                    let table_location: lakekeeper_io::Location = format!(
-                        "s3://{}/{}",
-                        profile.bucket,
-                        profile.key_prefix.as_deref().unwrap_or("test")
-                    )
-                    .parse()
-                    .unwrap();
+                    let table_location = table_location(&profile);
 
                     // Get the downscoped STS policy that Lakekeeper generates
                     let policy = profile
@@ -3945,38 +4160,7 @@ pub(crate) mod test {
                         "STS policy must include s3:ListMultipartUploadParts"
                     );
 
-                    // Assume role with the downscoped policy
-                    let sts_creds = profile
-                        .assume_role_with_sts(
-                            Some(&cred),
-                            profile.sts_role_arn.as_deref(),
-                            Some(policy),
-                        )
-                        .await
-                        .unwrap();
-
-                    // Build an S3 client using the vended credentials
-                    let s3_creds = aws_credential_types::Credentials::new(
-                        sts_creds.access_key_id(),
-                        sts_creds.secret_access_key(),
-                        Some(sts_creds.session_token().to_string()),
-                        None,
-                        "lakekeeper-test",
-                    );
-                    let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                        .region(aws_config::Region::new(profile.region.clone()))
-                        .credentials_provider(s3_creds)
-                        .load()
-                        .await;
-
-                    let mut s3_builder = aws_sdk_s3::config::Config::from(&sdk_config).to_builder();
-                    if profile.path_style_access.unwrap_or(false) {
-                        s3_builder.set_force_path_style(Some(true));
-                    }
-                    if let Some(ref endpoint) = profile.endpoint {
-                        s3_builder = s3_builder.endpoint_url(endpoint.to_string());
-                    }
-                    let s3_client = aws_sdk_s3::Client::from_conf(s3_builder.build());
+                    let s3_client = vended_s3_client(&profile, &cred, policy).await;
 
                     // Perform a multipart upload
                     let key = format!(
@@ -4230,11 +4414,12 @@ pub(crate) mod test {
 
                     // The downscoped policy must cover multipart writes but never the bucket-wide
                     // `oss:ListMultipartUploads`.
-                    let policy = S3Profile::get_aliyun_oss_sts_policy_string(
-                        &table_location,
-                        StoragePermissions::ReadWriteDelete,
-                    )
-                    .unwrap();
+                    let policy = profile
+                        .get_aliyun_oss_sts_policy_string(
+                            &table_location,
+                            StoragePermissions::ReadWriteDelete,
+                        )
+                        .unwrap();
                     assert!(policy.contains("oss:AbortMultipartUpload"));
                     assert!(policy.contains("oss:ListParts"));
                     assert!(!policy.contains("oss:ListMultipartUploads"));
@@ -4665,7 +4850,12 @@ pub(crate) mod test {
         let _ = serde_json::from_str::<serde_json::Value>(&policy).unwrap();
     }
 
-    fn session_policy_statements(principal: Option<bool>) -> Vec<serde_json::Value> {
+    /// The statements of the vended-credential policy for a table.
+    fn session_policy_statements(
+        principal: Option<bool>,
+        object_tagging: Option<bool>,
+        storage_permissions: StoragePermissions,
+    ) -> Vec<serde_json::Value> {
         let mut profile = S3Profile::builder()
             .bucket("bucket-name".to_string())
             .key_prefix("path/to/table".to_string())
@@ -4674,10 +4864,11 @@ pub(crate) mod test {
             .sts_enabled(true)
             .build();
         profile.sts_session_policy_principal = principal;
+        profile.allow_object_tagging = object_tagging;
         let policy = profile
             .get_sts_policy_string(
                 &"s3://bucket-name/path/to/table".parse().unwrap(),
-                StoragePermissions::ReadWriteDelete,
+                storage_permissions,
             )
             .unwrap();
         let policy = serde_json::from_str::<serde_json::Value>(&policy).unwrap();
@@ -4687,7 +4878,8 @@ pub(crate) mod test {
     #[test]
     fn session_policy_has_no_principal_by_default() {
         // AWS and MinIO reject a session policy that names a principal.
-        let statements = session_policy_statements(Some(false));
+        let statements =
+            session_policy_statements(Some(false), None, StoragePermissions::ReadWriteDelete);
         assert!(!statements.is_empty());
         assert!(statements.iter().all(|s| s.get("Principal").is_none()));
     }
@@ -4696,7 +4888,8 @@ pub(crate) mod test {
     fn session_policy_principal_is_set_on_every_statement() {
         // Yandex Object Storage rejects requests made with temporary credentials
         // whose session policy statements carry no principal.
-        let statements = session_policy_statements(Some(true));
+        let statements =
+            session_policy_statements(Some(true), None, StoragePermissions::ReadWriteDelete);
         assert!(!statements.is_empty());
         for statement in &statements {
             assert_eq!(
@@ -4717,9 +4910,60 @@ pub(crate) mod test {
         .unwrap();
         assert_eq!(profile.sts_session_policy_principal, None);
         assert!(
-            session_policy_statements(None)
+            session_policy_statements(None, None, StoragePermissions::ReadWriteDelete)
                 .iter()
                 .all(|s| s.get("Principal").is_none())
+        );
+    }
+
+    #[test]
+    fn object_tagging_is_granted_to_writing_credentials_if_the_profile_allows_it() {
+        let table_access_actions = |object_tagging, storage_permissions| {
+            session_policy_statements(None, object_tagging, storage_permissions)[0]["Action"]
+                .clone()
+        };
+        let read = vec!["s3:GetObject", "s3:GetObjectVersion"];
+        let write = vec![
+            "s3:GetObject",
+            "s3:GetObjectVersion",
+            "s3:PutObject",
+            "s3:AbortMultipartUpload",
+            "s3:ListMultipartUploadParts",
+        ];
+        let write_delete = vec![
+            "s3:GetObject",
+            "s3:GetObjectVersion",
+            "s3:PutObject",
+            "s3:DeleteObject",
+            "s3:AbortMultipartUpload",
+            "s3:ListMultipartUploadParts",
+        ];
+        let tagging = ["s3:GetObjectTagging", "s3:PutObjectTagging"];
+
+        for object_tagging in [None, Some(false)] {
+            for (permissions, expected) in [
+                (StoragePermissions::Read, &read),
+                (StoragePermissions::ReadWrite, &write),
+                (StoragePermissions::ReadWriteDelete, &write_delete),
+            ] {
+                assert_eq!(
+                    table_access_actions(object_tagging, permissions),
+                    json!(expected),
+                    "{object_tagging:?} {permissions}"
+                );
+            }
+        }
+        assert_eq!(
+            table_access_actions(Some(true), StoragePermissions::Read),
+            json!(read)
+        );
+        assert_eq!(
+            table_access_actions(Some(true), StoragePermissions::ReadWrite),
+            json!([write.as_slice(), &tagging].concat())
+        );
+        assert_eq!(
+            table_access_actions(Some(true), StoragePermissions::ReadWriteDelete),
+            json!([write_delete.as_slice(), &tagging].concat())
         );
     }
 
