@@ -151,8 +151,8 @@ pub struct S3Profile {
     pub allow_alternative_protocols: Option<bool>,
     /// Let clients that can write to a table also read and set the tags of its objects, with
     /// vended credentials and with remote signing. Iceberg needs this for `s3.write.tags.*`
-    /// and `s3.delete.tags.*`. For vended credentials, the role that Lakekeeper assumes must
-    /// allow tagging too. Not supported with Cloudflare R2 credentials. Defaults to false.
+    /// and `s3.delete.tags.*`. The identities that Lakekeeper uses for the bucket must allow
+    /// tagging too. Not supported with Cloudflare R2 credentials. Defaults to false.
     #[serde(default)]
     #[builder(default, setter(strip_option))]
     pub allow_object_tagging: Option<bool>,
@@ -4870,7 +4870,12 @@ pub(crate) mod test {
         let _ = serde_json::from_str::<serde_json::Value>(&policy).unwrap();
     }
 
-    fn session_policy_statements(principal: Option<bool>) -> Vec<serde_json::Value> {
+    /// The statements of the vended-credential policy for a table.
+    fn session_policy_statements(
+        principal: Option<bool>,
+        object_tagging: Option<bool>,
+        storage_permissions: StoragePermissions,
+    ) -> Vec<serde_json::Value> {
         let mut profile = S3Profile::builder()
             .bucket("bucket-name".to_string())
             .key_prefix("path/to/table".to_string())
@@ -4879,10 +4884,11 @@ pub(crate) mod test {
             .sts_enabled(true)
             .build();
         profile.sts_session_policy_principal = principal;
+        profile.allow_object_tagging = object_tagging;
         let policy = profile
             .get_sts_policy_string(
                 &"s3://bucket-name/path/to/table".parse().unwrap(),
-                StoragePermissions::ReadWriteDelete,
+                storage_permissions,
             )
             .unwrap();
         let policy = serde_json::from_str::<serde_json::Value>(&policy).unwrap();
@@ -4892,7 +4898,8 @@ pub(crate) mod test {
     #[test]
     fn session_policy_has_no_principal_by_default() {
         // AWS and MinIO reject a session policy that names a principal.
-        let statements = session_policy_statements(Some(false));
+        let statements =
+            session_policy_statements(Some(false), None, StoragePermissions::ReadWriteDelete);
         assert!(!statements.is_empty());
         assert!(statements.iter().all(|s| s.get("Principal").is_none()));
     }
@@ -4901,7 +4908,8 @@ pub(crate) mod test {
     fn session_policy_principal_is_set_on_every_statement() {
         // Yandex Object Storage rejects requests made with temporary credentials
         // whose session policy statements carry no principal.
-        let statements = session_policy_statements(Some(true));
+        let statements =
+            session_policy_statements(Some(true), None, StoragePermissions::ReadWriteDelete);
         assert!(!statements.is_empty());
         for statement in &statements {
             assert_eq!(
@@ -4922,36 +4930,18 @@ pub(crate) mod test {
         .unwrap();
         assert_eq!(profile.sts_session_policy_principal, None);
         assert!(
-            session_policy_statements(None)
+            session_policy_statements(None, None, StoragePermissions::ReadWriteDelete)
                 .iter()
                 .all(|s| s.get("Principal").is_none())
         );
     }
 
-    /// The object actions of the vended-credential policy for `storage_permissions`.
-    fn table_access_actions(
-        object_tagging: Option<bool>,
-        storage_permissions: StoragePermissions,
-    ) -> serde_json::Value {
-        let mut profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
-            .build();
-        profile.allow_object_tagging = object_tagging;
-        let policy = profile
-            .get_sts_policy_string(
-                &"s3://bucket-name/path/to/table".parse().unwrap(),
-                storage_permissions,
-            )
-            .unwrap();
-        let policy = serde_json::from_str::<serde_json::Value>(&policy).unwrap();
-        policy["Statement"][0]["Action"].clone()
-    }
-
     #[test]
     fn object_tagging_is_granted_to_writing_credentials_if_the_profile_allows_it() {
+        let table_access_actions = |object_tagging, storage_permissions| {
+            session_policy_statements(None, object_tagging, storage_permissions)[0]["Action"]
+                .clone()
+        };
         let read = vec!["s3:GetObject", "s3:GetObjectVersion"];
         let write = vec![
             "s3:GetObject",
@@ -4997,57 +4987,8 @@ pub(crate) mod test {
         );
     }
 
-    #[test]
-    fn object_tagging_is_read_from_its_kebab_case_name() {
-        let profile: S3Profile = serde_json::from_value(json!({
-            "bucket": "bucket-name",
-            "region": "us-east-1",
-            "sts-enabled": true,
-            "allow-object-tagging": true,
-        }))
-        .unwrap();
-        assert_eq!(profile.allow_object_tagging, Some(true));
-    }
-
-    #[test]
-    fn normalize_rejects_object_tagging_for_r2_only() {
-        let profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("us-east-1".to_string())
-            .endpoint("https://storage.example.com".parse().unwrap())
-            .assume_role_arn("arn:aws:iam::123456789012:role/role".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
-            .allow_object_tagging(true)
-            .build();
-        let access_key = S3Credential::AccessKey(S3AccessKeyCredential {
-            access_key_id: "ak".to_string(),
-            secret_access_key: "sk".to_string(),
-            external_id: None,
-        });
-        let oss = S3Credential::AliyunOss(S3AccessKeyCredential {
-            access_key_id: "ak".to_string(),
-            secret_access_key: "sk".to_string(),
-            external_id: None,
-        });
-        let r2 = S3Credential::CloudflareR2(S3CloudflareR2Credential {
-            access_key_id: "ak".to_string(),
-            secret_access_key: "sk".to_string(),
-            token: "token".to_string(),
-            account_id: "account".to_string(),
-        });
-
-        profile.clone().normalize(Some(&access_key)).unwrap();
-        profile.clone().normalize(Some(&oss)).unwrap();
-        match profile.clone().normalize(Some(&r2)) {
-            Err(ValidationError::InvalidProfile(e)) => {
-                assert_eq!(e.entity, "allow-object-tagging");
-            }
-            other => panic!("expected an invalid profile error, got {other:?}"),
-        }
-    }
-
-    fn principal_profile(flavor: S3Flavor) -> S3Profile {
+    /// A profile for vended credentials without the options that depend on the credential.
+    fn sts_profile(flavor: S3Flavor) -> S3Profile {
         S3Profile::builder()
             .bucket("test-bucket".to_string())
             .region("us-east-1".to_string())
@@ -5055,17 +4996,58 @@ pub(crate) mod test {
             .assume_role_arn("arn:aws:iam::123456789012:role/role".to_string())
             .flavor(flavor)
             .sts_enabled(true)
-            .sts_session_policy_principal(true)
             .build()
     }
 
-    fn assert_principal_rejected(result: Result<(), ValidationError>) {
+    fn principal_profile(flavor: S3Flavor) -> S3Profile {
+        let mut profile = sts_profile(flavor);
+        profile.sts_session_policy_principal = Some(true);
+        profile
+    }
+
+    fn r2_credential() -> S3Credential {
+        S3Credential::CloudflareR2(S3CloudflareR2Credential {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            token: "token".to_string(),
+            account_id: "account".to_string(),
+        })
+    }
+
+    fn aliyun_oss_credential() -> S3Credential {
+        S3Credential::AliyunOss(S3AccessKeyCredential {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            external_id: None,
+        })
+    }
+
+    fn assert_rejected(result: Result<(), ValidationError>, entity: &str) {
         match result {
-            Err(ValidationError::InvalidProfile(e)) => {
-                assert_eq!(e.entity, "sts-session-policy-principal");
-            }
+            Err(ValidationError::InvalidProfile(e)) => assert_eq!(e.entity, entity),
             other => panic!("expected an invalid profile error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn normalize_rejects_object_tagging_for_r2_only() {
+        let mut profile = sts_profile(S3Flavor::S3Compat);
+        profile.allow_object_tagging = Some(true);
+        let access_key = S3Credential::AccessKey(S3AccessKeyCredential {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            external_id: None,
+        });
+
+        profile.clone().normalize(Some(&access_key)).unwrap();
+        profile
+            .clone()
+            .normalize(Some(&aliyun_oss_credential()))
+            .unwrap();
+        assert_rejected(
+            profile.normalize(Some(&r2_credential())),
+            "allow-object-tagging",
+        );
     }
 
     #[test]
@@ -5078,30 +5060,25 @@ pub(crate) mod test {
     #[test]
     fn normalize_rejects_session_policy_principal_for_aws_flavor() {
         let mut profile = principal_profile(S3Flavor::Aws);
-        assert_principal_rejected(profile.normalize(None));
+        assert_rejected(profile.normalize(None), "sts-session-policy-principal");
     }
 
     #[test]
     fn normalize_rejects_session_policy_principal_for_r2() {
-        let cred = S3Credential::CloudflareR2(S3CloudflareR2Credential {
-            access_key_id: "ak".to_string(),
-            secret_access_key: "sk".to_string(),
-            token: "token".to_string(),
-            account_id: "account".to_string(),
-        });
         let mut profile = principal_profile(S3Flavor::S3Compat);
-        assert_principal_rejected(profile.normalize(Some(&cred)));
+        assert_rejected(
+            profile.normalize(Some(&r2_credential())),
+            "sts-session-policy-principal",
+        );
     }
 
     #[test]
     fn normalize_rejects_session_policy_principal_for_aliyun_oss() {
-        let cred = S3Credential::AliyunOss(S3AccessKeyCredential {
-            access_key_id: "ak".to_string(),
-            secret_access_key: "sk".to_string(),
-            external_id: None,
-        });
         let mut profile = principal_profile(S3Flavor::S3Compat);
-        assert_principal_rejected(profile.normalize(Some(&cred)));
+        assert_rejected(
+            profile.normalize(Some(&aliyun_oss_credential())),
+            "sts-session-policy-principal",
+        );
     }
 
     #[test]

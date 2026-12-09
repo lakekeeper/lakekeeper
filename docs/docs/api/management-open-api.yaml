@@ -15298,8 +15298,8 @@ components:
           description: |-
             Let clients that can write to a table also read and set the tags of its objects, with
             vended credentials and with remote signing. Iceberg needs this for `s3.write.tags.*`
-            and `s3.delete.tags.*`. For vended credentials, the role that Lakekeeper assumes must
-            allow tagging too. Not supported with Cloudflare R2 credentials. Defaults to false.
+            and `s3.delete.tags.*`. The identities that Lakekeeper uses for the bucket must allow
+            tagging too. Not supported with Cloudflare R2 credentials. Defaults to false.
         assume-role-arn:
           type:
             - string

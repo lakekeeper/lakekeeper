@@ -373,32 +373,39 @@ pub(super) fn require_signable_headers(
 }
 
 /// Rejects requests that read or set the tags of an object unless the storage profile allows
-/// object tagging, and requests that remove tags. Vended credentials grant the same.
+/// object tagging. `DeleteObjectTagging` and requests for the tags of a version are always
+/// rejected, as vended credentials lack these actions too.
 pub(super) fn require_signable_tagging(
     uri: &url::Url,
     method: &http::Method,
     headers: &RequestHeaders<'_>,
     allow_object_tagging: bool,
 ) -> Result<()> {
-    let addresses_tags = uri.query_pairs().any(|(key, _)| key == TAGGING_QUERY_PARAM);
+    let refuse =
+        |message: &str, r#type: &str| Err(ErrorModel::forbidden(message, r#type, None).into());
+    let has = |param: &str| uri.query_pairs().any(|(key, _)| key == param);
+
+    let addresses_tags = has(TAGGING_QUERY_PARAM);
+    if addresses_tags && *method == http::Method::DELETE {
+        return refuse(
+            "Requests that delete the tags of an object cannot be signed",
+            "TagDeletionNotSignable",
+        );
+    }
+    if addresses_tags && has(VERSION_ID_QUERY_PARAM) {
+        return refuse(
+            "Requests for the tags of an object version cannot be signed",
+            "VersionTaggingNotSignable",
+        );
+    }
     if !addresses_tags && !TAGGING_HEADERS.iter().any(|name| headers.contains(name)) {
         return Ok(());
     }
     if !allow_object_tagging {
-        return Err(ErrorModel::forbidden(
+        return refuse(
             "Requests that read or set the tags of an object can only be signed if the storage profile sets `allow-object-tagging`",
             "ObjectTaggingNotSignable",
-            None,
-        )
-        .into());
-    }
-    if addresses_tags && *method == http::Method::DELETE {
-        return Err(ErrorModel::forbidden(
-            "Requests that remove the tags of an object cannot be signed",
-            "ObjectTaggingNotSignable",
-            None,
-        )
-        .into());
+        );
     }
     Ok(())
 }
@@ -827,14 +834,24 @@ mod test {
         }
     }
 
+    /// Vended credentials cannot delete tags or read the tags of a version either.
     #[test]
-    fn test_object_tags_may_not_be_removed() {
+    fn test_tag_deletion_and_version_tags_are_refused() {
         for allow_object_tagging in [false, true] {
-            assert_eq!(
-                check_tagging(&http::Method::DELETE, "?tagging", &[], allow_object_tagging),
-                Err((403, "ObjectTaggingNotSignable".to_string())),
-                "Test case: allow_object_tagging={allow_object_tagging}"
-            );
+            for (method, query, expected) in [
+                (http::Method::DELETE, "?tagging", "TagDeletionNotSignable"),
+                (
+                    http::Method::GET,
+                    "?tagging&versionId=v1",
+                    "VersionTaggingNotSignable",
+                ),
+            ] {
+                assert_eq!(
+                    check_tagging(&method, query, &[], allow_object_tagging),
+                    Err((403, expected.to_string())),
+                    "Test case: {method} {query} allow_object_tagging={allow_object_tagging}"
+                );
+            }
         }
     }
 

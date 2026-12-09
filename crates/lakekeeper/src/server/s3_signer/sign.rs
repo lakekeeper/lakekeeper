@@ -2966,8 +2966,8 @@ mod test {
         }
     }
 
-    /// The parameters a `FileIO` sends with its object requests keep the request signable and
-    /// inside the table.
+    /// The parameters a `FileIO` sends with its object requests pass the URI checks and keep the
+    /// request inside the table. Tag requests also need `allow-object-tagging`.
     #[test]
     fn test_parse_s3_url_object_allows_fileio_parameters() {
         let table_location = Location::from_str("s3://bucket/wh/tbl").unwrap();
