@@ -13,7 +13,7 @@ pub use crate::service::{
     },
 };
 use crate::{
-    ProjectId,
+    CONFIG, DEFAULT_PROJECT_ID, ProjectId,
     api::{
         ApiContext, Result,
         management::v1::{
@@ -28,8 +28,8 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     service::{
-        ArcProjectId, CachePolicy, CatalogProjectOps, CatalogStore, State, Transaction,
-        WriteTransaction,
+        ArcProjectId, CachePolicy, CatalogProjectOps, CatalogStore, DefaultProjectDeletionDisabled,
+        ProjectCreationDisabled, State, Transaction, WriteTransaction,
         authz::{
             AuthZError, AuthZProjectOps, AuthZServerOps, Authorizer, AuthzWarehouseOps,
             CatalogProjectAction, CatalogServerAction, CatalogWarehouseAction, GrantResource,
@@ -136,9 +136,20 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authorizer = context.v1_state.authz;
         let action = event_ctx.action().clone();
 
-        let authz_result = authorizer
-            .require_server_action(event_ctx.request_metadata(), None, action)
-            .await;
+        // The single-project guard is decided with the action, so a refusal is
+        // recorded as the request's one denial.
+        let authz_result: Result<(), AuthZError> = async {
+            authorizer
+                .require_server_action(event_ctx.request_metadata(), None, action)
+                .await?;
+            require_project_creation_allowed(
+                project_id.as_ref(),
+                CONFIG.single_project,
+                DEFAULT_PROJECT_ID.as_deref(),
+            )?;
+            Ok(())
+        }
+        .await;
         let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
         validate_project_name(&project_name)?;
         let mut t = C::Transaction::begin_write(context.v1_state.catalog).await?;
@@ -265,13 +276,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authorizer = context.v1_state.authz;
-        let authz_result = authorizer
-            .require_project_action(
-                event_ctx.request_metadata(),
+        // The single-project guard is decided with the action, so a refusal is
+        // recorded as the request's one denial.
+        let authz_result: Result<(), AuthZError> = async {
+            authorizer
+                .require_project_action(
+                    event_ctx.request_metadata(),
+                    &project_id,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            require_project_deletion_allowed(
                 &project_id,
-                event_ctx.action().clone(),
-            )
-            .await;
+                CONFIG.single_project,
+                DEFAULT_PROJECT_ID.as_deref(),
+            )?;
+            Ok(())
+        }
+        .await;
         let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
@@ -632,6 +654,31 @@ impl axum::response::IntoResponse for ListProjectsResponse {
     }
 }
 
+/// A single-project server creates no project other than its default project,
+/// so that a missing default project can still be created.
+fn require_project_creation_allowed(
+    project_id: Option<&ProjectId>,
+    single_project: bool,
+    default_project_id: Option<&ProjectId>,
+) -> Result<(), ProjectCreationDisabled> {
+    if single_project && (project_id.is_none() || project_id != default_project_id) {
+        return Err(ProjectCreationDisabled::new());
+    }
+    Ok(())
+}
+
+/// A single-project server keeps its default project.
+fn require_project_deletion_allowed(
+    project_id: &ProjectId,
+    single_project: bool,
+    default_project_id: Option<&ProjectId>,
+) -> Result<(), DefaultProjectDeletionDisabled> {
+    if single_project && default_project_id == Some(project_id) {
+        return Err(DefaultProjectDeletionDisabled::new());
+    }
+    Ok(())
+}
+
 fn validate_project_name(project_name: &str) -> Result<()> {
     if project_name.is_empty() {
         return Err(ErrorModel::bad_request(
@@ -657,10 +704,71 @@ fn validate_project_name(project_name: &str) -> Result<()> {
 mod test {
     use std::str::FromStr;
 
+    use iceberg_ext::catalog::rest::ErrorModel;
     use uuid::Uuid;
 
-    use super::TimeWindowSelector;
-    use crate::api::management::v1::project::WarehouseFilter;
+    use super::{
+        TimeWindowSelector, require_project_creation_allowed, require_project_deletion_allowed,
+    };
+    use crate::{
+        ProjectId,
+        api::management::v1::project::WarehouseFilter,
+        service::{DefaultProjectDeletionDisabled, ProjectCreationDisabled},
+    };
+
+    #[test]
+    fn single_project_server_creates_only_the_default_project() {
+        let default_project = ProjectId::from(Uuid::nil());
+        let other_project = ProjectId::from(Uuid::now_v7());
+        let default = Some(&default_project);
+
+        assert_eq!(
+            require_project_creation_allowed(None, true, default),
+            Err(ProjectCreationDisabled::new())
+        );
+        assert_eq!(
+            require_project_creation_allowed(Some(&other_project), true, default),
+            Err(ProjectCreationDisabled::new())
+        );
+        assert_eq!(
+            require_project_creation_allowed(Some(&default_project), true, default),
+            Ok(())
+        );
+        assert_eq!(
+            require_project_creation_allowed(None, false, default),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn single_project_server_refuses_to_delete_the_default_project() {
+        let default_project = ProjectId::from(Uuid::nil());
+        let other_project = ProjectId::from(Uuid::now_v7());
+        let default = Some(&default_project);
+
+        assert_eq!(
+            require_project_deletion_allowed(&default_project, true, default),
+            Err(DefaultProjectDeletionDisabled::new())
+        );
+        assert_eq!(
+            require_project_deletion_allowed(&other_project, true, default),
+            Ok(())
+        );
+        assert_eq!(
+            require_project_deletion_allowed(&default_project, false, default),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn single_project_refusals_are_typed_bad_requests() {
+        let creation = ErrorModel::from(ProjectCreationDisabled::new());
+        assert_eq!(creation.code, 400);
+        assert_eq!(creation.r#type, "ProjectCreationDisabled");
+        let deletion = ErrorModel::from(DefaultProjectDeletionDisabled::new());
+        assert_eq!(deletion.code, 400);
+        assert_eq!(deletion.r#type, "DefaultProjectDeletionDisabled");
+    }
 
     #[test]
     fn test_deserialize_warehouse_filter() {

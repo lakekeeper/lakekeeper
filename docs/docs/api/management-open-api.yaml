@@ -15618,6 +15618,7 @@ components:
         - lakekeeper-version
         - bootstrapped
         - server-id
+        - single-project
         - authz-backend
         - aws-system-identities-enabled
         - azure-system-identities-enabled
@@ -15722,6 +15723,13 @@ components:
           description: |-
             ID of the server.
             Returns null if the catalog has not been bootstrapped.
+        single-project:
+          type: boolean
+          description: |-
+            If true, the server creates no project other than the default project
+            and refuses to delete the default project. Clients should hide project
+            selection. Other projects that exist keep working and can be reached by
+            their ID.
         version:
           type: string
           description: |-
