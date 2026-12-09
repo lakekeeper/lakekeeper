@@ -211,6 +211,7 @@ impl StackitProfile {
             remote_signing_enabled: self.remote_signing_enabled,
             push_s3_delete_disabled: self.push_s3_delete_disabled,
             storage_layout: self.storage_layout.clone(),
+            allow_object_tagging: None,
 
             // Pinned for STACKIT. Measured against StorageGRID 12.0.0.7 rather
             // than assumed; see the module docs.
