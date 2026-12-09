@@ -211,6 +211,7 @@ impl StackitProfile {
             remote_signing_enabled: self.remote_signing_enabled,
             push_s3_delete_disabled: self.push_s3_delete_disabled,
             storage_layout: self.storage_layout.clone(),
+            allow_object_tagging: None,
 
             // Pinned for STACKIT. Measured against StorageGRID 12.0.0.7 rather
             // than assumed; see the module docs.
@@ -230,8 +231,6 @@ impl StackitProfile {
             sts_session_tags: BTreeMap::new(),
             sts_session_policy_principal: None,
             aws_kms_key_arn: None,
-            // Not exposed on the STACKIT profile.
-            allow_object_tagging: None,
             // `s3a://` / `s3n://` are for migrating Hadoop tables; not a
             // STACKIT concern.
             allow_alternative_protocols: None,

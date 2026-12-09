@@ -152,7 +152,7 @@ pub struct S3Profile {
     /// Let clients that can write to a table also read and set the tags of its objects, with
     /// vended credentials and with remote signing. Iceberg needs this for `s3.write.tags.*`
     /// and `s3.delete.tags.*`. The identities that Lakekeeper uses for the bucket must allow
-    /// tagging too. Not supported with Cloudflare R2 credentials. Defaults to false.
+    /// tagging too. Cloudflare R2 does not support object tags. Defaults to false.
     #[serde(default)]
     #[builder(default, setter(strip_option))]
     pub allow_object_tagging: Option<bool>,
@@ -394,7 +394,6 @@ impl S3Profile {
         self.check_credential(s3_credential)?;
         self.normalize_kms_key_arn();
         self.validate_sts_session_policy_principal(s3_credential)?;
-        self.validate_allow_object_tagging(s3_credential)?;
 
         if let Some(S3Credential::CloudflareR2(cloudflare_r2_credential)) = s3_credential {
             self.normalize_r2(cloudflare_r2_credential)?;
@@ -442,25 +441,6 @@ impl S3Profile {
                     "`sts-session-policy-principal` is only supported for the S3-compatible flavor and cannot be used with {unsupported}."
                 ),
                 entity: "sts-session-policy-principal".to_string(),
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    /// Cloudflare R2 has no object tags.
-    fn validate_allow_object_tagging(
-        &self,
-        s3_credential: Option<&S3Credential>,
-    ) -> Result<(), ValidationError> {
-        if self.allows_object_tagging()
-            && matches!(s3_credential, Some(S3Credential::CloudflareR2(_)))
-        {
-            return Err(InvalidProfileError {
-                source: None,
-                reason: "`allow-object-tagging` cannot be used with Cloudflare R2 credentials."
-                    .to_string(),
-                entity: "allow-object-tagging".to_string(),
             }
             .into());
         }
@@ -4987,8 +4967,7 @@ pub(crate) mod test {
         );
     }
 
-    /// A profile for vended credentials without the options that depend on the credential.
-    fn sts_profile(flavor: S3Flavor) -> S3Profile {
+    fn principal_profile(flavor: S3Flavor) -> S3Profile {
         S3Profile::builder()
             .bucket("test-bucket".to_string())
             .region("us-east-1".to_string())
@@ -4996,58 +4975,17 @@ pub(crate) mod test {
             .assume_role_arn("arn:aws:iam::123456789012:role/role".to_string())
             .flavor(flavor)
             .sts_enabled(true)
+            .sts_session_policy_principal(true)
             .build()
     }
 
-    fn principal_profile(flavor: S3Flavor) -> S3Profile {
-        let mut profile = sts_profile(flavor);
-        profile.sts_session_policy_principal = Some(true);
-        profile
-    }
-
-    fn r2_credential() -> S3Credential {
-        S3Credential::CloudflareR2(S3CloudflareR2Credential {
-            access_key_id: "ak".to_string(),
-            secret_access_key: "sk".to_string(),
-            token: "token".to_string(),
-            account_id: "account".to_string(),
-        })
-    }
-
-    fn aliyun_oss_credential() -> S3Credential {
-        S3Credential::AliyunOss(S3AccessKeyCredential {
-            access_key_id: "ak".to_string(),
-            secret_access_key: "sk".to_string(),
-            external_id: None,
-        })
-    }
-
-    fn assert_rejected(result: Result<(), ValidationError>, entity: &str) {
+    fn assert_principal_rejected(result: Result<(), ValidationError>) {
         match result {
-            Err(ValidationError::InvalidProfile(e)) => assert_eq!(e.entity, entity),
+            Err(ValidationError::InvalidProfile(e)) => {
+                assert_eq!(e.entity, "sts-session-policy-principal");
+            }
             other => panic!("expected an invalid profile error, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn normalize_rejects_object_tagging_for_r2_only() {
-        let mut profile = sts_profile(S3Flavor::S3Compat);
-        profile.allow_object_tagging = Some(true);
-        let access_key = S3Credential::AccessKey(S3AccessKeyCredential {
-            access_key_id: "ak".to_string(),
-            secret_access_key: "sk".to_string(),
-            external_id: None,
-        });
-
-        profile.clone().normalize(Some(&access_key)).unwrap();
-        profile
-            .clone()
-            .normalize(Some(&aliyun_oss_credential()))
-            .unwrap();
-        assert_rejected(
-            profile.normalize(Some(&r2_credential())),
-            "allow-object-tagging",
-        );
     }
 
     #[test]
@@ -5060,25 +4998,30 @@ pub(crate) mod test {
     #[test]
     fn normalize_rejects_session_policy_principal_for_aws_flavor() {
         let mut profile = principal_profile(S3Flavor::Aws);
-        assert_rejected(profile.normalize(None), "sts-session-policy-principal");
+        assert_principal_rejected(profile.normalize(None));
     }
 
     #[test]
     fn normalize_rejects_session_policy_principal_for_r2() {
+        let cred = S3Credential::CloudflareR2(S3CloudflareR2Credential {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            token: "token".to_string(),
+            account_id: "account".to_string(),
+        });
         let mut profile = principal_profile(S3Flavor::S3Compat);
-        assert_rejected(
-            profile.normalize(Some(&r2_credential())),
-            "sts-session-policy-principal",
-        );
+        assert_principal_rejected(profile.normalize(Some(&cred)));
     }
 
     #[test]
     fn normalize_rejects_session_policy_principal_for_aliyun_oss() {
+        let cred = S3Credential::AliyunOss(S3AccessKeyCredential {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            external_id: None,
+        });
         let mut profile = principal_profile(S3Flavor::S3Compat);
-        assert_rejected(
-            profile.normalize(Some(&aliyun_oss_credential())),
-            "sts-session-policy-principal",
-        );
+        assert_principal_rejected(profile.normalize(Some(&cred)));
     }
 
     #[test]
