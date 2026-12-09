@@ -399,6 +399,12 @@ fn check_request(
         request_method,
         s3_profile.aws_kms_key_arn.as_deref(),
     )?;
+    policy::require_signable_tagging(
+        request_url,
+        request_method,
+        &headers,
+        s3_profile.allows_object_tagging(),
+    )?;
     s3_utils::parse_sign_request(
         &s3_utils::SignRequestUri::new(request_url.clone())?,
         s3_profile.remote_signing_url_style,
@@ -868,7 +874,8 @@ pub(super) mod s3_utils {
         ErrorModel, Operation, Result,
         policy::{
             self, COPY_SOURCE_HEADER, DELETE_QUERY_PARAM, LIST_TYPE_QUERY_PARAM, LIST_TYPE_V2,
-            PREFIX_QUERY_PARAM, RequestHeaders, RequestKind, VERSION_ID_QUERY_PARAM,
+            PREFIX_QUERY_PARAM, RequestHeaders, RequestKind, TAGGING_QUERY_PARAM,
+            VERSION_ID_QUERY_PARAM,
         },
     };
     use crate::service::storage::{ValidationError, s3::S3UrlStyleDetectionMode};
@@ -1166,6 +1173,10 @@ pub(super) mod s3_utils {
         let has = |param: &str| uri.query_pairs().any(|(key, _)| key == param);
         Ok(match *method {
             http::Method::GET if is_list_objects_v2(uri) => (RequestKind::List, Operation::Read),
+            // Reading tags needs write access, as with vended credentials.
+            http::Method::GET | http::Method::HEAD if has(TAGGING_QUERY_PARAM) => {
+                (RequestKind::Object, Operation::Write)
+            }
             http::Method::GET | http::Method::HEAD => (RequestKind::Object, Operation::Read),
             http::Method::POST if has(DELETE_QUERY_PARAM) => {
                 (RequestKind::DeleteObjects, Operation::Delete)
@@ -2651,6 +2662,12 @@ mod test {
                 vec![("x_amz_acl", "public-read")],
                 (400, "InvalidHeaderName"),
             ),
+            (
+                http::Method::PUT,
+                OBJECT_URI,
+                vec![("x-amz-tagging", "a=b")],
+                (403, "ObjectTaggingNotSignable"),
+            ),
         ] {
             let err = check_request(
                 &s3_profile(Some(KMS_KEY)),
@@ -2669,6 +2686,45 @@ mod test {
                 expected,
                 "Test case: {method} {uri} {headers:?}"
             );
+        }
+    }
+
+    /// With `allow-object-tagging`, reading tags needs the same permission as setting them.
+    #[test]
+    fn test_check_request_tagging_is_a_write() {
+        let mut profile = s3_profile(None);
+        profile.allow_object_tagging = Some(true);
+        let tagging = format!("{OBJECT_URI}?tagging");
+        for (method, uri, headers, expected) in [
+            (
+                http::Method::GET,
+                tagging.as_str(),
+                vec![],
+                Operation::Write,
+            ),
+            (
+                http::Method::PUT,
+                tagging.as_str(),
+                vec![],
+                Operation::Write,
+            ),
+            (
+                http::Method::PUT,
+                OBJECT_URI,
+                vec![("x-amz-tagging", "a=b")],
+                Operation::Write,
+            ),
+            (http::Method::GET, OBJECT_URI, vec![], Operation::Read),
+        ] {
+            let (_, operation) = check_request(
+                &profile,
+                &url::Url::parse(uri).unwrap(),
+                &method,
+                None,
+                &header_values(&headers),
+            )
+            .unwrap_or_else(|e| panic!("{method} {uri} with {headers:?} must be signable: {e:?}"));
+            assert_eq!(operation, expected, "Test case: {method} {uri} {headers:?}");
         }
     }
 
@@ -2941,7 +2997,6 @@ mod test {
                 http::Method::DELETE,
                 "?uploadId=abc&x-id=AbortMultipartUpload",
             ),
-            (http::Method::DELETE, "?tagging"),
         ] {
             let uri = format!("{OBJECT_URI}{query}");
             let (parsed, _) = parse_uri(

@@ -21,7 +21,7 @@ pub(super) const DELETE_QUERY_PARAM: &str = "delete";
 /// Selects one version of an object.
 pub(super) const VERSION_ID_QUERY_PARAM: &str = "versionId";
 /// Sub-resource holding the tags of an object.
-const TAGGING_QUERY_PARAM: &str = "tagging";
+pub(super) const TAGGING_QUERY_PARAM: &str = "tagging";
 /// Telemetry parameter some clients append to name the operation. S3 ignores it.
 const X_ID_QUERY_PARAM: &str = "x-id";
 
@@ -184,6 +184,8 @@ const SSE_HEADER: &str = "x-amz-server-side-encryption";
 const SSE_KMS_KEY_ID_HEADER: &str = "x-amz-server-side-encryption-aws-kms-key-id";
 const SSE_KMS_CONTEXT_HEADER: &str = "x-amz-server-side-encryption-context";
 const SSE_KMS_BUCKET_KEY_HEADER: &str = "x-amz-server-side-encryption-bucket-key-enabled";
+/// Headers that set the tags of the object a request writes or copies.
+const TAGGING_HEADERS: &[&str] = &["x-amz-tagging", "x-amz-tagging-directive"];
 const SSE_CUSTOMER_HEADERS: &[&str] = &[
     "x-amz-server-side-encryption-customer-algorithm",
     "x-amz-server-side-encryption-customer-key",
@@ -225,9 +227,10 @@ const X_HEADERS: &[&str] = &[
     "x-amz-object-attributes",
     "x-amz-part-number-marker",
     "x-amz-request-payer",
-    "x-amz-tagging",
-    "x-amz-tagging-directive",
     "x-amz-write-offset-bytes",
+    // Checked by `require_signable_tagging`.
+    TAGGING_HEADERS[0],
+    TAGGING_HEADERS[1],
     // Checked by value.
     ACL_HEADER,
     COPY_SOURCE_HEADER,
@@ -366,6 +369,37 @@ pub(super) fn require_signable_headers(
         .into());
     }
 
+    Ok(())
+}
+
+/// Rejects requests that read or set the tags of an object unless the storage profile allows
+/// object tagging, and requests that remove tags. Vended credentials grant the same.
+pub(super) fn require_signable_tagging(
+    uri: &url::Url,
+    method: &http::Method,
+    headers: &RequestHeaders<'_>,
+    allow_object_tagging: bool,
+) -> Result<()> {
+    let addresses_tags = uri.query_pairs().any(|(key, _)| key == TAGGING_QUERY_PARAM);
+    if !addresses_tags && !TAGGING_HEADERS.iter().any(|name| headers.contains(name)) {
+        return Ok(());
+    }
+    if !allow_object_tagging {
+        return Err(ErrorModel::forbidden(
+            "Requests that read or set the tags of an object can only be signed if the storage profile sets `allow-object-tagging`",
+            "ObjectTaggingNotSignable",
+            None,
+        )
+        .into());
+    }
+    if addresses_tags && *method == http::Method::DELETE {
+        return Err(ErrorModel::forbidden(
+            "Requests that remove the tags of an object cannot be signed",
+            "ObjectTaggingNotSignable",
+            None,
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -744,6 +778,76 @@ mod test {
         for method in [http::Method::GET, http::Method::PUT, http::Method::POST] {
             check(&headers, &method, None)
                 .unwrap_or_else(|e| panic!("{method} must be signable: {e:?}"));
+        }
+    }
+
+    fn check_tagging(
+        method: &http::Method,
+        query: &str,
+        headers: &[(&str, &str)],
+        allow_object_tagging: bool,
+    ) -> std::result::Result<(), (u16, String)> {
+        let uri = url::Url::parse(&format!("{OBJECT_URI}{query}")).unwrap();
+        let headers = owned(headers);
+        RequestHeaders::new(&headers)
+            .and_then(|headers| {
+                require_signable_tagging(&uri, method, &headers, allow_object_tagging)
+            })
+            .map_err(|e| (e.error.code, e.error.r#type))
+    }
+
+    #[test]
+    fn test_object_tagging_needs_the_profile_option() {
+        for (method, query, headers) in [
+            (http::Method::GET, "?tagging", vec![]),
+            (http::Method::PUT, "?tagging", vec![]),
+            (http::Method::PUT, "", vec![("x-amz-tagging", "a=b")]),
+            (
+                http::Method::POST,
+                "?uploads",
+                vec![("X-Amz-Tagging", "a=b")],
+            ),
+            (
+                http::Method::PUT,
+                "",
+                vec![
+                    ("x-amz-copy-source", "bucket/wh/tbl/data/old.parquet"),
+                    ("x-amz-tagging-directive", "REPLACE"),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                check_tagging(&method, query, &headers, false),
+                Err((403, "ObjectTaggingNotSignable".to_string())),
+                "Test case: {method} {query} {headers:?}"
+            );
+            check_tagging(&method, query, &headers, true).unwrap_or_else(|e| {
+                panic!("{method} {query} with {headers:?} must be signable: {e:?}")
+            });
+        }
+    }
+
+    #[test]
+    fn test_object_tags_may_not_be_removed() {
+        for allow_object_tagging in [false, true] {
+            assert_eq!(
+                check_tagging(&http::Method::DELETE, "?tagging", &[], allow_object_tagging),
+                Err((403, "ObjectTaggingNotSignable".to_string())),
+                "Test case: allow_object_tagging={allow_object_tagging}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_requests_without_tags_need_no_profile_option() {
+        for (method, query) in [
+            (http::Method::GET, ""),
+            (http::Method::PUT, ""),
+            (http::Method::POST, "?uploads"),
+            (http::Method::DELETE, ""),
+        ] {
+            check_tagging(&method, query, &[], false)
+                .unwrap_or_else(|e| panic!("{method} {query} must be signable: {e:?}"));
         }
     }
 

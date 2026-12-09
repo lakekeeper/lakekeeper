@@ -230,6 +230,8 @@ impl StackitProfile {
             sts_session_tags: BTreeMap::new(),
             sts_session_policy_principal: None,
             aws_kms_key_arn: None,
+            // Not exposed on the STACKIT profile.
+            allow_object_tagging: None,
             // `s3a://` / `s3n://` are for migrating Hadoop tables; not a
             // STACKIT concern.
             allow_alternative_protocols: None,
