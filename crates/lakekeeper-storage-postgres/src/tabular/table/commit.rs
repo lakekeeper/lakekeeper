@@ -592,35 +592,33 @@ async fn apply_metadata_changes(
     }
 
     // Must run after insert_snapshots
-    if !diffs.added_partition_stats.is_empty() {
-        common::insert_partition_statistics(
-            warehouse_id,
-            table_id,
-            diffs
-                .added_partition_stats
-                .into_iter()
-                .filter_map(|s| new_metadata.partition_statistics_for_snapshot(s))
-                .collect::<Vec<_>>()
-                .into_iter(),
-            transaction,
-        )
-        .await?;
-    }
+    common::insert_partition_statistics(
+        warehouse_id,
+        table_id,
+        diffs
+            .added_partition_stats
+            .iter()
+            .chain(&diffs.replaced_partition_stats)
+            .filter_map(|s| new_metadata.partition_statistics_for_snapshot(*s))
+            .collect_vec()
+            .into_iter(),
+        transaction,
+    )
+    .await?;
     // Must run after insert_partition_statistics
-    if !diffs.added_stats.is_empty() {
-        common::insert_table_statistics(
-            warehouse_id,
-            table_id,
-            diffs
-                .added_stats
-                .into_iter()
-                .filter_map(|s| new_metadata.statistics_for_snapshot(s))
-                .collect::<Vec<_>>()
-                .into_iter(),
-            transaction,
-        )
-        .await?;
-    }
+    common::insert_table_statistics(
+        warehouse_id,
+        table_id,
+        diffs
+            .added_stats
+            .iter()
+            .chain(&diffs.replaced_stats)
+            .filter_map(|s| new_metadata.statistics_for_snapshot(*s))
+            .collect_vec()
+            .into_iter(),
+        transaction,
+    )
+    .await?;
     // Must run before remove_snapshots
     if !diffs.removed_stats.is_empty() {
         common::remove_table_statistics(warehouse_id, table_id, diffs.removed_stats, transaction)
@@ -701,8 +699,9 @@ mod tests {
     use iceberg::{
         NamespaceIdent,
         spec::{
-            FormatVersion, NestedField, NullOrder, Operation, PrimitiveType, Schema, Snapshot,
-            SnapshotReference, SnapshotRetention, SortDirection, SortField, SortOrder, Summary,
+            BlobMetadata, FormatVersion, NestedField, NullOrder, Operation,
+            PartitionStatisticsFile, PrimitiveType, Schema, Snapshot, SnapshotReference,
+            SnapshotRetention, SortDirection, SortField, SortOrder, StatisticsFile, Summary,
             TableMetadata, TableMetadataBuilder, Transform, Type, UnboundPartitionField,
             UnboundPartitionSpec,
         },
@@ -1482,5 +1481,94 @@ mod tests {
             matches!(err, CommitTableTransactionError::ConcurrentUpdateError(_)),
             "expected ConcurrentUpdateError, got {err:?}"
         );
+    }
+
+    /// Commits `commit` and returns what the table then loads.
+    async fn commit_and_load(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        commit: TableCommit,
+    ) -> TableMetadata {
+        let table_id = TableId::from(commit.new_metadata.uuid());
+        let mut t = pool.begin().await.unwrap();
+        commit_table_transaction(warehouse_id, vec![commit], &mut t)
+            .await
+            .unwrap();
+        let loaded = PostgresBackend::load_tables(
+            warehouse_id,
+            [table_id],
+            false,
+            &LoadTableFilters::default(),
+            &mut t,
+        )
+        .await
+        .unwrap();
+        t.commit().await.unwrap();
+        loaded[0].table_metadata.clone()
+    }
+
+    /// Statistics of snapshot 1 in the file `name` of `size` bytes. Every field depends on both.
+    fn statistics_file(name: &str, size: i64) -> StatisticsFile {
+        StatisticsFile {
+            snapshot_id: 1,
+            statistics_path: format!("{TEST_LOCATION}/metadata/{name}.stats"),
+            file_size_in_bytes: size,
+            file_footer_size_in_bytes: size / 10,
+            key_metadata: Some(format!("{name}-key")),
+            blob_metadata: vec![BlobMetadata {
+                r#type: "apache-datasketches-theta-v1".to_string(),
+                snapshot_id: 1,
+                sequence_number: 0,
+                fields: vec![1],
+                properties: HashMap::from([("ndv".to_string(), size.to_string())]),
+            }],
+        }
+    }
+
+    /// Partition statistics of snapshot 1 in the file `name` of `size` bytes.
+    fn partition_statistics_file(name: &str, size: i64) -> PartitionStatisticsFile {
+        PartitionStatisticsFile {
+            snapshot_id: 1,
+            statistics_path: format!("{TEST_LOCATION}/metadata/{name}.parquet"),
+            file_size_in_bytes: size,
+        }
+    }
+
+    /// Statistics set for a snapshot that already has statistics take their place, as when an
+    /// engine computes the statistics of a snapshot again.
+    #[sqlx::test]
+    async fn statistics_set_again_for_a_snapshot_load_the_new_files(pool: sqlx::PgPool) {
+        let (table, metadata) = setup_table(pool.clone()).await;
+        let first = commit_on(
+            &metadata,
+            table.metadata_location.as_ref(),
+            "metadata2.json",
+            |b| {
+                b.set_branch_snapshot(snapshot_1(), "main")
+                    .unwrap()
+                    .set_statistics(statistics_file("first", 100))
+                    .set_partition_statistics(partition_statistics_file("first", 100))
+            },
+        );
+        let (first_metadata, first_location) = (
+            first.new_metadata.clone(),
+            first.new_metadata_location.clone(),
+        );
+        let loaded = commit_and_load(&pool, table.warehouse_id, first).await;
+        pretty_assertions::assert_eq!(loaded, *first_metadata);
+
+        let second = commit_on(
+            &first_metadata,
+            Some(&first_location),
+            "metadata3.json",
+            |b| {
+                b.set_statistics(statistics_file("second", 200))
+                    .set_partition_statistics(partition_statistics_file("second", 200))
+            },
+        );
+        let new_metadata = second.new_metadata.clone();
+        let loaded = commit_and_load(&pool, table.warehouse_id, second).await;
+
+        pretty_assertions::assert_eq!(loaded, *new_metadata);
     }
 }

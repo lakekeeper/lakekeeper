@@ -2274,6 +2274,16 @@ pub fn calculate_diffs(
         .difference(&old_stats)
         .copied()
         .collect::<Vec<_>>();
+    // Computing the statistics of a snapshot again replaces its file.
+    let replaced_stats = previous_metadata
+        .statistics_iter()
+        .filter(|s| {
+            new_metadata
+                .statistics_for_snapshot(s.snapshot_id)
+                .is_some_and(|n| n != *s)
+        })
+        .map(|s| s.snapshot_id)
+        .collect::<Vec<_>>();
 
     let old_partition_stats = previous_metadata
         .partition_statistics_iter()
@@ -2290,6 +2300,15 @@ pub fn calculate_diffs(
     let added_partition_stats = new_partition_stats
         .difference(&old_partition_stats)
         .copied()
+        .collect::<Vec<_>>();
+    let replaced_partition_stats = previous_metadata
+        .partition_statistics_iter()
+        .filter(|s| {
+            new_metadata
+                .partition_statistics_for_snapshot(s.snapshot_id)
+                .is_some_and(|n| n != *s)
+        })
+        .map(|s| s.snapshot_id)
         .collect::<Vec<_>>();
 
     let old_encryption_keys = previous_metadata
@@ -2327,8 +2346,10 @@ pub fn calculate_diffs(
         added_metadata_log,
         added_stats,
         removed_stats,
+        replaced_stats,
         added_partition_stats,
         removed_partition_stats,
+        replaced_partition_stats,
         removed_encryption_keys,
         added_encryption_keys,
     }
@@ -2353,8 +2374,12 @@ pub struct TableMetadataDiffs {
     pub added_metadata_log: usize,
     pub added_stats: Vec<i64>,
     pub removed_stats: Vec<i64>,
+    /// Snapshots that have statistics in both metadata, with other content.
+    pub replaced_stats: Vec<i64>,
     pub added_partition_stats: Vec<i64>,
     pub removed_partition_stats: Vec<i64>,
+    /// Snapshots that have partition statistics in both metadata, with other content.
+    pub replaced_partition_stats: Vec<i64>,
     pub added_encryption_keys: Vec<String>,
     pub removed_encryption_keys: Vec<String>,
 }
@@ -2610,6 +2635,64 @@ mod unit_tests {
         WarehouseId,
         service::{Actor, NamespaceHierarchy, UserId, ViewInfo, ViewOrTableInfo},
     };
+
+    /// A snapshot lands in `replaced_stats` or `replaced_partition_stats` only if both metadata
+    /// hold statistics for it with other content.
+    #[test]
+    fn calculate_diffs_lists_snapshots_with_other_statistics_as_replaced() {
+        use iceberg::spec::{
+            PartitionStatisticsFile, Schema, SortOrder, StatisticsFile, TableMetadataBuilder,
+            UnboundPartitionSpec,
+        };
+
+        let stats = |snapshot_id: i64, path: &str| StatisticsFile {
+            snapshot_id,
+            statistics_path: path.to_string(),
+            file_size_in_bytes: 100,
+            file_footer_size_in_bytes: 10,
+            key_metadata: None,
+            blob_metadata: vec![],
+        };
+        let partition_stats = |snapshot_id: i64, path: &str| PartitionStatisticsFile {
+            snapshot_id,
+            statistics_path: path.to_string(),
+            file_size_in_bytes: 100,
+        };
+        let previous = TableMetadataBuilder::new(
+            Schema::builder().build().unwrap(),
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            "s3://bucket/table".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .set_statistics(stats(1, "s3://bucket/table/1-a.stats"))
+        .set_statistics(stats(2, "s3://bucket/table/2.stats"))
+        .set_partition_statistics(partition_stats(1, "s3://bucket/table/1-a.parquet"))
+        .set_partition_statistics(partition_stats(2, "s3://bucket/table/2.parquet"))
+        .build()
+        .unwrap()
+        .metadata;
+        let new = previous
+            .clone()
+            .into_builder(None)
+            .set_statistics(stats(1, "s3://bucket/table/1-b.stats"))
+            .set_statistics(stats(3, "s3://bucket/table/3.stats"))
+            .set_partition_statistics(partition_stats(1, "s3://bucket/table/1-b.parquet"))
+            .build()
+            .unwrap()
+            .metadata;
+
+        let diffs = calculate_diffs(&new, &previous, 0, 0);
+
+        assert_eq!(diffs.replaced_stats, vec![1]);
+        assert_eq!(diffs.added_stats, vec![3]);
+        assert_eq!(diffs.removed_stats, Vec::<i64>::new());
+        assert_eq!(diffs.replaced_partition_stats, vec![1]);
+        assert_eq!(diffs.added_partition_stats, Vec::<i64>::new());
+        assert_eq!(diffs.removed_partition_stats, Vec::<i64>::new());
+    }
 
     #[test]
     fn test_parse_table_property_updates() {
