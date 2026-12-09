@@ -87,6 +87,8 @@ A check is `warning` when it found a problem that does not stop the Warehouse fr
 
 With `LAKEKEEPER__SKIP_STORAGE_VALIDATION=true` every storage check reports `skipped` rather than silently passing. Note that `valid` is still `true` in that case — nothing failed, but nothing was checked either, so read the individual checks before trusting a green result.
 
+If storage does not answer, or a probe runs out of time, the error lists the hosts that the endpoints of the storage profile make Lakekeeper connect to, with the addresses each host resolves to on the Lakekeeper server. Check these hosts and addresses against the DNS and the egress rules of the server.
+
 The storage pages explain known provider failures in their Troubleshooting sections, for example for [STACKIT](storage-stackit.md#troubleshooting) and [OneLake](storage-onelake.md#troubleshooting).
 
 New checks may be added in future releases. `duration-ms` is reported for diagnostics only and is not a performance guarantee.

@@ -288,6 +288,22 @@ pub struct S3CloudflareR2Credential {
 }
 
 impl S3Profile {
+    /// The hosts that `endpoint` and `sts-endpoint` make Lakekeeper connect to: the bucket's
+    /// host, which the S3 client derives from the endpoint and the addressing style, the
+    /// endpoint's host and the STS host. Empty if neither is set.
+    pub(crate) fn endpoint_hosts(&self) -> Vec<url::Host> {
+        let host_of = |url: &url::Url| url.host().map(|host| host.to_owned());
+        let bucket_host = self
+            .endpoint
+            .as_ref()
+            .and_then(|_| storage_profile_to_s3_settings(self).bucket_host(&self.bucket));
+        bucket_host
+            .into_iter()
+            .chain(self.endpoint.as_ref().and_then(host_of))
+            .chain(self.sts_endpoint.as_ref().and_then(host_of))
+            .collect()
+    }
+
     /// Allow alternate schemes for S3 locations.
     /// This is disabled by default.
     #[must_use]

@@ -12,7 +12,9 @@ use std::{
 };
 
 use iceberg_ext::catalog::rest::ErrorModel;
+use lakekeeper_io::IOError;
 use serde::{Deserialize, Serialize};
+use url::Host;
 
 /// A single check performed against a warehouse configuration.
 ///
@@ -419,6 +421,8 @@ pub const SKIPPED_PREREQUISITE: &str = "Not attempted: a prerequisite check fail
 /// Probes get two thirds of `LAKEKEEPER__MAX_REQUEST_TIME` and cleanup the
 /// following sixth, so storage that never answers yields a report naming the
 /// stalled probe while the request-timeout layer still has time to spare.
+/// Looking up the storage hosts to explain a missing answer may use half of
+/// that spare time.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeDeadlines {
     /// Every probe except cleanup must finish by then.
@@ -426,6 +430,8 @@ pub struct ProbeDeadlines {
     /// Cleanup must finish by then. It starts after the probes, so a probe that
     /// ran out does not also leave its files behind.
     pub cleanup: tokio::time::Instant,
+    /// Looking up hosts for [`explain_unanswered_checks`] must finish by then.
+    host_lookups: tokio::time::Instant,
     probe_budget: Duration,
     cleanup_budget: Duration,
 }
@@ -444,9 +450,13 @@ impl ProbeDeadlines {
         let cleanup = probes
             .checked_add(cleanup_budget)
             .unwrap_or_else(far_future);
+        let host_lookups = cleanup
+            .checked_add(cleanup_budget / 2)
+            .unwrap_or_else(far_future);
         Self {
             probes,
             cleanup,
+            host_lookups,
             probe_budget,
             cleanup_budget,
         }
@@ -503,6 +513,9 @@ pub(crate) fn far_future() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_hours(24 * 365 * 30)
 }
 
+/// The `type` of the error of a probe that ran out of time.
+const PROBE_TIMEOUT_TYPE: &str = "StorageProbeTimeout";
+
 fn exceeded_error(stage: &str, budget: Duration, share: &str) -> ErrorModel {
     ErrorModel::precondition_failed(
         format!(
@@ -512,7 +525,7 @@ fn exceeded_error(stage: &str, budget: Duration, share: &str) -> ErrorModel {
              firewalls and egress rules.",
             format_budget(budget)
         ),
-        "StorageProbeTimeout",
+        PROBE_TIMEOUT_TYPE,
         None,
     )
 }
@@ -523,6 +536,116 @@ fn format_budget(budget: Duration) -> String {
     } else {
         format!("{}ms", budget.as_millis())
     }
+}
+
+/// Time limit for looking up one host to explain a check that got no answer.
+const HOST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Why a check may have failed on the way to the storage.
+enum Unanswered {
+    /// The storage did not answer a request.
+    NoResponse,
+    /// A probe ran out of time.
+    ProbeTimeout,
+}
+
+impl Unanswered {
+    fn of(error: &ErrorModel) -> Option<Self> {
+        if error.r#type == PROBE_TIMEOUT_TYPE {
+            return Some(Self::ProbeTimeout);
+        }
+        let mut source = error
+            .source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static));
+        while let Some(error) = source {
+            if error
+                .downcast_ref::<IOError>()
+                .is_some_and(IOError::no_response)
+            {
+                return Some(Self::NoResponse);
+            }
+            source = error.source();
+        }
+        None
+    }
+}
+
+/// Adds to each check that got no answer from the storage, or ran out of time, the
+/// addresses that `hosts` resolve to. A firewall or egress rule that blocks an address
+/// shows up only as a missing answer, so the addresses are what the user needs to check.
+/// Looks the hosts up only if such a check exists.
+pub(crate) async fn explain_unanswered_checks(
+    checks: &mut [ValidationCheck],
+    hosts: &[Host],
+    deadlines: ProbeDeadlines,
+) {
+    let unanswered: Vec<_> = checks
+        .iter_mut()
+        .filter_map(|check| check.error.as_mut())
+        .filter_map(|error| Unanswered::of(error).map(|reason| (error, reason)))
+        .collect();
+    if unanswered.is_empty() {
+        return;
+    }
+
+    let deadline = deadlines
+        .host_lookups
+        .min(tokio::time::Instant::now() + HOST_LOOKUP_TIMEOUT);
+    let addresses =
+        futures::future::join_all(hosts.iter().map(|host| describe_host(host, deadline)))
+            .await
+            .join(", ");
+    for (error, reason) in unanswered {
+        match (reason, hosts.is_empty()) {
+            (Unanswered::NoResponse, true) => append_sentences(
+                &mut error.message,
+                "Lakekeeper got no response from the storage. A firewall or the egress rules \
+                 of this server may block the connection.",
+            ),
+            (Unanswered::NoResponse, false) => append_sentences(
+                &mut error.message,
+                &format!(
+                    "Lakekeeper got no response from the storage. The storage profile points \
+                     to {addresses}. Check that these hosts resolve and that no firewall or \
+                     egress rule of this server blocks them."
+                ),
+            ),
+            (Unanswered::ProbeTimeout, false) => append_sentences(
+                &mut error.message,
+                &format!("The storage profile points to {addresses}."),
+            ),
+            (Unanswered::ProbeTimeout, true) => {}
+        }
+    }
+}
+
+/// `host` with the addresses it resolves to by `deadline`, for example
+/// `` `minio.internal` (10.1.2.3) ``.
+async fn describe_host(host: &Host, deadline: tokio::time::Instant) -> String {
+    let Host::Domain(domain) = host else {
+        return format!("`{host}`");
+    };
+    let lookup =
+        tokio::time::timeout_at(deadline, tokio::net::lookup_host((domain.as_str(), 0))).await;
+    let addresses: Vec<String> = match lookup {
+        Ok(Ok(addresses)) => addresses.map(|address| address.ip().to_string()).collect(),
+        _ => Vec::new(),
+    };
+    if addresses.is_empty() {
+        format!("`{domain}` (could not be resolved)")
+    } else {
+        format!("`{domain}` ({})", addresses.join(", "))
+    }
+}
+
+/// Appends `sentences` to `message`, ending the message's last sentence first.
+fn append_sentences(message: &mut String, sentences: &str) {
+    if !message.ends_with('.') {
+        message.push('.');
+    }
+    message.push(' ');
+    message.push_str(sentences);
 }
 
 #[cfg(test)]
@@ -564,6 +687,10 @@ mod tests {
         let deadlines = deadlines(Duration::from_secs(30));
         assert_eq!(deadlines.probes - start, Duration::from_secs(20));
         assert_eq!(deadlines.cleanup - start, Duration::from_secs(25));
+        assert_eq!(
+            deadlines.host_lookups - start,
+            Duration::from_millis(27_500)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -582,6 +709,7 @@ mod tests {
         let deadlines = deadlines(Duration::MAX);
         assert!(deadlines.probes > tokio::time::Instant::now() + Duration::from_hours(24));
         assert!(deadlines.cleanup >= deadlines.probes);
+        assert!(deadlines.host_lookups >= deadlines.cleanup);
     }
 
     #[tokio::test(start_paused = true)]
@@ -736,6 +864,109 @@ mod tests {
         };
         let error = report.into_result().expect_err("must not collapse to Ok");
         assert!(error.message.contains("cleanup"), "{error:?}");
+    }
+
+    /// The error a probe reports when the storage sent no response.
+    fn no_response_error() -> ErrorModel {
+        crate::service::storage::error::ValidationError::from(Box::new(
+            IOError::new(
+                lakekeeper_io::ErrorKind::ServiceUnavailable,
+                "connection refused",
+                "s3://bucket/key".to_string(),
+            )
+            .set_no_response(true),
+        ))
+        .into()
+    }
+
+    #[tokio::test]
+    async fn checks_without_a_response_name_the_hosts_and_their_addresses() {
+        let answered: ErrorModel =
+            crate::service::storage::error::ValidationError::from(Box::new(IOError::new(
+                lakekeeper_io::ErrorKind::PermissionDenied,
+                "access denied",
+                "s3://bucket/key".to_string(),
+            )))
+            .into();
+        let mut checks = vec![
+            ValidationCheck::failed(
+                ValidationCheckName::LakekeeperReadWrite,
+                1,
+                no_response_error(),
+            ),
+            ValidationCheck::failed(ValidationCheckName::Cleanup, 1, answered),
+            ValidationCheck::warning(ValidationCheckName::CorsOriginAllowed, 1, err("cors")),
+        ];
+        let hosts = [
+            Host::Ipv4([10, 1, 2, 3].into()),
+            Host::Ipv6("fd00::1".parse().unwrap()),
+            // `.invalid` never resolves (RFC 6761).
+            Host::Domain("minio.invalid".to_string()),
+        ];
+
+        explain_unanswered_checks(&mut checks, &hosts, deadlines(Duration::from_secs(30))).await;
+
+        let messages: Vec<_> = checks
+            .iter()
+            .map(|check| check.error.as_ref().unwrap().message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "IO error at `s3://bucket/key`: connection refused. Lakekeeper got no response \
+                 from the storage. The storage profile points to `10.1.2.3`, `[fd00::1]`, \
+                 `minio.invalid` (could not be resolved). Check that these hosts resolve and that \
+                 no firewall or egress rule of this server blocks them.",
+                "IO error at `s3://bucket/key`: access denied",
+                "cors",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn checks_out_of_probe_time_name_the_hosts() {
+        let timeout = exceeded_error("probe", Duration::from_secs(20), "two thirds");
+        let expected = format!(
+            "{} The storage profile points to `10.1.2.3`.",
+            timeout.message
+        );
+        let mut checks = vec![ValidationCheck::failed(
+            ValidationCheckName::LakekeeperReadWrite,
+            1,
+            timeout,
+        )];
+
+        explain_unanswered_checks(
+            &mut checks,
+            &[Host::Ipv4([10, 1, 2, 3].into())],
+            deadlines(Duration::from_secs(30)),
+        )
+        .await;
+
+        assert_eq!(checks[0].error.as_ref().unwrap().message, expected);
+    }
+
+    #[tokio::test]
+    async fn without_hosts_a_missing_response_still_points_at_egress_rules() {
+        let timeout = exceeded_error("probe", Duration::from_secs(20), "two thirds");
+        let timeout_message = timeout.message.clone();
+        let mut checks = vec![
+            ValidationCheck::failed(
+                ValidationCheckName::LakekeeperReadWrite,
+                1,
+                no_response_error(),
+            ),
+            ValidationCheck::failed(ValidationCheckName::Cleanup, 1, timeout),
+        ];
+
+        explain_unanswered_checks(&mut checks, &[], deadlines(Duration::from_secs(30))).await;
+
+        assert_eq!(
+            checks[0].error.as_ref().unwrap().message,
+            "IO error at `s3://bucket/key`: connection refused. Lakekeeper got no response from \
+             the storage. A firewall or the egress rules of this server may block the connection."
+        );
+        assert_eq!(checks[1].error.as_ref().unwrap().message, timeout_message);
     }
 
     #[test]
