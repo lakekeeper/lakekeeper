@@ -257,11 +257,21 @@ where
         ORDER BY attempt desc 
         LIMIT $4 + 1
         )) as combined
+        -- An id freed by a hard delete can be taken by a later tabular: with $5, a task of an
+        -- earlier tabular with the same id is not found.
+        WHERE NOT $5 OR NOT EXISTS (
+            SELECT 1 FROM tabular ta
+            WHERE combined.entity_type IN ('table', 'view', 'generic-table')
+                AND ta.warehouse_id = combined.warehouse_id
+                AND ta.tabular_id = combined.entity_id
+                AND ta.created_at > combined.task_created_at
+        )
         "#,
         *task_id,
         project_id.as_str(),
         warehouse_id.map(|id| *id),
         i32::from(num_attempts), // Query limit is num_attempts + 1 to handle the case where there's an active task plus historical attempts
+        scope.excludes_earlier_tabulars(),
     )
     .fetch_all(state)
     .await

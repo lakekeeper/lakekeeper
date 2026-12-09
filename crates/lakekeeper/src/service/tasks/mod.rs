@@ -676,7 +676,15 @@ impl TaskResolveScope {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskDetailsScope {
+    /// Every task of the warehouse, for a caller who may see all its tasks.
     Warehouse {
+        project_id: ArcProjectId,
+        warehouse_id: WarehouseId,
+    },
+    /// The tasks of the warehouse, without the tasks of a table, view or generic table created
+    /// before the one that holds its id now, for a caller who reads a task through that
+    /// tabular. An id freed by a hard delete can be taken by a later tabular.
+    WarehouseCurrentTabulars {
         project_id: ArcProjectId,
         warehouse_id: WarehouseId,
     },
@@ -690,6 +698,7 @@ impl TaskDetailsScope {
     pub fn project_id(&self) -> ArcProjectId {
         match self {
             TaskDetailsScope::Warehouse { project_id, .. }
+            | TaskDetailsScope::WarehouseCurrentTabulars { project_id, .. }
             | TaskDetailsScope::Project { project_id } => project_id.clone(),
         }
     }
@@ -697,9 +706,18 @@ impl TaskDetailsScope {
     #[must_use]
     pub fn warehouse_id(&self) -> Option<WarehouseId> {
         match self {
-            TaskDetailsScope::Warehouse { warehouse_id, .. } => Some(*warehouse_id),
+            TaskDetailsScope::Warehouse { warehouse_id, .. }
+            | TaskDetailsScope::WarehouseCurrentTabulars { warehouse_id, .. } => {
+                Some(*warehouse_id)
+            }
             TaskDetailsScope::Project { .. } => None,
         }
+    }
+
+    /// Whether the tasks of earlier tabulars under a reused id are left out.
+    #[must_use]
+    pub fn excludes_earlier_tabulars(&self) -> bool {
+        matches!(self, TaskDetailsScope::WarehouseCurrentTabulars { .. })
     }
 }
 

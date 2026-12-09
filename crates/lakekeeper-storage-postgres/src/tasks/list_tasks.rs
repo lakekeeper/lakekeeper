@@ -180,9 +180,13 @@ pub(crate) async fn list_tasks(
     let tasks = sqlx::query_as!(
         TaskRow,
         r#"
+        -- An id freed by a hard delete can be taken by a later tabular: an entity lists only the
+        -- tasks created since the tabular that holds its id now was created.
         WITH selected_entities AS (
-            SELECT entity_id, entity_type
+            SELECT t.entity_id, t.entity_type,
+                COALESCE(ta.created_at, '-infinity') AS holder_created_at
             FROM unnest($10::uuid[], $11::entity_type[]) AS t(entity_id, entity_type)
+            LEFT JOIN tabular ta ON ta.warehouse_id = $1 AND ta.tabular_id = t.entity_id
         ),
         -- Copied into each branch below, so that each branch uses its own index.
         active_rows AS NOT MATERIALIZED (
@@ -230,6 +234,7 @@ pub(crate) async fn list_tasks(
             CROSS JOIN LATERAL (
                 SELECT * FROM active_rows
                 WHERE entity_type = se.entity_type AND entity_id = se.entity_id
+                    AND task_created_at >= se.holder_created_at
                 ORDER BY task_created_at DESC, task_id DESC LIMIT $2
             ) r
             WHERE se.entity_type <> 'warehouse'
@@ -282,6 +287,7 @@ pub(crate) async fn list_tasks(
             CROSS JOIN LATERAL (
                 SELECT DISTINCT ON (task_created_at, task_id) * FROM log_rows
                 WHERE entity_type = se.entity_type AND entity_id = se.entity_id
+                    AND task_created_at >= se.holder_created_at
                 ORDER BY task_created_at DESC, task_id DESC, attempt DESC LIMIT $2
             ) r
             WHERE se.entity_type <> 'warehouse'
