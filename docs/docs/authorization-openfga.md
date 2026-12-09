@@ -192,6 +192,35 @@ OPENFGA_CHECK_QUERY_CACHE_ENABLED=true
 OPENFGA_CHECK_ITERATOR_CACHE_ENABLED=true
 ```
 
+## Authenticating to OpenFGA with a token file
+
+If OpenFGA runs with [OIDC authentication](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga#oidc), Lakekeeper can send a bearer token that another process keeps fresh in a file. Set `LAKEKEEPER__OPENFGA__TOKEN_FILE` to the path of the file. Lakekeeper then needs no long-lived secret for OpenFGA. Typical sources are:
+
+- a Kubernetes projected service account token whose audience OpenFGA accepts;
+- a SPIFFE JWT-SVID that a SPIFFE helper or agent writes to a file.
+
+`LAKEKEEPER__OPENFGA__TOKEN_FILE` cannot be combined with `LAKEKEEPER__OPENFGA__API_KEY`, `LAKEKEEPER__OPENFGA__CLIENT_ID`, `LAKEKEEPER__OPENFGA__CLIENT_SECRET`, `LAKEKEEPER__OPENFGA__TOKEN_ENDPOINT`, `LAKEKEEPER__OPENFGA__SCOPE` or `LAKEKEEPER__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT`. Lakekeeper does not start if one of them is set as well.
+
+### How Lakekeeper reads the file
+
+Lakekeeper reads the whole file, removes leading and trailing whitespace, and sends the rest as `Authorization: Bearer <token>`. The file must be smaller than 64 KiB, UTF-8, and the token must be visible ASCII without spaces.
+
+Lakekeeper reads the file again at the latest after `LAKEKEEPER__OPENFGA__TOKEN_FILE_REFRESH_INTERVAL` (ISO-8601 duration, default `PT60S`, at least `PT2S`). Choose an interval shorter than the time between the replacement of the token in the file and the expiry of the old token. If the token is a JWT whose `exp` comes before the end of the interval, Lakekeeper reads the file again before the JWT expires.
+
+Lakekeeper decides from the shape of the token whether it reads `exp`:
+
+- A token of exactly three parts separated by `.`, none of them empty, is a JWT. Lakekeeper reads its `exp` claim without checking the signature, and rounds a fractional `exp` down to whole seconds. A JWT without `exp` is read again after the interval. A JWT whose `exp` has passed counts as a failed read.
+- Any other token is opaque, and Lakekeeper never reads claims from it. This includes a JWE with five parts. An opaque token is read again after the interval.
+- A three-part token whose payload is not base64url-encoded JSON, or whose `exp` is not a positive number or rounds down to 0, counts as a failed read. Lakekeeper does not guess the lifetime of such a token, because it cannot see when the token expires.
+
+If a read fails, Lakekeeper keeps the last token it read until that token is due, and tries again. Once the token is due and no read has succeeded, requests to OpenFGA fail.
+
+Replace the file atomically: write the new token to a temporary file, then rename it over the old one. Kubernetes does this for projected volumes. Lakekeeper does not read the file again when OpenFGA rejects the token, so a rejected token stays in use until it is due.
+
+### Startup
+
+The file must hold a valid token when Lakekeeper starts. A missing or unreadable file, an expired JWT, or a three-part token that cannot be read as a JWT counts as a failed read. Lakekeeper tries three more times, about 7 to 14 seconds in all, and then does not start. If a sidecar writes the file, start the sidecar first, for example as a Kubernetes native sidecar (an init container with `restartPolicy: Always`).
+
 ## Reconciling OpenFGA against the catalog
 
 The Postgres catalog is the source of truth for *which objects exist* (projects, warehouses, namespaces, tables, views, roles). OpenFGA stores the **structural hierarchy** between those objects plus all permissions (grants, ownership, role assignments). Under normal operation Lakekeeper keeps the two in sync on every API call.

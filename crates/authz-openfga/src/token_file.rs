@@ -8,30 +8,81 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use lakekeeper::tokio;
-use openfga_client::{error::Error as OpenFGAClientError, middle};
+use openfga_client::middle;
+
+use crate::{OpenFGAError, OpenFGAResult};
 
 /// Build the authorizer that sends the token in the file at `path`.
 /// middle reads the file again before the token's lifetime ends: at the latest `refresh_interval`
 /// after the last read, or earlier if the token is a JWT whose `exp` comes first.
 ///
 /// # Errors
-/// - The file cannot be read, is empty, holds something that cannot follow `Bearer `, or holds an
-///   expired JWT. middle retries the first read a few times before it gives up.
+/// - The file cannot be read, is empty, holds something that cannot follow `Bearer `, holds a JWT
+///   that cannot be read, or holds an expired JWT. middle retries the first read a few times
+///   before it gives up.
 pub(crate) async fn token_file_authorizer(
     path: &Path,
     refresh_interval: Duration,
-) -> Result<middle::Authorizer, OpenFGAClientError> {
+) -> OpenFGAResult<middle::Authorizer> {
     middle::Authorizer::from_source(TokenFile {
         path: path.to_path_buf(),
         refresh_interval,
     })
     .build()
     .await
-    .map_err(OpenFGAClientError::CredentialRefreshError)
+    .map_err(OpenFGAError::TokenFile)
 }
 
 /// The largest token file that is read. A file of this size or larger is an error.
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
+
+/// Why the token file could not be used. No variant holds anything read from the file: a
+/// `FromUtf8Error` would own the bytes, and a `base64` or `serde_json` error can quote the input,
+/// so each is replaced by a variant without fields at the point of failure.
+#[derive(Debug, thiserror::Error)]
+enum TokenFileError {
+    #[error("OpenFGA token file `{}`: the read panicked", .path.display())]
+    ReadPanicked { path: PathBuf },
+    #[error("OpenFGA token file `{}`: the read did not finish", .path.display())]
+    ReadDidNotFinish { path: PathBuf },
+    #[error("OpenFGA token file `{}`: cannot read it: {}", .path.display(), .source.kind())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error(
+        "OpenFGA token file `{}`: it holds {MAX_TOKEN_FILE_BYTES} bytes or more",
+        .path.display()
+    )]
+    TooLarge { path: PathBuf },
+    #[error("OpenFGA token file `{}`: it is not UTF-8", .path.display())]
+    NotUtf8 { path: PathBuf },
+    #[error(
+        "OpenFGA token file `{}`: it is empty or holds a character that cannot follow `Bearer `",
+        .path.display()
+    )]
+    InvalidHeaderValue { path: PathBuf },
+    #[error("OpenFGA token file `{}`: the JWT in it has expired", .path.display())]
+    Expired { path: PathBuf },
+    #[error(
+        "OpenFGA token file `{}`: it holds a JWT whose payload cannot be read or whose `exp` is not a positive number",
+        .path.display()
+    )]
+    MalformedJwt { path: PathBuf },
+}
+
+/// middle shows the message and logs it with the cause. Only an I/O error keeps its cause.
+impl From<TokenFileError> for middle::SourceError {
+    fn from(error: TokenFileError) -> Self {
+        let message = error.to_string();
+        match error {
+            TokenFileError::Io { source, .. } => {
+                middle::SourceError::new(message).with_source(source)
+            }
+            _ => middle::SourceError::new(message),
+        }
+    }
+}
 
 /// Reads the token through `path` on every read, so that a file that Kubernetes replaces through
 /// the `..data` symlink is followed. `Debug` shows the path and the interval, never the token.
@@ -48,35 +99,41 @@ impl middle::TokenSource for TokenFile {
     ) -> Result<middle::AccessToken, middle::SourceError> {
         // middle asks when the token is due, so every call reads the file. Lakekeeper never calls
         // `invalidate`, so a token that OpenFGA rejects is not read again before that.
+        Ok(self.read_token().await?)
+    }
+}
+
+impl TokenFile {
+    async fn read_token(&self) -> Result<middle::AccessToken, TokenFileError> {
         // The read blocks, so it runs on a thread for blocking work. If middle drops this future,
         // the read finishes on that thread and its result is dropped.
         let path = self.path.clone();
         let content = tokio::task::spawn_blocking(move || read_bounded(&path))
             .await
             .map_err(|e| {
+                let path = self.path.clone();
                 if e.is_panic() {
-                    self.error("the read panicked")
+                    TokenFileError::ReadPanicked { path }
                 } else {
-                    self.error("the read did not finish")
+                    TokenFileError::ReadDidNotFinish { path }
                 }
-            })?
-            .map_err(|e| match e {
-                ReadError::Io(e) => self
-                    .error(format_args!("cannot read it: {}", e.kind()))
-                    .with_source(e),
-                ReadError::TooLarge => self.error(format_args!(
-                    "it holds {MAX_TOKEN_FILE_BYTES} bytes or more"
-                )),
-                ReadError::NotUtf8 => self.error("it is not UTF-8"),
-            })?;
+            })??;
         let token = content.trim();
-        let access_token = middle::AccessToken::new(token).map_err(|_| {
-            self.error("it is empty or holds a character that cannot follow `Bearer `")
-        })?;
+        let access_token =
+            middle::AccessToken::new(token).map_err(|_| TokenFileError::InvalidHeaderValue {
+                path: self.path.clone(),
+            })?;
 
+        // The shape is decided before any claim is read: an opaque token has no `exp`.
+        let exp = match jwt_payload(token) {
+            Some(payload) => jwt_expiry(&self.path, payload)?,
+            None => None,
+        };
         let now = SystemTime::now();
-        match jwt_expiry(token) {
-            Some(exp) if exp <= now => Err(self.error("the JWT in it has expired")),
+        match exp {
+            Some(exp) if exp <= now => Err(TokenFileError::Expired {
+                path: self.path.clone(),
+            }),
             // A lifetime never ends after the `exp` of the JWT.
             Some(exp)
                 if now
@@ -92,46 +149,75 @@ impl middle::TokenSource for TokenFile {
     }
 }
 
-impl TokenFile {
-    /// An error that names the file. `reason` never holds anything read from the file.
-    fn error(&self, reason: impl std::fmt::Display) -> middle::SourceError {
-        middle::SourceError::new(format!(
-            "OpenFGA token file `{}`: {reason}",
-            self.path.display()
-        ))
-    }
-}
-
-enum ReadError {
-    Io(std::io::Error),
-    TooLarge,
-    NotUtf8,
-}
-
 /// Reads at most [`MAX_TOKEN_FILE_BYTES`] of the file at `path`. A read that fills that buffer is
 /// an error, so a misconfigured path such as a log file or `/dev/zero` does not grow memory.
-fn read_bounded(path: &Path) -> Result<String, ReadError> {
+fn read_bounded(path: &Path) -> Result<String, TokenFileError> {
     let mut content = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(MAX_TOKEN_FILE_BYTES).read_to_end(&mut content))
-        .map_err(ReadError::Io)?;
+        .map_err(|source| TokenFileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     if content.len() as u64 >= MAX_TOKEN_FILE_BYTES {
-        return Err(ReadError::TooLarge);
+        return Err(TokenFileError::TooLarge {
+            path: path.to_path_buf(),
+        });
     }
-    String::from_utf8(content).map_err(|_| ReadError::NotUtf8)
+    String::from_utf8(content).map_err(|_| TokenFileError::NotUtf8 {
+        path: path.to_path_buf(),
+    })
 }
 
-/// The `exp` claim of `token` if it is a JWT. Reads `exp` without checking the signature: any
-/// token whose second part, split at `.`, is unpadded base64url of a JSON object with a positive
-/// numeric `exp` counts. The result only shortens the lifetime or rejects an expired token.
-fn jwt_expiry(token: &str) -> Option<SystemTime> {
-    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
-    let exp = claims
-        .get("exp")?
-        .as_f64()
-        .filter(|exp| exp.is_finite() && *exp > 0.0)?;
-    UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(exp).ok()?)
+/// The payload of `token` if `token` has the shape of a JWT: exactly three `.`-separated parts,
+/// none empty. Any other token is opaque, a five-part JWE included, and its claims are never read.
+fn jwt_payload(token: &str) -> Option<&str> {
+    let mut parts = token.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(header), Some(payload), Some(signature), None)
+            if !header.is_empty() && !payload.is_empty() && !signature.is_empty() =>
+        {
+            Some(payload)
+        }
+        _ => None,
+    }
+}
+
+/// The `exp` claim in the `payload` of a JWT from the file at `path`. Reads `exp` without checking
+/// the signature. The result only shortens the lifetime or rejects an expired token.
+///
+/// `exp` may be fractional (RFC 7519, section 2). A fractional `exp` is rounded down to whole
+/// seconds, which can only end the lifetime earlier.
+///
+/// Returns `Ok(None)` if the payload has no `exp` claim.
+/// Returns `Ok(Some(exp))` if `exp` is a positive number that is at least 1 once rounded down.
+/// Returns `Err` if the payload is not unpadded base64url of a JSON object, or if `exp` is not a
+/// positive number, rounds down to 0, or is too large for a [`SystemTime`].
+fn jwt_expiry(path: &Path, payload: &str) -> Result<Option<SystemTime>, TokenFileError> {
+    let malformed = || TokenFileError::MalformedJwt {
+        path: path.to_path_buf(),
+    };
+    let payload = URL_SAFE_NO_PAD.decode(payload).map_err(|_| malformed())?;
+    let claims: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&payload).map_err(|_| malformed())?;
+    let Some(exp) = claims.get("exp") else {
+        return Ok(None);
+    };
+    let exp = match exp.as_u64() {
+        // An integer is read exactly.
+        Some(exp) => Duration::from_secs(exp),
+        // `try_from_secs_f64` does not panic: it rejects a negative, non-finite or too large value.
+        None => exp
+            .as_f64()
+            .filter(|exp| exp.is_finite())
+            .map(f64::floor)
+            .and_then(|exp| Duration::try_from_secs_f64(exp).ok())
+            .ok_or_else(malformed)?,
+    };
+    if exp.is_zero() {
+        return Err(malformed());
+    }
+    UNIX_EPOCH.checked_add(exp).map(Some).ok_or_else(malformed)
 }
 
 #[cfg(test)]
@@ -302,12 +388,12 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Failed to fetch or refresh Client Credentials: OpenFGA token file `{}`: cannot read it: entity not found",
+                "OpenFGA token file `{}`: cannot read it: entity not found",
                 path.display()
             )
         );
-        let OpenFGAClientError::CredentialRefreshError(middle::Error::Source(source_error)) = error
-        else {
+        assert!(!error.to_string().contains("Client Credentials"));
+        let OpenFGAError::TokenFile(middle::Error::Source(source_error)) = error else {
             panic!("expected a source error, got {error:?}");
         };
         let io_error = std::error::Error::source(&source_error)
@@ -327,7 +413,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Failed to fetch or refresh Client Credentials: OpenFGA token file `{}`: it is empty or holds a character that cannot follow `Bearer `",
+                "OpenFGA token file `{}`: it is empty or holds a character that cannot follow `Bearer `",
                 file.path().display()
             )
         );
@@ -390,18 +476,208 @@ mod tests {
         assert!(std::error::Error::source(&error).is_none());
     }
 
+    /// A token of `parts` joined with `.`, the second part the base64url of `claims`.
+    fn token_with_claims(claims: &str, parts: usize) -> String {
+        let mut token = vec![URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#)];
+        token.push(URL_SAFE_NO_PAD.encode(claims));
+        token.extend((2..parts).map(|_| "c2lnbmF0dXJl".to_string()));
+        token.join(".")
+    }
+
+    #[test]
+    fn test_jwt_payload_decides_the_shape() {
+        assert_eq!(jwt_payload("header.payload.signature"), Some("payload"));
+        assert_eq!(jwt_payload("opaque-token"), None);
+        assert_eq!(jwt_payload("header.payload"), None);
+        assert_eq!(jwt_payload("header.payload.signature.d.e"), None);
+        assert_eq!(jwt_payload("header..signature"), None);
+        assert_eq!(jwt_payload(".payload.signature"), None);
+        assert_eq!(jwt_payload("header.payload."), None);
+        assert_eq!(jwt_payload(""), None);
+    }
+
     #[test]
     fn test_jwt_expiry_reads_the_exp_claim() {
         let exp = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
-        assert_eq!(jwt_expiry(&jwt(exp)), Some(exp));
-        assert_eq!(jwt_expiry("opaque-token"), None);
-        assert_eq!(jwt_expiry("a.not-base64!.c"), None);
-        let without_exp = format!(
+        let token = jwt(exp);
+
+        let payload = jwt_payload(&token).unwrap();
+
+        assert_eq!(jwt_expiry(Path::new("/token"), payload).unwrap(), Some(exp));
+
+        // A fractional `exp` about an hour ahead is rounded down to whole seconds.
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let token = token_with_claims(&format!(r#"{{"exp":{seconds}.75}}"#), 3);
+
+        let payload = jwt_payload(&token).unwrap();
+
+        assert_eq!(
+            jwt_expiry(Path::new("/token"), payload).unwrap(),
+            Some(UNIX_EPOCH + Duration::from_secs(seconds))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_jwt_without_exp_lives_for_the_refresh_interval() {
+        let token = token_with_claims(r#"{"sub":"lakekeeper"}"#, 3);
+        let payload = jwt_payload(&token).unwrap();
+        assert_eq!(jwt_expiry(Path::new("/token"), payload).unwrap(), None);
+
+        let file = token_file(&token);
+        let token = read(&source(file.path(), INTERVAL)).await.unwrap();
+
+        assert_eq!(token.expires_in(), Some(INTERVAL));
+        assert_eq!(token.expires_at(), None);
+    }
+
+    /// The second part holds an `exp` that has passed, so a token whose `exp` was read would be
+    /// an error. A token that is not a JWT is never read for `exp`.
+    #[tokio::test]
+    async fn test_a_token_of_two_or_five_parts_is_opaque() {
+        for parts in [2, 5] {
+            let token = token_with_claims(r#"{"exp":1}"#, parts);
+            assert_eq!(jwt_payload(&token), None, "{parts} parts");
+            let file = token_file(&token);
+
+            let token = read(&source(file.path(), INTERVAL)).await.unwrap();
+
+            assert_eq!(token.expires_in(), Some(INTERVAL), "{parts} parts");
+            assert_eq!(token.expires_at(), None, "{parts} parts");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_jwt_that_cannot_be_read_is_an_error_naming_the_path_only() {
+        let not_json = format!(
             "{}.{}.c2lnbmF0dXJl",
             URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#),
-            URL_SAFE_NO_PAD.encode(r#"{"sub":"lakekeeper"}"#)
+            URL_SAFE_NO_PAD.encode("not json")
         );
-        assert_eq!(jwt_expiry(&without_exp), None);
+        for (case, token) in [
+            ("bad base64", "header.not-base64!.signature".to_string()),
+            ("payload not JSON", not_json),
+            (
+                "exp a string",
+                token_with_claims(r#"{"exp":"1765300000"}"#, 3),
+            ),
+            ("exp negative", token_with_claims(r#"{"exp":-1}"#, 3)),
+            ("exp -1.5", token_with_claims(r#"{"exp":-1.5}"#, 3)),
+            ("exp 0", token_with_claims(r#"{"exp":0}"#, 3)),
+            ("exp 0.5", token_with_claims(r#"{"exp":0.5}"#, 3)),
+            ("exp 1e300", token_with_claims(r#"{"exp":1e300}"#, 3)),
+        ] {
+            let file = token_file(&token);
+            let expected = format!(
+                "OpenFGA token file `{}`: it holds a JWT whose payload cannot be read or whose `exp` is not a positive number",
+                file.path().display()
+            );
+
+            let error = jwt_expiry(file.path(), jwt_payload(&token).unwrap()).unwrap_err();
+            assert!(
+                matches!(error, TokenFileError::MalformedJwt { .. }),
+                "{case}"
+            );
+            assert_eq!(error.to_string(), expected, "{case}");
+
+            let error = read(&source(file.path(), INTERVAL)).await.unwrap_err();
+            assert_eq!(error.to_string(), expected, "{case}");
+            assert!(std::error::Error::source(&error).is_none(), "{case}");
+        }
+    }
+
+    /// Every variant of [`TokenFileError`], built from a file that holds the token. The `match`
+    /// has no wildcard arm, so a new variant does not compile until this test builds it.
+    #[tokio::test]
+    async fn test_no_token_file_error_holds_the_token() {
+        fn name(error: &TokenFileError) -> &'static str {
+            match error {
+                TokenFileError::ReadPanicked { .. } => "ReadPanicked",
+                TokenFileError::ReadDidNotFinish { .. } => "ReadDidNotFinish",
+                TokenFileError::Io { .. } => "Io",
+                TokenFileError::TooLarge { .. } => "TooLarge",
+                TokenFileError::NotUtf8 { .. } => "NotUtf8",
+                TokenFileError::InvalidHeaderValue { .. } => "InvalidHeaderValue",
+                TokenFileError::Expired { .. } => "Expired",
+                TokenFileError::MalformedJwt { .. } => "MalformedJwt",
+            }
+        }
+        fn assert_not_in(error: &(dyn std::error::Error + 'static), sentinel: &str, case: &str) {
+            let mut next = Some(error);
+            while let Some(error) = next {
+                assert!(!error.to_string().contains(sentinel), "{case}: {error}");
+                assert!(
+                    !format!("{error:?}").contains(sentinel),
+                    "{case}: {error:?}"
+                );
+                next = error.source();
+            }
+        }
+
+        let sentinel = uuid::Uuid::new_v4().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        assert!(!path.display().to_string().contains(&sentinel));
+        let size = usize::try_from(MAX_TOKEN_FILE_BYTES).unwrap();
+        let expired = format!(
+            "{}.{}.{sentinel}",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#),
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sentinel}","exp":1}}"#))
+        );
+        let with_file = |content: &[u8]| {
+            std::fs::write(&path, content).unwrap();
+            source(&path, INTERVAL)
+        };
+
+        let mut errors = vec![
+            // A `JoinError` is never kept, so these are built as the read builds them.
+            TokenFileError::ReadPanicked { path: path.clone() },
+            TokenFileError::ReadDidNotFinish { path: path.clone() },
+        ];
+        // The file holds the token; a path through it as a directory cannot be opened.
+        with_file(sentinel.as_bytes());
+        let through_file = source(&path.join("child"), INTERVAL);
+        errors.push(through_file.read_token().await.unwrap_err());
+        for content in [
+            sentinel.repeat(size / sentinel.len() + 1).into_bytes(),
+            [sentinel.as_bytes(), &[0xff]].concat(),
+            format!("{sentinel} {sentinel}").into_bytes(),
+            expired.into_bytes(),
+            format!("{sentinel}.{sentinel}!.{sentinel}").into_bytes(),
+            token_with_claims(&format!(r#"{{"exp":"{sentinel}"}}"#), 3).into_bytes(),
+            format!(
+                "{sentinel}.{}.{sentinel}",
+                URL_SAFE_NO_PAD.encode(format!("{{{sentinel}"))
+            )
+            .into_bytes(),
+        ] {
+            errors.push(with_file(&content).read_token().await.unwrap_err());
+        }
+
+        let mut names = errors.iter().map(name).collect::<Vec<_>>();
+        names.dedup();
+        assert_eq!(
+            names,
+            [
+                "ReadPanicked",
+                "ReadDidNotFinish",
+                "Io",
+                "TooLarge",
+                "NotUtf8",
+                "InvalidHeaderValue",
+                "Expired",
+                "MalformedJwt",
+            ]
+        );
+        for error in errors {
+            let case = name(&error);
+            assert_not_in(&error, &sentinel, case);
+            let error = middle::SourceError::from(error);
+            assert_not_in(&error, &sentinel, case);
+        }
     }
 
     #[tokio::test]

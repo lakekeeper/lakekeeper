@@ -541,99 +541,49 @@ mod test {
     }
 
     #[test]
-    #[should_panic(
-        expected = "openfga token_file cannot be combined with client_id, client_secret, token_endpoint, scope or api_key"
-    )]
-    fn test_openfga_token_file_with_api_key_is_rejected() {
-        figment::Jail::expect_with(|jail| {
-            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__API_KEY", "api_key");
-            get_config();
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "openfga token_file cannot be combined with client_id, client_secret, token_endpoint, scope or api_key"
-    )]
-    fn test_openfga_token_file_with_client_id_is_rejected() {
-        figment::Jail::expect_with(|jail| {
-            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__CLIENT_ID", "client_id");
-            get_config();
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "openfga token_file cannot be combined with client_id, client_secret, token_endpoint, scope or api_key"
-    )]
-    fn test_openfga_token_file_with_client_secret_is_rejected() {
-        figment::Jail::expect_with(|jail| {
-            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__CLIENT_SECRET", "client_secret");
-            get_config();
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "openfga token_file cannot be combined with client_id, client_secret, token_endpoint, scope or api_key"
-    )]
-    fn test_openfga_token_file_with_token_endpoint_is_rejected() {
-        figment::Jail::expect_with(|jail| {
-            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
-            jail.set_env(
-                "LAKEKEEPER_TEST__OPENFGA__TOKEN_ENDPOINT",
+    fn test_openfga_token_file_cannot_be_combined_with_other_authentication() {
+        const COMBINED: &str = "openfga token_file cannot be combined with client_id, \
+                                client_secret, token_endpoint, scope or api_key";
+        const HTTP: &str =
+            "openfga allow_http_token_endpoint applies only to client_id, not to token_file";
+        for (label, key, value, expected) in [
+            ("api_key", "API_KEY", "api_key", COMBINED),
+            ("client_id", "CLIENT_ID", "client_id", COMBINED),
+            ("client_secret", "CLIENT_SECRET", "client_secret", COMBINED),
+            (
+                "token_endpoint",
+                "TOKEN_ENDPOINT",
                 "https://example.com/token",
-            );
-            get_config();
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "openfga token_file cannot be combined with client_id, client_secret, token_endpoint, scope or api_key"
-    )]
-    fn test_openfga_token_file_with_scope_is_rejected() {
-        figment::Jail::expect_with(|jail| {
-            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__SCOPE", "openfga");
-            get_config();
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "openfga allow_http_token_endpoint applies only to client_id, not to token_file"
-    )]
-    fn test_openfga_token_file_with_allow_http_token_endpoint_is_rejected() {
-        figment::Jail::expect_with(|jail| {
-            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
-            jail.set_env(
-                "LAKEKEEPER_TEST__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT",
+                COMBINED,
+            ),
+            ("scope", "SCOPE", "openfga", COMBINED),
+            (
+                "allow_http_token_endpoint",
+                "ALLOW_HTTP_TOKEN_ENDPOINT",
                 "true",
-            );
-            get_config();
-            Ok(())
-        });
+                HTTP,
+            ),
+        ] {
+            figment::Jail::expect_with(|jail| {
+                jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
+                jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
+                jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
+                jail.set_env(format!("LAKEKEEPER_TEST__OPENFGA__{key}"), value);
+
+                let panic = std::panic::catch_unwind(get_config).unwrap_err();
+
+                let message = panic.downcast_ref::<String>().unwrap();
+                assert_eq!(
+                    message,
+                    &format!(
+                        "Failed to extract OpenFGA config: {expected} for key \"OPENFGA\" in \
+                         `LAKEKEEPER_TEST__` environment variable(s)"
+                    ),
+                    "{label}"
+                );
+                Ok(())
+            });
+        }
     }
 
     #[test]
