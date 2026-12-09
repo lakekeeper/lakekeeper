@@ -12,9 +12,9 @@ use crate::{
     ProjectId,
     api::iceberg::v1::PaginationQuery,
     service::{
-        CatalogBackendError, CatalogStore, InvalidPaginationToken, NamespaceId,
-        ProjectIdNotFoundError, TabularId, TagDefinitionId, TagId, Transaction, WarehouseId,
-        define_transparent_error, impl_error_stack_methods, impl_from_with_detail,
+        CONCURRENT_UPDATE_ERROR_TYPE, CatalogBackendError, CatalogStore, InvalidPaginationToken,
+        NamespaceId, ProjectIdNotFoundError, TabularId, TagDefinitionId, TagId, Transaction,
+        WarehouseId, define_transparent_error, impl_error_stack_methods, impl_from_with_detail,
     },
 };
 
@@ -903,6 +903,7 @@ define_transparent_error! {
         TagTargetNotFound,
         TagScopeNotAllowed,
         InvalidTagValue,
+        TagConcurrentUpdate,
         CatalogBackendError
     ]
 }
@@ -986,12 +987,38 @@ impl From<TagTargetNotFound> for ErrorModel {
     }
 }
 
+/// The tag on the target is not in the state the caller expected: it was set, changed or
+/// removed after the caller read it. The client can retry.
+#[derive(thiserror::Error, PartialEq, Debug, Default)]
+#[error("The tag on the target was concurrently updated")]
+pub struct TagConcurrentUpdate {
+    pub stack: Vec<String>,
+}
+impl TagConcurrentUpdate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { stack: Vec::new() }
+    }
+}
+impl_error_stack_methods!(TagConcurrentUpdate);
+impl From<TagConcurrentUpdate> for ErrorModel {
+    fn from(err: TagConcurrentUpdate) -> Self {
+        ErrorModel::builder()
+            .r#type(CONCURRENT_UPDATE_ERROR_TYPE)
+            .code(StatusCode::CONFLICT.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
 // --------------------------- REMOVE TAG ERROR ---------------------------
 define_transparent_error! {
     pub enum RemoveTagError,
     stack_message: "Error removing tag in catalog",
     variants: [
         TagNotFound,
+        TagConcurrentUpdate,
         CatalogBackendError
     ]
 }
@@ -1131,13 +1158,20 @@ where
         Self::delete_tag_definition_impl(project_id, tag_definition_id, transaction).await
     }
 
-    /// Returns the attachment and whether it changed (`false` = idempotent re-apply of an
-    /// identical value → no write, no change event).
+    /// Set the `(target, definition, source)` tag to `value`, if the stored tag is still
+    /// `expected_tag`. Returns the attachment and whether it changed (`false` = the tag
+    /// already has `value` → no write, no change event).
+    ///
+    /// `expected_tag` is the tag the caller read and decided on; `None` if the tag was not
+    /// set. Only its value is compared, exactly, and a marker's missing value counts as a
+    /// value of its own. Any other stored state, including a tag that was set or removed
+    /// since, fails with [`TagConcurrentUpdate`].
     async fn apply_tag<'a>(
         tag_id: TagId,
         tag_definition_id: TagDefinitionId,
         target: TagTarget,
         value: Option<&str>,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<(Tag, bool), ApplyTagError> {
@@ -1146,6 +1180,7 @@ where
             tag_definition_id,
             target,
             value,
+            expected_tag,
             source,
             transaction,
         )
@@ -1159,15 +1194,29 @@ where
         Self::remove_tag_impl(tag_id, transaction).await
     }
 
-    /// Atomically delete the `(target, definition, source)` attachment, returning it
-    /// (or `None` if not attached). Idempotent and concurrent-delete-safe.
+    /// Atomically delete the `(target, definition, source)` attachment if it is still
+    /// `expected_tag`, returning it, or `None` if not attached. Idempotent and
+    /// concurrent-delete-safe.
+    ///
+    /// `expected_tag` is the tag the caller read and decided on; `None` if the tag was not
+    /// set. Only its value is compared, exactly, and a marker's missing value counts as a
+    /// value of its own. A tag stored with another value, or stored at all when
+    /// `expected_tag` is `None`, fails with [`TagConcurrentUpdate`].
     async fn remove_tag_for_target<'a>(
         target: TagTarget,
         tag_definition_id: TagDefinitionId,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<Tag>, RemoveTagError> {
-        Self::remove_tag_for_target_impl(target, tag_definition_id, source, transaction).await
+        Self::remove_tag_for_target_impl(
+            target,
+            tag_definition_id,
+            expected_tag,
+            source,
+            transaction,
+        )
+        .await
     }
 
     async fn list_tags_for_target(

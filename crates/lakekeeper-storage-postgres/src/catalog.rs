@@ -657,6 +657,7 @@ impl CatalogStore for super::PostgresBackend {
         tag_definition_id: TagDefinitionId,
         target: TagTarget,
         value: Option<&str>,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> Result<(Tag, bool), ApplyTagError> {
@@ -665,6 +666,7 @@ impl CatalogStore for super::PostgresBackend {
             tag_definition_id,
             target,
             value,
+            expected_tag,
             source,
             transaction,
         )
@@ -681,10 +683,11 @@ impl CatalogStore for super::PostgresBackend {
     async fn remove_tag_for_target_impl<'a>(
         target: TagTarget,
         tag_definition_id: TagDefinitionId,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> Result<Option<Tag>, RemoveTagError> {
-        remove_tag_for_target(target, tag_definition_id, source, transaction).await
+        remove_tag_for_target(target, tag_definition_id, expected_tag, source, transaction).await
     }
 
     async fn list_tags_for_target_impl(

@@ -2119,6 +2119,25 @@ async fn require_tag_definition_by_name<A: Authorizer, C: CatalogStore>(
 struct AuthorizedTagChange {
     target: TagTarget,
     definition: crate::service::TagDefinition,
+    /// The target's manual tag of this definition as read before the write; `None` if the
+    /// tag is not set. The write goes ahead only if the stored tag still has its value.
+    current_tag: Option<crate::service::Tag>,
+}
+
+/// Read the target's manual tag of `tag_definition_id` from the catalog, past any cache.
+/// `None` if the tag is not set.
+async fn read_current_tag<C: CatalogStore>(
+    catalog_state: C::State,
+    target: TagTarget,
+    tag_definition_id: TagDefinitionId,
+) -> Result<Option<crate::service::Tag>, AuthZError> {
+    let tags = C::list_tags_for_target(target, catalog_state)
+        .await
+        .map_err(RequireTagActionError::from)?;
+    Ok(tags
+        .into_iter()
+        .map(|t| t.tag)
+        .find(|tag| tag.tag_definition_id == tag_definition_id && tag.source == TagSource::Manual))
 }
 
 /// Authorize applying `tag_name` to an already-authorized `target`: resolve the
@@ -2144,7 +2163,7 @@ async fn check_set_tag_on_target<A: Authorizer, C: CatalogStore>(
     .await?;
     validate_tag_scope(&definition.scope, target.scope()).map_err(ApplyTagError::from)?;
     let allowed_values = if definition.value_kind == TagValueKind::Enumerated {
-        C::get_tag_allowed_values(definition.tag_definition_id, catalog_state)
+        C::get_tag_allowed_values(definition.tag_definition_id, catalog_state.clone())
             .await
             .map_err(RequireTagActionError::from)?
     } else {
@@ -2152,7 +2171,13 @@ async fn check_set_tag_on_target<A: Authorizer, C: CatalogStore>(
     };
     validate_tag_value(definition.value_kind, &allowed_values, value)
         .map_err(ApplyTagError::from)?;
-    Ok(AuthorizedTagChange { target, definition })
+    let current_tag =
+        read_current_tag::<C>(catalog_state, target, definition.tag_definition_id).await?;
+    Ok(AuthorizedTagChange {
+        target,
+        definition,
+        current_tag,
+    })
 }
 
 /// Apply the tag change authorized by [`check_set_tag_on_target`]. The caller
@@ -2165,7 +2190,11 @@ async fn apply_set_tag_on_target<C: CatalogStore>(
     change: AuthorizedTagChange,
     value: Option<&str>,
 ) -> Result<AppliedTagResult, AuthZError> {
-    let AuthorizedTagChange { target, definition } = change;
+    let AuthorizedTagChange {
+        target,
+        definition,
+        current_tag,
+    } = change;
     let mut t = C::Transaction::begin_write(catalog_state)
         .await
         .map_err(|e| CatalogBackendError::new_unexpected(e.error))
@@ -2175,6 +2204,7 @@ async fn apply_set_tag_on_target<C: CatalogStore>(
         definition.tag_definition_id,
         target,
         value,
+        current_tag.as_ref(),
         TagSource::Manual,
         t.transaction(),
     )
@@ -2205,25 +2235,35 @@ async fn check_delete_tag_from_target<A: Authorizer, C: CatalogStore>(
         project_id,
         tag_name,
         CatalogTagAction::Remove,
-        catalog_state,
+        catalog_state.clone(),
     )
     .await?;
-    Ok(AuthorizedTagChange { target, definition })
+    let current_tag =
+        read_current_tag::<C>(catalog_state, target, definition.tag_definition_id).await?;
+    Ok(AuthorizedTagChange {
+        target,
+        definition,
+        current_tag,
+    })
 }
 
 /// Remove the manual tag authorized by [`check_delete_tag_from_target`] from the
-/// target. Returns `None` (without touching the catalog) when the definition
-/// exists but is not attached to this target — removal is idempotent. See
-/// [`apply_set_tag_on_target`] for the ordering contract this must be called under.
+/// target. Returns `None` when the definition exists but is not attached to this
+/// target — removal is idempotent. See [`apply_set_tag_on_target`] for the ordering
+/// contract this must be called under.
 async fn apply_delete_tag_from_target<C: CatalogStore>(
     catalog_state: C::State,
     change: AuthorizedTagChange,
 ) -> Result<Option<TagWithDefinition>, AuthZError> {
-    let AuthorizedTagChange { target, definition } = change;
+    let AuthorizedTagChange {
+        target,
+        definition,
+        current_tag,
+    } = change;
 
-    // Atomic delete-and-return in one write transaction: no replica read between
-    // "find" and "delete" (so a just-applied tag is seen), and concurrent deletes
-    // resolve to an idempotent `None` rather than an error.
+    // Atomic delete-and-return in one write transaction: concurrent deletes resolve to
+    // an idempotent `None`, and a tag whose value changed since `current_tag` was read
+    // is a conflict.
     let mut t = C::Transaction::begin_write(catalog_state)
         .await
         .map_err(|e| CatalogBackendError::new_unexpected(e.error))
@@ -2231,6 +2271,7 @@ async fn apply_delete_tag_from_target<C: CatalogStore>(
     let removed = C::remove_tag_for_target(
         target,
         definition.tag_definition_id,
+        current_tag.as_ref(),
         TagSource::Manual,
         t.transaction(),
     )

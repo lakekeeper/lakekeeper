@@ -1303,12 +1303,16 @@ where
     ) -> Result<(), DeleteTagDefinitionError>;
 
     /// Attach a definition to a target. Idempotent per (target, definition, source):
-    /// re-applying updates the value. Value legality is validated by the caller.
+    /// re-applying updates the value. Value legality is validated by the caller. Writes only
+    /// if the stored tag is still `expected_tag`, as [`CatalogTagOps::apply_tag`] describes.
+    ///
+    /// [`CatalogTagOps::apply_tag`]: crate::service::CatalogTagOps::apply_tag
     async fn apply_tag_impl<'a>(
         tag_id: TagId,
         tag_definition_id: TagDefinitionId,
         target: TagTarget,
         value: Option<&str>,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<(Tag, bool), ApplyTagError>;
@@ -1319,11 +1323,15 @@ where
     ) -> Result<(), RemoveTagError>;
 
     /// Atomically delete the `(target, definition, source)` attachment and return it
-    /// (or `None` if absent). Single-statement `DELETE ... RETURNING` in the write
-    /// transaction — no replica read, idempotent, and safe under concurrent deletes.
+    /// (or `None` if absent), if it is still `expected_tag`, as
+    /// [`CatalogTagOps::remove_tag_for_target`] describes. Runs in the write transaction —
+    /// no replica read, idempotent, and safe under concurrent deletes.
+    ///
+    /// [`CatalogTagOps::remove_tag_for_target`]: crate::service::CatalogTagOps::remove_tag_for_target
     async fn remove_tag_for_target_impl<'a>(
         target: TagTarget,
         tag_definition_id: TagDefinitionId,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<Tag>, RemoveTagError>;

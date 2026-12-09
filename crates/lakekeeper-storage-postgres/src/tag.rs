@@ -11,10 +11,11 @@ use lakekeeper::{
         CreateTagDefinitionError, DeleteTagDefinitionError, EffectiveTagCandidate,
         EffectiveTagSource, GenericTableId, ListTagAttachmentsError, ListTagAttachmentsResponse,
         ListTagDefinitionsError, ListTagDefinitionsResponse, NamespaceId, ProjectIdNotFoundError,
-        RemoveTagError, Result, TableId, TabularId, Tag, TagAttachmentFilter, TagDefinition,
-        TagDefinitionId, TagDefinitionIdNotFound, TagDefinitionInUse, TagId, TagNameAlreadyExists,
-        TagNotFound, TagScope, TagSource, TagTarget, TagTargetNotFound, TagValueKind, TagWithName,
-        TagsToRead, UpdateTagDefinitionError, UpdateTagDefinitionRequest, ViewId, WarehouseId,
+        RemoveTagError, Result, TableId, TabularId, Tag, TagAttachmentFilter, TagConcurrentUpdate,
+        TagDefinition, TagDefinitionId, TagDefinitionIdNotFound, TagDefinitionInUse, TagId,
+        TagNameAlreadyExists, TagNotFound, TagScope, TagSource, TagTarget, TagTargetNotFound,
+        TagValueKind, TagWithName, TagsToRead, UpdateTagDefinitionError,
+        UpdateTagDefinitionRequest, ViewId, WarehouseId,
     },
 };
 use sqlx::{Postgres, Transaction};
@@ -487,114 +488,153 @@ impl TagTargetColumns {
     }
 }
 
-/// Attach a tag definition to a target. Idempotent per (target, definition, source). Returns the
-/// attachment and whether it actually changed: re-applying an **identical** value is a true no-op —
-/// no `UPDATE` (so `updated_at` is not bumped) and `changed = false` (so the caller skips the
-/// change event). Applying a new/different value returns `changed = true`. Maps a missing
+/// A `tag` row as the tag writes return it.
+struct TagRow {
+    tag_id: Uuid,
+    value: Option<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl TagRow {
+    fn into_tag(
+        self,
+        tag_definition_id: TagDefinitionId,
+        target: TagTarget,
+        source: TagSource,
+    ) -> Tag {
+        Tag {
+            tag_id: TagId::new(self.tag_id),
+            tag_definition_id,
+            target,
+            value: self.value,
+            source,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// Set the `(target, definition, source)` tag to `value` if the stored tag is still
+/// `expected_tag`, compared by value with `IS NOT DISTINCT FROM`. Returns the attachment and
+/// whether it changed: setting the value the tag already has is a true no-op — no `UPDATE`
+/// (so `updated_at` is not bumped) and `changed = false` (so the caller skips the change
+/// event). Any other stored state fails with [`TagConcurrentUpdate`]. Maps a missing
 /// definition / missing target to typed errors; value legality is validated by the caller.
 pub(crate) async fn apply_tag(
     tag_id: TagId,
     tag_definition_id: TagDefinitionId,
     target: TagTarget,
     value: Option<&str>,
+    expected_tag: Option<&Tag>,
     source: TagSource,
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<(Tag, bool), ApplyTagError> {
     let cols = TagTargetColumns::from_target(target);
 
-    // The `DO UPDATE ... WHERE value differs` makes a same-value re-apply a no-op: Postgres
-    // performs no update and RETURNING yields no row (so the `updated_at` trigger never fires).
-    let updated = sqlx::query!(
-        r#"
-        INSERT INTO tag
-            (tag_id, tag_definition_id, warehouse_id, namespace_id, tabular_id, field_id,
-             value, source)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        ON CONFLICT ON CONSTRAINT tag_unique_target_definition_source
-        DO UPDATE SET value = EXCLUDED.value
-            WHERE tag.value IS DISTINCT FROM EXCLUDED.value
-        RETURNING tag_id, value, created_at, updated_at
-        "#,
-        *tag_id,
-        *tag_definition_id,
-        cols.warehouse_id,
-        cols.namespace_id,
-        cols.tabular_id,
-        cols.field_id,
-        value,
-        source as _,
-    )
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|e| -> ApplyTagError {
-        match &e {
-            sqlx::Error::Database(db_error) if db_error.is_foreign_key_violation() => {
-                match db_error.constraint() {
-                    Some("tag_definition_id_fkey") => {
-                        TagDefinitionIdNotFound::new(tag_definition_id).into()
+    let (written, changed) = match expected_tag {
+        // Expected not set: insert. A row that exists by now stays untouched.
+        None => {
+            let inserted = sqlx::query_as!(
+                TagRow,
+                r#"
+                INSERT INTO tag
+                    (tag_id, tag_definition_id, warehouse_id, namespace_id, tabular_id, field_id,
+                     value, source)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT ON CONSTRAINT tag_unique_target_definition_source DO NOTHING
+                RETURNING tag_id, value, created_at, updated_at
+                "#,
+                *tag_id,
+                *tag_definition_id,
+                cols.warehouse_id,
+                cols.namespace_id,
+                cols.tabular_id,
+                cols.field_id,
+                value,
+                source as _,
+            )
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|e| -> ApplyTagError {
+                match &e {
+                    sqlx::Error::Database(db_error) if db_error.is_foreign_key_violation() => {
+                        match db_error.constraint() {
+                            Some("tag_definition_id_fkey") => {
+                                TagDefinitionIdNotFound::new(tag_definition_id).into()
+                            }
+                            Some("tag_warehouse_id_fkey")
+                            | Some("tag_namespace_fkey")
+                            | Some("tag_tabular_fkey")
+                            | Some("tag_field_fkey") => TagTargetNotFound::new().into(),
+                            _ => e.into_catalog_backend_error().into(),
+                        }
                     }
-                    Some("tag_warehouse_id_fkey")
-                    | Some("tag_namespace_fkey")
-                    | Some("tag_tabular_fkey")
-                    | Some("tag_field_fkey") => TagTargetNotFound::new().into(),
                     _ => e.into_catalog_backend_error().into(),
                 }
-            }
-            _ => e.into_catalog_backend_error().into(),
+            })?;
+            (inserted, true)
         }
-    })?;
+        // The tag already has `value`: read it back, write nothing.
+        Some(expected) if expected.value.as_deref() == value => {
+            let unchanged = sqlx::query_as!(
+                TagRow,
+                r#"
+                SELECT tag_id, value, created_at, updated_at
+                FROM tag
+                WHERE warehouse_id = $1
+                  AND namespace_id IS NOT DISTINCT FROM $2
+                  AND tabular_id IS NOT DISTINCT FROM $3
+                  AND field_id IS NOT DISTINCT FROM $4
+                  AND tag_definition_id = $5
+                  AND source = $6
+                  AND value IS NOT DISTINCT FROM $7
+                "#,
+                cols.warehouse_id,
+                cols.namespace_id,
+                cols.tabular_id,
+                cols.field_id,
+                *tag_definition_id,
+                source as _,
+                value,
+            )
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|e| ApplyTagError::from(e.into_catalog_backend_error()))?;
+            (unchanged, false)
+        }
+        Some(expected) => {
+            let updated = sqlx::query_as!(
+                TagRow,
+                r#"
+                UPDATE tag SET value = $7
+                WHERE warehouse_id = $1
+                  AND namespace_id IS NOT DISTINCT FROM $2
+                  AND tabular_id IS NOT DISTINCT FROM $3
+                  AND field_id IS NOT DISTINCT FROM $4
+                  AND tag_definition_id = $5
+                  AND source = $6
+                  AND value IS NOT DISTINCT FROM $8
+                RETURNING tag_id, value, created_at, updated_at
+                "#,
+                cols.warehouse_id,
+                cols.namespace_id,
+                cols.tabular_id,
+                cols.field_id,
+                *tag_definition_id,
+                source as _,
+                value,
+                expected.value,
+            )
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|e| ApplyTagError::from(e.into_catalog_backend_error()))?;
+            (updated, true)
+        }
+    };
 
-    if let Some(row) = updated {
-        return Ok((
-            Tag {
-                tag_id: TagId::new(row.tag_id),
-                tag_definition_id,
-                target,
-                value: row.value,
-                source,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            },
-            true,
-        ));
-    }
-
-    // No-op: an attachment with this exact value already exists. Read it back (by the same
-    // unique key the ON CONFLICT targets) and report it unchanged.
-    let existing = sqlx::query!(
-        r#"
-        SELECT tag_id, value, created_at, updated_at
-        FROM tag
-        WHERE warehouse_id = $1
-          AND namespace_id IS NOT DISTINCT FROM $2
-          AND tabular_id IS NOT DISTINCT FROM $3
-          AND field_id IS NOT DISTINCT FROM $4
-          AND tag_definition_id = $5
-          AND source = $6
-        "#,
-        cols.warehouse_id,
-        cols.namespace_id,
-        cols.tabular_id,
-        cols.field_id,
-        *tag_definition_id,
-        source as _,
-    )
-    .fetch_one(&mut **transaction)
-    .await
-    .map_err(|e| ApplyTagError::from(e.into_catalog_backend_error()))?;
-
-    Ok((
-        Tag {
-            tag_id: TagId::new(existing.tag_id),
-            tag_definition_id,
-            target,
-            value: existing.value,
-            source,
-            created_at: existing.created_at,
-            updated_at: existing.updated_at,
-        },
-        false,
-    ))
+    let row = written.ok_or_else(TagConcurrentUpdate::new)?;
+    Ok((row.into_tag(tag_definition_id, target, source), changed))
 }
 
 /// Remove a tag attachment by its id. Returns [`TagNotFound`] if no such tag exists.
@@ -612,29 +652,66 @@ pub(crate) async fn remove_tag(
     Ok(())
 }
 
-/// Atomically delete the `(target, definition, source)` attachment and return it,
-/// or `None` if it was not attached. A single `DELETE ... RETURNING` in the caller's
-/// write transaction: it reads its own primary (no replica lag between "find" and
-/// "delete") and is safe under concurrent deletes — the row is locked, so a losing
-/// racer simply sees no row and gets `None` (idempotent) rather than an error. The
-/// full unique key is matched, so at most one row is affected.
+/// Atomically delete the `(target, definition, source)` attachment if its value is still that
+/// of `expected_tag`, compared with `IS NOT DISTINCT FROM`, and return it; `None` if it was not
+/// attached. Runs in the caller's write transaction: it reads its own primary (no replica lag
+/// between "find" and "delete") and is safe under concurrent deletes — the row is locked, so a
+/// losing racer sees no row and gets `None`, idempotently. A tag stored with
+/// another value, or stored at all when `expected_tag` is `None`, fails with
+/// [`TagConcurrentUpdate`]. The full unique key is matched, so at most one row is affected.
 pub(crate) async fn remove_tag_for_target(
     target: TagTarget,
     tag_definition_id: TagDefinitionId,
+    expected_tag: Option<&Tag>,
     source: TagSource,
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<Option<Tag>, RemoveTagError> {
     let cols = TagTargetColumns::from_target(target);
-    let removed = sqlx::query!(
+
+    if let Some(expected) = expected_tag {
+        let removed = sqlx::query_as!(
+            TagRow,
+            r#"
+            DELETE FROM tag
+            WHERE warehouse_id = $1
+              AND namespace_id IS NOT DISTINCT FROM $2
+              AND tabular_id IS NOT DISTINCT FROM $3
+              AND field_id IS NOT DISTINCT FROM $4
+              AND tag_definition_id = $5
+              AND source = $6
+              AND value IS NOT DISTINCT FROM $7
+            RETURNING tag_id, value, created_at, updated_at
+            "#,
+            cols.warehouse_id,
+            cols.namespace_id,
+            cols.tabular_id,
+            cols.field_id,
+            *tag_definition_id,
+            source as _,
+            expected.value,
+        )
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|e| RemoveTagError::from(e.into_catalog_backend_error()))?;
+        if let Some(row) = removed {
+            return Ok(Some(row.into_tag(tag_definition_id, target, source)));
+        }
+    }
+
+    // Nothing removed: idempotent if the tag is not set, a conflict if it is set
+    // with a value the caller did not decide on.
+    let is_set = sqlx::query_scalar!(
         r#"
-        DELETE FROM tag
-        WHERE warehouse_id = $1
-          AND namespace_id IS NOT DISTINCT FROM $2
-          AND tabular_id IS NOT DISTINCT FROM $3
-          AND field_id IS NOT DISTINCT FROM $4
-          AND tag_definition_id = $5
-          AND source = $6
-        RETURNING tag_id, value, created_at, updated_at
+        SELECT EXISTS (
+            SELECT 1
+            FROM tag
+            WHERE warehouse_id = $1
+              AND namespace_id IS NOT DISTINCT FROM $2
+              AND tabular_id IS NOT DISTINCT FROM $3
+              AND field_id IS NOT DISTINCT FROM $4
+              AND tag_definition_id = $5
+              AND source = $6
+        ) AS "is_set!"
         "#,
         cols.warehouse_id,
         cols.namespace_id,
@@ -643,19 +720,13 @@ pub(crate) async fn remove_tag_for_target(
         *tag_definition_id,
         source as _,
     )
-    .fetch_optional(&mut **transaction)
+    .fetch_one(&mut **transaction)
     .await
     .map_err(|e| RemoveTagError::from(e.into_catalog_backend_error()))?;
-
-    Ok(removed.map(|r| Tag {
-        tag_id: TagId::new(r.tag_id),
-        tag_definition_id,
-        target,
-        value: r.value,
-        source,
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-    }))
+    if is_set {
+        return Err(TagConcurrentUpdate::new().into());
+    }
+    Ok(None)
 }
 
 struct TagWithNameRow {
@@ -1984,6 +2055,7 @@ mod tests {
                     field_id,
                 },
                 None,
+                None,
                 TagSource::Manual,
                 &mut txn,
             )
@@ -2014,6 +2086,7 @@ mod tests {
                 warehouse_id,
                 tabular_id,
             },
+            None,
             None,
             TagSource::Manual,
             &mut txn,
@@ -2080,6 +2153,7 @@ mod tests {
             def_id,
             TagTarget::Warehouse(warehouse_id),
             None,
+            None,
             TagSource::Manual,
             &mut txn,
         )
@@ -2105,6 +2179,7 @@ mod tests {
             def_id,
             column,
             None,
+            None,
             TagSource::Manual,
             &mut txn,
         )
@@ -2125,6 +2200,7 @@ mod tests {
             def_id,
             ghost,
             None,
+            None,
             TagSource::Manual,
             &mut txn,
         )
@@ -2139,6 +2215,7 @@ mod tests {
             TagId::new_random(),
             TagDefinitionId::new_random(),
             TagTarget::Warehouse(warehouse_id),
+            None,
             None,
             TagSource::Manual,
             &mut txn,
@@ -2191,9 +2268,17 @@ mod tests {
         // Apply pii, then tier (separate transactions -> strictly increasing created_at).
         let pii_tag_id = TagId::new_random();
         let mut txn = pool.begin().await.unwrap();
-        apply_tag(pii_tag_id, def_pii, wh, None, TagSource::Manual, &mut txn)
-            .await
-            .unwrap();
+        apply_tag(
+            pii_tag_id,
+            def_pii,
+            wh,
+            None,
+            None,
+            TagSource::Manual,
+            &mut txn,
+        )
+        .await
+        .unwrap();
         txn.commit().await.unwrap();
 
         let mut txn = pool.begin().await.unwrap();
@@ -2202,6 +2287,7 @@ mod tests {
             def_tier,
             wh,
             Some("gold"),
+            None,
             TagSource::Manual,
             &mut txn,
         )
@@ -2233,6 +2319,7 @@ mod tests {
             def_pii,
             wh,
             None,
+            Some(&before),
             TagSource::Manual,
             &mut txn,
         )
@@ -2260,6 +2347,7 @@ mod tests {
             def_tier,
             wh,
             Some("silver"),
+            Some(&tier_before),
             TagSource::Manual,
             &mut txn,
         )
@@ -2302,18 +2390,182 @@ mod tests {
         // remove_tag_for_target atomically deletes and returns the attachment (tier is
         // still attached); a second call is an idempotent no-op returning `None`.
         let mut txn = pool.begin().await.unwrap();
-        let removed = remove_tag_for_target(wh, def_tier, TagSource::Manual, &mut txn)
-            .await
-            .unwrap();
+        let removed =
+            remove_tag_for_target(wh, def_tier, Some(&tier_after), TagSource::Manual, &mut txn)
+                .await
+                .unwrap();
         txn.commit().await.unwrap();
         assert_eq!(removed.map(|t| t.tag_definition_id), Some(def_tier));
 
         let mut txn = pool.begin().await.unwrap();
-        let removed_again = remove_tag_for_target(wh, def_tier, TagSource::Manual, &mut txn)
-            .await
-            .unwrap();
+        let removed_again =
+            remove_tag_for_target(wh, def_tier, Some(&tier_after), TagSource::Manual, &mut txn)
+                .await
+                .unwrap();
         txn.commit().await.unwrap();
         assert!(removed_again.is_none());
+        assert!(list_tags_for_target(wh, &pool).await.unwrap().is_empty());
+    }
+
+    /// Apply in a transaction of its own, as the handler does.
+    async fn apply_in_own_transaction(
+        pool: &sqlx::PgPool,
+        tag_definition_id: TagDefinitionId,
+        target: TagTarget,
+        value: Option<&str>,
+        expected_tag: Option<&Tag>,
+    ) -> Result<(Tag, bool), ApplyTagError> {
+        let mut txn = pool.begin().await.unwrap();
+        let result = apply_tag(
+            TagId::new_random(),
+            tag_definition_id,
+            target,
+            value,
+            expected_tag,
+            TagSource::Manual,
+            &mut txn,
+        )
+        .await;
+        txn.commit().await.unwrap();
+        result
+    }
+
+    /// Remove in a transaction of its own, as the handler does.
+    async fn remove_in_own_transaction(
+        pool: &sqlx::PgPool,
+        tag_definition_id: TagDefinitionId,
+        target: TagTarget,
+        expected_tag: Option<&Tag>,
+    ) -> Result<Option<Tag>, RemoveTagError> {
+        let mut txn = pool.begin().await.unwrap();
+        let result = remove_tag_for_target(
+            target,
+            tag_definition_id,
+            expected_tag,
+            TagSource::Manual,
+            &mut txn,
+        )
+        .await;
+        txn.commit().await.unwrap();
+        result
+    }
+
+    /// A write goes ahead only if the stored tag still has the value the caller expected.
+    /// The compare is exact, and a marker's missing value is a value of its own.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_tag_writes_compare_the_expected_tag(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        let wh = TagTarget::Warehouse(warehouse_id);
+
+        let def_tier = TagDefinitionId::new_random();
+        let mut txn = pool.begin().await.unwrap();
+        create_tag_definition(
+            &project_id,
+            CatalogCreateTagDefinitionRequest::builder()
+                .tag_definition_id(def_tier)
+                .name("tier")
+                .scope(&[TagScope::Warehouse])
+                .value_spec(TagValueSpec::FreeText)
+                .build(),
+            &mut txn,
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let def_pii = marker_definition(&pool, &project_id, "pii").await;
+
+        let (gold, changed) = apply_in_own_transaction(&pool, def_tier, wh, Some("gold"), None)
+            .await
+            .unwrap();
+        assert!(changed);
+        let bronze = Tag {
+            value: Some("bronze".to_string()),
+            ..gold.clone()
+        };
+        let marker = Tag {
+            value: None,
+            ..gold.clone()
+        };
+
+        // `gold` is stored: "not set", another value and a marker all differ from it.
+        for expected in [None, Some(&bronze), Some(&marker)] {
+            let err = apply_in_own_transaction(&pool, def_tier, wh, Some("silver"), expected)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ApplyTagError::TagConcurrentUpdate(_)),
+                "apply expecting {expected:?}: {err:?}"
+            );
+            let err = remove_in_own_transaction(&pool, def_tier, wh, expected)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RemoveTagError::TagConcurrentUpdate(_)),
+                "remove expecting {expected:?}: {err:?}"
+            );
+        }
+        // Setting the expected value again is not a no-op when another value is stored.
+        let err = apply_in_own_transaction(&pool, def_tier, wh, Some("bronze"), Some(&bronze))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApplyTagError::TagConcurrentUpdate(_)));
+        let stored: Vec<Tag> = list_tags_for_target(wh, &pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.tag)
+            .collect();
+        assert_eq!(stored, vec![gold.clone()]);
+
+        // A marker is stored without a value: an expected value differs from it.
+        let (pii, _) = apply_in_own_transaction(&pool, def_pii, wh, None, None)
+            .await
+            .unwrap();
+        let pii_with_value = Tag {
+            value: Some("x".to_string()),
+            ..pii.clone()
+        };
+        let err = apply_in_own_transaction(&pool, def_pii, wh, None, Some(&pii_with_value))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApplyTagError::TagConcurrentUpdate(_)));
+        let err = remove_in_own_transaction(&pool, def_pii, wh, Some(&pii_with_value))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RemoveTagError::TagConcurrentUpdate(_)));
+        assert_eq!(
+            remove_in_own_transaction(&pool, def_pii, wh, Some(&pii))
+                .await
+                .unwrap(),
+            Some(pii)
+        );
+
+        // Once the tag is removed, setting it against the removed value conflicts, while
+        // removing it again succeeds without a change, whatever was expected.
+        assert_eq!(
+            remove_in_own_transaction(&pool, def_tier, wh, Some(&gold))
+                .await
+                .unwrap(),
+            Some(gold.clone())
+        );
+        let err = apply_in_own_transaction(&pool, def_tier, wh, Some("silver"), Some(&gold))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApplyTagError::TagConcurrentUpdate(_)));
+        assert_eq!(
+            remove_in_own_transaction(&pool, def_tier, wh, Some(&gold))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            remove_in_own_transaction(&pool, def_tier, wh, None)
+                .await
+                .unwrap(),
+            None
+        );
         assert!(list_tags_for_target(wh, &pool).await.unwrap().is_empty());
     }
 
@@ -2389,6 +2641,7 @@ mod tests {
                 def_id,
                 target,
                 Some(value),
+                None,
                 TagSource::Manual,
                 &mut txn,
             )
@@ -2719,6 +2972,7 @@ mod tests {
                 def_pii,
                 target,
                 None,
+                None,
                 TagSource::Manual,
                 &mut txn,
             )
@@ -2730,6 +2984,7 @@ mod tests {
             def_tier,
             table_target,
             Some("gold"),
+            None,
             TagSource::Manual,
             &mut txn,
         )
@@ -2837,6 +3092,7 @@ mod tests {
             def,
             column(table_one, 2),
             None,
+            None,
             TagSource::Manual,
             &mut txn,
         )
@@ -2891,6 +3147,7 @@ mod tests {
                 TagId::new_random(),
                 def,
                 target,
+                None,
                 None,
                 TagSource::Manual,
                 &mut txn,
@@ -2973,6 +3230,7 @@ mod tests {
                 TagId::new_random(),
                 def,
                 target,
+                None,
                 None,
                 TagSource::Manual,
                 &mut txn,
@@ -3067,6 +3325,7 @@ mod tests {
             def,
             tagged,
             None,
+            None,
             TagSource::Manual,
             &mut txn,
         )
@@ -3127,6 +3386,7 @@ mod tests {
             TagId::new_random(),
             def,
             tagged,
+            None,
             None,
             TagSource::Manual,
             &mut txn,
@@ -3192,6 +3452,7 @@ mod tests {
                 def,
                 target,
                 None,
+                None,
                 TagSource::Manual,
                 &mut txn,
             )
@@ -3241,6 +3502,7 @@ mod tests {
                 TagId::new_random(),
                 def,
                 target,
+                None,
                 None,
                 TagSource::Manual,
                 &mut txn,
@@ -3386,6 +3648,7 @@ mod tests {
                 definition,
                 target,
                 value,
+                None,
                 TagSource::Manual,
                 &mut txn,
             )
@@ -3548,6 +3811,7 @@ mod tests {
                 def,
                 target,
                 None,
+                None,
                 TagSource::Manual,
                 &mut txn,
             )
@@ -3694,6 +3958,7 @@ mod tests {
             tag_id,
             used_def,
             TagTarget::Warehouse(warehouse_id),
+            None,
             None,
             TagSource::Manual,
             &mut txn,

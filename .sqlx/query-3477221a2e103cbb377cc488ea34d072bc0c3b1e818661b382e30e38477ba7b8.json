@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        DELETE FROM tag\n        WHERE warehouse_id = $1\n          AND namespace_id IS NOT DISTINCT FROM $2\n          AND tabular_id IS NOT DISTINCT FROM $3\n          AND field_id IS NOT DISTINCT FROM $4\n          AND tag_definition_id = $5\n          AND source = $6\n        RETURNING tag_id, value, created_at, updated_at\n        ",
+  "query": "\n                INSERT INTO tag\n                    (tag_id, tag_definition_id, warehouse_id, namespace_id, tabular_id, field_id,\n                     value, source)\n                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n                ON CONFLICT ON CONSTRAINT tag_unique_target_definition_source DO NOTHING\n                RETURNING tag_id, value, created_at, updated_at\n                ",
   "describe": {
     "columns": [
       {
@@ -53,8 +53,10 @@
         "Uuid",
         "Uuid",
         "Uuid",
-        "Int4",
         "Uuid",
+        "Uuid",
+        "Int4",
+        "Text",
         {
           "Custom": {
             "name": "tag_source",
@@ -74,5 +76,5 @@
       true
     ]
   },
-  "hash": "53559be2145630b419992dcd6d760c5fb5a261d6836d485f3af3c7b1fb7abff0"
+  "hash": "3477221a2e103cbb377cc488ea34d072bc0c3b1e818661b382e30e38477ba7b8"
 }
