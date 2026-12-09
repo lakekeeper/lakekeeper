@@ -375,6 +375,40 @@ test_all_storages!(
 );
 test_all_storages!(test_read_returns_metadata, test_read_returns_metadata_impl);
 
+/// The cleanup of a dropped writer deletes the file the writer created, also after appends, and
+/// leaves a file another write put at the path since.
+#[cfg(feature = "storage-adls")]
+#[test]
+fn test_dropped_writer_deletes_only_its_own_file_adls() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let (storage, config) = create_adls_storage().await?;
+        let own = config.test_path("dropped-writer-own.bin");
+        let replaced = config.test_path("dropped-writer-replaced.bin");
+        let replacement = Bytes::from_static(b"replacement");
+
+        {
+            let mut writer = storage.writer(&own).await?;
+            // More than one request, so the writer appends before it is dropped.
+            writer.write(generate_test_data(5)).await?;
+        }
+        {
+            let mut writer = storage.writer(&replaced).await?;
+            writer.write(generate_test_data(5)).await?;
+            storage.write(&replaced, replacement.clone()).await?;
+        }
+
+        // The cleanup a dropped writer spawns gives up after 10 seconds.
+        sleep(Duration::from_secs(11)).await;
+        assert!(
+            !storage.exists(&own).await?,
+            "file {own} exists after its writer was dropped"
+        );
+        assert_eq!(storage.read_single(&replaced).await?, replacement);
+        storage.delete(&replaced).await?;
+        Ok(())
+    })
+}
+
 // // Performance tests for storage backend initialization
 // #[cfg(feature = "storage-in-memory")]
 // #[test]

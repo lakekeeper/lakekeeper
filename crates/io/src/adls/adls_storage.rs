@@ -275,13 +275,14 @@ impl LakekeeperStorage for AdlsStorage {
         let client = self.get_file_client(&adls_location)?;
         let file_length = safe_usize_to_i64(bytes.len(), path)?;
 
-        create_file(&client, path).await?;
+        let created_e_tag = create_file(&client, path).await?;
 
         if bytes.len() <= MAX_BYTES_PER_REQUEST {
             if let Err(e) = append_chunk(&client, 0, bytes, path).await {
                 delete_partial_file_logged_infallible(
                     &client,
                     path,
+                    &created_e_tag,
                     "single-chunk append failed during bulk write",
                 )
                 .await;
@@ -352,6 +353,7 @@ impl LakekeeperStorage for AdlsStorage {
                 delete_partial_file_logged_infallible(
                     &client,
                     path,
+                    &created_e_tag,
                     "parallel multipart write failed",
                 )
                 .await;
@@ -363,6 +365,7 @@ impl LakekeeperStorage for AdlsStorage {
             delete_partial_file_logged_infallible(
                 &client,
                 path,
+                &created_e_tag,
                 "flush_close failed after bulk write",
             )
             .await;
@@ -375,10 +378,11 @@ impl LakekeeperStorage for AdlsStorage {
         let adls_location = AdlsLocation::try_from_str(path, true)?;
         require_key(&adls_location)?;
         let client = self.get_file_client(&adls_location)?;
-        create_file(&client, path).await?;
+        let created_e_tag = create_file(&client, path).await?;
         Ok(Box::new(AdlsFileWrite {
             client,
             path: path.to_string(),
+            created_e_tag,
             offset: 0,
             buffer: BytesMut::new(),
             state: AdlsWriterState::Active,
@@ -796,11 +800,15 @@ async fn parallel_chunked_read_with_integrity(
 }
 
 /// Create the empty target file. ADLS requires an explicit `create` before
-/// any append/flush.
-async fn create_file(client: &FileClient, path: &str) -> Result<(), WriteError> {
-    client.create().await.map(|_| ()).map_err(|e| {
-        WriteError::IOError(parse_error(e, path).with_context("Failed to create ADLS file."))
-    })
+/// any append/flush. Returns the `ETag` of the created file.
+async fn create_file(client: &FileClient, path: &str) -> Result<String, WriteError> {
+    client
+        .create()
+        .await
+        .map(|created| created.etag)
+        .map_err(|e| {
+            WriteError::IOError(parse_error(e, path).with_context("Failed to create ADLS file."))
+        })
 }
 
 /// Append a chunk at the given byte offset.
@@ -833,7 +841,15 @@ async fn flush_close(client: &FileClient, file_length: i64, path: &str) -> Resul
         })
 }
 
-/// Delete the target file as part of cleanup after a failed write.
+/// Delete the target file as part of cleanup after a failed write, if it still
+/// carries `created_e_tag`, the `ETag` its create returned.
+///
+/// Appends leave the `ETag` unchanged; a create or a flush changes it. So the
+/// delete removes only the write's own partial file. A file another write
+/// created or flushed at the path since stays, even when the cleanup runs late,
+/// as the one a dropped writer spawns can. A file whose flush succeeded but
+/// whose answer was lost is complete and also stays. This relies on writes
+/// flushing only once, at the end.
 ///
 /// Note on Azure auto-cleanup: the underlying Block Blob layer documents that
 /// uncommitted blocks (and zero-byte blobs created only via uncommitted blocks)
@@ -849,12 +865,11 @@ async fn flush_close(client: &FileClient, file_length: i64, path: &str) -> Resul
 ///      monitoring, and any reader expecting only completed files.
 ///   2. lakekeeper-io's contract is that callers only ever observe finished
 ///      files; a partial file is never inspected or recovered.
-///   3. If the writer is ever changed to issue intermediate flushes between
-///      appends (e.g. for memory pressure or progress checkpointing), the
-///      Block-Blob uncommitted-block GC stops covering the leak — the bytes
-///      become *committed* and persist indefinitely. Cleaning up explicitly
-///      now avoids that future foot-gun.
-async fn delete_file(client: &FileClient, path: &str) -> Result<(), WriteError> {
+async fn delete_file(
+    client: &FileClient,
+    path: &str,
+    created_e_tag: &str,
+) -> Result<(), WriteError> {
     // The Azure SDK's `IntoFuture` impl for `DeletePathBuilder` is broken: the
     // generated `fn into_future(self) { Self::into_future(self) }` recurses
     // into itself because no inherent `into_future` body is provided by
@@ -862,13 +877,25 @@ async fn delete_file(client: &FileClient, path: &str) -> Result<(), WriteError> 
     // the stack during `IntoFuture::into_future`. The `into_stream()` API is
     // unaffected; consume its single page here to match the rest of this
     // module's delete usage.
-    let mut delete_stream = client.delete().into_stream();
+    let mut delete_stream = client
+        .delete()
+        .if_match_condition(IfMatchCondition::Match(created_e_tag.to_string()))
+        .into_stream();
     while let Some(result) = delete_stream.next().await {
-        result.map(|_| ()).map_err(|e| {
-            WriteError::IOError(
-                parse_error(e, path).with_context("Failed to delete partial ADLS file."),
-            )
-        })?;
+        let Err(e) = result else { continue };
+        if e.as_http_error()
+            .is_some_and(|e| e.status() == azure_core::StatusCode::PreconditionFailed)
+        {
+            tracing::debug!(
+                path = %path,
+                "Left the ADLS file: it changed since this write created it, so it holds \
+                 no partial data of this write.",
+            );
+            return Ok(());
+        }
+        return Err(WriteError::IOError(
+            parse_error(e, path).with_context("Failed to delete partial ADLS file."),
+        ));
     }
     Ok(())
 }
@@ -880,8 +907,13 @@ async fn delete_file(client: &FileClient, path: &str) -> Result<(), WriteError> 
 /// error and the delete failure is unactionable: `close`, bulk write, `Drop`.
 /// The `context` field is included in the warn log to disambiguate which
 /// cleanup site triggered the deletion.
-async fn delete_partial_file_logged_infallible(client: &FileClient, path: &str, context: &str) {
-    if let Err(e) = delete_file(client, path).await {
+async fn delete_partial_file_logged_infallible(
+    client: &FileClient,
+    path: &str,
+    created_e_tag: &str,
+    context: &str,
+) {
+    if let Err(e) = delete_file(client, path, created_e_tag).await {
         tracing::warn!(
             path = %path,
             error = ?e,
@@ -907,6 +939,8 @@ async fn delete_partial_file_logged_infallible(client: &FileClient, path: &str, 
 pub(crate) struct AdlsFileWrite {
     client: FileClient,
     path: String,
+    /// `ETag` of the file `writer` created. Cleanup deletes the file only while it carries it.
+    created_e_tag: String,
     offset: i64,
     buffer: BytesMut,
     state: AdlsWriterState,
@@ -980,7 +1014,7 @@ impl LakekeeperFileWrite for AdlsFileWrite {
                 // delete is best-effort; its failure is logged and
                 // reflected in `state` for `Drop`, but never masks
                 // `append_error`.
-                match delete_file(&self.client, &self.path).await {
+                match delete_file(&self.client, &self.path, &self.created_e_tag).await {
                     Ok(()) => self.state = AdlsWriterState::Aborted,
                     Err(delete_error) => {
                         self.state = AdlsWriterState::AbortFailed;
@@ -1020,6 +1054,7 @@ impl LakekeeperFileWrite for AdlsFileWrite {
                     delete_partial_file_logged_infallible(
                         &self.client,
                         &self.path,
+                        &self.created_e_tag,
                         "buffer-size conversion failed during close",
                     )
                     .await;
@@ -1030,6 +1065,7 @@ impl LakekeeperFileWrite for AdlsFileWrite {
                 delete_partial_file_logged_infallible(
                     &self.client,
                     &self.path,
+                    &self.created_e_tag,
                     "tail append failed during close",
                 )
                 .await;
@@ -1041,6 +1077,7 @@ impl LakekeeperFileWrite for AdlsFileWrite {
             delete_partial_file_logged_infallible(
                 &self.client,
                 &self.path,
+                &self.created_e_tag,
                 "flush_close failed during close",
             )
             .await;
@@ -1076,12 +1113,14 @@ impl Drop for AdlsFileWrite {
         // logged so a partial file left behind is observable.
         let client = self.client.clone();
         let path = self.path.clone();
+        let created_e_tag = self.created_e_tag.clone();
         handle.spawn(async move {
             if tokio::time::timeout(
                 DROP_CANCEL_DURATION,
                 delete_partial_file_logged_infallible(
                     &client,
                     &path,
+                    &created_e_tag,
                     "writer dropped without closing",
                 ),
             )
@@ -1108,19 +1147,18 @@ mod tests {
         delete_limit::{DeleteEndpoint, DeleteLimit},
     };
 
-    /// Storage of account `account` whose endpoint answers every request with `200 OK` and
-    /// counts the requests. Returns the endpoint's URL as well.
-    async fn counted_storage(account: &str) -> (AdlsStorage, String, Arc<AtomicUsize>) {
+    /// A file of the account the test endpoints serve.
+    const FILE: &str = "abfss://filesystem@account.dfs.core.windows.net/p/file.bin";
+
+    const PUT: axum::http::Method = axum::http::Method::PUT;
+    const PATCH: axum::http::Method = axum::http::Method::PATCH;
+    const DELETE: axum::http::Method = axum::http::Method::DELETE;
+
+    /// Storage of account `account` whose endpoint `app` serves. Returns the endpoint's URL
+    /// as well.
+    async fn storage_serving(account: &str, app: axum::Router) -> (AdlsStorage, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(AtomicUsize::new(0));
-        let app = axum::Router::new().fallback({
-            let requests = requests.clone();
-            move || {
-                requests.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(axum::http::StatusCode::OK)
-            }
-        });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let storage = AzureSettings::builder()
             .cloud_location(CloudLocation::Custom {
@@ -1133,13 +1171,29 @@ mod tests {
             }))
             .await
             .unwrap();
+        (storage, endpoint)
+    }
+
+    /// Storage of account `account` whose endpoint answers every request with `200 OK` and
+    /// counts the requests. Returns the endpoint's URL as well.
+    async fn counted_storage(account: &str) -> (AdlsStorage, String, Arc<AtomicUsize>) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().fallback({
+            let requests = requests.clone();
+            move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(axum::http::StatusCode::OK)
+            }
+        });
+        let (storage, endpoint) = storage_serving(account, app).await;
         (storage, format!("{endpoint}/"), requests)
     }
 
+    /// The method and `If-Match` header of each request an endpoint received.
+    type Requests = Arc<std::sync::Mutex<Vec<(axum::http::Method, Option<String>)>>>;
+
     /// Storage whose endpoint answers every listing with one file named `name`.
     async fn storage_listing(name: &str) -> AdlsStorage {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let body = serde_json::json!({"paths": [{
             "contentLength": "1",
             "etag": "0x1",
@@ -1154,18 +1208,7 @@ mod tests {
         let app = axum::Router::new().fallback(move || {
             std::future::ready(([("content-type", "application/json")], body.clone()))
         });
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        AzureSettings::builder()
-            .cloud_location(CloudLocation::Custom {
-                account: "account".to_string(),
-                uri: endpoint,
-            })
-            .build()
-            .get_storage_client(&AzureAuth::SharedAccessKey(AzureSharedAccessKeyAuth {
-                key: "dGVzdC1zaGFyZWQta2V5".to_string(),
-            }))
-            .await
-            .unwrap()
+        storage_serving("account", app).await.0
     }
 
     #[tokio::test]
@@ -1232,5 +1275,108 @@ mod tests {
             .expect("the delete waited for the limit of another workspace")
             .unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// `ETag` of the file the endpoint of [`writable_storage`] creates.
+    const CREATED_E_TAG: &str = "\"0x1\"";
+
+    /// Storage whose endpoint answers a create (`PUT`) with `ETag` [`CREATED_E_TAG`], every
+    /// `PATCH` (append or flush) with `append`, and every other request with `delete`. The
+    /// endpoint records every request.
+    async fn writable_storage(
+        append: axum::http::StatusCode,
+        delete: axum::http::StatusCode,
+    ) -> (AdlsStorage, Requests) {
+        use axum::response::IntoResponse as _;
+
+        let requests = Requests::default();
+        let app = axum::Router::new().fallback({
+            let requests = requests.clone();
+            move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                let if_match = headers
+                    .get("if-match")
+                    .map(|value| value.to_str().unwrap().to_string());
+                requests.lock().unwrap().push((method.clone(), if_match));
+                let response = if method == PUT {
+                    (
+                        axum::http::StatusCode::CREATED,
+                        [
+                            ("etag", CREATED_E_TAG),
+                            ("last-modified", "Thu, 05 Nov 2026 10:00:00 GMT"),
+                        ],
+                    )
+                        .into_response()
+                } else if method == PATCH {
+                    append.into_response()
+                } else {
+                    delete.into_response()
+                };
+                std::future::ready(response)
+            }
+        });
+        (storage_serving("account", app).await.0, requests)
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_deletes_only_the_file_it_created() {
+        let (storage, requests) = writable_storage(
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::http::StatusCode::OK,
+        )
+        .await;
+
+        storage
+            .write(FILE, Bytes::from_static(b"data"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                (PUT, None),
+                (PATCH, None),
+                (DELETE, Some(CREATED_E_TAG.to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_writer_deletes_only_the_file_it_created() {
+        let (storage, requests) =
+            writable_storage(axum::http::StatusCode::ACCEPTED, axum::http::StatusCode::OK).await;
+
+        drop(storage.writer(FILE).await.unwrap());
+
+        // The delete runs in a task `Drop` spawns.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while requests.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the dropped writer sent no delete");
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![(PUT, None), (DELETE, Some(CREATED_E_TAG.to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_delete_of_a_replaced_file_reports_no_error() {
+        let (storage, requests) = writable_storage(
+            axum::http::StatusCode::ACCEPTED,
+            axum::http::StatusCode::PRECONDITION_FAILED,
+        )
+        .await;
+        let client = storage
+            .get_file_client(&AdlsLocation::try_from_str(FILE, true).unwrap())
+            .unwrap();
+
+        delete_file(&client, FILE, CREATED_E_TAG).await.unwrap();
+
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![(DELETE, Some(CREATED_E_TAG.to_string()))]
+        );
     }
 }
