@@ -232,15 +232,15 @@ Label values:
 |---------------------------------------|--------|
 | `kind`                                | `gating`, `role_granting` |
 | `decision`                            | `allow`, `deny` |
-| `source`                              | `cache`, `upstream`, `claims` (the token passed the check on its [claims](./admission.md#satisfied-by-claims)) |
+| `source`                              | `cache`, `upstream`, `claims` (the token's [claims](./admission.md#satisfied-by-claims) decided the check: an `allow`, or a `deny` from a check without a body) |
 | `outcome`                             | `allow` (`2xx`), `deny` (exactly `403`), `unavailable` (anything else, including timeouts) |
 | `reason` on `fail_closed_total`       | `upstream` |
 
-Buckets stop at 10s. Cached decisions and checks passed on claims make no call, so `_count` measures load on your endpoint, not the request rate.
+Buckets stop at 10s. Cached decisions and checks decided on claims make no call, so `_count` measures load on your endpoint, not the request rate.
 
 A check that fails closed records no decision. `upstream` counts per failed check, so one rejected request can increment it several times.
 
-A `role_granting` `deny` withholds a role but still admits the request, so no error series moves. These metrics name no principal. To find who lost a role, read the audit record `operation="admission_enforce_check"` (see [Logging](./logging.md#operational-audit-events)).
+A `role_granting` `deny` withholds a role but still admits the request, so no error series moves. These metrics name no principal. To find who lost a role, read the audit record `operation="admission_enforce_check"` (see [Logging](./logging.md#operational-audit-events)). A check without a body writes no such record when it withholds its role; it counts only here, as `decision="deny"` with `source="claims"`.
 
 Decisions are cached per `(subject, check)` and report as `cache_type="admission_enforce"` in the [cache metrics](#cache-metrics). `cache_ttl_secs` bounds how long an entitlement change takes to apply, in both directions. A revoked entitlement keeps working, and a new one keeps being refused, until the entry expires. The cache is per replica, with no invalidation and no flush. Size `cache_max_entries` for active subjects × checks.
 
