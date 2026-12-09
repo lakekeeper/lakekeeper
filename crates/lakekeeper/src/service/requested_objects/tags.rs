@@ -270,6 +270,44 @@ impl From<TagTargetNotRead> for ErrorModel {
     }
 }
 
+/// Whether a resolve reads the tags of its target for the route, whatever the authorizer
+/// decides on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetTags {
+    /// Read the target's own tags, those it inherits and a table's column tags: the labels
+    /// of `loadTable` and `loadView`, and the current tag a tag change compares against.
+    Read,
+    /// Read none for the route.
+    Skip,
+}
+
+/// The reads `target_tags` asks for: with [`TargetTags::Read`], the tags of `chain`, the
+/// target and what it inherits tags from, and the column tags of a table in it.
+pub(in crate::service) fn target_tag_reads(
+    target_tags: TargetTags,
+    chain: &[TagTarget],
+) -> Vec<TagsToRead> {
+    if target_tags == TargetTags::Skip {
+        return Vec::new();
+    }
+    let columns = chain.iter().filter_map(|target| match *target {
+        TagTarget::Tabular {
+            warehouse_id,
+            tabular_id: tabular_id @ TabularId::Table(_),
+        } => Some(TagsToRead::AllColumnsOf {
+            warehouse_id,
+            tabular_id,
+        }),
+        _ => None,
+    });
+    chain
+        .iter()
+        .copied()
+        .map(TagsToRead::Target)
+        .chain(columns)
+        .collect()
+}
+
 /// The objects whose tags a decision on `namespace` needs: the warehouse, the namespace and
 /// each of its parents up to the root, as `parents` holds them. A parent that `parents`
 /// does not hold is named, and ends the walk.

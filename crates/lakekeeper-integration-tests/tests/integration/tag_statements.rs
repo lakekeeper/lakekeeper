@@ -824,3 +824,101 @@ async fn a_load_chain_reads_the_tags_of_its_target_only_when_asked(pool: PgPool)
     assert_eq!(statements, 0);
     assert!(!scope.tags().contains_tags_of(table_target));
 }
+
+/// A tag change reads the tags of its target in the statement that reads the tags of its
+/// decision, also for a column and also when the authorizer decides on no tags. Changing a
+/// value succeeds only because the write compares against the tag that statement read.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_tag_change_reads_the_tags_of_its_target_in_one_statement(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let warehouse_id = fixture.warehouse_id;
+    let ctx = || fixture.ctx.clone();
+    let metadata = || fixture.project_metadata();
+    Server::create_tag_definition(
+        CreateTagDefinitionRequest::builder()
+            .name("owner".to_string())
+            .scope(vec![TagScope::Table, TagScope::Column])
+            .value_kind(TagValueKind::FreeText)
+            .build(),
+        ctx(),
+        metadata(),
+    )
+    .await
+    .unwrap();
+    let table_id = PostgresBackend::get_table_info(
+        warehouse_id,
+        TableIdent::new(ns(&["ns"]), "t".to_string()),
+        TabularListFlags::active(),
+        fixture.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .tabular_id;
+    let owner = |value: &str| SetTagRequest {
+        value: Some(value.to_string()),
+    };
+    let set_table_tag = |value| {
+        count_tag_statements(Server::set_table_tag(
+            warehouse_id,
+            table_id,
+            "owner".to_string(),
+            owner(value),
+            ctx(),
+            metadata(),
+        ))
+    };
+    let set_column_tag = |value| {
+        count_tag_statements(Server::set_table_column_tag(
+            warehouse_id,
+            table_id,
+            "id".to_string(),
+            "owner".to_string(),
+            owner(value),
+            ctx(),
+            metadata(),
+        ))
+    };
+
+    for value in ["a", "b"] {
+        let (set, statements) = set_table_tag(value).await;
+        set.unwrap();
+        assert_eq!(
+            statements, 1,
+            "set table tag {value}, no tags for decisions"
+        );
+    }
+
+    fixture.authz.deny_when_tag("deny");
+    for value in ["c", "d"] {
+        let (set, statements) = set_table_tag(value).await;
+        set.unwrap();
+        assert_eq!(statements, 1, "set table tag {value}");
+    }
+    for value in ["a", "b"] {
+        let (set, statements) = set_column_tag(value).await;
+        set.unwrap();
+        assert_eq!(statements, 1, "set column tag {value}");
+    }
+    let (removed, statements) = count_tag_statements(Server::delete_table_column_tag(
+        warehouse_id,
+        table_id,
+        "id".to_string(),
+        "owner".to_string(),
+        ctx(),
+        metadata(),
+    ))
+    .await;
+    removed.unwrap();
+    assert_eq!(statements, 1, "remove column tag");
+    let (removed, statements) = count_tag_statements(Server::delete_table_tag(
+        warehouse_id,
+        table_id,
+        "owner".to_string(),
+        ctx(),
+        metadata(),
+    ))
+    .await;
+    removed.unwrap();
+    assert_eq!(statements, 1, "remove table tag");
+}

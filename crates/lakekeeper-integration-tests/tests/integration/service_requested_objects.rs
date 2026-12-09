@@ -208,6 +208,7 @@ async fn resolve_namespace_reads_its_warehouse_through_the_cache(pool: PgPool) {
         &warehouse.project_id,
         warehouse_id,
         namespace_id,
+        TargetTags::Skip,
     )
     .await
     .unwrap();
