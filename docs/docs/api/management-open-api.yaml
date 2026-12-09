@@ -9758,7 +9758,7 @@ components:
         allowed-actions:
           type: array
           items:
-            $ref: '#/components/schemas/LakekeeperGenericTableAction'
+            $ref: '#/components/schemas/LakekeeperGenericTableActionKind'
     GetLakekeeperNamespaceActionsResponse:
       type: object
       required:
@@ -10588,6 +10588,154 @@ components:
           type: string
           enum:
             - include_in_list
+    LakekeeperGenericTableActionKind:
+      oneOf:
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindDrop'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindReadData'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindWriteData'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindGetMetadata'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindRename'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindMove'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindIncludeInList'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindUndrop'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindGetTasks'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindControlTasks'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindSetProtection'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindManageTags'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindReadGrants'
+      discriminator:
+        propertyName: action
+        mapping:
+          control_tasks: '#/components/schemas/LakekeeperGenericTableActionKindControlTasks'
+          drop: '#/components/schemas/LakekeeperGenericTableActionKindDrop'
+          get_metadata: '#/components/schemas/LakekeeperGenericTableActionKindGetMetadata'
+          get_tasks: '#/components/schemas/LakekeeperGenericTableActionKindGetTasks'
+          include_in_list: '#/components/schemas/LakekeeperGenericTableActionKindIncludeInList'
+          manage_tags: '#/components/schemas/LakekeeperGenericTableActionKindManageTags'
+          move: '#/components/schemas/LakekeeperGenericTableActionKindMove'
+          read_data: '#/components/schemas/LakekeeperGenericTableActionKindReadData'
+          read_grants: '#/components/schemas/LakekeeperGenericTableActionKindReadGrants'
+          rename: '#/components/schemas/LakekeeperGenericTableActionKindRename'
+          set_protection: '#/components/schemas/LakekeeperGenericTableActionKindSetProtection'
+          undrop: '#/components/schemas/LakekeeperGenericTableActionKindUndrop'
+          write_data: '#/components/schemas/LakekeeperGenericTableActionKindWriteData'
+    LakekeeperGenericTableActionKindControlTasks:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - control_tasks
+    LakekeeperGenericTableActionKindDrop:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - drop
+    LakekeeperGenericTableActionKindGetMetadata:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - get_metadata
+    LakekeeperGenericTableActionKindGetTasks:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - get_tasks
+    LakekeeperGenericTableActionKindIncludeInList:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - include_in_list
+    LakekeeperGenericTableActionKindManageTags:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - manage_tags
+    LakekeeperGenericTableActionKindMove:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - move
+    LakekeeperGenericTableActionKindReadData:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - read_data
+    LakekeeperGenericTableActionKindReadGrants:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - read_grants
+    LakekeeperGenericTableActionKindRename:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - rename
+    LakekeeperGenericTableActionKindSetProtection:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - set_protection
+    LakekeeperGenericTableActionKindUndrop:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - undrop
+    LakekeeperGenericTableActionKindWriteData:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - write_data
     LakekeeperGenericTableActionManageTags:
       type: object
       description: Attach/detach governance tags on this generic table.

@@ -2309,7 +2309,7 @@ impl EventAction for CatalogTagAction {
 // those responses serialize — `{"action":"drop"}` and nothing more.
 //
 // Only resources whose actions carry context need a companion; `CatalogUserAction`
-// and `CatalogGenericTableAction` are already fieldless and are used directly.
+// and `CatalogTagAction` are fieldless and are used directly.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -2617,6 +2617,45 @@ impl From<&CatalogViewAction> for CatalogViewActionKind {
             CatalogViewAction::ManageTags => Self::ManageTags,
             CatalogViewAction::ReadGrants => Self::ReadGrants,
             CatalogViewAction::ChangeSecurityMode => Self::ChangeSecurityMode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "open-api", schema(as=LakekeeperGenericTableActionKind))]
+#[serde(rename_all = "snake_case", tag = "action")]
+pub enum CatalogGenericTableActionKind {
+    Drop,
+    ReadData,
+    WriteData,
+    GetMetadata,
+    Rename,
+    Move,
+    IncludeInList,
+    Undrop,
+    GetTasks,
+    ControlTasks,
+    SetProtection,
+    ManageTags,
+    ReadGrants,
+}
+impl From<&CatalogGenericTableAction> for CatalogGenericTableActionKind {
+    fn from(action: &CatalogGenericTableAction) -> Self {
+        match action {
+            CatalogGenericTableAction::Drop { .. } => Self::Drop,
+            CatalogGenericTableAction::ReadData => Self::ReadData,
+            CatalogGenericTableAction::WriteData => Self::WriteData,
+            CatalogGenericTableAction::GetMetadata => Self::GetMetadata,
+            CatalogGenericTableAction::Rename => Self::Rename,
+            CatalogGenericTableAction::Move { .. } => Self::Move,
+            CatalogGenericTableAction::IncludeInList => Self::IncludeInList,
+            CatalogGenericTableAction::Undrop => Self::Undrop,
+            CatalogGenericTableAction::GetTasks => Self::GetTasks,
+            CatalogGenericTableAction::ControlTasks => Self::ControlTasks,
+            CatalogGenericTableAction::SetProtection => Self::SetProtection,
+            CatalogGenericTableAction::ManageTags => Self::ManageTags,
+            CatalogGenericTableAction::ReadGrants => Self::ReadGrants,
         }
     }
 }

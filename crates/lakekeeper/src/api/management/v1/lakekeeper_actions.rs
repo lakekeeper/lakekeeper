@@ -16,13 +16,14 @@ use crate::{
         authz::{
             AuthZCannotSeeRole, AuthZCannotSeeTag, AuthZError, AuthZProjectActionForbidden,
             AuthZProjectOps, AuthZRoleOps, AuthZServerOps, AuthZTagOps, AuthZUserActionForbidden,
-            AuthZUserOps, Authorizer, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogNamespaceActionKind, CatalogProjectAction, CatalogProjectActionKind,
-            CatalogRoleAction, CatalogRoleActionKind, CatalogServerAction, CatalogServerActionKind,
-            CatalogTableAction, CatalogTableActionKind, CatalogTagAction, CatalogUserAction,
-            CatalogViewAction, CatalogViewActionKind, CatalogWarehouseAction,
-            CatalogWarehouseActionKind, RequireProjectActionError, RequireRoleActionError,
-            RequireTagActionError, RoleAssignee, UserOrRole, UserOrRoleId, allowed_actions,
+            AuthZUserOps, Authorizer, CatalogGenericTableAction, CatalogGenericTableActionKind,
+            CatalogNamespaceAction, CatalogNamespaceActionKind, CatalogProjectAction,
+            CatalogProjectActionKind, CatalogRoleAction, CatalogRoleActionKind,
+            CatalogServerAction, CatalogServerActionKind, CatalogTableAction,
+            CatalogTableActionKind, CatalogTagAction, CatalogUserAction, CatalogViewAction,
+            CatalogViewActionKind, CatalogWarehouseAction, CatalogWarehouseActionKind,
+            RequireProjectActionError, RequireRoleActionError, RequireTagActionError, RoleAssignee,
+            UserOrRole, UserOrRoleId, allowed_actions,
         },
         events::{
             APIEventContext,
@@ -116,7 +117,7 @@ pub(super) fn set_for_user<P: UserProvidedEntity, R: ResolutionState, A: APIEven
 
 // Generate response structs for all action types. Permission-introspection
 // responses carry the fieldless `*Kind` form (no per-operation context); User and
-// GenericTable actions are already fieldless and used directly.
+// tag actions are fieldless and used directly.
 action_response!(GetLakekeeperRoleActionsResponse, CatalogRoleActionKind);
 action_response!(GetLakekeeperServerActionsResponse, CatalogServerActionKind);
 action_response!(
@@ -135,7 +136,7 @@ action_response!(GetLakekeeperTableActionsResponse, CatalogTableActionKind);
 action_response!(GetLakekeeperViewActionsResponse, CatalogViewActionKind);
 action_response!(
     GetLakekeeperGenericTableActionsResponse,
-    CatalogGenericTableAction
+    CatalogGenericTableActionKind
 );
 action_response!(GetLakekeeperUserActionsResponse, CatalogUserAction);
 action_response!(GetLakekeeperTagActionsResponse, CatalogTagAction);
@@ -769,7 +770,7 @@ pub(super) async fn get_allowed_generic_table_actions<
     query: GetAccessQuery,
     warehouse_id: WarehouseId,
     generic_table_id: GenericTableId,
-) -> Result<Vec<CatalogGenericTableAction>> {
+) -> Result<Vec<CatalogGenericTableActionKind>> {
     let for_user_api = query.try_parse()?.principal;
 
     let mut event_ctx = APIEventContext::for_generic_table(
@@ -791,7 +792,7 @@ pub(super) async fn get_allowed_generic_table_actions<
     .await;
     let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
-    Ok(allowed_actions)
+    Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
 async fn authorize_get_generic_table_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
