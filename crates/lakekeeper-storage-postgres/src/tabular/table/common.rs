@@ -732,6 +732,8 @@ pub(crate) async fn set_table_properties(
     Ok(())
 }
 
+/// Inserts `partition_statistics`. Statistics already present for their snapshot take the new
+/// content.
 pub(super) async fn insert_partition_statistics(
     warehouse_id: WarehouseId,
     table_id: TableId,
@@ -754,7 +756,10 @@ pub(super) async fn insert_partition_statistics(
 
     let _ = sqlx::query!(
         r#"INSERT INTO partition_statistics(table_id, warehouse_id, snapshot_id, statistics_path, file_size_in_bytes)
-           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[]) u"#,
+           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[]) u
+           ON CONFLICT (warehouse_id, table_id, snapshot_id) DO UPDATE SET
+               statistics_path = EXCLUDED.statistics_path,
+               file_size_in_bytes = EXCLUDED.file_size_in_bytes"#,
         &snapshot_ids,
         *table_id,
         *warehouse_id,
@@ -794,6 +799,7 @@ pub(super) async fn remove_partition_statistics(
     Ok(())
 }
 
+/// Inserts `statistics`. Statistics already present for their snapshot take the new content.
 pub(super) async fn insert_table_statistics(
     warehouse_id: WarehouseId,
     table_id: TableId,
@@ -825,7 +831,13 @@ pub(super) async fn insert_table_statistics(
 
     let _ = sqlx::query!(
         r#"INSERT INTO table_statistics(table_id, warehouse_id, snapshot_id, statistics_path, file_size_in_bytes, file_footer_size_in_bytes, key_metadata, blob_metadata)
-           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[], $6::BIGINT[], $7::TEXT[], $8::JSONB[]) u"#,
+           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[], $6::BIGINT[], $7::TEXT[], $8::JSONB[]) u
+           ON CONFLICT (warehouse_id, table_id, snapshot_id) DO UPDATE SET
+               statistics_path = EXCLUDED.statistics_path,
+               file_size_in_bytes = EXCLUDED.file_size_in_bytes,
+               file_footer_size_in_bytes = EXCLUDED.file_footer_size_in_bytes,
+               key_metadata = EXCLUDED.key_metadata,
+               blob_metadata = EXCLUDED.blob_metadata"#,
         &snapshot_ids,
         *table_id,
         *warehouse_id,
