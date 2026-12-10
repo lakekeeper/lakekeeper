@@ -1102,6 +1102,15 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse]
     };
+  // Registering a view from a view metadata file that is already in the
+  // warehouse's storage. Asked together with `CreateView` on the namespace.
+  // The file may lie anywhere in the warehouse's storage, so it is a right on
+  // the warehouse.
+  action RegisterView in ["WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse]
+    };
   action CreateNamespaceInWarehouse in ["WarehouseCreateActions"]
     appliesTo {
       principal: [User, Role],
@@ -1278,6 +1287,9 @@ namespace Lakekeeper {
         // Name of the view being created. Absent when listing allowed actions
         // or when not specified via the check API.
         view_name?: String,
+        // View ID from the metadata file of a register. Absent on a create, when
+        // listing allowed actions or when not specified via the check API.
+        view_id?: String,
         // Initial property values for the view being created.
         initial_view_properties: ResourceProperties,
       }

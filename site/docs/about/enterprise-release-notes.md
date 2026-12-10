@@ -4,6 +4,37 @@ description: "Release notes for Lakekeeper+, the commercial distribution, coveri
 
 # Lakekeeper+ Release Notes
 
+## v0.15.2 (2026-12-10)
+
+_Based on Lakekeeper OSS v0.15.2._
+
+**If your engines tag objects on S3 with remote signing (`s3.write.tags.*` or `s3.delete.tags.*`), set `allow-object-tagging` in the storage profile right after you upgrade.** See Upstream Lakekeeper changes.
+
+### Features
+
+- **Admission gate: token claims grant a check's role.** A user whose token satisfies the `satisfied_by_claims` rules of a check passes it without a call to the enforce endpoint and gets the check's role, so the members of an identity-provider group can get a role. A check without a `body` is decided by the token alone. See [Satisfied by claims](https://docs.lakekeeper.io/docs/0.15.x/admission/#satisfied-by-claims).
+- **Console v0.30.0:** the warehouse tree always shows a search field (press `/`), the table preview reads 100 rows by default, and maintenance says why it refused a schedule.
+
+### Bug Fixes
+
+- **The UI no longer grows in memory with request headers.** Without `LAKEKEEPER__UI__LAKEKEEPER_URL` or `LAKEKEEPER__BASE_URI`, the console calls Lakekeeper at the address it was loaded from.
+- **The console shows the results of orphan file removal**, which it showed as 0.
+- **A request that a gating check rejects gets `403`**, also when another check gets no answer from the enforce endpoint.
+- **Security:** `zstd`, `serde_json`, `kube`, `libz-sys`, `url` and `parquet` updated (RUSTSEC-2026-0391, -0398, -0403, -0544, -0592, -0595, -0600, -0649, -0650, -0659).
+
+### Upgrade Notes
+
+- **Users who pass a gating check on their token's claims now also get its role.** If a policy grants this role access, check that these users should have it.
+
+### Upstream Lakekeeper changes (bump to v0.15.2)
+
+All changes are in the [Lakekeeper release notes](https://docs.lakekeeper.io/about/release-notes/). The ones to check before you upgrade:
+
+- **S3 remote signing:** set `allow-object-tagging` in the storage profile, or Iceberg writes with `s3.write.tags.*` and deletes with `s3.delete.tags.*` fail. The same setting lets engines tag objects with vended credentials. Requests that copy an object are refused; no Iceberg table operation copies one ([lakekeeper#2390](https://github.com/lakekeeper/lakekeeper/pull/2390)).
+- **Postgres:** a root certificate set with `LAKEKEEPER__PG_SSL_ROOT_CERT` is the only one trusted. With `verify-ca` or `verify-full`, add every CA that signs your database's certificate to that file before you upgrade. See [Persistence Store](https://docs.lakekeeper.io/docs/0.15.x/configuration/#persistence-store) ([lakekeeper#2352](https://github.com/lakekeeper/lakekeeper/pull/2352)).
+
+Also worth knowing: S3 remote signing works for table locations with a space, `^` or non-ASCII letters ([lakekeeper#2348](https://github.com/lakekeeper/lakekeeper/pull/2348)), and a failed write aborts its unfinished S3 multipart upload ([lakekeeper#2369](https://github.com/lakekeeper/lakekeeper/pull/2369)).
+
 ## v0.15.1 (2026-11-15)
 
 _Based on Lakekeeper OSS v0.15.1._
