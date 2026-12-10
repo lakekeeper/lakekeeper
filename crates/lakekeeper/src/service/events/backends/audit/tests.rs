@@ -20,18 +20,21 @@ use crate::{
         security_mode::{RefusedIdentity, SecurityModeChangeForbidden, SecurityModeSwitch},
     },
     service::{
+        ConnectionId,
         admission::{
             AdmissionContext, AdmissionGate, AdmissionGates, AdmissionRejection, AdmissionTrigger,
             GateDecision,
         },
         authn::{Actor, UserId},
         authz::{
-            ActionDescriptor, AuthZWarehouseActionForbidden, CatalogNamespaceAction,
-            CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, DeterminingFactor, EventAction as _, GrantResource,
-            PolicyEffect, ResourceType, RoleSourceSystem, RootLevelGrants, SubtreeGrantPrincipal,
-            SubtreeGrantPrivileges, SubtreeGrantScope, SubtreeResourceTypes, UserOrRoleId,
+            ActionDescriptor, AuthZWarehouseActionForbidden, CatalogConnectionAction,
+            CatalogNamespaceAction, CatalogProjectAction, CatalogServerAction, CatalogTableAction,
+            CatalogViewAction, CatalogWarehouseAction, DeterminingFactor, EventAction as _,
+            GrantResource, PolicyEffect, ResourceType, RoleSourceSystem, RootLevelGrants,
+            SubtreeGrantPrincipal, SubtreeGrantPrivileges, SubtreeGrantScope, SubtreeResourceTypes,
+            UserOrRoleId,
         },
+        connections::{ConnectionEndpoint, PostgresEndpoint, PostgresHost, PostgresTlsMode},
         events::{
             Authorization, EventDispatcher,
             context::{
@@ -582,6 +585,8 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_view_security_mode_change",
     "authz_succeeded_rich_action_context",
     "authz_succeeded_create_role_source_system",
+    "authz_succeeded_create_connection",
+    "authz_succeeded_update_connection_endpoint",
     "authz_succeeded_revoke_subtree_grants",
     "authz_succeeded_project_subtree_grants",
     "authz_succeeded_apply_grants",
@@ -1075,6 +1080,69 @@ fn fixture_authz_succeeded_create_role_source_system() {
 
     assert_matches_fixture(
         "authz_succeeded_create_role_source_system",
+        &contract_fields(record),
+    );
+}
+
+fn fixture_connection_endpoint() -> ConnectionEndpoint {
+    ConnectionEndpoint::Postgres(PostgresEndpoint {
+        host: PostgresHost::try_from("db.example.com".to_string()).expect("valid host"),
+        port: 5432,
+        database: "sales".to_string(),
+        tls_mode: PostgresTlsMode::VerifyFull,
+        root_certificate: None,
+    })
+}
+
+/// `POST /management/v1/connection`: `create_connection` on the project, with the name and the
+/// endpoint the client asked for. Built from the real action.
+#[test]
+fn fixture_authz_succeeded_create_connection() {
+    let action = CatalogProjectAction::CreateConnection {
+        name: Some("sales".to_string()),
+        endpoint: Some(fixture_connection_endpoint()),
+    };
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            EventEntities::one(EntityDescriptor::new(EntityType::Project).field(
+                FIELD_NAME_PROJECT_ID,
+                &"00000000-0000-0000-0000-000000000000",
+            )),
+            vec![action.action_descriptor()],
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_create_connection",
+        &contract_fields(record),
+    );
+}
+
+/// `POST /management/v1/connection/{connection_id}/endpoint`: `update_endpoint` on the
+/// connection entity, with the endpoint the client asked for. Built from the real action.
+#[test]
+fn fixture_authz_succeeded_update_connection_endpoint() {
+    let action = CatalogConnectionAction::UpdateEndpoint {
+        endpoint: fixture_connection_endpoint(),
+    };
+    let connection_id = ConnectionId::from(
+        "019684ff-0000-7000-8000-000000000009"
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            connection_id.event_entities(),
+            vec![action.action_descriptor()],
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_update_connection_endpoint",
         &contract_fields(record),
     );
 }

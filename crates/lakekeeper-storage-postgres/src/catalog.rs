@@ -1696,6 +1696,21 @@ impl CatalogStore for super::PostgresBackend {
         super::connections::get_connection(connection_id, &state.write_pool()).await
     }
 
+    async fn list_connections_impl(
+        project_id: &ProjectId,
+        state: Self::State,
+    ) -> std::result::Result<Vec<connections::Connection>, CatalogBackendError> {
+        super::connections::list_connections(project_id, &state.read_pool()).await
+    }
+
+    async fn update_connection_impl<'a>(
+        connection_id: ConnectionId,
+        update: connections::ConnectionUpdate,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<connections::Connection, connections::UpdateConnectionError> {
+        super::connections::update_connection(connection_id, update, transaction).await
+    }
+
     async fn load_connection_postgres_objects_impl<'a>(
         connection_id: ConnectionId,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,

@@ -8,11 +8,15 @@ CREATE TABLE connection (
     profile       jsonb NOT NULL,
     -- Login for the database, in the secret store.
     secret_id     uuid NOT NULL,
-    -- Raised by every sync that stores a change. A sync stores nothing if another sync raised it after this sync began.
+    -- Raised by every change to the connection. A sync stores nothing if it changed after the sync began.
     version       bigint NOT NULL DEFAULT 0,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    updated_at    timestamptz,
     CONSTRAINT connection_project_id_fkey FOREIGN KEY (project_id) REFERENCES project (project_id),
     CONSTRAINT connection_name_unique UNIQUE (project_id, name)
 );
+
+SELECT trigger_updated_at_and_version_if_distinct('connection');
 
 -- ---- Objects that discovery found, the same for every relational engine ----
 -- What only one engine has, such as Postgres oids, is in that engine's tables under the same id.

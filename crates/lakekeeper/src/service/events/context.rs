@@ -20,15 +20,16 @@ use crate::{
     },
     audit::{Wire, audit_part},
     service::{
-        ArcProjectId, ArcResolvedWarehouse, ArcRoleIdent, GenericTableIdentOrId, GenericTableInfo,
-        NamespaceId, NamespaceIdentOrId, NamespaceWithParent, RoleId, ServerId, TableIdentOrId,
-        TableInfo, TabularId, TagDefinitionId, UserId, ViewIdentOrId, ViewInfo,
+        ArcProjectId, ArcResolvedWarehouse, ArcRoleIdent, ConnectionId, GenericTableIdentOrId,
+        GenericTableInfo, NamespaceId, NamespaceIdentOrId, NamespaceWithParent, RoleId, ServerId,
+        TableIdentOrId, TableInfo, TabularId, TagDefinitionId, UserId, ViewIdentOrId, ViewInfo,
         authn::ArcUserId,
         authz::{
             ActionDescriptor, CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
             EventAction, PrincipalScope, PrivilegeScope, ResourceType, RootLevelGrants,
             UserOrRoleId,
         },
+        connections::{ConnectionType, PostgresTlsMode},
         events::{
             Authorization, AuthorizationError, AuthorizationFailedEvent,
             AuthorizationFailureReason, AuthorizationFailureSource, AuthorizationSucceededEvent,
@@ -84,6 +85,8 @@ pub enum EntityField {
     GenericTableId,
     /// The tag definition's id.
     TagDefinitionId,
+    /// The connection's id.
+    ConnectionId,
 }
 
 // Constant aliases of the variants, used by call sites throughout the crate.
@@ -105,6 +108,7 @@ pub const FIELD_NAME_USER_ID: EntityField = EntityField::UserId;
 pub const FIELD_NAME_GENERIC_TABLE: EntityField = EntityField::GenericTable;
 pub const FIELD_NAME_GENERIC_TABLE_ID: EntityField = EntityField::GenericTableId;
 pub const FIELD_NAME_TAG_DEFINITION_ID: EntityField = EntityField::TagDefinitionId;
+pub const FIELD_NAME_CONNECTION_ID: EntityField = EntityField::ConnectionId;
 
 /// One handler-supplied `context` entry: what the handler recorded, and the emitter whose
 /// key vocabulary the key came from.
@@ -176,6 +180,7 @@ pub enum EntityType {
     User,
     GenericTable,
     Tag,
+    Connection,
 }
 
 // Constant aliases of the variants, used by call sites throughout the crate.
@@ -190,6 +195,7 @@ pub const ENTITY_TYPE_ROLE: EntityType = EntityType::Role;
 pub const ENTITY_TYPE_USER: EntityType = EntityType::User;
 pub const ENTITY_TYPE_GENERIC_TABLE: EntityType = EntityType::GenericTable;
 pub const ENTITY_TYPE_TAG: EntityType = EntityType::Tag;
+pub const ENTITY_TYPE_CONNECTION: EntityType = EntityType::Connection;
 
 /// A field that can appear in an `action` object's context in an audit record.
 ///
@@ -202,8 +208,12 @@ pub enum ActionContextKey {
     AllowPartial(bool),
     /// The storage location the client requested.
     BaseLocation(String),
+    /// The type of the connection the client requested, such as `postgres`.
+    ConnectionType(Wire<ConnectionType>),
     /// RFC 3339 time: only grants created before it are in range. Absent when the request does not narrow on it.
     CreatedBefore(String),
+    /// The database name the client requested for a connection.
+    Database(String),
     /// The number of entries the request asked to revoke, before deduplication.
     Deletes(i64),
     /// Where the entity is being moved to: for a namespace, its full new path; for a table,
@@ -219,10 +229,14 @@ pub enum ActionContextKey {
     Format(String),
     /// The generic-table id the client requested.
     GenericTableId(String),
+    /// The database host the client requested for a connection.
+    Host(String),
     /// The name the client asked to create.
     Name(String),
     /// The privileges named when `privilege_scope` is `only`; `[]` when it is `every`.
     NarrowedPrivileges(Vec<String>),
+    /// The database port the client requested for a connection.
+    Port(i64),
     /// The one principal whose grants are in range, as `{"user": …}` or `{"role": …}`, present when `principal_scope` is `one`. A user also carries `email` when audit records carry emails and it is known.
     Principal(SubjectRecord<'static>),
     /// `every` when the request reaches the grants of every principal, `one` when it names one in `principal`.
@@ -258,6 +272,8 @@ pub enum ActionContextKey {
     TableId(String),
     /// The branch or tag references the commit targets.
     TargetRefs(Vec<String>),
+    /// How the client asked a connection to secure its link to the database.
+    TlsMode(Wire<PostgresTlsMode>),
     /// The kinds of update the commit contains.
     UpdateKinds(Vec<Wire<TableUpdateKind>>),
     /// The properties being set, verbatim. The keys are the client's data.
@@ -718,6 +734,11 @@ impl_user_provided_entity!(
     ENTITY_TYPE_TAG,
     FIELD_NAME_TAG_DEFINITION_ID
 );
+impl_user_provided_entity!(
+    ConnectionId,
+    ENTITY_TYPE_CONNECTION,
+    FIELD_NAME_CONNECTION_ID
+);
 
 // ── Action types ────────────────────────────────────────────────────────────
 
@@ -1089,6 +1110,18 @@ impl<A: APIEventActions> APIEventContext<TagDefinitionId, Unresolved, A> {
         action: A,
     ) -> Self {
         Self::new(request_metadata, dispatcher, tag_definition_id, action)
+    }
+}
+
+impl<A: APIEventActions> APIEventContext<ConnectionId, Unresolved, A> {
+    #[must_use]
+    pub fn for_connection(
+        request_metadata: ArcRequestMetadata,
+        dispatcher: EventDispatcher,
+        connection_id: ConnectionId,
+        action: A,
+    ) -> Self {
+        Self::new(request_metadata, dispatcher, connection_id, action)
     }
 }
 

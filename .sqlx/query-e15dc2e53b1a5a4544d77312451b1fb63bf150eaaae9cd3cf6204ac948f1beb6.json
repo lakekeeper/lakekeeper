@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT connection_id, project_id, name,\n            profile AS \"profile: Json<connections::ConnectionProfile>\", secret_id, version\n        FROM connection\n        WHERE connection_id = $1\n        ",
+  "query": "\n        SELECT connection_id, project_id, name,\n            profile AS \"profile: Json<connections::ConnectionProfile>\", secret_id, version,\n            created_at, updated_at\n        FROM connection\n        WHERE connection_id = $1\n        FOR NO KEY UPDATE\n        ",
   "describe": {
     "columns": [
       {
@@ -68,6 +68,28 @@
             "name": "version"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "connection",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "connection",
+            "name": "updated_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -81,8 +103,10 @@
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true
     ]
   },
-  "hash": "694dfbc9b7dea8f394358dc86ee91101866e1e922182519dcf3464cf9e53207c"
+  "hash": "e15dc2e53b1a5a4544d77312451b1fb63bf150eaaae9cd3cf6204ac948f1beb6"
 }

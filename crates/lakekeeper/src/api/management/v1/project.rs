@@ -24,6 +24,7 @@ use crate::{
                 require_configurable_queue,
                 set_task_queue_config as set_task_queue_config_in_store,
             },
+            validate_name,
         },
     },
     request_metadata::RequestMetadata,
@@ -151,7 +152,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         }
         .await;
         let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
-        validate_project_name(&project_name)?;
+        validate_name("Project", &project_name)?;
         let mut t = C::Transaction::begin_write(context.v1_state.catalog).await?;
         let project_id = Arc::new(project_id.unwrap_or(ProjectId::from(uuid::Uuid::now_v7())));
         C::create_project(&project_id, project_name.clone(), t.transaction()).await?;
@@ -210,7 +211,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
-        validate_project_name(&request.new_name)?;
+        validate_name("Project", &request.new_name)?;
         let mut transaction = C::Transaction::begin_write(context.v1_state.catalog).await?;
         C::rename_project(&project_id, &request.new_name, transaction.transaction()).await?;
         transaction.commit().await?;
@@ -675,27 +676,6 @@ fn require_project_deletion_allowed(
 ) -> Result<(), DefaultProjectDeletionDisabled> {
     if single_project && default_project_id == Some(project_id) {
         return Err(DefaultProjectDeletionDisabled::new());
-    }
-    Ok(())
-}
-
-fn validate_project_name(project_name: &str) -> Result<()> {
-    if project_name.is_empty() {
-        return Err(ErrorModel::bad_request(
-            "Project name cannot be empty",
-            "EmptyProjectName",
-            None,
-        )
-        .into());
-    }
-
-    if project_name.len() > 128 {
-        return Err(ErrorModel::bad_request(
-            "Project name must be shorter than 128 chars",
-            "ProjectNameTooLong",
-            None,
-        )
-        .into());
     }
     Ok(())
 }

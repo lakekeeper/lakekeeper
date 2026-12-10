@@ -1,0 +1,27 @@
+module lakekeeper-connection
+
+# A project's link to an external database. Project grants show and administer a connection,
+# but never give access to the data in its database.
+type lakekeeper_connection
+  relations
+    # ------------------ Relation Hierarchies ------------------
+    define project: [project]
+
+    # ------------------ Special roles ------------------
+    define ownership: [user, role#assignee]
+
+    # ------------------ Privileges ------------------
+    define describe_effective: ownership or describe_effective from project
+    # Administers the connection, except its endpoint. Gives no access to the data in its database.
+    define operate_effective: ownership or modify_effective from project or data_admin from project
+    define manage_grants: ownership or security_admin from project
+
+    # ------------------ Actions ------------------
+    define can_get_metadata: describe_effective or operate_effective
+    define can_include_in_list: can_get_metadata
+    define can_rename: operate_effective
+    define can_update_settings: operate_effective
+    define can_update_connection_login: operate_effective
+    # A new endpoint can switch the connection to another database. Its schemas, relations and
+    # columns then take over the IDs of the old ones with the same names.
+    define can_update_endpoint: manage_grants

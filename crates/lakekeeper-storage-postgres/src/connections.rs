@@ -1,5 +1,6 @@
 //! Storage of connections and of the objects discovery found in them (tables `connection*`).
 
+use chrono::{DateTime, Utc};
 use lakekeeper::{
     ProjectId, SecretId,
     service::{
@@ -20,6 +21,8 @@ struct ConnectionRow {
     profile: Json<connections::ConnectionProfile>,
     secret_id: Uuid,
     version: i64,
+    created_at: DateTime<Utc>,
+    updated_at: Option<DateTime<Utc>>,
 }
 
 impl From<ConnectionRow> for connections::Connection {
@@ -31,6 +34,8 @@ impl From<ConnectionRow> for connections::Connection {
             profile: row.profile.0,
             secret_id: SecretId::from(row.secret_id),
             version: row.version,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
         }
     }
 }
@@ -51,7 +56,8 @@ pub(crate) async fn create_connection(
         INSERT INTO connection (project_id, name, profile, secret_id)
         VALUES ($1, $2, $3, $4)
         RETURNING connection_id, project_id, name,
-            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
+            created_at, updated_at
         "#,
         &project_id,
         &name,
@@ -80,7 +86,8 @@ pub(crate) async fn get_connection<'e, 'c: 'e, E: sqlx::Executor<'c, Database = 
         ConnectionRow,
         r#"
         SELECT connection_id, project_id, name,
-            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
+            created_at, updated_at
         FROM connection
         WHERE connection_id = $1
         "#,
@@ -119,6 +126,76 @@ async fn get_postgres_database(
     }))
 }
 
+pub(crate) async fn list_connections<
+    'e,
+    'c: 'e,
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+>(
+    project_id: &ProjectId,
+    executor: E,
+) -> Result<Vec<connections::Connection>, CatalogBackendError> {
+    let rows = sqlx::query_as!(
+        ConnectionRow,
+        r#"
+        SELECT connection_id, project_id, name,
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
+            created_at, updated_at
+        FROM connection
+        WHERE project_id = $1
+        ORDER BY name
+        "#,
+        project_id
+    )
+    .fetch_all(executor)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    Ok(rows
+        .into_iter()
+        .map(connections::Connection::from)
+        .collect())
+}
+
+pub(crate) async fn update_connection(
+    connection_id: ConnectionId,
+    update: connections::ConnectionUpdate,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<connections::Connection, connections::UpdateConnectionError> {
+    let connections::ConnectionUpdate {
+        name,
+        profile,
+        secret_id,
+    } = update;
+    sqlx::query_as!(
+        ConnectionRow,
+        r#"
+        UPDATE connection
+        SET name = COALESCE($2, name),
+            profile = COALESCE($3, profile),
+            secret_id = COALESCE($4, secret_id)
+        WHERE connection_id = $1
+        RETURNING connection_id, project_id, name,
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
+            created_at, updated_at
+        "#,
+        *connection_id,
+        name.as_deref(),
+        profile.map(Json) as _,
+        secret_id.map(|id| id.into_uuid()),
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(
+        |e| match e.as_database_error().and_then(|d| d.constraint()) {
+            Some("connection_name_unique") => connections::UpdateConnectionError::from(
+                connections::ConnectionAlreadyExists::new(name.unwrap_or_default()),
+            ),
+            _ => e.into_catalog_backend_error().into(),
+        },
+    )?
+    .map(connections::Connection::from)
+    .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id).into())
+}
+
 pub(crate) async fn load_postgres_objects(
     connection_id: ConnectionId,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -132,7 +209,8 @@ pub(crate) async fn load_postgres_objects(
         ConnectionRow,
         r#"
         SELECT connection_id, project_id, name,
-            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
+            created_at, updated_at
         FROM connection
         WHERE connection_id = $1
         FOR NO KEY UPDATE
@@ -441,8 +519,9 @@ mod tests {
         CatalogStore, SecretStore, Transaction as _,
         connections::{
             Connection, ConnectionLogin, ConnectionProfile, CreateConnectionError,
-            CreateConnectionRequest, PostgresColumn, PostgresConnectionProfile, PostgresDatabase,
-            PostgresDatabaseIdentity, PostgresDiscoveryChanges, PostgresHost, PostgresObjects,
+            CreateConnectionRequest, PostgresColumn, PostgresConnectionProfile,
+            PostgresConnectionSettings, PostgresDatabase, PostgresDatabaseIdentity,
+            PostgresDiscoveryChanges, PostgresEndpoint, PostgresHost, PostgresObjects,
             PostgresRelation, PostgresRelationKind, PostgresSchema, PostgresTlsMode,
             SyncPostgresConnectionError, store_postgres_discovery, sync_postgres_connection,
         },
@@ -454,12 +533,16 @@ mod tests {
 
     fn profile(host: &str, port: u16, database: &str) -> ConnectionProfile {
         ConnectionProfile::Postgres(PostgresConnectionProfile {
-            host: PostgresHost::try_from(host.to_string()).unwrap(),
-            port,
-            database: database.to_string(),
-            tls_mode: PostgresTlsMode::Disable,
-            root_certificate: None,
-            missing_object_grace_seconds: NonZeroU64::new(2 * 24 * 60 * 60).unwrap(),
+            endpoint: PostgresEndpoint {
+                host: PostgresHost::try_from(host.to_string()).unwrap(),
+                port,
+                database: database.to_string(),
+                tls_mode: PostgresTlsMode::Disable,
+                root_certificate: None,
+            },
+            settings: PostgresConnectionSettings {
+                missing_object_grace_seconds: NonZeroU64::new(2 * 24 * 60 * 60).unwrap(),
+            },
         })
     }
 
@@ -519,6 +602,8 @@ mod tests {
                 profile: profile("localhost", 5432, "sales"),
                 secret_id,
                 version: 0,
+                created_at: sales.created_at,
+                updated_at: None,
             }
         );
 

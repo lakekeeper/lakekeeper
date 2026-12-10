@@ -9,6 +9,7 @@ mod audit_corpus;
 mod audit_schema;
 mod cache_invalidation;
 mod commit_state_unknown;
+mod connection_ops;
 mod drop_recursive;
 mod drop_warehouse;
 mod endpoint_stats;

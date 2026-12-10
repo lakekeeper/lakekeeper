@@ -322,7 +322,7 @@ New keys may be added in any minor version. On operation records, `context` has 
 
 **Entity Format** {#entity-format}
 
-Each entity has an `entity_type` and the fields that identify it. `entity_type` is one of `server`, `project`, `warehouse`, `namespace`, `table`, `view`, `task`, `role`, `user`, `generic-table` or `tag`.
+Each entity has an `entity_type` and the fields that identify it. `entity_type` is one of `server`, `project`, `warehouse`, `namespace`, `table`, `view`, `task`, `role`, `user`, `generic-table`, `tag` or `connection`.
 
 Which fields appear depends on the entity type and on what the request gave. A field with no value is left out, never written empty. Every value is a string.
 
@@ -346,6 +346,7 @@ Which fields appear depends on the entity type and on what the request gave. A f
 | `role_provider_id`   | Identifier of the provider the role was resolved from              |
 | `user_id`            | User identifier                                                    |
 | `tag_definition_id`  | Tag-definition identifier                                          |
+| `connection_id`      | Connection identifier                                              |
 
 **Action Format** {#action-format}
 
@@ -391,6 +392,11 @@ When a field appears:
 | `update_kinds`          | Array  | Commit only. The kinds of update the commit contains; `[]` when it names none |
 | `requested_provider_id` | String | The role provider the client named                   |
 | `requested_source_id`   | String | The source identifier the client named               |
+| `connection_type`       | String | The type of database a connection reaches, such as `postgres` |
+| `host`                  | String | The database host the client asked a connection to reach |
+| `port`                  | Integer | The database port the client asked a connection to reach |
+| `database`              | String | The database name the client asked a connection to reach |
+| `tls_mode`              | String | How the client asked a connection to secure its link: `disable`, `require` or `verify_full` |
 
 New fields may be added in any minor version. The values are what the client *asked for*: a `table_id` here is the id requested, not necessarily the one created.
 

@@ -11,11 +11,11 @@ use lakekeeper::{
     service::{
         authn::UserId,
         authz::{
-            CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
-            CatalogRoleAction, CatalogServerAction, CatalogTableAction, CatalogTagAction,
-            CatalogViewAction, CatalogWarehouseAction, GenericTableAction, NamespaceAction,
-            ProjectAction, ReadsGrants, RoleAction, ServerAction, TableAction, TagAction,
-            ViewAction, WarehouseAction,
+            CatalogConnectionAction, CatalogGenericTableAction, CatalogNamespaceAction,
+            CatalogProjectAction, CatalogRoleAction, CatalogServerAction, CatalogTableAction,
+            CatalogTagAction, CatalogViewAction, CatalogWarehouseAction, ConnectionAction,
+            GenericTableAction, NamespaceAction, ProjectAction, ReadsGrants, RoleAction,
+            ServerAction, TableAction, TagAction, ViewAction, WarehouseAction,
         },
     },
 };
@@ -168,6 +168,7 @@ pub(super) fn relations_in_use(fga_type: &FgaType) -> Option<Vec<String>> {
         FgaType::View => Some(all::<ViewRelation>()),
         FgaType::GenericTable => Some(all::<GenericTableRelation>()),
         FgaType::Tag => Some(all::<TagRelation>()),
+        FgaType::Connection => Some(all::<ConnectionRelation>()),
         FgaType::ModelVersion | FgaType::AuthModelId => None,
     }
 }
@@ -367,6 +368,67 @@ impl ReducedRelation for CatalogTagAction {
             // Same permission as `APITagAction::ReadAssignments`; see the
             // grant/assignment naming note at the top of this file.
             CatalogTagAction::ReadGrants => TagRelation::CanReadAssignments,
+        }
+    }
+}
+
+/// Connection relations in the `OpenFGA` schema
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    strum_macros::Display,
+    Hash,
+    Eq,
+    PartialEq,
+    EnumIter,
+    strum_macros::VariantNames,
+    strum_macros::EnumCount,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum ConnectionRelation {
+    // -- Hierarchical relations --
+    Project,
+    // -- Direct relations --
+    Ownership,
+    // -- Actions --
+    CanGetMetadata,
+    CanIncludeInList,
+    CanRename,
+    CanUpdateSettings,
+    CanUpdateConnectionLogin,
+    CanUpdateEndpoint,
+}
+impl ConnectionAction for ConnectionRelation {}
+
+impl ReadsGrants for ConnectionRelation {
+    // A connection has no grants to read.
+    fn reads_grants(&self) -> bool {
+        false
+    }
+}
+
+impl From<CatalogConnectionAction> for ConnectionRelation {
+    fn from(action: CatalogConnectionAction) -> Self {
+        action.to_openfga()
+    }
+}
+
+impl OpenFgaRelation for ConnectionRelation {}
+
+impl ReducedRelation for CatalogConnectionAction {
+    type OpenFgaRelation = ConnectionRelation;
+
+    fn to_openfga(&self) -> Self::OpenFgaRelation {
+        match self {
+            CatalogConnectionAction::GetMetadata => ConnectionRelation::CanGetMetadata,
+            CatalogConnectionAction::IncludeInList => ConnectionRelation::CanIncludeInList,
+            CatalogConnectionAction::Rename => ConnectionRelation::CanRename,
+            CatalogConnectionAction::UpdateSettings => ConnectionRelation::CanUpdateSettings,
+            CatalogConnectionAction::UpdateConnectionLogin => {
+                ConnectionRelation::CanUpdateConnectionLogin
+            }
+            CatalogConnectionAction::UpdateEndpoint { .. } => ConnectionRelation::CanUpdateEndpoint,
         }
     }
 }
@@ -669,6 +731,8 @@ pub enum ProjectRelation {
     CanSearchRoles,
     CanCreateTag,
     CanListTags,
+    CanCreateConnection,
+    CanListConnections,
     CanReadAssignments,
     CanGrantRoleCreator,
     CanGrantTagCreator,
@@ -934,6 +998,8 @@ impl ReducedRelation for CatalogProjectAction {
             CatalogProjectAction::SearchRoles => ProjectRelation::CanSearchRoles,
             CatalogProjectAction::CreateTag { .. } => ProjectRelation::CanCreateTag,
             CatalogProjectAction::ListTags => ProjectRelation::CanListTags,
+            CatalogProjectAction::CreateConnection { .. } => ProjectRelation::CanCreateConnection,
+            CatalogProjectAction::ListConnections => ProjectRelation::CanListConnections,
             CatalogProjectAction::GetEndpointStatistics => {
                 ProjectRelation::CanGetEndpointStatistics
             }

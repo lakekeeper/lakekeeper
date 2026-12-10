@@ -33,6 +33,7 @@ use crate::{
                 require_configurable_queue,
                 set_task_queue_config as set_task_queue_config_authorized,
             },
+            validate_name,
         },
     },
     request_metadata::RequestMetadata,
@@ -618,7 +619,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         }
 
         // ------------------- Business Logic -------------------
-        validate_warehouse_name(&warehouse_name)?;
+        validate_name("Warehouse", &warehouse_name)?;
         storage_profile.normalize(storage_credential.as_ref())?;
 
         // Run credential validation and storage-overlap check in parallel
@@ -1532,7 +1533,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
-        validate_warehouse_name(&request.new_name)?;
+        validate_name("Warehouse", &request.new_name)?;
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
         C::ensure_warehouse_spec_mutable(
             warehouse_id,
@@ -2571,7 +2572,7 @@ fn warehouse_name_check(
     warehouses: &[ArcResolvedWarehouse],
 ) -> ValidationCheck {
     let started = Instant::now();
-    if let Err(e) = validate_warehouse_name(warehouse_name) {
+    if let Err(e) = validate_name("Warehouse", warehouse_name) {
         return ValidationCheck::failed(
             ValidationCheckName::WarehouseNameValid,
             elapsed_ms(started),
@@ -2745,27 +2746,6 @@ async fn stored_profile_report(
             .checks,
     );
     report.build()
-}
-
-fn validate_warehouse_name(warehouse_name: &str) -> Result<()> {
-    if warehouse_name.is_empty() {
-        return Err(ErrorModel::bad_request(
-            "Warehouse name cannot be empty",
-            "EmptyWarehouseName",
-            None,
-        )
-        .into());
-    }
-
-    if warehouse_name.len() > 128 {
-        return Err(ErrorModel::bad_request(
-            "Warehouse must be shorter than 128 chars",
-            "WarehouseNameTooLong",
-            None,
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Validate a warehouse format version policy and convert it into domain types.

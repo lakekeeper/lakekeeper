@@ -23,7 +23,9 @@ use crate::{
     request_metadata::RequestMetadata,
     service::{
         Actor, ArcProjectId, ArcRole, AuthZGenericTableInfo, AuthZNamespaceInfo, AuthZTableInfo,
-        AuthZViewInfo, NamespaceWithParent, ResolvedWarehouse, Role, ServerId, TableInfo,
+        AuthZViewInfo, ConnectionId, NamespaceWithParent, ResolvedWarehouse, Role, ServerId,
+        TableInfo,
+        connections::{Connection, ConnectionEndpoint},
         events::{backends::audit::SubjectRecord, context::ActionContextKey},
         requested_objects::TagsOfRequestedObjects,
     },
@@ -60,6 +62,8 @@ mod role;
 pub use role::*;
 mod tag;
 pub use tag::*;
+mod connection;
+pub use connection::*;
 mod table;
 pub use table::*;
 mod view;
@@ -310,6 +314,7 @@ display_as_log_string!(
     CatalogViewAction,
     CatalogGenericTableAction,
     CatalogTagAction,
+    CatalogConnectionAction,
 );
 
 #[derive(Clone, Debug, typed_builder::TypedBuilder)]
@@ -556,6 +561,18 @@ pub enum CatalogProjectAction {
     },
     /// List tag definitions in this project.
     ListTags,
+    /// Create a connection to an external database in this project.
+    CreateConnection {
+        /// Name of the connection to create.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Where the connection reaches its database.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "connection_type, host, port, database, tls_mode")]
+        endpoint: Option<ConnectionEndpoint>,
+    },
+    /// List the connections in this project.
+    ListConnections,
     /// Can list the grants held on this project.
     ReadGrants,
     /// Can list every grant one principal holds anywhere in this project: on the project,
@@ -574,7 +591,7 @@ pub enum CatalogProjectAction {
         scope: Option<SubtreeGrantScope>,
     },
 }
-static PROJECT_ACTION_VARIANTS: LazyLock<[CatalogProjectAction; 18]> = LazyLock::new(|| {
+static PROJECT_ACTION_VARIANTS: LazyLock<[CatalogProjectAction; 20]> = LazyLock::new(|| {
     [
         CatalogProjectAction::CreateWarehouse { name: None },
         CatalogProjectAction::Delete,
@@ -595,13 +612,18 @@ static PROJECT_ACTION_VARIANTS: LazyLock<[CatalogProjectAction; 18]> = LazyLock:
         CatalogProjectAction::ControlProjectTasks,
         CatalogProjectAction::CreateTag { name: None },
         CatalogProjectAction::ListTags,
+        CatalogProjectAction::CreateConnection {
+            name: None,
+            endpoint: None,
+        },
+        CatalogProjectAction::ListConnections,
         CatalogProjectAction::ReadGrants,
         CatalogProjectAction::ReadSubtreeGrants { scope: None },
     ]
 });
 impl CatalogProjectAction {
     #[must_use]
-    pub fn variants() -> &'static [CatalogProjectAction; 18] {
+    pub fn variants() -> &'static [CatalogProjectAction; 20] {
         &PROJECT_ACTION_VARIANTS
     }
 }
@@ -635,6 +657,14 @@ impl EventAction for CatalogProjectAction {
                         .unwrap_or_default(),
                 );
             }
+            Self::CreateConnection { name, endpoint } => {
+                if let Some(n) = name {
+                    b = b.context(ActionContextKey::Name(n.clone()));
+                }
+                if let Some(endpoint) = endpoint {
+                    b = b.contexts(endpoint.context());
+                }
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::CreateTag { .. }
             | Self::CreateWarehouse { .. }
@@ -651,6 +681,7 @@ impl EventAction for CatalogProjectAction {
             | Self::GetProjectTasks { .. }
             | Self::ControlProjectTasks { .. }
             | Self::ListTags { .. }
+            | Self::ListConnections { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()
@@ -2358,6 +2389,8 @@ pub enum CatalogProjectActionKind {
     ControlProjectTasks,
     CreateTag,
     ListTags,
+    CreateConnection,
+    ListConnections,
     ReadGrants,
     ReadSubtreeGrants,
 }
@@ -2380,6 +2413,8 @@ impl From<&CatalogProjectAction> for CatalogProjectActionKind {
             CatalogProjectAction::ControlProjectTasks => Self::ControlProjectTasks,
             CatalogProjectAction::CreateTag { .. } => Self::CreateTag,
             CatalogProjectAction::ListTags => Self::ListTags,
+            CatalogProjectAction::CreateConnection { .. } => Self::CreateConnection,
+            CatalogProjectAction::ListConnections => Self::ListConnections,
             CatalogProjectAction::ReadGrants => Self::ReadGrants,
             CatalogProjectAction::ReadSubtreeGrants { .. } => Self::ReadSubtreeGrants,
         }
@@ -2714,6 +2749,7 @@ where
     type UserAction: UserAction;
     type RoleAction: RoleAction;
     type TagAction: TagAction;
+    type ConnectionAction: ConnectionAction;
 
     fn implementation_name() -> &'static str;
 
@@ -2858,6 +2894,13 @@ where
         tags_with_actions: &[(&TagDefinition, Self::TagAction)],
     ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
 
+    async fn are_allowed_connection_actions_impl(
+        &self,
+        metadata: &RequestMetadata,
+        for_user: Option<&UserOrRole>,
+        connections_with_actions: &[(&Connection, Self::ConnectionAction)],
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError>;
+
     async fn are_allowed_server_actions_impl(
         &self,
         metadata: &RequestMetadata,
@@ -2978,6 +3021,24 @@ where
         &self,
         metadata: &RequestMetadata,
         tag_definition_id: TagDefinitionId,
+    ) -> Result<()>;
+
+    /// Hook that is called when a connection is created, inside the transaction that inserts it.
+    /// Sets up its parent (project) and makes the creator its owner. An error rolls the connection
+    /// back and reaches the caller with its own status.
+    async fn create_connection(
+        &self,
+        metadata: &RequestMetadata,
+        connection_id: ConnectionId,
+        parent_project_id: ArcProjectId,
+    ) -> Result<()>;
+
+    /// Hook that is called when a connection is deleted, or when its creation failed after
+    /// [`Self::create_connection`]. Removes its permissions.
+    async fn delete_connection(
+        &self,
+        metadata: &RequestMetadata,
+        connection_id: ConnectionId,
     ) -> Result<()>;
 
     /// Returns the role-assignment management facet if this authorizer is the
@@ -5141,6 +5202,7 @@ pub mod tests {
         type UserAction = CatalogUserAction;
         type RoleAction = CatalogRoleAction;
         type TagAction = CatalogTagAction;
+        type ConnectionAction = CatalogConnectionAction;
 
         fn needs_tags_for_decisions(&self) -> bool {
             self.deny_when_tag.read().unwrap().is_some()
@@ -5321,6 +5383,25 @@ pub mod tests {
             Ok(results
                 .into_iter()
                 .map(AuthorizationDecision::from)
+                .collect())
+        }
+
+        async fn are_allowed_connection_actions_impl(
+            &self,
+            _metadata: &RequestMetadata,
+            _for_user: Option<&UserOrRole>,
+            connections_with_actions: &[(&Connection, Self::ConnectionAction)],
+        ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+            Ok(connections_with_actions
+                .iter()
+                .map(|(connection, action)| {
+                    let allowed = !self
+                        .action_is_blocked(format!("connection:{action:?}").as_str())
+                        && self.check_available(
+                            format!("connection:{}", connection.connection_id).as_str(),
+                        );
+                    AuthorizationDecision::from(allowed)
+                })
                 .collect())
         }
 
@@ -5681,6 +5762,23 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _tag_definition_id: TagDefinitionId,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn create_connection(
+            &self,
+            _metadata: &RequestMetadata,
+            _connection_id: ConnectionId,
+            _parent_project_id: ArcProjectId,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn delete_connection(
+            &self,
+            _metadata: &RequestMetadata,
+            _connection_id: ConnectionId,
         ) -> Result<()> {
             Ok(())
         }
