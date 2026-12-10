@@ -96,6 +96,8 @@ normalize-rest-error-responses:
         | select(.content."application/json".schema."$ref" == "#/components/schemas/ErrorModel")
         | .content."application/json".schema."$ref"
       ) = "#/components/schemas/IcebergErrorResponse" |
+      (.components.responses.BadRequestErrorResponse | select(has("content")) | .content."text/plain") =
+        {"schema": {"type": "string"}} |
       .components.responses.ClientErrorResponse = {
         "description": "Client error. Request rejections may have a plain text or empty body.",
         "content": {
