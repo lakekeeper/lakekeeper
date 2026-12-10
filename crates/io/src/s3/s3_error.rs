@@ -10,6 +10,7 @@ use aws_sdk_s3::{
         upload_part::UploadPartError,
     },
 };
+use aws_smithy_runtime_api::client::result::DispatchFailure;
 
 use crate::{ErrorKind, IOError};
 
@@ -21,11 +22,7 @@ fn transport_error_kind<E, R>(err: &SdkError<E, R>) -> Option<ErrorKind> {
         SdkError::DispatchFailure(failure) if failure.is_timeout() => {
             Some(ErrorKind::RequestTimeout)
         }
-        SdkError::DispatchFailure(failure)
-            if failure.is_io()
-                || failure.as_other()
-                    == Some(aws_smithy_types::retry::ErrorKind::TransientError) =>
-        {
+        SdkError::DispatchFailure(failure) if connection_failed(failure) => {
             Some(ErrorKind::ServiceUnavailable)
         }
         SdkError::ResponseError(_) => Some(ErrorKind::ServiceUnavailable),
@@ -33,8 +30,24 @@ fn transport_error_kind<E, R>(err: &SdkError<E, R>) -> Option<ErrorKind> {
     }
 }
 
+/// Whether the HTTP client got no response: the connection could not be made, timed out, or
+/// broke before a response arrived. The SDK also reports failures before the request reaches the
+/// HTTP client as dispatch failures, for example when loading credentials fails; these do not
+/// count.
+fn connection_failed(failure: &DispatchFailure) -> bool {
+    failure.is_timeout()
+        || failure.is_io()
+        || failure.as_other() == Some(aws_smithy_types::retry::ErrorKind::TransientError)
+}
+
+/// Whether the request failed before S3 answered.
+fn sent_no_response<E, R>(err: &SdkError<E, R>) -> bool {
+    matches!(err, SdkError::DispatchFailure(failure) if connection_failed(failure))
+}
+
 pub(crate) fn parse_delete_error(err: SdkError<DeleteObjectError>, location: &str) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = e
@@ -54,10 +67,12 @@ pub(crate) fn parse_delete_error(err: SdkError<DeleteObjectError>, location: &st
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 pub(crate) fn parse_batch_delete_error(err: SdkError<DeleteObjectsError>) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = e
@@ -71,11 +86,14 @@ pub(crate) fn parse_batch_delete_error(err: SdkError<DeleteObjectsError>) -> IOE
         |m| format!("S3 batch deletion failed: {m}"),
     );
 
-    IOError::new_without_location(transport_kind.unwrap_or(lakekeeper_kind), msg).set_source(e)
+    IOError::new_without_location(transport_kind.unwrap_or(lakekeeper_kind), msg)
+        .set_source(e)
+        .set_no_response(no_response)
 }
 
 pub(crate) fn parse_put_object_error(err: SdkError<PutObjectError>, location: &str) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = match e {
@@ -102,6 +120,7 @@ pub(crate) fn parse_put_object_error(err: SdkError<PutObjectError>, location: &s
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 pub(crate) fn parse_create_multipart_upload_error(
@@ -109,6 +128,7 @@ pub(crate) fn parse_create_multipart_upload_error(
     location: &str,
 ) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = e
@@ -128,10 +148,12 @@ pub(crate) fn parse_create_multipart_upload_error(
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 pub(crate) fn parse_upload_part_error(err: SdkError<UploadPartError>, location: &str) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = e
@@ -151,6 +173,7 @@ pub(crate) fn parse_upload_part_error(err: SdkError<UploadPartError>, location: 
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 pub(crate) fn parse_complete_multipart_upload_error(
@@ -158,6 +181,7 @@ pub(crate) fn parse_complete_multipart_upload_error(
     location: &str,
 ) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = e
@@ -177,6 +201,7 @@ pub(crate) fn parse_complete_multipart_upload_error(
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 pub(crate) fn parse_get_object_error(
@@ -184,6 +209,7 @@ pub(crate) fn parse_get_object_error(
     location: &str,
 ) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = match &e {
@@ -206,6 +232,7 @@ pub(crate) fn parse_get_object_error(
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 /// Parse the error of a `HeadObject` request, which names `version` if set.
@@ -215,6 +242,7 @@ pub(crate) fn parse_head_object_error(
     version: Option<&str>,
 ) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let status = err
         .raw_response()
         .map(|response| response.status().as_u16());
@@ -245,6 +273,7 @@ pub(crate) fn parse_head_object_error(
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 /// The kind of a bodiless `HeadObject` error, by HTTP status. S3 answers a version id it
@@ -268,6 +297,7 @@ pub(crate) fn parse_list_objects_v2_error(
     location: &str,
 ) -> IOError {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = e
@@ -287,6 +317,7 @@ pub(crate) fn parse_list_objects_v2_error(
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 /// `Ok(None)` when the bucket has no policy, the error otherwise.
@@ -295,6 +326,7 @@ pub(crate) fn parse_get_bucket_policy_error(
     bucket: &str,
 ) -> Result<Option<String>, IOError> {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
     let code = e.meta().code();
     if code == Some("NoSuchBucketPolicy") {
@@ -315,7 +347,8 @@ pub(crate) fn parse_get_bucket_policy_error(
         msg,
         format!("s3://{bucket}"),
     )
-    .set_source(e))
+    .set_source(e)
+    .set_no_response(no_response))
 }
 
 /// Parse the error of an operation whose service errors carry no variant of their own
@@ -334,6 +367,7 @@ where
         + 'static,
 {
     let transport_kind = transport_error_kind(&err);
+    let no_response = sent_no_response(&err);
     let e = err.into_service_error();
 
     let lakekeeper_kind = e
@@ -352,6 +386,7 @@ where
         location.to_string(),
     )
     .set_source(e)
+    .set_no_response(no_response)
 }
 
 /// Whether S3 refused the request because the version it names is a delete marker: a 405
@@ -480,6 +515,23 @@ mod tests {
     fn attempt_timeout_is_a_request_timeout() {
         let err = parse_delete_error(SdkError::timeout_error("attempt timed out"), "s3://b/k");
         assert_eq!(err.kind(), ErrorKind::RequestTimeout);
+        // The attempt timeout also fires while a response from S3 is being read.
+        assert!(!err.no_response());
+    }
+
+    #[test]
+    fn failures_before_sending_are_not_missing_responses() {
+        // A failure to load credentials, such as an STS that denies the role, reaches the
+        // caller as a dispatch failure without a kind.
+        let err = parse_delete_error(
+            SdkError::dispatch_failure(ConnectorError::other(
+                "failed to load credentials".into(),
+                None,
+            )),
+            "s3://b/k",
+        );
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(!err.no_response());
     }
 
     #[test]
@@ -488,6 +540,7 @@ mod tests {
             "connection reset".into(),
         )));
         assert_eq!(err.kind(), ErrorKind::ServiceUnavailable);
+        assert!(err.no_response());
     }
 
     #[test]
@@ -497,6 +550,7 @@ mod tests {
             "s3://b/",
         );
         assert_eq!(err.kind(), ErrorKind::RequestTimeout);
+        assert!(err.no_response());
     }
 
     #[test]
@@ -509,6 +563,7 @@ mod tests {
             "s3://b/k",
         );
         assert_eq!(err.kind(), ErrorKind::ServiceUnavailable);
+        assert!(err.no_response());
     }
 
     #[test]
@@ -519,5 +574,6 @@ mod tests {
         );
         let err = parse_batch_delete_error(SdkError::response_error("body read failed", response));
         assert_eq!(err.kind(), ErrorKind::ServiceUnavailable);
+        assert!(!err.no_response());
     }
 }

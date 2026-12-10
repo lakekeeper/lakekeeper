@@ -87,6 +87,8 @@ A check is `warning` when it found a problem that does not stop the Warehouse fr
 
 With `LAKEKEEPER__SKIP_STORAGE_VALIDATION=true` every storage check reports `skipped` rather than silently passing. Note that `valid` is still `true` in that case — nothing failed, but nothing was checked either, so read the individual checks before trusting a green result.
 
+If storage does not answer, or a probe runs out of time, the error lists the hosts that the storage profile sets, with the addresses each host resolves to on the Lakekeeper server. These hosts come from `endpoint` and `sts-endpoint` for S3, `endpoint` for STACKIT, `host` and `authority-host` for ADLS, and `authority-host` for OneLake. With an S3 `endpoint`, the list also names the host of the bucket, such as `my-bucket.minio.example.com`. Check these hosts and addresses against the DNS and the egress rules of the server. Default hosts, and hosts that Lakekeeper derives from other settings such as the region, are not listed.
+
 The storage pages explain known provider failures in their Troubleshooting sections, for example for [STACKIT](storage-stackit.md#troubleshooting) and [OneLake](storage-onelake.md#troubleshooting).
 
 New checks may be added in future releases. `duration-ms` is reported for diagnostics only and is not a performance guarantee.
