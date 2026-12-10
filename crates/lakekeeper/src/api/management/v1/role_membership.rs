@@ -741,7 +741,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 CatalogRoleAction::ReadRoleAssignments,
             )
             .await;
-        let (event_ctx, _role) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, _role) = event_ctx.record_authorization_result(authz_result)?;
 
         // Authorizer arm (OpenFGA): members live as `assignee` tuples; read them
         // id-only and hydrate identity from the catalog. User members are hydrated
@@ -870,7 +870,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         match authorizer.role_assignments() {
             None => {
@@ -955,7 +955,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         let subject = parse_member(member_type, &member_id)?;
         match authorizer.role_assignments() {
@@ -1025,7 +1025,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 CatalogRoleAction::ReadRoleAssignments,
             )
             .await;
-        let (event_ctx, _role) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, _role) = event_ctx.record_authorization_result(authz_result)?;
 
         // Authorizer arm (OpenFGA): the parent roles are the targets of this
         // role's `assignee` tuples; read them id-only and hydrate from the catalog.
@@ -1080,7 +1080,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 CatalogUserAction::ReadRoleAssignments,
             )
             .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // Authorizer arm (OpenFGA): the assigned roles are the targets of the
         // user's `assignee` tuples; read them id-only and hydrate from the catalog.
@@ -1171,7 +1171,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         // Transitive listing is catalog-only; see the helper for why OpenFGA is
         // excluded. The direct `/members` listing IS supported under OpenFGA.
@@ -1219,7 +1219,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 CatalogUserAction::ReadRoleAssignments,
             )
             .await;
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         // Transitive listing is catalog-only; see the helper. The direct
         // `/user/{id}/roles` listing IS supported under OpenFGA.
@@ -1289,7 +1289,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         // Transitive listing is catalog-only; see the helper. The direct
         // `/role/{id}/member-of` listing IS supported under OpenFGA.

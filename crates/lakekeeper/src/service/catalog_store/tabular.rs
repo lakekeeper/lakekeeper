@@ -13,15 +13,10 @@ use crate::{
     },
     service::{
         CatalogBackendError, CatalogStore, GenericTableId, InvalidNamespaceIdentifier,
-        InvalidPaginationToken, NamespaceId, NamespaceVersion, Result, TableId, TabularId,
-        TabularIdentBorrowed, TabularIdentOwned, Transaction, ViewId, WarehouseVersion,
-        authz::{
-            ActionOnGenericTable, ActionOnTable, ActionOnTableOrView, ActionOnView, UserOrRole,
-        },
-        define_simple_error, define_transparent_error,
-        events::impl_authorization_failure_source,
-        impl_error_stack_methods, impl_from_with_detail,
-        tasks::TaskId,
+        InvalidPaginationToken, NamespaceId, NamespaceNotFound, NamespaceVersion, Result, TableId,
+        TabularId, TabularIdentBorrowed, TabularIdentOwned, Transaction, ViewId, WarehouseVersion,
+        define_simple_error, define_transparent_error, events::impl_authorization_failure_source,
+        impl_error_stack_methods, impl_from_with_detail, tasks::TaskId,
     },
 };
 
@@ -302,35 +297,6 @@ impl ViewOrTableInfo {
         }
     }
 
-    pub fn as_action_request<'u, AV, AT, AG>(
-        &self,
-        view_action: AV,
-        table_action: AT,
-        generic_table_action: AG,
-        user: Option<&'u UserOrRole>,
-    ) -> ActionOnTableOrView<'_, 'u, TableInfo, ViewInfo, AT, AV, GenericTabularInfo, AG> {
-        match self {
-            Self::View(view) => ActionOnTableOrView::View(ActionOnView {
-                info: view,
-                action: view_action,
-                user,
-                is_delegated_execution: false,
-            }),
-            Self::Table(table) => ActionOnTableOrView::Table(ActionOnTable {
-                info: table,
-                action: table_action,
-                user,
-                is_delegated_execution: false,
-            }),
-            Self::GenericTable(gt) => ActionOnTableOrView::GenericTable(ActionOnGenericTable {
-                info: gt,
-                action: generic_table_action,
-                user,
-                is_delegated_execution: false,
-            }),
-        }
-    }
-
     #[must_use]
     pub fn metadata_location(&self) -> Option<&Location> {
         match self {
@@ -410,8 +376,8 @@ impl ViewInfo {
 }
 
 #[cfg(feature = "test-utils")]
-impl GenericTabularInfo {
-    /// Create a test `GenericTabularInfo` with the given IDs and dummy values.
+impl<T: std::fmt::Debug + std::fmt::Display + PartialEq + Copy> TabularInfo<T> {
+    /// Create a test `TabularInfo` with the given IDs and dummy values.
     ///
     /// # Panics
     /// Panics if the hardcoded S3 location cannot be parsed (never in practice).
@@ -419,24 +385,22 @@ impl GenericTabularInfo {
     pub fn test_default(
         warehouse_id: WarehouseId,
         namespace_id: NamespaceId,
-        generic_table_id: GenericTableId,
+        tabular_id: T,
     ) -> Self {
         use std::str::FromStr;
         let tabular_ident = TableIdent::new(
             iceberg::NamespaceIdent::new("test".to_string()),
-            format!("generic_table_{generic_table_id}"),
+            format!("tabular_{tabular_id}"),
         );
-        let location = Location::from_str(&format!(
-            "s3://bucket/path/to/generic_table_{generic_table_id}"
-        ))
-        .unwrap();
-        GenericTabularInfo {
+        let location =
+            Location::from_str(&format!("s3://bucket/path/to/tabular_{tabular_id}")).unwrap();
+        TabularInfo {
             warehouse_id,
             namespace_id,
             namespace_version: 0.into(),
             warehouse_version: 0.into(),
             tabular_ident,
-            tabular_id: generic_table_id,
+            tabular_id,
             metadata_location: None,
             location,
             protected: false,
@@ -839,6 +803,16 @@ pub type ViewDeletionInfo = TabularDeletionInfo<ViewId>;
 pub type GenericTableDeletionInfo = TabularDeletionInfo<GenericTableId>;
 
 impl ViewOrTableDeletionInfo {
+    /// The tabular, without its deletion details.
+    #[must_use]
+    pub fn to_table_or_view_info(&self) -> ViewOrTableInfo {
+        match self {
+            Self::Table(info) => ViewOrTableInfo::Table(info.tabular.clone()),
+            Self::View(info) => ViewOrTableInfo::View(info.tabular.clone()),
+            Self::GenericTable(info) => ViewOrTableInfo::GenericTable(info.tabular.clone()),
+        }
+    }
+
     #[must_use]
     pub fn into_table_or_view_info(self) -> ViewOrTableInfo {
         match self {
@@ -915,44 +889,6 @@ impl ViewOrTableDeletionInfo {
         match self {
             Self::View(info) => Some(info),
             Self::Table(_) | Self::GenericTable(_) => None,
-        }
-    }
-
-    pub fn as_action_request<'u, AV, AT, AG>(
-        &self,
-        view_action: AV,
-        table_action: AT,
-        generic_table_action: AG,
-        user: Option<&'u UserOrRole>,
-    ) -> ActionOnTableOrView<
-        '_,
-        'u,
-        TableDeletionInfo,
-        ViewDeletionInfo,
-        AT,
-        AV,
-        GenericTableDeletionInfo,
-        AG,
-    > {
-        match self {
-            Self::View(view) => ActionOnTableOrView::View(ActionOnView {
-                info: view,
-                action: view_action,
-                user,
-                is_delegated_execution: false,
-            }),
-            Self::Table(table) => ActionOnTableOrView::Table(ActionOnTable {
-                info: table,
-                action: table_action,
-                user,
-                is_delegated_execution: false,
-            }),
-            Self::GenericTable(gt) => ActionOnTableOrView::GenericTable(ActionOnGenericTable {
-                info: gt,
-                action: generic_table_action,
-                user,
-                is_delegated_execution: false,
-            }),
         }
     }
 }
@@ -1603,6 +1539,7 @@ define_transparent_error! {
         InternalParseLocationError,
         LocationAlreadyTaken,
         InvalidNamespaceIdentifier,
+        NamespaceNotFound,
         TabularAlreadyExists
     ]
 }

@@ -44,8 +44,8 @@ use crate::{
         (name = "tasks", description = "View & Manage Tasks"),
         (name = "user", description = "Manage Users"),
         (name = "role", description = "Manage Roles"),
-        (name = "tag", description = "**[Preview]** Manage governance tags. This API is in preview and may change in a backward-incompatible way in a future release."),
-        (name = "grant", description = "**[Preview]** Manage grants: which principal holds which privilege on which resource. This API is in preview and may change in a backward-incompatible way in a future release.")
+        (name = "tag", description = "Manage governance tags."),
+        (name = "grant", description = "Manage grants: which principal holds which privilege on which resource.")
     ),
     security(
         ("bearerAuth" = [])

@@ -7,12 +7,18 @@ use iceberg::TableIdent;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::generic::{GenericTableId, TableId, ViewId};
+use super::entity_id::{GenericTableId, TableId, ViewId};
 
+/// A table, view or generic table, by id. Keys other than `type` and `id` are refused.
 #[derive(
     Hash, PartialOrd, PartialEq, Debug, Clone, Copy, Eq, Deserialize, Serialize, derive_more::From,
 )]
-#[serde(tag = "type", content = "id", rename_all = "kebab-case")]
+#[serde(
+    tag = "type",
+    content = "id",
+    rename_all = "kebab-case",
+    deny_unknown_fields
+)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "open-api", schema(as=TabularIdentUuid))]
 pub enum TabularId {
@@ -157,5 +163,32 @@ impl Deref for TabularId {
             TabularId::View(id) => id.as_ref(),
             TabularId::GenericTable(id) => id.as_ref(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tabular_id_parses_from_type_and_id() {
+        let id = Uuid::now_v7();
+        let parsed: TabularId =
+            serde_json::from_value(serde_json::json!({ "type": "view", "id": id })).unwrap();
+        assert_eq!(parsed, TabularId::View(ViewId::from(id)));
+    }
+
+    #[test]
+    fn a_tabular_id_refuses_an_unknown_key() {
+        let error = serde_json::from_value::<TabularId>(serde_json::json!({
+            "type": "table",
+            "id": Uuid::now_v7(),
+            "target": "new-table",
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r#"invalid value: string "target", expected "type" or "id""#
+        );
     }
 }

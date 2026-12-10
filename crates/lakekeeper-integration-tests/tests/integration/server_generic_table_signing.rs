@@ -6,7 +6,7 @@
 //! (issue #1908). The warehouse here is STS-disabled and S3-compatible, as with
 //! Scaleway / MinIO without STS, where signing is the only credential mechanism.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use http::{Method, StatusCode};
 use iceberg::{NamespaceIdent, TableIdent, spec::ViewMetadata};
@@ -29,22 +29,25 @@ use lakekeeper::{
     server::{CatalogServer, tables::create_table::create_table_request_into_table_metadata},
     service::{
         AllowedFormatVersions, CatalogGenericTableOps as _, CatalogNamespaceOps as _, CatalogStore,
-        CatalogTableOps as _, CatalogTabularOps as _, CatalogViewOps as _, GenericTableCreation,
-        GenericTableFormat, GenericTableId, NamespaceId, SecretStore as _, State, TableCreation,
-        TableId, TabularListFlags, Transaction as _,
+        CatalogTableOps as _, CatalogTabularOps as _, CatalogViewOps as _,
+        CatalogWarehouseOps as _, GenericTableCreation, GenericTableFormat, GenericTableId,
+        NamespaceId, SecretStore as _, State, TableCreation, TableId, TabularListFlags,
+        Transaction as _, WarehouseStatus, WriteTransaction,
         authz::{
             AllowAllAuthorizer, Authorizer, CatalogGenericTableAction, CatalogTableAction,
             tests::HidingAuthorizer,
         },
+        events::{AuthorizationFailureReason, EventListener},
         storage::{
             S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
             s3::S3AccessKeyCredential,
         },
+        warehouse_cache::WAREHOUSE_CACHE,
     },
 };
 use lakekeeper_integration_tests::{
-    assert_view_response_without_storage_access, create_table_request, get_api_context,
-    random_request_metadata,
+    CapturingAuthzListener, assert_view_response_without_storage_access, create_table_request,
+    get_api_context, random_request_metadata,
 };
 use lakekeeper_io::Location;
 use lakekeeper_storage_postgres::{
@@ -406,6 +409,24 @@ fn assert_forbidden(err: &IcebergErrorResponse) {
     assert_eq!(err.error.r#type, "GenericTableActionForbidden", "{err:?}");
 }
 
+#[track_caller]
+fn assert_warehouse_not_found(err: &IcebergErrorResponse, warehouse_id: WarehouseId) {
+    assert_eq!(
+        (
+            err.error.code,
+            err.error.r#type.as_str(),
+            err.error.message.clone(),
+            err.error.stack.clone(),
+        ),
+        (
+            StatusCode::NOT_FOUND.as_u16(),
+            "NoSuchWarehouseException",
+            format!("A warehouse with id '{warehouse_id}' does not exist"),
+            vec!["Warehouse not found or access denied".to_string()],
+        ),
+    );
+}
+
 /// Warehouse-scoped signer for every method the signer maps to an operation: `GET` and
 /// `HEAD` (read), `PUT` (write) and `DELETE`.
 #[lakekeeper_storage_postgres::db_test]
@@ -537,6 +558,42 @@ async fn test_sign_generic_table_requires_read_data(pool: PgPool) {
         .await
         .expect("write_data is still granted");
     assert_signed(&response);
+}
+
+/// The signer asks warehouse `Use` for every S3 request, so a refusal there writes no audit
+/// record. It answers like a missing warehouse. The decision on the tabular of an allowed
+/// request is recorded.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_sign_refused_warehouse_check_writes_no_record(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, namespace_name, warehouse_id) = setup(pool, authz.clone()).await;
+    let base_location =
+        create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
+        .await
+        .expect("the caller may use the warehouse and read the generic table");
+    assert_signed(&response);
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+
+    let missing = WarehouseId::new_random();
+    let err = sign_warehouse_scoped(&ctx, missing, &base_location, Method::GET)
+        .await
+        .expect_err("a missing warehouse must be refused");
+    assert_warehouse_not_found(&err, missing);
+
+    authz.hide(&format!("warehouse:{warehouse_id}"));
+    let err = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
+        .await
+        .expect_err("a warehouse the caller may not use must be refused");
+    assert_warehouse_not_found(&err, warehouse_id);
+
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
 }
 
 /// Bulk deletes reach the signer as `POST /{bucket}?delete` rather than as `DELETE`,
@@ -727,23 +784,59 @@ async fn test_sign_iceberg_table_list_prefix(pool: PgPool) {
     assert_eq!(err.error.r#type, "RequestUriMismatch", "{err:?}");
 }
 
-/// A caller that cannot even see the generic table must not learn that it exists.
+/// A caller that cannot see the generic table or table at a location must not learn that it
+/// exists: the answer is the one for a location without a tabular. The record keeps the
+/// reason, and its error is the answer.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_sign_generic_table_invisible_is_not_found(pool: PgPool) {
+async fn test_sign_invisible_tabular_answers_like_no_tabular_at_the_location(pool: PgPool) {
     let authz = HidingAuthorizer::new();
     let (ctx, namespace_name, warehouse_id) = setup(pool, authz.clone()).await;
     let base_location =
         create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
     let tabular_id = generic_table_id(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+    let (table_id, table_location) =
+        create_catalog_table(&ctx, &namespace_name, warehouse_id, "my_table").await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
 
     authz.hide(&format!("generic_table:{warehouse_id}/{tabular_id}"));
+    authz.hide(&format!("table:{warehouse_id}/{table_id}"));
 
-    let err = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
-        .await
-        .expect_err("an invisible generic table must not be signable");
+    for (done, location) in [base_location, table_location.to_string()]
+        .into_iter()
+        .enumerate()
+    {
+        let err = sign_warehouse_scoped(&ctx, warehouse_id, &location, Method::GET)
+            .await
+            .expect_err("an invisible tabular must not be signable");
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (
+                StatusCode::BAD_REQUEST.as_u16(),
+                "NoSuchTableLocationException"
+            ),
+            "{location}"
+        );
+        // Each request writes one record.
+        assert_eq!(
+            listener.settled_counts(0, done + 1).await,
+            (0, done + 1),
+            "{location}"
+        );
+    }
 
-    assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
-    assert_eq!(err.error.r#type, "NoSuchGenericTableException", "{err:?}");
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::CannotSeeResource; 2]
+    );
+    assert_eq!(
+        listener.failed_error_types(),
+        vec!["NoSuchTableLocationException"; 2]
+    );
+    assert_eq!(listener.failure_entity_types(), vec![None; 2]);
 }
 
 /// Iceberg tables share the resolution path with generic tables, but must keep
@@ -1300,5 +1393,50 @@ mod s3_compat_integration_tests {
             String::from_utf8_lossy(&body)
         );
         assert_eq!(body.as_ref(), &OBJECT[4..8]);
+    }
+}
+
+/// The signer decides on a warehouse at least as new as the signed table or generic table: a
+/// cached warehouse that is older than the tabular needs is loaded again.
+#[lakekeeper_storage_postgres::db_test]
+async fn signer_refreshes_parents_to_the_table_versions(pool: PgPool) {
+    let (ctx, namespace_name, warehouse_id) = setup(pool, AllowAllAuthorizer::default()).await;
+    let (_, table_location) =
+        create_catalog_table(&ctx, &namespace_name, warehouse_id, "my_table").await;
+    let generic_table_location =
+        create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+
+    for (new_name, base_location) in [
+        ("renamed-for-table", table_location.to_string()),
+        ("renamed-for-generic-table", generic_table_location),
+    ] {
+        let cached = PostgresBackend::get_warehouse_by_id(
+            warehouse_id,
+            WarehouseStatus::active(),
+            ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Another instance renames the warehouse; this instance keeps its cached entry.
+        let mut transaction =
+            WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
+                .await
+                .unwrap();
+        let renamed = PostgresBackend::rename_warehouse(warehouse_id, new_name, &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit_as_another_instance().await.unwrap();
+        assert_eq!(*renamed.version, *cached.version + 1);
+
+        let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, &base_location, Method::GET)
+            .await
+            .unwrap();
+        assert_signed(&response);
+
+        let refreshed = WAREHOUSE_CACHE.get(&warehouse_id).await.unwrap().warehouse;
+        assert_eq!(refreshed.version, renamed.version, "{new_name}");
+        assert_eq!(refreshed.name, new_name);
     }
 }

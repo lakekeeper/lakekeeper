@@ -114,20 +114,24 @@ pub mod audit {
     pub use crate::service::events::backends::audit::{
         AUDIT_TARGET, ActorRecord, AnyWireStr, AuditEmitter, AuditJson, AuditPart, EmitterStamp,
         Kind, OperationRecord, OperationValues, OutcomeValues, RecordContextKey, RecordOrigin,
-        Registration, Vocabulary, Wire, WireKey, WireName, is_emitter_name, is_major_minor,
-        log_enabled, log_format, principal_with_known_email, warn_on_retired_audit_filter,
+        Registration, Vocabulary, Wire, WireKey, WireName, enabled, is_emitter_name,
+        is_major_minor, log_enabled, log_format, principal_with_known_email,
+        warn_on_retired_audit_filter,
     };
     #[cfg(any(test, feature = "test-utils"))]
     pub use crate::service::events::backends::audit::{schema, validate};
 }
 
-/// Re-exports the `#[audit_part]` expansion relies on. Not part of the public API.
+/// Re-exports the expansions of `#[audit_part]` and `define_id_type!` rely on. Not part of the
+/// public API.
 #[doc(hidden)]
 pub mod __private {
+    pub use http;
     pub use inventory;
     pub use schemars;
     pub use serde;
     pub use serde_json;
+    pub use uuid;
 }
 
 crate::declare_audit_emitter!(

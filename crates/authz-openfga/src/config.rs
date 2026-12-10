@@ -91,6 +91,8 @@ pub enum OpenFGAAuth {
         client_secret: String,
         token_endpoint: Url,
         scope: Option<String>,
+        /// Allow an `http` token endpoint on a host other than `localhost` and the loopback addresses.
+        allow_http_token_endpoint: bool,
     },
     #[redact(all)]
     ApiKey(String),
@@ -105,6 +107,7 @@ where
         client_secret,
         scope,
         token_endpoint,
+        allow_http_token_endpoint,
         api_key,
         endpoint,
         store_name,
@@ -132,6 +135,7 @@ where
             client_secret,
             token_endpoint,
             scope,
+            allow_http_token_endpoint,
         }
     } else {
         api_key.map_or(OpenFGAAuth::Anonymous, OpenFGAAuth::ApiKey)
@@ -165,28 +169,32 @@ where
         return None::<OpenFGAConfigSerde>.serialize(serializer);
     };
 
-    let (client_id, client_secret, token_endpoint, scope, api_key) = match &value.auth {
-        OpenFGAAuth::ClientCredentials {
-            client_id,
-            client_secret,
-            token_endpoint,
-            scope,
-        } => (
-            Some(client_id),
-            Some(client_secret),
-            Some(token_endpoint),
-            scope.clone(),
-            None,
-        ),
-        OpenFGAAuth::ApiKey(api_key) => (None, None, None, None, Some(api_key.clone())),
-        OpenFGAAuth::Anonymous => (None, None, None, None, None),
-    };
+    let (client_id, client_secret, token_endpoint, scope, allow_http_token_endpoint, api_key) =
+        match &value.auth {
+            OpenFGAAuth::ClientCredentials {
+                client_id,
+                client_secret,
+                token_endpoint,
+                scope,
+                allow_http_token_endpoint,
+            } => (
+                Some(client_id),
+                Some(client_secret),
+                Some(token_endpoint),
+                scope.clone(),
+                *allow_http_token_endpoint,
+                None,
+            ),
+            OpenFGAAuth::ApiKey(api_key) => (None, None, None, None, false, Some(api_key.clone())),
+            OpenFGAAuth::Anonymous => (None, None, None, None, false, None),
+        };
 
     OpenFGAConfigSerde {
         client_id: client_id.cloned(),
         client_secret: client_secret.cloned(),
         token_endpoint: token_endpoint.cloned(),
         scope,
+        allow_http_token_endpoint,
         api_key,
         endpoint: value.endpoint.clone(),
         store_name: value.store_name.clone(),
@@ -219,6 +227,9 @@ struct OpenFGAConfigSerde {
     scope: Option<String>,
     /// Token Endpoint to use when exchanging client credentials for an access token.
     token_endpoint: Option<Url>,
+    /// Allow an `http` token endpoint on a host other than `localhost` and the loopback addresses.
+    #[serde(default)]
+    allow_http_token_endpoint: bool,
     #[serde(default = "default_openfga_max_batch_check_size")]
     max_batch_check_size: usize,
 }
@@ -311,7 +322,8 @@ mod test {
                     client_id: "client_id".to_string(),
                     client_secret: "client_secret".to_string(),
                     token_endpoint: "https://example.com/token".parse().unwrap(),
-                    scope: None
+                    scope: None,
+                    allow_http_token_endpoint: false,
                 }
             );
             Ok(())
@@ -340,7 +352,40 @@ mod test {
                     client_id: "client_id".to_string(),
                     client_secret: "client_secret".to_string(),
                     token_endpoint: "https://example.com/token".parse().unwrap(),
-                    scope: Some("openfga".to_string())
+                    scope: Some("openfga".to_string()),
+                    allow_http_token_endpoint: false,
+                }
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_openfga_client_credentials_allow_http_token_endpoint() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
+            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
+            jail.set_env("LAKEKEEPER_TEST__OPENFGA__CLIENT_ID", "client_id");
+            jail.set_env("LAKEKEEPER_TEST__OPENFGA__CLIENT_SECRET", "client_secret");
+            jail.set_env(
+                "LAKEKEEPER_TEST__OPENFGA__TOKEN_ENDPOINT",
+                "http://keycloak:8080/token",
+            );
+            jail.set_env(
+                "LAKEKEEPER_TEST__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT",
+                "true",
+            );
+            let config = get_config();
+            let authz_config = config.openfga.unwrap();
+
+            assert_eq!(
+                authz_config.auth,
+                OpenFGAAuth::ClientCredentials {
+                    client_id: "client_id".to_string(),
+                    client_secret: "client_secret".to_string(),
+                    token_endpoint: "http://keycloak:8080/token".parse().unwrap(),
+                    scope: None,
+                    allow_http_token_endpoint: true,
                 }
             );
             Ok(())

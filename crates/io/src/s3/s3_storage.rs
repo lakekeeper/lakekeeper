@@ -2,12 +2,13 @@ use std::{collections::HashMap, ops::Range, str::FromStr, sync::Arc, time::Durat
 
 use aws_sdk_s3::{
     error::SdkError,
-    operation::head_object::HeadObjectOutput,
+    operation::{abort_multipart_upload::AbortMultipartUploadError, head_object::HeadObjectOutput},
     types::{Object, ObjectIdentifier, ServerSideEncryption, Tag, Tagging},
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
+use tracing::Instrument as _;
 
 use crate::{
     DeleteBatchError, DeleteError, DeleteMarker, ErrorKind, FileInfo, IOError,
@@ -175,8 +176,10 @@ impl LakekeeperStorage for S3Storage {
             chunk_size = file_size.div_ceil(MAX_PARTS_PER_UPLOAD);
         }
 
-        let upload_id =
-            start_multipart(&self.client, &s3_location, self.aws_kms_key_arn.as_deref()).await?;
+        // Dropping this future before the upload completes aborts the upload.
+        let upload =
+            UploadGuard::start(&self.client, &s3_location, self.aws_kms_key_arn.as_deref()).await?;
+        let upload_id = upload.upload_id().to_string();
 
         // Zero-copy chunking: `bytes.slice(range)` produces an owned
         // refcounted view that can be moved into per-part futures.
@@ -231,6 +234,7 @@ impl LakekeeperStorage for S3Storage {
                 "parallel multipart write failed",
             )
             .await;
+            upload.disarm();
             return Err(err);
         }
         completed_parts.sort_by_key(|(part_number, _)| *part_number);
@@ -240,7 +244,10 @@ impl LakekeeperStorage for S3Storage {
             .collect();
 
         match complete_multipart(&self.client, &s3_location, &upload_id, completed_parts).await {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                upload.disarm();
+                Ok(outcome)
+            }
             Err(e) => {
                 abort_multipart_logged_infallible(
                     &self.client,
@@ -249,6 +256,7 @@ impl LakekeeperStorage for S3Storage {
                     "complete_multipart failed after parallel write",
                 )
                 .await;
+                upload.disarm();
                 Err(e)
             }
         }
@@ -291,7 +299,12 @@ impl LakekeeperStorage for S3Storage {
             return read_object(&self.client, &s3_location, None).await;
         }
         let bytes = crate::read_from_window(
-            collect_body(window.body, &s3_location),
+            collect_body(
+                window.body,
+                None,
+                window.total_size.min(MAX_BYTES_PER_REQUEST as u64),
+                &s3_location,
+            ),
             MAX_BYTES_PER_REQUEST,
             window.total_size,
             DEFAULT_BYTES_PER_REQUEST,
@@ -528,16 +541,18 @@ impl LakekeeperStorage for S3Storage {
             .await
             .map_err(|e| parse_get_object_error(e, &s3_location))?;
 
-        let body = response.body.collect().await.map_err(|e| {
-            IOError::new(
-                ErrorKind::Unexpected,
-                format!("Error in S3 get bytestream: {e}"),
-                s3_location.to_string(),
-            )
-            .set_source(anyhow::anyhow!(e))
-        })?;
+        let bytes = read_body(response.body, response.content_length)
+            .await
+            .map_err(|e| {
+                IOError::new(
+                    ErrorKind::Unexpected,
+                    format!("Error in S3 get bytestream: {e}"),
+                    s3_location.to_string(),
+                )
+                .set_source(anyhow::anyhow!(e))
+            })?;
 
-        Ok(body.into_bytes())
+        Ok(bytes)
     }
 
     async fn metadata(&self, path: &str) -> Result<FileInfo, ReadError> {
@@ -950,18 +965,17 @@ async fn get_object(
     .with_e_tag(response.e_tag().map(ToString::to_string))
     .with_version(reported_version(response.version_id()));
 
-    let body = response.body.collect().await.map_err(|e| {
-        IOError::new(
-            ErrorKind::Unexpected,
-            format!("Error collecting S3 object bytestream: {e}"),
-            location.to_string(),
-        )
-        .set_source(anyhow::anyhow!(e))
-    })?;
-    Ok(ObjectRead {
-        bytes: body.into_bytes(),
-        info,
-    })
+    let bytes = read_body(response.body, response.content_length)
+        .await
+        .map_err(|e| {
+            IOError::new(
+                ErrorKind::Unexpected,
+                format!("Error collecting S3 object bytestream: {e}"),
+                location.to_string(),
+            )
+            .set_source(anyhow::anyhow!(e))
+        })?;
+    Ok(ObjectRead { bytes, info })
 }
 
 async fn fetch_range(
@@ -986,14 +1000,26 @@ async fn fetch_range(
         .await
         .map_err(|e| version_error(e, version, location.as_str(), parse_get_object_error))?;
     check_version(version, response.version_id(), location)?;
-    collect_body(response.body, location).await
+    collect_body(
+        response.body,
+        response.content_length,
+        range.end - range.start,
+        location,
+    )
+    .await
 }
 
+/// Reads the body of a response to a request for `requested` bytes into one buffer.
 async fn collect_body(
     body: aws_sdk_s3::primitives::ByteStream,
+    content_length: Option<i64>,
+    requested: u64,
     location: &S3Location,
 ) -> Result<Bytes, ReadError> {
-    let body = body.collect().await.map_err(|e| {
+    // Reserves at most the range; the buffer grows if the response is longer.
+    let requested = i64::try_from(requested).unwrap_or(i64::MAX);
+    let len = content_length.map_or(requested, |declared| declared.min(requested));
+    let bytes = read_body(body, Some(len)).await.map_err(|e| {
         IOError::new(
             ErrorKind::Unexpected,
             format!("Error collecting S3 range bytestream: {e}"),
@@ -1001,7 +1027,42 @@ async fn collect_body(
         )
         .set_source(anyhow::anyhow!(e))
     })?;
-    Ok(body.into_bytes())
+    Ok(bytes)
+}
+
+/// Why [`read_body`] failed.
+#[derive(Debug, thiserror::Error)]
+enum ReadBodyError {
+    #[error("Cannot reserve {len} bytes for the declared length")]
+    Reserve {
+        len: usize,
+        source: std::collections::TryReserveError,
+    },
+    #[error(transparent)]
+    Stream(#[from] aws_sdk_s3::primitives::ByteStreamError),
+}
+
+/// Reads `body` into one buffer, reserved up front for the `len` bytes expected. A length
+/// the allocator refuses fails the read before any byte is read.
+async fn read_body(
+    mut body: aws_sdk_s3::primitives::ByteStream,
+    len: Option<i64>,
+) -> Result<Bytes, ReadBodyError> {
+    let mut buffer = Vec::new();
+    if let Some(len) = len.and_then(|len| usize::try_from(len).ok()) {
+        // Fallible, so a bogus length cannot abort the process.
+        buffer
+            .try_reserve_exact(len)
+            .map_err(|source| ReadBodyError::Reserve { len, source })?;
+    }
+    while let Some(chunk) = body.try_next().await? {
+        buffer.extend_from_slice(&chunk);
+    }
+    // `Bytes` keeps the whole capacity of the buffer it takes over.
+    if buffer.len() < buffer.capacity() {
+        buffer.shrink_to_fit();
+    }
+    Ok(Bytes::from(buffer))
 }
 
 /// The first window of an object and the metadata of the response that serves
@@ -1364,29 +1425,36 @@ async fn complete_multipart(
     })
 }
 
-/// Best-effort multipart abort used on the streaming-writer error path.
+/// Best-effort multipart abort used on the streaming-writer error path. Succeeds for an
+/// upload S3 does not know, such as one already aborted or completed.
 async fn abort_multipart(
     client: &aws_sdk_s3::Client,
     location: &S3Location,
     upload_id: &str,
 ) -> Result<(), WriteError> {
-    client
+    let result = client
         .abort_multipart_upload()
         .bucket(location.bucket_name())
         .key(s3_key_to_str(&location.key()))
         .upload_id(upload_id)
         .send()
-        .await
-        .map_err(|e| {
-            WriteError::IOError(IOError::new(
-                ErrorKind::Unexpected,
-                format!(
-                    "Failed to abort S3 multipart upload. Partial upload may result in storage cost. {e}"
-                ),
-                location.to_string(),
-            ))
-        })?;
-    Ok(())
+        .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(AbortMultipartUploadError::is_no_such_upload) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(WriteError::IOError(IOError::new(
+            ErrorKind::Unexpected,
+            format!(
+                "Failed to abort S3 multipart upload. Partial upload may result in storage cost. {e}"
+            ),
+            location.to_string(),
+        ))),
+    }
 }
 
 /// Best-effort multipart abort that swallows the abort error after logging it.
@@ -1408,6 +1476,113 @@ async fn abort_multipart_logged_infallible(
             context = %context,
             "Failed to abort S3 multipart upload. Incomplete upload may exist in target location and incur storage cost until bucket lifecycle rules clean it up.",
         );
+    }
+}
+
+/// Best-effort multipart abort for `Drop`, which cannot await: the abort runs on a
+/// spawned task bounded by `DROP_CANCEL_DURATION`, and not at all outside a runtime.
+fn abort_multipart_from_drop(
+    client: &aws_sdk_s3::Client,
+    location: &S3Location,
+    upload_id: String,
+    context: &'static str,
+) {
+    // `Handle::current()` panics outside a tokio runtime (runtime already shut
+    // down) or when racing with shutdown.
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!(
+            location = %location,
+            context = %context,
+            "Dropped outside runtime, cannot abort S3 multipart upload. Incomplete file may exist in target location."
+        );
+        return;
+    };
+
+    // The bound keeps a stuck abort from holding the task, for example on a runtime
+    // that shuts down. A timed out abort is logged, so the open upload is observable.
+    let client = client.clone();
+    let location = location.clone();
+    handle.spawn(async move {
+        if tokio::time::timeout(
+            DROP_CANCEL_DURATION,
+            abort_multipart_logged_infallible(&client, &location, &upload_id, context),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                location = %location,
+                context = %context,
+                timeout = ?DROP_CANCEL_DURATION,
+                "Best-effort abort of S3 multipart upload timed out. Incomplete upload may exist until S3 lifecycle GC.",
+            );
+        }
+    });
+}
+
+/// A started multipart upload that is aborted, best effort, when dropped before
+/// [`Self::disarm`].
+struct UploadGuard {
+    client: aws_sdk_s3::Client,
+    location: S3Location,
+    upload_id: String,
+    armed: bool,
+}
+
+impl UploadGuard {
+    /// Starts a multipart upload on its own task. If this future is dropped while the
+    /// upload starts, the task drops the guard once the upload exists, which aborts it.
+    async fn start(
+        client: &aws_sdk_s3::Client,
+        location: &S3Location,
+        kms_key_arn: Option<&str>,
+    ) -> Result<Self, WriteError> {
+        let start = {
+            let client = client.clone();
+            let location = location.clone();
+            let kms_key_arn = kms_key_arn.map(ToString::to_string);
+            async move {
+                let upload_id = start_multipart(&client, &location, kms_key_arn.as_deref()).await?;
+                Ok(Self {
+                    client,
+                    location,
+                    upload_id,
+                    armed: true,
+                })
+            }
+        };
+        tokio::spawn(start.in_current_span())
+            .await
+            .unwrap_or_else(|join_error| {
+                Err(WriteError::IOError(IOError::new(
+                    ErrorKind::Unexpected,
+                    format!("Task starting the multipart upload failed: {join_error}"),
+                    location.to_string(),
+                )))
+            })
+    }
+
+    fn upload_id(&self) -> &str {
+        &self.upload_id
+    }
+
+    /// Hands over the upload id; the guard then drops without aborting.
+    fn disarm(mut self) -> String {
+        self.armed = false;
+        std::mem::take(&mut self.upload_id)
+    }
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            abort_multipart_from_drop(
+                &self.client,
+                &self.location,
+                std::mem::take(&mut self.upload_id),
+                "upload dropped before it completed",
+            );
+        }
     }
 }
 
@@ -1447,6 +1622,12 @@ enum S3WriterState {
         completed_parts: Vec<aws_sdk_s3::types::CompletedPart>,
         buffer: bytes::BytesMut,
     },
+    /// A part upload or the completion is in flight. A `write` or `close` dropped
+    /// meanwhile leaves the writer here: later calls fail, and dropping the writer
+    /// aborts the upload.
+    InFlight {
+        upload_id: String,
+    },
     Closed,
     Aborted,
     AbortFailed,
@@ -1470,6 +1651,7 @@ impl std::fmt::Debug for S3WriterState {
                 .field("completed_parts", &completed_parts.len())
                 .field("buffered_bytes", &buffer.len())
                 .finish_non_exhaustive(),
+            Self::InFlight { .. } => f.write_str("InFlight"),
             Self::Closed => f.write_str("Closed"),
             Self::Aborted => f.write_str("Aborted"),
             Self::AbortFailed => f.write_str("AbortFailed"),
@@ -1488,6 +1670,7 @@ impl LakekeeperFileWrite for S3FileWrite {
                     self.location.to_string(),
                 )));
             }
+            S3WriterState::InFlight { .. } => return Err(cancelled_call_error(&self.location)),
             S3WriterState::Aborted => {
                 return Err(WriteError::IOError(IOError::new(
                     ErrorKind::ConditionNotMatch,
@@ -1507,9 +1690,11 @@ impl LakekeeperFileWrite for S3FileWrite {
                 if buffer.len() < MAX_BYTES_PER_REQUEST {
                     return Ok(());
                 }
+                // Once started, the state holds the upload, which `Drop` aborts.
                 let upload_id =
-                    start_multipart(&self.client, &self.location, self.kms_key_arn.as_deref())
-                        .await?;
+                    UploadGuard::start(&self.client, &self.location, self.kms_key_arn.as_deref())
+                        .await?
+                        .disarm();
                 let rest = std::mem::take(buffer);
                 self.state = S3WriterState::Multipart {
                     upload_id,
@@ -1542,6 +1727,11 @@ impl LakekeeperFileWrite for S3FileWrite {
                     self.location.to_string(),
                 )))
             }
+            in_flight @ S3WriterState::InFlight { .. } => {
+                // Keeps the upload for `Drop`.
+                self.state = in_flight;
+                Err(cancelled_call_error(&self.location))
+            }
             S3WriterState::Buffering(buffer) => {
                 put_object_single(
                     &self.client,
@@ -1557,6 +1747,9 @@ impl LakekeeperFileWrite for S3FileWrite {
                 mut completed_parts,
                 buffer,
             } => {
+                self.state = S3WriterState::InFlight {
+                    upload_id: upload_id.clone(),
+                };
                 if !buffer.is_empty() {
                     let part = match upload_part(
                         &self.client,
@@ -1596,21 +1789,20 @@ impl LakekeeperFileWrite for S3FileWrite {
                     // the the multipart upload.
                     completed_parts.push(part);
                 }
-                match complete_multipart(&self.client, &self.location, &upload_id, completed_parts)
-                    .await
-                {
-                    Ok(outcome) => Ok(outcome),
-                    Err(e) => {
-                        abort_multipart_logged_infallible(
-                            &self.client,
-                            &self.location,
-                            &upload_id,
-                            "complete_multipart failed during close",
-                        )
+                let completed =
+                    complete_multipart(&self.client, &self.location, &upload_id, completed_parts)
                         .await;
-                        Err(e)
-                    }
+                if completed.is_err() {
+                    abort_multipart_logged_infallible(
+                        &self.client,
+                        &self.location,
+                        &upload_id,
+                        "complete_multipart failed during close",
+                    )
+                    .await;
                 }
+                self.state = S3WriterState::Closed;
+                completed
             }
         }
     }
@@ -1623,14 +1815,22 @@ impl S3FileWrite {
     /// part. The caller is responsible for appending new bytes to the
     /// buffer before invoking this method.
     async fn flush_multipart_buffer(&mut self) -> Result<(), WriteError> {
+        let state = std::mem::replace(&mut self.state, S3WriterState::Closed);
         let S3WriterState::Multipart {
             upload_id,
-            next_part_number,
-            completed_parts,
-            buffer,
-        } = &mut self.state
+            mut next_part_number,
+            mut completed_parts,
+            mut buffer,
+        } = state
         else {
+            self.state = state;
             return Ok(());
+        };
+        // A part leaves the buffer before it uploads. If this future is dropped
+        // meanwhile, the writer stays `InFlight`, so no later call completes the
+        // upload without that part.
+        self.state = S3WriterState::InFlight {
+            upload_id: upload_id.clone(),
         };
 
         while buffer.len() >= DEFAULT_BYTES_PER_REQUEST {
@@ -1638,18 +1838,17 @@ impl S3FileWrite {
             match upload_part(
                 &self.client,
                 &self.location,
-                upload_id,
-                *next_part_number,
+                &upload_id,
+                next_part_number,
                 part_bytes,
             )
             .await
             {
                 Ok(part) => {
                     completed_parts.push(part);
-                    *next_part_number += 1;
+                    next_part_number += 1;
                 }
                 Err(upload_error) => {
-                    let upload_id = upload_id.clone();
                     // Always surface the original upload error. The abort
                     // attempt is best-effort; its failure is logged and
                     // reflected in `state` for `Drop`, but never masks
@@ -1671,60 +1870,42 @@ impl S3FileWrite {
                 }
             }
         }
+        self.state = S3WriterState::Multipart {
+            upload_id,
+            next_part_number,
+            completed_parts,
+            buffer,
+        };
         Ok(())
     }
+}
+
+/// The error of a call to a writer whose earlier `write` or `close` was dropped while
+/// a request was in flight.
+fn cancelled_call_error(location: &S3Location) -> WriteError {
+    WriteError::IOError(IOError::new(
+        ErrorKind::ConditionNotMatch,
+        "Cannot use a writer whose earlier write or close was cancelled",
+        location.to_string(),
+    ))
 }
 
 impl Drop for S3FileWrite {
     fn drop(&mut self) {
         let state = std::mem::replace(&mut self.state, S3WriterState::Aborted);
-        let S3WriterState::Multipart { upload_id, .. } = state else {
+        let (S3WriterState::Multipart { upload_id, .. } | S3WriterState::InFlight { upload_id }) =
+            state
+        else {
             // Buffering: nothing on S3 yet.
             // Closed / Aborted / AbortFailed: terminal states, no action.
             return;
         };
-
-        //`Handle::current()` panics when called
-        // outside a tokio runtime (runtime already shut down) or
-        // race with shutdown
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.state = S3WriterState::AbortFailed;
-            tracing::warn!(
-                location = %self.location,
-                "S3FileWrite dropped without closing outside runtime, cannot abort multipart upload. Incomplete file may exist in target location."
-            );
-            return;
-        };
-
-        // Once stable `std::future::AsyncDrop`
-        // (https://doc.rust-lang.org/std/future/trait.AsyncDrop.html —
-        // currently nightly-only and experimental) exists, we can change this
-        // to `abort_multipart.await` without `spawn`. The bounded
-        // `DROP_CANCEL_DURATION` protects against a stuck abort call holding
-        // the spawned task on a shutting-down runtime; the elapse path is
-        // logged so an orphaned multipart upload is observable.
-        let client = self.client.clone();
-        let location = self.location.clone();
-        handle.spawn(async move {
-            if tokio::time::timeout(
-                DROP_CANCEL_DURATION,
-                abort_multipart_logged_infallible(
-                    &client,
-                    &location,
-                    &upload_id,
-                    "writer dropped without closing",
-                ),
-            )
-            .await
-            .is_err()
-            {
-                tracing::warn!(
-                    location = %location,
-                    timeout = ?DROP_CANCEL_DURATION,
-                    "Best-effort abort of un-closed S3 multipart upload timed out. Incomplete upload may exist until S3 lifecycle GC.",
-                );
-            }
-        });
+        abort_multipart_from_drop(
+            &self.client,
+            &self.location,
+            upload_id,
+            "writer dropped without closing",
+        );
     }
 }
 
@@ -1868,6 +2049,16 @@ mod tests {
         headers: &'static str,
         body: &'static str,
     ) -> S3Storage {
+        storage_sending(format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await
+    }
+
+    /// Storage whose endpoint answers every request with the raw HTTP `response`, then
+    /// closes the connection.
+    async fn storage_sending(response: String) -> S3Storage {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1876,10 +2067,6 @@ mod tests {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = [0; 4096];
                 let _ = socket.read(&mut request).await;
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
@@ -2934,6 +3121,141 @@ Connection: close
             storage.bucket_policy("my-bucket").await.unwrap().as_deref(),
             Some(r#"{"Statement":[]}"#)
         );
+    }
+
+    #[tokio::test]
+    async fn a_body_shorter_than_declared_fails_the_read() {
+        let storage = storage_sending(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbody".to_string(),
+        )
+        .await;
+        let errors = [
+            storage.read_single("s3://bucket/key").await.unwrap_err(),
+            storage.read("s3://bucket/key").await.unwrap_err(),
+            storage
+                .read_range("s3://bucket/key", 0..10)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(
+                read_error_kind(&error),
+                Some(ErrorKind::Unexpected),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_length_too_large_to_reserve_fails_only_the_read() {
+        // The declared length is too large to reserve, and the body is shorter.
+        let storage = storage_sending(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\nbody",
+            i64::MAX
+        ))
+        .await;
+        // `read` plans a parallel download of the length the `HEAD` declares.
+        let errors = [
+            storage.read_single("s3://bucket/key").await.unwrap_err(),
+            storage.read("s3://bucket/key").await.unwrap_err(),
+            storage
+                .read_range("s3://bucket/key", 0..4)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(
+                read_error_kind(&error),
+                Some(ErrorKind::Unexpected),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_part_fails_a_parallel_range_read() {
+        // Every part of the range read answers with the same 4 bytes.
+        let storage = storage_sending(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+                .to_string(),
+        )
+        .await;
+        let end = u64::try_from(MAX_BYTES_PER_REQUEST).unwrap() + 1;
+        let error = storage
+            .read_range("s3://bucket/key", 0..end)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            read_error_kind(&error),
+            Some(ErrorKind::Unexpected),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_declared_length_is_read_whole() {
+        let storage = storage_sending(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(
+            &storage.read_single("s3://bucket/key").await.unwrap()[..],
+            b"body"
+        );
+        assert_eq!(
+            &storage.read("s3://bucket/key").await.unwrap().bytes[..],
+            b"body"
+        );
+        assert_eq!(
+            &storage.read_range("s3://bucket/key", 0..4).await.unwrap()[..],
+            b"body"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_read_holds_no_spare_capacity() {
+        // Without a declared length, the buffer grows past the 4 bytes of the body.
+        let body = aws_sdk_s3::primitives::ByteStream::from_static(b"body");
+        let bytes = read_body(body, None).await.unwrap();
+        assert_eq!(bytes.try_into_mut().unwrap().capacity(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_length_too_large_to_reserve_fails_before_the_body_is_read() {
+        let body = aws_sdk_s3::primitives::ByteStream::from_static(b"body");
+        let error = read_body(body, Some(i64::MAX)).await.unwrap_err();
+        assert!(
+            matches!(error, ReadBodyError::Reserve { len, .. } if len == usize::try_from(i64::MAX).unwrap()),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_an_upload_s3_does_not_know_succeeds() {
+        // S3 answers the abort of an upload that is already aborted or completed so.
+        let storage = storage_answering(
+            "404 Not Found",
+            "<Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>",
+        )
+        .await;
+        let location = S3Location::try_from_str("s3://my-bucket/key", true).unwrap();
+        abort_multipart(storage.client(), &location, "upload-id")
+            .await
+            .unwrap();
+
+        let storage = storage_answering(
+            "403 Forbidden",
+            "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+        )
+        .await;
+        let error = abort_multipart(storage.client(), &location, "upload-id")
+            .await
+            .unwrap_err();
+        let WriteError::IOError(error) = error else {
+            panic!("expected an IO error, got {error:?}");
+        };
+        assert_eq!(error.kind(), ErrorKind::Unexpected, "{error}");
     }
 
     #[tokio::test]

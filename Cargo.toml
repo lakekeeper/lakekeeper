@@ -29,7 +29,7 @@ anyhow = "^1.0"
 assert-json-diff = "2.0.2"
 async-channel = { version = "2.3.1" }
 async-compression = { version = "^0.4", features = ["tokio", "gzip"] }
-async-nats = { git = "https://github.com/lakekeeper/nats.rs.git", tag = "async-nats/v0.46.0-lakekeeper.1", default-features = false, features = [
+async-nats = { version = "0.53", default-features = false, features = [
     "server_2_10",
     "server_2_11",
     "server_2_12",
@@ -123,17 +123,18 @@ itertools = "0.14.0"
 jsonschema = { version = "0.57", default-features = false }
 jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
 k8s-openapi = { version = "0.29" }
+kube = { version = "5.2", default-features = false, features = ["client"] }
 lazy-regex = { version = "3.2.0", features = ["lite"] }
 lazy_static = "^1.4"
-limes = { git = "https://github.com/vakamo-labs/limes-rs.git", rev = "7f85fe865f8bb6f6ad9e1d651277015638308c02", features = [
+limes = { version = "0.8", features = [
     "kubernetes",
     "axum",
     "rustls-tls",
+    "cache",
 ] }
 maplit = "1.0.2"
 md5 = "0.8.0"
 metrics = "0.24"
-middle = { version = "0.4", features = ["tonic"] }
 mockall = "0.14.0"
 moka = { version = "^0.12", features = ["future"] }
 object_store = { version = "0.13", default-features = false }
@@ -247,14 +248,16 @@ debug = "line-tables-only"
 debug-assertions = true
 opt-level = 3
 
-# sqlx 0.9.0 returns a connection to the pool still inside a transaction when `begin()` is
-# cancelled during `BEGIN` (transact-rs/sqlx#4393). The fork is 0.9.0 plus the fix #4394.
-# Drop this patch with the first sqlx release that contains #4394.
+# The fork is sqlx 0.9.0 plus two fixes. Drop this patch with the first sqlx release that has both.
+# - #4394: a `begin()` cancelled during `BEGIN` returns its connection to the pool still inside a
+#   transaction (transact-rs/sqlx#4393).
+# - The rustls part of #4560: a configured root certificate is the only one trusted
+#   (transact-rs/sqlx#4492).
 [patch.crates-io]
-sqlx = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.1" }
-sqlx-core = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.1" }
-sqlx-macros = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.1" }
-sqlx-macros-core = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.1" }
-sqlx-mysql = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.1" }
-sqlx-postgres = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.1" }
-sqlx-sqlite = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.1" }
+sqlx = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.2" }
+sqlx-core = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.2" }
+sqlx-macros = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.2" }
+sqlx-macros-core = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.2" }
+sqlx-mysql = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.2" }
+sqlx-postgres = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.2" }
+sqlx-sqlite = { git = "https://github.com/lakekeeper/sqlx.git", tag = "v0.9.0-lakekeeper.2" }

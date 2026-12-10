@@ -48,8 +48,9 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
     // Built before the idempotency check so a served replay can be audited.
     let idempotency_key = request_metadata.idempotency_key().copied();
     let table_ident = iceberg::TableIdent::new(namespace.clone(), table_name.clone());
+    let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_generic_table(
-        Arc::new(request_metadata.clone()),
+        Arc::clone(&request_metadata),
         state.v1_state.events.clone(),
         warehouse_id,
         table_ident.clone(),
@@ -75,18 +76,16 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
     }
 
     // ------------------- AUTHZ -------------------
-    let authz_result = super::load_and_authorize_generic_table_operation::<C, A>(
-        authorizer,
+    let authz_result = super::require_generic_table_by_name(
+        &state.v1_state,
         &request_metadata,
         warehouse_id,
-        namespace.clone(),
-        &table_name,
+        &table_ident,
         event_ctx.action().clone(),
-        state.v1_state.catalog.clone(),
     )
     .await;
-    let (event_ctx, (warehouse, _ns_hierarchy, info)) = event_ctx.emit_authz(authz_result)?;
-    if force && warehouse.tabular_delete_profile.is_soft() {
+    let (event_ctx, (warehouse, info)) = event_ctx.record_authorization_result(authz_result)?;
+    if force && warehouse.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             authorizer,
             event_ctx.request_metadata_arc(),
@@ -95,6 +94,7 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
         )
         .await?;
     }
+    let warehouse = warehouse.into_warehouse();
     let generic_table_id = info.generic_table_id;
 
     let event_ctx = event_ctx.resolve(ResolvedGenericTable {

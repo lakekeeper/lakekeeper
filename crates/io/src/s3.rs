@@ -10,7 +10,10 @@ use aws_config::{
 };
 use aws_sdk_s3::config::{
     IdentityCache, RequestChecksumCalculation, SharedAsyncSleep, SharedCredentialsProvider,
-    SharedHttpClient, http::HttpRequest, retry::RetryPartition,
+    SharedHttpClient,
+    endpoint::{DefaultResolver, Params, ResolveEndpoint},
+    http::HttpRequest,
+    retry::RetryPartition,
 };
 use aws_smithy_async::{
     rt::sleep::{self, TokioSleep},
@@ -25,6 +28,7 @@ use aws_smithy_runtime_api::{
     },
 };
 use aws_smithy_types::{base64, config_bag::ConfigBag};
+use futures::FutureExt as _;
 use veil::Redact;
 
 mod s3_error;
@@ -239,6 +243,28 @@ impl S3Settings {
         S3Storage::new(client, self.aws_kms_key_arn.clone()).with_service_scope(service_scope)
     }
 
+    /// The host the S3 client connects to for requests on `bucket`. The SDK derives it from the
+    /// endpoint, the region and the addressing style. `None` if the SDK cannot build an endpoint
+    /// from these settings.
+    #[must_use]
+    pub fn bucket_host(&self, bucket: &str) -> Option<url::Host> {
+        let mut params = Params::builder()
+            .bucket(bucket)
+            .region(self.region.clone())
+            .force_path_style(self.path_style_access.unwrap_or(false));
+        if let Some(endpoint) = &self.endpoint {
+            params = params.endpoint(endpoint.to_string());
+        }
+        let params = params.build().ok()?;
+        // The default resolver answers without waiting.
+        let endpoint = DefaultResolver::new()
+            .resolve_endpoint(&params)
+            .now_or_never()?
+            .ok()?;
+        let url = url::Url::parse(endpoint.url()).ok()?;
+        url.host().map(|host| host.to_owned())
+    }
+
     /// Names the S3 service: the origin of its endpoint, or the AWS region.
     fn service_scope(&self) -> String {
         self.endpoint.as_ref().map_or_else(
@@ -436,4 +462,39 @@ pub fn validate_region(region: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(endpoint: &str, path_style_access: Option<bool>) -> S3Settings {
+        S3Settings::builder()
+            .endpoint(Some(endpoint.parse().unwrap()))
+            .region("local".to_string())
+            .path_style_access(path_style_access)
+            .build()
+    }
+
+    #[test]
+    fn bucket_host_follows_the_addressing_style() {
+        let domain = |host: &str| Some(url::Host::Domain(host.to_string()));
+        assert_eq!(
+            settings("https://minio.example.com", None).bucket_host("bucket"),
+            domain("bucket.minio.example.com")
+        );
+        assert_eq!(
+            settings("https://minio.example.com", Some(true)).bucket_host("bucket"),
+            domain("minio.example.com")
+        );
+        // Over https, a bucket name with dots cannot be a subdomain.
+        assert_eq!(
+            settings("https://minio.example.com", None).bucket_host("lake.data.prod"),
+            domain("minio.example.com")
+        );
+        assert_eq!(
+            settings("https://10.1.2.3:9000", None).bucket_host("bucket"),
+            Some(url::Host::Ipv4([10, 1, 2, 3].into()))
+        );
+    }
 }

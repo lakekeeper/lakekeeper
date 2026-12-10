@@ -16,6 +16,41 @@ For Lakekeeper+ releases, see the [Lakekeeper+ Release Notes](enterprise-release
 
 _[Subscribe by email](subscribe.md) to hear about new releases, or **Watch → Releases** on [GitHub](https://github.com/lakekeeper/lakekeeper/releases)._
 
+## v0.15.2 (2026-12-10)
+
+**If your engines tag files on S3 with remote signing, set `allow-object-tagging` in the storage profile right after you upgrade.** See Breaking Changes.
+
+### Features
+
+- **Console v0.33.1** with warehouse search in the navigation tree, `.sql` export and import in LoQE, and a faster table preview ([#2346](https://github.com/lakekeeper/lakekeeper/pull/2346)).
+- **Object tags with vended credentials:** set `allow-object-tagging` in an S3 storage profile so engines can use `s3.write.tags.*` and `s3.delete.tags.*`. See [Object Tags](https://docs.lakekeeper.io/docs/0.15.x/storage-s3/#object-tags) ([#2390](https://github.com/lakekeeper/lakekeeper/pull/2390)).
+
+### Bug Fixes
+
+- **The UI no longer grows in memory per request.** Without a configured Lakekeeper URL, it calls Lakekeeper at the address it was loaded from. An invalid `X-Forwarded-Prefix` header gets `400` ([#2346](https://github.com/lakekeeper/lakekeeper/pull/2346)).
+- **S3 remote signing works for table locations with a space, `^` or non-ASCII letters** ([#2348](https://github.com/lakekeeper/lakekeeper/pull/2348)).
+- **Undrop returns `409`** while the expiration task is already deleting the table ([#2309](https://github.com/lakekeeper/lakekeeper/pull/2309)).
+- **Statistics set again for a snapshot** are returned when the table is loaded ([#2379](https://github.com/lakekeeper/lakekeeper/pull/2379)).
+- **A table lists only its own tasks**, also when it reuses the ID of a dropped table ([#2372](https://github.com/lakekeeper/lakekeeper/pull/2372)).
+- **Failed writes clean up:** unfinished S3 multipart uploads are aborted, and on ADLS a failed write deletes only the file it created ([#2369](https://github.com/lakekeeper/lakekeeper/pull/2369), [#2386](https://github.com/lakekeeper/lakekeeper/pull/2386)).
+- **S3 reads need less memory**, and a large read from S3, GCS or ADLS fails if a part has the wrong length ([#2370](https://github.com/lakekeeper/lakekeeper/pull/2370)).
+- **Storage checks:** an ADLS profile update keeps `account-name`, a credential must match the storage type of its warehouse, and S3 and STACKIT warehouses in one bucket must not overlap ([#2311](https://github.com/lakekeeper/lakekeeper/pull/2311), [#2317](https://github.com/lakekeeper/lakekeeper/pull/2317)).
+- **Soft-deletion `expiration-seconds`** is limited to 100 years ([#2317](https://github.com/lakekeeper/lakekeeper/pull/2317)).
+- **Gzip metadata files** that decompress to more than 512 MiB are refused ([#2322](https://github.com/lakekeeper/lakekeeper/pull/2322)).
+- **Creating a namespace with an empty name** returns `400` ([#2359](https://github.com/lakekeeper/lakekeeper/pull/2359)).
+- **A table can remove any property**, including `write.metadata.path` ([#2323](https://github.com/lakekeeper/lakekeeper/pull/2323)).
+- **No in-app surveys** in the console; `LAKEKEEPER__UI__ENABLE_SURVEYS` is ignored ([#2371](https://github.com/lakekeeper/lakekeeper/pull/2371)).
+- **Security:** `parquet`, `url`, `serde_json`, `zstd`, `libz-sys` and `kube` updated (RUSTSEC-2026-0391, -0398, -0403, -0544, -0592, -0595, -0600, -0649, -0650, -0659) ([#2324](https://github.com/lakekeeper/lakekeeper/pull/2324), [#2341](https://github.com/lakekeeper/lakekeeper/pull/2341), [#2349](https://github.com/lakekeeper/lakekeeper/pull/2349), [#2377](https://github.com/lakekeeper/lakekeeper/pull/2377)).
+
+### Breaking Changes
+
+- **S3 remote signing refuses object tag requests until the storage profile sets `allow-object-tagging`.** Until then, Iceberg writes with `s3.write.tags.*` and deletes with `s3.delete.tags.*` fail ([#2390](https://github.com/lakekeeper/lakekeeper/pull/2390)).
+- **S3 remote signing refuses requests that copy an object** ([#2390](https://github.com/lakekeeper/lakekeeper/pull/2390)).
+
+### Upgrade Notes
+
+- **A configured Postgres root certificate is the only one trusted.** With `verify-ca` or `verify-full`, add every CA that signs your database's certificate to that file before you upgrade. See [Persistence Store](https://docs.lakekeeper.io/docs/0.15.x/configuration/#persistence-store) ([#2352](https://github.com/lakekeeper/lakekeeper/pull/2352)).
+
 ## v0.15.1 (2026-11-15)
 
 ### Features
@@ -467,7 +502,7 @@ Records from v0.14.2 carry `audit_format` **1.0** (unchanged).
 
     ```text
     role delete          force   revokes the grants the role still holds
-    warehouse delete     force   deletes a protected warehouse and everything in it
+    warehouse delete     force   deletes a protected warehouse; it must still be empty
     generic-table drop   force   skips the warehouse's soft-deletion window
                          purge   deletes the data files
     ```

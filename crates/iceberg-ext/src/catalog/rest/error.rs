@@ -322,7 +322,9 @@ impl ErrorModel {
                     .chain(std::iter::once(detail.to_string()))
                     .collect(),
             )
-            .source(io_error.into_source().map(Into::into))
+            // Kept whole, so callers can still read what the storage reported, such as
+            // whether it answered at all.
+            .source(Some(Box::new(io_error)))
             .build()
     }
 
@@ -523,6 +525,23 @@ mod tests {
         );
         let model = ErrorModel::from_io_error(io_error, "Storage operation failed.");
         assert_eq!(model.code, StatusCode::PRECONDITION_FAILED.as_u16());
+    }
+
+    #[test]
+    fn io_errors_stay_the_typed_source() {
+        let io_error = lakekeeper_io::IOError::new(
+            lakekeeper_io::ErrorKind::ServiceUnavailable,
+            "connection refused",
+            "s3://bucket/key".to_string(),
+        )
+        .set_no_response(true);
+        let model = ErrorModel::from_io_error(io_error, "Storage operation failed.");
+        let source = model
+            .source
+            .as_deref()
+            .and_then(|source| source.downcast_ref::<lakekeeper_io::IOError>())
+            .expect("the IO error is the source");
+        assert!(source.no_response());
     }
 
     #[tokio::test]

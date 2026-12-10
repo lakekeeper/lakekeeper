@@ -13,10 +13,11 @@ use crate::{
     request_metadata::RequestMetadata,
     server::{maybe_get_secret, require_warehouse_id},
     service::{
-        CatalogGenericTableOps, CatalogStore, Result, SecretStore, State, TabularListFlags,
-        Transaction,
-        authz::{Authorizer, CatalogGenericTableAction},
+        CachePolicy, CatalogGenericTableOps, CatalogStore, Result, SecretStore, State,
+        TabularIdentBorrowed, TabularListFlags, Transaction,
+        authz::{AuthZGenericTableOps as _, Authorizer, CatalogGenericTableAction},
         events::{APIEventContext, context::ResolvedGenericTable},
+        requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
     },
 };
 
@@ -37,28 +38,42 @@ pub(super) async fn load_generic_table<C: CatalogStore, A: Authorizer + Clone, S
 
     let table_ident = TableIdent::new(namespace.clone(), table_name.clone());
 
+    let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_generic_table(
-        Arc::new(request_metadata.clone()),
+        Arc::clone(&request_metadata),
         state.v1_state.events.clone(),
         warehouse_id,
         table_ident.clone(),
         CatalogGenericTableAction::GetMetadata,
     );
 
-    // load() doesn't yet expose `referenced_by`; reuse the chain-aware helper with None
-    // so the topology matches credentials and the three actions batch into one round-trip.
-    let (event_ctx, (warehouse, _ns, gt_tabular, storage_permissions)) = event_ctx.emit_authz(
-        super::credentials::authorize_load_generic_table::<C, A>(
-            &request_metadata,
-            table_ident.clone(),
-            warehouse_id,
-            TabularListFlags::active(),
-            state.v1_state.authz.clone(),
-            state.v1_state.catalog.clone(),
-            None,
-        )
-        .await,
+    // A load of a generic table names no `referenced-by` list: its chain is the target.
+    let chain = RequestedLoadChain::new(
+        &request_metadata,
+        warehouse_id,
+        TabularIdentBorrowed::GenericTable(&table_ident),
+        None,
     )?;
+    let authz_result = async {
+        let flags = TabularListFlags::active();
+        let chain = resolve_load_chain(
+            &state.v1_state,
+            CachePolicy::Use,
+            &chain,
+            flags,
+            TargetTags::Skip,
+        )
+        .await?;
+        state
+            .v1_state
+            .authz
+            .require_generic_table_load(&request_metadata, chain)
+            .await
+    }
+    .await;
+    let (event_ctx, (generic_table, storage_permissions)) =
+        event_ctx.record_authorization_result(authz_result)?;
+    let (warehouse, _, gt_tabular) = generic_table.into_parts();
 
     // Load by the authz-resolved id, not by (namespace_id, name). Closes the
     // TOCTOU window where a concurrent rename + create-with-same-name between

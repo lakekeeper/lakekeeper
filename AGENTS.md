@@ -98,10 +98,10 @@ Applies to `docs/docs/*.md` and `site/docs/`. Release notes: also follow `.githu
 
 Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the reference.
 
-- Validate request inputs (query parsing, `require_project_id(None)`, request shape) with `?` before authorizing; such errors emit no event. From the first authorization step on, audit every failure: role resolution, catalog fetches, authz and serialization go inside the single `Result` passed to one `event_ctx.emit_authz(...)?`. Report a denial found before `emit_authz` with `event_ctx.emit_early_authz_failure(...)`, and one found after it, on the checked context `emit_authz` returns, with `emit_late_authz_failure(...)`.
-- Use `require_*_presence` to fold `Result<Option<T>, CatalogError>` into `AuthZError`.
+- Validate request inputs (query parsing, `require_project_id(None)`, request shape) with `?` before authorizing; such errors emit no event. From the first authorization step on, audit every failure: role resolution, catalog fetches, authz and serialization go inside the single `Result` passed to one `event_ctx.record_authorization_result(...)?`. Report a denial found before `record_authorization_result` with `event_ctx.record_early_authorization_failure(...)`, and one found after it, on the checked context `record_authorization_result` returns, with `record_late_authorization_failure(...)`.
+- Load the objects a request names with the `resolve_*` functions of `service::requested_objects`, and decide on them with the `require_*` methods; the decision answers for a missing object. `require_*_presence` remains for warehouses, roles and tag definitions, to fold the store's lookup result into `AuthZError`.
 - Match `APIEventContext::for_*` to the actual target resource — never default to `for_server`.
-- Give a check of another action on another entity (for example `modify_soft_deletion` on the warehouse of a forced drop) its own record: build an `APIEventContext` for that entity after the call's own `emit_authz`.
+- Give a check of another action on another entity (for example `modify_soft_deletion` on the warehouse of a forced drop) its own record: build an `APIEventContext` for that entity after the call's own `record_authorization_result`.
 - Never format errors into user-facing messages. Attach typed errors via `.source(Some(Box::new(e)))`.
 
 ## Audit Log
@@ -114,6 +114,7 @@ Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the re
 - Never add a `_ =>` arm to an `action_descriptor` match: a new action would emit no context.
 - A fixture must describe a record the server can produce: build it from `action_descriptor()` or the handler's `event_actions()`. Add one for every new emission path, and extend `crates/lakekeeper-integration-tests/tests/integration/audit_corpus.rs` for every new record shape.
 - Never suppress a log line because "the audit record covers it" without asking `crate::audit::log_enabled()` first.
+- Send audit records to a new destination through an `AuditSink` that reads `AuditDelivery::fields()`. Never encode a record anywhere else.
 - After a change: `just update-audit-fixtures` and `just update-audit-schema`, review both diffs, commit, then run `just check-audit-format` (it reads `HEAD`). Never edit `AUDIT_FORMAT`, the fixtures or `docs/docs/audit/schema.json` by hand.
 
 ## Rules

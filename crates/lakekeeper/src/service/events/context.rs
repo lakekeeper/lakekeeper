@@ -4,7 +4,6 @@ use iceberg::TableIdent;
 use iceberg_ext::catalog::{TableUpdateKind, rest::ErrorModel};
 use lakekeeper_io::s3::S3Location;
 use strum::VariantArray;
-use tracing::Instrument;
 
 use crate::{
     ProjectId, WarehouseId,
@@ -34,6 +33,7 @@ use crate::{
             Authorization, AuthorizationError, AuthorizationFailedEvent,
             AuthorizationFailureReason, AuthorizationFailureSource, AuthorizationSucceededEvent,
             EventDispatcher, IdempotentReplayEvent, backends::audit::SubjectRecord,
+            dispatch::dispatch_inline_or_spawn,
         },
         idempotency::IdempotencyKey,
         storage::StoragePermissions,
@@ -752,6 +752,8 @@ pub enum ManagementAction {
                    principal_scope, privilege_scope, privileges, resource_types, root_level"
     )]
     RevokeSubtreeGrants,
+    /// Bootstrap the server: the caller becomes its first administrator.
+    Bootstrap,
 }
 
 /// The actions the authentication layer checks.
@@ -770,6 +772,18 @@ impl APIEventActions for ServerActionSearchUsers {
         vec![
             ActionDescriptor::builder()
                 .action_name(ManagementAction::SearchUsers.as_wire())
+                .build(),
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerActionBootstrap {}
+impl APIEventActions for ServerActionBootstrap {
+    fn event_actions(&self) -> Vec<ActionDescriptor> {
+        vec![
+            ActionDescriptor::builder()
+                .action_name(ManagementAction::Bootstrap.as_wire())
                 .build(),
         ]
     }
@@ -925,7 +939,7 @@ where
     pub(super) _authz: std::marker::PhantomData<Z>,
     pub(super) extra_context: BTreeMap<&'static str, ContextEntry>,
     /// When `Some`, replaces the per-(entity, action) default that
-    /// `emit_authz`/`emit_authz_failure_event` would otherwise synthesise.
+    /// `record_authorization_result`/`emit_authz_failure_event` would otherwise synthesise.
     /// Used by batch-style call sites (e.g. `introspect_permissions`) to
     /// attach one entry per inner check.
     pub(super) authorizations_override: Option<Vec<Authorization>>,
@@ -1397,7 +1411,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     ///
     /// Consumes `self` and returns an `AuthzChecked` context on success,
     /// ensuring this can only be called once per context.
-    pub fn emit_authz<T, E>(
+    pub fn record_authorization_result<T, E>(
         self,
         result: Result<T, E>,
     ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
@@ -1426,13 +1440,9 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
                     authorizations,
                 };
                 let dispatcher = self.dispatcher.clone();
-                let span = tracing::Span::current();
-                tokio::spawn(
-                    async move {
-                        let () = dispatcher.authorization_succeeded(event).await;
-                    }
-                    .instrument(span),
-                );
+                dispatch_inline_or_spawn(async move {
+                    dispatcher.authorization_succeeded(event).await;
+                });
                 Ok((self.into(), value))
             }
             Err(e) => Err(self.emit_authz_failure_event(e)),
@@ -1443,7 +1453,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     /// than executed.
     ///
     /// Emits the entity and action the *caller named*, since a replay resolves
-    /// nothing. Consumes `self` like [`Self::emit_authz`], so one binding cannot
+    /// nothing. Consumes `self` like [`Self::record_authorization_result`], so one binding cannot
     /// both answer from a record and authorize. That is a guard against reuse,
     /// not a linearity guarantee — `APIEventContext` is `Clone`, so a caller who
     /// clones can still emit both, and only a test catches it.
@@ -1456,13 +1466,9 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
             idempotency_key,
         };
         let dispatcher = self.dispatcher;
-        let span = tracing::Span::current();
-        tokio::spawn(
-            async move {
-                let () = dispatcher.idempotent_replay_served(event).await;
-            }
-            .instrument(span),
-        );
+        dispatch_inline_or_spawn(async move {
+            dispatcher.idempotent_replay_served(event).await;
+        });
     }
 }
 
@@ -1482,7 +1488,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
 /// Two uses:
 /// * sub-filtering in list-style operations, where logging every filtered-out
 ///   entry would be too noisy;
-/// * mapping a failure that occurs *after* [`APIEventContext::emit_authz`] has
+/// * mapping a failure that occurs *after* [`APIEventContext::record_authorization_result`] has
 ///   already recorded the authorization outcome — the write half of a
 ///   check/apply split — so the outcome is not logged a second time under the
 ///   wrong label.
@@ -1490,7 +1496,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
 /// Not for a post-emit failure that is itself an authorization decision (an
 /// ownership guard, a lock). Those belong in the check half, so the request
 /// records one verdict; where the guard cannot be decided before the emit, use
-/// [`APIEventContext::emit_late_authz_failure`].
+/// [`APIEventContext::record_late_authorization_failure`].
 pub fn authz_to_error_no_audit(error: impl AuthorizationFailureSource) -> ErrorModel {
     error.into_error_model()
 }
@@ -1500,6 +1506,7 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
 {
     fn emit_authz_failure_event(&self, error: impl AuthorizationFailureSource) -> ErrorModel {
         let failure_reason = error.to_failure_reason();
+        let failure_entity_type = error.failure_entity_type();
         let mut error = error.into_error_model();
 
         // The audit record carries the same denial in more detail. Suppress the plain error
@@ -1509,6 +1516,13 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
         }
 
         let entities = Arc::new(self.user_provided_entity.event_entities());
+        // The entity that failed is worth naming only when the record does not name it.
+        let failure_entity_type = failure_entity_type.filter(|failed| {
+            !entities
+                .entities
+                .iter()
+                .any(|entity| entity.entity_type == *failed)
+        });
         let actions = Arc::new(self.action.event_actions());
         let synthesised_allowed = synthesised_allowed_for_failure(&failure_reason);
         let authorizations = Arc::new(self.authorizations_override.clone().unwrap_or_else(|| {
@@ -1525,18 +1539,15 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
             entities,
             actions,
             failure_reason,
+            failure_entity_type,
             error: Arc::new(AuthorizationError::clone_from_error_model(&error)),
             extra_context: Arc::new(self.extra_context.clone()),
             authorizations,
         };
         let dispatcher = self.dispatcher.clone();
-        let span = tracing::Span::current();
-        tokio::spawn(
-            async move {
-                let () = dispatcher.authorization_failed(event).await;
-            }
-            .instrument(span),
-        );
+        dispatch_inline_or_spawn(async move {
+            dispatcher.authorization_failed(event).await;
+        });
         error
     }
 }
@@ -1544,7 +1555,10 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
 impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     APIEventContext<P, T, A, AuthzUnchecked>
 {
-    pub fn emit_early_authz_failure(&self, error: impl AuthorizationFailureSource) -> ErrorModel {
+    pub fn record_early_authorization_failure(
+        &self,
+        error: impl AuthorizationFailureSource,
+    ) -> ErrorModel {
         self.emit_authz_failure_event(error)
     }
 }
@@ -1552,7 +1566,10 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
 impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     APIEventContext<P, T, A, AuthzChecked>
 {
-    pub fn emit_late_authz_failure(&self, error: impl AuthorizationFailureSource) -> ErrorModel {
+    pub fn record_late_authorization_failure(
+        &self,
+        error: impl AuthorizationFailureSource,
+    ) -> ErrorModel {
         self.emit_authz_failure_event(error)
     }
 }

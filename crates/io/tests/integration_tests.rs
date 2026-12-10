@@ -466,6 +466,40 @@ fn test_read_range_of_a_described_file_adls() -> anyhow::Result<()> {
     })
 }
 
+/// The cleanup of a dropped writer deletes the file the writer created, also after appends, and
+/// leaves a file another write put at the path since.
+#[cfg(feature = "storage-adls")]
+#[test]
+fn test_dropped_writer_deletes_only_its_own_file_adls() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let (storage, config) = create_adls_storage().await?;
+        let own = config.test_path("dropped-writer-own.bin");
+        let replaced = config.test_path("dropped-writer-replaced.bin");
+        let replacement = Bytes::from_static(b"replacement");
+
+        {
+            let mut writer = storage.writer(&own).await?;
+            // More than one request, so the writer appends before it is dropped.
+            writer.write(generate_test_data(5)).await?;
+        }
+        {
+            let mut writer = storage.writer(&replaced).await?;
+            writer.write(generate_test_data(5)).await?;
+            storage.write(&replaced, replacement.clone()).await?;
+        }
+
+        // The cleanup a dropped writer spawns gives up after 10 seconds.
+        sleep(Duration::from_secs(11)).await;
+        assert!(
+            !storage.exists(&own).await?,
+            "file {own} exists after its writer was dropped"
+        );
+        assert_eq!(storage.read_single(&replaced).await?, replacement);
+        storage.delete(&replaced).await?;
+        Ok(())
+    })
+}
+
 // // Performance tests for storage backend initialization
 // #[cfg(feature = "storage-in-memory")]
 // #[test]
@@ -3301,6 +3335,187 @@ fn test_unversioned_write_has_no_version_s3() -> anyhow::Result<()> {
     })
 }
 
+/// The multipart uploads pending under `path`.
+#[cfg(feature = "storage-s3")]
+async fn pending_uploads(
+    storage: &lakekeeper_io::s3::S3Storage,
+    path: &str,
+) -> anyhow::Result<usize> {
+    let (bucket, key) = path
+        .strip_prefix("s3://")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(|| anyhow::anyhow!("not an S3 path: {path}"))?;
+    let uploads = storage
+        .client()
+        .list_multipart_uploads()
+        .bucket(bucket)
+        .prefix(key)
+        .send()
+        .await?;
+    Ok(uploads.uploads().len())
+}
+
+/// Waits until no multipart upload is pending under `path`, and fails after 20 seconds:
+/// the abort of a dropped upload is limited to 10 seconds.
+#[cfg(feature = "storage-s3")]
+async fn assert_no_pending_upload(
+    storage: &lakekeeper_io::s3::S3Storage,
+    path: &str,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pending_uploads(storage, path).await? != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "multipart upload for {path} still pending 20s after it was dropped"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// An S3 request a [`RequestHold`] can hold.
+#[cfg(feature = "storage-s3")]
+#[derive(Debug, Clone, Copy)]
+enum S3Request {
+    CreateMultipartUpload,
+    UploadPart,
+    CompleteMultipartUpload,
+}
+
+#[cfg(feature = "storage-s3")]
+impl S3Request {
+    fn matches(self, request: &aws_smithy_runtime_api::client::orchestrator::HttpRequest) -> bool {
+        let query = request.uri().split_once('?').map_or("", |(_, query)| query);
+        let has_param = |name: &str| {
+            query
+                .split('&')
+                .any(|param| param.split('=').next() == Some(name))
+        };
+        match self {
+            Self::CreateMultipartUpload => request.method() == "POST" && has_param("uploads"),
+            Self::UploadPart => request.method() == "PUT" && has_param("partNumber"),
+            Self::CompleteMultipartUpload => request.method() == "POST" && has_param("uploadId"),
+        }
+    }
+}
+
+/// Where a [`RequestHold`] holds a request.
+#[cfg(feature = "storage-s3")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldPoint {
+    /// Before it is sent: the store has not handled it.
+    BeforeSending,
+    /// After its response arrived: the store has handled it.
+    AfterResponse,
+}
+
+/// Holds one kind of S3 request until released, so a test can drop a future while such a
+/// request is in flight.
+#[cfg(feature = "storage-s3")]
+#[derive(Debug)]
+struct RequestHold {
+    request: std::sync::Mutex<Option<(S3Request, HoldPoint)>>,
+    reached: tokio::sync::Notify,
+    released: tokio::sync::Semaphore,
+}
+
+#[cfg(feature = "storage-s3")]
+impl RequestHold {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            request: std::sync::Mutex::new(None),
+            reached: tokio::sync::Notify::new(),
+            released: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    /// Holds the requests of kind `request` at `point` from now on.
+    fn hold(&self, request: S3Request, point: HoldPoint) {
+        *self.request.lock().unwrap() = Some((request, point));
+    }
+
+    /// Where `request` is held, if it is.
+    fn point(
+        &self,
+        request: &aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    ) -> Option<HoldPoint> {
+        let held = *self.request.lock().unwrap();
+        held.filter(|(kind, _)| kind.matches(request))
+            .map(|(_, point)| point)
+    }
+
+    /// Waits until a request is held.
+    async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Holds the calling request until [`Self::release`].
+    async fn wait(&self) {
+        self.reached.notify_one();
+        // Fails once the hold is released.
+        let _ = self.released.acquire().await;
+    }
+
+    /// Lets every held and later request through.
+    fn release(&self) {
+        self.released.close();
+    }
+}
+
+/// HTTP connector whose requests a [`RequestHold`] can hold.
+#[cfg(feature = "storage-s3")]
+#[derive(Debug)]
+struct HoldingConnector {
+    inner: aws_smithy_runtime_api::client::http::SharedHttpConnector,
+    hold: std::sync::Arc<RequestHold>,
+}
+
+#[cfg(feature = "storage-s3")]
+impl aws_smithy_runtime_api::client::http::HttpConnector for HoldingConnector {
+    fn call(
+        &self,
+        request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+        let point = self.hold.point(&request);
+        let (inner, hold) = (self.inner.clone(), self.hold.clone());
+        aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
+            if point == Some(HoldPoint::BeforeSending) {
+                hold.wait().await;
+            }
+            let response = inner.call(request).await?;
+            if point == Some(HoldPoint::AfterResponse) {
+                hold.wait().await;
+            }
+            Ok(response)
+        })
+    }
+}
+
+/// S3 storage like [`create_s3_storage`] whose requests `hold` can hold.
+#[cfg(feature = "storage-s3")]
+async fn create_s3_storage_holding(
+    hold: &std::sync::Arc<RequestHold>,
+) -> anyhow::Result<(lakekeeper_io::s3::S3Storage, TestConfig)> {
+    use aws_smithy_runtime_api::client::http::{HttpClient as _, SharedHttpConnector};
+
+    let (storage, config) = create_s3_client_storage_in("LAKEKEEPER_TEST__S3_BUCKET").await?;
+    let s3_config = storage.client().config();
+    let inner = s3_config
+        .http_client()
+        .ok_or_else(|| anyhow::anyhow!("S3 client has no HTTP client"))?;
+    let hold = hold.clone();
+    let http_client =
+        aws_smithy_runtime_api::client::http::http_client_fn(move |settings, components| {
+            SharedHttpConnector::new(HoldingConnector {
+                inner: inner.http_connector(settings, components),
+                hold: hold.clone(),
+            })
+        });
+    let client =
+        aws_sdk_s3::Client::from_conf(s3_config.to_builder().http_client(http_client).build());
+    Ok((lakekeeper_io::s3::S3Storage::new(client, None), config))
+}
+
 /// A streaming multipart write dropped before `close` leaves no pending upload.
 #[cfg(feature = "storage-s3")]
 #[test]
@@ -3308,37 +3523,138 @@ fn test_dropped_writer_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
     execute_in_common_runtime(async {
         let (storage, config) = create_s3_client_storage_in("LAKEKEEPER_TEST__S3_BUCKET").await?;
         let path = config.test_path("dropped.bin");
-        let (bucket, key) = path
-            .strip_prefix("s3://")
-            .and_then(|rest| rest.split_once('/'))
-            .expect("s3 path");
-        let pending = || async {
-            let uploads = storage
-                .client()
-                .list_multipart_uploads()
-                .bucket(bucket)
-                .prefix(key)
-                .send()
-                .await?;
-            anyhow::Ok(uploads.uploads().len())
-        };
-
         {
             let mut writer = storage.writer(&path).await?;
             // More than one request, so the writer has started a multipart upload.
             writer.write(generate_test_data(30)).await?;
-            assert_eq!(pending().await?, 1);
+            assert_eq!(pending_uploads(&storage, &path).await?, 1);
         }
+        assert_no_pending_upload(&storage, &path).await
+    })
+}
 
-        // The writer gives its abort 10 seconds.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while pending().await? != 0 {
-            assert!(
-                Instant::now() < deadline,
-                "multipart upload for {path} still pending 20s after the writer was dropped"
-            );
-            sleep(Duration::from_millis(50)).await;
+/// A streaming writer dropped while it starts its multipart upload leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_writer_dropped_while_starting_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-while-starting.bin");
+        hold.hold(S3Request::CreateMultipartUpload, HoldPoint::AfterResponse);
+        {
+            let mut writer = storage.writer(&path).await?;
+            // 25 MiB: the writer starts a multipart upload.
+            let data = generate_test_data(25);
+            tokio::select! {
+                result = writer.write(data) => panic!("the write ended: {result:?}"),
+                () = hold.reached() => {}
+            }
+            // The store has started the upload; the writer has not received its id.
+            assert_eq!(pending_uploads(&storage, &path).await?, 1);
         }
+        hold.release();
+        assert_no_pending_upload(&storage, &path).await
+    })
+}
+
+/// A streaming writer dropped while `close` uploads its last part leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_writer_dropped_while_closing_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-while-closing.bin");
+        {
+            let mut writer = storage.writer(&path).await?;
+            // 25 MiB: the writer uploads one part and buffers the rest for `close`.
+            writer.write(generate_test_data(25)).await?;
+            hold.hold(S3Request::UploadPart, HoldPoint::AfterResponse);
+            tokio::select! {
+                result = writer.close() => panic!("close ended: {result:?}"),
+                () = hold.reached() => {}
+            }
+        }
+        hold.release();
+        assert_no_pending_upload(&storage, &path).await
+    })
+}
+
+/// A streaming writer dropped while `close` completes its upload leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_writer_dropped_while_completing_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-while-completing.bin");
+        {
+            let mut writer = storage.writer(&path).await?;
+            // 32 MiB: the writer uploads two parts and buffers nothing for `close`.
+            writer.write(generate_test_data(32)).await?;
+            hold.hold(S3Request::CompleteMultipartUpload, HoldPoint::BeforeSending);
+            tokio::select! {
+                result = writer.close() => panic!("close ended: {result:?}"),
+                () = hold.reached() => {}
+            }
+        }
+        hold.release();
+        assert_no_pending_upload(&storage, &path).await
+    })
+}
+
+/// A streaming writer whose `write` was dropped while a part uploads refuses to close, and
+/// dropping it leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_writer_after_a_dropped_write_refuses_to_close_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-while-uploading-a-part.bin");
+        hold.hold(S3Request::UploadPart, HoldPoint::AfterResponse);
+        {
+            let mut writer = storage.writer(&path).await?;
+            // 25 MiB: the writer starts a multipart upload and uploads one part.
+            let data = generate_test_data(25);
+            tokio::select! {
+                result = writer.write(data) => panic!("the write ended: {result:?}"),
+                () = hold.reached() => {}
+            }
+            hold.release();
+            // The part has left the writer's buffer: completing would leave it out.
+            let Err(lakekeeper_io::WriteError::IOError(error)) = writer.close().await else {
+                panic!("the writer closed after a dropped write");
+            };
+            assert_eq!(error.kind(), ErrorKind::ConditionNotMatch);
+            assert_eq!(
+                error.reason(),
+                "Cannot use a writer whose earlier write or close was cancelled"
+            );
+        }
+        assert_no_pending_upload(&storage, &path).await?;
+        assert!(!storage.exists(&path).await?);
         Ok(())
+    })
+}
+
+/// A write in one call dropped while it uploads its parts leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_write_dropped_while_uploading_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-write.bin");
+        hold.hold(S3Request::UploadPart, HoldPoint::AfterResponse);
+        // 25 MiB: the write is a multipart upload.
+        let data = generate_test_data(25);
+        tokio::select! {
+            result = storage.write(&path, data) => panic!("the write ended: {result:?}"),
+            () = hold.reached() => {}
+        }
+        hold.release();
+        assert_no_pending_upload(&storage, &path).await
     })
 }

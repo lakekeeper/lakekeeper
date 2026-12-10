@@ -435,6 +435,19 @@ async fn test_register_view_requires_the_register_right(pool: PgPool) {
         "warehouse:{:?}",
         CatalogWarehouseAction::RegisterView
     ));
+    // The warehouse is decided before the namespace: a caller who may not see the namespace
+    // either still gets the warehouse's refusal.
+    let namespace_id =
+        <PostgresBackend as lakekeeper::service::CatalogNamespaceOps>::get_namespace(
+            warehouse_id,
+            namespace.clone(),
+            ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .namespace_id();
+    authz.hide(&format!("namespace:{namespace_id}"));
     let listener = std::sync::Arc::new(CapturingAuthzListener::default());
     ctx.v1_state
         .events
@@ -487,10 +500,13 @@ async fn test_register_view_requires_the_register_right(pool: PgPool) {
         ]
     );
 
+    // Visible again, so that "not found" means the refused register wrote no view.
+    authz.unhide(&format!("namespace:{namespace_id}"));
     let err = load_view(ctx, warehouse_id, namespace, "registered")
         .await
         .unwrap_err();
     assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchViewException");
 }
 
 /// The register right on the warehouse is not enough: registering also needs `create_view` on

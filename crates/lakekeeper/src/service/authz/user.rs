@@ -9,6 +9,7 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogUserAction,
             IsAllowedActionError, MustUse, UserOrRole,
+            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -101,69 +102,50 @@ pub trait AuthZUserOps: Authorizer {
         user_id: &UserId,
         action: impl Into<Self::UserAction> + Send,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let [decision] = self
-            .are_allowed_user_actions_arr(metadata, for_user, &[(user_id, action.into())])
+        let decisions = self
+            .are_allowed_user_actions_vec(metadata, for_user, &[(user_id, action.into())])
             .await?
-            .into_inner();
+            .into_allowed();
+        let [decision] = decisions[..] else {
+            unreachable!("a batch of one action has one decision");
+        };
         Ok(decision.into())
     }
 
     async fn are_allowed_user_actions_vec<A: Into<Self::UserAction> + Send + Copy + Sync>(
         &self,
         metadata: &RequestMetadata,
-        mut for_user: Option<&UserOrRole>,
-        users_with_actions: &[(&UserId, A)],
-    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        if metadata.actor().to_user_or_role().as_ref() == for_user {
-            for_user = None;
-        }
-
-        if metadata.bypasses_control_plane_authz(for_user) {
-            Ok(vec![
-                AuthorizationDecision::allow();
-                users_with_actions.len()
-            ])
-        } else {
-            let converted = users_with_actions
-                .iter()
-                .map(|(id, action)| (*id, (*action).into()))
-                .collect::<Vec<_>>();
-            let decisions = self
-                .are_allowed_user_actions_impl(metadata, for_user, &converted)
-                .await?;
-
-            if decisions.len() != users_with_actions.len() {
-                return Err(AuthorizationCountMismatch::new(
-                    users_with_actions.len(),
-                    decisions.len(),
-                    "user",
-                )
-                .into());
-            }
-
-            Ok(decisions)
-        }
-        .map(MustUse::from)
-    }
-
-    async fn are_allowed_user_actions_arr<
-        const N: usize,
-        A: Into<Self::UserAction> + Send + Copy + Sync,
-    >(
-        &self,
-        metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
         users_with_actions: &[(&UserId, A)],
-    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
-        let result = self
-            .are_allowed_user_actions_vec(metadata, for_user, users_with_actions)
-            .await?
-            .into_allowed();
-        let n_returned = result.len();
-        let arr: [bool; N] = result
-            .try_into()
-            .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "user"))?;
-        Ok(MustUse::from(arr))
+    ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
+        let actions: Vec<((&UserId, Self::UserAction), _)> = users_with_actions
+            .iter()
+            .map(|(user_id, action)| {
+                (
+                    (*user_id, (*action).into()),
+                    AccessCheckFacts::CONTROL_PLANE,
+                )
+            })
+            .collect();
+        are_allowed_actions(
+            metadata,
+            None,
+            ActingPrincipal::for_user(for_user),
+            "user",
+            actions,
+            |undecided, principal| {
+                Box::pin(async move {
+                    self.are_allowed_user_actions_impl(
+                        metadata,
+                        principal.user.as_ref(),
+                        &undecided,
+                    )
+                    .await
+                })
+            },
+        )
+        .await
+        .map(MustUse::from)
     }
 
     async fn require_user_action(

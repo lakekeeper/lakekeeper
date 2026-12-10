@@ -29,7 +29,10 @@ pub struct DynAppConfig {
     pub pg_ssl_root_cert: Option<PathBuf>,
     pub pg_enable_statement_logging: bool,
     pub pg_test_before_acquire: bool,
-    pub pg_connection_max_lifetime: Option<u64>,
+    /// Seconds after which a pooled connection is closed and replaced; `0`
+    /// sets no limit. A connection holds on to its largest receive buffer
+    /// until it is closed.
+    pub pg_connection_max_lifetime: u64,
     pub pg_read_pool_connections: u32,
     pub pg_write_pool_connections: u32,
     pub pg_acquire_timeout: u64,
@@ -52,7 +55,7 @@ impl Default for DynAppConfig {
             pg_ssl_root_cert: None,
             pg_enable_statement_logging: false,
             pg_test_before_acquire: false,
-            pg_connection_max_lifetime: None,
+            pg_connection_max_lifetime: 1800,
             pg_read_pool_connections: 10,
             pg_write_pool_connections: 5,
             pg_acquire_timeout: 5,
@@ -305,6 +308,33 @@ mod tests {
         });
         figment::Jail::expect_with(|_jail| {
             assert_eq!(get_config().pg_schema, None);
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Error is wide; not worth boxing in test setup.
+    fn test_pg_connection_max_lifetime() {
+        figment::Jail::expect_with(|_jail| {
+            let config = get_config();
+            assert_eq!(config.pg_connection_max_lifetime, 1800);
+            assert_eq!(
+                config.to_pool_opts().get_max_lifetime(),
+                Some(std::time::Duration::from_secs(1800))
+            );
+            Ok(())
+        });
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__PG_CONNECTION_MAX_LIFETIME", "600");
+            assert_eq!(
+                get_config().to_pool_opts().get_max_lifetime(),
+                Some(std::time::Duration::from_secs(600))
+            );
+            Ok(())
+        });
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__PG_CONNECTION_MAX_LIFETIME", "0");
+            assert_eq!(get_config().to_pool_opts().get_max_lifetime(), None);
             Ok(())
         });
     }

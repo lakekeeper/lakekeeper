@@ -8,15 +8,20 @@ use typed_builder::TypedBuilder;
 use super::user::{CreateUserRequest, UserLastUpdatedWith, UserType, parse_create_user_request};
 use crate::{
     CONFIG, DEFAULT_PROJECT_ID,
-    api::{ApiContext, management::v1::ApiServer},
+    api::{ApiContext, IcebergErrorResponse, management::v1::ApiServer},
     request_metadata::RequestMetadata,
     service::{
-        Actor, ArcProjectId, CatalogStore, Result, SecretStore, State, Transaction, UserUpsertMode,
+        Actor, ArcProjectId, CatalogStore, Result, SecretStore, ServerId, State, Transaction,
+        UserUpsertMode,
         authz::{
             Authorizer, GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
             emit_bootstrap_grants_async, write_bootstrap_grants,
         },
-        events::APIEventContext,
+        events::{
+            APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
+            EventDispatcher,
+            context::{AuthzChecked, ServerActionBootstrap, Unresolved},
+        },
         maintenance_mode::{MAINTENANCE, MaintenanceMode},
         tasks::task_log_cleanup_queue,
     },
@@ -137,7 +142,7 @@ pub struct LicenseStatus {
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-#[allow(clippy::struct_excessive_bools)]
+#[allow(clippy::struct_excessive_bools)] // Each flag is its own field of the JSON response.
 pub struct ServerInfo {
     /// Deprecated alias of `lakekeeper-version`. Always equal to it; kept
     /// for clients that read the plain `version` field. New clients should
@@ -169,6 +174,11 @@ pub struct ServerInfo {
     /// Default Project ID. Null if not set
     #[cfg_attr(feature = "open-api", schema(value_type = Option::<String>))]
     pub default_project_id: Option<ArcProjectId>,
+    /// If true, the server creates no project other than the default project
+    /// and refuses to delete the default project. Clients should hide project
+    /// selection. Other projects that exist keep working and can be reached by
+    /// their ID.
+    pub single_project: bool,
     /// `AuthZ` backend in use.
     pub authz_backend: String,
     /// If using AWS system identities for S3 storage profiles are enabled.
@@ -254,6 +264,130 @@ pub struct MaintenanceModeResponse {
     pub hostname: Option<String>,
 }
 
+/// A refused bootstrap, recorded with the reason of where it was refused.
+#[derive(Debug)]
+pub(crate) enum BootstrapRefused {
+    /// [`Authorizer::can_bootstrap`] refused: a forbidden action, or an internal error when the
+    /// authorizer answers with a server error.
+    Authorizer(IcebergErrorResponse),
+    /// The server is not open for bootstrap: a forbidden action.
+    NotOpenForBootstrap(ErrorModel),
+    /// The server's state could not be read: an internal error of the catalog.
+    ServerInfoUnreadable(ErrorModel),
+}
+
+impl BootstrapRefused {
+    /// The refusal of a server that is bootstrapped already.
+    pub(crate) fn already_bootstrapped() -> Self {
+        Self::NotOpenForBootstrap(ErrorModel::bad_request(
+            "Catalog is not open for bootstrap",
+            "CatalogAlreadyBootstrapped",
+            None,
+        ))
+    }
+}
+
+impl AuthorizationFailureSource for BootstrapRefused {
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        match self {
+            Self::Authorizer(error)
+                if error.error.code >= http::StatusCode::INTERNAL_SERVER_ERROR.as_u16() =>
+            {
+                AuthorizationFailureReason::InternalAuthorizationError
+            }
+            Self::Authorizer(_) | Self::NotOpenForBootstrap(_) => {
+                AuthorizationFailureReason::ActionForbidden
+            }
+            Self::ServerInfoUnreadable(_) => AuthorizationFailureReason::InternalCatalogError,
+        }
+    }
+
+    fn into_error_model(self) -> ErrorModel {
+        match self {
+            Self::Authorizer(error) => error.error,
+            Self::NotOpenForBootstrap(error) | Self::ServerInfoUnreadable(error) => error,
+        }
+    }
+}
+
+/// Records whether the caller may bootstrap the server, and refuses if not: the authorizer
+/// decides, then the server's state is read, and a server that is not open for bootstrap
+/// refuses a caller the authorizer allows.
+async fn authorize_bootstrap<A: Authorizer, C: CatalogStore>(
+    authorizer: &A,
+    events: &EventDispatcher,
+    request_metadata: &Arc<RequestMetadata>,
+    catalog: C::State,
+) -> Result<APIEventContext<ServerId, Unresolved, ServerActionBootstrap, AuthzChecked>> {
+    let event_ctx = APIEventContext::for_server(
+        request_metadata.clone(),
+        events.clone(),
+        ServerActionBootstrap {},
+        authorizer.server_id(),
+    );
+    let authz_result = async {
+        authorizer
+            .can_bootstrap(event_ctx.request_metadata())
+            .await
+            .map_err(BootstrapRefused::Authorizer)?;
+        let server_info = C::get_server_info(catalog)
+            .await
+            .map_err(BootstrapRefused::ServerInfoUnreadable)?;
+        if server_info.is_open_for_bootstrap() {
+            Ok(())
+        } else {
+            Err(BootstrapRefused::already_bootstrapped())
+        }
+    }
+    .await;
+    let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+    Ok(event_ctx)
+}
+
+/// Creates the default project `default_project_id` if it does not exist yet.
+async fn create_default_project<C: CatalogStore, A: Authorizer>(
+    authorizer: &A,
+    events: &EventDispatcher,
+    catalog: C::State,
+    request_metadata: &Arc<RequestMetadata>,
+    default_project_id: &ArcProjectId,
+) -> Result<()> {
+    let mut t = C::Transaction::begin_write(catalog).await?;
+    if C::get_project(default_project_id, t.transaction())
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    C::create_project(
+        default_project_id,
+        "Default Project".to_string(),
+        t.transaction(),
+    )
+    .await?;
+    task_log_cleanup_queue::create_project_schedule::<C>(
+        default_project_id.clone(),
+        t.transaction(),
+    )
+    .await?;
+    authorizer
+        .create_project(request_metadata, default_project_id)
+        .await?;
+    // Bootstrapping without authentication has no acting identity, so the
+    // default project starts with no owner. The helper answers that.
+    let bootstrap_grants = write_bootstrap_grants::<C, A>(
+        authorizer,
+        request_metadata,
+        &GrantResource::Project((**default_project_id).clone()),
+        t.transaction(),
+    )
+    .await?;
+    t.commit().await?;
+
+    emit_bootstrap_grants_async(events, request_metadata.clone(), bootstrap_grants);
+    Ok(())
+}
+
 impl<C: CatalogStore, A: Authorizer, S: SecretStore> Service<C, A, S> for ApiServer<C, A, S> {}
 
 #[async_trait::async_trait]
@@ -286,30 +420,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // AuthZ just checks if the request metadata could be added as the servers
         // global admin
         let authorizer = state.v1_state.authz;
-        authorizer.can_bootstrap(&request_metadata).await?;
+        let request_metadata = Arc::new(request_metadata);
+        let event_ctx = authorize_bootstrap::<_, C>(
+            &authorizer,
+            &state.v1_state.events,
+            &request_metadata,
+            state.v1_state.catalog.clone(),
+        )
+        .await?;
 
         // ------------------- Business Logic -------------------
-        let server_info = C::get_server_info(state.v1_state.catalog.clone()).await?;
-        let open_for_bootstrap = server_info.is_open_for_bootstrap();
-
-        if !open_for_bootstrap {
-            return Err(ErrorModel::bad_request(
-                "Catalog is not open for bootstrap",
-                "CatalogAlreadyBootstrapped",
-                None,
-            )
-            .into());
-        }
-
         let mut t = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
         let success = C::bootstrap(accept_terms_of_use, t.transaction()).await?;
         if !success {
-            return Err(ErrorModel::bad_request(
+            let concurrent = ErrorModel::bad_request(
                 "Concurrent bootstrap detected, catalog already bootstrapped",
                 "ConcurrentBootstrap",
                 None,
-            )
-            .into());
+            );
+            let refused = BootstrapRefused::NotOpenForBootstrap(concurrent);
+            return Err(event_ctx.record_late_authorization_failure(refused).into());
         }
 
         // Create user in the catalog
@@ -351,49 +481,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await?;
         t.commit().await?;
 
-        let request_metadata_arc = Arc::new(request_metadata.clone());
         state
             .v1_state
             .events
-            .users_written_async(user_write, Some(&request_metadata_arc));
-        emit_bootstrap_grants_async(&state.v1_state.events, request_metadata_arc, server_grants);
+            .users_written_async(user_write, Some(&request_metadata));
+        emit_bootstrap_grants_async(
+            &state.v1_state.events,
+            request_metadata.clone(),
+            server_grants,
+        );
 
         // If default project is specified, and the project does not exist, create it
         if let Some(default_project_id) = DEFAULT_PROJECT_ID.as_ref() {
-            let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
-            let p = C::get_project(default_project_id, t.transaction()).await?;
-            if p.is_none() {
-                C::create_project(
-                    default_project_id,
-                    "Default Project".to_string(),
-                    t.transaction(),
-                )
-                .await?;
-                task_log_cleanup_queue::create_project_schedule::<C>(
-                    default_project_id.clone(),
-                    t.transaction(),
-                )
-                .await?;
-                authorizer
-                    .create_project(&request_metadata, default_project_id)
-                    .await?;
-                // Bootstrapping without authentication has no acting identity, so the
-                // default project starts with no owner. The helper answers that.
-                let bootstrap_grants = write_bootstrap_grants::<C, A>(
-                    &authorizer,
-                    &request_metadata,
-                    &GrantResource::Project((**default_project_id).clone()),
-                    t.transaction(),
-                )
-                .await?;
-                t.commit().await?;
-
-                emit_bootstrap_grants_async(
-                    &state.v1_state.events,
-                    Arc::new(request_metadata.clone()),
-                    bootstrap_grants,
-                );
-            }
+            create_default_project::<C, A>(
+                &authorizer,
+                &state.v1_state.events,
+                state.v1_state.catalog,
+                &request_metadata,
+                default_project_id,
+            )
+            .await?;
         }
 
         Ok(())
@@ -432,6 +539,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             bootstrapped: !server_data.is_open_for_bootstrap(),
             server_id: *server_data.server_id(),
             default_project_id: DEFAULT_PROJECT_ID.clone(),
+            single_project: CONFIG.single_project,
             authz_backend: A::implementation_name().to_string(),
             aws_system_identities_enabled: CONFIG.enable_aws_system_credentials,
             azure_system_identities_enabled: CONFIG.enable_azure_system_credentials,
@@ -467,7 +575,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             state.v1_state.authz.server_id(),
         );
         let authz_result = InstanceAdminAuthorizer::require(event_ctx.request_metadata(), action);
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mode = MAINTENANCE.set(request.mode).map_err(ErrorModel::from)?;
@@ -488,8 +596,60 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
 #[cfg(test)]
 mod tests {
-    use super::managed_role_providers_sorted;
+    use super::{
+        AuthorizationFailureReason, AuthorizationFailureSource as _, BootstrapRefused, ErrorModel,
+        managed_role_providers_sorted,
+    };
     use crate::service::{RoleProviderId, authz::tests::HidingAuthorizer};
+
+    /// A refused bootstrap is a forbidden action; a server error of the authorizer is an
+    /// internal error of the authorizer, and a failed read of the server's state one of the
+    /// catalog. The caller gets the error of the refusal.
+    #[test]
+    fn a_refused_bootstrap_records_what_happened() {
+        let refused = BootstrapRefused::Authorizer(
+            ErrorModel::unauthorized(
+                "Anonymous users cannot bootstrap",
+                "AnonymousBootstrap",
+                None,
+            )
+            .into(),
+        );
+        assert_eq!(
+            refused.to_failure_reason(),
+            AuthorizationFailureReason::ActionForbidden
+        );
+        assert_eq!(refused.into_error_model().r#type, "AnonymousBootstrap");
+
+        let failed = BootstrapRefused::Authorizer(
+            ErrorModel::internal("The authorizer is down", "AuthorizerDown", None).into(),
+        );
+        assert_eq!(
+            failed.to_failure_reason(),
+            AuthorizationFailureReason::InternalAuthorizationError
+        );
+
+        let bootstrapped = BootstrapRefused::already_bootstrapped();
+        assert_eq!(
+            bootstrapped.to_failure_reason(),
+            AuthorizationFailureReason::ActionForbidden
+        );
+        assert_eq!(
+            bootstrapped.into_error_model().r#type,
+            "CatalogAlreadyBootstrapped"
+        );
+
+        let unreadable = BootstrapRefused::ServerInfoUnreadable(ErrorModel::internal(
+            "The catalog is down",
+            "CatalogDown",
+            None,
+        ));
+        assert_eq!(
+            unreadable.to_failure_reason(),
+            AuthorizationFailureReason::InternalCatalogError
+        );
+        assert_eq!(unreadable.into_error_model().r#type, "CatalogDown");
+    }
 
     /// The list must mirror the authorizer's deny-set, sorted. A client gates its
     /// role-editing affordances on this, so a drift between the two would offer

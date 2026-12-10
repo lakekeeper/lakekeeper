@@ -17,8 +17,9 @@ Some Lakekeeper endpoints return links pointing at Lakekeeper itself. By default
 | Variable | Example | Default | Description |
 |---|---|---|---|
 | `LAKEKEEPER__BASE_URI` | `https://example.com:8181` | `None` | Optional base-URL where the catalog is externally reachable. Default: `None`. See [Routing and Base-URL](#routing-and-base-url). |
-| `LAKEKEEPER__ENABLE_DEFAULT_PROJECT` | `true` | `true` | If `true`, a default Project ID is used when the user does not specify a project when connecting (via the `x-project-id` header). The value is `LAKEKEEPER__DEFAULT_PROJECT_ID` if set, otherwise the NIL Project ID ("00000000-0000-0000-0000-000000000000"). This option is enabled by default, which we recommend for all single-project (single-tenant) setups. |
+| `LAKEKEEPER__ENABLE_DEFAULT_PROJECT` | `true` | `true` | If `true`, a default Project ID is used when the user does not specify a project when connecting (via the `x-project-id` header). The value is `LAKEKEEPER__DEFAULT_PROJECT_ID` if set, otherwise the NIL Project ID ("00000000-0000-0000-0000-000000000000"). This option is enabled by default, which we recommend for all setups with one project (single-tenant). |
 | `LAKEKEEPER__DEFAULT_PROJECT_ID` | _unset_ (uses NIL Project ID) | `None` | Project ID used as the default when a request does not specify one and `LAKEKEEPER__ENABLE_DEFAULT_PROJECT` is `true`. Example: `019fc668-050d-7491-8743-55b537c7c4af`. Set this to serve a single non-NIL project without requiring clients to send the `x-project-id` header (e.g. query engines addressing a warehouse by bare name). **Omit the variable** to keep the NIL Project ID as the default. |
+| `LAKEKEEPER__SINGLE_PROJECT` | `true` | `false` | If `true`, the server creates no project other than the default project and refuses to delete the default project. It reports this in the server info, so that the UI can hide project selection. Projects that exist already keep working. Requires `LAKEKEEPER__ENABLE_DEFAULT_PROJECT`. |
 | `LAKEKEEPER__RESERVED_NAMESPACES` | `system,examples,information_schema` | — | Reserved Namespaces that cannot be created via the REST interface |
 | `LAKEKEEPER__METRICS__PORT` | `9000` | `9000` | Port where the Prometheus metrics endpoint is reachable. |
 | `LAKEKEEPER__LISTEN_PORT` | `8181` | `8181` | Port Lakekeeper listens on. |
@@ -73,11 +74,11 @@ Lakekeeper supports configuring separate database URLs for read and write operat
 | `LAKEKEEPER__PG_PASSWORD` | `password` | — | Password for authentication |
 | `LAKEKEEPER__PG_DATABASE` | `iceberg` | — | Database name |
 | `LAKEKEEPER__PG_SCHEMA` | `lakekeeper` | — | Schema holding Lakekeeper's tables. Unset by default, meaning `public`. See [Using a non-`public` Postgres schema](#using-a-non-public-postgres-schema). |
-| `LAKEKEEPER__PG_SSL_MODE` | `require` | — | SSL mode (disable, allow, prefer, require) |
-| `LAKEKEEPER__PG_SSL_ROOT_CERT` | `/path/to/root/cert` | — | Path to SSL root certificate |
+| `LAKEKEEPER__PG_SSL_MODE` | `verify-full` | `prefer` | [SSL mode](https://www.postgresql.org/docs/current/libpq-ssl.html#LIBPQ-SSL-SSLMODE-STATEMENTS): `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. `disable` and `allow` connect without TLS. Only `verify-ca` and `verify-full` check the server's certificate, and only `verify-full` also checks its host name. Use `verify-ca` only together with `LAKEKEEPER__PG_SSL_ROOT_CERT`. With a connection string, set `sslmode` in it: this variable is then not used. |
+| `LAKEKEEPER__PG_SSL_ROOT_CERT` | `/path/to/root/cert` | — | Path to a file with the CA certificates that sign the database's certificate. With `verify-ca` or `verify-full`, Lakekeeper then trusts only these certificates. If no root certificate is set, here or as `sslrootcert` in a connection string, these modes trust the public certificate authorities built into Lakekeeper. |
 | `LAKEKEEPER__PG_ENABLE_STATEMENT_LOGGING` | `true` | — | Enable SQL statement logging |
 | `LAKEKEEPER__PG_TEST_BEFORE_ACQUIRE` | `true` | — | Test connections before acquiring from the pool |
-| `LAKEKEEPER__PG_CONNECTION_MAX_LIFETIME` | `1800` | — | Maximum lifetime of connections in seconds |
+| `LAKEKEEPER__PG_CONNECTION_MAX_LIFETIME` | `1800` | `1800` | Seconds after which Lakekeeper closes a database connection and opens a new one. This frees memory that a connection keeps after reading large table metadata. `0` turns the limit off. |
 | `LAKEKEEPER__PG_ACQUIRE_TIMEOUT` | `10` | `5` | Timeout to acquire a new postgres connection in seconds. |
 
 #### Required Postgres extensions
@@ -332,7 +333,7 @@ A token is routed to the **first** authenticator whose `iss` set contains the to
 | `__URI` | Yes | `https://company.okta.com` | OIDC provider URI (must expose `.well-known/openid-configuration`). |
 | `__AUDIENCE` | No (strongly recommended) | `lakekeeper,warehouse` | Expected audience(s) for tokens. If set, the token's `aud` must contain at least one of the configured audiences; provide multiple as a comma-separated list and a token is accepted if its `aud` matches any one of them (OR). If unset, audience validation is **skipped** — tokens for any audience are accepted as long as signature and issuer validate. Set this in production. |
 | `__ADDITIONAL_ISSUERS` | No | `https://sts.windows.net/tenant/` | Additional issuers to trust (comma-separated). |
-| `__SCOPE` | No | `lakekeeper` | Scope that must be present in tokens (`scope` claim, or `scp` if absent; string or array). |
+| `__SCOPE` | No | `lakekeeper` | Scope that must be present in tokens (`scope` claim, or `scp` if `scope` is absent or carries no scopes; string or array). |
 | `__REQUIRED_CLAIMS__<RULE>__…` | No | `__REQUIRED_CLAIMS__ORG__CLAIM=organizations` <br> `__REQUIRED_CLAIMS__ORG__ANY_OF='[tenant-a]'` | Rules a verified token must satisfy for this provider. See [Required Claims](#required-claims). |
 | `__SUBJECT_CLAIMS` | No | `sub` or `oid,sub` | Claim paths to use as user ID (comma-separated, in order of preference). Dot notation nests, as for `ROLES_CLAIM`. Defaults to `oid,sub`. |
 | `__ROLES_CLAIM` | No | `resource_access.lakekeeper.roles` | Claim to use in provided JWT tokens to extract roles. |
@@ -446,7 +447,8 @@ We strongly recommend bootstrapping new deployments with authorization already e
 | `LAKEKEEPER__OPENFGA__API_KEY` | `my-api-key` | — | The API Key used for [Pre-shared key authentication](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga#pre-shared-key-authentication) to OpenFGA. If `LAKEKEEPER__OPENFGA__CLIENT_ID` is set, the API Key is ignored. If neither API Key nor Client ID is specified, no authentication is used. |
 | `LAKEKEEPER__OPENFGA__CLIENT_ID` | `12345` | — | The Client ID to use for Authenticating if OpenFGA is secured via [OIDC](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga#oidc). |
 | `LAKEKEEPER__OPENFGA__CLIENT_SECRET` | `abcd` | — | Client Secret for the Client ID. |
-| `LAKEKEEPER__OPENFGA__TOKEN_ENDPOINT` | `https://keycloak.example.com/realms/master/protocol/openid-connect/token` | — | Token Endpoint to use when exchanging client credentials for an access token for OpenFGA. Required if Client ID is set |
+| `LAKEKEEPER__OPENFGA__TOKEN_ENDPOINT` | `https://keycloak.example.com/realms/master/protocol/openid-connect/token` | — | Token Endpoint to use when exchanging client credentials for an access token for OpenFGA. Required if Client ID is set. The URL must use `https`. `http` works only if the host is `localhost` or a loopback address (`127.0.0.0/8`, `::1`), or if `LAKEKEEPER__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT` is `true`. |
+| `LAKEKEEPER__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT` | `true` | `false` | Allow an `http` Token Endpoint on any host. Over `http`, Lakekeeper sends the client secret and receives the access token without TLS. Set it only if the network already encrypts and authenticates this connection, for example a service mesh that enforces mutual TLS between Lakekeeper and the identity provider, or for local development. See [Gotchas](./gotchas.md#lakekeeper-does-not-start-because-the-openfga-token-endpoint-uses-http). |
 | `LAKEKEEPER__OPENFGA__SCOPE` | `openfga` | — | Additional scopes to request in the Client Credential flow. |
 | `LAKEKEEPER__OPENFGA__AUTHORIZATION_MODEL_PREFIX` | `collaboration` | — | Explicitly set the Authorization model prefix. Defaults to `collaboration` if not set. We recommend to use this setting only in combination with `LAKEKEEPER__OPENFGA__AUTHORIZATION_MODEL_VERSION`. |
 | `LAKEKEEPER__OPENFGA__AUTHORIZATION_MODEL_VERSION` | `<major>.<minor>` | — | Version of the OpenFGA authorization model that the server uses. If it is not set, the server uses the model version that `lakekeeper migrate` of the same release installs. If it is set, `lakekeeper migrate` does not change OpenFGA, and the server uses the model with this version. With the default model prefix `collaboration`, this is one of Lakekeeper's own models, and the version must be the one that your Lakekeeper release installs. To use a model that you manage outside of Lakekeeper, also set `LAKEKEEPER__OPENFGA__AUTHORIZATION_MODEL_PREFIX`. Such a model must contain every type and relation that the server checks or writes, with the names of the model version that your release installs. It can contain more. The server compares only the names, not the definitions. The model must already exist in the store. If any of this is not true, the server does not start, and the error says what is wrong. |
@@ -495,7 +497,6 @@ When using the built-in UI which is hosted as part of the Lakekeeper binary, mos
 | `LAKEKEEPER__UI__OPENID_POST_LOGOUT_REDIRECT_DISABLED` | `false` | — | If `true`, the UI omits the `post_logout_redirect_uri` parameter entirely on logout (it is optional per the OIDC RFC). Use for IdPs that reject any non-registered post-logout URL. Defaults to `false`. |
 | `LAKEKEEPER__UI__LAKEKEEPER_URL` | `https://example.com/lakekeeper` | — | URI where the users browser can reach Lakekeeper. Defaults to the value of `LAKEKEEPER__BASE_URI`. If neither is set, the UI uses the same host and path prefix it was loaded from. |
 | `LAKEKEEPER__UI__OPENID_TOKEN_TYPE` | `access_token` | — | The token type to use for authenticating to Lakekeeper. The default value `access_token` works for most IdPs. Some IdPs, such as the Google Identity Platform, recommend the use of the OIDC ID Token instead. To use the ID token instead of the access token for Authentication, specify a value of `id_token`. Possible values are `access_token` and `id_token`. |
-| `LAKEKEEPER__UI__ENABLE_SURVEYS` | `true` | — | The UI occasionally shows in-app user surveys to gather feedback on Lakekeeper. All responses are collected anonymously. Set to `false` to opt out; the UI then never initializes the survey SDK and makes no third-party requests. Defaults to `true`. |
 | `LAKEKEEPER__UI__BRANDING`<span class="lkp"></span> | `eyJ0aGVtZXMiOns...` | — | Base64-encoded JSON that white-labels the UI with custom theme colors and partner logos. See [UI Branding](./ui-branding.md). Lakekeeper Plus only. |
 | `LAKEKEEPER__UI__STORAGE_PROVIDERS_ORDER`<span class="lkp"></span> | `stackit,aws` | — | Comma-separated storage providers that lead the list offered when adding a warehouse, in the order given. Providers not listed follow in their built-in order. Valid names: `aws`, `stackit`, `adls`, `onelake`, `s3_compat`, `gcs`, `r2`, `aliyun_oss`. Unknown names are ignored. Lakekeeper Plus only. |
 | `LAKEKEEPER__UI__STORAGE_PROVIDERS_HIDDEN`<span class="lkp"></span> | `r2,aliyun_oss` | — | Comma-separated storage providers to hide from the list offered when adding a warehouse. Same names as `LAKEKEEPER__UI__STORAGE_PROVIDERS_ORDER`. Cosmetic only: a hidden provider can still be configured through the API, and the setting never hides the provider an existing warehouse already uses. Hiding every provider is ignored. Lakekeeper Plus only. |
@@ -512,7 +513,7 @@ Most cache entries' time-to-live is jittered downward by a small random fraction
 **Cache Invalidation Across Instances**
 {: #cache-invalidation }
 
-When several Lakekeeper instances share one database, a change made through one instance reaches the caches of all instances within one poll interval, about a second with the default settings. This covers the warehouse, namespace, secrets, role, user assignments and role ancestors caches. The short-term credentials cache and the user cache are not covered: their entries stay until their time-to-live ends.
+When several Lakekeeper instances share one database, a change made through one instance reaches the caches of all instances within one poll interval, about a second with the default settings. This covers the warehouse, namespace, secrets, role, user assignments and role ancestors caches. The short-term credentials cache, the user cache and the authentication cache are not covered: their entries stay until their time-to-live ends.
 
 The instance that makes a change removes the changed entries from its own caches at once. Every write that changes a cached entry also writes a change record to the database, in the same transaction. Each instance reads the new change records from the primary database every `LAKEKEEPER__CACHE__INVALIDATION__POLL_INTERVAL` (default 1 second), through `LAKEKEEPER__PG_DATABASE_URL_WRITE`, and removes the changed entries. After `LAKEKEEPER__CACHE__INVALIDATION__REEVICT_GRACE` (default 10 seconds), it removes them a second time: a read replica that is behind the primary can return old data, and the cache can store it again. If an instance cannot know which changes it missed, for example after a database failover, it empties all the caches listed above.
 
@@ -689,6 +690,28 @@ _Metrics_: The User cache exposes Prometheus metrics for monitoring:
 - `lakekeeper_cache_hits_total{cache_type="user"}`: Total number of cache hits
 - `lakekeeper_cache_misses_total{cache_type="user"}`: Total number of cache misses
 - `lakekeeper_cache_fenced_total{cache_type="user"}`: Total number of loaded entries left uncached because a user write overlapped the load
+
+**Authentication Cache**
+{: #authentication-cache }
+
+This cache remembers the tokens that Lakekeeper accepted. A request that brings the same token again within `LAKEKEEPER__CACHE__AUTHENTICATION__TIME_TO_LIVE_SECS` is not verified again. For a Kubernetes service account token, this saves a `TokenReview` request to the Kubernetes API server. For a token of an OpenID provider, it saves the signature check.
+
+An entry ends when the time-to-live has passed or when the token expires, whichever comes first. Only accepted tokens are kept. The cache holds a hash of each token, never the token itself, and the result of its check: all claims of an OpenID token, or the user name, UID, groups and extra fields that the Kubernetes `TokenReview` returned. Each instance removes expired entries every 10 seconds.
+
+Each instance has its own cache. While a client keeps using a token, each instance verifies it about once per time-to-live. A longer time-to-live saves more verifications. A shorter time-to-live ends access sooner after you delete a Kubernetes service account, a pod, or the Secret of a legacy service account token: a token that an instance accepted before keeps working on that instance until its entry ends. To verify every request, disable the cache.
+
+| Configuration Key                                        | Type    | Default | Description |
+|----------------------------------------------------------|---------|---------|-----|
+| `LAKEKEEPER__CACHE__AUTHENTICATION__ENABLED`           | boolean | `true`  | Enable/disable the authentication cache. With the cache disabled, every request verifies its token. Default: `true` |
+| `LAKEKEEPER__CACHE__AUTHENTICATION__TIME_TO_LIVE_SECS` | integer | `30`    | How long an accepted token is reused, in seconds. A value above `300` is lowered to `300`, with a warning at startup. A value of `0` turns the cache off. Default: `30` |
+| `LAKEKEEPER__CACHE__AUTHENTICATION__MEMORY_LIMIT_BYTES` | integer | `67108864` | The memory the cache may use for its entries, in bytes. A value of `0` turns the cache off. The cache can use about 20% more than this value. It needs room for the tokens that clients send within one time-to-live. An entry takes about 2 KB for a Kubernetes token, about 6 KB for a typical OpenID token, and up to 30 KB for an Entra ID token with 200 groups, so 64 MiB holds about 11,000 typical OpenID tokens. Default: `67108864` (64 MiB) |
+
+_Metrics_: The Authentication cache exposes Prometheus metrics for monitoring. Lakekeeper updates them every 10 seconds. While the cache is off, Lakekeeper reports none of them.
+
+- `lakekeeper_cache_size{cache_type="authentication"}`: Current number of entries in the cache
+- `lakekeeper_cache_hits_total{cache_type="authentication"}`: Total number of requests whose token was found in the cache
+- `lakekeeper_cache_misses_total{cache_type="authentication"}`: Total number of requests whose token was not found in the cache
+- `lakekeeper_cache_evictions_total{cache_type="authentication"}`: Total number of entries of tokens in repeated use that were removed to make room before they expired. If it keeps rising, raise `LAKEKEEPER__CACHE__AUTHENTICATION__MEMORY_LIMIT_BYTES`.
 
 ### Endpoint Statistics
 

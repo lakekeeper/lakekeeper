@@ -13,6 +13,7 @@ pub mod idempotency;
 pub mod maintenance;
 pub mod maintenance_mode;
 pub(crate) mod request_project;
+pub mod requested_objects;
 pub mod secrets;
 pub mod storage;
 pub mod task_configs;
@@ -40,7 +41,7 @@ use crate::{
 
 mod identifier;
 
-pub use identifier::{generic::*, project::*, role::*};
+pub use identifier::{entity_id::*, project::*, role::*};
 #[cfg(any(test, all(feature = "test-utils", feature = "sqlx-postgres")))]
 pub use post_migration_hooks::upsert_system_roles_in_all_projects;
 pub use post_migration_hooks::{PostMigrationHookOptions, run_post_migration_hooks};

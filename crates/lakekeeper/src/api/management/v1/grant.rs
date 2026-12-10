@@ -1,8 +1,5 @@
 //! The grants management API: who holds which privilege on which resource.
 //!
-//! **Preview.** This surface may change in a backward-incompatible way in a future
-//! release, as the tags API may.
-//!
 //! One shape for every resource level — `GET .../grants` lists, `POST .../grants`
 //! applies a `{writes, deletes}` diff. There is no `DELETE .../grants/{id}`: a
 //! grant's identity is its `(principal, privilege, resource)` triple, so a
@@ -14,9 +11,9 @@
 //! 1. **Validate the request** — size, duplicates, and (for writes only) that the
 //!    privilege is in the authorizer's vocabulary. A bad request is a 400 and must
 //!    not be reported as an authorization failure.
-//! 2. **Authorize**, inside the single `Result` handed to `emit_authz`, so the audit
-//!    event records exactly what was checked.
-//! 3. **Write**, after `emit_authz` — folding the write into the authorization
+//! 2. **Authorize**, inside the single `Result` handed to `record_authorization_result`, so the
+//!    audit event records exactly what was checked.
+//! 3. **Write**, after `record_authorization_result` — folding the write into the authorization
 //!    result would mislabel a storage failure as a denial.
 //! 4. **Emit** one event per grant that actually changed.
 //!
@@ -62,22 +59,21 @@ use crate::{
         },
     },
     service::{
-        ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogNamespaceOps, CatalogRoleOps,
-        CatalogStore, CatalogTagOps, CatalogWarehouseOps, GenericTableId, GrantRevokeBatchTooLarge,
-        ListGrantsStoreError, ListRolesError, NamespaceHierarchy, NamespaceId, NamespaceIdentOrId,
-        ProjectId, ResolvedWarehouse, RoleId, SecretStore, State, SubtreeGrantTooLarge, TableId,
-        TabularListFlags, TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
+        ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogRoleOps, CatalogStore,
+        CatalogTagOps, GenericTableId, GrantRevokeBatchTooLarge, ListGrantsStoreError,
+        ListRolesError, NamespaceId, ProjectId, RoleId, SecretStore, State, SubtreeGrantTooLarge,
+        TableId, TabularListFlags, TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
-            ActionDescriptor, AuthZCannotSeeNamespace, AuthZCannotSeeTag,
-            AuthZCannotUseWarehouseId, AuthZError, AuthZGenericTableOps, AuthZGrantActionForbidden,
-            AuthZGrantOps, AuthZProjectOps, AuthZServerOps, AuthZTableOps, AuthZTagActionForbidden,
-            AuthZTagOps, AuthZViewOps, AuthorizationDecision, Authorizer, AuthzNamespaceOps,
-            AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogTagAction,
-            CatalogViewAction, CatalogWarehouseAction, GrantAuthorityCheck, GrantFilter, GrantOp,
-            GrantResource, GrantRevokeCandidates, GrantRow, GrantSpec, GrantTarget,
-            PrivilegeDescriptor, RequireTagActionError, ResourceType,
+            ActionDescriptor, AuthZCannotSeeTag, AuthZError, AuthZGenericTableOps,
+            AuthZGrantActionForbidden, AuthZGrantOps, AuthZProjectOps, AuthZServerOps,
+            AuthZTableOps, AuthZTagActionForbidden, AuthZTagOps, AuthZViewOps,
+            AuthorizationDecision, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
+            CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
+            CatalogServerAction, CatalogTableAction, CatalogTagAction, CatalogViewAction,
+            CatalogWarehouseAction, GrantAuthorityCheck, GrantFilter, GrantOp, GrantResource,
+            GrantRevokeCandidates, GrantRow, GrantSpec, PrivilegeDescriptor, RequestedGrantTarget,
+            RequestedSubtreeRoot, RequireTagActionError, ResourceType,
             RoleAssignee as AuthzRoleAssignee, RootLevelGrants, SubtreeGrantFilter,
             SubtreeGrantPrincipal, SubtreeGrantPrivileges, SubtreeGrantRoot, SubtreeGrantScope,
             SubtreePrivilegeNames, SubtreeResourceTypes, UserOrRole as AuthzUserOrRole,
@@ -90,6 +86,11 @@ use crate::{
                 APIEventActions, ActionContextKey, HandlerContextKey, IntrospectPermissions,
                 ManagementAction,
             },
+        },
+        requested_objects::{
+            resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
+            resolve_table_by_id_in_project, resolve_view_by_id_in_project,
+            resolve_warehouse_in_project,
         },
     },
 };
@@ -1073,7 +1074,8 @@ fn refused_privileges<'a>(
 async fn require_grant_authority<A: Authorizer>(
     authorizer: &A,
     metadata: &RequestMetadata,
-    target: &GrantTarget<'_>,
+    target: RequestedGrantTarget<'_>,
+    resource: &GrantResource,
     request: &ApplyGrantsRequest,
     grantee_roles: &HashMap<RoleId, ArcRole>,
 ) -> std::result::Result<(), AuthZError> {
@@ -1093,7 +1095,7 @@ async fn require_grant_authority<A: Authorizer>(
     // trip should surface everything the caller must remove.
     let refused = refused_privileges(&questions, &decisions);
     if !refused.is_empty() {
-        return Err(AuthZGrantActionForbidden::new(&target.resource(), refused).into());
+        return Err(AuthZGrantActionForbidden::new(resource, refused).into());
     }
     Ok(())
 }
@@ -1109,7 +1111,7 @@ async fn allowed_privileges<A: Authorizer>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
     for_user: Option<AuthzUserOrRole>,
-    target: &GrantTarget<'_>,
+    target: RequestedGrantTarget<'_>,
 ) -> std::result::Result<Vec<GrantablePrivilege>, AuthZError> {
     let vocabulary = authorizer.grantable_privileges(target.resource_type());
     // Asks about granting, with no grantee: may the subject hand each privilege out here
@@ -1146,7 +1148,7 @@ fn to_specs(entries: &[GrantEntry], resource: &GrantResource) -> Vec<GrantSpec> 
 
 /// Persist the diff and emit one event per grant that actually changed.
 ///
-/// Runs after `emit_authz`: a storage failure here is a storage failure, not a
+/// Runs after `record_authorization_result`: a storage failure here is a storage failure, not a
 /// denial.
 async fn apply_and_emit<A: Authorizer, C: CatalogStore>(
     authorizer: &A,
@@ -1386,8 +1388,8 @@ async fn list_subtree_and_render<A: Authorizer, C: CatalogStore>(
 /// its `grant_revoked` record is the only remaining evidence that the access ever
 /// existed, and a summary cannot answer when a given principal lost a given privilege.
 ///
-/// Runs after `emit_authz` and after the transaction commits, like every other grant
-/// write: emitting before the commit would record removals a rollback then undid.
+/// Runs after `record_authorization_result` and after the transaction commits, like every other
+/// grant write: emitting before the commit would record removals a rollback then undid.
 async fn revoke_and_emit<C: CatalogStore>(
     catalog_state: C::State,
     events: &crate::service::events::EventDispatcher,
@@ -1507,19 +1509,6 @@ fn render_grant<A: Authorizer>(authorizer: &A, row: GrantRow) -> GrantResponse {
         recognized,
         created_at: row.created_at,
     }
-}
-
-/// A resource id from another project must read as absent, not as a denial: the
-/// caller has no business learning that it exists.
-fn ensure_warehouse_in_project(
-    warehouse_id: WarehouseId,
-    resource_project: &ProjectId,
-    request_project: &ProjectId,
-) -> std::result::Result<(), AuthZError> {
-    if resource_project == request_project {
-        return Ok(());
-    }
-    Err(AuthZCannotUseWarehouseId::new_not_found(warehouse_id).into())
 }
 
 /// Tabulars are addressed by id here, and soft-deleted ones stay addressable: their
@@ -1738,93 +1727,6 @@ fn validate_filter_resource_types(
     .into())
 }
 
-/// Gate a subtree revoke at its root, before any candidate is read.
-///
-/// `ReadSubtreeGrants` first: reading the batch is a read, and without it the refusal
-/// itself would report whether the subtree holds a matching grant — so a caller who may
-/// not read is answered as if the root did not exist. `RevokeSubtreeGrants` then covers
-/// the whole batch with one content-independent question, which an authorizer must
-/// answer as authority over everything beneath the root (see the action docs). Both are
-/// asked bare, without the level's can-see action, so an authority holder passes without
-/// needing `describe`.
-async fn require_subtree_revoke_actions<A: Authorizer>(
-    authorizer: &A,
-    metadata: &RequestMetadata,
-    warehouse: &ResolvedWarehouse,
-    namespace: Option<&NamespaceHierarchy>,
-    scope: &SubtreeGrantScope,
-) -> std::result::Result<(), AuthZError> {
-    let (read, revoke) = if let Some(namespace) = namespace {
-        tokio::try_join!(
-            authorizer.is_allowed_namespace_action(
-                metadata,
-                None,
-                warehouse,
-                &namespace.parents,
-                &namespace.namespace,
-                CatalogNamespaceAction::ReadSubtreeGrants {
-                    scope: Some(scope.clone())
-                },
-            ),
-            authorizer.is_allowed_namespace_action(
-                metadata,
-                None,
-                warehouse,
-                &namespace.parents,
-                &namespace.namespace,
-                CatalogNamespaceAction::RevokeSubtreeGrants {
-                    scope: Some(scope.clone())
-                },
-            ),
-        )?
-    } else {
-        tokio::try_join!(
-            authorizer.is_allowed_warehouse_action(
-                metadata,
-                None,
-                warehouse,
-                CatalogWarehouseAction::ReadSubtreeGrants {
-                    scope: Some(scope.clone())
-                },
-            ),
-            authorizer.is_allowed_warehouse_action(
-                metadata,
-                None,
-                warehouse,
-                CatalogWarehouseAction::RevokeSubtreeGrants {
-                    scope: Some(scope.clone())
-                },
-            ),
-        )?
-    };
-    if !read.into_inner() {
-        // The refusal an unreachable root gives, so a caller without authority cannot
-        // tell a subtree holding nothing from one they may not look into.
-        return Err(match namespace {
-            Some(namespace) => AuthZCannotSeeNamespace::new_forbidden(
-                warehouse.warehouse_id,
-                NamespaceIdentOrId::Id(namespace.namespace_id()),
-            )
-            .into(),
-            None => AuthZCannotUseWarehouseId::new_access_denied(warehouse.warehouse_id).into(),
-        });
-    }
-    if !revoke.into_inner() {
-        // A reader already sees the subtree, so this refusal masks nothing. No privilege
-        // names: the refused action is the whole operation, not any pair in the batch.
-        let resource = match namespace {
-            Some(namespace) => GrantResource::Namespace {
-                warehouse_id: warehouse.warehouse_id,
-                namespace_id: namespace.namespace_id(),
-            },
-            None => GrantResource::Warehouse(warehouse.warehouse_id),
-        };
-        let refused: Vec<(GrantOp, &str)> = Vec::new();
-        return Err(AuthZGrantActionForbidden::new(&resource, refused).into());
-    }
-    Ok(())
-}
-
 /// Event-action marker for a subtree revoke.
 ///
 /// Carries the **filter**, not the matched grants: what was asked for is fixed when the
@@ -1911,8 +1813,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(None)?;
         let principal = query.try_principal()?;
         let is_self = is_self_read(principal.as_ref(), &request_metadata);
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let required = if is_self {
             CatalogWarehouseAction::IncludeInList
@@ -1927,26 +1829,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Use,
-            catalog_state.clone(),
-        )
-        .await;
         let authz_result = async {
-            let resolved = authorizer
-                .require_warehouse_action(
-                    event_ctx.request_metadata(),
-                    warehouse_id,
-                    warehouse,
-                    required,
-                )
+            let warehouse = resolve_warehouse_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active_and_inactive(),
+                &project_id,
+                warehouse_id,
+            )
+            .await?;
+            authorizer
+                .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -1972,8 +1870,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         pagination: PaginationQuery,
     ) -> Result<ListSubtreeGrantsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         require_catalog_grants(&authorizer)?;
         let principal = principal_from_params(query.principal_user.as_ref(), query.principal_role)?;
         let kinds = subtree_kinds(false);
@@ -1996,26 +1894,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             required.clone(),
         );
         let authz_result = async {
-            let (warehouse, _) = authorizer
-                .load_and_authorize_namespace_action::<C>(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity().clone(),
-                    required,
-                    CachePolicy::Use,
-                    catalog_state.clone(),
-                )
+            let namespace = resolve_namespace_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                namespace_id,
+            )
+            .await?;
+            authorizer
+                .require_namespace_action(event_ctx.request_metadata(), namespace, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
             require_known_principal::<C>(
                 &project_id,
                 filter.principal.as_ref(),
                 catalog_state.clone(),
             )
             .await?;
-            Ok::<_, AuthZError>(warehouse)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
         require_bounded_subtree::<C>(warehouse_id, namespace_id, catalog_state.clone()).await?;
 
         list_subtree_and_render::<A, C>(&authorizer, catalog_state, root, &filter, pagination).await
@@ -2031,8 +1930,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         pagination: PaginationQuery,
     ) -> Result<ListSubtreeGrantsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         require_catalog_grants(&authorizer)?;
         let principal = principal_from_params(query.principal_user.as_ref(), query.principal_role)?;
         let kinds = subtree_kinds(query.include_root_level);
@@ -2053,27 +1952,28 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // Active only, unlike the warehouse's own grant listing. Deactivating a warehouse
         // is documented to hide its children's grants, and a listing that walks every
         // child would surface exactly those.
-        let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
         let authz_result = async {
-            let resolved = authorizer
-                .require_warehouse_action(
-                    event_ctx.request_metadata(),
-                    warehouse_id,
-                    warehouse,
-                    required,
-                )
+            let warehouse = resolve_warehouse_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
+                &project_id,
+                warehouse_id,
+            )
+            .await?;
+            authorizer
+                .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)?;
             require_known_principal::<C>(
                 &project_id,
                 filter.principal.as_ref(),
                 catalog_state.clone(),
             )
             .await?;
-            Ok::<_, AuthZError>(resolved)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         list_subtree_and_render::<A, C>(&authorizer, catalog_state, root, &filter, pagination).await
     }
@@ -2087,8 +1987,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: RevokeSubtreeGrantsRequest,
     ) -> Result<RevokeSubtreeGrantsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         require_catalog_grants(&authorizer)?;
         let kinds = subtree_kinds(false);
@@ -2112,27 +2012,21 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             // Presence, then the root's subtree actions. Both before anything else, so a
             // root the caller may not reach is a 404 rather than a query, and neither the
             // refusal nor the work done to reach it reports what the subtree holds.
-            let (warehouse, namespace) = tokio::join!(
-                C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-                C::get_namespace_cache_aware(
-                    warehouse_id,
-                    NamespaceIdentOrId::Id(namespace_id),
-                    CachePolicy::Skip,
-                    catalog_state.clone()
-                )
-            );
-            let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-            let namespace =
-                authorizer.require_namespace_presence(warehouse_id, namespace_id, namespace)?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
-            require_subtree_revoke_actions(
-                &authorizer,
-                event_ctx.request_metadata(),
-                &warehouse,
-                Some(&namespace),
-                &scope,
+            let namespace = resolve_namespace_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Skip,
+                &project_id,
+                warehouse_id,
+                namespace_id,
             )
             .await?;
+            authorizer
+                .require_subtree_revoke(
+                    event_ctx.request_metadata(),
+                    RequestedSubtreeRoot::Namespace(namespace),
+                    &scope,
+                )
+                .await?;
             require_known_principal::<C>(
                 &project_id,
                 filter.principal.as_ref(),
@@ -2152,7 +2046,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(candidates)
         }
         .await;
-        let (event_ctx, candidates) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, candidates) = event_ctx.record_authorization_result(authz_result)?;
         if request.dry_run {
             return Ok(preview_response(&authorizer, candidates));
         }
@@ -2178,8 +2072,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: RevokeSubtreeGrantsRequest,
     ) -> Result<RevokeSubtreeGrantsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         require_catalog_grants(&authorizer)?;
         let kinds = subtree_kinds(request.include_root_level);
@@ -2195,28 +2089,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             warehouse_id,
             RevokeSubtreeGrants::of(&request, &scope),
         );
-        // As `apply_warehouse_grants` resolves it: inactive included, because stripping
-        // access from a deactivated warehouse is the point of the operation, and uncached,
-        // because both the project scope and the gate are decided from this row.
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Skip,
-            catalog_state.clone(),
-        )
-        .await;
         let authz_result = async {
-            // Presence, then the root's subtree actions; see the namespace-rooted twin.
-            let resolved = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-            ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)?;
-            require_subtree_revoke_actions(
-                &authorizer,
-                event_ctx.request_metadata(),
-                &resolved,
-                None,
-                &scope,
+            // Presence, then the root's subtree actions; see the namespace-rooted twin. As
+            // `apply_warehouse_grants` resolves it: inactive included, because stripping
+            // access from a deactivated warehouse is the point of the operation, and
+            // uncached, because both the project scope and the gate are decided from this
+            // row.
+            let warehouse = resolve_warehouse_in_project(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active_and_inactive(),
+                &project_id,
+                warehouse_id,
             )
             .await?;
+            authorizer
+                .require_subtree_revoke(
+                    event_ctx.request_metadata(),
+                    RequestedSubtreeRoot::Warehouse(warehouse),
+                    &scope,
+                )
+                .await?;
             require_known_principal::<C>(
                 &project_id,
                 filter.principal.as_ref(),
@@ -2233,7 +2126,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(candidates)
         }
         .await;
-        let (event_ctx, candidates) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, candidates) = event_ctx.record_authorization_result(authz_result)?;
         if request.dry_run {
             return Ok(preview_response(&authorizer, candidates));
         }
@@ -2303,7 +2196,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .require_project_action(event_ctx.request_metadata(), &project_id, required)
             .await
             .map_err(AuthZError::from);
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         let filter = GrantFilter::ByPrincipal {
             principal,
@@ -2360,7 +2253,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 .map_err(AuthZError::from)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2399,12 +2292,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authz_result = require_grant_authority(
             &authorizer,
             event_ctx.request_metadata(),
-            &GrantTarget::Server,
+            RequestedGrantTarget::Server,
+            &resource,
             &request,
             &grantee_roles,
         )
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         apply_and_emit::<A, C>(
             &authorizer,
@@ -2447,7 +2341,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .require_project_action(event_ctx.request_metadata(), &project_id, required)
             .await
             .map_err(AuthZError::from);
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2485,12 +2379,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authz_result = require_grant_authority(
             &authorizer,
             event_ctx.request_metadata(),
-            &GrantTarget::Project(&project_id),
+            RequestedGrantTarget::Project(&project_id),
+            &resource,
             &request,
             &grantee_roles,
         )
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2520,8 +2415,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(None)?;
         let principal = query.try_principal()?;
         let is_self = is_self_read(principal.as_ref(), &request_metadata);
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let required = if is_self {
             CatalogNamespaceAction::IncludeInList
@@ -2538,19 +2433,21 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let (warehouse, _) = authorizer
-                .load_and_authorize_namespace_action::<C>(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity().clone(),
-                    required,
-                    CachePolicy::Use,
-                    catalog_state.clone(),
-                )
+            let namespace = resolve_namespace_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                namespace_id,
+            )
+            .await?;
+            authorizer
+                .require_namespace_action(event_ctx.request_metadata(), namespace, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2577,8 +2474,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: ApplyGrantsRequest,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         let resource = GrantResource::Namespace {
             warehouse_id,
@@ -2599,33 +2496,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         let authz_result = async {
             // Presence only, as at every other level.
-            let (warehouse, namespace) = tokio::join!(
-                C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-                C::get_namespace_cache_aware(
-                    warehouse_id,
-                    NamespaceIdentOrId::Id(namespace_id),
-                    CachePolicy::Skip,
-                    catalog_state.clone()
-                )
-            );
-            let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-            let namespace =
-                authorizer.require_namespace_presence(warehouse_id, namespace_id, namespace)?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+            let namespace = resolve_namespace_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Skip,
+                &project_id,
+                warehouse_id,
+                namespace_id,
+            )
+            .await?;
             require_grant_authority(
                 &authorizer,
                 event_ctx.request_metadata(),
-                &GrantTarget::Namespace {
-                    warehouse: &warehouse,
-                    namespace: &namespace,
-                },
+                RequestedGrantTarget::Namespace(namespace),
+                &resource,
                 &request,
                 &grantee_roles,
             )
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2710,7 +2600,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2753,14 +2643,15 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             require_grant_authority(
                 &authorizer,
                 event_ctx.request_metadata(),
-                &GrantTarget::Tag(&definition),
+                RequestedGrantTarget::Tag(&definition),
+                &resource,
                 &request,
                 &grantee_roles,
             )
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2790,8 +2681,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(None)?;
         let principal = query.try_principal()?;
         let is_self = is_self_read(principal.as_ref(), &request_metadata);
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let required = if is_self {
             CatalogTableAction::IncludeInList
@@ -2808,19 +2699,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let (warehouse, _, _) = authorizer
-                .load_and_authorize_table_operation::<C>(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity(),
-                    TABULAR_FLAGS,
-                    required,
-                    catalog_state.clone(),
-                )
+            let table = resolve_table_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                table_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
+            authorizer
+                .require_table_action(event_ctx.request_metadata(), table, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2847,8 +2741,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: ApplyGrantsRequest,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         let resource = GrantResource::Table {
             warehouse_id,
@@ -2870,31 +2764,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authz_result = async {
             // Presence only, as at every other level: grant authority is its own
             // right, so requiring a table action too would be a second, wrong gate.
-            let (warehouse, namespace, table) =
-                crate::service::authz::fetch_warehouse_namespace_table_by_id::<C, A>(
-                    &authorizer,
-                    warehouse_id,
-                    table_id,
-                    TABULAR_FLAGS,
-                    catalog_state.clone(),
-                )
-                .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+            let table = resolve_table_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                table_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
             require_grant_authority(
                 &authorizer,
                 event_ctx.request_metadata(),
-                &GrantTarget::Table {
-                    warehouse: &warehouse,
-                    namespace: &namespace,
-                    table: &table,
-                },
+                RequestedGrantTarget::Table(table),
+                &resource,
                 &request,
                 &grantee_roles,
             )
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2924,8 +2814,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(None)?;
         let principal = query.try_principal()?;
         let is_self = is_self_read(principal.as_ref(), &request_metadata);
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let required = if is_self {
             CatalogViewAction::IncludeInList
@@ -2942,19 +2832,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let (warehouse, _, _) = authorizer
-                .load_and_authorize_view_operation::<C>(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity(),
-                    TABULAR_FLAGS,
-                    required,
-                    catalog_state.clone(),
-                )
+            let view = resolve_view_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                view_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
+            authorizer
+                .require_view_action(event_ctx.request_metadata(), view, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -2981,8 +2874,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: ApplyGrantsRequest,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         let resource = GrantResource::View {
             warehouse_id,
@@ -3002,31 +2895,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
         );
         let authz_result = async {
-            let (warehouse, namespace, view) =
-                crate::service::authz::fetch_warehouse_namespace_view_by_id::<C, A>(
-                    &authorizer,
-                    warehouse_id,
-                    view_id,
-                    TABULAR_FLAGS,
-                    catalog_state.clone(),
-                )
-                .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+            let view = resolve_view_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                view_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
             require_grant_authority(
                 &authorizer,
                 event_ctx.request_metadata(),
-                &GrantTarget::View {
-                    warehouse: &warehouse,
-                    namespace: &namespace,
-                    view: &view,
-                },
+                RequestedGrantTarget::View(view),
+                &resource,
                 &request,
                 &grantee_roles,
             )
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3056,8 +2945,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(None)?;
         let principal = query.try_principal()?;
         let is_self = is_self_read(principal.as_ref(), &request_metadata);
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let required = if is_self {
             CatalogGenericTableAction::IncludeInList
@@ -3074,19 +2963,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         event_ctx.push_extra_context(HandlerContextKey::SelfRead(is_self));
         let event_ctx = event_ctx;
         let authz_result = async {
-            let (warehouse, _, _) = authorizer
-                .load_and_authorize_generic_table_operation::<C>(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity(),
-                    TABULAR_FLAGS,
-                    required,
-                    catalog_state.clone(),
-                )
+            let generic_table = resolve_generic_table_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                generic_table_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
+            authorizer
+                .require_generic_table_action(event_ctx.request_metadata(), generic_table, required)
                 .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)
+            Ok::<_, AuthZError>(())
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         list_and_render::<A, C>(
             &authorizer,
@@ -3113,8 +3005,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: ApplyGrantsRequest,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         let resource = GrantResource::GenericTable {
             warehouse_id,
@@ -3134,31 +3026,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
         );
         let authz_result = async {
-            let (warehouse, namespace, generic_table) =
-                crate::service::authz::fetch_warehouse_namespace_generic_table_by_id::<C, A>(
-                    &authorizer,
-                    warehouse_id,
-                    generic_table_id,
-                    TABULAR_FLAGS,
-                    catalog_state.clone(),
-                )
-                .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+            let generic_table = resolve_generic_table_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                generic_table_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
             require_grant_authority(
                 &authorizer,
                 event_ctx.request_metadata(),
-                &GrantTarget::GenericTable {
-                    warehouse: &warehouse,
-                    namespace: &namespace,
-                    generic_table: &generic_table,
-                },
+                RequestedGrantTarget::GenericTable(generic_table),
+                &resource,
                 &request,
                 &grantee_roles,
             )
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3184,8 +3072,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: ApplyGrantsRequest,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
         let events = context.v1_state.events.clone();
         let resource = GrantResource::Warehouse(warehouse_id);
 
@@ -3202,13 +3090,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             warehouse_id,
             ApplyGrants::of(&request),
         );
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Skip,
-            catalog_state.clone(),
-        )
-        .await;
         let authz_result = async {
             // Presence only, deliberately: grant authority is independent of visibility.
             // `security_admin` holds `manage_grants` on every warehouse in its project
@@ -3216,19 +3097,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             // the role built to manage grants out of managing them. A caller who cannot
             // see the warehouse and has no authority on it is refused rather than told
             // it does not exist — see the module docs on what that discloses.
-            let resolved = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-            ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)?;
+            let warehouse = resolve_warehouse_in_project(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active_and_inactive(),
+                &project_id,
+                warehouse_id,
+            )
+            .await?;
             require_grant_authority(
                 &authorizer,
                 event_ctx.request_metadata(),
-                &GrantTarget::Warehouse(&resolved),
+                RequestedGrantTarget::Warehouse(warehouse),
+                &resource,
                 &request,
                 &grantee_roles,
             )
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3272,12 +3160,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &authorizer,
                 event_ctx.request_metadata(),
                 for_user,
-                &GrantTarget::Server,
+                RequestedGrantTarget::Server,
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3309,12 +3197,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &authorizer,
                 event_ctx.request_metadata(),
                 for_user,
-                &GrantTarget::Project(&project_id),
+                RequestedGrantTarget::Project(&project_id),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3329,8 +3217,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let mut event_ctx = APIEventContext::for_warehouse(
             request_metadata.into(),
@@ -3341,28 +3229,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         set_for_user(&mut event_ctx, for_user_api.as_ref());
         let event_ctx = event_ctx;
 
-        let warehouse = C::get_warehouse_by_id_cache_aware(
-            warehouse_id,
-            WarehouseStatus::active_and_inactive(),
-            CachePolicy::Use,
-            catalog_state.clone(),
-        )
-        .await;
         let authz_result = async {
             // Presence only, as on the apply path: grant authority is its own right.
-            let resolved = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-            ensure_warehouse_in_project(warehouse_id, &resolved.project_id, &project_id)?;
+            let warehouse = resolve_warehouse_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active_and_inactive(),
+                &project_id,
+                warehouse_id,
+            )
+            .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
             allowed_privileges(
                 &authorizer,
                 event_ctx.request_metadata(),
                 for_user,
-                &GrantTarget::Warehouse(&resolved),
+                RequestedGrantTarget::Warehouse(warehouse),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3378,8 +3265,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let mut event_ctx = APIEventContext::for_namespace(
             request_metadata.into(),
@@ -3392,33 +3279,25 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx;
 
         let authz_result = async {
-            let (warehouse, namespace) = tokio::join!(
-                C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-                C::get_namespace_cache_aware(
-                    warehouse_id,
-                    NamespaceIdentOrId::Id(namespace_id),
-                    CachePolicy::Use,
-                    catalog_state.clone()
-                )
-            );
-            let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-            let namespace =
-                authorizer.require_namespace_presence(warehouse_id, namespace_id, namespace)?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+            let namespace = resolve_namespace_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                namespace_id,
+            )
+            .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
             allowed_privileges(
                 &authorizer,
                 event_ctx.request_metadata(),
                 for_user,
-                &GrantTarget::Namespace {
-                    warehouse: &warehouse,
-                    namespace: &namespace,
-                },
+                RequestedGrantTarget::Namespace(namespace),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3434,8 +3313,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let mut event_ctx = APIEventContext::for_table(
             request_metadata.into(),
@@ -3448,31 +3327,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx;
 
         let authz_result = async {
-            let (warehouse, namespace, table) =
-                crate::service::authz::fetch_warehouse_namespace_table_by_id::<C, A>(
-                    &authorizer,
-                    warehouse_id,
-                    table_id,
-                    TABULAR_FLAGS,
-                    catalog_state.clone(),
-                )
-                .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+            let table = resolve_table_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                table_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
             allowed_privileges(
                 &authorizer,
                 event_ctx.request_metadata(),
                 for_user,
-                &GrantTarget::Table {
-                    warehouse: &warehouse,
-                    namespace: &namespace,
-                    table: &table,
-                },
+                RequestedGrantTarget::Table(table),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3488,8 +3362,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let mut event_ctx = APIEventContext::for_view(
             request_metadata.into(),
@@ -3502,31 +3376,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx;
 
         let authz_result = async {
-            let (warehouse, namespace, view) =
-                crate::service::authz::fetch_warehouse_namespace_view_by_id::<C, A>(
-                    &authorizer,
-                    warehouse_id,
-                    view_id,
-                    TABULAR_FLAGS,
-                    catalog_state.clone(),
-                )
-                .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+            let view = resolve_view_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                view_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
             allowed_privileges(
                 &authorizer,
                 event_ctx.request_metadata(),
                 for_user,
-                &GrantTarget::View {
-                    warehouse: &warehouse,
-                    namespace: &namespace,
-                    view: &view,
-                },
+                RequestedGrantTarget::View(view),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3542,8 +3411,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = context.v1_state.authz.clone();
+        let catalog_state = context.v1_state.catalog.clone();
 
         let mut event_ctx = APIEventContext::for_generic_table(
             request_metadata.into(),
@@ -3556,31 +3425,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx;
 
         let authz_result = async {
-            let (warehouse, namespace, generic_table) =
-                crate::service::authz::fetch_warehouse_namespace_generic_table_by_id::<C, A>(
-                    &authorizer,
-                    warehouse_id,
-                    generic_table_id,
-                    TABULAR_FLAGS,
-                    catalog_state.clone(),
-                )
-                .await?;
-            ensure_warehouse_in_project(warehouse_id, &warehouse.project_id, &project_id)?;
+            let generic_table = resolve_generic_table_by_id_in_project(
+                &context.v1_state,
+                CachePolicy::Use,
+                &project_id,
+                warehouse_id,
+                generic_table_id,
+                TABULAR_FLAGS,
+            )
+            .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
             allowed_privileges(
                 &authorizer,
                 event_ctx.request_metadata(),
                 for_user,
-                &GrantTarget::GenericTable {
-                    warehouse: &warehouse,
-                    namespace: &namespace,
-                    generic_table: &generic_table,
-                },
+                RequestedGrantTarget::GenericTable(generic_table),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3616,12 +3480,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &authorizer,
                 event_ctx.request_metadata(),
                 for_user,
-                &GrantTarget::Tag(&definition),
+                RequestedGrantTarget::Tag(&definition),
             )
             .await
         }
         .await;
-        let (_event_ctx, allowed) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, allowed) = event_ctx.record_authorization_result(authz_result)?;
         Ok(ResourceGrantablePrivilegesResponse {
             privileges: allowed,
         })
@@ -3722,6 +3586,7 @@ mod tests {
         service::{
             authz::{AllowAllAuthorizer, RootLevelGrants, tests::HidingAuthorizer},
             events::types::authorization::AuthorizationFailureSource,
+            requested_objects::WarehouseDecisionScope,
         },
     };
 
@@ -4111,7 +3976,10 @@ mod tests {
         let err = require_grant_authority(
             &authorizer,
             &metadata,
-            &GrantTarget::Warehouse(&warehouse),
+            RequestedGrantTarget::Warehouse(
+                WarehouseDecisionScope::new_for_tests(Arc::new(warehouse.clone())).into(),
+            ),
+            &GrantResource::Warehouse(warehouse.warehouse_id),
             &write_request(&["get_metadata"]),
             &HashMap::new(),
         )
@@ -4138,7 +4006,8 @@ mod tests {
         let err = require_grant_authority(
             &authorizer,
             &metadata,
-            &GrantTarget::Server,
+            RequestedGrantTarget::Server,
+            &GrantResource::Server,
             &write_request(&["provision_users", "list_users"]),
             &HashMap::new(),
         )
@@ -4216,7 +4085,8 @@ mod tests {
         let err = require_grant_authority(
             &authorizer,
             &metadata,
-            &GrantTarget::Server,
+            RequestedGrantTarget::Server,
+            &GrantResource::Server,
             &request,
             &HashMap::new(),
         )
@@ -4281,7 +4151,8 @@ mod tests {
         let err = require_grant_authority(
             &authorizer,
             &metadata,
-            &GrantTarget::Server,
+            RequestedGrantTarget::Server,
+            &GrantResource::Server,
             &ApplyGrantsRequest {
                 writes: vec![
                     entry("provision_users", alice()),
@@ -4312,7 +4183,10 @@ mod tests {
         require_grant_authority(
             &authorizer,
             &metadata,
-            &GrantTarget::Warehouse(&warehouse),
+            RequestedGrantTarget::Warehouse(
+                WarehouseDecisionScope::new_for_tests(Arc::new(warehouse.clone())).into(),
+            ),
+            &GrantResource::Warehouse(warehouse.warehouse_id),
             &write_request(&["get_metadata", "list_namespaces"]),
             &HashMap::new(),
         )

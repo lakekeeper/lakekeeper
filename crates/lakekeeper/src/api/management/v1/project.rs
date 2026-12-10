@@ -13,7 +13,7 @@ pub use crate::service::{
     },
 };
 use crate::{
-    ProjectId, WarehouseId,
+    CONFIG, DEFAULT_PROJECT_ID, ProjectId,
     api::{
         ApiContext, Result,
         management::v1::{
@@ -28,11 +28,11 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     service::{
-        ArcProjectId, CatalogProjectOps, CatalogStore, CatalogWarehouseOps, State, Transaction,
-        WriteTransaction,
+        ArcProjectId, CachePolicy, CatalogProjectOps, CatalogStore, DefaultProjectDeletionDisabled,
+        ProjectCreationDisabled, State, Transaction, WriteTransaction,
         authz::{
-            AuthZProjectOps, AuthZServerOps, Authorizer, AuthzWarehouseOps, CatalogProjectAction,
-            CatalogServerAction, CatalogWarehouseAction, GrantResource,
+            AuthZError, AuthZProjectOps, AuthZServerOps, Authorizer, AuthzWarehouseOps,
+            CatalogProjectAction, CatalogServerAction, CatalogWarehouseAction, GrantResource,
             ListProjectsResponse as AuthZListProjectsResponse, emit_bootstrap_grants_async,
             write_bootstrap_grants,
         },
@@ -40,6 +40,7 @@ use crate::{
             APIEventContext,
             context::{ServerActionListProjects, authz_to_error_no_audit},
         },
+        requested_objects::resolve_warehouse_by_id,
         secrets::SecretStore,
         task_configs::TaskQueueConfigFilter,
         tasks::{TaskQueueName, task_log_cleanup_queue},
@@ -135,10 +136,21 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authorizer = context.v1_state.authz;
         let action = event_ctx.action().clone();
 
-        let authz_result = authorizer
-            .require_server_action(event_ctx.request_metadata(), None, action)
-            .await;
-        let (event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        // The single-project guard is decided with the action, so a refusal is
+        // recorded as the request's one denial.
+        let authz_result: Result<(), AuthZError> = async {
+            authorizer
+                .require_server_action(event_ctx.request_metadata(), None, action)
+                .await?;
+            require_project_creation_allowed(
+                project_id.as_ref(),
+                CONFIG.single_project,
+                DEFAULT_PROJECT_ID.as_deref(),
+            )?;
+            Ok(())
+        }
+        .await;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
         validate_project_name(&project_name)?;
         let mut t = C::Transaction::begin_write(context.v1_state.catalog).await?;
         let project_id = Arc::new(project_id.unwrap_or(ProjectId::from(uuid::Uuid::now_v7())));
@@ -181,7 +193,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(project_id)?;
         // ------------------- AuthZ -------------------
         let event_ctx = APIEventContext::for_project_arc(
-            Arc::new(request_metadata.clone()),
+            Arc::new(request_metadata),
             context.v1_state.events.clone(),
             project_id.clone(),
             Arc::new(CatalogProjectAction::Rename),
@@ -195,7 +207,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         validate_project_name(&request.new_name)?;
@@ -214,7 +226,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = request_metadata.require_project_id(project_id)?;
         // ------------------- AuthZ -------------------
         let event_ctx = APIEventContext::for_project_arc(
-            Arc::new(request_metadata.clone()),
+            Arc::new(request_metadata),
             context.v1_state.events.clone(),
             project_id.clone(),
             Arc::new(CatalogProjectAction::GetMetadata),
@@ -228,7 +240,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mut t = C::Transaction::begin_read(context.v1_state.catalog).await?;
@@ -255,22 +267,34 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(project_id)?;
         // ------------------- AuthZ -------------------
+        let request_metadata = Arc::new(request_metadata);
         let event_ctx = APIEventContext::for_project_arc(
-            Arc::new(request_metadata.clone()),
+            Arc::clone(&request_metadata),
             context.v1_state.events.clone(),
             project_id.clone(),
             Arc::new(CatalogProjectAction::Delete),
         );
 
         let authorizer = context.v1_state.authz;
-        let authz_result = authorizer
-            .require_project_action(
-                event_ctx.request_metadata(),
+        // The single-project guard is decided with the action, so a refusal is
+        // recorded as the request's one denial.
+        let authz_result: Result<(), AuthZError> = async {
+            authorizer
+                .require_project_action(
+                    event_ctx.request_metadata(),
+                    &project_id,
+                    event_ctx.action().clone(),
+                )
+                .await?;
+            require_project_deletion_allowed(
                 &project_id,
-                event_ctx.action().clone(),
-            )
-            .await;
-        let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+                CONFIG.single_project,
+                DEFAULT_PROJECT_ID.as_deref(),
+            )?;
+            Ok(())
+        }
+        .await;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let mut t = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
@@ -298,15 +322,17 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // ------------------- AuthZ -------------------
         let authorizer = context.v1_state.authz;
 
+        let request_metadata = Arc::new(request_metadata);
         let event_ctx = APIEventContext::for_server(
-            Arc::new(request_metadata.clone()),
+            Arc::clone(&request_metadata),
             context.v1_state.events.clone(),
             ServerActionListProjects {},
             authorizer.server_id(),
         );
 
         let authz_result = authorizer.list_projects(event_ctx.request_metadata()).await;
-        let (_event_ctx, authz_projects_response) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, authz_projects_response) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let authz_list_unsupported =
@@ -360,32 +386,37 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
     ) -> Result<EndpointStatisticsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
+        let authorizer = &context.v1_state.authz;
 
         match request.warehouse {
             WarehouseFilter::WarehouseId { id } => {
                 let event_ctx = APIEventContext::for_warehouse(
                     Arc::new(request_metadata),
-                    context.v1_state.events,
+                    context.v1_state.events.clone(),
                     id.into(),
                     CatalogWarehouseAction::GetEndpointStatistics,
                 );
 
-                let warehouse = C::get_active_warehouse_by_id(
-                    WarehouseId::from(id),
-                    context.v1_state.catalog.clone(),
-                )
-                .await;
-
-                let authz_result = authorizer
-                    .require_warehouse_action(
-                        event_ctx.request_metadata(),
+                let authz_result = async {
+                    let warehouse = resolve_warehouse_by_id(
+                        &context.v1_state,
+                        CachePolicy::Use,
+                        WarehouseStatus::active(),
                         *event_ctx.user_provided_entity(),
-                        warehouse,
-                        event_ctx.action().clone(),
                     )
-                    .await;
-                let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
+                    .await?;
+                    let warehouse = authorizer
+                        .require_warehouse_action(
+                            event_ctx.request_metadata(),
+                            warehouse,
+                            event_ctx.action().clone(),
+                        )
+                        .await?;
+                    Ok::<_, AuthZError>(warehouse)
+                }
+                .await;
+                let (_event_ctx, _warehouse) =
+                    event_ctx.record_authorization_result(authz_result)?;
             }
             WarehouseFilter::All | WarehouseFilter::Unmapped => {
                 let event_ctx = APIEventContext::for_project_arc(
@@ -402,7 +433,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                         event_ctx.action().clone(),
                     )
                     .await;
-                let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+                let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
             }
         }
 
@@ -446,7 +477,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         set_task_queue_config_in_store(project_id, None, queue_name, &request, context).await
@@ -479,7 +510,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
         let filter = TaskQueueConfigFilter::ProjectId { project_id };
@@ -623,6 +654,31 @@ impl axum::response::IntoResponse for ListProjectsResponse {
     }
 }
 
+/// A single-project server creates no project other than its default project,
+/// so that a missing default project can still be created.
+fn require_project_creation_allowed(
+    project_id: Option<&ProjectId>,
+    single_project: bool,
+    default_project_id: Option<&ProjectId>,
+) -> Result<(), ProjectCreationDisabled> {
+    if single_project && (project_id.is_none() || project_id != default_project_id) {
+        return Err(ProjectCreationDisabled::new());
+    }
+    Ok(())
+}
+
+/// A single-project server keeps its default project.
+fn require_project_deletion_allowed(
+    project_id: &ProjectId,
+    single_project: bool,
+    default_project_id: Option<&ProjectId>,
+) -> Result<(), DefaultProjectDeletionDisabled> {
+    if single_project && default_project_id == Some(project_id) {
+        return Err(DefaultProjectDeletionDisabled::new());
+    }
+    Ok(())
+}
+
 fn validate_project_name(project_name: &str) -> Result<()> {
     if project_name.is_empty() {
         return Err(ErrorModel::bad_request(
@@ -648,10 +704,71 @@ fn validate_project_name(project_name: &str) -> Result<()> {
 mod test {
     use std::str::FromStr;
 
+    use iceberg_ext::catalog::rest::ErrorModel;
     use uuid::Uuid;
 
-    use super::TimeWindowSelector;
-    use crate::api::management::v1::project::WarehouseFilter;
+    use super::{
+        TimeWindowSelector, require_project_creation_allowed, require_project_deletion_allowed,
+    };
+    use crate::{
+        ProjectId,
+        api::management::v1::project::WarehouseFilter,
+        service::{DefaultProjectDeletionDisabled, ProjectCreationDisabled},
+    };
+
+    #[test]
+    fn single_project_server_creates_only_the_default_project() {
+        let default_project = ProjectId::from(Uuid::nil());
+        let other_project = ProjectId::from(Uuid::now_v7());
+        let default = Some(&default_project);
+
+        assert_eq!(
+            require_project_creation_allowed(None, true, default),
+            Err(ProjectCreationDisabled::new())
+        );
+        assert_eq!(
+            require_project_creation_allowed(Some(&other_project), true, default),
+            Err(ProjectCreationDisabled::new())
+        );
+        assert_eq!(
+            require_project_creation_allowed(Some(&default_project), true, default),
+            Ok(())
+        );
+        assert_eq!(
+            require_project_creation_allowed(None, false, default),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn single_project_server_refuses_to_delete_the_default_project() {
+        let default_project = ProjectId::from(Uuid::nil());
+        let other_project = ProjectId::from(Uuid::now_v7());
+        let default = Some(&default_project);
+
+        assert_eq!(
+            require_project_deletion_allowed(&default_project, true, default),
+            Err(DefaultProjectDeletionDisabled::new())
+        );
+        assert_eq!(
+            require_project_deletion_allowed(&other_project, true, default),
+            Ok(())
+        );
+        assert_eq!(
+            require_project_deletion_allowed(&default_project, false, default),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn single_project_refusals_are_typed_bad_requests() {
+        let creation = ErrorModel::from(ProjectCreationDisabled::new());
+        assert_eq!(creation.code, 400);
+        assert_eq!(creation.r#type, "ProjectCreationDisabled");
+        let deletion = ErrorModel::from(DefaultProjectDeletionDisabled::new());
+        assert_eq!(deletion.code, 400);
+        assert_eq!(deletion.r#type, "DefaultProjectDeletionDisabled");
+    }
 
     #[test]
     fn test_deserialize_warehouse_filter() {

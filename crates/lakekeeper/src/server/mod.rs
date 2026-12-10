@@ -14,7 +14,7 @@ pub mod views;
 
 use std::{collections::HashMap, fmt::Debug, marker::PhantomData, sync::Arc};
 
-pub use compression_codec::decompress_metadata;
+pub use compression_codec::{CompressionCodec, decompress_metadata};
 use futures::future::BoxFuture;
 use iceberg::spec::{TableMetadata, ViewMetadata};
 use iceberg_ext::catalog::rest::IcebergErrorResponse;
@@ -29,9 +29,10 @@ use crate::{
     },
     request_metadata::ArcRequestMetadata,
     service::{
-        CatalogStore, ReadTransaction, ResolvedWarehouse,
+        CatalogStore, ReadTransaction,
         authz::{Authorizer, CatalogWarehouseAction, require_soft_deletion_skip},
         events::{APIEventContext, EventDispatcher},
+        requested_objects::WarehouseDecisionScope,
         secrets::SecretStore,
         storage::StorageCredential,
     },
@@ -121,17 +122,17 @@ pub(crate) async fn authorize_soft_deletion_skip<A: Authorizer>(
     authorizer: &A,
     request_metadata: ArcRequestMetadata,
     dispatcher: EventDispatcher,
-    warehouse: &ResolvedWarehouse,
+    warehouse: &WarehouseDecisionScope,
 ) -> Result<()> {
     let event_ctx = APIEventContext::for_warehouse(
         request_metadata,
         dispatcher,
-        warehouse.warehouse_id,
+        warehouse.warehouse().warehouse_id,
         CatalogWarehouseAction::ModifySoftDeletion,
     );
     let result =
         require_soft_deletion_skip(authorizer, event_ctx.request_metadata(), warehouse).await;
-    event_ctx.emit_authz(result)?;
+    event_ctx.record_authorization_result(result)?;
     Ok(())
 }
 

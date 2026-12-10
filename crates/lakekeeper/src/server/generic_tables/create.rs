@@ -17,25 +17,24 @@ use crate::{
     },
     request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::{
-        maybe_get_secret, require_warehouse_id,
+        maybe_get_secret,
+        namespace::require_namespace_by_name,
+        require_warehouse_id,
         tables::validate_new_tabular_name,
         tabular::{claim_idempotency_key, determine_tabular_location, location_is_empty},
     },
     service::{
         COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogGenericTableOps,
         CatalogIdempotencyOps, CatalogStore, CatalogTabularOps, GenericTableAlreadyExists,
-        GenericTableCreation, GenericTableId, ResolvedWarehouse, Result, SecretStore, State,
-        TabularId, TabularIdentBorrowed, TabularListFlags, Transaction, WarehouseId,
+        GenericTableCreation, GenericTableId, Result, SecretStore, State, TabularId,
+        TabularIdentBorrowed, TabularListFlags, Transaction, WarehouseId,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
-            GrantResource, emit_bootstrap_grants_async, require_file_takeover,
-            write_bootstrap_grants,
+            Authorizer, CatalogNamespaceAction, CatalogWarehouseAction, GrantResource,
+            emit_bootstrap_grants_async, require_file_takeover, write_bootstrap_grants,
         },
-        events::{
-            APIEventContext, EventDispatcher,
-            context::{ResolvedNamespace, UserProvidedNamespace},
-        },
+        events::{APIEventContext, EventDispatcher, context::ResolvedNamespace},
         idempotency::IdempotencyInfo,
+        requested_objects::WarehouseDecisionScope,
     },
 };
 
@@ -190,7 +189,7 @@ pub(super) async fn create_generic_table<C: CatalogStore, A: Authorizer + Clone,
         namespace,
         &request,
         &state,
-        &request_metadata,
+        request_metadata,
         idempotency_key.as_ref(),
         &mut guard,
     )
@@ -213,10 +212,11 @@ pub(super) async fn create_generic_table<C: CatalogStore, A: Authorizer + Clone,
 async fn authorize_location_with_files<C: CatalogStore, A: Authorizer, S: SecretStore>(
     state: &ApiContext<State<A, C, S>>,
     (request_metadata, dispatcher): (ArcRequestMetadata, EventDispatcher),
-    warehouse: &ResolvedWarehouse,
+    warehouse_scope: &WarehouseDecisionScope,
     location: &Location,
     table_ident: &TableIdent,
 ) -> Result<()> {
+    let warehouse = warehouse_scope.warehouse();
     let storage_secret =
         maybe_get_secret(warehouse.storage_secret_id, &state.v1_state.secrets).await?;
     let file_io = warehouse
@@ -235,10 +235,10 @@ async fn authorize_location_with_files<C: CatalogStore, A: Authorizer, S: Secret
     let authz_result = require_file_takeover(
         &state.v1_state.authz,
         event_ctx.request_metadata(),
-        warehouse,
+        warehouse_scope,
     )
     .await;
-    let Err(refusal) = event_ctx.emit_authz(authz_result) else {
+    let Err(refusal) = event_ctx.record_authorization_result(authz_result) else {
         return Ok(());
     };
     // The insert refuses a name in use with 409 whatever the decision, so a re-create gets that.
@@ -266,7 +266,7 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
     namespace: &iceberg::NamespaceIdent,
     request: &CreateGenericTableRequest,
     state: &ApiContext<State<A, C, S>>,
-    request_metadata: &RequestMetadata,
+    request_metadata: RequestMetadata,
     idempotency_key: Option<&crate::service::idempotency::IdempotencyKey>,
     guard: &mut GenericTableCreationGuard<A>,
 ) -> Result<LoadGenericTableResponse> {
@@ -289,25 +289,28 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
         ),
     };
 
+    let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_namespace(
-        Arc::new(request_metadata.clone()),
+        Arc::clone(&request_metadata),
         state.v1_state.events.clone(),
         warehouse_id,
         namespace.clone(),
         action.clone(),
     );
 
-    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.emit_authz(
-        authorizer
-            .load_and_authorize_namespace_action::<C>(
-                request_metadata,
-                UserProvidedNamespace::new(warehouse_id, namespace.clone()),
-                action,
-                CachePolicy::Use,
-                state.v1_state.catalog.clone(),
-            )
-            .await,
+    let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
+        require_namespace_by_name(
+            &state.v1_state,
+            &request_metadata,
+            CachePolicy::Use,
+            warehouse_id,
+            namespace,
+            action,
+        )
+        .await,
     )?;
+    let warehouse_scope = namespace_scope.to_warehouse_scope();
+    let (warehouse, ns_hierarchy) = namespace_scope.into_parts();
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),
@@ -333,7 +336,7 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
             event_ctx.request_metadata_arc(),
             event_ctx.dispatcher().clone(),
         ),
-        &warehouse,
+        &warehouse_scope,
         &location,
         &table_ident,
     )
@@ -358,7 +361,7 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
     // Create in authorizer
     authorizer
         .create_generic_table(
-            request_metadata,
+            &request_metadata,
             warehouse.warehouse_id,
             info.generic_table_id,
             namespace_id,
@@ -368,7 +371,7 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
 
     let bootstrap_grants = write_bootstrap_grants::<C, A>(
         authorizer,
-        request_metadata,
+        &request_metadata,
         &GrantResource::GenericTable {
             warehouse_id,
             generic_table_id: info.generic_table_id,

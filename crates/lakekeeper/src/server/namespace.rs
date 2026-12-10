@@ -6,6 +6,7 @@ use iceberg::NamespaceIdent;
 use iceberg_ext::configs::{ConfigProperty as _, namespace::NamespaceProperties};
 use itertools::Itertools;
 use lakekeeper_io::{LakekeeperStorage as _, Location, RemoveEmptyDirectoryOutcome};
+use serde::Deserialize as _;
 
 mod create;
 mod list;
@@ -21,29 +22,32 @@ use crate::{
             Prefix, Result, UpdateNamespacePropertiesRequest, UpdateNamespacePropertiesResponse,
             namespace::{GetNamespacePropertiesQuery, NamespaceDropFlags},
         },
-        management::v1::warehouse::TabularDeleteProfile,
+        management::v1::{DeleteKind, warehouse::TabularDeleteProfile},
     },
     request_metadata::RequestMetadata,
     server::{self, authorize_soft_deletion_skip, io::cleanup_deadline},
     service::{
         CachePolicy, CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTaskOps,
-        NamedEntity, NamespaceHierarchy, NamespaceId, ResolvedWarehouse, State, TabularId,
-        Transaction, WriteTransaction,
+        DroppedTabular, DroppedTabularState, NamedEntity, NamespaceHierarchy, NamespaceId,
+        ResolvedWarehouse, State, TabularId, Transaction, WriteTransaction,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
-            GrantResource, NamespaceParent, emit_bootstrap_grants_async, write_bootstrap_grants,
+            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            CatalogWarehouseAction, GrantResource, NamespaceParent, emit_bootstrap_grants_async,
+            write_bootstrap_grants,
         },
         events::{
             APIEventContext, EventDispatcher, NamespaceOrWarehouseAPIContext,
-            context::{
-                ResolvedNamespace, Unresolved, UserProvidedNamespace, authz_to_error_no_audit,
-            },
+            context::{ResolvedNamespace, Unresolved, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
+        requested_objects::{
+            NamespaceDecisionScope, resolve_namespace_by_name, resolve_namespace_page,
+        },
         secrets::SecretStore,
         storage::storage_layout::{NamespaceNameContext, NamespacePath},
         tasks::{
             CancelTasksFilter, ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
+            tabular_expiration_queue::TabularExpirationPayload,
             tabular_purge_queue::{TabularPurgePayload, TabularPurgeTask},
         },
     },
@@ -81,28 +85,27 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let return_uuids = *return_uuids;
 
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = create_namespace_or_warehouse_event_context(
             parent.clone(),
             request_metadata,
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             CatalogNamespaceAction::ListNamespaces,
             CatalogWarehouseAction::ListNamespaces,
         );
 
-        let authz_result = list::authorize_namespace_list::<C, A>(
-            authorizer.clone(),
+        let authz_result = list::authorize_namespace_list(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             parent.as_ref(),
-            state.v1_state.catalog.clone(),
         )
         .await;
+        let v1_state = state.v1_state.clone();
+        let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (can_list_everything, warehouse, _parent_namespace)) =
-            event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (can_list_everything, warehouse)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let (idents, ids, next_page_token) = server::fetch_until_full_page::<_, _, _, C>(
@@ -125,6 +128,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             },
             |ps, list_namespaces| {
                 let authorizer = authorizer.clone();
+                let v1_state = v1_state.clone();
                 let warehouse = warehouse.clone();
                 let request_metadata = event_ctx.request_metadata().clone();
                 async move {
@@ -143,16 +147,20 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                         // be listed.
                         vec![true; ids.len()]
                     } else {
+                        let batch = resolve_namespace_page(
+                            &v1_state,
+                            &warehouse,
+                            parent_namespaces,
+                            &responses,
+                        )
+                        .await
+                        .map_err(ErrorModel::from)?;
                         authorizer
-                            .are_allowed_namespace_actions_vec(
+                            .are_allowed_namespace_actions_in_batch(
                                 request_metadata,
-                                None,
-                                &warehouse,
-                                &parent_namespaces,
-                                &responses
-                                    .iter()
-                                    .map(|id| (id, CatalogNamespaceAction::IncludeInList))
-                                    .collect::<Vec<_>>(),
+                                &batch,
+                                &responses,
+                                CatalogNamespaceAction::IncludeInList,
                             )
                             .await
                             .map_err(authz_to_error_no_audit)?
@@ -219,19 +227,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .map(|p| validate_namespace_properties_keys(p.keys()))
             .transpose()?;
 
-        if CONFIG
-            .reserved_namespaces
-            .contains(&namespace.as_ref()[0].to_lowercase())
-        {
-            tracing::debug!("Denying reserved namespace: '{}'", &namespace.as_ref()[0]);
-            return Err(ErrorModel::bad_request(
-                "Namespace is reserved for internal use.",
-                "ReservedNamespace",
-                None,
-            )
-            .into());
-        }
-
         // ------------------- IDEMPOTENCY CHECK -------------------
         let idempotency_key = request_metadata.idempotency_key().copied();
         if let Some(ref key) = idempotency_key {
@@ -284,7 +279,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let event_ctx = create_namespace_or_warehouse_event_context(
             namespace.parent().clone(),
             request_metadata,
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             CatalogNamespaceAction::CreateNamespace {
                 name: Some(namespace_name.clone()),
@@ -296,17 +291,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             },
         );
 
-        let authz_result = create::authorize_namespace_create::<C, _>(
-            &authorizer,
+        let authz_result = create::authorize_namespace_create(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             namespace,
-            state.v1_state.catalog.clone(),
             properties_btree,
         )
         .await;
 
-        let (event_ctx, (warehouse, parent_namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, parent_namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = match (&parent_namespace, event_ctx) {
             (Some(parent_namespace), NamespaceOrWarehouseAPIContext::Namespace(ctx)) => NamespaceOrWarehouseAPIContext::Namespace(ctx
@@ -421,30 +416,27 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         validate_namespace_ident(&parameters.namespace)?;
 
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             CatalogNamespaceAction::GetMetadata,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                UserProvidedNamespace {
-                    warehouse_id,
-                    namespace: parameters.namespace.into(),
-                },
-                event_ctx.action().clone(),
-                CachePolicy::Skip,
-                state.v1_state.catalog,
-            )
-            .await;
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Skip,
+            warehouse_id,
+            &parameters.namespace,
+            event_ctx.action().clone(),
+        )
+        .await
+        .map(NamespaceDecisionScope::into_parts);
 
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
@@ -478,27 +470,24 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             CatalogNamespaceAction::GetMetadata,
         );
 
-        let authorizer = state.v1_state.authz;
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                UserProvidedNamespace {
-                    warehouse_id,
-                    namespace: parameters.namespace.into(),
-                },
-                event_ctx.action().clone(),
-                CachePolicy::Skip,
-                state.v1_state.catalog,
-            )
-            .await;
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Skip,
+            warehouse_id,
+            &parameters.namespace,
+            event_ctx.action().clone(),
+        )
+        .await
+        .map(NamespaceDecisionScope::into_parts);
 
-        event_ctx.emit_authz(authz_result)?;
+        event_ctx.record_authorization_result(authz_result)?;
 
         Ok(())
     }
@@ -530,9 +519,10 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         // ------------------- AUDIT CONTEXT -------------------
         // Built before the idempotency check so a served replay can be audited.
         let idempotency_key = request_metadata.idempotency_key().copied();
+        let request_metadata = Arc::new(request_metadata);
         let event_ctx = APIEventContext::for_namespace(
-            Arc::new(request_metadata.clone()),
-            state.v1_state.events,
+            Arc::clone(&request_metadata),
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             CatalogNamespaceAction::Delete {
@@ -558,32 +548,29 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
 
         //  ------------------- AUTHZ -------------------
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Skip,
+            warehouse_id,
+            &parameters.namespace,
+            event_ctx.action().clone(),
+        )
+        .await;
+        let (event_ctx, namespace) = event_ctx.record_authorization_result(authz_result)?;
         let authorizer = state.v1_state.authz;
-
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                UserProvidedNamespace {
-                    warehouse_id,
-                    namespace: parameters.namespace.into(),
-                },
-                event_ctx.action().clone(),
-                CachePolicy::Skip,
-                state.v1_state.catalog.clone(),
-            )
-            .await;
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
         // Namespaces have no soft-deleted state, so a recursive delete hard-deletes every
         // tabular below, dropped ones included.
-        if flags.recursive && warehouse.tabular_delete_profile.is_soft() {
+        if flags.recursive && namespace.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
                 event_ctx.request_metadata_arc(),
                 event_ctx.dispatcher().clone(),
-                &warehouse,
+                &namespace.to_warehouse_scope(),
             )
             .await?;
         }
+        let (warehouse, namespace) = namespace.into_parts();
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse: warehouse.clone(),
@@ -694,34 +681,31 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
 
         //  ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let action = CatalogNamespaceAction::UpdateProperties {
             updated_properties: Arc::new(updates.clone().into_iter().collect()),
             removed_properties: Arc::new(removals.clone()),
         };
         let event_ctx = APIEventContext::for_namespace(
             Arc::new(request_metadata),
-            state.v1_state.events,
+            state.v1_state.events.clone(),
             warehouse_id,
             parameters.namespace.clone(),
             action,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_namespace_action::<C>(
-                event_ctx.request_metadata(),
-                UserProvidedNamespace {
-                    warehouse_id,
-                    namespace: parameters.namespace.into(),
-                },
-                event_ctx.action().clone(),
-                CachePolicy::Skip,
-                state.v1_state.catalog.clone(),
-            )
-            .await;
+        let authz_result = require_namespace_by_name(
+            &state.v1_state,
+            event_ctx.request_metadata(),
+            CachePolicy::Skip,
+            warehouse_id,
+            &parameters.namespace,
+            event_ctx.action().clone(),
+        )
+        .await
+        .map(NamespaceDecisionScope::into_parts);
 
-        let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) =
+            event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,
@@ -768,6 +752,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     }
 }
 
+/// Requires `action` on the namespace `namespace` of the warehouse `warehouse_id`, read with
+/// `cache_policy`.
+pub(crate) async fn require_namespace_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    request_metadata: &RequestMetadata,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    namespace: &NamespaceIdent,
+    action: CatalogNamespaceAction,
+) -> std::result::Result<NamespaceDecisionScope, AuthZError> {
+    let namespace = resolve_namespace_by_name(state, cache_policy, warehouse_id, namespace).await?;
+    Ok(state
+        .authz
+        .require_namespace_action(request_metadata, namespace, action)
+        .await?)
+}
+
 async fn drop_empty_namespace<A: Authorizer, C: CatalogStore>(
     flags: NamespaceDropFlags,
     authorizer: &A,
@@ -809,7 +810,6 @@ async fn drop_empty_namespace<A: Authorizer, C: CatalogStore>(
     Ok(drop_info.namespace_locations)
 }
 
-#[allow(clippy::too_many_lines)]
 async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
     flags: NamespaceDropFlags,
     authorizer: A,
@@ -839,30 +839,8 @@ async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
             t.transaction(),
         )
         .await?;
-        let project_id = &warehouse.project_id;
+        queue_child_purges(flags, warehouse, &drop_info.child_tables, &mut t).await?;
 
-        if flags.purge {
-            for (tabular_id, tabular_location, tabular_ident) in &drop_info.child_tables {
-                TabularPurgeTask::schedule_task::<C>(
-                    ScheduleTaskMetadata {
-                        resource_demand: None,
-                        project_id: project_id.clone(),
-                        parent_task_id: None,
-                        scheduled_for: None,
-                        entity: TaskEntity::EntityInWarehouse {
-                            entity_name: tabular_ident.clone().into_name_parts(),
-                            warehouse_id: warehouse.warehouse_id,
-                            entity_id: WarehouseTaskEntityId::from(*tabular_id),
-                        },
-                    },
-                    TabularPurgePayload {
-                        tabular_location: tabular_location.to_string(),
-                    },
-                    t.transaction(),
-                )
-                .await?;
-            }
-        }
         // The recursive drop reaches this point with a single un-committed
         // transaction, so the key goes in atomically here exactly as it does on the
         // non-recursive path. Without it a retried recursive drop re-executes and
@@ -902,65 +880,14 @@ async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
             })
             .ok();
 
-        // Delete child tables from authorizer as well.
-        // We do not fail the entire operation if this fails, as the namespace and tables are
-        // already gone from the catalog.
-        for (tabular_id, _tabular_location, tabular_ident) in drop_info.child_tables {
-            match tabular_id {
-                TabularId::Table(table_id) => {
-                    authorizer
-                        .delete_table(warehouse.warehouse_id, table_id)
-                        .await
-                        .inspect_err(|err| {
-                            tracing::error!(
-                                "Failed to delete table '{tabular_ident}' with id '{table_id}' from authorizer after recursive namespace drop: {}",
-                                err.error
-                            );
-                        })
-                        .ok();
-                }
-                TabularId::View(view_id) => {
-                    authorizer
-                        .delete_view(warehouse.warehouse_id, view_id)
-                        .await
-                        .inspect_err(|err| {
-                            tracing::error!(
-                                "Failed to delete view '{tabular_ident}' with id '{view_id}' from authorizer after recursive namespace drop: {}",
-                                err.error
-                            );
-                        })
-                        .ok();
-                }
-                TabularId::GenericTable(generic_table_id) => {
-                    authorizer
-                        .delete_generic_table(warehouse.warehouse_id, generic_table_id)
-                        .await
-                        .inspect_err(|err| {
-                            tracing::error!(
-                                "Failed to delete generic table '{tabular_ident}' with id '{generic_table_id}' from authorizer after recursive namespace drop: {}",
-                                err.error
-                            );
-                        })
-                        .ok();
-                }
-            }
-        }
-
-        // Drop child namespaces from authorizer as well.
-        // We do not fail the entire operation if this fails, as the namespace and tables are
-        // already gone from the catalog.
-        for child_namespace_id in drop_info.child_namespaces {
-            authorizer
-                .delete_namespace(request_metadata, child_namespace_id)
-                .await
-                .inspect_err(|err| {
-                    tracing::error!(
-                        "Failed to delete child namespace with id '{child_namespace_id}' from authorizer after recursive namespace drop: {}",
-                        err.error
-                    );
-                })
-                .ok();
-        }
+        delete_children_from_authorizer(
+            &authorizer,
+            request_metadata,
+            warehouse.warehouse_id,
+            drop_info.child_tables,
+            drop_info.child_namespaces,
+        )
+        .await;
 
         Ok(drop_info.namespace_locations)
     } else {
@@ -970,6 +897,143 @@ async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
             None,
         )
         .into())
+    }
+}
+
+/// Queues a purge for each dropped child that needs one. An active child follows the drop's
+/// `purge`. A soft-deleted child keeps the choice of its own drop, which its expiration would have
+/// followed. If that choice is no longer recorded, its files are kept: a purge cannot be undone.
+async fn queue_child_purges<C: CatalogStore>(
+    flags: NamespaceDropFlags,
+    warehouse: &ResolvedWarehouse,
+    child_tables: &[DroppedTabular],
+    t: &mut WriteTransaction<C>,
+) -> Result<()> {
+    for child in child_tables {
+        let purge = match &child.state {
+            DroppedTabularState::Active => flags.purge,
+            DroppedTabularState::SoftDeleted {
+                task_data: Some(task_data),
+            } => soft_deletion_requests_purge(child, task_data)?,
+            DroppedTabularState::SoftDeleted { task_data: None } => {
+                tracing::warn!(
+                    "Keeping the files of soft-deleted '{}' with id '{}' at '{}': the purge choice of its drop is no longer recorded.",
+                    child.ident,
+                    child.tabular_id,
+                    child.location
+                );
+                false
+            }
+        };
+        if !purge {
+            continue;
+        }
+        TabularPurgeTask::schedule_task::<C>(
+            ScheduleTaskMetadata {
+                resource_demand: None,
+                project_id: warehouse.project_id.clone(),
+                parent_task_id: None,
+                scheduled_for: None,
+                entity: TaskEntity::EntityInWarehouse {
+                    entity_name: child.ident.clone().into_name_parts(),
+                    warehouse_id: warehouse.warehouse_id,
+                    entity_id: WarehouseTaskEntityId::from(child.tabular_id),
+                },
+            },
+            TabularPurgePayload {
+                tabular_location: child.location.to_string(),
+            },
+            t.transaction(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn soft_deletion_requests_purge(
+    child: &DroppedTabular,
+    task_data: &serde_json::Value,
+) -> Result<bool> {
+    let payload = TabularExpirationPayload::deserialize(task_data).map_err(|e| {
+        ErrorModel::internal(
+            format!(
+                "Failed to read the soft-deletion task of '{}' with id '{}'.",
+                child.ident, child.tabular_id
+            ),
+            "TaskStateDeserializationError",
+            Some(Box::new(e)),
+        )
+    })?;
+    Ok(payload.deletion_kind == DeleteKind::Purge)
+}
+
+/// Deletes the dropped children from the authorizer, except staged tables, which the drop does not
+/// list. The namespace and its children are already gone from the catalog, so a failure is
+/// logged and does not fail the drop.
+async fn delete_children_from_authorizer<A: Authorizer>(
+    authorizer: &A,
+    request_metadata: &RequestMetadata,
+    warehouse_id: WarehouseId,
+    child_tables: Vec<DroppedTabular>,
+    child_namespaces: Vec<NamespaceId>,
+) {
+    for DroppedTabular {
+        tabular_id,
+        ident: tabular_ident,
+        ..
+    } in child_tables
+    {
+        match tabular_id {
+            TabularId::Table(table_id) => {
+                authorizer
+                    .delete_table(warehouse_id, table_id)
+                    .await
+                    .inspect_err(|err| {
+                        tracing::error!(
+                            "Failed to delete table '{tabular_ident}' with id '{table_id}' from authorizer after recursive namespace drop: {}",
+                            err.error
+                        );
+                    })
+                    .ok();
+            }
+            TabularId::View(view_id) => {
+                authorizer
+                    .delete_view(warehouse_id, view_id)
+                    .await
+                    .inspect_err(|err| {
+                        tracing::error!(
+                            "Failed to delete view '{tabular_ident}' with id '{view_id}' from authorizer after recursive namespace drop: {}",
+                            err.error
+                        );
+                    })
+                    .ok();
+            }
+            TabularId::GenericTable(generic_table_id) => {
+                authorizer
+                    .delete_generic_table(warehouse_id, generic_table_id)
+                    .await
+                    .inspect_err(|err| {
+                        tracing::error!(
+                            "Failed to delete generic table '{tabular_ident}' with id '{generic_table_id}' from authorizer after recursive namespace drop: {}",
+                            err.error
+                        );
+                    })
+                    .ok();
+            }
+        }
+    }
+
+    for child_namespace_id in child_namespaces {
+        authorizer
+            .delete_namespace(request_metadata, child_namespace_id)
+            .await
+            .inspect_err(|err| {
+                tracing::error!(
+                    "Failed to delete child namespace with id '{child_namespace_id}' from authorizer after recursive namespace drop: {}",
+                    err.error
+                );
+            })
+            .ok();
     }
 }
 
@@ -1117,8 +1181,31 @@ pub(crate) fn validate_namespace_ident(namespace: &NamespaceIdent) -> Result<()>
     Ok(())
 }
 
+/// Input validation for a namespace path that is about to be created, by create or by move.
 pub(crate) fn validate_namespace_ident_creation(namespace: &NamespaceIdent) -> Result<()> {
     validate_namespace_ident(namespace)?;
+
+    // `NamespaceIdent` deserializes from any `Vec<String>`, so `[]` arrives from the wire.
+    let Some(first_segment) = namespace.as_ref().first() else {
+        return Err(ErrorModel::bad_request(
+            "Namespace must not be empty.",
+            "NamespaceEmpty",
+            None,
+        )
+        .into());
+    };
+    if CONFIG
+        .reserved_namespaces
+        .contains(&first_segment.to_lowercase())
+    {
+        tracing::debug!("Denying reserved namespace: '{first_segment}'");
+        return Err(ErrorModel::bad_request(
+            "Namespace is reserved for internal use.",
+            "ReservedNamespace",
+            None,
+        )
+        .into());
+    }
 
     // Deny a "+" in in namespace, since some clients (spark, trino) encode space as "+" in URLs and supporting
     // space is more important. Other clients properly encode space as "%20".
@@ -1409,6 +1496,26 @@ mod tests {
             &["le\u{1f}gacy", "child"],
         ] {
             validate_namespace_ident_creation(&ident(parts)).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_namespace_creation_refuses_empty_and_reserved_namespaces() {
+        // `[]` is what the wire delivers; `NamespaceIdent::from_vec` refuses it.
+        let empty: NamespaceIdent = serde_json::from_str("[]").unwrap();
+        let err = validate_namespace_ident_creation(&empty).unwrap_err();
+        assert_eq!(err.error.code, 400);
+        assert_eq!(err.error.r#type, "NamespaceEmpty");
+
+        for parts in [
+            &["system"][..],
+            &["Examples"],
+            &["information_schema", "child"],
+        ] {
+            let err = validate_namespace_ident_creation(&NamespaceIdent::from_strs(parts).unwrap())
+                .unwrap_err();
+            assert_eq!(err.error.code, 400, "{parts:?}");
+            assert_eq!(err.error.r#type, "ReservedNamespace", "{parts:?}");
         }
     }
 

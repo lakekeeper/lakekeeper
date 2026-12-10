@@ -431,6 +431,95 @@ fn validate_commit_count(commits: &[TableCommit]) -> Result<(), TooManyUpdatesIn
     Ok(())
 }
 
+/// Writes the schemas `new_metadata` adds or gives other content under their id, and sets its
+/// current schema. Does the same for partition specs with the default spec, then for sort orders
+/// with the default sort order.
+async fn write_schemas_specs_and_sort_orders(
+    transaction: &mut Transaction<'_, Postgres>,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    new_metadata: &TableMetadata,
+    diffs: &TableMetadataDiffs,
+) -> Result<(), InternalBackendErrors> {
+    // no dependencies
+    common::insert_schemas(
+        diffs
+            .added_schemas
+            .iter()
+            .filter_map(|s| new_metadata.schema_by_id(*s))
+            .collect_vec()
+            .into_iter(),
+        transaction,
+        warehouse_id,
+        table_id,
+    )
+    .await?;
+
+    // Must run after insert_schemas: a field that moves to an added schema keeps its
+    // `tabular_field` row.
+    common::replace_schemas(
+        diffs
+            .replaced_schemas
+            .iter()
+            .filter_map(|s| new_metadata.schema_by_id(*s))
+            .collect_vec()
+            .into_iter(),
+        transaction,
+        warehouse_id,
+        table_id,
+    )
+    .await?;
+
+    // must run after insert_schemas
+    if let Some(schema_id) = diffs.new_current_schema_id {
+        common::set_current_schema(schema_id, transaction, warehouse_id, table_id).await?;
+    }
+
+    // No dependencies technically, could depend on columns in schema, so run after set_current_schema
+    common::insert_partition_specs(
+        diffs
+            .added_partition_specs
+            .iter()
+            .chain(&diffs.replaced_partition_specs)
+            .filter_map(|s| new_metadata.partition_spec_by_id(*s))
+            .collect_vec()
+            .into_iter(),
+        transaction,
+        warehouse_id,
+        table_id,
+    )
+    .await?;
+
+    // Must run after insert_partition_specs
+    if let Some(default_spec_id) = diffs.default_partition_spec_id {
+        common::set_default_partition_spec(transaction, warehouse_id, table_id, default_spec_id)
+            .await?;
+    }
+
+    // Should run after insert_schemas
+    common::insert_sort_orders(
+        diffs
+            .added_sort_orders
+            .iter()
+            .chain(&diffs.replaced_sort_orders)
+            .filter_map(|id| new_metadata.sort_order_by_id(*id))
+            .collect_vec()
+            .into_iter(),
+        transaction,
+        warehouse_id,
+        table_id,
+    )
+    .await?;
+
+    // Must run after insert_sort_orders
+    if let Some(default_sort_order_id) = diffs.default_sort_order_id {
+        common::set_default_sort_order(default_sort_order_id, transaction, warehouse_id, table_id)
+            .await?;
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn apply_metadata_changes(
     transaction: &mut Transaction<'_, Postgres>,
@@ -444,70 +533,8 @@ async fn apply_metadata_changes(
         snapshot_refs,
         properties,
     } = table_updates;
-    // no dependencies
-    if !diffs.added_schemas.is_empty() {
-        common::insert_schemas(
-            diffs
-                .added_schemas
-                .into_iter()
-                .filter_map(|s| new_metadata.schema_by_id(s))
-                .collect::<Vec<_>>()
-                .into_iter(),
-            transaction,
-            warehouse_id,
-            table_id,
-        )
+    write_schemas_specs_and_sort_orders(transaction, warehouse_id, table_id, new_metadata, &diffs)
         .await?;
-    }
-
-    // must run after insert_schemas
-    if let Some(schema_id) = diffs.new_current_schema_id {
-        common::set_current_schema(schema_id, transaction, warehouse_id, table_id).await?;
-    }
-
-    // No dependencies technically, could depend on columns in schema, so run after set_current_schema
-    if !diffs.added_partition_specs.is_empty() {
-        common::insert_partition_specs(
-            diffs
-                .added_partition_specs
-                .into_iter()
-                .filter_map(|s| new_metadata.partition_spec_by_id(s))
-                .collect::<Vec<_>>()
-                .into_iter(),
-            transaction,
-            warehouse_id,
-            table_id,
-        )
-        .await?;
-    }
-
-    // Must run after insert_partition_specs
-    if let Some(default_spec_id) = diffs.default_partition_spec_id {
-        common::set_default_partition_spec(transaction, warehouse_id, table_id, default_spec_id)
-            .await?;
-    }
-
-    // Should run after insert_schemas
-    if !diffs.added_sort_orders.is_empty() {
-        common::insert_sort_orders(
-            diffs
-                .added_sort_orders
-                .into_iter()
-                .filter_map(|id| new_metadata.sort_order_by_id(id))
-                .collect_vec()
-                .into_iter(),
-            transaction,
-            warehouse_id,
-            table_id,
-        )
-        .await?;
-    }
-
-    // Must run after insert_sort_orders
-    if let Some(default_sort_order_id) = diffs.default_sort_order_id {
-        common::set_default_sort_order(default_sort_order_id, transaction, warehouse_id, table_id)
-            .await?;
-    }
 
     if !diffs.added_encryption_keys.is_empty() {
         common::insert_table_encryption_keys(
@@ -592,35 +619,33 @@ async fn apply_metadata_changes(
     }
 
     // Must run after insert_snapshots
-    if !diffs.added_partition_stats.is_empty() {
-        common::insert_partition_statistics(
-            warehouse_id,
-            table_id,
-            diffs
-                .added_partition_stats
-                .into_iter()
-                .filter_map(|s| new_metadata.partition_statistics_for_snapshot(s))
-                .collect::<Vec<_>>()
-                .into_iter(),
-            transaction,
-        )
-        .await?;
-    }
+    common::insert_partition_statistics(
+        warehouse_id,
+        table_id,
+        diffs
+            .added_partition_stats
+            .iter()
+            .chain(&diffs.replaced_partition_stats)
+            .filter_map(|s| new_metadata.partition_statistics_for_snapshot(*s))
+            .collect_vec()
+            .into_iter(),
+        transaction,
+    )
+    .await?;
     // Must run after insert_partition_statistics
-    if !diffs.added_stats.is_empty() {
-        common::insert_table_statistics(
-            warehouse_id,
-            table_id,
-            diffs
-                .added_stats
-                .into_iter()
-                .filter_map(|s| new_metadata.statistics_for_snapshot(s))
-                .collect::<Vec<_>>()
-                .into_iter(),
-            transaction,
-        )
-        .await?;
-    }
+    common::insert_table_statistics(
+        warehouse_id,
+        table_id,
+        diffs
+            .added_stats
+            .iter()
+            .chain(&diffs.replaced_stats)
+            .filter_map(|s| new_metadata.statistics_for_snapshot(*s))
+            .collect_vec()
+            .into_iter(),
+        transaction,
+    )
+    .await?;
     // Must run before remove_snapshots
     if !diffs.removed_stats.is_empty() {
         common::remove_table_statistics(warehouse_id, table_id, diffs.removed_stats, transaction)
@@ -701,8 +726,9 @@ mod tests {
     use iceberg::{
         NamespaceIdent,
         spec::{
-            FormatVersion, NestedField, NullOrder, Operation, PrimitiveType, Schema, Snapshot,
-            SnapshotReference, SnapshotRetention, SortDirection, SortField, SortOrder, Summary,
+            BlobMetadata, FormatVersion, NestedField, NullOrder, Operation, PartitionSpec,
+            PartitionStatisticsFile, PrimitiveType, Schema, Snapshot, SnapshotReference,
+            SnapshotRetention, SortDirection, SortField, SortOrder, StatisticsFile, Summary,
             TableMetadata, TableMetadataBuilder, Transform, Type, UnboundPartitionField,
             UnboundPartitionSpec,
         },
@@ -783,28 +809,37 @@ mod tests {
     }
 
     async fn setup_table(pool: sqlx::PgPool) -> (TableInfo, TableMetadata) {
+        let metadata = builder_without_changes(FormatVersion::V2)
+            .build()
+            .unwrap()
+            .metadata;
+        setup_table_holding(pool, metadata).await
+    }
+
+    /// Creates a table holding `metadata` at `metadata1.json`.
+    async fn setup_table_holding(
+        pool: sqlx::PgPool,
+        metadata: TableMetadata,
+    ) -> (TableInfo, TableMetadata) {
         let metadata_location =
             Location::from_str("s3://bucket/test/location/metadata/metadata1.json").unwrap();
-        let (table_info, metadata) = create_test_table(pool, Some(&metadata_location)).await;
+        let (table_info, metadata) =
+            create_test_table(pool, Some(&metadata_location), metadata).await;
         assert_eq!(table_info.metadata_location, Some(metadata_location));
         (table_info, metadata)
     }
 
-    /// Creates a table at `metadata_location`, or a staged table without one.
+    /// Creates a table holding `metadata` at `metadata_location`, or a staged table without one.
     async fn create_test_table(
         pool: sqlx::PgPool,
         metadata_location: Option<&Location>,
+        metadata: TableMetadata,
     ) -> (TableInfo, TableMetadata) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
         let namespace_ident = NamespaceIdent::from_vec(vec!["test".to_string()]).unwrap();
         let namespace =
             initialize_namespace(state.clone(), warehouse_id, &namespace_ident, None).await;
-
-        let metadata = builder_without_changes(FormatVersion::V2)
-            .build()
-            .unwrap()
-            .metadata;
 
         let table_creation = TableCreation {
             warehouse_id,
@@ -1463,7 +1498,11 @@ mod tests {
     /// a second commit built on the staged table fails with `ConcurrentUpdateError`.
     #[lakekeeper_storage_postgres::db_test]
     async fn test_staged_table_accepts_one_first_commit(pool: sqlx::PgPool) {
-        let (table_info, metadata) = create_test_table(pool.clone(), None).await;
+        let metadata = builder_without_changes(FormatVersion::V2)
+            .build()
+            .unwrap()
+            .metadata;
+        let (table_info, metadata) = create_test_table(pool.clone(), None, metadata).await;
         let warehouse_id = table_info.warehouse_id;
         let first = commit_on(&metadata, None, "metadata1.json", set_property);
         let second = commit_on(&metadata, None, "metadata2.json", set_property);
@@ -1482,5 +1521,344 @@ mod tests {
             matches!(err, CommitTableTransactionError::ConcurrentUpdateError(_)),
             "expected ConcurrentUpdateError, got {err:?}"
         );
+    }
+
+    /// `metadata` with its JSON `field` set to `value`.
+    fn with_json(metadata: &TableMetadata, field: &str, value: serde_json::Value) -> TableMetadata {
+        let mut json = serde_json::to_value(metadata).unwrap();
+        json[field] = value;
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// Unpartitioned and unsorted, so its schemas can change freely.
+    fn unpartitioned_metadata() -> TableMetadata {
+        TableMetadataBuilder::new(
+            schema(),
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            TEST_LOCATION.to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata
+    }
+
+    fn long_schema(schema_id: i32, fields: &[(i32, &str)]) -> Schema {
+        Schema::builder()
+            .with_schema_id(schema_id)
+            .with_fields(fields.iter().map(|(id, name)| {
+                NestedField::required(*id, *name, Type::Primitive(PrimitiveType::Long)).into()
+            }))
+            .build()
+            .unwrap()
+    }
+
+    /// Commits `new` over `previous`, the metadata `table` holds, as a commit of metadata not
+    /// built from `previous`, and returns what the table then loads.
+    async fn commit_replacing(
+        pool: &sqlx::PgPool,
+        table: &TableInfo,
+        previous: &TableMetadata,
+        new: &TableMetadata,
+    ) -> TableMetadata {
+        let commit = TableCommit {
+            diffs: calculate_diffs(new, previous, 0, 0),
+            new_metadata: Arc::new(new.clone()),
+            new_metadata_location: Location::from_str(&format!(
+                "{TEST_LOCATION}/metadata/metadata2.json"
+            ))
+            .unwrap(),
+            previous_metadata_location: table.metadata_location.clone(),
+            updates: Arc::new(vec![]),
+        };
+        commit_and_load(pool, table.warehouse_id, commit).await
+    }
+
+    /// Commits `commit` and returns what the table then loads.
+    async fn commit_and_load(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        commit: TableCommit,
+    ) -> TableMetadata {
+        let table_id = TableId::from(commit.new_metadata.uuid());
+        let mut t = pool.begin().await.unwrap();
+        commit_table_transaction(warehouse_id, vec![commit], &mut t)
+            .await
+            .unwrap();
+        let loaded = PostgresBackend::load_tables(
+            warehouse_id,
+            [table_id],
+            false,
+            &LoadTableFilters::default(),
+            &mut t,
+        )
+        .await
+        .unwrap();
+        t.commit().await.unwrap();
+        loaded[0].table_metadata.clone()
+    }
+
+    /// Puts a column tag on each of `field_ids`.
+    async fn tag_fields(pool: &sqlx::PgPool, table: &TableInfo, field_ids: &[i32]) {
+        sqlx::query(
+            "WITH d AS (
+                 INSERT INTO tag_definition (project_id, name, scope, value_kind)
+                 SELECT project_id, 'pii', '{column}', 'marker' FROM warehouse
+                 WHERE warehouse_id = $1
+                 RETURNING tag_definition_id)
+             INSERT INTO tag (tag_definition_id, warehouse_id, tabular_id, field_id, source)
+             SELECT d.tag_definition_id, $1, $2, f, 'manual' FROM d, UNNEST($3::INT[]) AS f",
+        )
+        .bind(*table.warehouse_id)
+        .bind(*table.tabular_id)
+        .bind(field_ids)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The ids of the fields `table` has a row for in `relation`, ascending.
+    async fn field_ids_in(pool: &sqlx::PgPool, relation: &str, table: &TableInfo) -> Vec<i32> {
+        let query = format!(
+            "SELECT field_id FROM {relation}
+             WHERE warehouse_id = $1 AND tabular_id = $2 AND field_id IS NOT NULL
+             ORDER BY field_id"
+        );
+        sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .bind(*table.warehouse_id)
+            .bind(*table.tabular_id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The fields that remain in a replaced schema keep their `tabular_field` row and their
+    /// column tags. A field that leaves every schema loses both.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_replaced_schema_keeps_the_spine_of_fields_that_remain(pool: sqlx::PgPool) {
+        let live = with_json(
+            &unpartitioned_metadata(),
+            "schemas",
+            serde_json::json!([long_schema(0, &[(1, "x"), (3, "z")])]),
+        );
+        let (table, live) = setup_table_holding(pool.clone(), live).await;
+        tag_fields(&pool, &table, &[1, 3]).await;
+
+        let new = with_json(
+            &live,
+            "schemas",
+            serde_json::json!([long_schema(0, &[(1, "a"), (2, "b")])]),
+        );
+        let loaded = commit_replacing(&pool, &table, &live, &new).await;
+
+        pretty_assertions::assert_eq!(loaded, new);
+        assert_eq!(
+            field_ids_in(&pool, "tabular_field", &table).await,
+            vec![1, 2]
+        );
+        assert_eq!(field_ids_in(&pool, "tag", &table).await, vec![1]);
+    }
+
+    /// Field 3 moves from replaced schema 0 to replaced schema 1, and field 2 from replaced
+    /// schema 0 to the added schema 2. Both keep their tags.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn fields_moving_out_of_a_replaced_schema_keep_their_tags(pool: sqlx::PgPool) {
+        let live = with_json(
+            &unpartitioned_metadata(),
+            "schemas",
+            serde_json::json!([
+                long_schema(0, &[(1, "x"), (2, "y"), (3, "z")]),
+                long_schema(1, &[(1, "x")]),
+            ]),
+        );
+        let (table, live) = setup_table_holding(pool.clone(), live).await;
+        tag_fields(&pool, &table, &[2, 3]).await;
+
+        let new = with_json(
+            &live,
+            "schemas",
+            serde_json::json!([
+                long_schema(0, &[(1, "x")]),
+                long_schema(1, &[(1, "x"), (3, "z")]),
+                long_schema(2, &[(1, "x"), (2, "y")]),
+            ]),
+        );
+        let loaded = commit_replacing(&pool, &table, &live, &new).await;
+
+        pretty_assertions::assert_eq!(loaded, new);
+        assert_eq!(field_ids_in(&pool, "tag", &table).await, vec![2, 3]);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_replaced_spec_and_sort_order_take_the_new_json(pool: sqlx::PgPool) {
+        let (table, live) = setup_table(pool.clone()).await;
+        let spec = PartitionSpec::builder(schema())
+            .with_spec_id(0)
+            .add_partition_field("z", "z", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(SortField {
+                source_id: 2,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::Last,
+            })
+            .build(&schema())
+            .unwrap();
+        let new = with_json(
+            &with_json(&live, "partition-specs", serde_json::json!([spec])),
+            "sort-orders",
+            serde_json::json!([sort_order]),
+        );
+
+        let loaded = commit_replacing(&pool, &table, &live, &new).await;
+
+        pretty_assertions::assert_eq!(loaded, new);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_replaced_schema_keeps_its_snapshots(pool: sqlx::PgPool) {
+        let live = unpartitioned_metadata()
+            .into_builder(None)
+            .set_branch_snapshot(snapshot_1(), "main")
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let (table, live) = setup_table_holding(pool.clone(), live).await;
+
+        // Snapshot 1 references schema 0.
+        let new = with_json(
+            &live,
+            "schemas",
+            serde_json::json!([long_schema(0, &[(1, "a")])]),
+        );
+        let loaded = commit_replacing(&pool, &table, &live, &new).await;
+
+        pretty_assertions::assert_eq!(loaded, new);
+    }
+
+    fn identity_spec(source_id: i32, name: &str) -> UnboundPartitionSpec {
+        UnboundPartitionSpec::builder()
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![source_id])
+                    .name(name.to_string())
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap()
+            .build()
+    }
+
+    /// A commit that removes partition spec 1 and adds another spec makes the builder give the
+    /// new spec the freed id 1.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_spec_id_freed_and_taken_in_one_commit_loads_the_new_spec(pool: sqlx::PgPool) {
+        let (table, metadata) = setup_table(pool.clone()).await;
+        let first = commit_on(
+            &metadata,
+            table.metadata_location.as_ref(),
+            "metadata2.json",
+            |b| b.add_partition_spec(identity_spec(3, "z")).unwrap(),
+        );
+        let (first_metadata, first_location) = (
+            first.new_metadata.clone(),
+            first.new_metadata_location.clone(),
+        );
+        commit_and_load(&pool, table.warehouse_id, first).await;
+
+        let second = commit_on(
+            &first_metadata,
+            Some(&first_location),
+            "metadata3.json",
+            |b| {
+                b.remove_partition_specs(&[1])
+                    .unwrap()
+                    .add_partition_spec(identity_spec(1, "x"))
+                    .unwrap()
+            },
+        );
+        let new_metadata = second.new_metadata.clone();
+        assert_eq!(
+            new_metadata.partition_spec_by_id(1).unwrap().fields()[0].source_id,
+            1,
+            "test precondition: the new spec must take id 1"
+        );
+        let loaded = commit_and_load(&pool, table.warehouse_id, second).await;
+
+        pretty_assertions::assert_eq!(loaded, *new_metadata);
+    }
+
+    /// Statistics of snapshot 1 in the file `name` of `size` bytes. Every field depends on both.
+    fn statistics_file(name: &str, size: i64) -> StatisticsFile {
+        StatisticsFile {
+            snapshot_id: 1,
+            statistics_path: format!("{TEST_LOCATION}/metadata/{name}.stats"),
+            file_size_in_bytes: size,
+            file_footer_size_in_bytes: size / 10,
+            key_metadata: Some(format!("{name}-key")),
+            blob_metadata: vec![BlobMetadata {
+                r#type: "apache-datasketches-theta-v1".to_string(),
+                snapshot_id: 1,
+                sequence_number: 0,
+                fields: vec![1],
+                properties: HashMap::from([("ndv".to_string(), size.to_string())]),
+            }],
+        }
+    }
+
+    /// Partition statistics of snapshot 1 in the file `name` of `size` bytes.
+    fn partition_statistics_file(name: &str, size: i64) -> PartitionStatisticsFile {
+        PartitionStatisticsFile {
+            snapshot_id: 1,
+            statistics_path: format!("{TEST_LOCATION}/metadata/{name}.parquet"),
+            file_size_in_bytes: size,
+        }
+    }
+
+    /// Statistics set for a snapshot that already has statistics take their place, as when an
+    /// engine computes the statistics of a snapshot again.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn statistics_set_again_for_a_snapshot_load_the_new_files(pool: sqlx::PgPool) {
+        let (table, metadata) = setup_table(pool.clone()).await;
+        let first = commit_on(
+            &metadata,
+            table.metadata_location.as_ref(),
+            "metadata2.json",
+            |b| {
+                b.set_branch_snapshot(snapshot_1(), "main")
+                    .unwrap()
+                    .set_statistics(statistics_file("first", 100))
+                    .set_partition_statistics(partition_statistics_file("first", 100))
+            },
+        );
+        let (first_metadata, first_location) = (
+            first.new_metadata.clone(),
+            first.new_metadata_location.clone(),
+        );
+        let loaded = commit_and_load(&pool, table.warehouse_id, first).await;
+        pretty_assertions::assert_eq!(loaded, *first_metadata);
+
+        let second = commit_on(
+            &first_metadata,
+            Some(&first_location),
+            "metadata3.json",
+            |b| {
+                b.set_statistics(statistics_file("second", 200))
+                    .set_partition_statistics(partition_statistics_file("second", 200))
+            },
+        );
+        let new_metadata = second.new_metadata.clone();
+        let loaded = commit_and_load(&pool, table.warehouse_id, second).await;
+
+        pretty_assertions::assert_eq!(loaded, *new_metadata);
     }
 }
