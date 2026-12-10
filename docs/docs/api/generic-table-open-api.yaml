@@ -47,6 +47,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /lakekeeper/v1/{prefix}/namespaces/{namespace}/generic-tables:
@@ -94,6 +97,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -131,6 +137,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /lakekeeper/v1/{prefix}/namespaces/{namespace}/generic-tables/{table}:
@@ -168,6 +177,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -212,6 +224,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /lakekeeper/v1/{prefix}/namespaces/{namespace}/generic-tables/{table}/credentials:
@@ -254,6 +269,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
 components:

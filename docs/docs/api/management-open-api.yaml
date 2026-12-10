@@ -66,6 +66,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/bootstrap:
@@ -92,6 +95,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '500':
           description: InternalError
           content:
@@ -171,6 +177,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/grants:
@@ -260,6 +269,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '501':
           description: Project-wide grant listing is not supported under the configured authorizer backend
           content:
@@ -291,6 +303,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/info:
@@ -319,6 +334,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/permissions/check:
@@ -1843,6 +1861,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -1870,6 +1891,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -1895,6 +1919,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project-list:
@@ -1917,6 +1944,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/actions:
@@ -1964,6 +1994,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/grants:
@@ -2040,6 +2073,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -2081,6 +2117,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/grants/grantable-privileges:
@@ -2139,6 +2178,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/rename:
@@ -2171,6 +2213,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/task-queue/task_log_cleanup/config:
@@ -2213,6 +2258,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -2245,6 +2293,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/task/by-id/{task_id}:
@@ -2292,6 +2343,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/task/control:
@@ -2325,6 +2379,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/task/list:
@@ -2361,6 +2418,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/project/{project_id}:
@@ -2388,6 +2448,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
       deprecated: true
@@ -2412,6 +2475,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
       deprecated: true
@@ -2443,6 +2509,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
       deprecated: true
@@ -2535,6 +2604,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -2571,6 +2643,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/role/{role_id}:
@@ -2609,6 +2684,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -2651,6 +2729,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -2696,6 +2777,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/role/{role_id}/actions:
@@ -2750,6 +2834,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/role/{role_id}/member-of:
@@ -2804,6 +2891,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/role/{role_id}/member-of/transitive:
@@ -2862,6 +2952,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '501':
           description: Transitive listing is not supported under the configured authorizer backend
           content:
@@ -2932,6 +3025,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -2989,6 +3085,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/role/{role_id}/members/transitive:
@@ -3056,6 +3155,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '501':
           description: Transitive listing is not supported under the configured authorizer backend
           content:
@@ -3114,6 +3216,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/role/{role_id}/metadata:
@@ -3147,6 +3252,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/role/{role_id}/source-system:
@@ -3190,6 +3298,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/search/role:
@@ -3227,6 +3338,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/search/user:
@@ -3255,6 +3369,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/server/actions:
@@ -3294,6 +3411,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/server/grants:
@@ -3360,6 +3480,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -3396,6 +3519,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/server/grants/grantable-privileges:
@@ -3446,6 +3572,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/server/maintenance-mode:
@@ -3481,6 +3610,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/tag-definition:
@@ -3541,6 +3673,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -3577,6 +3712,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/tag-definition/{tag_definition_id}:
@@ -3617,6 +3755,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -3662,6 +3803,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -3695,6 +3839,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/tag-definition/{tag_definition_id}/actions:
@@ -3748,6 +3895,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/tag-definition/{tag_definition_id}/attachments:
@@ -3853,6 +4003,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/tag-definition/{tag_definition_id}/grants:
@@ -3934,6 +4087,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -3982,6 +4138,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/tag-definition/{tag_definition_id}/grants/grantable-privileges:
@@ -4046,6 +4205,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/user:
@@ -4096,6 +4258,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -4131,6 +4296,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/user/{user_id}:
@@ -4159,6 +4327,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     put:
@@ -4190,6 +4361,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -4215,6 +4389,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/user/{user_id}/actions:
@@ -4259,6 +4436,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/user/{user_id}/roles:
@@ -4312,6 +4492,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/user/{user_id}/roles/transitive:
@@ -4369,6 +4552,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '501':
           description: Transitive listing is not supported under the configured authorizer backend
           content:
@@ -4430,6 +4616,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -4469,6 +4658,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse-creation-validation:
@@ -4519,6 +4711,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}:
@@ -4548,6 +4743,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -4581,6 +4779,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/actions:
@@ -4627,6 +4828,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/activate:
@@ -4652,6 +4856,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/deactivate:
@@ -4677,6 +4884,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/delete-profile:
@@ -4712,6 +4922,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/deleted-tabulars:
@@ -4767,6 +4980,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/deleted-tabulars/undrop:
@@ -4798,6 +5014,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/format-version-policy:
@@ -4836,6 +5055,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/generic-table/{generic_table_id}/actions:
@@ -4887,6 +5109,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/generic-table/{generic_table_id}/grants:
@@ -4974,6 +5199,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -5029,6 +5257,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/generic-table/{generic_table_id}/grants/grantable-privileges:
@@ -5099,6 +5330,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/generic-table/{generic_table_id}/protection:
@@ -5134,6 +5368,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -5174,6 +5411,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/generic-table/{generic_table_id}/tags:
@@ -5231,6 +5471,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/generic-table/{generic_table_id}/tags/{tag_name}:
@@ -5290,6 +5533,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -5338,6 +5584,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/grants:
@@ -5421,6 +5670,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -5473,6 +5725,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/grants/grantable-privileges:
@@ -5537,6 +5792,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/grants/subtree:
@@ -5670,6 +5928,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '501':
           description: Subtree grant listing is not supported under the configured authorizer backend
           content:
@@ -5740,6 +6001,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '501':
           description: Subtree grant revocation is not supported under the configured authorizer backend
           content:
@@ -5784,6 +6048,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/actions:
@@ -5835,6 +6102,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/grants:
@@ -5923,6 +6193,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -5978,6 +6251,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/grants/grantable-privileges:
@@ -6048,6 +6324,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/grants/subtree:
@@ -6211,6 +6490,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '501':
           description: Subtree grant listing is not supported under the configured authorizer backend
           content:
@@ -6301,6 +6583,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '501':
           description: Subtree grant revocation is not supported under the configured authorizer backend
           content:
@@ -6375,6 +6660,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/protection:
@@ -6410,6 +6698,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -6450,6 +6741,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/tags:
@@ -6507,6 +6801,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/tags/{tag_name}:
@@ -6564,6 +6861,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -6612,6 +6912,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/protection:
@@ -6647,6 +6950,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/rename:
@@ -6682,6 +6988,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/search-tabular:
@@ -6721,6 +7030,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/statistics:
@@ -6782,6 +7094,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/storage:
@@ -6817,6 +7132,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/storage-credential:
@@ -6854,6 +7172,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/storage/validate-access:
@@ -6887,6 +7208,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/storage/validate-credential:
@@ -6925,6 +7249,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/storage/validate-profile:
@@ -6966,6 +7293,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/actions:
@@ -7017,6 +7347,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/column-tags:
@@ -7065,6 +7398,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/column/{column_name}/tags:
@@ -7128,6 +7464,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/column/{column_name}/tags/{tag_name}:
@@ -7194,6 +7533,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -7248,6 +7590,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/grants:
@@ -7338,6 +7683,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -7393,6 +7741,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/grants/grantable-privileges:
@@ -7463,6 +7814,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/protection:
@@ -7498,6 +7852,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -7538,6 +7895,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/tags:
@@ -7595,6 +7955,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/tags/{tag_name}:
@@ -7652,6 +8015,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -7700,6 +8066,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/tags:
@@ -7750,6 +8119,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/tags/{tag_name}:
@@ -7800,6 +8172,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -7841,6 +8216,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/task-queue/soft_deletion/config:
@@ -7881,6 +8259,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -7911,6 +8292,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/task-queue/tabular_purge/config:
@@ -7951,6 +8335,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -7981,6 +8368,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/task/by-id/{task_id}:
@@ -8026,6 +8416,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/task/control:
@@ -8057,6 +8450,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/task/list:
@@ -8091,6 +8487,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/view/{view_id}/actions:
@@ -8142,6 +8541,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/view/{view_id}/grants:
@@ -8229,6 +8631,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -8284,6 +8689,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/view/{view_id}/grants/grantable-privileges:
@@ -8354,6 +8762,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/view/{view_id}/protection:
@@ -8389,6 +8800,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     post:
@@ -8429,6 +8843,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/view/{view_id}/tags:
@@ -8486,6 +8903,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/view/{view_id}/tags/{tag_name}:
@@ -8543,6 +8963,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
     delete:
@@ -8591,6 +9014,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
   /management/v1/whoami:
@@ -8613,6 +9039,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
         5XX:
           $ref: '#/components/responses/IcebergServerError'
 components:

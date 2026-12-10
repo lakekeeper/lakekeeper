@@ -1,6 +1,6 @@
 use utoipa::{
     PartialSchema, ToSchema,
-    openapi::{Content, OpenApi, Ref, response::ResponseBuilder},
+    openapi::{Content, OpenApi, Ref, RefOr, response::ResponseBuilder},
 };
 
 use super::IcebergErrorResponse;
@@ -54,11 +54,20 @@ pub(super) fn add_iceberg_error_responses(openapi: &mut OpenApi) {
             .into_iter()
             .flatten()
             {
-                operation
+                let documented = operation
                     .responses
                     .responses
                     .entry(status.to_owned())
                     .or_insert_with(|| response.clone().into());
+                if status == "4XX"
+                    && let RefOr::T(existing) = documented
+                    && existing.content.contains_key("application/json")
+                {
+                    existing
+                        .content
+                        .entry("text/plain".to_owned())
+                        .or_insert_with(|| plain_text.clone());
+                }
             }
         }
     }
@@ -80,7 +89,10 @@ mod tests {
                     "get": {"responses": {
                         "200": {"description": "Table"},
                         "409": {"description": "Table is locked"},
-                        "4XX": {"description": "Table request failed"}
+                        "4XX": {
+                            "description": "Table request failed",
+                            "content": {"application/json": {"schema": {"type": "object"}}}
+                        }
                     }},
                     "post": {"responses": {"204": {"description": "Created"}}},
                     "head": {"responses": {"404": {"description": "Not found"}}}
@@ -99,7 +111,13 @@ mod tests {
             json!({
                 "200": {"description": "Table"},
                 "409": {"description": "Table is locked"},
-                "4XX": {"description": "Table request failed"},
+                "4XX": {
+                    "description": "Table request failed",
+                    "content": {
+                        "application/json": {"schema": {"type": "object"}},
+                        "text/plain": {"schema": {"type": "string"}}
+                    }
+                },
                 "5XX": server,
             })
         );
