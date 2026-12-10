@@ -12474,6 +12474,7 @@ components:
         - $ref: '#/components/schemas/LakekeeperTableActionIncludeInList'
         - $ref: '#/components/schemas/LakekeeperTableActionUndrop'
         - $ref: '#/components/schemas/LakekeeperTableActionGetTasks'
+        - $ref: '#/components/schemas/LakekeeperTableActionGetHealth'
         - $ref: '#/components/schemas/LakekeeperTableActionControlTasks'
         - $ref: '#/components/schemas/LakekeeperTableActionSetProtection'
         - $ref: '#/components/schemas/LakekeeperTableActionManageTags'
@@ -12484,6 +12485,7 @@ components:
           commit: '#/components/schemas/LakekeeperTableActionCommit'
           control_tasks: '#/components/schemas/LakekeeperTableActionControlTasks'
           drop: '#/components/schemas/LakekeeperTableActionDrop'
+          get_health: '#/components/schemas/LakekeeperTableActionGetHealth'
           get_metadata: '#/components/schemas/LakekeeperTableActionGetMetadata'
           get_tasks: '#/components/schemas/LakekeeperTableActionGetTasks'
           include_in_list: '#/components/schemas/LakekeeperTableActionIncludeInList'
@@ -12559,6 +12561,16 @@ components:
         purge:
           type: boolean
           description: Whether the underlying data files are physically purged from storage.
+    LakekeeperTableActionGetHealth:
+      type: object
+      description: 'Get the table''s health: its sizes and findings.'
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - get_health
     LakekeeperTableActionGetMetadata:
       type: object
       required:
@@ -12598,6 +12610,7 @@ components:
         - $ref: '#/components/schemas/LakekeeperTableActionKindIncludeInList'
         - $ref: '#/components/schemas/LakekeeperTableActionKindUndrop'
         - $ref: '#/components/schemas/LakekeeperTableActionKindGetTasks'
+        - $ref: '#/components/schemas/LakekeeperTableActionKindGetHealth'
         - $ref: '#/components/schemas/LakekeeperTableActionKindControlTasks'
         - $ref: '#/components/schemas/LakekeeperTableActionKindSetProtection'
         - $ref: '#/components/schemas/LakekeeperTableActionKindManageTags'
@@ -12608,6 +12621,7 @@ components:
           commit: '#/components/schemas/LakekeeperTableActionKindCommit'
           control_tasks: '#/components/schemas/LakekeeperTableActionKindControlTasks'
           drop: '#/components/schemas/LakekeeperTableActionKindDrop'
+          get_health: '#/components/schemas/LakekeeperTableActionKindGetHealth'
           get_metadata: '#/components/schemas/LakekeeperTableActionKindGetMetadata'
           get_tasks: '#/components/schemas/LakekeeperTableActionKindGetTasks'
           include_in_list: '#/components/schemas/LakekeeperTableActionKindIncludeInList'
@@ -12646,6 +12660,15 @@ components:
           type: string
           enum:
             - drop
+    LakekeeperTableActionKindGetHealth:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - get_health
     LakekeeperTableActionKindGetMetadata:
       type: object
       required:
@@ -13340,6 +13363,8 @@ components:
         - $ref: '#/components/schemas/LakekeeperWarehouseActionSetProtection'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionSetFormatVersionPolicy'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionGetEndpointStatistics'
+        - $ref: '#/components/schemas/LakekeeperWarehouseActionListTableHealth'
+        - $ref: '#/components/schemas/LakekeeperWarehouseActionGetTableHealthTotals'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionRegisterTable'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionRegisterView'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionManageTags'
@@ -13360,11 +13385,13 @@ components:
           get_config: '#/components/schemas/LakekeeperWarehouseActionGetConfig'
           get_endpoint_statistics: '#/components/schemas/LakekeeperWarehouseActionGetEndpointStatistics'
           get_metadata: '#/components/schemas/LakekeeperWarehouseActionGetMetadata'
+          get_table_health_totals: '#/components/schemas/LakekeeperWarehouseActionGetTableHealthTotals'
           get_task_queue_config: '#/components/schemas/LakekeeperWarehouseActionGetTaskQueueConfig'
           include_in_list: '#/components/schemas/LakekeeperWarehouseActionIncludeInList'
           list_deleted_tabulars: '#/components/schemas/LakekeeperWarehouseActionListDeletedTabulars'
           list_everything: '#/components/schemas/LakekeeperWarehouseActionListEverything'
           list_namespaces: '#/components/schemas/LakekeeperWarehouseActionListNamespaces'
+          list_table_health: '#/components/schemas/LakekeeperWarehouseActionListTableHealth'
           manage_tags: '#/components/schemas/LakekeeperWarehouseActionManageTags'
           modify_soft_deletion: '#/components/schemas/LakekeeperWarehouseActionModifySoftDeletion'
           modify_task_queue_config: '#/components/schemas/LakekeeperWarehouseActionModifyTaskQueueConfig'
@@ -13498,6 +13525,16 @@ components:
           type: string
           enum:
             - get_metadata
+    LakekeeperWarehouseActionGetTableHealthTotals:
+      type: object
+      description: Get the sizes of all tables in the warehouse, summed.
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - get_table_health_totals
     LakekeeperWarehouseActionGetTaskQueueConfig:
       type: object
       required:
@@ -13540,6 +13577,8 @@ components:
         - $ref: '#/components/schemas/LakekeeperWarehouseActionKindSetProtection'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionKindSetFormatVersionPolicy'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionKindGetEndpointStatistics'
+        - $ref: '#/components/schemas/LakekeeperWarehouseActionKindListTableHealth'
+        - $ref: '#/components/schemas/LakekeeperWarehouseActionKindGetTableHealthTotals'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionKindRegisterTable'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionKindRegisterView'
         - $ref: '#/components/schemas/LakekeeperWarehouseActionKindManageTags'
@@ -13560,11 +13599,13 @@ components:
           get_config: '#/components/schemas/LakekeeperWarehouseActionKindGetConfig'
           get_endpoint_statistics: '#/components/schemas/LakekeeperWarehouseActionKindGetEndpointStatistics'
           get_metadata: '#/components/schemas/LakekeeperWarehouseActionKindGetMetadata'
+          get_table_health_totals: '#/components/schemas/LakekeeperWarehouseActionKindGetTableHealthTotals'
           get_task_queue_config: '#/components/schemas/LakekeeperWarehouseActionKindGetTaskQueueConfig'
           include_in_list: '#/components/schemas/LakekeeperWarehouseActionKindIncludeInList'
           list_deleted_tabulars: '#/components/schemas/LakekeeperWarehouseActionKindListDeletedTabulars'
           list_everything: '#/components/schemas/LakekeeperWarehouseActionKindListEverything'
           list_namespaces: '#/components/schemas/LakekeeperWarehouseActionKindListNamespaces'
+          list_table_health: '#/components/schemas/LakekeeperWarehouseActionKindListTableHealth'
           manage_tags: '#/components/schemas/LakekeeperWarehouseActionKindManageTags'
           modify_soft_deletion: '#/components/schemas/LakekeeperWarehouseActionKindModifySoftDeletion'
           modify_task_queue_config: '#/components/schemas/LakekeeperWarehouseActionKindModifyTaskQueueConfig'
@@ -13669,6 +13710,15 @@ components:
           type: string
           enum:
             - get_metadata
+    LakekeeperWarehouseActionKindGetTableHealthTotals:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - get_table_health_totals
     LakekeeperWarehouseActionKindGetTaskQueueConfig:
       type: object
       required:
@@ -13714,6 +13764,15 @@ components:
           type: string
           enum:
             - list_namespaces
+    LakekeeperWarehouseActionKindListTableHealth:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - list_table_health
     LakekeeperWarehouseActionKindManageTags:
       type: object
       required:
@@ -13867,6 +13926,16 @@ components:
           type: string
           enum:
             - list_namespaces
+    LakekeeperWarehouseActionListTableHealth:
+      type: object
+      description: List the health of every table in the warehouse, ranked, with the tables' sizes.
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - list_table_health
     LakekeeperWarehouseActionManageTags:
       type: object
       description: Attach/detach governance tags on this warehouse.

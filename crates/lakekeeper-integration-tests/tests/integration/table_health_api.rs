@@ -1,6 +1,6 @@
-//! The table health routes: the ranking shows only tables whose metadata the caller may read,
-//! the detail shows the table's task only to a caller who may see its tasks, and the totals sum
-//! the sizes over the warehouse's Iceberg tables.
+//! The table health routes: each needs its own action, the detail shows the table's task only to
+//! a caller who may see its tasks, and the totals sum the sizes over the warehouse's Iceberg
+//! tables.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -21,7 +21,7 @@ use lakekeeper::{
                 TableHealthStatus, TableHealthTask, WarehouseHealthTotalsResponse,
             },
             tasks::TaskStatus,
-            warehouse::TabularDeleteProfile,
+            warehouse::{Service as _, TabularDeleteProfile},
         },
     },
     server::CatalogServer,
@@ -186,10 +186,19 @@ async fn detail(setup: &Setup, table_id: TableId) -> GetTableHealthResponse {
     .unwrap()
 }
 
-/// A hidden table is left out and the page refilled. `ListEverything` on the warehouse doesn't
-/// skip the `GetMetadata` check.
+async fn totals(setup: &Setup) -> lakekeeper::api::Result<WarehouseHealthTotalsResponse> {
+    Api::get_warehouse_health_totals(
+        setup.warehouse_id,
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+}
+
+/// The ranking pages through every table, and needs `ListTableHealth` on the warehouse: a table
+/// the caller may not see is still listed.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_ranking_lists_only_tables_whose_metadata_the_caller_may_read(pool: PgPool) {
+async fn test_ranking_needs_list_table_health(pool: PgPool) {
     let setup = setup(pool.clone()).await;
     let mut tables = vec![];
     for (name, bytes) in [("large", 300), ("medium", 200), ("small", 100)] {
@@ -197,15 +206,24 @@ async fn test_ranking_lists_only_tables_whose_metadata_the_caller_may_read(pool:
         insert_health(&pool, setup.warehouse_id, table_id, Some((bytes, 0, 1))).await;
         tables.push(table_id);
     }
-    assert_eq!(ranking(&setup).await, tables);
-
     setup
         .authz
         .hide(&format!("table:{}/{}", setup.warehouse_id, tables[1]));
-    assert_eq!(ranking(&setup).await, vec![tables[0], tables[2]]);
+    assert_eq!(ranking(&setup).await, tables);
 
-    setup.authz.block_action("table:GetMetadata");
-    assert_eq!(ranking(&setup).await, vec![]);
+    setup.authz.block_can_list_everything();
+    setup.authz.block_action("warehouse:GetMetadata");
+    assert_eq!(ranking(&setup).await, tables);
+    setup.authz.block_action("warehouse:ListTableHealth");
+    let error = Api::list_table_health(
+        setup.warehouse_id,
+        ListTableHealthQuery::default(),
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.error.code, 403);
 }
 
 /// A table without a result shows `not-measured` and its waiting task. After the run, it shows
@@ -330,6 +348,19 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
         })
     );
 
+    // A caller who sees the table but may not get its health is forbidden.
+    setup.authz.block_action("table:GetHealth");
+    let error = Api::get_table_health(
+        setup.warehouse_id,
+        table_id,
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.error.code, 403);
+    setup.authz.unblock_action("table:GetHealth");
+
     // A table the caller may not see is not found.
     setup
         .authz
@@ -346,7 +377,8 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
 }
 
 /// Sums include soft-deleted tables, and break them out. A table without a row and a
-/// not-measurable table have no value.
+/// not-measurable table have no value. An inactive warehouse has totals too, and they need
+/// `GetTableHealthTotals` on the warehouse.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_totals_sum_the_sizes(pool: PgPool) {
     let setup = setup(pool.clone()).await;
@@ -363,16 +395,10 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
         .await
         .unwrap();
 
-    let totals = Api::get_warehouse_health_totals(
-        setup.warehouse_id,
-        setup.ctx.clone(),
-        RequestMetadata::new_unauthenticated(),
-    )
-    .await
-    .unwrap();
+    let measured_totals = totals(&setup).await.unwrap();
 
     assert_eq!(
-        totals,
+        measured_totals,
         WarehouseHealthTotalsResponse {
             tables: 4,
             tables_measured: 2,
@@ -394,13 +420,29 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
         }
     );
 
-    setup.authz.block_action("warehouse:GetMetadata");
-    let error = Api::get_warehouse_health_totals(
+    // An inactive warehouse still holds its data.
+    Api::deactivate_warehouse(
         setup.warehouse_id,
         setup.ctx.clone(),
         RequestMetadata::new_unauthenticated(),
     )
     .await
+    .unwrap();
+    // The detail sees only active warehouses, so this shows the warehouse is inactive.
+    let error = Api::get_table_health(
+        setup.warehouse_id,
+        measured,
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
     .unwrap_err();
-    assert_eq!(error.error.code, 403);
+    assert_eq!(error.error.code, 404);
+    assert_eq!(totals(&setup).await.unwrap(), measured_totals);
+
+    setup.authz.block_action("warehouse:GetMetadata");
+    setup.authz.block_action("warehouse:ListEverything");
+    assert_eq!(totals(&setup).await.unwrap(), measured_totals);
+    setup.authz.block_action("warehouse:GetTableHealthTotals");
+    assert_eq!(totals(&setup).await.unwrap_err().error.code, 403);
 }

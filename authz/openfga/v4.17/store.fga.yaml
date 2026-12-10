@@ -2873,3 +2873,61 @@ tests:
         assertions:
           can_register_table: false
           can_register_view: false
+  - name: table health needs describe on the warehouse, or on the table for one table
+    check:
+      - user: user:warehouse_1_describe_only
+        object: warehouse:warehouse_1
+        assertions:
+          can_list_table_health: true
+          can_get_table_health_totals: true
+      - user: user:project_1_writer
+        object: warehouse:warehouse_1
+        assertions:
+          can_list_table_health: true
+          can_get_table_health_totals: true
+      - user: user:warehouse_1_owner
+        object: warehouse:warehouse_1
+        assertions:
+          can_list_table_health: true
+          can_get_table_health_totals: true
+      # create on the warehouse, and grants below it, are not enough.
+      - user: user:warehouse_1_create_only
+        object: warehouse:warehouse_1
+        assertions:
+          can_list_table_health: false
+          can_get_table_health_totals: false
+      - user: user:namespace_1_describe_only
+        object: warehouse:warehouse_1
+        assertions:
+          can_list_table_health: false
+          can_get_table_health_totals: false
+      - user: user:table_3_writer
+        object: warehouse:warehouse_1
+        assertions:
+          can_list_table_health: false
+          can_get_table_health_totals: false
+      - user: user:warehouse_2_owner
+        object: warehouse:warehouse_1
+        assertions:
+          can_list_table_health: false
+          can_get_table_health_totals: false
+      - user: user:table_3_writer
+        object: lakekeeper_table:warehouse_1/table_3
+        assertions:
+          can_get_health: true
+      - user: user:warehouse_1_describe_only
+        object: lakekeeper_table:warehouse_1/table_3
+        assertions:
+          can_get_health: true
+      - user: user:namespace_1_describe_only
+        object: lakekeeper_table:warehouse_1/table_1
+        assertions:
+          can_get_health: true
+      - user: user:warehouse_1_create_only
+        object: lakekeeper_table:warehouse_1/table_3
+        assertions:
+          can_get_health: false
+      - user: user:table_3_writer
+        object: lakekeeper_table:warehouse_1/table_1
+        assertions:
+          can_get_health: false

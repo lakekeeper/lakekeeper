@@ -3412,9 +3412,9 @@ pub mod v1 {
 
     /// List Table Health
     ///
-    /// Returns the health of the measured Iceberg tables in the warehouse whose metadata the
-    /// current user may read: measurements, highest finding severity and number of findings.
-    /// Tables that were never measured are not in the list.
+    /// Returns the health of the measured Iceberg tables in the warehouse: measurements, highest
+    /// finding severity and number of findings. Tables that were never measured are not in the
+    /// list. Requires `list_table_health` on the warehouse.
     #[cfg_attr(feature = "open-api", utoipa::path(
         get,
         tag = "warehouse",
@@ -3440,7 +3440,7 @@ pub mod v1 {
     ///
     /// Returns the measurements of all Iceberg tables in the warehouse, summed, including
     /// soft-deleted tables, the number of tables without a value, and the measurement versions in
-    /// use.
+    /// use. Requires `get_table_health_totals` on the warehouse.
     #[cfg_attr(feature = "open-api", utoipa::path(
         get,
         tag = "warehouse",
@@ -3469,7 +3469,7 @@ pub mod v1 {
     ///
     /// Returns the measurements and findings of a table. A table without a result yet has the
     /// status `not-measured`. The table's `table_health` task is included if the current user may
-    /// see the table's tasks.
+    /// see the table's tasks. Requires `get_health` on the table.
     #[cfg_attr(feature = "open-api", utoipa::path(
         get,
         tag = "warehouse",

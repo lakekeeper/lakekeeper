@@ -18,21 +18,14 @@ use crate::{
     },
     server::UnfilteredPage,
     service::{
-        ArcResolvedWarehouse, CatalogNamespaceOps, CatalogStore, CatalogTableHealthOps,
-        CatalogTabularOps, CatalogTaskOps, CatalogWarehouseOps, NamespaceHierarchy, SecretStore,
-        State, TableId, TableInfo, TabularId, TabularListFlags, Transaction, ViewOrTableInfo,
-        WarehouseStatus,
+        ArcResolvedWarehouse, CatalogStore, CatalogTableHealthOps, CatalogTaskOps,
+        CatalogWarehouseOps, NamespaceHierarchy, SecretStore, State, TableId, TableInfo,
+        TabularListFlags, Transaction, WarehouseStatus,
         authz::{
-            ActionOnTable, AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogTableAction, CatalogWarehouseAction,
+            AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogTableAction,
+            CatalogWarehouseAction,
         },
-        events::{
-            APIEventContext,
-            context::{
-                TableActionGetTableHealth, WarehouseActionGetWarehouseHealthTotals,
-                WarehouseActionListTableHealth, authz_to_error_no_audit,
-            },
-        },
+        events::APIEventContext,
         tasks::{TaskFilter, TaskId, TaskInfo, table_health_queue::QUEUE_NAME},
     },
 };
@@ -357,31 +350,31 @@ where
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
             warehouse_id,
-            WarehouseActionListTableHealth {},
+            CatalogWarehouseAction::ListTableHealth,
         );
         let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog.clone()).await;
+        // The ranking shows every table's health without a per-table check.
         let authz_result = authorizer
             .require_warehouse_action(
                 event_ctx.request_metadata(),
                 warehouse_id,
                 warehouse,
-                CatalogWarehouseAction::Use,
+                event_ctx.action().clone(),
             )
             .await;
-        let (event_ctx, warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
 
-        // ------------- Business Logic & table level AuthZ filter -------------
+        // ------------------- Business Logic -------------------
         let ListTableHealthQuery {
             order_by,
             include_soft_deleted,
             ..
         } = query;
         let pagination_query = query.pagination_query();
-        let request_metadata = event_ctx.request_metadata().clone();
         let (tables, _, next_page_token) = crate::server::fetch_until_full_page::<_, _, _, C>(
             pagination_query.page_size,
             pagination_query.page_token,
-            catalog.clone(),
+            catalog,
             |page_size, page_token, t| {
                 async move {
                     C::list_table_health(
@@ -399,22 +392,10 @@ where
                 .boxed()
             },
             |page_size, page| {
-                let authorizer = authorizer.clone();
-                let request_metadata = request_metadata.clone();
-                let warehouse = warehouse.clone();
-                let catalog = catalog.clone();
                 async move {
                     let (ids, summaries, tokens): (Vec<_>, Vec<_>, Vec<_>) =
                         itertools::multiunzip(page.into_iter_with_page_tokens());
-                    let allowed = readable_tables::<C, A>(
-                        &authorizer,
-                        &request_metadata,
-                        &warehouse,
-                        &ids,
-                        include_soft_deleted,
-                        catalog,
-                    )
-                    .await?;
+                    let allowed = vec![true; ids.len()];
                     Ok(UnfilteredPage::new(
                         summaries,
                         ids,
@@ -452,7 +433,7 @@ where
             context.v1_state.events.clone(),
             warehouse_id,
             table_id,
-            TableActionGetTableHealth {},
+            CatalogTableAction::GetHealth,
         );
         let authz_result =
             authorize_get_table_health::<C, A>(&authorizer, &event_ctx, catalog.clone()).await;
@@ -495,7 +476,7 @@ where
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
             warehouse_id,
-            WarehouseActionGetWarehouseHealthTotals {},
+            CatalogWarehouseAction::GetTableHealthTotals,
         );
         let warehouse = C::get_warehouse_by_id(
             warehouse_id,
@@ -503,12 +484,13 @@ where
             catalog.clone(),
         )
         .await;
+        // The totals sum every table's sizes without a per-table check.
         let authz_result = authorizer
             .require_warehouse_action(
                 event_ctx.request_metadata(),
                 warehouse_id,
                 warehouse,
-                CatalogWarehouseAction::GetMetadata,
+                event_ctx.action().clone(),
             )
             .await;
         let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
@@ -518,84 +500,14 @@ where
     }
 }
 
-/// Which of `table_ids` the caller may read the metadata of. The health of a table shows its
-/// sizes and problems, so the ranking checks `GetMetadata`, not `IncludeInList`, and
-/// `ListEverything` on the warehouse doesn't skip the check. A table that is gone, or whose
-/// namespace is gone, is not readable.
-async fn readable_tables<C: CatalogStore, A: Authorizer>(
-    authorizer: &A,
-    request_metadata: &RequestMetadata,
-    warehouse: &ArcResolvedWarehouse,
-    table_ids: &[TableId],
-    include_soft_deleted: bool,
-    catalog: C::State,
-) -> Result<Vec<bool>> {
-    let flags = if include_soft_deleted {
-        TabularListFlags::all()
-    } else {
-        TabularListFlags::active()
-    };
-    let tabular_ids = table_ids
-        .iter()
-        .copied()
-        .map(TabularId::Table)
-        .collect::<Vec<_>>();
-    let tables =
-        C::get_tabular_infos_by_id(warehouse.warehouse_id, &tabular_ids, flags, catalog.clone())
-            .await?
-            .into_iter()
-            .filter_map(ViewOrTableInfo::into_table_info)
-            .map(|info| (info.tabular_id, info))
-            .collect::<std::collections::HashMap<_, _>>();
-    let namespace_ids = tables
-        .values()
-        .map(|table| table.namespace_id)
-        .collect::<Vec<_>>();
-    let namespaces =
-        C::get_namespaces_by_id(warehouse.warehouse_id, &namespace_ids, catalog).await?;
-
-    // Index into `table_ids` of every table that can be checked.
-    let (indices, actions): (Vec<_>, Vec<_>) = table_ids
-        .iter()
-        .enumerate()
-        .filter_map(|(index, table_id)| {
-            let table = tables.get(table_id)?;
-            let namespace = namespaces.get(&table.namespace_id)?;
-            Some((
-                index,
-                (
-                    namespace,
-                    ActionOnTable {
-                        info: table,
-                        action: CatalogTableAction::GetMetadata,
-                        user: None,
-                        is_delegated_execution: false,
-                    },
-                ),
-            ))
-        })
-        .unzip();
-    let decisions = authorizer
-        .are_allowed_table_actions_vec(request_metadata, warehouse, &namespaces, &actions)
-        .await
-        .map_err(authz_to_error_no_audit)?
-        .into_allowed();
-
-    let mut allowed = vec![false; table_ids.len()];
-    for (index, decision) in indices.into_iter().zip(decisions) {
-        allowed[index] = decision;
-    }
-    Ok(allowed)
-}
-
-/// Requires `GetMetadata` on the table, and says whether the caller may also see its tasks:
+/// Requires `GetHealth` on the table, and says whether the caller may also see its tasks:
 /// `GetTasks` on the table or `GetAllTasks` on the warehouse, as for the task details.
 async fn authorize_get_table_health<C: CatalogStore, A: Authorizer>(
     authorizer: &A,
     event_ctx: &APIEventContext<
         crate::service::events::context::UserProvidedTable,
         crate::service::events::context::Unresolved,
-        TableActionGetTableHealth,
+        CatalogTableAction,
     >,
     catalog: C::State,
 ) -> std::result::Result<(ArcResolvedWarehouse, TableInfo, bool), AuthZError> {
@@ -605,7 +517,7 @@ async fn authorize_get_table_health<C: CatalogStore, A: Authorizer>(
                 event_ctx.request_metadata(),
                 event_ctx.user_provided_entity(),
                 TabularListFlags::all(),
-                CatalogTableAction::GetMetadata,
+                event_ctx.action().clone(),
                 catalog,
             )
             .await?;
