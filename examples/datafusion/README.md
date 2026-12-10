@@ -11,6 +11,10 @@ docker compose -p lakekeeper-datafusion -f ../minimal/docker-compose.yaml -f doc
 
 The command starts Lakekeeper, PostgreSQL and Silo on a private Docker network. The catalog in this demo runs without authentication. Compose keeps its ports inside the network.
 
+The default Lakekeeper URL, `http://lakekeeper:8181`, is for that private network.
+To point the client at another catalog, set `LAKEKEEPER_URL` in its environment, or
+pass `-e LAKEKEEPER_URL=https://catalog.example.com` to `docker compose run`.
+
 The client creates the `datafusion_demo.trips` table, adds three rows and filters them with SQL. Re-running the command uses the same demo table. The result contains two rows.
 
 ```text
