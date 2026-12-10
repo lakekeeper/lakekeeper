@@ -2,10 +2,13 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use iceberg::spec::{DataContentType, Snapshot, TableMetadata};
+use iceberg::spec::{DataContentType, Snapshot, Struct, StructType, TableMetadata};
 use lakekeeper_maintenance_rules::{
-    DEFAULT_MIN_INPUT_FILES, DELETE_FILE_THRESHOLD,
-    compaction::{adds_delete_files, default_min_file_size_bytes, since_last_rewrite},
+    DEFAULT_MIN_INPUT_FILES, DELETE_FILE_THRESHOLD, MAX_SORTED_SINGLE_FILE_BYTES,
+    compaction::{
+        adds_delete_files, default_max_file_size_bytes, default_min_file_size_bytes,
+        is_rewrite_candidate, is_viable_by_size, since_last_rewrite,
+    },
     expire_snapshots::{
         ExpireSnapshotsSettings, MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT, RetentionPolicy,
         is_expire_snapshots_enabled, is_gc_enabled, keeps_paimon_snapshot, snapshots_to_retain,
@@ -465,39 +468,75 @@ pub(super) fn equality_deletes(
     })
 }
 
-/// The alive data files of a scan that compaction re-partitions and that are below the min file
-/// size, see [`lakekeeper_maintenance_rules::compaction::needs_repartitioning`].
+/// The sizes by which compaction selects data files, at a target size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileSizes {
+    target: u64,
+    min: u64,
+    max: u64,
+}
+
+impl FileSizes {
+    /// The default min and max file sizes of `target`.
+    pub(super) fn of(target: u64) -> Self {
+        Self {
+            target,
+            min: default_min_file_size_bytes(target),
+            max: default_max_file_size_bytes(target),
+        }
+    }
+
+    /// Whether compaction selects a file of `bytes` for its size ([`is_rewrite_candidate`]).
+    pub(super) fn is_candidate(self, bytes: i64) -> bool {
+        u64::try_from(bytes).is_ok_and(|bytes| is_rewrite_candidate(bytes, self.min, self.max))
+    }
+
+    /// Whether compaction rewrites a rewrite group of `files` candidates of `bytes` in total
+    /// ([`is_viable_by_size`]).
+    fn is_viable(self, files: u64, bytes: i64) -> bool {
+        is_viable_by_size(
+            files,
+            u64::try_from(bytes).unwrap_or(0),
+            DEFAULT_MIN_INPUT_FILES,
+            self.target,
+            self.max,
+        )
+    }
+
+    fn thresholds(self) -> serde_json::Value {
+        json!({
+            "target-file-size-bytes": self.target,
+            "min-file-size-bytes": self.min,
+            "max-file-size-bytes": self.max,
+            "min-files": DEFAULT_MIN_INPUT_FILES,
+        })
+    }
+}
+
+/// The candidate data files of a scan ([`FileSizes::is_candidate`]) in the one rewrite group of
+/// the files that compaction re-partitions
+/// ([`lakekeeper_maintenance_rules::compaction::Grouping::Repartition`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct SmallFilesToRepartition {
+pub(super) struct FilesToRepartition {
     count: u64,
     bytes: i64,
     spec_ids: BTreeSet<i32>,
     /// The first [`MAX_EXAMPLES`] by path, with their bytes and spec id.
-    examples: Vec<(String, i64, i32)>,
+    examples: Vec<(String, i64, Option<i32>)>,
 }
 
-impl SmallFilesToRepartition {
-    /// Count `entry` of a manifest of `spec_id` that needs re-partitioning, if it is an alive data
-    /// file of `bytes` below `min_file_size`.
-    pub(super) fn add(
-        &mut self,
-        entry: &ManifestEntryStats<'_>,
-        bytes: i64,
-        spec_id: i32,
-        min_file_size: u64,
-    ) {
-        if entry.content != DataContentType::Data
-            || u64::try_from(bytes).is_ok_and(|bytes| bytes >= min_file_size)
-        {
+impl FilesToRepartition {
+    /// Count the candidate at `path` of `bytes` and of `spec_id`, unless it is above
+    /// [`MAX_SORTED_SINGLE_FILE_BYTES`]: compaction sorts every file it re-partitions, so it
+    /// skips such a file.
+    pub(super) fn add(&mut self, path: &str, bytes: i64, spec_id: Option<i32>) {
+        if u64::try_from(bytes).is_ok_and(|bytes| bytes > MAX_SORTED_SINGLE_FILE_BYTES) {
             return;
         }
         self.count += 1;
         self.bytes = self.bytes.saturating_add(bytes);
-        self.spec_ids.insert(spec_id);
-        keep_first_examples(
-            &mut self.examples,
-            [(entry.file_path.to_string(), bytes, spec_id)],
-        );
+        self.spec_ids.extend(spec_id);
+        keep_first_examples(&mut self.examples, [(path.to_string(), bytes, spec_id)]);
     }
 
     pub(super) fn merge(&mut self, other: Self) {
@@ -508,18 +547,20 @@ impl SmallFilesToRepartition {
     }
 }
 
-/// [`FindingKind::SmallFilesToRepartition`] if the current snapshot has `files`, at `target`
-/// bytes. The evidence names their number, bytes, spec ids, and the first [`MAX_EXAMPLES`] by
+/// [`FindingKind::FilesToRepartition`] if compaction rewrites the rewrite group of `files` at
+/// `sizes`. The evidence names their number, bytes, spec ids, and the first [`MAX_EXAMPLES`] by
 /// path.
-pub(super) fn small_files_to_repartition(
-    files: &SmallFilesToRepartition,
-    target: u64,
+pub(super) fn files_to_repartition(
+    files: &FilesToRepartition,
+    sizes: FileSizes,
 ) -> Option<Finding> {
-    if files.count == 0 {
+    if !sizes.is_viable(files.count, files.bytes) {
         return None;
     }
+    let mut thresholds = sizes.thresholds();
+    thresholds["max-sorted-file-size-bytes"] = json!(MAX_SORTED_SINGLE_FILE_BYTES);
     Some(Finding {
-        kind: FindingKind::SmallFilesToRepartition,
+        kind: FindingKind::FilesToRepartition,
         severity: Severity::Info,
         evidence: json!({
             "count": files.count,
@@ -531,72 +572,120 @@ pub(super) fn small_files_to_repartition(
                 .map(|(path, bytes, spec_id)| json!({"path": path, "bytes": bytes, "spec-id": spec_id}))
                 .collect::<Vec<_>>(),
         }),
-        thresholds: json!({
-            "target-file-size-bytes": target,
-            "min-file-size-bytes": default_min_file_size_bytes(target),
-        }),
+        thresholds,
     })
 }
 
-/// The alive data files of a scan below the min file size.
+/// The candidate data files of a scan ([`FileSizes::is_candidate`]) in the rewrite groups of
+/// [`lakekeeper_maintenance_rules::compaction::Grouping::ByPartition`] and `Single`: their number
+/// and bytes by partition value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct SmallFilesToCompact {
-    count: u64,
-    bytes: i64,
-    /// The first [`MAX_EXAMPLES`] by path, with their bytes.
-    examples: Vec<(String, i64)>,
-}
+pub(super) struct FilesToCompact(HashMap<Struct, (u64, i64)>);
 
-impl SmallFilesToCompact {
-    /// Count `entry` if it is a data file of `bytes` below `min_file_size`.
-    pub(super) fn add(&mut self, entry: &ManifestEntryStats<'_>, bytes: i64, min_file_size: u64) {
-        if entry.content != DataContentType::Data
-            || u64::try_from(bytes).is_ok_and(|bytes| bytes >= min_file_size)
-        {
-            return;
+impl FilesToCompact {
+    /// Count a candidate of `bytes` in the rewrite group of `partition`.
+    pub(super) fn add(&mut self, partition: &Struct, bytes: i64) {
+        // Clones the partition value only for the first file of a group.
+        if !self.0.contains_key(partition) {
+            self.0.insert(partition.clone(), (0, 0));
         }
-        self.count += 1;
-        self.bytes = self.bytes.saturating_add(bytes);
-        keep_first_examples(&mut self.examples, [(entry.file_path.to_string(), bytes)]);
+        if let Some((files, total)) = self.0.get_mut(partition) {
+            *files += 1;
+            *total = total.saturating_add(bytes);
+        }
     }
 
     pub(super) fn merge(&mut self, other: Self) {
-        self.count += other.count;
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        keep_first_examples(&mut self.examples, other.examples);
+        for (partition, (files, bytes)) in other.0 {
+            let (total_files, total_bytes) = self.0.entry(partition).or_default();
+            *total_files += files;
+            *total_bytes = total_bytes.saturating_add(bytes);
+        }
     }
 }
 
-/// [`FindingKind::SmallFilesToCompact`] if the current snapshot has at least
-/// [`DEFAULT_MIN_INPUT_FILES`] small `files`, at `target` bytes. The evidence names their number,
-/// bytes and the first [`MAX_EXAMPLES`] by path.
-pub(super) fn small_files_to_compact(files: &SmallFilesToCompact, target: u64) -> Option<Finding> {
-    if files.count < u64::from(DEFAULT_MIN_INPUT_FILES) {
+/// [`FindingKind::FilesToCompact`] if compaction rewrites at least one rewrite group of `files`
+/// at `sizes`. The evidence names the number of such groups, their files and bytes, and the
+/// [`MAX_EXAMPLES`] with the most bytes, with their partition values under the current spec of
+/// `metadata`.
+pub(super) fn files_to_compact(
+    metadata: &TableMetadata,
+    files: &FilesToCompact,
+    sizes: FileSizes,
+) -> Option<Finding> {
+    let partition_type = metadata
+        .default_partition_spec()
+        .partition_type(metadata.current_schema())
+        .ok();
+    let mut groups: Vec<_> = files
+        .0
+        .iter()
+        .filter(|(_, (count, bytes))| sizes.is_viable(*count, *bytes))
+        .map(|(partition, (count, bytes))| {
+            (
+                *bytes,
+                *count,
+                partition_json(partition, partition_type.as_ref()),
+            )
+        })
+        .collect();
+    if groups.is_empty() {
         return None;
     }
+    let files_count: u64 = groups.iter().map(|(_, count, _)| count).sum();
+    let bytes = groups
+        .iter()
+        .fold(0_i64, |sum, (bytes, _, _)| sum.saturating_add(*bytes));
+    // The partition value breaks ties, so the examples are the same on every scan.
+    groups.sort_by_cached_key(|(bytes, count, partition)| {
+        (
+            std::cmp::Reverse(*bytes),
+            std::cmp::Reverse(*count),
+            partition.to_string(),
+        )
+    });
     Some(Finding {
-        kind: FindingKind::SmallFilesToCompact,
+        kind: FindingKind::FilesToCompact,
         severity: Severity::Info,
         evidence: json!({
-            "count": files.count,
-            "bytes": files.bytes,
-            "examples": files
-                .examples
-                .iter()
-                .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
+            "groups": groups.len(),
+            "files": files_count,
+            "bytes": bytes,
+            "examples": groups
+                .into_iter()
+                .take(MAX_EXAMPLES)
+                .map(|(bytes, count, partition)| {
+                    json!({"partition": partition, "files": count, "bytes": bytes})
+                })
                 .collect::<Vec<_>>(),
         }),
-        thresholds: json!({
-            "target-file-size-bytes": target,
-            "min-file-size-bytes": default_min_file_size_bytes(target),
-            "min-files": DEFAULT_MIN_INPUT_FILES,
-        }),
+        thresholds: sizes.thresholds(),
     })
+}
+
+/// `partition` as a JSON object of the field names of `partition_type`; a field whose value
+/// doesn't fit its type is null.
+fn partition_json(partition: &Struct, partition_type: Option<&StructType>) -> serde_json::Value {
+    let Some(partition_type) = partition_type else {
+        return serde_json::Value::Null;
+    };
+    partition_type
+        .fields()
+        .iter()
+        .zip(partition.iter())
+        .map(|(field, value)| {
+            let value = value
+                .and_then(|value| value.clone().try_into_json(&field.field_type).ok())
+                .unwrap_or(serde_json::Value::Null);
+            (field.name.clone(), value)
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 #[cfg(test)]
 mod tests {
-    use iceberg::spec::TableProperties;
+    use iceberg::spec::{Literal, TableProperties};
 
     use super::*;
 
@@ -819,6 +908,7 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            partition: None,
         }
     }
 
@@ -1302,88 +1392,140 @@ mod tests {
         );
     }
 
-    #[test]
-    fn small_data_files_to_repartition_are_a_finding_with_their_spec_ids() {
-        let data = |path| ManifestEntryStats {
-            file_path: path,
-            ..entry(DataContentType::Data, Some(1))
-        };
-        let mut files = SmallFilesToRepartition::default();
-        files.add(&data("b"), 100, 2, 101);
-        files.add(&data("at-the-min"), 101, 2, 101);
-        files.add(&entry(DataContentType::EqualityDeletes, Some(1)), 1, 2, 101);
-        let mut other = SmallFilesToRepartition::default();
-        other.add(&data("a"), 50, 0, 101);
-        files.merge(other);
+    /// At a target of 100: min file size 75, max file size 180.
+    const SIZES: u64 = 100;
 
-        assert_eq!(
-            small_files_to_repartition(&files, 128),
-            Some(Finding {
-                kind: FindingKind::SmallFilesToRepartition,
-                severity: Severity::Info,
-                evidence: json!({
-                    "count": 2,
-                    "bytes": 150,
-                    "spec-ids": [0, 2],
-                    "examples": [
-                        {"path": "a", "bytes": 50, "spec-id": 0},
-                        {"path": "b", "bytes": 100, "spec-id": 2},
-                    ],
-                }),
-                thresholds: json!({"target-file-size-bytes": 128, "min-file-size-bytes": 96}),
-            })
-        );
-        assert_eq!(
-            small_files_to_repartition(&SmallFilesToRepartition::default(), 128),
-            None
-        );
+    #[test]
+    fn a_candidate_is_below_the_min_or_above_the_max_file_size() {
+        let sizes = FileSizes::of(SIZES);
+        assert!(sizes.is_candidate(74));
+        assert!(!sizes.is_candidate(75));
+        assert!(!sizes.is_candidate(180));
+        assert!(sizes.is_candidate(181));
     }
 
     #[test]
-    fn five_small_data_files_are_a_finding_with_the_first_five_by_path() {
-        let data = |path| ManifestEntryStats {
-            file_path: path,
-            ..entry(DataContentType::Data, Some(1))
-        };
-        let mut files = SmallFilesToCompact::default();
-        for path in ["f", "d", "b"] {
-            files.add(&data(path), 10, 96);
+    fn files_to_repartition_are_a_finding_once_their_group_is_viable() {
+        let sizes = FileSizes::of(SIZES);
+        let mut files = FilesToRepartition::default();
+        files.add("f", 10, Some(2));
+        assert_eq!(files_to_repartition(&files, sizes), None, "a single file");
+
+        let too_large = i64::try_from(MAX_SORTED_SINGLE_FILE_BYTES).unwrap() + 1;
+        files.add("too-large", too_large, Some(2));
+        for path in ["d", "b"] {
+            files.add(path, 10, Some(2));
         }
-        files.add(&data("at-the-min"), 96, 96);
-        files.add(&entry(DataContentType::PositionDeletes, Some(1)), 10, 96);
-        let mut other = SmallFilesToCompact::default();
+        let mut other = FilesToRepartition::default();
         for path in ["e", "c", "a"] {
-            other.add(&data(path), 20, 96);
+            other.add(path, 20, None);
         }
-
-        let mut four = files.clone();
-        four.merge(SmallFilesToCompact {
-            count: 1,
-            bytes: 20,
-            examples: vec![("a".to_string(), 20)],
-        });
-        assert_eq!(small_files_to_compact(&four, 128), None);
-
+        other.add("g", 20, Some(0));
         files.merge(other);
+
         assert_eq!(
-            small_files_to_compact(&files, 128),
+            files_to_repartition(&files, sizes),
             Some(Finding {
-                kind: FindingKind::SmallFilesToCompact,
+                kind: FindingKind::FilesToRepartition,
                 severity: Severity::Info,
                 evidence: json!({
-                    "count": 6,
-                    "bytes": 90,
+                    "count": 7,
+                    "bytes": 110,
+                    "spec-ids": [0, 2],
                     "examples": [
-                        {"path": "a", "bytes": 20},
-                        {"path": "b", "bytes": 10},
-                        {"path": "c", "bytes": 20},
-                        {"path": "d", "bytes": 10},
-                        {"path": "e", "bytes": 20},
+                        {"path": "a", "bytes": 20, "spec-id": null},
+                        {"path": "b", "bytes": 10, "spec-id": 2},
+                        {"path": "c", "bytes": 20, "spec-id": null},
+                        {"path": "d", "bytes": 10, "spec-id": 2},
+                        {"path": "e", "bytes": 20, "spec-id": null},
                     ],
                 }),
                 thresholds: json!({
-                    "target-file-size-bytes": 128,
-                    "min-file-size-bytes": 96,
+                    "target-file-size-bytes": 100,
+                    "min-file-size-bytes": 75,
+                    "max-file-size-bytes": 180,
+                    "min-files": 5,
+                    "max-sorted-file-size-bytes": MAX_SORTED_SINGLE_FILE_BYTES,
+                }),
+            })
+        );
+    }
+
+    /// A table partitioned by the identity of the date column `d`.
+    fn partitioned_metadata() -> TableMetadata {
+        serde_json::from_value(json!({
+            "format-version": 2,
+            "table-uuid": "fb072c92-a02b-11e9-ae9c-1bb7bc9eca94",
+            "location": "memory://t",
+            "last-sequence-number": 0,
+            "last-updated-ms": NOW_MS,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "d", "required": false, "type": "date"},
+            ]}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": [
+                {"name": "d", "transform": "identity", "source-id": 1, "field-id": 1000},
+            ]}],
+            "last-partition-id": 1000,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+        }))
+        .unwrap()
+    }
+
+    fn day(day: i32) -> Struct {
+        Struct::from_iter([Some(Literal::date(day))])
+    }
+
+    #[test]
+    fn files_to_compact_are_the_viable_groups_with_the_largest_as_examples() {
+        let sizes = FileSizes::of(SIZES);
+        let mut files = FilesToCompact::default();
+        // Not viable: 4 small files, a single one, and one at the max file size.
+        for _ in 0..4 {
+            files.add(&day(1), 10);
+        }
+        files.add(&day(2), 10);
+        files.add(&day(3), 180);
+        assert_eq!(
+            files_to_compact(&partitioned_metadata(), &files, sizes),
+            None
+        );
+
+        // Day 1 gets its fifth file from another manifest. The rest are viable by bytes.
+        let mut other = FilesToCompact::default();
+        other.add(&day(1), 10);
+        for d in 4..=8 {
+            other.add(&day(d), 60);
+            other.add(&day(d), 60);
+        }
+        other.add(&day(9), 181);
+        other.add(&Struct::from_iter([None]), 200);
+        files.merge(other);
+
+        assert_eq!(
+            files_to_compact(&partitioned_metadata(), &files, sizes),
+            Some(Finding {
+                kind: FindingKind::FilesToCompact,
+                severity: Severity::Info,
+                evidence: json!({
+                    "groups": 8,
+                    "files": 17,
+                    "bytes": 50 + 5 * 120 + 181 + 200,
+                    "examples": [
+                        {"partition": {"d": null}, "files": 1, "bytes": 200},
+                        {"partition": {"d": "1970-01-10"}, "files": 1, "bytes": 181},
+                        {"partition": {"d": "1970-01-05"}, "files": 2, "bytes": 120},
+                        {"partition": {"d": "1970-01-06"}, "files": 2, "bytes": 120},
+                        {"partition": {"d": "1970-01-07"}, "files": 2, "bytes": 120},
+                    ],
+                }),
+                thresholds: json!({
+                    "target-file-size-bytes": 100,
+                    "min-file-size-bytes": 75,
+                    "max-file-size-bytes": 180,
                     "min-files": 5,
                 }),
             })

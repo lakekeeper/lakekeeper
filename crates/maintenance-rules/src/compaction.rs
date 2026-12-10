@@ -54,6 +54,65 @@ pub fn default_min_file_size_bytes(target_file_size_bytes: u64) -> u64 {
     target_file_size_bytes - target_file_size_bytes.div_ceil(4)
 }
 
+/// Default size above which a data file is rewritten: 1.8 times the target, rounded down, as
+/// Java's `SizeBasedFileRewritePlanner`. Saturates instead of overflowing.
+#[must_use]
+pub fn default_max_file_size_bytes(target_file_size_bytes: u64) -> u64 {
+    u64::try_from(u128::from(target_file_size_bytes) * 9 / 5).unwrap_or(u64::MAX)
+}
+
+/// Whether compaction selects a data file of `bytes` for its size: below the min file size or
+/// above the max file size, as Java's `SizeBasedFileRewritePlanner`.
+#[must_use]
+pub fn is_rewrite_candidate(
+    bytes: u64,
+    min_file_size_bytes: u64,
+    max_file_size_bytes: u64,
+) -> bool {
+    bytes < min_file_size_bytes || max_file_size_bytes < bytes
+}
+
+/// Whether compaction rewrites a rewrite group of `files` candidates ([`is_rewrite_candidate`])
+/// of `bytes` in total for their sizes: at least two files, and `min_input_files` of them or
+/// more than the target in total; or more than the max file size in total. Java's
+/// `enoughInputFiles`, `enoughContent` and `tooMuchContent`.
+#[must_use]
+pub fn is_viable_by_size(
+    files: u64,
+    bytes: u64,
+    min_input_files: u32,
+    target_file_size_bytes: u64,
+    max_file_size_bytes: u64,
+) -> bool {
+    (files > 1 && (files >= u64::from(min_input_files) || bytes > target_file_size_bytes))
+        || bytes > max_file_size_bytes
+}
+
+/// How compaction puts the data files of a partition spec into rewrite groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grouping {
+    /// One group per partition value: files of the current spec, which is partitioned.
+    ByPartition,
+    /// One group for every file: the current spec is unpartitioned, so every row falls into its
+    /// single partition.
+    Single,
+    /// One group for every file that compaction re-partitions ([`needs_repartitioning`]), also
+    /// a file whose spec is unknown.
+    Repartition,
+}
+
+/// The [`Grouping`] of the data files of `spec_id`, `None` if unknown.
+#[must_use]
+pub fn grouping(metadata: &TableMetadata, spec_id: Option<i32>) -> Grouping {
+    if metadata.default_partition_spec().is_unpartitioned() {
+        Grouping::Single
+    } else if spec_id.is_some_and(|spec_id| !needs_repartitioning(metadata, spec_id)) {
+        Grouping::ByPartition
+    } else {
+        Grouping::Repartition
+    }
+}
+
 /// Whether compaction re-partitions a data file of `spec_id`: the file was written under a spec
 /// other than the current one, and the current spec is partitioned. Under an unpartitioned
 /// current spec every file falls into its single partition.
@@ -131,6 +190,60 @@ mod tests {
         assert_eq!(metadata.default_partition_spec_id(), 1);
 
         assert!(!needs_repartitioning(&metadata, 0));
+    }
+
+    #[test]
+    fn files_of_the_current_partitioned_spec_are_grouped_by_partition_and_others_together() {
+        let metadata = metadata(false, true);
+
+        assert_eq!(grouping(&metadata, Some(1)), Grouping::ByPartition);
+        assert_eq!(grouping(&metadata, Some(0)), Grouping::Repartition);
+        assert_eq!(grouping(&metadata, None), Grouping::Repartition);
+    }
+
+    #[test]
+    fn every_file_is_in_one_group_under_an_unpartitioned_current_spec() {
+        let metadata = metadata(true, false);
+
+        for spec_id in [Some(0), Some(1), None] {
+            assert_eq!(
+                grouping(&metadata, spec_id),
+                Grouping::Single,
+                "{spec_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_max_file_size_is_nine_fifths_of_the_target_rounded_down() {
+        assert_eq!(default_max_file_size_bytes(512 * 1024 * 1024), 966_367_641);
+        assert_eq!(default_max_file_size_bytes(7), 12);
+        assert_eq!(default_max_file_size_bytes(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_candidate_is_below_the_min_or_above_the_max_file_size() {
+        assert!(is_rewrite_candidate(74, 75, 180));
+        assert!(!is_rewrite_candidate(75, 75, 180));
+        assert!(!is_rewrite_candidate(180, 75, 180));
+        assert!(is_rewrite_candidate(181, 75, 180));
+    }
+
+    /// At a target of 100 and a max file size of 180.
+    #[test]
+    fn a_group_is_viable_by_its_file_count_its_bytes_over_the_target_or_over_the_max() {
+        let viable = |files, bytes| is_viable_by_size(files, bytes, 5, 100, 180);
+
+        assert!(viable(5, 50), "enough files");
+        assert!(
+            !viable(4, 100),
+            "neither enough files nor more than the target"
+        );
+        assert!(viable(2, 101), "more than the target");
+        assert!(!viable(1, 101), "one file, not above the max");
+        assert!(!viable(1, 180), "one file at the max");
+        assert!(viable(1, 181), "one file above the max");
+        assert!(!viable(0, 0));
     }
 
     fn snapshot(operation: Operation, summary: &[(&str, &str)]) -> Snapshot {

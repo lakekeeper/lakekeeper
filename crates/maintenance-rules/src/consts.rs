@@ -6,6 +6,9 @@ pub const DEFAULT_TARGET_FILE_SIZE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MIN_TARGET_FILE_SIZE_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest accepted `target-file-size-bytes`: 2 `GiB`.
 pub const MAX_TARGET_FILE_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Largest data file compaction rewrites when it sorts the file's rows, as it always does for a
+/// file it re-partitions: 3 `GiB`. A larger one is skipped.
+pub const MAX_SORTED_SINGLE_FILE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 /// Fewest files a rewrite group needs (Java's `min-input-files`).
 pub const DEFAULT_MIN_INPUT_FILES: u32 = 5;
 /// Rewrite a file referenced by at least this many delete files, whatever its size, and

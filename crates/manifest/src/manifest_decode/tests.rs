@@ -1154,6 +1154,7 @@ type StatsRow = (
     Option<String>,
     Option<i64>,
     Option<i64>,
+    Option<Struct>,
 );
 
 fn stats(bytes: &[u8]) -> Result<Vec<(bool, StatsRow)>, ReadError> {
@@ -1170,6 +1171,7 @@ fn stats(bytes: &[u8]) -> Result<Vec<(bool, StatsRow)>, ReadError> {
                 entry.referenced_data_file.map(str::to_string),
                 entry.content_offset,
                 entry.content_size_in_bytes,
+                entry.partition.cloned(),
             ),
         ));
         Ok(())
@@ -1195,6 +1197,7 @@ fn parsed_stats(bytes: &[u8]) -> Vec<(bool, StatsRow)> {
                     data_file.referenced_data_file(),
                     data_file.content_offset(),
                     data_file.content_size_in_bytes(),
+                    Some(data_file.partition().clone()),
                 ),
             )
         })
@@ -1382,6 +1385,7 @@ fn a_missing_size_or_record_count_is_no_value() {
                 None,
                 None,
                 None,
+                None,
             )
         )]
     );
@@ -1413,6 +1417,58 @@ fn reads_sizes_written_as_int_and_found_by_field_id() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1.3, Some(3456));
     assert_eq!(rows[0].1.4, Some(12));
+}
+
+#[test]
+fn reads_a_null_partition_field_and_no_partition_from_a_value_no_transform_produces() {
+    let schema = entry_schema(
+        "",
+        r#"{"name": "file_path", "type": "string", "field-id": 100},
+           {"name": "partition", "field-id": 102, "type": {
+               "type": "record", "name": "r102", "fields": [
+                   {"name": "a", "type": ["null", "int"], "field-id": 1000},
+                   {"name": "b", "type": ["int", {"type": "array", "items": "int"}],
+                    "field-id": 1001}
+               ]
+           }}"#,
+        "RECORD",
+    );
+    let file = |a, b| {
+        record(&[
+            ("file_path", "s3://b/a.parquet".into()),
+            ("partition", record(&[("a", a), ("b", b)])),
+        ])
+    };
+    let bytes = avro_file(
+        &schema,
+        &[
+            &entry(
+                None,
+                file(
+                    Value::Union(0, Box::new(Value::Null)),
+                    Value::Union(0, Box::new(Value::Int(3))),
+                ),
+            ),
+            &entry(
+                None,
+                file(
+                    Value::Union(1, Box::new(Value::Int(1))),
+                    Value::Union(1, Box::new(Value::Array(Vec::new()))),
+                ),
+            ),
+        ],
+    );
+
+    let partitions: Vec<_> = stats(&bytes)
+        .unwrap()
+        .into_iter()
+        .map(|(_, row)| row.8)
+        .collect();
+
+    assert_eq!(
+        partitions,
+        [Some(Struct::from_iter([None, Some(Literal::int(3))])), None]
+    );
 }
 
 #[test]
