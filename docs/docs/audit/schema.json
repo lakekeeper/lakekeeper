@@ -1143,7 +1143,7 @@
       "x-audit-kind": "enum",
       "x-audit-field": "action_name",
       "x-audit-descriptions": {
-        "manage_tags": "Attach/detach governance tags on this table.",
+        "manage_tags": "Attach/detach governance tags on this table and its columns.",
         "move": "Rename this table into another namespace. Asked in addition to `rename` when a\nrename changes the namespace.\n\nThe move changes which grants the table inherits, as moving a namespace does, so it\nis gated on grant authority in addition to write access. The destination is gated by\nthe matching `create_*` action plus `accept_moved_tabular`.",
         "read_grants": "Can list the grants held on this table."
       }

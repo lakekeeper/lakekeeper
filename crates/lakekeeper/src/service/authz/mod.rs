@@ -657,6 +657,34 @@ impl EventAction for CatalogProjectAction {
     }
 }
 
+/// The tag change a `manage_tags` action asks about: which tag, on the object or on one of its
+/// columns, and its new value or its removal.
+#[derive(Debug, Hash, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct TagChange {
+    /// Name of the tag, as the request names it.
+    pub tag_name: String,
+    /// Name of the column, for a column tag. `None`: the tag is on the object itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_name: Option<String>,
+    /// The new value of the tag, or its removal.
+    pub change: TagValueChange,
+}
+
+/// What a [`TagChange`] does to the tag.
+#[derive(Debug, Hash, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TagValueChange {
+    /// Set the tag to this value. `None` sets a marker, a tag without a value.
+    #[cfg_attr(feature = "open-api", schema(title = "TagValueChangeSet"))]
+    Set(Option<String>),
+    /// Remove the tag.
+    #[cfg_attr(feature = "open-api", schema(title = "TagValueChangeRemove"))]
+    Remove,
+}
+
 // Both parts in one type make a partial binding unrepresentable. Used as the
 // requested identity in `CatalogProjectAction::CreateRole` and as the rebind
 // destination in `CatalogRoleAction::UpdateSourceSystem`.
@@ -1155,7 +1183,13 @@ pub enum CatalogWarehouseAction {
     /// that an authorizer can allow one without the other.
     RegisterView,
     /// Attach/detach governance tags on this warehouse.
-    ManageTags,
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "")]
+        change: Option<TagChange>,
+    },
     /// Accept a namespace being moved in from elsewhere as a child of this entity.
     ///
     /// Distinct from `create_namespace`: creating adds an *empty* child, so exposing it to
@@ -1232,7 +1266,7 @@ static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 29]> = LazyL
         CatalogWarehouseAction::GetEndpointStatistics,
         CatalogWarehouseAction::RegisterTable,
         CatalogWarehouseAction::RegisterView,
-        CatalogWarehouseAction::ManageTags,
+        CatalogWarehouseAction::ManageTags { change: None },
         CatalogWarehouseAction::AcceptMovedNamespace {
             source: Arc::new(Vec::new()),
         },
@@ -1288,7 +1322,7 @@ impl CatalogWarehouseAction {
             | CatalogWarehouseAction::RegisterTable
             | CatalogWarehouseAction::RegisterView
             // Governance tag attachment is metadata, not part of the reconciled spec.
-            | CatalogWarehouseAction::ManageTags
+            | CatalogWarehouseAction::ManageTags { .. }
             // Grant administration is not part of the reconciled spec.
             | CatalogWarehouseAction::ReadGrants
             | CatalogWarehouseAction::ReadSubtreeGrants { .. }
@@ -1451,7 +1485,13 @@ pub enum CatalogNamespaceAction {
     },
     ListGenericTables,
     /// Attach/detach governance tags on this namespace.
-    ManageTags,
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "")]
+        change: Option<TagChange>,
+    },
     /// Move this namespace to a new path, re-parenting and/or renaming it.
     ///
     /// Gated on grant-level authority *in addition to* plain write access. Re-parenting a
@@ -1567,7 +1607,7 @@ static NAMESPACE_ACTION_VARIANTS: LazyLock<[CatalogNamespaceAction; 21]> = LazyL
             properties: Arc::new(BTreeMap::new()),
         },
         CatalogNamespaceAction::ListGenericTables,
-        CatalogNamespaceAction::ManageTags,
+        CatalogNamespaceAction::ManageTags { change: None },
         CatalogNamespaceAction::Move {
             destination: Arc::new(Vec::new()),
             force: false,
@@ -1783,8 +1823,14 @@ pub enum CatalogTableAction {
     GetTasks,
     ControlTasks,
     SetProtection,
-    /// Attach/detach governance tags on this table.
-    ManageTags,
+    /// Attach/detach governance tags on this table and its columns.
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "")]
+        change: Option<TagChange>,
+    },
     /// Can list the grants held on this table.
     ReadGrants,
 }
@@ -1807,7 +1853,7 @@ static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 14]> = LazyLock::new
         CatalogTableAction::GetTasks,
         CatalogTableAction::ControlTasks,
         CatalogTableAction::SetProtection,
-        CatalogTableAction::ManageTags,
+        CatalogTableAction::ManageTags { change: None },
         CatalogTableAction::ReadGrants,
     ]
 });
@@ -2049,7 +2095,13 @@ pub enum CatalogViewAction {
     ControlTasks,
     SetProtection,
     /// Attach/detach governance tags on this view.
-    ManageTags,
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "")]
+        change: Option<TagChange>,
+    },
     /// Can list the grants held on this view.
     ReadGrants,
     /// Switch the view between running as its owner and running as the caller: a commit that
@@ -2078,7 +2130,7 @@ static VIEW_ACTION_VARIANTS: LazyLock<[CatalogViewAction; 14]> = LazyLock::new(|
         CatalogViewAction::GetTasks,
         CatalogViewAction::ControlTasks,
         CatalogViewAction::SetProtection,
-        CatalogViewAction::ManageTags,
+        CatalogViewAction::ManageTags { change: None },
         CatalogViewAction::ReadGrants,
         CatalogViewAction::ChangeSecurityMode,
     ]
@@ -2178,7 +2230,13 @@ pub enum CatalogGenericTableAction {
     ControlTasks,
     SetProtection,
     /// Attach/detach governance tags on this generic table.
-    ManageTags,
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "")]
+        change: Option<TagChange>,
+    },
     /// Can list the grants held on this generic table.
     ReadGrants,
 }
@@ -2201,7 +2259,7 @@ static GENERIC_TABLE_ACTION_VARIANTS: LazyLock<[CatalogGenericTableAction; 13]> 
             CatalogGenericTableAction::GetTasks,
             CatalogGenericTableAction::ControlTasks,
             CatalogGenericTableAction::SetProtection,
-            CatalogGenericTableAction::ManageTags,
+            CatalogGenericTableAction::ManageTags { change: None },
             CatalogGenericTableAction::ReadGrants,
         ]
     });
@@ -2476,7 +2534,7 @@ impl From<&CatalogWarehouseAction> for CatalogWarehouseActionKind {
             CatalogWarehouseAction::GetEndpointStatistics => Self::GetEndpointStatistics,
             CatalogWarehouseAction::RegisterTable => Self::RegisterTable,
             CatalogWarehouseAction::RegisterView => Self::RegisterView,
-            CatalogWarehouseAction::ManageTags => Self::ManageTags,
+            CatalogWarehouseAction::ManageTags { .. } => Self::ManageTags,
             CatalogWarehouseAction::ReadGrants => Self::ReadGrants,
             CatalogWarehouseAction::ReadSubtreeGrants { .. } => Self::ReadSubtreeGrants,
             CatalogWarehouseAction::RevokeSubtreeGrants { .. } => Self::RevokeSubtreeGrants,
@@ -2531,7 +2589,7 @@ impl From<&CatalogNamespaceAction> for CatalogNamespaceActionKind {
             CatalogNamespaceAction::IncludeInList => Self::IncludeInList,
             CatalogNamespaceAction::CreateGenericTable { .. } => Self::CreateGenericTable,
             CatalogNamespaceAction::ListGenericTables => Self::ListGenericTables,
-            CatalogNamespaceAction::ManageTags => Self::ManageTags,
+            CatalogNamespaceAction::ManageTags { .. } => Self::ManageTags,
             CatalogNamespaceAction::ReadGrants => Self::ReadGrants,
             CatalogNamespaceAction::ReadSubtreeGrants { .. } => Self::ReadSubtreeGrants,
             CatalogNamespaceAction::RevokeSubtreeGrants { .. } => Self::RevokeSubtreeGrants,
@@ -2574,7 +2632,7 @@ impl From<&CatalogTableAction> for CatalogTableActionKind {
             CatalogTableAction::GetTasks => Self::GetTasks,
             CatalogTableAction::ControlTasks => Self::ControlTasks,
             CatalogTableAction::SetProtection => Self::SetProtection,
-            CatalogTableAction::ManageTags => Self::ManageTags,
+            CatalogTableAction::ManageTags { .. } => Self::ManageTags,
             CatalogTableAction::ReadGrants => Self::ReadGrants,
         }
     }
@@ -2614,7 +2672,7 @@ impl From<&CatalogViewAction> for CatalogViewActionKind {
             CatalogViewAction::GetTasks => Self::GetTasks,
             CatalogViewAction::ControlTasks => Self::ControlTasks,
             CatalogViewAction::SetProtection => Self::SetProtection,
-            CatalogViewAction::ManageTags => Self::ManageTags,
+            CatalogViewAction::ManageTags { .. } => Self::ManageTags,
             CatalogViewAction::ReadGrants => Self::ReadGrants,
             CatalogViewAction::ChangeSecurityMode => Self::ChangeSecurityMode,
         }
@@ -2654,7 +2712,7 @@ impl From<&CatalogGenericTableAction> for CatalogGenericTableActionKind {
             CatalogGenericTableAction::GetTasks => Self::GetTasks,
             CatalogGenericTableAction::ControlTasks => Self::ControlTasks,
             CatalogGenericTableAction::SetProtection => Self::SetProtection,
-            CatalogGenericTableAction::ManageTags => Self::ManageTags,
+            CatalogGenericTableAction::ManageTags { .. } => Self::ManageTags,
             CatalogGenericTableAction::ReadGrants => Self::ReadGrants,
         }
     }
@@ -3524,7 +3582,7 @@ pub mod tests {
             A::GetEndpointStatistics,
             A::RegisterTable,
             A::RegisterView,
-            A::ManageTags,
+            A::ManageTags { change: None },
         ] {
             assert!(!a.is_spec_mutation(), "{a:?} should not be a spec mutation");
         }

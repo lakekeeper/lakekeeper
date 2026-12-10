@@ -10746,6 +10746,13 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none.
     LakekeeperGenericTableActionMove:
       type: object
       description: |-
@@ -11354,6 +11361,13 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none.
     LakekeeperNamespaceActionMove:
       type: object
       description: |-
@@ -12440,7 +12454,7 @@ components:
             - write_data
     LakekeeperTableActionManageTags:
       type: object
-      description: Attach/detach governance tags on this table.
+      description: Attach/detach governance tags on this table and its columns.
       required:
         - action
       properties:
@@ -12448,6 +12462,13 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none.
     LakekeeperTableActionMove:
       type: object
       description: |-
@@ -12942,6 +12963,13 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none.
     LakekeeperViewActionMove:
       type: object
       description: |-
@@ -13570,6 +13598,13 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none.
     LakekeeperWarehouseActionModifySoftDeletion:
       type: object
       required:
@@ -17194,6 +17229,26 @@ components:
         warehouse-id:
           type: string
           format: uuid
+    TagChange:
+      type: object
+      description: |-
+        The tag change a `manage_tags` action asks about: which tag, on the object or on one of its
+        columns, and its new value or its removal.
+      required:
+        - tag_name
+        - change
+      properties:
+        change:
+          $ref: '#/components/schemas/TagValueChange'
+          description: The new value of the tag, or its removal.
+        column_name:
+          type:
+            - string
+            - 'null'
+          description: 'Name of the column, for a column tag. `None`: the tag is on the object itself.'
+        tag_name:
+          type: string
+          description: Name of the tag, as the request names it.
     TagDefinition:
       type: object
       required:
@@ -17307,6 +17362,25 @@ components:
       description: How a tag came to exist. Server-assigned; currently always `manual`.
       enum:
         - manual
+    TagValueChange:
+      oneOf:
+        - type: object
+          title: TagValueChangeSet
+          description: Set the tag to this value. `None` sets a marker, a tag without a value.
+          required:
+            - set
+          properties:
+            set:
+              type:
+                - string
+                - 'null'
+              description: Set the tag to this value. `None` sets a marker, a tag without a value.
+        - type: string
+          title: TagValueChangeRemove
+          description: Remove the tag.
+          enum:
+            - remove
+      description: What a [`TagChange`] does to the tag.
     TagValueKind:
       type: string
       description: |-

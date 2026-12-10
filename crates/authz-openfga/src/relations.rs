@@ -1324,7 +1324,7 @@ impl ReducedRelation for CatalogWarehouseAction {
             CatalogWarehouseAction::UpdateStorageCredential => {
                 WarehouseRelation::CanUpdateStorageCredential
             }
-            CatalogWarehouseAction::ManageTags => WarehouseRelation::CanManageTags,
+            CatalogWarehouseAction::ManageTags { .. } => WarehouseRelation::CanManageTags,
             CatalogWarehouseAction::GetMetadata => WarehouseRelation::CanGetMetadata,
             CatalogWarehouseAction::GetConfig => WarehouseRelation::CanGetConfig,
             CatalogWarehouseAction::ListNamespaces => WarehouseRelation::CanListNamespaces,
@@ -1718,7 +1718,7 @@ impl ReducedRelation for CatalogNamespaceAction {
             CatalogNamespaceAction::UpdateProperties { .. } => {
                 NamespaceRelation::CanUpdateProperties
             }
-            CatalogNamespaceAction::ManageTags => NamespaceRelation::CanManageTags,
+            CatalogNamespaceAction::ManageTags { .. } => NamespaceRelation::CanManageTags,
             CatalogNamespaceAction::GetMetadata => NamespaceRelation::CanGetMetadata,
             CatalogNamespaceAction::ListTables => NamespaceRelation::CanListTables,
             CatalogNamespaceAction::ListViews => NamespaceRelation::CanListViews,
@@ -2052,7 +2052,7 @@ impl ReducedRelation for CatalogTableAction {
             CatalogTableAction::Drop { .. } => TableRelation::CanDrop,
             CatalogTableAction::WriteData => TableRelation::CanWriteData,
             CatalogTableAction::ReadData => TableRelation::CanReadData,
-            CatalogTableAction::ManageTags => TableRelation::CanManageTags,
+            CatalogTableAction::ManageTags { .. } => TableRelation::CanManageTags,
             CatalogTableAction::GetMetadata => TableRelation::CanGetMetadata,
             // Every commit is the write tier's, whatever it changes.
             CatalogTableAction::Commit { .. } => TableRelation::CanCommit,
@@ -2376,7 +2376,7 @@ impl ReducedRelation for CatalogViewAction {
         match self {
             CatalogViewAction::Drop { .. } => ViewRelation::CanDrop,
             CatalogViewAction::Commit { .. } => ViewRelation::CanCommit,
-            CatalogViewAction::ManageTags => ViewRelation::CanManageTags,
+            CatalogViewAction::ManageTags { .. } => ViewRelation::CanManageTags,
             CatalogViewAction::GetMetadata => ViewRelation::CanGetMetadata,
             CatalogViewAction::Select => ViewRelation::CanSelect,
             CatalogViewAction::Rename => ViewRelation::CanRename,
@@ -2504,7 +2504,7 @@ impl ReducedRelation for CatalogGenericTableAction {
             CatalogGenericTableAction::Undrop => GenericTableRelation::CanUndrop,
             CatalogGenericTableAction::WriteData => GenericTableRelation::CanWriteData,
             CatalogGenericTableAction::ReadData => GenericTableRelation::CanReadData,
-            CatalogGenericTableAction::ManageTags => GenericTableRelation::CanManageTags,
+            CatalogGenericTableAction::ManageTags { .. } => GenericTableRelation::CanManageTags,
             CatalogGenericTableAction::GetMetadata => GenericTableRelation::CanGetMetadata,
             CatalogGenericTableAction::Rename => GenericTableRelation::CanRename,
             CatalogGenericTableAction::Move { .. } => GenericTableRelation::CanMove,

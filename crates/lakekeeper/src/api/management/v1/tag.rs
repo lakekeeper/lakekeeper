@@ -29,8 +29,8 @@ use crate::{
             AuthZViewOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogTableAction, CatalogTagAction, CatalogViewAction, CatalogWarehouseAction,
-            GrantResource, GrantSpec, IsAllowedActionError, RequireTagActionError,
-            emit_bootstrap_grants_async, write_bootstrap_grants,
+            GrantResource, GrantSpec, IsAllowedActionError, RequireTagActionError, TagChange,
+            TagValueChange, emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         events::{
             APIEventContext,
@@ -827,7 +827,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             request_metadata.into(),
             context.v1_state.events.clone(),
             warehouse_id,
-            CatalogWarehouseAction::ManageTags,
+            CatalogWarehouseAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Set(request.value.clone()),
+                }),
+            },
         );
         let authz_result = authorize_set_warehouse_tag(
             &context.v1_state,
@@ -870,7 +876,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             request_metadata.into(),
             context.v1_state.events.clone(),
             warehouse_id,
-            CatalogWarehouseAction::ManageTags,
+            CatalogWarehouseAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Remove,
+                }),
+            },
         );
         let authz_result =
             authorize_delete_warehouse_tag(&context.v1_state, &event_ctx, &project_id, &tag_name)
@@ -933,7 +945,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             namespace_id,
-            CatalogNamespaceAction::ManageTags,
+            CatalogNamespaceAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Set(request.value.clone()),
+                }),
+            },
         );
         let authz_result = authorize_set_namespace_tag(
             &context.v1_state,
@@ -979,7 +997,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             namespace_id,
-            CatalogNamespaceAction::ManageTags,
+            CatalogNamespaceAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Remove,
+                }),
+            },
         );
         let authz_result = authorize_delete_namespace_tag(
             &context.v1_state,
@@ -1050,7 +1074,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             table_id,
-            CatalogTableAction::ManageTags,
+            CatalogTableAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Set(request.value.clone()),
+                }),
+            },
         );
         let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorize_set_table_tag(
@@ -1096,7 +1126,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             table_id,
-            CatalogTableAction::ManageTags,
+            CatalogTableAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Remove,
+                }),
+            },
         );
         let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorize_delete_table_tag(
@@ -1169,7 +1205,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             table_id,
-            CatalogTableAction::ManageTags,
+            CatalogTableAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: Some(column_name.clone()),
+                    change: TagValueChange::Set(request.value.clone()),
+                }),
+            },
         );
         let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorize_set_table_column_tag(
@@ -1217,7 +1259,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             table_id,
-            CatalogTableAction::ManageTags,
+            CatalogTableAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: Some(column_name.clone()),
+                    change: TagValueChange::Remove,
+                }),
+            },
         );
         let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorize_delete_table_column_tag(
@@ -1316,7 +1364,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             view_id,
-            CatalogViewAction::ManageTags,
+            CatalogViewAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Set(request.value.clone()),
+                }),
+            },
         );
         let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorize_set_view_tag(
@@ -1362,7 +1416,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             view_id,
-            CatalogViewAction::ManageTags,
+            CatalogViewAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Remove,
+                }),
+            },
         );
         let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorize_delete_view_tag(
@@ -1433,7 +1493,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             generic_table_id,
-            CatalogGenericTableAction::ManageTags,
+            CatalogGenericTableAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Set(request.value.clone()),
+                }),
+            },
         );
         let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorize_set_generic_table_tag(
@@ -1479,7 +1545,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             context.v1_state.events.clone(),
             warehouse_id,
             generic_table_id,
-            CatalogGenericTableAction::ManageTags,
+            CatalogGenericTableAction::ManageTags {
+                change: Some(TagChange {
+                    tag_name: tag_name.clone(),
+                    column_name: None,
+                    change: TagValueChange::Remove,
+                }),
+            },
         );
         let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorize_delete_generic_table_tag(
