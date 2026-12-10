@@ -1336,18 +1336,11 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<Tag>, RemoveTagError>;
 
-    /// The tags directly on `target`, each paired with its definition's name.
-    async fn list_tags_for_target_impl(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError>;
-
     /// The direct tags of each of `reads`, with the definition's name. A row of a
     /// [`TagsToRead::Target`] echoes that target; a row of a [`TagsToRead::AllColumnsOf`] comes
     /// back as a [`TagTarget::Column`] carrying the kind given there.
     ///
-    /// The batched form of [`list_tags_for_target_impl`](Self::list_tags_for_target_impl):
-    /// one round trip for a whole containment chain instead of one per object.
+    /// One round trip reads a whole containment chain.
     ///
     /// Direct tags only: no ancestors are walked and no children expanded. For inherited
     /// tags, also name each object's ancestors, and fold the rows with
@@ -1369,15 +1362,6 @@ where
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError>;
 
-    /// All direct column tags on `tabular_id` (every column with a tag), each paired
-    /// with its definition's name; the column is carried as the field-id in each
-    /// `TagWithName`'s `Column` target. Ordered by field-id for per-column grouping.
-    async fn list_column_tags_for_tabular_impl(
-        warehouse_id: WarehouseId,
-        tabular_id: TabularId,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError>;
-
     /// Reverse lookup: the targets a definition is directly attached to, narrowed by
     /// `filter` (all criteria combined with AND), keyset-paginated. No hierarchy expansion.
     async fn list_tag_attachments_impl(
@@ -1386,14 +1370,6 @@ where
         pagination: PaginationQuery,
         catalog_state: Self::State,
     ) -> Result<ListTagAttachmentsResponse, ListTagAttachmentsError>;
-
-    /// Gather candidate effective tags for `target` (direct + ancestor tags with
-    /// containment distance and source). Unresolved/unfiltered; caller applies
-    /// visibility + most-specific-wins.
-    async fn list_effective_tag_candidates_impl(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<EffectiveTagCandidate>, CatalogBackendError>;
 
     // ---------------- Role Assignment Management ----------------
     async fn sync_role_members_by_ident_impl<'a>(

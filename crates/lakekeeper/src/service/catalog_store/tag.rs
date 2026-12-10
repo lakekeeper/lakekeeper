@@ -760,9 +760,8 @@ define_transparent_error! {
 }
 
 /// A page of the targets a definition is directly attached to, plus the cursor for
-/// the next page (`None` when there are no further rows). Reverse of
-/// [`CatalogTagOps::list_tags_for_target`]: keyed by definition, it answers "which
-/// objects carry this tag". Direct attachments only — no hierarchy expansion.
+/// the next page (`None` when there are no further rows). Keyed by definition, it answers
+/// "which objects carry this tag". Direct attachments only — no hierarchy expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListTagAttachmentsResponse {
     pub tags: Vec<Tag>,
@@ -1219,23 +1218,6 @@ where
         .await
     }
 
-    async fn list_tags_for_target(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        Self::list_tags_for_target_impl(target, catalog_state).await
-    }
-
-    /// All direct column tags on `tabular_id`, for reading a whole table's column tags
-    /// in one call. Ordered by field-id so the caller can group per column.
-    async fn list_column_tags_for_tabular(
-        warehouse_id: WarehouseId,
-        tabular_id: TabularId,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        Self::list_column_tags_for_tabular_impl(warehouse_id, tabular_id, catalog_state).await
-    }
-
     /// The targets a definition is directly attached to (reverse lookup), narrowed by
     /// `filter` (all criteria combined with AND), keyset-paginated. Callers must resolve and
     /// authorize the definition first; all attachments of a project-scoped definition
@@ -1247,19 +1229,6 @@ where
         catalog_state: Self::State,
     ) -> Result<ListTagAttachmentsResponse, ListTagAttachmentsError> {
         Self::list_tag_attachments_impl(tag_definition_id, filter, pagination, catalog_state).await
-    }
-
-    /// Gather the candidate effective tags for `target`: its own direct tags plus
-    /// tags on its ancestors (parent namespaces + warehouse), each annotated with a
-    /// containment `distance` and its [`EffectiveTagSource`]. Unresolved and
-    /// unfiltered — the caller applies per-ancestor visibility and most-specific-wins
-    /// resolution via [`resolve_effective_tags`]. Direct-only targets (warehouse has
-    /// no ancestors; columns never inherit) return only distance-0 candidates.
-    async fn list_effective_tag_candidates(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<EffectiveTagCandidate>, CatalogBackendError> {
-        Self::list_effective_tag_candidates_impl(target, catalog_state).await
     }
 
     // Deliberately no wrapper for `list_tags_on_targets_impl`: the evaluation-path fetch

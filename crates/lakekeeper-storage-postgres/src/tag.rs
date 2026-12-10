@@ -8,14 +8,13 @@ use lakekeeper::{
     api::iceberg::v1::PaginationQuery,
     service::{
         ApplyTagError, CatalogBackendError, CatalogCreateTagDefinitionRequest,
-        CreateTagDefinitionError, DeleteTagDefinitionError, EffectiveTagCandidate,
-        EffectiveTagSource, GenericTableId, ListTagAttachmentsError, ListTagAttachmentsResponse,
-        ListTagDefinitionsError, ListTagDefinitionsResponse, NamespaceId, ProjectIdNotFoundError,
-        RemoveTagError, Result, TableId, TabularId, Tag, TagAttachmentFilter, TagConcurrentUpdate,
-        TagDefinition, TagDefinitionId, TagDefinitionIdNotFound, TagDefinitionInUse, TagId,
-        TagNameAlreadyExists, TagNotFound, TagScope, TagSource, TagTarget, TagTargetNotFound,
-        TagValueKind, TagWithName, TagsToRead, UpdateTagDefinitionError,
-        UpdateTagDefinitionRequest, ViewId, WarehouseId,
+        CreateTagDefinitionError, DeleteTagDefinitionError, GenericTableId,
+        ListTagAttachmentsError, ListTagAttachmentsResponse, ListTagDefinitionsError,
+        ListTagDefinitionsResponse, NamespaceId, ProjectIdNotFoundError, RemoveTagError, Result,
+        TableId, TabularId, Tag, TagAttachmentFilter, TagConcurrentUpdate, TagDefinition,
+        TagDefinitionId, TagDefinitionIdNotFound, TagDefinitionInUse, TagId, TagNameAlreadyExists,
+        TagNotFound, TagScope, TagSource, TagTarget, TagTargetNotFound, TagValueKind, TagWithName,
+        TagsToRead, UpdateTagDefinitionError, UpdateTagDefinitionRequest, ViewId, WarehouseId,
     },
 };
 use sqlx::{Postgres, Transaction};
@@ -729,120 +728,11 @@ pub(crate) async fn remove_tag_for_target(
     Ok(None)
 }
 
-struct TagWithNameRow {
-    tag_id: Uuid,
-    tag_definition_id: Uuid,
-    value: Option<String>,
-    source: TagSource,
-    created_at: chrono::DateTime<chrono::Utc>,
-    updated_at: Option<chrono::DateTime<chrono::Utc>>,
-    name: String,
-}
-
-/// List the tags attached to exactly `target` (with each definition's name),
-/// ordered by `(created_at, tag_id)`. Branches per target shape so the WHERE uses
-/// sargable `= $n` / `IS NULL` predicates — `IS NOT DISTINCT FROM $n` is not
-/// index-usable and would scan every tag in the warehouse — and joins
-/// `tag_definition` so the caller needs no per-row name lookup.
-pub(crate) async fn list_tags_for_target<'e, 'c: 'e, E>(
-    target: TagTarget,
-    connection: E,
-) -> Result<Vec<TagWithName>, CatalogBackendError>
-where
-    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
-{
-    let wh = *target.warehouse_id();
-    let rows = match target {
-        TagTarget::Warehouse(_) => {
-            sqlx::query_as!(
-                TagWithNameRow,
-                r#"SELECT t.tag_id, t.tag_definition_id, t.value,
-                        t.source AS "source: TagSource", t.created_at, t.updated_at, td.name
-                   FROM tag t JOIN tag_definition td USING (tag_definition_id)
-                   WHERE t.warehouse_id = $1 AND t.namespace_id IS NULL
-                     AND t.tabular_id IS NULL AND t.field_id IS NULL
-                   ORDER BY t.created_at, t.tag_id"#,
-                wh,
-            )
-            .fetch_all(connection)
-            .await
-        }
-        TagTarget::Namespace { namespace_id, .. } => {
-            sqlx::query_as!(
-                TagWithNameRow,
-                r#"SELECT t.tag_id, t.tag_definition_id, t.value,
-                        t.source AS "source: TagSource", t.created_at, t.updated_at, td.name
-                   FROM tag t JOIN tag_definition td USING (tag_definition_id)
-                   WHERE t.warehouse_id = $1 AND t.namespace_id = $2
-                     AND t.tabular_id IS NULL AND t.field_id IS NULL
-                   ORDER BY t.created_at, t.tag_id"#,
-                wh,
-                *namespace_id,
-            )
-            .fetch_all(connection)
-            .await
-        }
-        TagTarget::Tabular { tabular_id, .. } => {
-            sqlx::query_as!(
-                TagWithNameRow,
-                r#"SELECT t.tag_id, t.tag_definition_id, t.value,
-                        t.source AS "source: TagSource", t.created_at, t.updated_at, td.name
-                   FROM tag t JOIN tag_definition td USING (tag_definition_id)
-                   WHERE t.warehouse_id = $1 AND t.namespace_id IS NULL
-                     AND t.tabular_id = $2 AND t.field_id IS NULL
-                   ORDER BY t.created_at, t.tag_id"#,
-                wh,
-                *tabular_id.as_ref(),
-            )
-            .fetch_all(connection)
-            .await
-        }
-        TagTarget::Column {
-            tabular_id,
-            field_id,
-            ..
-        } => {
-            sqlx::query_as!(
-                TagWithNameRow,
-                r#"SELECT t.tag_id, t.tag_definition_id, t.value,
-                        t.source AS "source: TagSource", t.created_at, t.updated_at, td.name
-                   FROM tag t JOIN tag_definition td USING (tag_definition_id)
-                   WHERE t.warehouse_id = $1 AND t.namespace_id IS NULL
-                     AND t.tabular_id = $2 AND t.field_id = $3
-                   ORDER BY t.created_at, t.tag_id"#,
-                wh,
-                *tabular_id.as_ref(),
-                field_id,
-            )
-            .fetch_all(connection)
-            .await
-        }
-    }
-    .map_err(DBErrorHandler::into_catalog_backend_error)?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| TagWithName {
-            tag: Tag {
-                tag_id: TagId::new(r.tag_id),
-                tag_definition_id: TagDefinitionId::new(r.tag_definition_id),
-                target,
-                value: r.value,
-                source: r.source,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-            },
-            definition_name: r.name,
-        })
-        .collect())
-}
-
 /// The direct tags of every read in `reads`, echoing the caller's own `TagTarget`. A row of
 /// an `AllColumnsOf` read comes back as a `Column` target with the kind given there.
 ///
-/// The batched form of [`list_tags_for_target`]. One arm per read shape, so each arm keeps
-/// the sargable predicates the single-target read needs: the unique index serves the
-/// warehouse and namespace arms, `tag_tabular_idx` the tabular and column arms.
+/// One arm per read shape, so each arm keeps sargable predicates: the unique index serves
+/// the warehouse and namespace arms, `tag_tabular_idx` the tabular and column arms.
 ///
 /// No join back to `tabular`, so a tabular's kind is echoed from the caller's entry and tags
 /// on soft-deleted tabulars are included. Two entries naming one tabular under different
@@ -970,7 +860,7 @@ where
                AND t.tabular_id IS NULL AND t.field_id IS NULL)
            -- field_id IS NULL keeps a table's column tags out of the table's own rows.
            -- The match below would drop them anyway, so this is selectivity, not
-           -- correctness -- unlike in `list_tags_for_target`, which has no post-filter.
+           -- correctness.
            OR (t.warehouse_id = ANY($4) AND t.tabular_id = ANY($5)
                AND t.namespace_id IS NULL AND t.field_id IS NULL)
            OR (t.warehouse_id = ANY($6) AND t.tabular_id = ANY($7)
@@ -1030,55 +920,6 @@ where
                 },
                 definition_name: r.name,
             })
-        })
-        .collect())
-}
-
-/// All governance tags attached to any column of `tabular_id` (`field_id IS NOT NULL`),
-/// each carrying its column's field-id in the reconstructed `Column` target. Ordered by
-/// field-id so the caller can group per column. Unpaginated, like the other forward
-/// per-target tag lists.
-pub(crate) async fn list_column_tags_for_tabular<'e, 'c: 'e, E>(
-    warehouse_id: WarehouseId,
-    tabular_id: TabularId,
-    connection: E,
-) -> Result<Vec<TagWithName>, CatalogBackendError>
-where
-    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
-{
-    let wh = *warehouse_id;
-    let rows = sqlx::query!(
-        r#"SELECT t.tag_id, t.tag_definition_id, t.value,
-                t.source AS "source: TagSource", t.created_at, t.updated_at, td.name,
-                t.field_id AS "field_id!"
-           FROM tag t JOIN tag_definition td USING (tag_definition_id)
-           WHERE t.warehouse_id = $1 AND t.namespace_id IS NULL
-             AND t.tabular_id = $2 AND t.field_id IS NOT NULL
-           ORDER BY t.field_id, t.created_at, t.tag_id"#,
-        wh,
-        *tabular_id.as_ref(),
-    )
-    .fetch_all(connection)
-    .await
-    .map_err(DBErrorHandler::into_catalog_backend_error)?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| TagWithName {
-            tag: Tag {
-                tag_id: TagId::new(r.tag_id),
-                tag_definition_id: TagDefinitionId::new(r.tag_definition_id),
-                target: TagTarget::Column {
-                    warehouse_id,
-                    tabular_id,
-                    field_id: r.field_id,
-                },
-                value: r.value,
-                source: r.source,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-            },
-            definition_name: r.name,
         })
         .collect())
 }
@@ -1244,262 +1085,6 @@ where
     })
 }
 
-/// Build an [`EffectiveTagSource`] from a gather row's `kind`/`origin_namespace_id`.
-fn effective_origin(
-    warehouse_id: WarehouseId,
-    kind: &str,
-    origin_namespace_id: Option<Uuid>,
-) -> Result<EffectiveTagSource, CatalogBackendError> {
-    Ok(match kind {
-        "direct" => EffectiveTagSource::Direct,
-        "warehouse" => EffectiveTagSource::Warehouse { warehouse_id },
-        "namespace" => {
-            let namespace_id = origin_namespace_id.ok_or_else(|| {
-                CatalogBackendError::new_unexpected(unknown_enum(
-                    "effective tag origin",
-                    "namespace without id",
-                ))
-            })?;
-            EffectiveTagSource::Namespace {
-                warehouse_id,
-                namespace_id: NamespaceId::new(namespace_id),
-            }
-        }
-        other => {
-            return Err(CatalogBackendError::new_unexpected(unknown_enum(
-                "effective tag kind",
-                other,
-            )));
-        }
-    })
-}
-
-/// Gather candidate effective tags for `target`: the target's own direct tags plus tags on its
-/// ancestors (parent namespaces + warehouse), each annotated with a containment `distance` and
-/// origin. One statement per target type. `field_id IS NULL` is applied throughout so a table's
-/// own column tags never leak into its effective set. Unresolved/unfiltered — the caller applies
-/// visibility and most-specific-wins. Callers must have resolved/authorized the target first.
-pub(crate) async fn list_effective_tag_candidates<'e, 'c: 'e, E>(
-    target: TagTarget,
-    connection: E,
-) -> Result<Vec<EffectiveTagCandidate>, CatalogBackendError>
-where
-    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
-{
-    let warehouse_id = target.warehouse_id();
-    let wh = *warehouse_id;
-
-    // Every arm SELECTs the same columns so one mapper handles all shapes:
-    // tag_id, tag_definition_id, name, value, source, created_at, updated_at,
-    // origin_namespace_id, distance, kind.
-    match target {
-        TagTarget::Warehouse(_) => {
-            let rows = sqlx::query!(
-                r#"
-                SELECT t.tag_id, t.tag_definition_id, td.name,
-                       t.value, t.source AS "source: TagSource", t.created_at, t.updated_at,
-                       NULL::uuid AS origin_namespace_id, 0 AS "distance!", 'direct' AS "kind!"
-                FROM tag t
-                JOIN tag_definition td ON td.tag_definition_id = t.tag_definition_id
-                WHERE t.warehouse_id = $1
-                  AND t.namespace_id IS NULL AND t.tabular_id IS NULL AND t.field_id IS NULL
-                "#,
-                wh,
-            )
-            .fetch_all(connection)
-            .await
-            .map_err(DBErrorHandler::into_catalog_backend_error)?;
-            rows.into_iter()
-                .map(|r| {
-                    Ok(EffectiveTagCandidate {
-                        tag_id: TagId::new(r.tag_id),
-                        tag_definition_id: TagDefinitionId::new(r.tag_definition_id),
-                        name: r.name,
-                        value: r.value,
-                        source: r.source,
-                        created_at: r.created_at,
-                        updated_at: r.updated_at,
-                        distance: r.distance,
-                        origin: effective_origin(warehouse_id, &r.kind, r.origin_namespace_id)?,
-                    })
-                })
-                .collect()
-        }
-        TagTarget::Column {
-            tabular_id,
-            field_id,
-            ..
-        } => {
-            let rows = sqlx::query!(
-                r#"
-                SELECT t.tag_id, t.tag_definition_id, td.name,
-                       t.value, t.source AS "source: TagSource", t.created_at, t.updated_at,
-                       NULL::uuid AS origin_namespace_id, 0 AS "distance!", 'direct' AS "kind!"
-                FROM tag t
-                JOIN tag_definition td ON td.tag_definition_id = t.tag_definition_id
-                WHERE t.warehouse_id = $1 AND t.tabular_id = $2 AND t.field_id = $3
-                "#,
-                wh,
-                *tabular_id.as_ref(),
-                field_id,
-            )
-            .fetch_all(connection)
-            .await
-            .map_err(DBErrorHandler::into_catalog_backend_error)?;
-            rows.into_iter()
-                .map(|r| {
-                    Ok(EffectiveTagCandidate {
-                        tag_id: TagId::new(r.tag_id),
-                        tag_definition_id: TagDefinitionId::new(r.tag_definition_id),
-                        name: r.name,
-                        value: r.value,
-                        source: r.source,
-                        created_at: r.created_at,
-                        updated_at: r.updated_at,
-                        distance: r.distance,
-                        origin: effective_origin(warehouse_id, &r.kind, r.origin_namespace_id)?,
-                    })
-                })
-                .collect()
-        }
-        TagTarget::Namespace { namespace_id, .. } => {
-            // `ancestors` = the target namespace itself + every strict-prefix parent.
-            // Prefixes are materialised with `generate_series` and matched by equality
-            // (`IN`) so the lookup uses the namespace-name index (repo idiom, sargable);
-            // NOT a per-row positional slice. Own row -> distance 0 (direct); parent at
-            // depth d -> D - d; warehouse -> D. `CROSS JOIN anchor` yields zero rows (not
-            // a NULL distance) if the target namespace was concurrently dropped.
-            let rows = sqlx::query!(
-                r#"
-                WITH anchor AS (
-                    SELECT namespace_name AS path, array_length(namespace_name, 1) AS depth
-                    FROM namespace WHERE warehouse_id = $1 AND namespace_id = $2
-                ),
-                prefixes AS (
-                    SELECT DISTINCT path[1:generate_series(1, depth)] AS name FROM anchor
-                ),
-                ancestors AS (
-                    SELECT n.namespace_id, array_length(n.namespace_name, 1) AS depth
-                    FROM namespace n
-                    WHERE n.warehouse_id = $1
-                      AND n.namespace_name IN (SELECT name FROM prefixes)
-                )
-                SELECT t.tag_id, t.tag_definition_id, td.name,
-                       t.value, t.source AS "source: TagSource", t.created_at, t.updated_at,
-                       t.namespace_id AS origin_namespace_id,
-                       (CASE
-                          WHEN t.namespace_id = $2 THEN 0
-                          WHEN t.namespace_id IS NOT NULL THEN a.depth - anc.depth
-                          ELSE a.depth
-                        END) AS "distance!",
-                       (CASE
-                          WHEN t.namespace_id = $2 THEN 'direct'
-                          WHEN t.namespace_id IS NOT NULL THEN 'namespace'
-                          ELSE 'warehouse'
-                        END) AS "kind!"
-                FROM tag t
-                JOIN tag_definition td ON td.tag_definition_id = t.tag_definition_id
-                LEFT JOIN ancestors anc ON anc.namespace_id = t.namespace_id
-                CROSS JOIN anchor a
-                WHERE t.warehouse_id = $1
-                  AND t.tabular_id IS NULL AND t.field_id IS NULL
-                  AND (t.namespace_id IN (SELECT namespace_id FROM ancestors)
-                       OR t.namespace_id IS NULL)
-                "#,
-                wh,
-                *namespace_id,
-            )
-            .fetch_all(connection)
-            .await
-            .map_err(DBErrorHandler::into_catalog_backend_error)?;
-            rows.into_iter()
-                .map(|r| {
-                    Ok(EffectiveTagCandidate {
-                        tag_id: TagId::new(r.tag_id),
-                        tag_definition_id: TagDefinitionId::new(r.tag_definition_id),
-                        name: r.name,
-                        value: r.value,
-                        source: r.source,
-                        created_at: r.created_at,
-                        updated_at: r.updated_at,
-                        distance: r.distance,
-                        origin: effective_origin(warehouse_id, &r.kind, r.origin_namespace_id)?,
-                    })
-                })
-                .collect()
-        }
-        TagTarget::Tabular { tabular_id, .. } => {
-            // Anchor = the tabular's containing namespace; `ancestors` = that namespace +
-            // its parents (materialised prefixes matched by `IN`, index-friendly). Direct
-            // tabular row -> distance 0; namespace at depth d -> D - d + 1; warehouse ->
-            // D + 1. `CROSS JOIN anchor` yields zero rows (not a NULL distance) if the
-            // tabular was concurrently dropped.
-            let rows = sqlx::query!(
-                r#"
-                WITH anchor AS (
-                    SELECT ns.namespace_name AS path, array_length(ns.namespace_name, 1) AS depth
-                    FROM tabular tb
-                    JOIN namespace ns ON ns.namespace_id = tb.namespace_id
-                    WHERE tb.warehouse_id = $1 AND tb.tabular_id = $2
-                ),
-                prefixes AS (
-                    SELECT DISTINCT path[1:generate_series(1, depth)] AS name FROM anchor
-                ),
-                ancestors AS (
-                    SELECT n.namespace_id, array_length(n.namespace_name, 1) AS depth
-                    FROM namespace n
-                    WHERE n.warehouse_id = $1
-                      AND n.namespace_name IN (SELECT name FROM prefixes)
-                )
-                SELECT t.tag_id, t.tag_definition_id, td.name,
-                       t.value, t.source AS "source: TagSource", t.created_at, t.updated_at,
-                       t.namespace_id AS origin_namespace_id,
-                       (CASE
-                          WHEN t.tabular_id IS NOT NULL THEN 0
-                          WHEN t.namespace_id IS NOT NULL THEN a.depth - anc.depth + 1
-                          ELSE a.depth + 1
-                        END) AS "distance!",
-                       (CASE
-                          WHEN t.tabular_id IS NOT NULL THEN 'direct'
-                          WHEN t.namespace_id IS NOT NULL THEN 'namespace'
-                          ELSE 'warehouse'
-                        END) AS "kind!"
-                FROM tag t
-                JOIN tag_definition td ON td.tag_definition_id = t.tag_definition_id
-                LEFT JOIN ancestors anc ON anc.namespace_id = t.namespace_id
-                CROSS JOIN anchor a
-                WHERE t.warehouse_id = $1
-                  AND t.field_id IS NULL
-                  AND ((t.tabular_id = $2)
-                       OR (t.tabular_id IS NULL
-                           AND t.namespace_id IN (SELECT namespace_id FROM ancestors))
-                       OR (t.tabular_id IS NULL AND t.namespace_id IS NULL))
-                "#,
-                wh,
-                *tabular_id.as_ref(),
-            )
-            .fetch_all(connection)
-            .await
-            .map_err(DBErrorHandler::into_catalog_backend_error)?;
-            rows.into_iter()
-                .map(|r| {
-                    Ok(EffectiveTagCandidate {
-                        tag_id: TagId::new(r.tag_id),
-                        tag_definition_id: TagDefinitionId::new(r.tag_definition_id),
-                        name: r.name,
-                        value: r.value,
-                        source: r.source,
-                        created_at: r.created_at,
-                        updated_at: r.updated_at,
-                        distance: r.distance,
-                        origin: effective_origin(warehouse_id, &r.kind, r.origin_namespace_id)?,
-                    })
-                })
-                .collect()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use iceberg::{
@@ -1509,8 +1094,8 @@ mod tests {
     use lakekeeper::{
         api::iceberg::types::PageToken,
         service::{
-            CatalogStore, TabularId, TagScope, TagValueKind, TagValueSpec, Transaction as _,
-            resolve_effective_tags, resolve_effective_tags_from_chain,
+            CatalogStore, EffectiveTagSource, TabularId, TagScope, TagValueKind, TagValueSpec,
+            Transaction as _, resolve_effective_tags_from_chain,
         },
     };
 
@@ -2018,112 +1603,6 @@ mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
-    async fn test_list_column_tags_for_tabular(pool: sqlx::PgPool) {
-        let state = CatalogState::from_pools(pool.clone(), pool.clone());
-        let (project_id, warehouse_id) =
-            initialize_warehouse(state.clone(), None, None, None, true).await;
-
-        let def_id = TagDefinitionId::new_random();
-        let mut txn = pool.begin().await.unwrap();
-        create_tag_definition(
-            &project_id,
-            CatalogCreateTagDefinitionRequest::builder()
-                .tag_definition_id(def_id)
-                .name("pii")
-                .scope(&[TagScope::Column])
-                .value_spec(TagValueSpec::Marker)
-                .build(),
-            &mut txn,
-        )
-        .await
-        .unwrap();
-        txn.commit().await.unwrap();
-
-        let (table_id, _schema) =
-            create_table_with_schema(state.clone(), warehouse_id, two_col_schema()).await;
-        let tabular_id = TabularId::Table(table_id);
-
-        // Tag both columns (field-ids 1 and 2 in `two_col_schema`).
-        for field_id in [1, 2] {
-            let mut txn = pool.begin().await.unwrap();
-            apply_tag(
-                TagId::new_random(),
-                def_id,
-                TagTarget::Column {
-                    warehouse_id,
-                    tabular_id,
-                    field_id,
-                },
-                None,
-                None,
-                TagSource::Manual,
-                &mut txn,
-            )
-            .await
-            .unwrap();
-            txn.commit().await.unwrap();
-        }
-
-        // A table-level tag on the same table must NOT show up (columns only).
-        let table_def = TagDefinitionId::new_random();
-        let mut txn = pool.begin().await.unwrap();
-        create_tag_definition(
-            &project_id,
-            CatalogCreateTagDefinitionRequest::builder()
-                .tag_definition_id(table_def)
-                .name("owner")
-                .scope(&[TagScope::Table])
-                .value_spec(TagValueSpec::Marker)
-                .build(),
-            &mut txn,
-        )
-        .await
-        .unwrap();
-        apply_tag(
-            TagId::new_random(),
-            table_def,
-            TagTarget::Tabular {
-                warehouse_id,
-                tabular_id,
-            },
-            None,
-            None,
-            TagSource::Manual,
-            &mut txn,
-        )
-        .await
-        .unwrap();
-        txn.commit().await.unwrap();
-
-        let tags = list_column_tags_for_tabular(warehouse_id, tabular_id, &pool)
-            .await
-            .unwrap();
-
-        // Exactly the two column tags, ordered by field-id; the table tag is excluded.
-        assert_eq!(
-            tags.iter().map(|t| t.tag.target).collect::<Vec<_>>(),
-            vec![
-                TagTarget::Column {
-                    warehouse_id,
-                    tabular_id,
-                    field_id: 1,
-                },
-                TagTarget::Column {
-                    warehouse_id,
-                    tabular_id,
-                    field_id: 2,
-                },
-            ]
-        );
-        assert_eq!(
-            tags.iter()
-                .map(|t| t.definition_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["pii", "pii"]
-        );
-    }
-
-    #[lakekeeper_storage_postgres::db_test]
     async fn test_apply_tag(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let (project_id, warehouse_id) =
@@ -2263,7 +1742,7 @@ mod tests {
         let wh = TagTarget::Warehouse(warehouse_id);
 
         // Nothing applied yet.
-        assert!(list_tags_for_target(wh, &pool).await.unwrap().is_empty());
+        assert!(tags_on(&[wh], &pool).await.is_empty());
 
         // Apply pii, then tier (separate transactions -> strictly increasing created_at).
         let pii_tag_id = TagId::new_random();
@@ -2295,10 +1774,11 @@ mod tests {
         .unwrap();
         txn.commit().await.unwrap();
 
-        let listed = list_tags_for_target(wh, &pool).await.unwrap();
+        let mut listed = tags_on(&[wh], &pool).await;
+        listed.sort_by_key(|t| t.tag.created_at);
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].tag.tag_definition_id, def_pii);
-        assert_eq!(listed[0].definition_name, "pii"); // joined, not looked up per-row
+        assert_eq!(listed[0].definition_name, "pii");
         assert_eq!(listed[0].tag.value, None);
         assert_eq!(listed[1].tag.tag_definition_id, def_tier);
         assert_eq!(listed[1].definition_name, "tier");
@@ -2306,9 +1786,8 @@ mod tests {
 
         // Re-applying pii with the SAME value is a no-op: the original row (tag_id) is
         // preserved, `changed` is false, and `updated_at` is not bumped.
-        let before = list_tags_for_target(wh, &pool)
+        let before = tags_on(&[wh], &pool)
             .await
-            .unwrap()
             .into_iter()
             .map(|t| t.tag)
             .find(|t| t.tag_id == pii_tag_id)
@@ -2329,14 +1808,13 @@ mod tests {
         assert_eq!(reapplied.tag_id, pii_tag_id);
         assert!(!changed, "same-value re-apply must be a no-op");
         assert_eq!(reapplied.updated_at, before.updated_at);
-        assert_eq!(list_tags_for_target(wh, &pool).await.unwrap().len(), 2);
+        assert_eq!(tags_on(&[wh], &pool).await.len(), 2);
 
         // Re-applying tier with a DIFFERENT value updates in place: the attachment
         // row is kept (same tag_id), `changed` is true, and the new value is both
         // returned and persisted.
-        let tier_before = list_tags_for_target(wh, &pool)
+        let tier_before = tags_on(&[wh], &pool)
             .await
-            .unwrap()
             .into_iter()
             .map(|t| t.tag)
             .find(|t| t.tag_definition_id == def_tier)
@@ -2360,9 +1838,8 @@ mod tests {
             "a value change keeps the same attachment row"
         );
         assert_eq!(retagged.value, Some("silver".to_string()));
-        let tier_after = list_tags_for_target(wh, &pool)
+        let tier_after = tags_on(&[wh], &pool)
             .await
-            .unwrap()
             .into_iter()
             .map(|t| t.tag)
             .find(|t| t.tag_definition_id == def_tier)
@@ -2378,7 +1855,7 @@ mod tests {
         let mut txn = pool.begin().await.unwrap();
         remove_tag(pii_tag_id, &mut txn).await.unwrap();
         txn.commit().await.unwrap();
-        let remaining = list_tags_for_target(wh, &pool).await.unwrap();
+        let remaining = tags_on(&[wh], &pool).await;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].tag.tag_definition_id, def_tier);
 
@@ -2404,7 +1881,7 @@ mod tests {
                 .unwrap();
         txn.commit().await.unwrap();
         assert!(removed_again.is_none());
-        assert!(list_tags_for_target(wh, &pool).await.unwrap().is_empty());
+        assert!(tags_on(&[wh], &pool).await.is_empty());
     }
 
     /// Apply in a transaction of its own, as the handler does.
@@ -2511,9 +1988,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ApplyTagError::TagConcurrentUpdate(_)));
-        let stored: Vec<Tag> = list_tags_for_target(wh, &pool)
+        let stored: Vec<Tag> = tags_on(&[wh], &pool)
             .await
-            .unwrap()
             .into_iter()
             .map(|t| t.tag)
             .collect();
@@ -2566,7 +2042,7 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert!(list_tags_for_target(wh, &pool).await.unwrap().is_empty());
+        assert!(tags_on(&[wh], &pool).await.is_empty());
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -3033,7 +2509,7 @@ mod tests {
         assert_eq!(rows[0].tag.target, column_target);
         assert_eq!(rows[0].definition_name, "pii");
 
-        // A target that does not exist gives no rows and no error, like the per-target read.
+        // A target that does not exist gives no rows and no error.
         let untagged = TagTarget::Warehouse(WarehouseId::from(Uuid::now_v7()));
         assert!(tags_on(&[untagged], &pool).await.is_empty());
 
@@ -3408,75 +2884,8 @@ mod tests {
         assert_eq!(tags_on(&requested, &pool).await, Vec::new());
     }
 
-    /// These four WHERE arms duplicate four in `list_tags_for_target` and will drift. For a
-    /// single target both must answer the same, as a set: only the per-target read orders.
-    #[lakekeeper_storage_postgres::db_test]
-    async fn test_list_tags_on_targets_agrees_with_the_per_target_read(pool: sqlx::PgPool) {
-        let state = CatalogState::from_pools(pool.clone(), pool.clone());
-        let (project_id, warehouse_id) =
-            initialize_warehouse(state.clone(), None, None, None, true).await;
-        let (table_id, _) =
-            create_table_with_schema(state.clone(), warehouse_id, two_col_schema()).await;
-        let namespace_id = NamespaceId::new(
-            sqlx::query_scalar!(
-                "SELECT namespace_id FROM tabular WHERE warehouse_id = $1 AND tabular_id = $2",
-                *warehouse_id,
-                *table_id,
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        );
-        let def = marker_definition(&pool, &project_id, "pii").await;
-
-        let targets = [
-            TagTarget::Warehouse(warehouse_id),
-            TagTarget::Namespace {
-                warehouse_id,
-                namespace_id,
-            },
-            TagTarget::Tabular {
-                warehouse_id,
-                tabular_id: TabularId::Table(table_id),
-            },
-            TagTarget::Column {
-                warehouse_id,
-                tabular_id: TabularId::Table(table_id),
-                field_id: 1,
-            },
-        ];
-        let mut txn = pool.begin().await.unwrap();
-        for target in targets {
-            apply_tag(
-                TagId::new_random(),
-                def,
-                target,
-                None,
-                None,
-                TagSource::Manual,
-                &mut txn,
-            )
-            .await
-            .unwrap();
-        }
-        txn.commit().await.unwrap();
-
-        for target in targets {
-            let mut batched = tags_on(&[target], &pool).await;
-            let mut single = list_tags_for_target(target, &pool).await.unwrap();
-            batched.sort_by_key(|r| *r.tag.tag_id);
-            single.sort_by_key(|r| *r.tag.tag_id);
-            assert_eq!(batched, single, "divergence on {target:?}");
-            assert_eq!(
-                batched.len(),
-                1,
-                "fixture should tag {target:?} exactly once"
-            );
-        }
-    }
-
     /// Nothing joins back to `tabular`, so a soft-deleted table keeps its tags — like the
-    /// per-target read and the grant fetch, which keep a dropped table's state for undrop.
+    /// grant fetch, which keeps a dropped table's state for undrop.
     /// A `deleted_at` filter added here would break it silently.
     #[lakekeeper_storage_postgres::db_test]
     async fn test_list_tags_on_targets_includes_soft_deleted_tabulars(pool: sqlx::PgPool) {
@@ -3540,15 +2949,15 @@ mod tests {
         assert_eq!(rows[0].tag.target, column);
     }
 
-    /// The batched read plus [`resolve_effective_tags_from_chain`] must answer what the API
-    /// answers for the same object, or what a user is shown and what a policy enforces
-    /// drift apart.
+    /// The batched read plus [`resolve_effective_tags_from_chain`] gives an object its
+    /// effective tags: the nearest attachment of each definition wins, and a column keeps
+    /// only its own tags.
     ///
     /// The fixture: a table under `x.y`, a sibling branch `x.z` in the same batch, one
     /// definition at every level, one on the two `x` namespaces only, one on the warehouse
     /// only, and a column tag.
     #[lakekeeper_storage_postgres::db_test]
-    async fn test_folded_chain_matches_the_effective_tags_api(pool: sqlx::PgPool) {
+    async fn test_folded_chain_resolves_the_effective_tags(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let (project_id, warehouse_id) =
             initialize_warehouse(state.clone(), None, None, None, true).await;
@@ -3672,34 +3081,8 @@ mod tests {
         )
         .await;
 
-        // Each object's own line of descent, nearest first.
+        // The table's line of descent, nearest first.
         let table_ancestors = vec![inner_target, outer_target, wh_target];
-        for (target, ancestors) in [
-            (table_target, table_ancestors.clone()),
-            (inner_target, vec![outer_target, wh_target]),
-            (outer_target, vec![wh_target]),
-            (sibling_target, vec![outer_target, wh_target]),
-            (
-                sibling_table_target,
-                vec![sibling_target, outer_target, wh_target],
-            ),
-            (wh_target, Vec::new()),
-            // Given ancestors on purpose: a column must ignore them.
-            (
-                column_target,
-                vec![table_target, inner_target, outer_target, wh_target],
-            ),
-        ] {
-            let folded = resolve_effective_tags_from_chain(target, &ancestors, &rows);
-            let from_api =
-                resolve_effective_tags(list_effective_tag_candidates(target, &pool).await.unwrap());
-            assert_eq!(
-                folded, from_api,
-                "folded chain diverges from the API for {target:?}"
-            );
-        }
-
-        // And the answer is the right one, not just the same on both paths.
         let shape = |target, ancestors: &[TagTarget]| {
             let mut shape: Vec<(String, Option<String>, i32, EffectiveTagSource)> =
                 resolve_effective_tags_from_chain(target, ancestors, &rows)
@@ -3743,141 +3126,6 @@ mod tests {
         assert_eq!(
             shape(column_target, &[table_target, inner_target]),
             vec![("pii".to_string(), None, 0, EffectiveTagSource::Direct)]
-        );
-    }
-
-    #[lakekeeper_storage_postgres::db_test]
-    async fn test_list_effective_tag_candidates(pool: sqlx::PgPool) {
-        let state = CatalogState::from_pools(pool.clone(), pool.clone());
-        let (project_id, warehouse_id) =
-            initialize_warehouse(state.clone(), None, None, None, true).await;
-        let (table_id, _schema) =
-            create_table_with_schema(state.clone(), warehouse_id, two_col_schema()).await;
-
-        // The table's containing namespace.
-        let namespace_id = sqlx::query_scalar!(
-            "SELECT namespace_id FROM tabular WHERE warehouse_id = $1 AND tabular_id = $2",
-            *warehouse_id,
-            *table_id,
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let namespace_id = NamespaceId::new(namespace_id);
-
-        let def = TagDefinitionId::new_random();
-        let mut txn = pool.begin().await.unwrap();
-        create_tag_definition(
-            &project_id,
-            CatalogCreateTagDefinitionRequest::builder()
-                .tag_definition_id(def)
-                .name("pii")
-                .scope(&[
-                    TagScope::Warehouse,
-                    TagScope::Namespace,
-                    TagScope::Table,
-                    TagScope::Column,
-                ])
-                .value_spec(TagValueSpec::Marker)
-                .build(),
-            &mut txn,
-        )
-        .await
-        .unwrap();
-        txn.commit().await.unwrap();
-
-        let table_target = TagTarget::Tabular {
-            warehouse_id,
-            tabular_id: TabularId::Table(table_id),
-        };
-        let column_target = TagTarget::Column {
-            warehouse_id,
-            tabular_id: TabularId::Table(table_id),
-            field_id: 1,
-        };
-        // Attach at warehouse, the table's namespace, the table, and a column.
-        for target in [
-            TagTarget::Warehouse(warehouse_id),
-            TagTarget::Namespace {
-                warehouse_id,
-                namespace_id,
-            },
-            table_target,
-            column_target,
-        ] {
-            let mut txn = pool.begin().await.unwrap();
-            apply_tag(
-                TagId::new_random(),
-                def,
-                target,
-                None,
-                None,
-                TagSource::Manual,
-                &mut txn,
-            )
-            .await
-            .unwrap();
-            txn.commit().await.unwrap();
-        }
-
-        // TABLE effective candidates: direct table (0), its namespace (1), warehouse
-        // (2). The column tag must NOT appear (field_id exclusion).
-        let mut cands = list_effective_tag_candidates(table_target, &pool)
-            .await
-            .unwrap();
-        cands.sort_by_key(|c| c.distance);
-        let shape: Vec<(i32, EffectiveTagSource)> =
-            cands.iter().map(|c| (c.distance, c.origin)).collect();
-        assert_eq!(
-            shape,
-            vec![
-                (0, EffectiveTagSource::Direct),
-                (
-                    1,
-                    EffectiveTagSource::Namespace {
-                        warehouse_id,
-                        namespace_id
-                    }
-                ),
-                (2, EffectiveTagSource::Warehouse { warehouse_id }),
-            ]
-        );
-        assert!(cands.iter().all(|c| c.name == "pii"));
-
-        // COLUMN effective candidates: direct-only (its own tag), distance 0.
-        let col = list_effective_tag_candidates(column_target, &pool)
-            .await
-            .unwrap();
-        assert_eq!(col.len(), 1);
-        assert_eq!(col[0].distance, 0);
-        assert_eq!(col[0].origin, EffectiveTagSource::Direct);
-
-        // WAREHOUSE effective candidates: direct-only, distance 0.
-        let wh = list_effective_tag_candidates(TagTarget::Warehouse(warehouse_id), &pool)
-            .await
-            .unwrap();
-        assert_eq!(wh.len(), 1);
-        assert_eq!(wh[0].origin, EffectiveTagSource::Direct);
-
-        // NAMESPACE effective candidates: direct (0) + warehouse (1).
-        let mut ns = list_effective_tag_candidates(
-            TagTarget::Namespace {
-                warehouse_id,
-                namespace_id,
-            },
-            &pool,
-        )
-        .await
-        .unwrap();
-        ns.sort_by_key(|c| c.distance);
-        let ns_shape: Vec<(i32, EffectiveTagSource)> =
-            ns.iter().map(|c| (c.distance, c.origin)).collect();
-        assert_eq!(
-            ns_shape,
-            vec![
-                (0, EffectiveTagSource::Direct),
-                (1, EffectiveTagSource::Warehouse { warehouse_id }),
-            ]
         );
     }
 
