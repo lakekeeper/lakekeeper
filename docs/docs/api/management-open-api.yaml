@@ -9812,7 +9812,7 @@ components:
         allowed-actions:
           type: array
           items:
-            $ref: '#/components/schemas/LakekeeperTagAction'
+            $ref: '#/components/schemas/LakekeeperTagActionKind'
     GetLakekeeperUserActionsResponse:
       type: object
       required:
@@ -12545,26 +12545,26 @@ components:
           type: string
           enum:
             - write_data
-    LakekeeperTagAction:
+    LakekeeperTagActionKind:
       oneOf:
-        - $ref: '#/components/schemas/LakekeeperTagActionRead'
-        - $ref: '#/components/schemas/LakekeeperTagActionUpdate'
-        - $ref: '#/components/schemas/LakekeeperTagActionDelete'
-        - $ref: '#/components/schemas/LakekeeperTagActionApply'
-        - $ref: '#/components/schemas/LakekeeperTagActionRemove'
-        - $ref: '#/components/schemas/LakekeeperTagActionReadAttachments'
-        - $ref: '#/components/schemas/LakekeeperTagActionReadGrants'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindRead'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindUpdate'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindDelete'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindApply'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindRemove'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindReadAttachments'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindReadGrants'
       discriminator:
         propertyName: action
         mapping:
-          apply: '#/components/schemas/LakekeeperTagActionApply'
-          delete: '#/components/schemas/LakekeeperTagActionDelete'
-          read: '#/components/schemas/LakekeeperTagActionRead'
-          read_attachments: '#/components/schemas/LakekeeperTagActionReadAttachments'
-          read_grants: '#/components/schemas/LakekeeperTagActionReadGrants'
-          remove: '#/components/schemas/LakekeeperTagActionRemove'
-          update: '#/components/schemas/LakekeeperTagActionUpdate'
-    LakekeeperTagActionApply:
+          apply: '#/components/schemas/LakekeeperTagActionKindApply'
+          delete: '#/components/schemas/LakekeeperTagActionKindDelete'
+          read: '#/components/schemas/LakekeeperTagActionKindRead'
+          read_attachments: '#/components/schemas/LakekeeperTagActionKindReadAttachments'
+          read_grants: '#/components/schemas/LakekeeperTagActionKindReadGrants'
+          remove: '#/components/schemas/LakekeeperTagActionKindRemove'
+          update: '#/components/schemas/LakekeeperTagActionKindUpdate'
+    LakekeeperTagActionKindApply:
       type: object
       required:
         - action
@@ -12573,7 +12573,7 @@ components:
           type: string
           enum:
             - apply
-    LakekeeperTagActionDelete:
+    LakekeeperTagActionKindDelete:
       type: object
       required:
         - action
@@ -12582,7 +12582,7 @@ components:
           type: string
           enum:
             - delete
-    LakekeeperTagActionRead:
+    LakekeeperTagActionKindRead:
       type: object
       required:
         - action
@@ -12591,7 +12591,7 @@ components:
           type: string
           enum:
             - read
-    LakekeeperTagActionReadAttachments:
+    LakekeeperTagActionKindReadAttachments:
       type: object
       required:
         - action
@@ -12600,7 +12600,7 @@ components:
           type: string
           enum:
             - read_attachments
-    LakekeeperTagActionReadGrants:
+    LakekeeperTagActionKindReadGrants:
       type: object
       required:
         - action
@@ -12609,7 +12609,7 @@ components:
           type: string
           enum:
             - read_grants
-    LakekeeperTagActionRemove:
+    LakekeeperTagActionKindRemove:
       type: object
       required:
         - action
@@ -12618,7 +12618,7 @@ components:
           type: string
           enum:
             - remove
-    LakekeeperTagActionUpdate:
+    LakekeeperTagActionKindUpdate:
       type: object
       required:
         - action

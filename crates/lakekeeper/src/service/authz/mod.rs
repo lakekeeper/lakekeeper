@@ -11,8 +11,8 @@ use strum_macros::EnumString;
 
 use super::{
     CatalogStore, GenericTableId, NamespaceId, ProjectId, RoleId, RoleProviderId, RoleSourceId,
-    SecretStore, State, TableId, TabularId, TagDefinition, TagDefinitionId, ViewId, WarehouseId,
-    health::HealthExt,
+    SecretStore, State, TableId, TabularId, Tag, TagDefinition, TagDefinitionId, TagTarget, ViewId,
+    WarehouseId, health::HealthExt,
 };
 use crate::{
     api::{
@@ -2298,21 +2298,29 @@ impl EventAction for CatalogGenericTableAction {
     }
 }
 
+/// The application of a tag to a target that an `apply` action asks about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagApplication {
+    /// Where the tag is applied. A column is named by its field id.
+    pub target: TagTarget,
+    /// The target's tag of this definition before the change. `None`: the tag is not set.
+    pub current_tag: Option<Tag>,
+    /// The new value. `None` sets a marker, a tag without a value.
+    pub new_value: Option<String>,
+}
+
+/// The removal of a tag from a target that a `remove` action asks about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRemoval {
+    /// Where the tag is removed from. A column is named by its field id.
+    pub target: TagTarget,
+    /// The target's tag of this definition before the change. `None`: the tag is not set.
+    pub current_tag: Option<Tag>,
+}
+
 #[audit_part(field = "action_name")]
-#[derive(
-    Debug,
-    Clone,
-    Eq,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    strum_macros::EnumCount,
-    strum_macros::VariantNames,
-)]
-#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "open-api", schema(as=LakekeeperTagAction))]
+#[derive(Debug, Clone, Eq, PartialEq, strum_macros::EnumCount, strum_macros::VariantNames)]
 #[strum(serialize_all = "snake_case")]
-#[serde(rename_all = "snake_case", tag = "action")]
 pub enum CatalogTagAction {
     /// Read the tag definition (name, description, value kind, allowed values).
     Read,
@@ -2321,9 +2329,21 @@ pub enum CatalogTagAction {
     /// Delete the tag definition.
     Delete,
     /// Attach this tag to a target. Also requires `manage_tags` on the target.
-    Apply,
+    Apply {
+        /// The application asked about. `None`: no specific application, as in the
+        /// allowed-actions listing.
+        // Never an event's action: a tag change is recorded as `manage_tags`.
+        #[audit(expands_to = "")]
+        change: Option<TagApplication>,
+    },
     /// Detach this tag from a target. Also requires `manage_tags` on the target.
-    Remove,
+    Remove {
+        /// The removal asked about. `None`: no specific removal, as in the allowed-actions
+        /// listing.
+        // Never an event's action: a tag change is recorded as `manage_tags`.
+        #[audit(expands_to = "")]
+        change: Option<TagRemoval>,
+    },
     /// List the targets this tag is attached to (reverse lookup). Broader disclosure
     /// than `read`, so restricted to tag owners / project security admins. Distinct
     /// from `can_read_assignments`, which reads who holds apply/ownership (grants).
@@ -2336,8 +2356,8 @@ static TAG_ACTION_VARIANTS: LazyLock<[CatalogTagAction; 7]> = LazyLock::new(|| {
         CatalogTagAction::Read,
         CatalogTagAction::Update,
         CatalogTagAction::Delete,
-        CatalogTagAction::Apply,
-        CatalogTagAction::Remove,
+        CatalogTagAction::Apply { change: None },
+        CatalogTagAction::Remove { change: None },
         CatalogTagAction::ReadAttachments,
         CatalogTagAction::ReadGrants,
     ]
@@ -2366,8 +2386,8 @@ impl EventAction for CatalogTagAction {
 // kinds of action* a principal may perform. These stateless companions are what
 // those responses serialize — `{"action":"drop"}` and nothing more.
 //
-// Only resources whose actions carry context need a companion; `CatalogUserAction`
-// and `CatalogTagAction` are fieldless and are used directly.
+// Only resources whose actions carry context need a companion; `CatalogUserAction` is
+// fieldless and is used directly.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -2714,6 +2734,33 @@ impl From<&CatalogGenericTableAction> for CatalogGenericTableActionKind {
             CatalogGenericTableAction::SetProtection => Self::SetProtection,
             CatalogGenericTableAction::ManageTags { .. } => Self::ManageTags,
             CatalogGenericTableAction::ReadGrants => Self::ReadGrants,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "open-api", schema(as=LakekeeperTagActionKind))]
+#[serde(rename_all = "snake_case", tag = "action")]
+pub enum CatalogTagActionKind {
+    Read,
+    Update,
+    Delete,
+    Apply,
+    Remove,
+    ReadAttachments,
+    ReadGrants,
+}
+impl From<&CatalogTagAction> for CatalogTagActionKind {
+    fn from(action: &CatalogTagAction) -> Self {
+        match action {
+            CatalogTagAction::Read => Self::Read,
+            CatalogTagAction::Update => Self::Update,
+            CatalogTagAction::Delete => Self::Delete,
+            CatalogTagAction::Apply { .. } => Self::Apply,
+            CatalogTagAction::Remove { .. } => Self::Remove,
+            CatalogTagAction::ReadAttachments => Self::ReadAttachments,
+            CatalogTagAction::ReadGrants => Self::ReadGrants,
         }
     }
 }

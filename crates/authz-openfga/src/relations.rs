@@ -362,7 +362,9 @@ impl ReducedRelation for CatalogTagAction {
             CatalogTagAction::Delete => TagRelation::CanDelete,
             // Attach and detach carry the same tag-side gate: stripping a governance
             // tag must not be possible with target rights alone.
-            CatalogTagAction::Apply | CatalogTagAction::Remove => TagRelation::CanApply,
+            CatalogTagAction::Apply { .. } | CatalogTagAction::Remove { .. } => {
+                TagRelation::CanApply
+            }
             CatalogTagAction::ReadAttachments => TagRelation::CanReadAttachments,
             // Same permission as `APITagAction::ReadAssignments`; see the
             // grant/assignment naming note at the top of this file.

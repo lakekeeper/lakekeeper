@@ -29,8 +29,9 @@ use crate::{
             AuthZViewOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogTableAction, CatalogTagAction, CatalogViewAction, CatalogWarehouseAction,
-            GrantResource, GrantSpec, IsAllowedActionError, RequireTagActionError, TagChange,
-            TagValueChange, emit_bootstrap_grants_async, write_bootstrap_grants,
+            GrantResource, GrantSpec, IsAllowedActionError, RequireTagActionError, TagApplication,
+            TagChange, TagRemoval, TagValueChange, emit_bootstrap_grants_async,
+            write_bootstrap_grants,
         },
         events::{
             APIEventContext,
@@ -2219,27 +2220,18 @@ async fn resolve_column_field_id<C: CatalogStore>(
 
 // -------------------- Tag-side flows --------------------
 
-/// Resolve `tag_name` to its definition and authorize `action` on it.
-async fn require_tag_definition_by_name<A: Authorizer, C: CatalogStore>(
-    authorizer: &A,
-    request_metadata: &RequestMetadata,
+/// Load the definition `tag_name` names in the project.
+async fn load_tag_definition_by_name<C: CatalogStore>(
     project_id: &ProjectId,
     tag_name: &str,
-    action: CatalogTagAction,
     catalog_state: C::State,
 ) -> Result<crate::service::TagDefinition, AuthZError> {
-    let definition = C::get_tag_definition_by_name(project_id, tag_name, catalog_state)
-        .await
-        .map_err(RequireTagActionError::from)?
-        .ok_or_else(|| TagNameNotFound::new(tag_name))?;
-    Ok(authorizer
-        .require_tag_action(
-            request_metadata,
-            definition.tag_definition_id,
-            Ok(Some(definition)),
-            action,
-        )
-        .await?)
+    Ok(
+        C::get_tag_definition_by_name(project_id, tag_name, catalog_state)
+            .await
+            .map_err(RequireTagActionError::from)?
+            .ok_or_else(|| TagNameNotFound::new(tag_name))?,
+    )
 }
 
 /// A tag change whose target and definition both passed authorization. Carries
@@ -2254,9 +2246,9 @@ struct AuthorizedTagChange {
     current_tag: Option<crate::service::Tag>,
 }
 
-/// Authorize applying `tag_name` to an already-authorized `target`: resolve the
-/// definition, check `Apply` on it, and validate the target scope and value
-/// against it. Writes nothing.
+/// Authorize applying `tag_name` to an already-authorized `target`: load the definition,
+/// check `Apply` on it with the target, its current tag and the new value, and validate the
+/// target scope and the value against it. Writes nothing.
 async fn check_set_tag_on_target<A: Authorizer, C: CatalogStore>(
     authorizer: &A,
     catalog_state: C::State,
@@ -2266,15 +2258,24 @@ async fn check_set_tag_on_target<A: Authorizer, C: CatalogStore>(
     value: Option<&str>,
     target: AuthorizedTagTarget,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let definition = require_tag_definition_by_name::<A, C>(
-        authorizer,
-        request_metadata,
-        project_id,
-        tag_name,
-        CatalogTagAction::Apply,
-        catalog_state.clone(),
-    )
-    .await?;
+    let definition =
+        load_tag_definition_by_name::<C>(project_id, tag_name, catalog_state.clone()).await?;
+    let current_tag = target.current_tag(definition.tag_definition_id)?;
+    let action = CatalogTagAction::Apply {
+        change: Some(TagApplication {
+            target: target.target,
+            current_tag: current_tag.clone(),
+            new_value: value.map(str::to_string),
+        }),
+    };
+    let definition = authorizer
+        .require_tag_action(
+            request_metadata,
+            definition.tag_definition_id,
+            Ok(Some(definition)),
+            action,
+        )
+        .await?;
     validate_tag_scope(&definition.scope, target.target.scope()).map_err(ApplyTagError::from)?;
     let allowed_values = if definition.value_kind == TagValueKind::Enumerated {
         C::get_tag_allowed_values(definition.tag_definition_id, catalog_state)
@@ -2285,7 +2286,6 @@ async fn check_set_tag_on_target<A: Authorizer, C: CatalogStore>(
     };
     validate_tag_value(definition.value_kind, &allowed_values, value)
         .map_err(ApplyTagError::from)?;
-    let current_tag = target.current_tag(definition.tag_definition_id)?;
     Ok(AuthorizedTagChange {
         target: target.target,
         definition,
@@ -2332,8 +2332,8 @@ async fn apply_set_tag_on_target<C: CatalogStore>(
     })
 }
 
-/// Authorize removing `tag_name` from an already-authorized `target`: resolve
-/// the definition and check `Remove` on it. Writes nothing.
+/// Authorize removing `tag_name` from an already-authorized `target`: load the definition
+/// and check `Remove` on it with the target and its current tag. Writes nothing.
 async fn check_delete_tag_from_target<A: Authorizer, C: CatalogStore>(
     authorizer: &A,
     catalog_state: C::State,
@@ -2342,16 +2342,22 @@ async fn check_delete_tag_from_target<A: Authorizer, C: CatalogStore>(
     tag_name: &str,
     target: AuthorizedTagTarget,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let definition = require_tag_definition_by_name::<A, C>(
-        authorizer,
-        request_metadata,
-        project_id,
-        tag_name,
-        CatalogTagAction::Remove,
-        catalog_state,
-    )
-    .await?;
+    let definition = load_tag_definition_by_name::<C>(project_id, tag_name, catalog_state).await?;
     let current_tag = target.current_tag(definition.tag_definition_id)?;
+    let action = CatalogTagAction::Remove {
+        change: Some(TagRemoval {
+            target: target.target,
+            current_tag: current_tag.clone(),
+        }),
+    };
+    let definition = authorizer
+        .require_tag_action(
+            request_metadata,
+            definition.tag_definition_id,
+            Ok(Some(definition)),
+            action,
+        )
+        .await?;
     Ok(AuthorizedTagChange {
         target: target.target,
         definition,

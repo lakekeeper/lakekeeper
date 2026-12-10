@@ -20,10 +20,10 @@ use crate::{
             CatalogNamespaceAction, CatalogNamespaceActionKind, CatalogProjectAction,
             CatalogProjectActionKind, CatalogRoleAction, CatalogRoleActionKind,
             CatalogServerAction, CatalogServerActionKind, CatalogTableAction,
-            CatalogTableActionKind, CatalogTagAction, CatalogUserAction, CatalogViewAction,
-            CatalogViewActionKind, CatalogWarehouseAction, CatalogWarehouseActionKind,
-            RequireProjectActionError, RequireRoleActionError, RequireTagActionError, RoleAssignee,
-            UserOrRole, UserOrRoleId, allowed_actions,
+            CatalogTableActionKind, CatalogTagAction, CatalogTagActionKind, CatalogUserAction,
+            CatalogViewAction, CatalogViewActionKind, CatalogWarehouseAction,
+            CatalogWarehouseActionKind, RequireProjectActionError, RequireRoleActionError,
+            RequireTagActionError, RoleAssignee, UserOrRole, UserOrRoleId, allowed_actions,
         },
         events::{
             APIEventContext,
@@ -116,8 +116,8 @@ pub(super) fn set_for_user<P: UserProvidedEntity, R: ResolutionState, A: APIEven
 }
 
 // Generate response structs for all action types. Permission-introspection
-// responses carry the fieldless `*Kind` form (no per-operation context); User and
-// tag actions are fieldless and used directly.
+// responses carry the fieldless `*Kind` form (no per-operation context); user actions
+// are fieldless and used directly.
 action_response!(GetLakekeeperRoleActionsResponse, CatalogRoleActionKind);
 action_response!(GetLakekeeperServerActionsResponse, CatalogServerActionKind);
 action_response!(
@@ -139,7 +139,7 @@ action_response!(
     CatalogGenericTableActionKind
 );
 action_response!(GetLakekeeperUserActionsResponse, CatalogUserAction);
-action_response!(GetLakekeeperTagActionsResponse, CatalogTagAction);
+action_response!(GetLakekeeperTagActionsResponse, CatalogTagActionKind);
 
 /// Which actions the caller (or `principalUser`/`principalRole`) may take on a tag
 /// definition.
@@ -151,7 +151,7 @@ pub(super) async fn get_allowed_tag_actions<A: Authorizer, C: CatalogStore, S: S
     request_metadata: RequestMetadata,
     query: GetAccessQuery,
     tag_definition_id: TagDefinitionId,
-) -> Result<Vec<CatalogTagAction>> {
+) -> Result<Vec<CatalogTagActionKind>> {
     let for_user_api = query.try_parse()?.principal;
     let project_id = request_metadata.require_project_id(None)?;
 
@@ -174,7 +174,7 @@ pub(super) async fn get_allowed_tag_actions<A: Authorizer, C: CatalogStore, S: S
     .await;
     let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
-    Ok(allowed_actions)
+    Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
 async fn authorize_get_tag_actions<C: CatalogStore>(
