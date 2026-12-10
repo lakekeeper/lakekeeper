@@ -2409,7 +2409,11 @@ async fn test_read_during_overwrite_impl(
         reads += 1;
         completed_reads.store(reads, Ordering::SeqCst);
     }
-    writer.await??;
+    if let Err(e) = writer.await? {
+        // Leave no test object behind when an overwrite fails.
+        let _ = storage.delete(&path).await;
+        return Err(e);
+    }
     // S3 PUTs are atomic and in-memory writes are instant, so a run can end
     // without a race. The count is logged and not asserted.
     println!("{reads} reads during {OVERWRITES} overwrites, {raced_reads} of them raced a write");

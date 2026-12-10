@@ -1315,7 +1315,9 @@ mod tests {
 
         /// Chunks are pinned to a generation. Once an overwrite replaces it, a
         /// chunk fails with `NotFound`, which the read reports as
-        /// `ConditionNotMatch` rather than as a missing object.
+        /// `ConditionNotMatch`, not as a missing object. A bucket with
+        /// object versioning keeps the replaced generation, and a chunk pinned
+        /// to it reads its bytes.
         #[tokio::test]
         async fn a_chunk_pinned_to_an_overwritten_generation_fails() {
             let storage = storage().await;
@@ -1339,39 +1341,47 @@ mod tests {
                 .await
                 .unwrap();
 
-            let error = parallel_chunked_read_with_fixed_generation(
+            let pinned_chunk = parallel_chunked_read_with_fixed_generation(
                 &storage.storage,
                 &location,
-                0,
-                4,
+                8,
+                3,
                 first,
             )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                read_error_kind(&error),
-                Some(ErrorKind::NotFound),
-                "{error:?}"
-            );
-            let error = storage.overwrite_error(&location, first, error).await;
-            assert_eq!(
-                read_error_kind(&error),
-                Some(ErrorKind::ConditionNotMatch),
-                "{error:?}"
-            );
+            .await;
+            if storage
+                .read_version(&path, &first.to_string())
+                .await
+                .is_ok()
+            {
+                assert_eq!(&pinned_chunk.unwrap()[..], b"one");
+            } else {
+                let error = pinned_chunk.unwrap_err();
+                assert_eq!(
+                    read_error_kind(&error),
+                    Some(ErrorKind::NotFound),
+                    "{error:?}"
+                );
+                let error = storage.overwrite_error(&location, first, error).await;
+                assert_eq!(
+                    read_error_kind(&error),
+                    Some(ErrorKind::ConditionNotMatch),
+                    "{error:?}"
+                );
+            }
 
             // The same chunk pinned to the current generation reads the new bytes.
             let current = generation_of(storage.read(&path).await.unwrap());
             let chunk = parallel_chunked_read_with_fixed_generation(
                 &storage.storage,
                 &location,
-                0,
-                4,
+                8,
+                3,
                 current,
             )
             .await
             .unwrap();
-            assert_eq!(&chunk[..], b"vers");
+            assert_eq!(&chunk[..], b"two");
 
             storage.delete(&path).await.unwrap();
         }

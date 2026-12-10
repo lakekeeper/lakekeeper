@@ -295,17 +295,12 @@ impl LakekeeperStorage for S3Storage {
 
         // The bytes after the window are pinned to the window's `ETag`. Without
         // one, an object larger than the window is read from a `HEAD`.
-        if window.total_size > MAX_BYTES_PER_REQUEST as u64 && window.e_tag.is_none() {
+        if window.total_size > window.size as u64 && window.e_tag.is_none() {
             return read_object(&self.client, &s3_location, None).await;
         }
         let bytes = crate::read_from_window(
-            collect_body(
-                window.body,
-                None,
-                window.total_size.min(MAX_BYTES_PER_REQUEST as u64),
-                &s3_location,
-            ),
-            MAX_BYTES_PER_REQUEST,
+            collect_body(window.body, None, window.size as u64, &s3_location),
+            window.size,
             window.total_size,
             DEFAULT_BYTES_PER_REQUEST,
             READ_PARALLELISM,
@@ -313,7 +308,7 @@ impl LakekeeperStorage for S3Storage {
             chunk_fetcher(
                 &self.client,
                 &s3_location,
-                MAX_BYTES_PER_REQUEST as u64,
+                window.size as u64,
                 ChunkPin {
                     version: None,
                     e_tag: window.e_tag,
@@ -1069,6 +1064,8 @@ async fn read_body(
 /// it. The body is still streaming.
 struct FirstWindow {
     body: aws_sdk_s3::primitives::ByteStream,
+    /// Bytes of the object the body holds, from its start.
+    size: usize,
     total_size: u64,
     last_modified: Option<DateTime<Utc>>,
     e_tag: Option<String>,
@@ -1078,10 +1075,14 @@ struct FirstWindow {
 /// Request `[0, window)` of an object in one GET and return once its headers
 /// arrive.
 ///
+/// A response without `Content-Range` is the whole object: the server ignored
+/// the range, and its `Content-Length` is the object size.
+///
 /// Returns `None` when the response does not give the object size: the range
-/// is unsatisfiable (`416`, an empty object), or `Content-Range` is missing or
-/// has an unknown (`*`) total. The caller sizes the object with a `HEAD` then,
-/// so a server that ignores the range cannot truncate the read.
+/// is unsatisfiable (`416`, an empty object), `Content-Range` has an unknown
+/// (`*`) total or does not cover exactly the bytes requested, or a whole object
+/// comes without a `Content-Length`. The caller sizes the object with a `HEAD`
+/// then, so a server that answers in an unexpected way cannot truncate the read.
 async fn fetch_first_window(
     client: &aws_sdk_s3::Client,
     location: &S3Location,
@@ -1106,7 +1107,18 @@ async fn fetch_first_window(
         }
     };
 
-    let Some(total_size) = response.content_range().and_then(content_range_total) else {
+    let window_len = window as u64;
+    let sizes = match response.content_range() {
+        Some(range) => {
+            content_range_total(range, window_len).map(|total| (total.min(window_len), total))
+        }
+        None => response
+            .content_length()
+            .and_then(|len| u64::try_from(len).ok())
+            .map(|len| (len, len)),
+    };
+    let Some((Ok(size), total_size)) = sizes.map(|(size, total)| (usize::try_from(size), total))
+    else {
         return Ok(None);
     };
     let last_modified = response.last_modified().and_then(parse_timestamp);
@@ -1115,6 +1127,7 @@ async fn fetch_first_window(
 
     Ok(Some(FirstWindow {
         body: response.body,
+        size,
         total_size,
         last_modified,
         e_tag,
@@ -1122,11 +1135,17 @@ async fn fetch_first_window(
     }))
 }
 
-/// The complete length from a `Content-Range: bytes <start>-<end>/<length>`
-/// header, or `None` if it is unknown (`*`) or the header is malformed.
-fn content_range_total(header: &str) -> Option<u64> {
-    let (_, total) = header.trim().strip_prefix("bytes ")?.split_once('/')?;
-    total.trim().parse().ok()
+/// The complete length from the `Content-Range: bytes <start>-<end>/<length>`
+/// header of a response to a request for the first `window` bytes, or `None` if
+/// the length is unknown (`*`), the header is malformed, or its span is not
+/// exactly the first `min(window, length)` bytes.
+fn content_range_total(header: &str, window: u64) -> Option<u64> {
+    let (span, total) = header.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let total: u64 = total.trim().parse().ok()?;
+    let (start, end) = span.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    (start == 0 && total > 0 && end == window.min(total) - 1).then_some(total)
 }
 
 async fn head(
@@ -2813,23 +2832,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_without_content_range_is_sized_with_a_head() {
-        let (storage, requests) = storage_serving(vec![
-            object_response("200 OK", "", "hello"),
-            head_response(5),
-            object_response(
-                "206 Partial Content",
-                "Content-Range: bytes 0-4/5\r\n",
-                "hello",
-            ),
-        ])
-        .await;
+    async fn a_read_answered_with_the_whole_object_takes_one_get() {
+        // A server that ignores the range answers with the whole object.
+        let (storage, requests) =
+            storage_serving(vec![object_response("200 OK", "", "hello")]).await;
 
         let read = storage.read(PATH).await.unwrap();
 
         assert_eq!(read.bytes, Bytes::from_static(b"hello"));
         assert_eq!(read.info.size(), Some(5));
-        assert_eq!(*requests.lock().unwrap(), ["GET", "HEAD", "GET"]);
+        assert_eq!(read.info.e_tag(), Some("\"v1\""));
+        assert_eq!(*requests.lock().unwrap(), ["GET"]);
+    }
+
+    #[tokio::test]
+    async fn a_read_with_a_malformed_span_is_sized_with_a_head() {
+        // The span does not cover the bytes requested, so its total is not trusted.
+        for content_range in ["bytes invalid/5", "bytes 0-3/5", "bytes 1-4/5"] {
+            let (storage, requests) = storage_serving(vec![
+                object_response(
+                    "206 Partial Content",
+                    &format!("Content-Range: {content_range}\r\n"),
+                    "hell",
+                ),
+                head_response(5),
+                object_response(
+                    "206 Partial Content",
+                    "Content-Range: bytes 0-4/5\r\n",
+                    "hello",
+                ),
+            ])
+            .await;
+
+            let read = storage.read(PATH).await.unwrap();
+
+            assert_eq!(read.bytes, Bytes::from_static(b"hello"), "{content_range}");
+            assert_eq!(read.info.size(), Some(5), "{content_range}");
+            assert_eq!(
+                *requests.lock().unwrap(),
+                ["GET", "HEAD", "GET"],
+                "{content_range}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2879,7 +2923,11 @@ mod tests {
     #[tokio::test]
     async fn a_head_without_a_length_falls_back_to_a_full_get() {
         let (storage, requests) = storage_serving(vec![
-            object_response("200 OK", "", "hello"),
+            object_response(
+                "206 Partial Content",
+                "Content-Range: bytes 0-4/*\r\n",
+                "hello",
+            ),
             format!(
                 "HTTP/1.1 200 OK
 ETag: \"v1\"
@@ -2915,13 +2963,33 @@ Connection: close
         assert_eq!(*requests.lock().unwrap(), ["GET"]);
     }
 
+    #[tokio::test]
+    async fn a_missing_object_without_an_error_body_is_not_found() {
+        let (storage, requests) = storage_serving(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        ])
+        .await;
+
+        let Err(ReadError::IOError(error)) = storage.read(PATH).await else {
+            panic!("expected the read to fail");
+        };
+
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+        assert_eq!(*requests.lock().unwrap(), ["GET"]);
+    }
+
     #[test]
     fn content_range_total_reads_the_complete_length() {
-        assert_eq!(content_range_total("bytes 0-4/5"), Some(5));
-        assert_eq!(content_range_total("bytes */0"), Some(0));
-        assert_eq!(content_range_total("bytes 0-4/*"), None);
-        assert_eq!(content_range_total("bytes 0-4"), None);
-        assert_eq!(content_range_total(""), None);
+        assert_eq!(content_range_total("bytes 0-4/5", 10), Some(5));
+        assert_eq!(content_range_total("bytes 0-9/25", 10), Some(25));
+        assert_eq!(content_range_total("bytes */0", 10), None);
+        assert_eq!(content_range_total("bytes 0-4/*", 10), None);
+        assert_eq!(content_range_total("bytes 0-4", 10), None);
+        assert_eq!(content_range_total("bytes invalid/5", 10), None);
+        assert_eq!(content_range_total("bytes 0-3/5", 10), None);
+        assert_eq!(content_range_total("bytes 1-4/5", 10), None);
+        assert_eq!(content_range_total("bytes 0-9/5", 10), None);
+        assert_eq!(content_range_total("", 10), None);
     }
 
     #[tokio::test]
@@ -3154,7 +3222,7 @@ Connection: close
             i64::MAX
         ))
         .await;
-        // `read` plans a parallel download of the length the `HEAD` declares.
+        // `read` takes the declared length of the whole object as its size.
         let errors = [
             storage.read_single("s3://bucket/key").await.unwrap_err(),
             storage.read("s3://bucket/key").await.unwrap_err(),
@@ -3299,7 +3367,7 @@ Connection: close
         }
 
         /// The chunks after the first window are pinned to the window's `ETag`,
-        /// so a chunk of an object overwritten since then must fail rather than
+        /// so a chunk of an object overwritten since then must fail and not
         /// return the new bytes.
         #[tokio::test]
         async fn a_chunk_pinned_to_an_overwritten_etag_fails() {
@@ -3330,7 +3398,7 @@ Connection: close
                 )
             };
 
-            let error = pinned_to(first_e_tag)(0, 3, 0).await.unwrap_err();
+            let error = pinned_to(first_e_tag)(8, 10, 0).await.unwrap_err();
             assert_eq!(
                 read_error_kind(&error),
                 Some(ErrorKind::ConditionNotMatch),
@@ -3346,8 +3414,8 @@ Connection: close
                 .e_tag()
                 .unwrap()
                 .to_string();
-            let (index, chunk) = pinned_to(current_e_tag)(0, 3, 0).await.unwrap();
-            assert_eq!((index, &chunk[..]), (0, &b"vers"[..]));
+            let (index, chunk) = pinned_to(current_e_tag)(8, 10, 0).await.unwrap();
+            assert_eq!((index, &chunk[..]), (0, &b"two"[..]));
 
             storage.delete(&path).await.unwrap();
         }

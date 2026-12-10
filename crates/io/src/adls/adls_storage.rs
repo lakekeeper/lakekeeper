@@ -1933,7 +1933,7 @@ mod tests {
         }
 
         /// The chunks after the first window are pinned to the window's `ETag`,
-        /// so a chunk of a file overwritten since then must fail rather than
+        /// so a chunk of a file overwritten since then must fail and not
         /// return the new bytes.
         #[tokio::test]
         async fn a_chunk_pinned_to_an_overwritten_etag_fails() {
@@ -1958,7 +1958,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let error = chunk_fetcher(&client, &location, 0, first_e_tag)(0, 3, 0)
+            let error = chunk_fetcher(&client, &location, 0, first_e_tag)(8, 10, 0)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -1976,10 +1976,10 @@ mod tests {
                 .e_tag()
                 .unwrap()
                 .to_string();
-            let (index, chunk) = chunk_fetcher(&client, &location, 0, current_e_tag)(0, 3, 0)
+            let (index, chunk) = chunk_fetcher(&client, &location, 0, current_e_tag)(8, 10, 0)
                 .await
                 .unwrap();
-            assert_eq!((index, &chunk[..]), (0, &b"vers"[..]));
+            assert_eq!((index, &chunk[..]), (0, &b"two"[..]));
 
             storage.delete(&path).await.unwrap();
         }

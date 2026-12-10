@@ -492,8 +492,10 @@ pub(crate) fn unsupported(operation: &str, path: &str) -> IOError {
 /// [`FileInfo`] the backend surfaced while fetching them.
 ///
 /// A read already yields the object metadata (S3 and ADLS take it from the
-/// response of the GET that returns the bytes, GCS from the `head` the
-/// download is pinned to, and the in-memory backend holds it directly), so
+/// response of the GET that returns the first bytes, or from the `HEAD` they
+/// send when that response does not give the object size, as for an empty
+/// object; GCS takes it from the `head` the download is pinned to, and the
+/// in-memory backend holds it directly), so
 /// returning it here lets callers get the bytes and the metadata
 /// (`last_modified`, `size`, `e_tag`) in one call — a separate
 /// [`LakekeeperStorage::metadata`] request is not needed.
