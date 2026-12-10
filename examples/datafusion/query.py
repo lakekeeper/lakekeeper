@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pyarrow as pa
@@ -7,7 +8,7 @@ from datafusion import SessionContext
 from pyiceberg.catalog import load_catalog
 from pyiceberg_core.datafusion import IcebergDataFusionTable
 
-LAKEKEEPER_URL = "http://lakekeeper:8181"
+LAKEKEEPER_URL = os.environ.get("LAKEKEEPER_URL", "http://lakekeeper:8181").rstrip("/")
 
 
 def check_response(response: requests.Response, already_exists: tuple[int, str] | None = None) -> None:
