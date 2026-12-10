@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        INSERT INTO connection (project_id, name, profile, secret_id)\n        VALUES ($1, $2, $3, $4)\n        RETURNING connection_id, project_id, name,\n            profile AS \"profile: Json<connections::ConnectionProfile>\", secret_id, version\n        ",
+  "query": "\n        UPDATE connection\n        SET name = COALESCE($2, name),\n            profile = COALESCE($3, profile),\n            secret_id = COALESCE($4, secret_id)\n        WHERE connection_id = $1\n        RETURNING connection_id, project_id, name,\n            profile AS \"profile: Json<connections::ConnectionProfile>\", secret_id, version,\n            created_at, updated_at\n        ",
   "describe": {
     "columns": [
       {
@@ -68,11 +68,33 @@
             "name": "version"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "connection",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "connection",
+            "name": "updated_at"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
+        "Uuid",
         "Text",
         "Jsonb",
         "Uuid"
@@ -84,8 +106,10 @@
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true
     ]
   },
-  "hash": "20f05aab490a0d256f40ae9b62e64b659053a6ec25f7ae8a2f5602bb5c9cc027"
+  "hash": "90d1851e6affa10fa0aea5eafbe640c0774ac018462f6573e48656eac7bd57dd"
 }

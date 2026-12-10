@@ -64,6 +64,14 @@ pub struct ConnectOptions {
     pub root_certificate: Option<String>,
 }
 
+/// Identifies a database. The pair changes after `pg_upgrade` or a restore from a dump into a new
+/// database; a physical copy, such as a base backup, keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatabaseIdentity {
+    pub system_identifier: i64,
+    pub database_oid: u32,
+}
+
 /// The user objects of a database. System schemas and objects that belong to an extension are left
 /// out. A schema that an extension's install script created belongs to the extension and is left
 /// out with everything in it, including tables that users created there later.
@@ -168,6 +176,38 @@ pub enum ReadDatabaseError {
 /// database cannot be reached, a catalog query fails, or the database has more objects than
 /// Lakekeeper reads.
 pub async fn read_database(options: &ConnectOptions) -> Result<Database, ReadDatabaseError> {
+    let mut connection = connect(options).await?;
+    tokio::time::timeout(READ_TIMEOUT, async move {
+        let database = read_database_with(&mut connection).await;
+        close(connection).await;
+        database
+    })
+    .await
+    .map_err(|_| ReadDatabaseError::ReadTimeout)?
+}
+
+/// Connects to the database, reads its identity and disconnects. Checks that a login reaches the
+/// database.
+///
+/// # Errors
+/// Fails if an environment variable that sqlx would apply to every connected database is set, the
+/// database cannot be reached, or the query fails.
+pub async fn identify_database(
+    options: &ConnectOptions,
+) -> Result<DatabaseIdentity, ReadDatabaseError> {
+    let mut connection = connect(options).await?;
+    tokio::time::timeout(READ_TIMEOUT, async move {
+        let identity = identity(&mut connection)
+            .await
+            .map_err(ReadDatabaseError::Read);
+        close(connection).await;
+        identity
+    })
+    .await
+    .map_err(|_| ReadDatabaseError::ReadTimeout)?
+}
+
+async fn connect(options: &ConnectOptions) -> Result<PgConnection, ReadDatabaseError> {
     if let Some((variable, hint)) = LEAKING_ENVIRONMENT
         .into_iter()
         .find(|(variable, _)| std::env::var_os(variable).is_some())
@@ -188,23 +228,35 @@ pub async fn read_database(options: &ConnectOptions) -> Result<Database, ReadDat
         connect_options = connect_options.ssl_root_cert_from_pem(pem.as_bytes().to_vec());
     }
 
-    let mut connection = tokio::time::timeout(
+    tokio::time::timeout(
         CONNECT_TIMEOUT,
         PgConnection::connect_with(&connect_options),
     )
     .await
     .map_err(|_| ReadDatabaseError::ConnectTimeout)?
-    .map_err(connect_error)?;
+    .map_err(connect_error)
+}
 
-    tokio::time::timeout(READ_TIMEOUT, async move {
-        let database = read_database_with(&mut connection).await;
-        if let Err(e) = connection.close().await {
-            tracing::debug!("Could not close the connection after reading the database: {e}");
-        }
-        database
+async fn close(connection: PgConnection) {
+    if let Err(e) = connection.close().await {
+        tracing::debug!("Could not close the connection to the database: {e}");
+    }
+}
+
+async fn identity(connection: &mut PgConnection) -> Result<DatabaseIdentity, sqlx::Error> {
+    let (system_identifier, database_oid): (i64, Oid) = sqlx::query_as(
+        r"
+        SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system()),
+            (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())
+        ",
+    )
+    .persistent(false)
+    .fetch_one(connection)
+    .await?;
+    Ok(DatabaseIdentity {
+        system_identifier,
+        database_oid: database_oid.0,
     })
-    .await
-    .map_err(|_| ReadDatabaseError::ReadTimeout)?
 }
 
 /// Sorts a failed connect by its cause. The messages are Lakekeeper's own; the server's message
@@ -268,15 +320,10 @@ pub async fn read_database_with(
     .execute(&mut *transaction)
     .await?;
 
-    let (system_identifier, database_oid): (i64, Oid) = sqlx::query_as(
-        r"
-        SELECT (SELECT system_identifier FROM pg_control_system()),
-            (SELECT oid FROM pg_database WHERE datname = current_database())
-        ",
-    )
-    .persistent(false)
-    .fetch_one(&mut *transaction)
-    .await?;
+    let DatabaseIdentity {
+        system_identifier,
+        database_oid,
+    } = identity(&mut transaction).await?;
 
     // initdb gives its schemas oids below 16384, and of these only `public` holds user objects. The
     // oid filter removes the others, also those that a fork of Postgres creates at initdb under its
@@ -396,7 +443,7 @@ pub async fn read_database_with(
 
     Ok(Database {
         system_identifier,
-        database_oid: database_oid.0,
+        database_oid,
         wal,
         schemas: schemas
             .into_iter()

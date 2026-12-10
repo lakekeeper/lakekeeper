@@ -157,6 +157,47 @@
           "if": {
             "properties": {
               "action_name": {
+                "const": "create_connection"
+              }
+            },
+            "required": [
+              "action_name"
+            ]
+          },
+          "then": {
+            "properties": {
+              "connection_type": {
+                "$ref": "#/$defs/ConnectionType",
+                "description": "The type of the connection the client requested, such as `postgres`."
+              },
+              "database": {
+                "type": "string",
+                "description": "The database name the client requested for a connection."
+              },
+              "host": {
+                "type": "string",
+                "description": "The database host the client requested for a connection."
+              },
+              "name": {
+                "type": "string",
+                "description": "The name the client asked to create."
+              },
+              "port": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The database port the client requested for a connection."
+              },
+              "tls_mode": {
+                "$ref": "#/$defs/PostgresTlsMode",
+                "description": "How the client asked a connection to secure its link to the database."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action_name": {
                 "const": "create_generic_table"
               }
             },
@@ -563,6 +604,43 @@
               "root_level": {
                 "$ref": "#/$defs/RootLevelGrants",
                 "description": "`included` when the addressed resource's own grants are in range, `excluded` when only those beneath it are."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action_name": {
+                "const": "update_endpoint"
+              }
+            },
+            "required": [
+              "action_name"
+            ]
+          },
+          "then": {
+            "properties": {
+              "connection_type": {
+                "$ref": "#/$defs/ConnectionType",
+                "description": "The type of the connection the client requested, such as `postgres`."
+              },
+              "database": {
+                "type": "string",
+                "description": "The database name the client requested for a connection."
+              },
+              "host": {
+                "type": "string",
+                "description": "The database host the client requested for a connection."
+              },
+              "port": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The database port the client requested for a connection."
+              },
+              "tls_mode": {
+                "$ref": "#/$defs/PostgresTlsMode",
+                "description": "How the client asked a connection to secure its link to the database."
               }
             }
           }
@@ -983,6 +1061,27 @@
       "description": "An authorization record: was this caller permitted to do these actions on these entities?",
       "x-audit-kind": "shape"
     },
+    "CatalogConnectionAction": {
+      "type": "string",
+      "description": "Values of `action_name`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "get_metadata",
+        "include_in_list",
+        "rename",
+        "update_connection_login",
+        "update_endpoint",
+        "update_settings"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "action_name",
+      "x-audit-descriptions": {
+        "get_metadata": "See the connection: its name, type, endpoint and settings.",
+        "include_in_list": "See the connection in the list of its project's connections.",
+        "update_connection_login": "Replace the login Lakekeeper uses for the database.",
+        "update_endpoint": "Change where the connection reaches its database. The request carries a login too.",
+        "update_settings": "Change how Lakekeeper syncs the connection."
+      }
+    },
     "CatalogGenericTableAction": {
       "type": "string",
       "description": "Values of `action_name`. A later release may add a value without a format change.",
@@ -1052,6 +1151,7 @@
       "description": "Values of `action_name`. A later release may add a value without a format change.",
       "x-audit-values": [
         "control_project_tasks",
+        "create_connection",
         "create_role",
         "create_tag",
         "create_warehouse",
@@ -1061,6 +1161,7 @@
         "get_project_tasks",
         "get_task_queue_config",
         "include_in_list",
+        "list_connections",
         "list_roles",
         "list_tags",
         "list_warehouses",
@@ -1073,7 +1174,9 @@
       "x-audit-kind": "enum",
       "x-audit-field": "action_name",
       "x-audit-descriptions": {
+        "create_connection": "Create a connection to an external database in this project.",
         "create_tag": "Create a new governance tag definition in this project.",
+        "list_connections": "List the connections in this project.",
         "list_tags": "List tag definitions in this project.",
         "read_grants": "Can list the grants held on this project.",
         "read_subtree_grants": "Can list every grant one principal holds anywhere in this project: on the project,\nits warehouses, namespaces, tables, views, generic tables and tag definitions.\nCovers more than `read_grants`, which covers the project's own grants. Not listed in\nproject actions where the authorizer keeps its own grants (OpenFGA), because the\nlisting is not available there.\n\n`scope` states what the listing covers, on the same terms as the warehouse's\n`read_subtree_grants`. Every enforced check carries it; an absent scope is the\nbase-capability question permission introspection asks."
@@ -1264,6 +1367,18 @@
         "revoke_subtree_grants": "Can revoke any grant in the warehouse, asked once at the warehouse for the whole\nbatch. An authorizer must answer it as authority over everything beneath — or\nrefuse the subtree routes.\n\n`scope` states what the revoke covers, on the same terms as `read_subtree_grants`.",
         "update_storage": "Change or validate the warehouse's storage profile, or validate the storage the warehouse\ncurrently runs with. Changing or validating a profile also requires\n`update_storage_credential`, because a profile change replaces or clears the credential.",
         "update_storage_credential": "Replace or clear the warehouse's storage credential, or validate a replacement, leaving\nthe storage profile as it is."
+      }
+    },
+    "ConnectionType": {
+      "type": "string",
+      "description": "Values of `connection_type`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "postgres"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "connection_type",
+      "x-audit-descriptions": {
+        "postgres": "A Postgres database."
       }
     },
     "Decision": {
@@ -1473,6 +1588,10 @@
         "tag_definition_id": {
           "type": "string",
           "description": "The tag definition's id."
+        },
+        "connection_id": {
+          "type": "string",
+          "description": "The connection's id."
         }
       },
       "required": [
@@ -1488,6 +1607,7 @@
       "type": "string",
       "description": "Values of `entity_type`. A later release may add a value without a format change.",
       "x-audit-values": [
+        "connection",
         "generic-table",
         "namespace",
         "project",
@@ -1746,6 +1866,22 @@
       "x-audit-descriptions": {
         "forbid": "The policy denies the action.",
         "permit": "The policy grants the action."
+      }
+    },
+    "PostgresTlsMode": {
+      "type": "string",
+      "description": "Values of `tls_mode`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "disable",
+        "require",
+        "verify_full"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "tls_mode",
+      "x-audit-descriptions": {
+        "disable": "No encryption.",
+        "require": "Encrypts the connection, but does not check the server's certificate.",
+        "verify_full": "Encrypts the connection and checks that the server's certificate is valid and matches the\nhost name."
       }
     },
     "PrincipalScope": {

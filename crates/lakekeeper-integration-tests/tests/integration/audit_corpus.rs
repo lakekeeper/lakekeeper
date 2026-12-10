@@ -70,6 +70,7 @@ use lakekeeper::{
                 CatalogActionsBatchCheckRequest, RoleAssignee, TabularIdentOrUuid, UserOrRole,
                 check_internal,
             },
+            connection::ConnectionService as _,
             grant::{ApplyGrantsRequest, GrantEntry, ListGrantsQuery, Service as _},
             role::Service as _,
             server::{BootstrapRequest, Service as _},
@@ -98,7 +99,7 @@ use lakekeeper_integration_tests::{
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 40;
+const EXPECTED_RECORDS: usize = 42;
 
 /// How long to wait for [`EXPECTED_RECORDS`] before failing.
 ///
@@ -620,6 +621,32 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
         ctx.clone(),
         random_request_metadata(),
         BootstrapRequest::builder().accept_terms_of_use().build(),
+    )
+    .await;
+
+    // A connection create that is allowed and then cannot log in, which records the endpoint
+    // the client asked for, and a lookup of a connection that does not exist.
+    let _ = lakekeeper::api::management::v1::ApiServer::create_connection(
+        serde_json::from_value(serde_json::json!({
+            "name": "audit-corpus",
+            "profile": {
+                "connection-type": "postgres",
+                "host": "127.0.0.1",
+                "port": 1,
+                "database": "postgres",
+                "tls-mode": "disable",
+            },
+            "login": {"type": "password", "username": "nobody", "password": "nothing"},
+        }))
+        .unwrap(),
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await;
+    let _ = lakekeeper::api::management::v1::ApiServer::get_connection(
+        lakekeeper::service::ConnectionId::new_random(),
+        ctx.clone(),
+        random_request_metadata(),
     )
     .await;
 

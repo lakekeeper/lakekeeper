@@ -406,7 +406,82 @@ tuples:
   - user: user:view_1_write_delegator
     relation: pass_grants
     object: lakekeeper_view:warehouse_1/view_1
+  # ---- Connections (v4.17) ----
+  - user: project:project_1
+    relation: project
+    object: lakekeeper_connection:connection_1
+  - user: user:connection_owner
+    relation: ownership
+    object: lakekeeper_connection:connection_1
+  - user: user:project_describer
+    relation: describe
+    object: project:project_1
 tests:
+  - name: Connections - the owner administers the connection, endpoint included
+    check:
+      - user: user:connection_owner
+        object: lakekeeper_connection:connection_1
+        assertions:
+          can_get_metadata: true
+          can_include_in_list: true
+          can_rename: true
+          can_update_settings: true
+          can_update_connection_login: true
+          can_update_endpoint: true
+  - name: Connections - data admin administers connections but cannot change an endpoint
+    check:
+      - user: user:data_admin_u
+        object: project:project_1
+        assertions:
+          can_create_connection: true
+          can_list_connections: true
+      - user: user:data_admin_u
+        object: lakekeeper_connection:connection_1
+        assertions:
+          can_get_metadata: true
+          can_rename: true
+          can_update_settings: true
+          can_update_connection_login: true
+          can_update_endpoint: false
+  - name: Connections - security admin changes endpoints but administers nothing else
+    check:
+      - user: user:sec_admin
+        object: project:project_1
+        assertions:
+          can_create_connection: false
+          can_list_connections: true
+      - user: user:sec_admin
+        object: lakekeeper_connection:connection_1
+        assertions:
+          can_get_metadata: true
+          can_rename: false
+          can_update_settings: false
+          can_update_connection_login: false
+          can_update_endpoint: true
+  - name: Connections - project describe sees connections and changes nothing
+    check:
+      - user: user:project_describer
+        object: project:project_1
+        assertions:
+          can_create_connection: false
+          can_list_connections: true
+      - user: user:project_describer
+        object: lakekeeper_connection:connection_1
+        assertions:
+          can_get_metadata: true
+          can_include_in_list: true
+          can_rename: false
+          can_update_settings: false
+          can_update_connection_login: false
+          can_update_endpoint: false
+  - name: Connections - a grant elsewhere in the project shows no connection
+    check:
+      - user: user:tag_applier
+        object: lakekeeper_connection:connection_1
+        assertions:
+          can_get_metadata: false
+          can_include_in_list: false
+          can_update_endpoint: false
   - name: Tags - project security admin governs vocabulary and attachment
     check:
       - user: user:sec_admin

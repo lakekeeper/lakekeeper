@@ -27,8 +27,8 @@ pub(super) enum ObjectAccessOutcome<A> {
     Forbidden(A),
 }
 
-/// Tells whether an action on a warehouse, namespace, table, view or generic table reads the
-/// grants on its object.
+/// Tells whether an action on a warehouse, namespace, table, view, generic table or connection
+/// reads the grants on its object.
 pub trait ReadsGrants {
     /// Whether this action reads the grants on its object, which also makes the object
     /// visible.

@@ -11,9 +11,10 @@ use lakekeeper::{
     axum::Router,
     service::{
         Actor, ArcProjectId, AuthZGenericTableInfo, AuthZNamespaceInfo, AuthZTableInfo,
-        AuthZViewInfo, CatalogStore, ErrorModel, GenericTableId, InternalErrorMessage, NamespaceId,
-        NamespaceWithParent, ResolvedWarehouse, Role, RoleId, SecretStore, ServerId, State,
-        TableId, TabularId, TagDefinition, TagDefinitionId, UserId, ViewId,
+        AuthZViewInfo, CatalogStore, ConnectionId, ErrorModel, GenericTableId,
+        InternalErrorMessage, NamespaceId, NamespaceWithParent, ResolvedWarehouse, Role, RoleId,
+        SecretStore, ServerId, State, TableId, TabularId, TagDefinition, TagDefinitionId, UserId,
+        ViewId,
         authz::{
             ActingPrincipal, ActionOnGenericTable, ActionOnTable, ActionOnView,
             AddRoleAssignmentsError, AuthorizationBackendUnavailable, AuthorizationDecision,
@@ -24,6 +25,7 @@ use lakekeeper::{
             ManagesRoleAssignments, NamespaceParent, PrivilegeDescriptor, ResourceType,
             RoleAssignmentFilter, RoleAssignmentRow, UserOrRole, UserOrRoleId,
         },
+        connections::Connection,
         events::context::authz_to_error_no_audit,
         health::Health,
         requested_objects::TagsOfRequestedObjects,
@@ -50,9 +52,9 @@ use crate::{
     },
     models::OpenFgaType,
     relations::{
-        self, GenericTableRelation, NamespaceRelation, OpenFgaRelation, ProjectRelation,
-        ReducedRelation, RoleRelation, ServerRelation, TableRelation, TagRelation, ViewRelation,
-        WarehouseRelation,
+        self, ConnectionRelation, GenericTableRelation, NamespaceRelation, OpenFgaRelation,
+        ProjectRelation, ReducedRelation, RoleRelation, ServerRelation, TableRelation, TagRelation,
+        ViewRelation, WarehouseRelation,
     },
 };
 
@@ -101,6 +103,7 @@ impl Authorizer for OpenFGAAuthorizer {
     type UserAction = CatalogUserAction;
     type RoleAction = RoleRelation;
     type TagAction = TagRelation;
+    type ConnectionAction = ConnectionRelation;
 
     fn implementation_name() -> &'static str {
         "openfga"
@@ -324,6 +327,31 @@ impl Authorizer for OpenFGAAuthorizer {
         };
 
         self.check_actions_with_permission_guard(metadata.actor(), items, guard_tuples)
+            .await
+    }
+
+    async fn are_allowed_connection_actions_impl(
+        &self,
+        metadata: &RequestMetadata,
+        for_user: Option<&UserOrRole>,
+        connections_with_actions: &[(&Connection, Self::ConnectionAction)],
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+        // Connections have no relation that lets a caller read another principal's
+        // permissions, so a check for another principal is refused.
+        if for_user.is_some()
+            && let Some((connection, _)) = connections_with_actions.first()
+        {
+            return Err(CannotInspectPermissions::new(&connection.connection_id).into());
+        }
+        let items = connections_with_actions
+            .iter()
+            .map(|(connection, action)| CheckRequestTupleKey {
+                user: metadata.actor().to_openfga(),
+                relation: action.to_string(),
+                object: connection.connection_id.to_openfga(),
+            })
+            .collect();
+        self.check_actions_with_permission_guard(metadata.actor(), items, vec![])
             .await
     }
 
@@ -853,6 +881,32 @@ impl Authorizer for OpenFGAAuthorizer {
         tag_definition_id: TagDefinitionId,
     ) -> AuthorizerResult<()> {
         self.delete_all_relations(&tag_definition_id).await
+    }
+
+    async fn create_connection(
+        &self,
+        metadata: &RequestMetadata,
+        connection_id: ConnectionId,
+        parent_project_id: ArcProjectId,
+    ) -> AuthorizerResult<()> {
+        self.require_no_relations(&connection_id).await?;
+        let tuples = crate::tuples::tuples_for_new_connection(
+            metadata.actor(),
+            &parent_project_id,
+            connection_id,
+        );
+        self.write(Some(tuples), None)
+            .await
+            .map_err(authz_to_error_no_audit)
+            .map_err(Into::into)
+    }
+
+    async fn delete_connection(
+        &self,
+        _metadata: &RequestMetadata,
+        connection_id: ConnectionId,
+    ) -> AuthorizerResult<()> {
+        self.delete_all_relations(&connection_id).await
     }
 
     async fn create_project(
@@ -3067,6 +3121,81 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(results, vec![true, true]);
+        }
+
+        #[tokio::test]
+        async fn test_connection_permissions_lifecycle() {
+            let authorizer = new_authorizer_in_empty_store().await;
+            let project_id = Arc::new(ProjectId::from(uuid::Uuid::now_v7()));
+            let creator = RequestMetadata::test_user(UserId::new_unchecked("oidc", "creator"));
+            let describer_id = UserId::new_unchecked("oidc", "describer");
+            let describer = RequestMetadata::test_user(describer_id.clone());
+            authorizer
+                .write(
+                    Some(vec![TupleKey {
+                        user: describer_id.to_openfga(),
+                        relation: ProjectRelation::Describe.to_string(),
+                        object: project_id.to_openfga(),
+                        condition: None,
+                    }]),
+                    None,
+                )
+                .await
+                .unwrap();
+            let connection = Connection {
+                connection_id: ConnectionId::new_random(),
+                project_id: (*project_id).clone(),
+                name: "orders".to_string(),
+                profile: serde_json::from_value(serde_json::json!({
+                    "connection-type": "postgres",
+                    "host": "db.example.com",
+                    "port": 5432,
+                    "database": "orders",
+                }))
+                .unwrap(),
+                secret_id: lakekeeper::SecretId::from(uuid::Uuid::now_v7()),
+                version: 0,
+                created_at: chrono::Utc::now(),
+                updated_at: None,
+            };
+            let actions = [
+                ConnectionRelation::CanGetMetadata,
+                ConnectionRelation::CanRename,
+                ConnectionRelation::CanUpdateEndpoint,
+            ];
+            let checks: Vec<_> = actions.iter().map(|a| (&connection, *a)).collect();
+
+            authorizer
+                .create_connection(&creator, connection.connection_id, project_id.clone())
+                .await
+                .unwrap();
+            let results = authorizer
+                .are_allowed_connection_actions_impl(&creator, None, &checks)
+                .await
+                .unwrap();
+            assert_eq!(results, vec![true, true, true]);
+            // Project describe shows the connection but does not operate it.
+            let results = authorizer
+                .are_allowed_connection_actions_impl(&describer, None, &checks)
+                .await
+                .unwrap();
+            assert_eq!(results, vec![true, false, false]);
+
+            let err = authorizer
+                .create_connection(&creator, connection.connection_id, project_id.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.error.code, StatusCode::CONFLICT.as_u16());
+
+            authorizer
+                .delete_connection(&creator, connection.connection_id)
+                .await
+                .unwrap();
+            let results = authorizer
+                .are_allowed_connection_actions_impl(&creator, None, &checks)
+                .await
+                .unwrap();
+            assert_eq!(results, vec![false, false, false]);
         }
 
         #[tokio::test]

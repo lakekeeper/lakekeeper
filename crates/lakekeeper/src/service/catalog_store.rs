@@ -1842,6 +1842,18 @@ where
         state: Self::State,
     ) -> Result<Option<connections::Connection>, CatalogBackendError>;
 
+    async fn list_connections_impl(
+        project_id: &ProjectId,
+        state: Self::State,
+    ) -> Result<Vec<connections::Connection>, CatalogBackendError>;
+
+    /// Returns the connection as stored after the update.
+    async fn update_connection_impl<'a>(
+        connection_id: ConnectionId,
+        update: connections::ConnectionUpdate,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<connections::Connection, connections::UpdateConnectionError>;
+
     /// Returns the connection and its stored Postgres objects, missing ones included, and locks
     /// the connection until the transaction ends.
     async fn load_connection_postgres_objects_impl<'a>(

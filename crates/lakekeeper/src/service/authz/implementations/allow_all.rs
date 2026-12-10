@@ -12,19 +12,20 @@ use crate::{
     request_metadata::RequestMetadata,
     service::{
         ArcProjectId, AuthZGenericTableInfo, AuthZNamespaceInfo, AuthZTableInfo, AuthZViewInfo,
-        CatalogStore, GenericTableId, NamespaceId, NamespaceWithParent, ProjectId,
+        CatalogStore, ConnectionId, GenericTableId, NamespaceId, NamespaceWithParent, ProjectId,
         ResolvedWarehouse, Role, RoleId, SecretStore, ServerId, State, TableId, TagDefinition,
         TagDefinitionId, ViewId, WarehouseId,
         authn::UserId,
         authz::{
             ActingPrincipal, ActionOnGenericTable, ActionOnTable, ActionOnView,
             AuthorizationDecision, Authorizer, AuthzBackendErrorOrBadRequest,
-            CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
-            CatalogRoleAction, CatalogServerAction, CatalogTableAction, CatalogTagAction,
-            CatalogUserAction, CatalogViewAction, CatalogWarehouseAction, EventAction,
-            GrantAuthorityCheck, GrantTarget, IsAllowedActionError, ListProjectsResponse,
-            NamespaceParent, PrivilegeDescriptor, ResourceType, UserOrRole,
+            CatalogConnectionAction, CatalogGenericTableAction, CatalogNamespaceAction,
+            CatalogProjectAction, CatalogRoleAction, CatalogServerAction, CatalogTableAction,
+            CatalogTagAction, CatalogUserAction, CatalogViewAction, CatalogWarehouseAction,
+            EventAction, GrantAuthorityCheck, GrantTarget, IsAllowedActionError,
+            ListProjectsResponse, NamespaceParent, PrivilegeDescriptor, ResourceType, UserOrRole,
         },
+        connections::Connection,
         health::{Health, HealthExt},
         requested_objects::TagsOfRequestedObjects,
     },
@@ -102,6 +103,7 @@ impl Authorizer for AllowAllAuthorizer {
     type UserAction = CatalogUserAction;
     type RoleAction = CatalogRoleAction;
     type TagAction = CatalogTagAction;
+    type ConnectionAction = CatalogConnectionAction;
 
     fn implementation_name() -> &'static str {
         "allow-all"
@@ -184,6 +186,18 @@ impl Authorizer for AllowAllAuthorizer {
         Ok(vec![
             AuthorizationDecision::allow();
             tags_with_actions.len()
+        ])
+    }
+
+    async fn are_allowed_connection_actions_impl(
+        &self,
+        _metadata: &RequestMetadata,
+        _for_user: Option<&UserOrRole>,
+        connections_with_actions: &[(&Connection, Self::ConnectionAction)],
+    ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+        Ok(vec![
+            AuthorizationDecision::allow();
+            connections_with_actions.len()
         ])
     }
 
@@ -337,6 +351,23 @@ impl Authorizer for AllowAllAuthorizer {
         &self,
         _metadata: &RequestMetadata,
         _tag_definition_id: TagDefinitionId,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn create_connection(
+        &self,
+        _metadata: &RequestMetadata,
+        _connection_id: ConnectionId,
+        _parent_project_id: ArcProjectId,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn delete_connection(
+        &self,
+        _metadata: &RequestMetadata,
+        _connection_id: ConnectionId,
     ) -> Result<()> {
         Ok(())
     }

@@ -45,6 +45,7 @@ use crate::{
         (name = "user", description = "Manage Users"),
         (name = "role", description = "Manage Roles"),
         (name = "tag", description = "Manage governance tags."),
+        (name = "connection", description = "**[Preview]** Manage connections to external databases. This API may change in a backward-incompatible way in a future release."),
         (name = "grant", description = "Manage grants: which principal holds which privilege on which resource.")
     ),
     security(
@@ -56,6 +57,7 @@ use crate::{
         super::bootstrap,
         super::control_tasks,
         super::control_project_tasks,
+        super::create_connection,
         super::create_project,
         super::create_role,
         super::create_tag_definition,
@@ -74,6 +76,7 @@ use crate::{
         super::delete_view_tag,
         super::delete_warehouse,
         super::delete_warehouse_tag,
+        super::get_connection,
         super::get_endpoint_statistics,
         super::get_namespace_actions,
         super::get_namespace_protection,
@@ -102,6 +105,7 @@ use crate::{
         super::get_warehouse_actions,
         super::get_warehouse_statistics,
         super::get_warehouse,
+        super::list_connections,
         super::list_deleted_tabulars,
         super::list_projects,
         super::list_project_tasks,
@@ -193,6 +197,10 @@ use crate::{
         super::validate_storage_access,
         super::validate_warehouse,
         super::whoami,
+        super::rename_connection,
+        super::update_connection_login,
+        super::update_connection_endpoint,
+        super::update_connection_settings,
     ),
     components(schemas(
         // `RoleMemberType` is referenced only through `params(...)` (the `?type=`

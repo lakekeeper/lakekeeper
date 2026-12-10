@@ -96,6 +96,261 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/connection:
+    get:
+      tags:
+        - connection
+      summary: List Connections [Preview]
+      description: |-
+        This API may change in a backward-incompatible way in a future release.
+
+        Lists the connections of the project that the caller may see.
+      operationId: list_connections
+      parameters:
+        - name: x-project-id
+          in: header
+          description: Project ID (optional). If omitted, the default project is used when it is enabled; otherwise the request fails.
+          required: false
+          schema:
+            type:
+              - string
+              - 'null'
+      responses:
+        '200':
+          description: Connections of the project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListConnectionsResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+    post:
+      tags:
+        - connection
+      summary: Create Connection [Preview]
+      description: |-
+        This API may change in a backward-incompatible way in a future release.
+
+        Creates a connection to an external database in the project. Lakekeeper first tests the
+        username and password by connecting to the database. The request fails if they do not
+        work.
+      operationId: create_connection
+      parameters:
+        - name: x-project-id
+          in: header
+          description: Project ID (optional). If omitted, the default project is used when it is enabled; otherwise the request fails.
+          required: false
+          schema:
+            type:
+              - string
+              - 'null'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateConnectionRequest'
+        required: true
+      responses:
+        '201':
+          description: Connection created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/connection/{connection_id}:
+    get:
+      tags:
+        - connection
+      summary: Get Connection [Preview]
+      description: |-
+        This API may change in a backward-incompatible way in a future release.
+
+        Returns a connection. The login is never returned.
+      operationId: get_connection
+      parameters:
+        - name: connection_id
+          in: path
+          description: Connection ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Connection details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/connection/{connection_id}/endpoint:
+    post:
+      tags:
+        - connection
+      summary: Update Connection Endpoint [Preview]
+      description: |-
+        This API may change in a backward-incompatible way in a future release.
+
+        Replaces the endpoint of a connection: where its database is and how Lakekeeper secures the
+        link to it. A field that the request leaves out gets its default. The request must also
+        contain a username and password for the new endpoint. Lakekeeper connects to the database
+        with them before it saves the change.
+      operationId: update_connection_endpoint
+      parameters:
+        - name: connection_id
+          in: path
+          description: Connection ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateConnectionEndpointRequest'
+        required: true
+      responses:
+        '200':
+          description: Endpoint updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/connection/{connection_id}/login:
+    post:
+      tags:
+        - connection
+      summary: Update Connection Login [Preview]
+      description: |-
+        This API may change in a backward-incompatible way in a future release.
+
+        Replaces the username and password that Lakekeeper uses to connect to the database.
+        Lakekeeper tests the new ones by connecting to the database before it saves them.
+      operationId: update_connection_login
+      parameters:
+        - name: connection_id
+          in: path
+          description: Connection ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateConnectionLoginRequest'
+        required: true
+      responses:
+        '200':
+          description: Login replaced
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/connection/{connection_id}/rename:
+    post:
+      tags:
+        - connection
+      summary: Rename Connection [Preview]
+      description: |-
+        This API may change in a backward-incompatible way in a future release.
+
+        Renames a connection.
+      operationId: rename_connection
+      parameters:
+        - name: connection_id
+          in: path
+          description: Connection ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenameConnectionRequest'
+        required: true
+      responses:
+        '200':
+          description: Connection renamed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/connection/{connection_id}/settings:
+    post:
+      tags:
+        - connection
+      summary: Update Connection Settings [Preview]
+      description: |-
+        This API may change in a backward-incompatible way in a future release.
+
+        Replaces the settings that control how Lakekeeper syncs a connection. A setting that the
+        request leaves out is set to its default.
+      operationId: update_connection_settings
+      parameters:
+        - name: connection_id
+          in: path
+          description: Connection ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateConnectionSettingsRequest'
+        required: true
+      responses:
+        '200':
+          description: Settings updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
   /management/v1/endpoint-statistics:
     post:
       tags:
@@ -8776,6 +9031,112 @@ components:
             Tags attached directly to this column. Always non-empty — a column with no tags
             is omitted from the response entirely.
           minItems: 1
+    Connection:
+      type: object
+      required:
+        - connection-id
+        - project-id
+        - name
+        - profile
+        - created-at
+      properties:
+        connection-id:
+          type: string
+          format: uuid
+        created-at:
+          type: string
+          format: date-time
+        name:
+          type: string
+        profile:
+          $ref: '#/components/schemas/ConnectionProfile'
+        project-id:
+          type: string
+        updated-at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+    ConnectionEndpoint:
+      oneOf:
+        - $ref: '#/components/schemas/ConnectionEndpointPostgres'
+      description: Address of a connection's database.
+      discriminator:
+        propertyName: connection-type
+        mapping:
+          postgres: '#/components/schemas/ConnectionEndpointPostgres'
+    ConnectionEndpointPostgres:
+      allOf:
+        - $ref: '#/components/schemas/PostgresEndpoint'
+        - type: object
+          required:
+            - connection-type
+          properties:
+            connection-type:
+              type: string
+              enum:
+                - postgres
+    ConnectionLogin:
+      oneOf:
+        - $ref: '#/components/schemas/ConnectionLoginPassword'
+      description: Login for a connection's database, kept in the secret store.
+      discriminator:
+        propertyName: type
+        mapping:
+          password: '#/components/schemas/ConnectionLoginPassword'
+    ConnectionLoginPassword:
+      type: object
+      required:
+        - username
+        - password
+        - type
+      properties:
+        password:
+          type: string
+        type:
+          type: string
+          enum:
+            - password
+        username:
+          type: string
+    ConnectionProfile:
+      oneOf:
+        - $ref: '#/components/schemas/ConnectionProfilePostgres'
+      description: The type of a connection, its endpoint and its settings.
+      discriminator:
+        propertyName: connection-type
+        mapping:
+          postgres: '#/components/schemas/ConnectionProfilePostgres'
+    ConnectionProfilePostgres:
+      allOf:
+        - $ref: '#/components/schemas/PostgresConnectionProfile'
+        - type: object
+          required:
+            - connection-type
+          properties:
+            connection-type:
+              type: string
+              enum:
+                - postgres
+    ConnectionSettings:
+      oneOf:
+        - $ref: '#/components/schemas/ConnectionSettingsPostgres'
+      description: How Lakekeeper syncs a connection.
+      discriminator:
+        propertyName: connection-type
+        mapping:
+          postgres: '#/components/schemas/ConnectionSettingsPostgres'
+    ConnectionSettingsPostgres:
+      allOf:
+        - $ref: '#/components/schemas/PostgresConnectionSettings'
+        - type: object
+          required:
+            - connection-type
+          properties:
+            connection-type:
+              type: string
+              enum:
+                - postgres
     ConsoleInfo:
       type: object
       description: Information about the UI (console) shipped with this binary.
@@ -8878,6 +9239,26 @@ components:
             type: string
             format: uuid
           description: Tasks to apply the action to
+    CreateConnectionRequest:
+      type: object
+      required:
+        - name
+        - profile
+        - login
+      properties:
+        login:
+          $ref: '#/components/schemas/ConnectionLogin'
+          description: |-
+            Username and password that Lakekeeper uses to connect to the database. Lakekeeper tests
+            them by connecting to the database before it creates the connection. The API never returns
+            them.
+        name:
+          type: string
+          description: |-
+            Name of the connection, up to 128 bytes long. It must be unique in the project. Names that
+            differ only in upper and lower case count as the same name.
+        profile:
+          $ref: '#/components/schemas/ConnectionProfile'
     CreateProjectRequest:
       type: object
       required:
@@ -11339,12 +11720,15 @@ components:
         - $ref: '#/components/schemas/LakekeeperProjectActionControlProjectTasks'
         - $ref: '#/components/schemas/LakekeeperProjectActionCreateTag'
         - $ref: '#/components/schemas/LakekeeperProjectActionListTags'
+        - $ref: '#/components/schemas/LakekeeperProjectActionCreateConnection'
+        - $ref: '#/components/schemas/LakekeeperProjectActionListConnections'
         - $ref: '#/components/schemas/LakekeeperProjectActionReadGrants'
         - $ref: '#/components/schemas/LakekeeperProjectActionReadSubtreeGrants'
       discriminator:
         propertyName: action
         mapping:
           control_project_tasks: '#/components/schemas/LakekeeperProjectActionControlProjectTasks'
+          create_connection: '#/components/schemas/LakekeeperProjectActionCreateConnection'
           create_role: '#/components/schemas/LakekeeperProjectActionCreateRole'
           create_tag: '#/components/schemas/LakekeeperProjectActionCreateTag'
           create_warehouse: '#/components/schemas/LakekeeperProjectActionCreateWarehouse'
@@ -11354,6 +11738,7 @@ components:
           get_project_tasks: '#/components/schemas/LakekeeperProjectActionGetProjectTasks'
           get_task_queue_config: '#/components/schemas/LakekeeperProjectActionGetTaskQueueConfig'
           include_in_list: '#/components/schemas/LakekeeperProjectActionIncludeInList'
+          list_connections: '#/components/schemas/LakekeeperProjectActionListConnections'
           list_roles: '#/components/schemas/LakekeeperProjectActionListRoles'
           list_tags: '#/components/schemas/LakekeeperProjectActionListTags'
           list_warehouses: '#/components/schemas/LakekeeperProjectActionListWarehouses'
@@ -11371,6 +11756,26 @@ components:
           type: string
           enum:
             - control_project_tasks
+    LakekeeperProjectActionCreateConnection:
+      type: object
+      description: Create a connection to an external database in this project.
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - create_connection
+        endpoint:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/ConnectionEndpoint'
+              description: Where the connection reaches its database.
+        name:
+          type:
+            - string
+            - 'null'
+          description: Name of the connection to create.
     LakekeeperProjectActionCreateRole:
       type: object
       required:
@@ -11494,12 +11899,15 @@ components:
         - $ref: '#/components/schemas/LakekeeperProjectActionKindControlProjectTasks'
         - $ref: '#/components/schemas/LakekeeperProjectActionKindCreateTag'
         - $ref: '#/components/schemas/LakekeeperProjectActionKindListTags'
+        - $ref: '#/components/schemas/LakekeeperProjectActionKindCreateConnection'
+        - $ref: '#/components/schemas/LakekeeperProjectActionKindListConnections'
         - $ref: '#/components/schemas/LakekeeperProjectActionKindReadGrants'
         - $ref: '#/components/schemas/LakekeeperProjectActionKindReadSubtreeGrants'
       discriminator:
         propertyName: action
         mapping:
           control_project_tasks: '#/components/schemas/LakekeeperProjectActionKindControlProjectTasks'
+          create_connection: '#/components/schemas/LakekeeperProjectActionKindCreateConnection'
           create_role: '#/components/schemas/LakekeeperProjectActionKindCreateRole'
           create_tag: '#/components/schemas/LakekeeperProjectActionKindCreateTag'
           create_warehouse: '#/components/schemas/LakekeeperProjectActionKindCreateWarehouse'
@@ -11509,6 +11917,7 @@ components:
           get_project_tasks: '#/components/schemas/LakekeeperProjectActionKindGetProjectTasks'
           get_task_queue_config: '#/components/schemas/LakekeeperProjectActionKindGetTaskQueueConfig'
           include_in_list: '#/components/schemas/LakekeeperProjectActionKindIncludeInList'
+          list_connections: '#/components/schemas/LakekeeperProjectActionKindListConnections'
           list_roles: '#/components/schemas/LakekeeperProjectActionKindListRoles'
           list_tags: '#/components/schemas/LakekeeperProjectActionKindListTags'
           list_warehouses: '#/components/schemas/LakekeeperProjectActionKindListWarehouses'
@@ -11526,6 +11935,15 @@ components:
           type: string
           enum:
             - control_project_tasks
+    LakekeeperProjectActionKindCreateConnection:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - create_connection
     LakekeeperProjectActionKindCreateRole:
       type: object
       required:
@@ -11607,6 +12025,15 @@ components:
           type: string
           enum:
             - include_in_list
+    LakekeeperProjectActionKindListConnections:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - list_connections
     LakekeeperProjectActionKindListRoles:
       type: object
       required:
@@ -11679,6 +12106,16 @@ components:
           type: string
           enum:
             - search_roles
+    LakekeeperProjectActionListConnections:
+      type: object
+      description: List the connections in this project.
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - list_connections
     LakekeeperProjectActionListRoles:
       type: object
       required:
@@ -13643,6 +14080,15 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ColumnTags'
+    ListConnectionsResponse:
+      type: object
+      required:
+        - connections
+      properties:
+        connections:
+          type: array
+          items:
+            $ref: '#/components/schemas/Connection'
     ListDeletedTabularsResponse:
       type: object
       required:
@@ -14408,6 +14854,58 @@ components:
       enum:
         - permit
         - forbid
+    PostgresConnectionProfile:
+      allOf:
+        - $ref: '#/components/schemas/PostgresEndpoint'
+        - $ref: '#/components/schemas/PostgresConnectionSettings'
+      description: A Postgres connection's endpoint and settings, stored as one JSON document.
+    PostgresConnectionSettings:
+      type: object
+      description: How Lakekeeper syncs a Postgres connection.
+      properties:
+        missing-object-grace-seconds:
+          type: integer
+          format: int64
+          description: |-
+            How long a schema or relation keeps its id after a sync first finds it missing. If a sync
+            within this time finds it again under the same name, it keeps its id. A relation must also
+            be back in the same schema. The first sync after this time removes the id, and if the object
+            is back by then, it gets a new one.
+          minimum: 1
+    PostgresEndpoint:
+      type: object
+      description: Address of a Postgres connection's database.
+      required:
+        - host
+        - port
+        - database
+      properties:
+        database:
+          type: string
+        host:
+          type: string
+          description: DNS name or IP address of the database server.
+        port:
+          type: integer
+          format: int32
+          minimum: 0
+        root-certificate:
+          type:
+            - string
+            - 'null'
+          description: |-
+            PEM with the CA certificates that sign the database's certificate. If set, Lakekeeper trusts
+            only these. If not set, `verify-full` trusts the public certificate authorities built into
+            Lakekeeper, not the system's certificate store.
+        tls-mode:
+          $ref: '#/components/schemas/PostgresTlsMode'
+    PostgresTlsMode:
+      type: string
+      description: How the connection to the database is secured.
+      enum:
+        - disable
+        - require
+        - verify-full
     PrivilegeDescriptor:
       type: object
       description: One grantable privilege, as published by an authorizer for discovery.
@@ -14714,6 +15212,16 @@ components:
           properties:
             queue-name:
               type: string
+    RenameConnectionRequest:
+      type: object
+      required:
+        - new-name
+      properties:
+        new-name:
+          type: string
+          description: |-
+            New name of the connection, up to 128 bytes long. It must be unique in the project. Names
+            that differ only in upper and lower case count as the same name.
     RenameProjectRequest:
       type: object
       required:
@@ -17380,6 +17888,36 @@ components:
           items:
             $ref: '#/components/schemas/TabularIdentUuid'
           description: Tabulars to undrop
+    UpdateConnectionEndpointRequest:
+      type: object
+      required:
+        - endpoint
+        - login
+      properties:
+        endpoint:
+          $ref: '#/components/schemas/ConnectionEndpoint'
+        login:
+          $ref: '#/components/schemas/ConnectionLogin'
+          description: |-
+            Username and password for the new endpoint. Lakekeeper never sends the saved password to a
+            new endpoint, so the request must contain them.
+    UpdateConnectionLoginRequest:
+      type: object
+      required:
+        - login
+      properties:
+        login:
+          $ref: '#/components/schemas/ConnectionLogin'
+          description: |-
+            New username and password. Lakekeeper tests them by connecting to the database before it
+            saves them.
+    UpdateConnectionSettingsRequest:
+      type: object
+      required:
+        - settings
+      properties:
+        settings:
+          $ref: '#/components/schemas/ConnectionSettings'
     UpdateGenericTableAssignmentsRequest:
       type: object
       properties:
@@ -18463,6 +19001,8 @@ tags:
     description: Manage Roles
   - name: tag
     description: Manage governance tags.
+  - name: connection
+    description: '**[Preview]** Manage connections to external databases. This API may change in a backward-incompatible way in a future release.'
   - name: grant
     description: 'Manage grants: which principal holds which privilege on which resource.'
   - name: permissions-openfga

@@ -504,9 +504,13 @@ impl CatalogIndex {
                     .map(GenericTableId::new)
                     .map(|g| self.generic_tables.contains_key(&g))
             }
-            // Tag definitions are managed via the create_tag/delete_tag hooks and are
-            // not part of the catalog hierarchy index, so reconcile leaves them alone.
-            FgaType::User | FgaType::Tag | FgaType::ModelVersion | FgaType::AuthModelId => None,
+            // Tag definitions and connections are managed by their create hooks and are not part
+            // of the catalog hierarchy index, so reconcile leaves them alone.
+            FgaType::User
+            | FgaType::Tag
+            | FgaType::Connection
+            | FgaType::ModelVersion
+            | FgaType::AuthModelId => None,
         }
     }
 }

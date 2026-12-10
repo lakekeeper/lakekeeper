@@ -103,6 +103,8 @@ pub enum FgaType {
     GenericTable,
     #[strum(serialize = "lakekeeper_catalog_tag")]
     Tag,
+    #[strum(serialize = "lakekeeper_connection")]
+    Connection,
     ModelVersion,
     AuthModelId,
 }

@@ -251,6 +251,13 @@ generate_endpoints! {
         DeleteTagDefinition(DELETE, "/management/v1/tag-definition/{tag_definition_id}"),
         ListTagAttachments(GET, "/management/v1/tag-definition/{tag_definition_id}/attachments"),
         GetTagActions(GET, "/management/v1/tag-definition/{tag_definition_id}/actions"),
+        CreateConnection(POST, "/management/v1/connection"),
+        ListConnections(GET, "/management/v1/connection"),
+        GetConnection(GET, "/management/v1/connection/{connection_id}"),
+        RenameConnection(POST, "/management/v1/connection/{connection_id}/rename"),
+        UpdateConnectionSettings(POST, "/management/v1/connection/{connection_id}/settings"),
+        UpdateConnectionLogin(POST, "/management/v1/connection/{connection_id}/login"),
+        UpdateConnectionEndpoint(POST, "/management/v1/connection/{connection_id}/endpoint"),
         SetWarehouseTag(PUT, "/management/v1/warehouse/{warehouse_id}/tags/{tag_name}"),
         DeleteWarehouseTag(DELETE, "/management/v1/warehouse/{warehouse_id}/tags/{tag_name}"),
         ListWarehouseTags(GET, "/management/v1/warehouse/{warehouse_id}/tags"),
@@ -1123,6 +1130,13 @@ mod test {
         "management-v1-revoke-warehouse-subtree-grants",
         "management-v1-set-maintenance-mode",
         "catalog-v1-register-view",
+        "management-v1-create-connection",
+        "management-v1-list-connections",
+        "management-v1-get-connection",
+        "management-v1-rename-connection",
+        "management-v1-update-connection-settings",
+        "management-v1-update-connection-login",
+        "management-v1-update-connection-endpoint",
     ];
 
     #[test]

@@ -2,6 +2,7 @@
 
 pub mod v1 {
     pub mod check;
+    pub mod connection;
     pub mod extension;
     pub mod generic_table;
     pub mod grant;
@@ -32,6 +33,11 @@ pub mod v1 {
         routing::{delete, get, post, put},
     };
     use axum_extra::extract::Query;
+    use connection::{
+        Connection, ConnectionService as _, CreateConnectionRequest, ListConnectionsResponse,
+        RenameConnectionRequest, UpdateConnectionEndpointRequest, UpdateConnectionLoginRequest,
+        UpdateConnectionSettingsRequest,
+    };
     use generic_table::GenericTableManagementService as _;
     use grant::{
         ApplyGrantsRequest, GetGrantAccessQuery, GrantablePrivilegesResponse, ListGrantsQuery,
@@ -164,8 +170,8 @@ pub mod v1 {
         },
         request_metadata::RequestMetadata,
         service::{
-            Actor, CatalogStore, CreateOrUpdateUserResponse, GenericTableId, NamespaceId, RoleId,
-            SecretStore, State, TableId, TabularId, TagDefinitionId, ViewId,
+            Actor, CatalogStore, ConnectionId, CreateOrUpdateUserResponse, GenericTableId,
+            NamespaceId, RoleId, SecretStore, State, TableId, TabularId, TagDefinitionId, ViewId,
             authn::UserId,
             authz::Authorizer,
             tasks::{TaskId, TaskQueueName},
@@ -197,6 +203,28 @@ pub mod v1 {
         auth_handler: PhantomData<A>,
         config_server: PhantomData<C>,
         secret_store: PhantomData<S>,
+    }
+
+    /// Checks that the name of a project, warehouse or connection is not empty and at most 128
+    /// bytes long. `kind`, such as `Warehouse`, names the object in the message and error type.
+    pub(crate) fn validate_name(kind: &str, name: &str) -> Result<()> {
+        if name.is_empty() {
+            return Err(ErrorModel::bad_request(
+                format!("{kind} name cannot be empty"),
+                format!("Empty{kind}Name"),
+                None,
+            )
+            .into());
+        }
+        if name.len() > 128 {
+            return Err(ErrorModel::bad_request(
+                format!("{kind} name must be at most 128 bytes long"),
+                format!("{kind}NameTooLong"),
+                None,
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// Get Server Info
@@ -2491,6 +2519,206 @@ pub mod v1 {
             .await
     }
 
+    /// Create Connection [Preview]
+    ///
+    /// This API may change in a backward-incompatible way in a future release.
+    ///
+    /// Creates a connection to an external database in the project. Lakekeeper first tests the
+    /// username and password by connecting to the database. The request fails if they do not
+    /// work.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        post,
+        tag = "connection",
+        path = ManagementV1Endpoint::CreateConnection.path(),
+        request_body = CreateConnectionRequest,
+        params(("x-project-id" = Option<String>, Header, description = PROJECT_ID_HEADER_DESCRIPTION)),
+        responses(
+            (status = 201, description = "Connection created", body = Connection),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn create_connection<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+        Json(request): Json<CreateConnectionRequest>,
+    ) -> Result<(StatusCode, Json<Connection>)> {
+        ApiServer::<C, A, S>::create_connection(request, api_context, metadata)
+            .await
+            .map(|connection| (StatusCode::CREATED, Json(connection)))
+    }
+
+    /// List Connections [Preview]
+    ///
+    /// This API may change in a backward-incompatible way in a future release.
+    ///
+    /// Lists the connections of the project that the caller may see.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "connection",
+        path = ManagementV1Endpoint::ListConnections.path(),
+        params(("x-project-id" = Option<String>, Header, description = PROJECT_ID_HEADER_DESCRIPTION)),
+        responses(
+            (status = 200, description = "Connections of the project", body = ListConnectionsResponse),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn list_connections<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<Json<ListConnectionsResponse>> {
+        ApiServer::<C, A, S>::list_connections(api_context, metadata)
+            .await
+            .map(Json)
+    }
+
+    /// Get Connection [Preview]
+    ///
+    /// This API may change in a backward-incompatible way in a future release.
+    ///
+    /// Returns a connection. The login is never returned.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "connection",
+        path = ManagementV1Endpoint::GetConnection.path(),
+        params(("connection_id" = Uuid, Path, description = "Connection ID")),
+        responses(
+            (status = 200, description = "Connection details", body = Connection),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn get_connection<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(connection_id): Path<ConnectionId>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<Json<Connection>> {
+        ApiServer::<C, A, S>::get_connection(connection_id, api_context, metadata)
+            .await
+            .map(Json)
+    }
+
+    /// Rename Connection [Preview]
+    ///
+    /// This API may change in a backward-incompatible way in a future release.
+    ///
+    /// Renames a connection.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        post,
+        tag = "connection",
+        path = ManagementV1Endpoint::RenameConnection.path(),
+        params(("connection_id" = Uuid, Path, description = "Connection ID")),
+        request_body = RenameConnectionRequest,
+        responses(
+            (status = 200, description = "Connection renamed", body = Connection),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn rename_connection<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(connection_id): Path<ConnectionId>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+        Json(request): Json<RenameConnectionRequest>,
+    ) -> Result<Json<Connection>> {
+        ApiServer::<C, A, S>::rename_connection(connection_id, request, api_context, metadata)
+            .await
+            .map(Json)
+    }
+
+    /// Update Connection Settings [Preview]
+    ///
+    /// This API may change in a backward-incompatible way in a future release.
+    ///
+    /// Replaces the settings that control how Lakekeeper syncs a connection. A setting that the
+    /// request leaves out is set to its default.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        post,
+        tag = "connection",
+        path = ManagementV1Endpoint::UpdateConnectionSettings.path(),
+        params(("connection_id" = Uuid, Path, description = "Connection ID")),
+        request_body = UpdateConnectionSettingsRequest,
+        responses(
+            (status = 200, description = "Settings updated", body = Connection),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn update_connection_settings<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(connection_id): Path<ConnectionId>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+        Json(request): Json<UpdateConnectionSettingsRequest>,
+    ) -> Result<Json<Connection>> {
+        ApiServer::<C, A, S>::update_connection_settings(
+            connection_id,
+            request,
+            api_context,
+            metadata,
+        )
+        .await
+        .map(Json)
+    }
+
+    /// Update Connection Login [Preview]
+    ///
+    /// This API may change in a backward-incompatible way in a future release.
+    ///
+    /// Replaces the username and password that Lakekeeper uses to connect to the database.
+    /// Lakekeeper tests the new ones by connecting to the database before it saves them.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        post,
+        tag = "connection",
+        path = ManagementV1Endpoint::UpdateConnectionLogin.path(),
+        params(("connection_id" = Uuid, Path, description = "Connection ID")),
+        request_body = UpdateConnectionLoginRequest,
+        responses(
+            (status = 200, description = "Login replaced", body = Connection),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn update_connection_login<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(connection_id): Path<ConnectionId>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+        Json(request): Json<UpdateConnectionLoginRequest>,
+    ) -> Result<Json<Connection>> {
+        ApiServer::<C, A, S>::update_connection_login(connection_id, request, api_context, metadata)
+            .await
+            .map(Json)
+    }
+
+    /// Update Connection Endpoint [Preview]
+    ///
+    /// This API may change in a backward-incompatible way in a future release.
+    ///
+    /// Replaces the endpoint of a connection: where its database is and how Lakekeeper secures the
+    /// link to it. A field that the request leaves out gets its default. The request must also
+    /// contain a username and password for the new endpoint. Lakekeeper connects to the database
+    /// with them before it saves the change.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        post,
+        tag = "connection",
+        path = ManagementV1Endpoint::UpdateConnectionEndpoint.path(),
+        params(("connection_id" = Uuid, Path, description = "Connection ID")),
+        request_body = UpdateConnectionEndpointRequest,
+        responses(
+            (status = 200, description = "Endpoint updated", body = Connection),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn update_connection_endpoint<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(connection_id): Path<ConnectionId>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+        Json(request): Json<UpdateConnectionEndpointRequest>,
+    ) -> Result<Json<Connection>> {
+        ApiServer::<C, A, S>::update_connection_endpoint(
+            connection_id,
+            request,
+            api_context,
+            metadata,
+        )
+        .await
+        .map(Json)
+    }
+
     /// Create Warehouse
     ///
     /// Creates a new warehouse in the specified project with the provided configuration.
@@ -4576,6 +4804,31 @@ pub mod v1 {
                 .route(
                     ManagementV1Endpoint::GetRoleMetadata.path_in_management_v1(),
                     get(get_role_metadata),
+                )
+                // Connections
+                .route(
+                    ManagementV1Endpoint::CreateConnection.path_in_management_v1(),
+                    get(list_connections).post(create_connection),
+                )
+                .route(
+                    ManagementV1Endpoint::GetConnection.path_in_management_v1(),
+                    get(get_connection),
+                )
+                .route(
+                    ManagementV1Endpoint::RenameConnection.path_in_management_v1(),
+                    post(rename_connection),
+                )
+                .route(
+                    ManagementV1Endpoint::UpdateConnectionSettings.path_in_management_v1(),
+                    post(update_connection_settings),
+                )
+                .route(
+                    ManagementV1Endpoint::UpdateConnectionLogin.path_in_management_v1(),
+                    post(update_connection_login),
+                )
+                .route(
+                    ManagementV1Endpoint::UpdateConnectionEndpoint.path_in_management_v1(),
+                    post(update_connection_endpoint),
                 )
                 // Tag management
                 .route(
