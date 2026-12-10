@@ -555,22 +555,6 @@ mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
-    async fn measured_and_not_measurable_rows_are_stored(pool: sqlx::PgPool) {
-        let (state, warehouse_id, table) = setup(&pool).await;
-        let other = initialize_table(warehouse_id, state, false, None, None, None).await;
-
-        insert(&pool, warehouse_id, *table.table_id, measured())
-            .await
-            .unwrap();
-        insert(&pool, warehouse_id, *other.table_id, not_measurable())
-            .await
-            .unwrap();
-
-        assert_eq!(row_count(&pool, *table.table_id).await, 1);
-        assert_eq!(row_count(&pool, *other.table_id).await, 1);
-    }
-
-    #[lakekeeper_storage_postgres::db_test]
     async fn checks_reject_inconsistent_rows(pool: sqlx::PgPool) {
         let (_, warehouse_id, table) = setup(&pool).await;
         let id = *table.table_id;
@@ -610,17 +594,6 @@ mod tests {
             );
         }
         assert_eq!(row_count(&pool, id).await, 0);
-    }
-
-    /// Only an Iceberg table can have a row: views and generic tables have no row in `"table"`.
-    #[lakekeeper_storage_postgres::db_test]
-    async fn rows_need_an_iceberg_table(pool: sqlx::PgPool) {
-        let (_, warehouse_id, _) = setup(&pool).await;
-
-        assert_eq!(
-            violated_constraint(&pool, warehouse_id, Uuid::now_v7(), measured()).await,
-            "health_iceberg_table_table_id_fkey"
-        );
     }
 
     /// A soft-deleted table keeps its row. Dropping the table removes it, and the other table

@@ -31,7 +31,8 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    create_ns, create_table_request, memory_io_profile, setup_simple, spawn_build_in_queues,
+    create_ns, create_table_request, memory_file_length, memory_io_profile, setup_simple,
+    spawn_build_in_queues,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use serde_json::json;
@@ -241,6 +242,12 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
     .await
     .unwrap();
 
+    let waiting_task = Some(TableHealthTask {
+        task_id: Some(task_id.into()),
+        status: Some(TaskStatus::Scheduled),
+        scheduled_for: Some(scheduled_for),
+        last_outcome: None,
+    });
     let waiting = detail(&setup, table_id).await;
     assert_eq!(
         (
@@ -253,22 +260,17 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
             TableHealthStatus::NotMeasured,
             vec!["ns".to_string()],
             "t".to_string(),
-            Some(TableHealthTask {
-                task_id: Some(task_id.into()),
-                status: Some(TaskStatus::Scheduled),
-                scheduled_for: Some(scheduled_for),
-                last_outcome: None,
-            })
+            waiting_task.clone()
         )
     );
 
     // `GetTasks` on the table is enough.
     setup.authz.block_action("warehouse:GetAllTasks");
-    assert!(detail(&setup, table_id).await.task.is_some());
+    assert_eq!(detail(&setup, table_id).await.task, waiting_task);
     setup.authz.block_action("table:GetTasks");
     assert_eq!(detail(&setup, table_id).await.task, None);
     setup.authz.unblock_action("warehouse:GetAllTasks");
-    assert!(detail(&setup, table_id).await.task.is_some());
+    assert_eq!(detail(&setup, table_id).await.task, waiting_task);
     setup.authz.unblock_action("table:GetTasks");
 
     let mut transaction = <PostgresBackend as CatalogStore>::Transaction::begin_write(
@@ -303,8 +305,10 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
     cancellation_token.cancel();
 
     // The table has no snapshot, so only metadata.json counts.
-    let metadata_bytes = measured.live_metadata_bytes.unwrap();
-    assert!(metadata_bytes > 0);
+    assert_eq!(
+        measured.live_metadata_bytes,
+        Some(memory_file_length(measured.metadata_location.as_deref().unwrap()).await)
+    );
     assert_eq!(
         (
             measured.status,

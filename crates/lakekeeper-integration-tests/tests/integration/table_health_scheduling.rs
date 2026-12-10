@@ -33,8 +33,8 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    create_generic_table, create_ns, create_table_request, create_view, memory_io_profile,
-    setup_simple, spawn_build_in_queues,
+    create_generic_table, create_ns, create_table_request, create_view, memory_file_length,
+    memory_io_profile, setup_simple, spawn_build_in_queues,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -430,13 +430,9 @@ async fn test_finish_without_commit_schedules_nothing(pool: PgPool) {
         (row.measurement_version, row.status.as_str()),
         (1, "measured")
     );
-    let (_, _, metadata_bytes) = row.sizes.unwrap();
-    assert!(metadata_bytes > 0);
-    assert_eq!(row.sizes, Some((0, 0, metadata_bytes)));
-    assert_eq!(
-        row.result["metadata-location"],
-        serde_json::json!(metadata_location(&pool, table_id).await)
-    );
+    let location = metadata_location(&pool, table_id).await;
+    assert_eq!(row.sizes, Some((0, 0, memory_file_length(&location).await)));
+    assert_eq!(row.result["metadata-location"], serde_json::json!(location));
     let details = execution_details(&pool, task_id).await;
     assert_eq!(
         (&details["measurement-version"], &details["manifests-read"]),

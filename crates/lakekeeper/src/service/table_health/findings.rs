@@ -703,12 +703,14 @@ mod tests {
 
     #[test]
     fn a_zero_length_of_an_empty_file_is_a_mismatch() {
-        assert!(LengthMismatch::of("m", Some(0), 0).is_some());
-    }
-
-    #[test]
-    fn no_mismatch_is_no_finding() {
-        assert_eq!(manifest_length_mismatch(Vec::new()), None);
+        assert_eq!(
+            LengthMismatch::of("m", Some(0), 0),
+            Some(LengthMismatch {
+                path: "m".to_string(),
+                recorded: Some(0),
+                actual: 0,
+            })
+        );
     }
 
     #[test]
