@@ -133,15 +133,11 @@ where
             || token_endpoint.is_some()
             || scope.is_some()
             || api_key.is_some()
+            || allow_http_token_endpoint
         {
             return Err(serde::de::Error::custom(
                 "openfga token_file cannot be combined with client_id, client_secret, \
-                 token_endpoint, scope or api_key",
-            ));
-        }
-        if allow_http_token_endpoint {
-            return Err(serde::de::Error::custom(
-                "openfga allow_http_token_endpoint applies only to client_id, not to token_file",
+                 token_endpoint, scope, api_key or allow_http_token_endpoint",
             ));
         }
         if token_file_refresh_interval < MIN_TOKEN_FILE_REFRESH_INTERVAL {
@@ -509,43 +505,11 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "openfga token_file_refresh_interval must be at least PT2S")]
-    fn test_openfga_token_file_refresh_interval_zero_is_rejected() {
-        figment::Jail::expect_with(|jail| {
-            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
-            jail.set_env(
-                "LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE_REFRESH_INTERVAL",
-                "PT0S",
-            );
-            get_config();
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "openfga token_file_refresh_interval must be at least PT2S")]
-    fn test_openfga_token_file_refresh_interval_below_two_seconds_is_rejected() {
-        figment::Jail::expect_with(|jail| {
-            jail.set_env("LAKEKEEPER_TEST__AUTHZ_BACKEND", "openfga");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__ENDPOINT", "http://localhost");
-            jail.set_env("LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE", "/token");
-            jail.set_env(
-                "LAKEKEEPER_TEST__OPENFGA__TOKEN_FILE_REFRESH_INTERVAL",
-                "PT1.999S",
-            );
-            get_config();
-            Ok(())
-        });
-    }
-
-    #[test]
-    fn test_openfga_token_file_cannot_be_combined_with_other_authentication() {
+    fn test_openfga_token_file_config_is_rejected() {
         const COMBINED: &str = "openfga token_file cannot be combined with client_id, \
-                                client_secret, token_endpoint, scope or api_key";
-        const HTTP: &str =
-            "openfga allow_http_token_endpoint applies only to client_id, not to token_file";
+                                client_secret, token_endpoint, scope, api_key or \
+                                allow_http_token_endpoint";
+        const INTERVAL: &str = "openfga token_file_refresh_interval must be at least PT2S";
         for (label, key, value, expected) in [
             ("api_key", "API_KEY", "api_key", COMBINED),
             ("client_id", "CLIENT_ID", "client_id", COMBINED),
@@ -561,7 +525,19 @@ mod test {
                 "allow_http_token_endpoint",
                 "ALLOW_HTTP_TOKEN_ENDPOINT",
                 "true",
-                HTTP,
+                COMBINED,
+            ),
+            (
+                "refresh interval zero",
+                "TOKEN_FILE_REFRESH_INTERVAL",
+                "PT0S",
+                INTERVAL,
+            ),
+            (
+                "refresh interval below the minimum",
+                "TOKEN_FILE_REFRESH_INTERVAL",
+                "PT1.999S",
+                INTERVAL,
             ),
         ] {
             figment::Jail::expect_with(|jail| {

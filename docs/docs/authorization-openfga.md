@@ -213,9 +213,9 @@ Lakekeeper decides from the shape of the token whether it reads `exp`:
 - Any other token is opaque, and Lakekeeper never reads claims from it. This includes a JWE with five parts. An opaque token is read again after the interval.
 - A three-part token whose payload is not base64url-encoded JSON, or whose `exp` is not a positive number or rounds down to 0, counts as a failed read. Lakekeeper does not guess the lifetime of such a token, because it cannot see when the token expires.
 
-If a read fails, Lakekeeper keeps the last token it read until that token is due, and tries again. Once the token is due and no read has succeeded, requests to OpenFGA fail.
+If a read fails, Lakekeeper keeps the last token until its lifetime ends, and tries again meanwhile. The lifetime ends at the refresh interval after the read, or at the JWT's exp if that comes first. After that, requests to OpenFGA fail until a read succeeds.
 
-Replace the file atomically: write the new token to a temporary file, then rename it over the old one. Kubernetes does this for projected volumes. Lakekeeper does not read the file again when OpenFGA rejects the token, so a rejected token stays in use until it is due.
+Replace the file atomically: write the new token to a temporary file, then rename it over the old one. Kubernetes does this for projected volumes. Lakekeeper does not read the file again when OpenFGA rejects the token, so a rejected token stays in use until Lakekeeper next reads the file.
 
 ### Startup
 
