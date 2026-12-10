@@ -41,6 +41,7 @@ use lakekeeper::{
     service::{
         CatalogNamespaceOps as _, GenericTableId, NamespaceId, State, TableId, TagScope, TagSource,
         TagValueKind, ViewId, authz::AllowAllAuthorizer, events::EventListener,
+        requested_objects::count_tag_statements,
     },
 };
 use lakekeeper_integration_tests::{
@@ -1089,6 +1090,129 @@ async fn test_list_column_tags(pool: PgPool) {
         resp.columns
             .iter()
             .all(|c| c.tags.iter().all(|t| t.tag_definition_id != tbl_def.id))
+    );
+}
+
+/// A tag list answers from the tags its target's resolve read. The resolve reads the
+/// target's own tags, those it inherits and its column tags in one statement, also for an
+/// authorizer that decides on no tags. `count_tag_statements` counts only the resolve's
+/// reads: a store read a route makes by itself does not show in the count.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_tag_lists_answer_from_their_resolve(pool: PgPool) {
+    let (ctx, wh) = setup_catalog(pool).await;
+    let pid = &wh.project_id;
+    let warehouse_id = wh.warehouse_id;
+    let namespace_id = create_nested_namespace(&ctx, warehouse_id, &["tag_ns"]).await;
+    let table_id = create_table_in(&ctx, warehouse_id, &["tag_ns"], "tagged_table").await;
+    for (name, scope) in [
+        ("ns-owner", TagScope::Namespace),
+        ("table-owner", TagScope::Table),
+        ("column-pii", TagScope::Column),
+    ] {
+        create_def(&ctx, pid, name, vec![scope], TagValueKind::Marker, None)
+            .await
+            .unwrap();
+    }
+    Server::set_namespace_tag(
+        warehouse_id,
+        namespace_id,
+        "ns-owner".to_string(),
+        SetTagRequest { value: None },
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .unwrap();
+    Server::set_table_tag(
+        warehouse_id,
+        table_id,
+        "table-owner".to_string(),
+        SetTagRequest { value: None },
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .unwrap();
+    Server::set_table_column_tag(
+        warehouse_id,
+        table_id,
+        "email".to_string(),
+        "column-pii".to_string(),
+        SetTagRequest { value: None },
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .unwrap();
+
+    let (direct, statements) = count_tag_statements(Server::list_table_tags(
+        warehouse_id,
+        table_id,
+        ctx.clone(),
+        request_metadata_with_project(pid),
+        ListTagsQuery::default(),
+    ))
+    .await;
+    let direct = direct.unwrap();
+    assert_eq!(statements, 1, "direct list");
+    assert_eq!(
+        direct
+            .tags
+            .iter()
+            .map(|t| (t.name.as_str(), t.inherited_from.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![("table-owner", None)]
+    );
+
+    let (effective, statements) = count_tag_statements(Server::list_table_tags(
+        warehouse_id,
+        table_id,
+        ctx.clone(),
+        request_metadata_with_project(pid),
+        ListTagsQuery {
+            effective: Some(true),
+        },
+    ))
+    .await;
+    let effective = effective.unwrap();
+    assert_eq!(statements, 1, "effective list");
+    assert_eq!(
+        effective
+            .tags
+            .iter()
+            .map(|t| (t.name.as_str(), t.inherited_from.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("table-owner", None),
+            (
+                "ns-owner",
+                Some(&TagInheritanceSource::Namespace {
+                    warehouse_id,
+                    namespace_id
+                })
+            ),
+        ]
+    );
+
+    let (columns, statements) = count_tag_statements(Server::list_column_tags(
+        warehouse_id,
+        table_id,
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    ))
+    .await;
+    let columns = columns.unwrap();
+    assert_eq!(statements, 1, "column list");
+    assert_eq!(
+        columns
+            .columns
+            .iter()
+            .map(|c| (
+                c.field_id,
+                c.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(2, vec!["column-pii"])]
     );
 }
 

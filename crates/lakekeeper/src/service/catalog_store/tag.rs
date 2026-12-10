@@ -537,7 +537,7 @@ pub fn resolve_effective_tags(
 
 /// The effective tags on ONE object, folded from the direct tags of its chain.
 ///
-/// Gives the same set `?effective=true` returns, from rows read with
+/// The set `?effective=true` returns, from rows read with
 /// [`CatalogStore::list_tags_on_targets_impl`]. `ancestors` lists what the object sits
 /// in, nearest first: for a tabular its namespace, then each parent namespace, then the
 /// warehouse. The order decides which tag wins, and nothing here can check it. Only the
@@ -553,8 +553,8 @@ pub fn resolve_effective_tags(
 /// cannot be an ancestor — a tabular, a column, anything in another warehouse — is skipped
 /// and takes no depth.
 ///
-/// One difference from the API: if the object itself no longer exists, the API returns
-/// nothing, while this still returns its ancestors' tags.
+/// If the object itself no longer exists, this still returns its ancestors' tags. The
+/// tag routes fold only for an object their resolve found.
 ///
 /// [`CatalogStore::list_tags_on_targets_impl`]: crate::service::CatalogStore::list_tags_on_targets_impl
 #[must_use]

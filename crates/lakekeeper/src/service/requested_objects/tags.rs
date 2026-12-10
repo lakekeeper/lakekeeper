@@ -44,7 +44,7 @@ pub type ArcTagsOfRequestedObjects = Arc<TagsOfRequestedObjects>;
 
 impl TagsOfRequestedObjects {
     /// The tags of `reads`, from the rows a read of them returned. A row that belongs to
-    /// none of them is dropped.
+    /// none of them is dropped. The tags of each object are ordered by when they were set.
     #[must_use]
     pub fn from_rows(reads: &[TagsToRead], rows: impl IntoIterator<Item = TagWithName>) -> Self {
         let mut tags = Self::default();
@@ -72,6 +72,9 @@ impl TagsOfRequestedObjects {
                 rows.push(row);
             }
         }
+        for rows in tags.objects.values_mut() {
+            rows.sort_by_key(|row| (row.tag.created_at, *row.tag.tag_id));
+        }
         tags
     }
 
@@ -82,7 +85,7 @@ impl TagsOfRequestedObjects {
         self.objects.contains_key(&target) || self.contains_column_tags_of_tabular_of(target)
     }
 
-    /// The tags attached to `target` itself.
+    /// The tags attached to `target` itself, ordered by when they were set.
     ///
     /// # Errors
     /// [`TagTargetNotRead`] if `target` was not read.
@@ -112,7 +115,7 @@ impl TagsOfRequestedObjects {
         Ok(resolve_effective_tags_from_chain(target, ancestors, &rows))
     }
 
-    /// The column tags of `tabular`, ordered by field id.
+    /// The column tags of `tabular`, ordered by field id, then by when they were set.
     ///
     /// # Errors
     /// [`TagTargetNotRead`] if the columns of `tabular` were not all read.
@@ -126,9 +129,12 @@ impl TagsOfRequestedObjects {
             .filter(|(target, _)| tabular_of_column(**target) == Some(tabular))
             .flat_map(|(_, rows)| rows)
             .collect();
-        rows.sort_by_key(|row| match row.tag.target {
-            TagTarget::Column { field_id, .. } => (field_id, *row.tag.tag_id),
-            _ => (0, *row.tag.tag_id),
+        rows.sort_by_key(|row| {
+            let field_id = match row.tag.target {
+                TagTarget::Column { field_id, .. } => field_id,
+                _ => 0,
+            };
+            (field_id, row.tag.created_at, *row.tag.tag_id)
         });
         Ok(rows)
     }
