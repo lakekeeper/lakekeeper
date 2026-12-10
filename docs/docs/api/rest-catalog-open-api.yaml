@@ -5203,6 +5203,9 @@ components:
           schema:
             $ref: '#/components/schemas/IcebergErrorResponse'
           example: {"error": {"message": "Malformed request", "type": "BadRequestException", "code": 400}}
+        text/plain:
+          schema:
+            type: string
     #  Note that this is a representative example response for use as a shorthand in the spec.
     #  The fields `message` and `type` as indicated here are not presently prescriptive.
     UnauthorizedResponse:
