@@ -35,6 +35,9 @@ use lakekeeper::{
         table_health::PROPERTY_HEALTH_ENABLED,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
+            table_health_enumeration_queue::{
+                self, EnumeratePass, EnumeratePayload, EnumerationTask, schedule_enumeration,
+            },
             table_health_queue::{
                 HealthQueuePayload, HealthRunReason, QUEUE_NAME, TableHealthTask,
             },
@@ -42,8 +45,8 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    create_generic_table, create_ns, create_table_request, create_view, memory_file_length,
-    memory_io_profile, setup_simple, spawn_build_in_queues,
+    create_generic_table, create_ns, create_table_request, create_view, eventually,
+    memory_file_length, memory_io_profile, setup_simple, spawn_build_in_queues,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -1033,4 +1036,260 @@ async fn test_turning_health_off_cancels_waiting_measurements(pool: PgPool) {
             .map(|row| row.next_not_before),
         Some(not_before)
     );
+}
+
+/// The active `table_health_enumeration` tasks: id, due time and payload.
+async fn enumeration_tasks(pool: &PgPool) -> Vec<(Uuid, DateTime<Utc>, serde_json::Value)> {
+    sqlx::query_as::<_, (Uuid, DateTime<Utc>, serde_json::Value)>(
+        "SELECT task_id, scheduled_for, task_data FROM task \
+         WHERE queue_name = 'table_health_enumeration'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The measurement version the warehouse's tables were enumerated for.
+async fn enumerated_version(pool: &PgPool, warehouse_id: WarehouseId) -> Option<i32> {
+    sqlx::query_scalar::<_, i32>(
+        "SELECT enumerated_version FROM health_warehouse WHERE warehouse_id = $1",
+    )
+    .bind(*warehouse_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// Run the warehouse's waiting enumeration and wait until it succeeds.
+async fn run_enumeration(setup: &Setup, task_id: Uuid) {
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let _queues = spawn_build_in_queues(
+        &setup.ctx,
+        Some(Duration::from_millis(100)),
+        cancellation_token.clone(),
+    )
+    .await;
+    assert_eq!(wait_for_final_status(&setup.pool, task_id).await, "success");
+    cancellation_token.cancel();
+}
+
+/// The first pass of an enumeration measures the tables without a result of the current
+/// measurement version, spread over an hour. It schedules the final pass a day later and records
+/// the version.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_enumeration_schedules_the_tables_to_measure(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let new = create_table(&setup, "new").await;
+    let old = create_table(&setup, "old").await;
+    let current = create_table(&setup, "current").await;
+    create_table_with_properties(&setup, "off", &[(PROPERTY_HEALTH_ENABLED, "false")]).await;
+    create_table_keeping_tasks(&setup, "staged", &[], true).await;
+    let not_before = Utc::now() + chrono::TimeDelta::hours(5);
+    insert_health_row(&pool, &setup, old, not_before).await;
+    insert_health_row(&pool, &setup, current, not_before).await;
+    sqlx::query("UPDATE health_iceberg_table SET measurement_version = 0 WHERE table_id = $1")
+        .bind(*old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(health_tasks(&pool).await, vec![]);
+
+    let mut transaction = <PostgresBackend as CatalogStore>::Transaction::begin_write(
+        setup.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    schedule_enumeration::<PostgresBackend>(
+        setup.project_id.clone(),
+        setup.warehouse_id,
+        None,
+        transaction.transaction(),
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let [(first, _, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({ "version": 1, "pass": "first" })
+    );
+
+    let before = Utc::now();
+    run_enumeration(&setup, first).await;
+    let after = Utc::now();
+    let tasks = health_tasks(&pool).await;
+    let mut expected = vec![*new, *old];
+    expected.sort();
+    assert_eq!(
+        tasks.iter().map(|task| task.entity_id).collect::<Vec<_>>(),
+        expected
+    );
+    for task in &tasks {
+        assert_eq!(task.payload, serde_json::json!({ "reason": "enumeration" }));
+        assert!(task.scheduled_for >= before);
+        assert!(task.scheduled_for <= after + chrono::TimeDelta::hours(1));
+    }
+    let [(_, final_due, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({ "version": 1, "pass": "final" })
+    );
+    assert!(final_due >= before + chrono::TimeDelta::hours(24));
+    assert!(final_due <= after + chrono::TimeDelta::hours(24));
+    assert_eq!(enumerated_version(&pool, setup.warehouse_id).await, Some(1));
+}
+
+/// Where the warehouse is off, an enumeration measures only the tables whose property is true. The
+/// final pass schedules no further pass and records no version.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_final_enumeration_follows_the_switches(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    set_health_config(&setup, serde_json::json!({})).await;
+    create_table(&setup, "unset").await;
+    let on = create_table_with_properties(&setup, "on", &[(PROPERTY_HEALTH_ENABLED, "on")]).await;
+
+    let mut transaction = <PostgresBackend as CatalogStore>::Transaction::begin_write(
+        setup.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    let task_id = *EnumerationTask::schedule_task::<PostgresBackend>(
+        ScheduleTaskMetadata {
+            project_id: setup.project_id.clone(),
+            parent_task_id: None,
+            scheduled_for: None,
+            entity: TaskEntity::Warehouse {
+                warehouse_id: setup.warehouse_id,
+            },
+            resource_demand: None,
+        },
+        EnumeratePayload {
+            version: 1,
+            pass: EnumeratePass::Final,
+        },
+        transaction.transaction(),
+    )
+    .await
+    .unwrap()
+    .inserted()
+    .unwrap();
+    transaction.commit().await.unwrap();
+
+    run_enumeration(&setup, task_id).await;
+    assert_eq!(
+        health_tasks(&pool)
+            .await
+            .iter()
+            .map(|task| task.entity_id)
+            .collect::<Vec<_>>(),
+        vec![*on]
+    );
+    assert_eq!(enumeration_tasks(&pool).await, vec![]);
+    assert_eq!(enumerated_version(&pool, setup.warehouse_id).await, None);
+}
+
+/// Turning the warehouse switch on schedules the first pass of an enumeration, due at once.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_turning_health_on_enumerates_the_warehouse(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    set_health_config(&setup, serde_json::json!({})).await;
+    assert_eq!(enumeration_tasks(&pool).await, vec![]);
+
+    let before = Utc::now();
+    set_health_config(&setup, serde_json::json!({ "enable-table-health": true })).await;
+    let after = Utc::now();
+    let [(_, due, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({ "version": 1, "pass": "first" })
+    );
+    assert!(due >= before);
+    assert!(due <= after);
+}
+
+/// A worker process schedules an enumeration an hour after its start of each warehouse where
+/// health is on and whose tables were not enumerated for the current measurement version.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_server_start_enumerates_warehouses(pool: PgPool) {
+    let (ctx, warehouse) = lakekeeper_integration_tests::setup(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        3,
+        None,
+    )
+    .await;
+    let (_, enumerated, _) = warehouse.additional_warehouses[0].clone();
+    let (_, off, _) = warehouse.additional_warehouses[1].clone();
+    sqlx::query(
+        "INSERT INTO health_warehouse (warehouse_id, enumerated_version, enumerated_at) \
+         VALUES ($1, 1, now())",
+    )
+    .bind(*enumerated)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE task_config SET config = '{}' WHERE warehouse_id = $1")
+        .bind(*off)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let before = Utc::now();
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let _queues = spawn_build_in_queues(
+        &ctx,
+        Some(Duration::from_millis(100)),
+        cancellation_token.clone(),
+    )
+    .await;
+    eventually("an enumeration is scheduled", || async {
+        !enumeration_tasks(&pool).await.is_empty()
+    })
+    .await;
+    let after = Utc::now();
+    cancellation_token.cancel();
+    let tasks = sqlx::query_as::<_, (Uuid, DateTime<Utc>, serde_json::Value)>(
+        "SELECT warehouse_id, scheduled_for, task_data FROM task \
+         WHERE queue_name = 'table_health_enumeration'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let [(warehouse_id, due, payload)] = tasks.try_into().unwrap();
+    assert_eq!(warehouse_id, *warehouse.warehouse_id);
+    assert_eq!(
+        payload,
+        serde_json::json!({ "version": 1, "pass": "first" })
+    );
+    assert!(due >= before + chrono::TimeDelta::hours(1));
+    assert!(due <= after + chrono::TimeDelta::hours(1));
+}
+
+/// Users can't schedule an enumeration through the manual schedule route.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_manual_schedule_refuses_enumeration(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table(&setup, "t").await;
+    let err = ApiServer::schedule_task(
+        setup.warehouse_id,
+        &table_health_enumeration_queue::QUEUE_NAME,
+        ScheduleTaskRequest {
+            entity: WarehouseTaskEntityId::Table { table_id },
+            scheduled_for: None,
+            payload: Some(serde_json::json!({ "version": 1, "pass": "first" })),
+        },
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (400, "QueueNotUserSchedulable")
+    );
+    assert_eq!(enumeration_tasks(&pool).await, vec![]);
 }

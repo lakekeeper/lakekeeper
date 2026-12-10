@@ -28,6 +28,7 @@ use super::{
     RetryDecision, ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData,
     TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration,
     UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
+    table_health_enumeration_queue,
 };
 use crate::{
     CONFIG, CancellationToken, WarehouseId,
@@ -187,10 +188,9 @@ pub enum HealthRunReason {
     /// A user scheduled it.
     #[default]
     Manual,
-    /// All tables of the warehouse were scheduled, after the measurement version changed.
+    /// The warehouse's tables were enumerated, after health was turned on or the measurement
+    /// version changed.
     Enumeration,
-    /// A queue config of the warehouse changed.
-    Setting,
 }
 
 /// The payload of a measurement of a table. Unknown fields are ignored, so a server reads the
@@ -272,12 +272,14 @@ pub(crate) async fn schedule_new_table<C: CatalogStore>(
     schedule_measurements::<C>(project_id, table.warehouse_id, tables, transaction).await
 }
 
-/// Apply a change of the warehouse switch, before the config save stores it: turning it off
-/// cancels the waiting measurements of tables where health is then off. Stored results stay.
+/// Apply a change of the warehouse switch, before the config save stores it: turning it on
+/// schedules an enumeration of the warehouse, turning it off cancels the waiting measurements of
+/// tables where health is then off. Stored results stay.
 ///
 /// # Errors
 /// Returns an error if the config can't be read or a store call fails.
 pub(crate) async fn apply_queue_config<C: CatalogStore>(
+    project_id: ArcProjectId,
     warehouse_id: WarehouseId,
     config: &serde_json::Value,
     transaction: &mut C::Transaction,
@@ -294,7 +296,15 @@ pub(crate) async fn apply_queue_config<C: CatalogStore>(
     let was_enabled = C::health_not_before(warehouse_id, &[], transaction.transaction())
         .await?
         .warehouse_enabled;
-    if was_enabled && !enabled {
+    if enabled && !was_enabled {
+        table_health_enumeration_queue::schedule_enumeration::<C>(
+            project_id,
+            warehouse_id,
+            None,
+            transaction.transaction(),
+        )
+        .await?;
+    } else if was_enabled && !enabled {
         let task_ids = C::list_waiting_health_measurements(warehouse_id, transaction.transaction())
             .await?
             .into_iter()

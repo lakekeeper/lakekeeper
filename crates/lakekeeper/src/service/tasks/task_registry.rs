@@ -625,8 +625,8 @@ impl TaskQueueRegistry {
         poll_interval: Duration,
     ) -> &Self {
         use super::{
-            table_health_queue, tabular_expiration_queue, tabular_purge_queue,
-            task_log_cleanup_queue,
+            table_health_enumeration_queue, table_health_queue, tabular_expiration_queue,
+            tabular_purge_queue, task_log_cleanup_queue,
         };
 
         let catalog_state_clone_for_tabular_expiration = catalog_state.clone();
@@ -710,6 +710,8 @@ impl TaskQueueRegistry {
         })
         .await;
 
+        table_health_enumeration_queue::register::<C>(self, catalog_state.clone(), poll_interval)
+            .await;
         table_health_queue::register::<C, S>(
             self,
             catalog_state,

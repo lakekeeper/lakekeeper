@@ -116,6 +116,7 @@ pub(crate) async fn set_task_queue_config<C: CatalogStore, A: Authorizer, S: Sec
         && queue_name == &*table_health_queue::QUEUE_NAME
     {
         table_health_queue::apply_queue_config::<C>(
+            project_id.clone(),
             warehouse_id,
             &request.queue_config.0,
             &mut transaction,

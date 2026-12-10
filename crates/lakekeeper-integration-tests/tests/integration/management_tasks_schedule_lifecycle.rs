@@ -1013,6 +1013,7 @@ async fn queue_without_user_configuration_is_listed_in_server_info(pool: PgPool)
         vec![
             "soft_deletion",
             "table_health",
+            "table_health_enumeration",
             "tabular_purge",
             "task_log_cleanup",
             "test_unconfigurable_project",

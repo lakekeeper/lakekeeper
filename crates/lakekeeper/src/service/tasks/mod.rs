@@ -38,6 +38,7 @@ pub use task_registry::{
 };
 #[cfg(feature = "router")]
 pub(crate) use task_registry::{DemandLookupError, DemandTarget};
+pub mod table_health_enumeration_queue;
 pub mod table_health_queue;
 pub mod tabular_expiration_queue;
 pub mod tabular_purge_queue;
