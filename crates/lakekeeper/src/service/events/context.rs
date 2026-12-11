@@ -232,8 +232,8 @@ pub enum ActionContextKey {
     Name(String),
     /// The privileges named when `privilege_scope` is `only`; `[]` when it is `every`.
     NarrowedPrivileges(Vec<String>),
-    /// The value a tag change sets. Absent when it sets a marker, a tag without a value, and
-    /// when it removes the tag.
+    /// The value a tag change asks to set. Absent when it sets a marker, a tag without a value,
+    /// and when it removes the tag.
     NewTagValue(String),
     /// The one principal whose grants are in range, as `{"user": …}` or `{"role": …}`, present when `principal_scope` is `one`. A user also carries `email` when audit records carry emails and it is known.
     Principal(SubjectRecord<'static>),
@@ -268,10 +268,11 @@ pub enum ActionContextKey {
     Source(Vec<String>),
     /// The table id the client requested.
     TableId(String),
-    /// `set` when a tag change sets the tag, `remove` when it removes it.
+    /// `set` when a tag change asks to set the tag, `remove` when it asks to remove it.
     TagChange(Wire<TagValueChange>),
-    /// The tag a tag change addresses, as its definition spells it; as the request names it
-    /// when no definition has that name.
+    /// The tag a tag change addresses. A tag route names it as its definition spells it, or as
+    /// the request does when no definition has that name. A batch check names it as the request
+    /// does.
     TagName(String),
     /// The branch or tag references the commit targets.
     TargetRefs(Vec<String>),

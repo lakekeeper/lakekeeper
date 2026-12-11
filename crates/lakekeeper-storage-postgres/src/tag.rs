@@ -520,8 +520,11 @@ impl TagRow {
 /// (so `updated_at` is not bumped) and `changed = false` (so the caller skips the change
 /// event). Any other stored state fails with [`TagConcurrentUpdate`]. An update that finds
 /// nothing while the next read finds the expected value runs again, as described at
-/// [`TAG_WRITE_ATTEMPTS`]. Maps a missing definition / missing target to typed errors; value
-/// legality is validated by the caller.
+/// [`TAG_WRITE_ATTEMPTS`]. Only the insert, when `expected_tag` is `None`, maps a missing
+/// definition or target to its typed error. When the target was permanently deleted after the
+/// caller read its tag, the update and the read back find no row and fail with
+/// [`TagConcurrentUpdate`].
+/// Value legality is validated by the caller.
 pub(crate) async fn apply_tag(
     tag_id: TagId,
     tag_definition_id: TagDefinitionId,

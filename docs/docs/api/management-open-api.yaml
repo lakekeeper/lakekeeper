@@ -17276,8 +17276,9 @@ components:
         tag_name:
           type: string
           description: |-
-            Name of the tag, as its definition spells it, whatever case the request used. A name
-            that matches no definition stays as the request spells it, and the change fails.
+            Name of the tag. A tag route names it as its definition spells it, whatever case the
+            request used; a name that matches no definition stays as the request spells it, and the
+            change fails. A batch check passes the name as the request spells it.
     TagDefinition:
       type: object
       required:

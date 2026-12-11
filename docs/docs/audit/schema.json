@@ -444,15 +444,15 @@
               },
               "new_tag_value": {
                 "type": "string",
-                "description": "The value a tag change sets. Absent when it sets a marker, a tag without a value, and\nwhen it removes the tag."
+                "description": "The value a tag change asks to set. Absent when it sets a marker, a tag without a value,\nand when it removes the tag."
               },
               "tag_change": {
                 "$ref": "#/$defs/TagValueChange",
-                "description": "`set` when a tag change sets the tag, `remove` when it removes it."
+                "description": "`set` when a tag change asks to set the tag, `remove` when it asks to remove it."
               },
               "tag_name": {
                 "type": "string",
-                "description": "The tag a tag change addresses, as its definition spells it; as the request names it\nwhen no definition has that name."
+                "description": "The tag a tag change addresses. A tag route names it as its definition spells it, or as\nthe request does when no definition has that name. A batch check names it as the request\ndoes."
               }
             }
           }
