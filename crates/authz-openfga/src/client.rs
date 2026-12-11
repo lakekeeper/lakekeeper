@@ -8,7 +8,9 @@ use openfga_client::{
 };
 
 use super::{AUTH_CONFIG, OpenFGAAuthorizer, OpenFGAError, OpenFGAResult};
-use crate::{config::OpenFGAAuth, migration::get_active_auth_model};
+use crate::{
+    config::OpenFGAAuth, migration::get_active_auth_model, token_file::token_file_authorizer,
+};
 
 pub type UnauthenticatedOpenFGAAuthorizer = OpenFGAAuthorizer;
 pub type BearerOpenFGAAuthorizer = OpenFGAAuthorizer;
@@ -50,6 +52,17 @@ pub async fn new_client_from_default_config() -> OpenFGAResult<BasicOpenFgaServi
         OpenFGAAuth::ApiKey(k) => {
             tracing::info!("Building OpenFGA Client with API Key Authorization.");
             BasicOpenFgaServiceClient::new_with_basic_auth(endpoint, k.as_str())
+        }
+        OpenFGAAuth::TokenFile {
+            path,
+            refresh_interval,
+        } => {
+            tracing::info!(
+                "Building OpenFGA Client with a token from a file. Token File: {}, read again at the latest after {refresh_interval:?}",
+                path.display()
+            );
+            let authorizer = token_file_authorizer(path, *refresh_interval).await?;
+            BasicOpenFgaServiceClient::new_with_authorizer(endpoint, &authorizer)
         }
     };
 
