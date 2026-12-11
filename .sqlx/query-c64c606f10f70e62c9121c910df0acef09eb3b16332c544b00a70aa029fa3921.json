@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n                DELETE FROM tag\n                WHERE warehouse_id = $1\n                  AND namespace_id IS NOT DISTINCT FROM $2\n                  AND tabular_id IS NOT DISTINCT FROM $3\n                  AND field_id IS NOT DISTINCT FROM $4\n                  AND tag_definition_id = $5\n                  AND source = $6\n                  AND value IS NOT DISTINCT FROM $7\n                RETURNING tag_id, value, created_at, updated_at\n                ",
+  "query": "\n                    UPDATE tag SET value = $2\n                    WHERE tag_id = $1 AND value IS NOT DISTINCT FROM $3\n                    RETURNING tag_id, value, created_at, updated_at\n                    ",
   "describe": {
     "columns": [
       {
@@ -51,20 +51,7 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid",
-        "Uuid",
-        "Int4",
-        "Uuid",
-        {
-          "Custom": {
-            "name": "tag_source",
-            "kind": {
-              "Enum": [
-                "manual"
-              ]
-            }
-          }
-        },
+        "Text",
         "Text"
       ]
     },
@@ -75,5 +62,5 @@
       true
     ]
   },
-  "hash": "c9bdad48a71d6d4bbd0367cfd2c82599751940e111ad29ca489a1c182bc70962"
+  "hash": "c64c606f10f70e62c9121c910df0acef09eb3b16332c544b00a70aa029fa3921"
 }
