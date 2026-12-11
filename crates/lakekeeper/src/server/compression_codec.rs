@@ -34,18 +34,20 @@ impl<T: PropertyMap> PropertyMap for Arc<T> {
 
 pub(crate) const PROPERTY_METADATA_COMPRESSION_CODEC: &str = "write.metadata.compression-codec";
 
-/// Most bytes a gzip-compressed file is decompressed to. A larger one is refused: a small
-/// compressed file can expand without bound.
-const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Most bytes [`decompress_metadata`] and [`CompressionCodec::decompress`] decompress a
+/// gzip-compressed file to. They refuse a larger one: a small compressed file can expand without
+/// bound. [`metadata_reader`] has no limit.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 
 /// A metadata file's content, decompressed if it is gzip-compressed. Compression is recognized by
-/// the gzip magic number, not by the file name. For a file that decompresses to more than 512
-/// `MiB`, see [`metadata_reader`].
+/// the gzip magic number, not by the file name. For a file that decompresses to more than
+/// [`MAX_DECOMPRESSED_BYTES`], see [`metadata_reader`].
 ///
 /// # Errors
-/// Fails on a corrupt gzip stream, or one that decompresses to more than 512 `MiB`.
+/// Fails on a corrupt gzip stream, or one that decompresses to more than
+/// [`MAX_DECOMPRESSED_BYTES`].
 pub fn decompress_metadata(content: &[u8]) -> std::io::Result<Cow<'_, [u8]>> {
     match MetadataReader::new(content) {
         MetadataReader::Plain(content) => Ok(Cow::Borrowed(content)),
