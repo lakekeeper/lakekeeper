@@ -92,7 +92,7 @@ strum = { workspace = true }
 strum_macros = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
 tokio-metrics = { workspace = true }
 tokio-util = { workspace = true }
 tower = { workspace = true, optional = true }

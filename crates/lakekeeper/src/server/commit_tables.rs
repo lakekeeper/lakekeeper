@@ -48,9 +48,9 @@ pub(crate) fn ensure_format_version_upgrades_allowed(
 
 /// Reject a commit that would rebind an existing schema id to different content.
 ///
-/// Iceberg treats a schema id as an immutable handle to a fixed set of columns, and the
-/// normalized schema store diffs stored schemas by id — so silently changing the content of a
-/// shared id would leave stale columns persisted (and desync any identity keyed on them).
+/// Iceberg treats a schema id as an immutable handle to a fixed set of columns. The normalized
+/// view schema store diffs stored schemas by id, so changing the content of a shared view schema
+/// id would leave stale columns persisted. The table store rewrites such a schema in place.
 /// Ordinary schema evolution never trips this (new content always gets a fresh id), but a commit
 /// that removes a schema and adds another in the same request can make the builder recycle the
 /// freed id onto different content. Compare by structural content (fields + identifier ids),
@@ -1291,9 +1291,8 @@ mod tests {
         assert_eq!(m1.current_schema_id(), 0);
 
         // In ONE commit: remove schema 1 and add a structurally different schema. Because 1 was the
-        // highest (non-current) id, the builder recycles id 1 onto the new content. The normalized
-        // store diffs schemas by id, so it would leave schema 1's old columns persisted — the guard
-        // must reject this outright.
+        // highest (non-current) id, the builder recycles id 1 onto the new content. Iceberg schema
+        // ids are immutable, so the guard rejects this outright.
         let schema_c = Schema::builder()
             .with_fields(vec![
                 NestedField::required(1, "id", iceberg::spec::Type::Primitive(PrimitiveType::Int))

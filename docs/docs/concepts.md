@@ -105,7 +105,7 @@ The Server is the highest entity in Lakekeeper, representing a single instance o
 
 ### Project
 
-For single-company setups, we recommend using a single Project setup, which is the default. Unless `LAKEKEEPER__ENABLE_DEFAULT_PROJECT` is explicitly set to `false`, a default project is created during [bootstrapping](./bootstrap.md) with the nil UUID.
+For single-company setups, we recommend using one Project, which is the default. Unless `LAKEKEEPER__ENABLE_DEFAULT_PROJECT` is explicitly set to `false`, a default project is created during [bootstrapping](./bootstrap.md) with the nil UUID. To also stop users from creating more projects, set `LAKEKEEPER__SINGLE_PROJECT` to `true`. The UI can then hide project selection.
 
 ### Warehouse
 

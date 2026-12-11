@@ -91,8 +91,65 @@ pub(super) async fn insert_schemas(
             .append_detail("Failed to insert schema anchor")
     })?;
 
-    // Accumulate every schema's fields into one batch and issue a single bulk write, instead of one
-    // flush per schema.
+    schema_field_batch(&schemas, warehouse_id, table_id)?
+        .flush(transaction)
+        .await
+        .map_err(InternalBackendErrors::CatalogBackendError)?;
+
+    Ok(())
+}
+
+/// Rewrites the fields of schemas that keep their id with other content. A field that stays in
+/// any schema keeps its `tabular_field` row, and with it its column tags.
+pub(super) async fn replace_schemas(
+    schema_iter: impl ExactSizeIterator<Item = &SchemaRef>,
+    transaction: &mut Transaction<'_, Postgres>,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+) -> Result<(), InternalBackendErrors> {
+    if schema_iter.len() == 0 {
+        return Ok(());
+    }
+
+    let schemas: Vec<&SchemaRef> = schema_iter.collect();
+    let ids: Vec<i32> = schemas.iter().map(|s| s.schema_id()).collect();
+    let mut batch = schema_field_batch(&schemas, warehouse_id, table_id)?;
+    let (kept_schema_ids, kept_field_ids) = (batch.schema_ids.clone(), batch.field_ids.clone());
+    batch
+        .flush(transaction)
+        .await
+        .map_err(InternalBackendErrors::CatalogBackendError)?;
+
+    // After the upsert, so a field that moves to another of these schemas keeps a row throughout
+    // and the GC trigger leaves its `tabular_field` row alone.
+    let _ = sqlx::query!(
+        r#"DELETE FROM schema_field f
+           WHERE f.warehouse_id = $1 AND f.tabular_id = $2 AND f.schema_id = ANY($3::INT[])
+             AND NOT EXISTS (
+               SELECT 1 FROM UNNEST($4::INT[], $5::INT[]) AS u(schema_id, field_id)
+               WHERE u.schema_id = f.schema_id AND u.field_id = f.field_id)"#,
+        *warehouse_id,
+        *table_id,
+        &ids,
+        &kept_schema_ids,
+        &kept_field_ids,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| {
+        e.into_catalog_backend_error()
+            .append_detail("Failed to remove replaced schema fields")
+    })?;
+
+    Ok(())
+}
+
+/// Every field of `schemas`, in one batch for a single bulk write.
+fn schema_field_batch(
+    schemas: &[&SchemaRef],
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+) -> Result<SchemaFieldBatch, InternalBackendErrors> {
     let mut batch = SchemaFieldBatch::default();
     for s in schemas {
         let flat = normalized_schema::flatten_schema(s).map_err(|e| {
@@ -103,12 +160,7 @@ pub(super) async fn insert_schemas(
         })?;
         batch.push_schema(*warehouse_id, *table_id, s.schema_id(), &flat);
     }
-    batch
-        .flush(transaction)
-        .await
-        .map_err(InternalBackendErrors::CatalogBackendError)?;
-
-    Ok(())
+    Ok(batch)
 }
 
 pub(super) async fn set_current_schema(
@@ -161,6 +213,7 @@ pub(super) async fn remove_partition_specs(
     Ok(())
 }
 
+/// Inserts `partition_specs`. A spec already present under its id takes the new content.
 pub(crate) async fn insert_partition_specs(
     partition_specs: impl ExactSizeIterator<Item = &PartitionSpecRef>,
     transaction: &mut Transaction<'_, Postgres>,
@@ -184,7 +237,9 @@ pub(crate) async fn insert_partition_specs(
 
     let _ = sqlx::query!(
         r#"INSERT INTO table_partition_spec(partition_spec_id, table_id, warehouse_id, partition_spec)
-               SELECT sid, $2, $3, s FROM UNNEST($1::INT[], $4::JSONB[]) u(sid, s)"#,
+           SELECT sid, $2, $3, s FROM UNNEST($1::INT[], $4::JSONB[]) u(sid, s)
+           ON CONFLICT (warehouse_id, table_id, partition_spec_id)
+           DO UPDATE SET partition_spec = EXCLUDED.partition_spec"#,
         &spec_ids,
         *table_id,
         *warehouse_id,
@@ -250,6 +305,7 @@ pub(crate) async fn remove_sort_orders(
     Ok(())
 }
 
+/// Inserts `sort_orders_iter`. A sort order already present under its id takes the new content.
 pub(crate) async fn insert_sort_orders(
     sort_orders_iter: impl ExactSizeIterator<Item = &SortOrderRef>,
     transaction: &mut Transaction<'_, Postgres>,
@@ -273,7 +329,9 @@ pub(crate) async fn insert_sort_orders(
 
     let _ = sqlx::query!(
         r#"INSERT INTO table_sort_order(sort_order_id, table_id, warehouse_id, sort_order)
-           SELECT sid, $2, $3, s FROM UNNEST($1::BIGINT[], $4::JSONB[]) u(sid, s)"#,
+           SELECT sid, $2, $3, s FROM UNNEST($1::BIGINT[], $4::JSONB[]) u(sid, s)
+           ON CONFLICT (warehouse_id, table_id, sort_order_id)
+           DO UPDATE SET sort_order = EXCLUDED.sort_order"#,
         &sort_order_ids,
         *table_id,
         *warehouse_id,
@@ -674,6 +732,8 @@ pub(crate) async fn set_table_properties(
     Ok(())
 }
 
+/// Inserts `partition_statistics`. Statistics already present for their snapshot take the new
+/// content.
 pub(super) async fn insert_partition_statistics(
     warehouse_id: WarehouseId,
     table_id: TableId,
@@ -696,7 +756,10 @@ pub(super) async fn insert_partition_statistics(
 
     let _ = sqlx::query!(
         r#"INSERT INTO partition_statistics(table_id, warehouse_id, snapshot_id, statistics_path, file_size_in_bytes)
-           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[]) u"#,
+           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[]) u
+           ON CONFLICT (warehouse_id, table_id, snapshot_id) DO UPDATE SET
+               statistics_path = EXCLUDED.statistics_path,
+               file_size_in_bytes = EXCLUDED.file_size_in_bytes"#,
         &snapshot_ids,
         *table_id,
         *warehouse_id,
@@ -736,6 +799,7 @@ pub(super) async fn remove_partition_statistics(
     Ok(())
 }
 
+/// Inserts `statistics`. Statistics already present for their snapshot take the new content.
 pub(super) async fn insert_table_statistics(
     warehouse_id: WarehouseId,
     table_id: TableId,
@@ -767,7 +831,13 @@ pub(super) async fn insert_table_statistics(
 
     let _ = sqlx::query!(
         r#"INSERT INTO table_statistics(table_id, warehouse_id, snapshot_id, statistics_path, file_size_in_bytes, file_footer_size_in_bytes, key_metadata, blob_metadata)
-           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[], $6::BIGINT[], $7::TEXT[], $8::JSONB[]) u"#,
+           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[], $6::BIGINT[], $7::TEXT[], $8::JSONB[]) u
+           ON CONFLICT (warehouse_id, table_id, snapshot_id) DO UPDATE SET
+               statistics_path = EXCLUDED.statistics_path,
+               file_size_in_bytes = EXCLUDED.file_size_in_bytes,
+               file_footer_size_in_bytes = EXCLUDED.file_footer_size_in_bytes,
+               key_metadata = EXCLUDED.key_metadata,
+               blob_metadata = EXCLUDED.blob_metadata"#,
         &snapshot_ids,
         *table_id,
         *warehouse_id,
@@ -938,6 +1008,7 @@ impl SchemaFieldBatch {
 
     /// Issue the two bulk INSERTs (the tabular_field spine first so the schema_field FK is
     /// satisfied, then schema_field) and clear all arrays so the batch can be reused. No-op when empty.
+    /// A schema_field row already present takes the batch's content.
     pub(crate) async fn flush(
         &mut self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -999,7 +1070,13 @@ impl SchemaFieldBatch {
                 $14::bool[]
             ) AS u(warehouse_id, tabular_id, schema_id, field_id, parent_field_id, ordinal, name,
                    required, doc, type_kind, type_params, initial_default, write_default,
-                   is_identifier)"#,
+                   is_identifier)
+            ON CONFLICT (warehouse_id, tabular_id, schema_id, field_id) DO UPDATE SET
+                parent_field_id = EXCLUDED.parent_field_id, ordinal = EXCLUDED.ordinal,
+                name = EXCLUDED.name, required = EXCLUDED.required, doc = EXCLUDED.doc,
+                type_kind = EXCLUDED.type_kind, type_params = EXCLUDED.type_params,
+                initial_default = EXCLUDED.initial_default,
+                write_default = EXCLUDED.write_default, is_identifier = EXCLUDED.is_identifier"#,
             &self.warehouse_ids,
             &self.tabular_ids,
             &self.schema_ids,

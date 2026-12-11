@@ -142,7 +142,7 @@ pub struct LicenseStatus {
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-#[allow(clippy::struct_excessive_bools)]
+#[allow(clippy::struct_excessive_bools)] // Each flag is its own field of the JSON response.
 pub struct ServerInfo {
     /// Deprecated alias of `lakekeeper-version`. Always equal to it; kept
     /// for clients that read the plain `version` field. New clients should
@@ -174,6 +174,11 @@ pub struct ServerInfo {
     /// Default Project ID. Null if not set
     #[cfg_attr(feature = "open-api", schema(value_type = Option::<String>))]
     pub default_project_id: Option<ArcProjectId>,
+    /// If true, the server creates no project other than the default project
+    /// and refuses to delete the default project. Clients should hide project
+    /// selection. Other projects that exist keep working and can be reached by
+    /// their ID.
+    pub single_project: bool,
     /// `AuthZ` backend in use.
     pub authz_backend: String,
     /// If using AWS system identities for S3 storage profiles are enabled.
@@ -534,6 +539,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             bootstrapped: !server_data.is_open_for_bootstrap(),
             server_id: *server_data.server_id(),
             default_project_id: DEFAULT_PROJECT_ID.clone(),
+            single_project: CONFIG.single_project,
             authz_backend: A::implementation_name().to_string(),
             aws_system_identities_enabled: CONFIG.enable_aws_system_credentials,
             azure_system_identities_enabled: CONFIG.enable_azure_system_credentials,

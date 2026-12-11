@@ -62,6 +62,7 @@ use crate::{
             validation::{
                 ProbeDeadlines, ReportBuilder, SKIPPED_BY_CONFIG, SKIPPED_PREREQUISITE,
                 STORAGE_CHECKS, ValidationCheck, ValidationCheckName, ValidationReport, elapsed_ms,
+                explain_unanswered_checks,
             },
         },
     },
@@ -700,9 +701,10 @@ impl StorageProfile {
             request_metadata.received_at(),
             CONFIG.max_request_time,
         );
-        Box::pin(self.access_probes(credential, location, request_metadata, deadlines))
-            .await
-            .into_result()
+        let mut report =
+            Box::pin(self.access_probes(credential, location, request_metadata, deadlines)).await;
+        explain_unanswered_checks(&mut report.checks, &self.configured_hosts(), deadlines).await;
+        report.into_result()
     }
 
     /// Validate physical access, reporting the outcome of every individual probe.
@@ -749,6 +751,7 @@ impl StorageProfile {
         let mut checks = access.checks;
         checks.push(cors);
         checks.push(bucket_policy);
+        explain_unanswered_checks(&mut checks, &self.configured_hosts(), deadlines).await;
         ValidationReport::new(checks)
     }
 
@@ -834,6 +837,39 @@ impl StorageProfile {
         );
         tracing::debug!("Access validation finished");
         report.build()
+    }
+
+    /// The hosts this profile sets for Lakekeeper to connect to. Hosts that the storage
+    /// type fixes, such as those of AWS, Azure and Google, are not included.
+    fn configured_hosts(&self) -> Vec<url::Host> {
+        let host_of = |url: &Option<url::Url>| {
+            url.as_ref()
+                .and_then(url::Url::host)
+                .map(|host| host.to_owned())
+        };
+        let mut hosts: Vec<url::Host> = match self {
+            StorageProfile::S3(profile) => profile.endpoint_hosts(),
+            StorageProfile::Stackit(profile) if profile.endpoint.is_some() => profile
+                .to_s3()
+                .map(|profile| profile.endpoint_hosts())
+                .unwrap_or_default(),
+            StorageProfile::Stackit(_) => Vec::new(),
+            StorageProfile::Adls(profile) => profile
+                .custom_account_host()
+                .map(url::Host::Domain)
+                .into_iter()
+                .chain(host_of(&profile.authority_host))
+                .collect(),
+            StorageProfile::OneLake(profile) => {
+                host_of(&profile.authority_host).into_iter().collect()
+            }
+            StorageProfile::Gcs(_) => Vec::new(),
+            #[cfg(feature = "test-utils")]
+            StorageProfile::Memory(_) => Vec::new(),
+        };
+        // An S3 profile often uses the same host for the bucket, the endpoint and STS.
+        hosts.dedup();
+        hosts
     }
 
     /// Whether the profile vends temporary credentials to clients.
@@ -1887,6 +1923,84 @@ mod validate_access_report_tests {
             "{:?}",
             report.checks
         );
+        // A check that ran out of time names the host the profile points to.
+        assert!(
+            error_of(ValidationCheckName::Cleanup)
+                .ends_with(" The storage profile points to `127.0.0.1`."),
+            "{:?}",
+            report.checks
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_storage_names_its_endpoint() {
+        let (mut profile, credential) = unreachable_s3_profile();
+        profile.normalize(Some(&credential)).expect("well-formed");
+
+        let error = profile
+            .validate_access(
+                Some(&credential),
+                None,
+                &RequestMetadata::new_unauthenticated(),
+            )
+            .await
+            .expect_err("nothing listens on the endpoint");
+
+        assert!(
+            error.message.ends_with(
+                " Lakekeeper got no response from the storage. The storage profile points to \
+                 `127.0.0.1`. Check that these hosts resolve and that no firewall or egress rule \
+                 of this server blocks them."
+            ),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn configured_hosts_name_each_host_once() {
+        let s3 = |path_style_access: bool| -> StorageProfile {
+            S3Profile::builder()
+                .bucket("test-bucket".to_string())
+                .region("local".to_string())
+                .endpoint("https://minio.example.com:9000".parse().unwrap())
+                .sts_endpoint("https://minio.example.com:9000/sts".parse().unwrap())
+                .sts_enabled(true)
+                .path_style_access(path_style_access)
+                .flavor(S3Flavor::S3Compat)
+                .build()
+                .into()
+        };
+        let domain = |host: &str| url::Host::Domain(host.to_string());
+        assert_eq!(s3(true).configured_hosts(), [domain("minio.example.com")]);
+        // With virtual-hosted addressing, the bucket has a host of its own.
+        assert_eq!(
+            s3(false).configured_hosts(),
+            [
+                domain("test-bucket.minio.example.com"),
+                domain("minio.example.com")
+            ]
+        );
+
+        let adls: StorageProfile = GenericAdlsProfile {
+            filesystem: "filesystem".to_string(),
+            key_prefix: None,
+            account_name: "account".to_string(),
+            authority_host: Some("https://login.example.com".parse().unwrap()),
+            host: Some("dfs.example.com".to_string()),
+            sas_token_validity_seconds: None,
+            allow_alternative_protocols: false,
+            sas_enabled: true,
+            storage_layout: None,
+        }
+        .into();
+        assert_eq!(
+            adls.configured_hosts(),
+            [
+                url::Host::Domain("account.dfs.example.com".to_string()),
+                url::Host::Domain("login.example.com".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1910,7 +2024,7 @@ mod validate_access_report_tests {
     #[tokio::test]
     async fn unreachable_storage_is_a_cors_warning_not_a_failure() {
         let (mut profile, credential) = unreachable_s3_profile();
-        // LoQE, and so the CORS check, needs vended credentials.
+        // The SQL page, and so the CORS check, needs vended credentials.
         if let StorageProfile::S3(s3) = &mut profile {
             s3.sts_enabled = true;
         }

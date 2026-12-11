@@ -12,7 +12,7 @@ Each Warehouse stores its data in one location, described by the Warehouse's sto
 
 Each storage has its own page with its configuration parameters, credentials and setup steps:
 
-| Storage | Profile `type` | Vended credentials | Remote signing | System identity | [LoQE](engines.md#loqe) |
+| Storage | Profile `type` | Vended credentials | Remote signing | System identity | [SQL page](engines.md#sql) |
 |---|---|---|---|---|---|
 | [S3](storage-s3.md): AWS, S3-compatible storage, Cloudflare R2, Alibaba Cloud OSS | `s3` | STS, where the storage offers it | Yes | AWS | Yes |
 | [STACKIT Object Storage](storage-stackit.md) | `stackit` | STS on a credentials group | Yes | No | Yes |
@@ -22,7 +22,7 @@ Each storage has its own page with its configuration parameters, credentials and
 
 A system identity is the identity the Lakekeeper process runs as, such as an instance profile or a managed identity. Warehouses that use it need no stored credential; each storage page explains how to enable it.
 
-LoQE reads storage only with vended credentials, because DuckDB does not support remote signing.
+The SQL page reads storage only with vended credentials, because DuckDB does not support remote signing.
 
 ## Locations
 
@@ -70,11 +70,11 @@ Each storage profile turns the methods on or off for its Warehouse. Disabled met
 
 Remote signing applies to [Generic Tables](./generic-tables.md) as well as Iceberg tables.
 
-Remote signing keeps a client inside its table only if the object store checks every part of a signed request, as AWS S3 and Garage do. MinIO, SeaweedFS, and Ceph RGW before versions 19.2.6 and 20.2.4 or with `rgw_sigv4_insecure` enabled do not. On these stores a client can change a request after it was signed, for example to copy data from another table into its own or to delete files outside its table. Use vended credentials with these stores. Clients that may write a table can also set tags on its files, so do not base access or lifecycle rules on object tags.
+Remote signing keeps a client inside its table only if the object store checks every part of a signed request, as AWS S3 and Garage do. MinIO, SeaweedFS, and Ceph RGW before versions 19.2.6 and 20.2.4 or with `rgw_sigv4_insecure` enabled do not. On these stores a client can change a request after it was signed, for example to copy data from another table into its own or to delete files outside its table. Use vended credentials with these stores.
 
 ## CORS
 
-[LoQE, the in-browser query console](engines.md#loqe), reads and writes table data directly from object storage, so the bucket must return a CORS (Cross-Origin Resource Sharing) policy that allows requests from the Lakekeeper origin. This applies to S3, STACKIT, Google Cloud Storage and ADLS, which LoQE only reads; LoQE does not support OneLake. It also applies only when the Warehouse vends credentials, because LoQE cannot use remote signing. [Storage validation](storage-validation.md) reports a `cors-origin-allowed` warning when the Lakekeeper origin is not allowed.
+The [SQL page](engines.md#sql), the in-browser query console, reads and writes table data directly from object storage, so the bucket must return a CORS (Cross-Origin Resource Sharing) policy that allows requests from the Lakekeeper origin. This applies to S3, STACKIT, Google Cloud Storage and ADLS, which the SQL page only reads; the SQL page does not support OneLake. It also applies only when the Warehouse vends credentials, because the SQL page cannot use remote signing. [Storage validation](storage-validation.md) reports a `cors-origin-allowed` warning when the Lakekeeper origin is not allowed.
 
 Each storage page has the policy and how to apply it: [S3](storage-s3.md#cors), [STACKIT](storage-stackit.md#cors), [Google Cloud Storage](storage-gcs.md#cors), [ADLS](storage-adls.md#cors).
 

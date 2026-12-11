@@ -74,7 +74,7 @@ Request bodies are exactly the bodies of the endpoints they stand in for — val
 | `vended-credentials-read-write` | Downscoped credentials work below the table location |
 | `vended-credentials-scope-enforced` | Downscoped credentials are refused write access *outside* the table location |
 | `cleanup` | Everything written during validation was removed again |
-| `cors-origin-allowed` | The storage's CORS policy lets the Lakekeeper origin read and write from a browser, as [LoQE](engines.md#loqe) does; for ADLS, which LoQE only reads, read access is checked. Reported as `warning` when it does not. Skipped for OneLake, and for storage profiles that vend no credentials, since LoQE reads storage only with vended credentials |
+| `cors-origin-allowed` | The storage's CORS policy lets the Lakekeeper origin read and write from a browser, as the [SQL page](engines.md#sql) does; for ADLS, which the SQL page only reads, read access is checked. Reported as `warning` when it does not. Skipped for OneLake, and for storage profiles that vend no credentials, since the SQL page reads storage only with vended credentials |
 | `bucket-access-restricted` | The STACKIT bucket policy keeps out the project's other credentials groups, see [Restricting Bucket Access](storage-stackit.md#restricting-bucket-access). Reported as `warning` when the policy is missing, leaves access open, or cannot be read. Skipped for other storage |
 
 ## Check Statuses
@@ -83,9 +83,11 @@ Each check is `passed`, `failed`, `warning` or `skipped`. Any `failed` check mak
 
 A check is `skipped` when it does not apply (credential vending is disabled, or the check only applies to a different operation) or when a prerequisite failed; the `reason` field says which. Skipped checks do not make a configuration invalid.
 
-A check is `warning` when it found a problem that does not stop the Warehouse from working, such as a CORS policy that blocks the in-browser query console or a STACKIT bucket that every credentials group of the project can reach. Its `error` says what was found; for `cors-origin-allowed`, each `stack` line names the refused methods with the expected and the found response header. Warnings never make `valid` false and never block creating or updating a Warehouse.
+A check is `warning` when it found a problem that does not stop the Warehouse from working, such as a CORS policy that blocks the [SQL page](engines.md#sql) or a STACKIT bucket that every credentials group of the project can reach. Its `error` says what was found; for `cors-origin-allowed`, each `stack` line names the refused methods with the expected and the found response header. Warnings never make `valid` false and never block creating or updating a Warehouse.
 
 With `LAKEKEEPER__SKIP_STORAGE_VALIDATION=true` every storage check reports `skipped` rather than silently passing. Note that `valid` is still `true` in that case — nothing failed, but nothing was checked either, so read the individual checks before trusting a green result.
+
+If storage does not answer, or a probe runs out of time, the error lists the hosts that the storage profile sets, with the addresses each host resolves to on the Lakekeeper server. These hosts come from `endpoint` and `sts-endpoint` for S3, `endpoint` for STACKIT, `host` and `authority-host` for ADLS, and `authority-host` for OneLake. With an S3 `endpoint`, the list also names the host of the bucket, such as `my-bucket.minio.example.com`. Check these hosts and addresses against the DNS and the egress rules of the server. Default hosts, and hosts that Lakekeeper derives from other settings such as the region, are not listed.
 
 The storage pages explain known provider failures in their Troubleshooting sections, for example for [STACKIT](storage-stackit.md#troubleshooting) and [OneLake](storage-onelake.md#troubleshooting).
 

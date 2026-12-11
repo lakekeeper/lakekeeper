@@ -1710,6 +1710,59 @@ mod tests {
         assert_eq!(allowed, vec![true, false, false, false]);
     }
 
+    /// A batch decides each table for its own action, all in one call of the authorizer, and
+    /// answers in request order. A table may appear twice, each time with its own action; one
+    /// whose namespace is not in the batch is refused without asking the authorizer.
+    #[tokio::test]
+    async fn test_a_batch_decides_each_table_for_its_own_action_in_one_call() {
+        let warehouse_id = WarehouseId::new_random();
+        let listed = scope_of(warehouse_id, TableId::new_random(), ());
+        let elsewhere = scope_of(warehouse_id, TableId::new_random(), ());
+        let namespaces = [(
+            listed.namespace().namespace_id(),
+            listed.namespace().namespace.clone(),
+        )]
+        .into_iter()
+        .collect();
+        let warehouse = Arc::new(ResolvedWarehouse::new_with_id(warehouse_id));
+        let batch = ObjectBatchDecisionScope::new(warehouse, namespaces, Vec::new());
+        let authz = HidingAuthorizer::new();
+        authz.block_action("table:Undrop");
+
+        let allowed = authz
+            .are_allowed_per_table_actions_in_batch(
+                &caller(),
+                &batch,
+                &[
+                    (elsewhere.tabular(), CatalogTableAction::Rename),
+                    (listed.tabular(), CatalogTableAction::Rename),
+                    (listed.tabular(), CatalogTableAction::Undrop),
+                ],
+            )
+            .await
+            .unwrap()
+            .into_allowed();
+
+        assert_eq!(allowed, vec![false, true, false]);
+        let object = format!("table:{warehouse_id}/{}", listed.tabular().tabular_id);
+        let asked = authz
+            .tabular_checks()
+            .into_iter()
+            .map(|call| {
+                call.into_iter()
+                    .map(|check| (check.object, check.action))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            asked,
+            vec![vec![
+                (object.clone(), "Rename".to_string()),
+                (object, "Undrop".to_string()),
+            ]]
+        );
+    }
+
     /// An authorizer that decides on tags receives those of the table's warehouse,
     /// namespace and table: a tag on the namespace reaches the table decision. A decision
     /// whose tags were not all read fails before the authorizer is asked.
