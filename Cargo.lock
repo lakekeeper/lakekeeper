@@ -4042,8 +4042,8 @@ dependencies = [
 
 [[package]]
 name = "lakekeeper-console"
-version = "0.34.0"
-source = "git+https://github.com/lakekeeper/console?rev=v0.34.0#92654d6478e8c3a3a7a733ad860621bfa7088437"
+version = "0.35.0"
+source = "git+https://github.com/lakekeeper/console?rev=v0.35.0#32c4463466f109bed780e3ab3d4f5b4f78c6e5a1"
 dependencies = [
  "bytes",
  "flate2",

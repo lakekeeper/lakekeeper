@@ -90,6 +90,7 @@ pub(crate) fn get_config() -> DynAppConfig {
     validate_required_claims(&config);
     validate_display_name_templates(&config);
     validate_task_drain(&config);
+    validate_single_project(&config);
 
     if !config.openid_providers.is_empty() && config.openid_provider_uri.is_none() {
         tracing::warn!(
@@ -273,6 +274,15 @@ fn validate_task_drain(config: &DynAppConfig) {
             "{name} must be greater than 0. Leave it unset to turn it off."
         );
     }
+}
+
+/// A single-project server serves its default project, so it needs one.
+fn validate_single_project(config: &DynAppConfig) {
+    assert!(
+        !config.single_project || config.enable_default_project,
+        "LAKEKEEPER__SINGLE_PROJECT is true, but LAKEKEEPER__ENABLE_DEFAULT_PROJECT is false. \
+         A single-project server serves its default project, so it needs one."
+    );
 }
 
 fn validate_required_claims(config: &DynAppConfig) {
@@ -669,7 +679,7 @@ impl MatchedEngines {
     }
 }
 
-#[allow(clippy::struct_excessive_bools)]
+#[allow(clippy::struct_excessive_bools)] // Each flag is its own environment variable.
 #[derive(Clone, Deserialize, Serialize, Debug)]
 /// Configuration of this Module
 pub struct DynAppConfig {
@@ -702,6 +712,11 @@ pub struct DynAppConfig {
     /// send the `x-project-id` header (e.g. query engines addressing a warehouse
     /// by bare name).
     pub default_project_id: Option<ProjectId>,
+    /// If true, the server creates no project other than its default project
+    /// and refuses to delete the default project. It reports `single-project`
+    /// in the server info, so that the UI can hide project selection. Other
+    /// projects that exist keep working. Requires `enable_default_project`.
+    pub single_project: bool,
     /// If true, the swagger UI is served at /swagger-ui
     pub serve_swagger_ui: bool,
     /// Template to obtain the "prefix" for a warehouse,
@@ -1695,6 +1710,7 @@ impl Default for DynAppConfig {
             serve_http_api: true,
             enable_default_project: true,
             default_project_id: None,
+            single_project: false,
             use_x_forwarded_headers: true,
             prefix_template: "{warehouse_id}".to_string(),
             allow_origin: None,
@@ -1890,6 +1906,29 @@ mod test {
                     ProjectId::try_new("019fc668-050d-7491-8743-55b537c7c4af".to_string()).unwrap()
                 )
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn single_project_is_off_by_default_and_parsed_from_env() {
+        figment::Jail::expect_with(|jail| {
+            assert!(!get_config().single_project);
+            jail.set_env("LAKEKEEPER_TEST__SINGLE_PROJECT", "true");
+            assert!(get_config().single_project);
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "LAKEKEEPER__SINGLE_PROJECT is true, but LAKEKEEPER__ENABLE_DEFAULT_PROJECT is false"
+    )]
+    fn single_project_requires_the_default_project() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__SINGLE_PROJECT", "true");
+            jail.set_env("LAKEKEEPER_TEST__ENABLE_DEFAULT_PROJECT", "false");
+            let _config = get_config();
             Ok(())
         });
     }

@@ -824,7 +824,7 @@ Admitted requests write no record here. The authorization records that follow sh
 
 **Admission role checks (`operation = "admission_enforce_check"`):**
 
-Written by the external-enforce gate when the control plane refuses one role but still admits the request. `outcome` is `role_withheld`. The request runs with fewer privileges, and nothing else in the request reports this. `context` has `gate`, `check`, `role` and `cache_ttl_secs`.
+Written by the external-enforce gate when the control plane refuses one role but still admits the request. `outcome` is `role_withheld`. The request runs with fewer privileges, and nothing else in the request reports this. `context` has `gate`, `check`, `role` and `cache_ttl_secs`. A check without a `body` never asks the control plane, so it writes no such record when it withholds its role (see [Satisfied by claims](./admission.md#satisfied-by-claims)).
 
 There is one record per answer from the control plane, not per request. The gate caches each answer, and requests served from the cache write no record. `cache_ttl_secs` tells you how long later requests may have used that answer. For the per-request rate, use the `lakekeeper_admission_enforce_decisions_total` metric.
 

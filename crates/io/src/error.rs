@@ -219,6 +219,9 @@ pub struct IOError {
     /// HTTP status the storage answered with. Set by backends that record it
     /// (currently ADLS).
     http_status: Option<u16>,
+    /// The request failed before the storage answered. Set by backends that record it
+    /// (currently S3 and ADLS).
+    no_response: bool,
     source: Option<anyhow::Error>,
 }
 
@@ -232,6 +235,7 @@ impl IOError {
             kind,
             context: Vec::new(),
             http_status: None,
+            no_response: false,
         }
     }
 
@@ -244,6 +248,7 @@ impl IOError {
             kind,
             context: Vec::new(),
             http_status: None,
+            no_response: false,
         }
     }
 
@@ -255,6 +260,15 @@ impl IOError {
     #[must_use]
     pub fn with_http_status(mut self, status: u16) -> Self {
         self.http_status = Some(status);
+        self
+    }
+
+    /// Record whether the request failed before the storage answered, for example
+    /// because no connection could be made. Set by backends that record it
+    /// (currently S3 and ADLS).
+    #[must_use]
+    pub fn set_no_response(mut self, no_response: bool) -> Self {
+        self.no_response = no_response;
         self
     }
 
@@ -308,6 +322,13 @@ impl IOError {
     #[must_use]
     pub fn http_status(&self) -> Option<u16> {
         self.http_status
+    }
+
+    /// Whether the request failed before the storage answered. Set by backends that
+    /// record it (currently S3 and ADLS); `false` otherwise.
+    #[must_use]
+    pub fn no_response(&self) -> bool {
+        self.no_response
     }
 
     #[must_use]
