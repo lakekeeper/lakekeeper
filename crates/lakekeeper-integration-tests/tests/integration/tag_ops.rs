@@ -3093,17 +3093,27 @@ async fn test_tag_change_records_the_current_tag(pool: PgPool) {
     set_sensitivity("internal").await.unwrap();
     set_sensitivity("restricted").await.unwrap();
     authz.block_action("tag:Apply");
-    set_sensitivity("public")
+    let denied = set_sensitivity("public")
         .await
-        .expect_err("Apply is denied");
-    HidingServer::delete_warehouse_tag(
+        .expect_err("Apply is denied")
+        .error;
+    assert_eq!(
+        (denied.code, denied.r#type.as_str()),
+        (403, "TagActionForbidden")
+    );
+    let missing = HidingServer::delete_warehouse_tag(
         warehouse.warehouse_id,
         "missing".to_string(),
         ctx.clone(),
         request_metadata_with_project(pid),
     )
     .await
-    .expect_err("the tag does not exist");
+    .expect_err("the tag does not exist")
+    .error;
+    assert_eq!(
+        (missing.code, missing.r#type.as_str()),
+        (404, "TagNameNotFound")
+    );
 
     assert_eq!(listener.settled_counts(2, 2).await, (2, 2));
     let (succeeded, failed) = listener.recorded_contexts();

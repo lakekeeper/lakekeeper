@@ -512,13 +512,23 @@ async fn test_a_tag_change_answers_for_its_table_before_its_tag(pool: PgPool) {
     }
 }
 
-/// The allowed-actions listing of a definition asks about no specific change, so policies on
-/// tag changes leave `apply` and `remove` in it.
+/// The allowed-actions listing of a definition asks about no specific change: a policy that
+/// allows `apply` and `remove` only without a change leaves them in it.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_definition_listing_asks_about_no_change(pool: PgPool) {
+    let only_without_a_change = |question: &TagChangeQuestion<'_>| {
+        matches!(
+            question,
+            TagChangeQuestion::Tag {
+                action: CatalogTagAction::Apply { change: None }
+                    | CatalogTagAction::Remove { change: None },
+                ..
+            }
+        )
+    };
     let f = fixture(
         pool,
-        HidingAuthorizer::new().with_tag_change_policy(example_policies),
+        HidingAuthorizer::new().with_tag_change_policy(only_without_a_change),
     )
     .await;
 
@@ -565,10 +575,15 @@ async fn test_concurrent_tag_changes_conflict(pool: PgPool) {
         .unwrap();
 
     waiting.store(2, Ordering::SeqCst);
-    let (public, restricted) = tokio::join!(
-        f.set_table_tag("analyst", f.customers, "sensitivity", "public"),
-        f.set_table_tag("analyst", f.customers, "sensitivity", "restricted"),
-    );
+    // A change that fails before its check leaves the other waiting at the barrier.
+    let (public, restricted) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            f.set_table_tag("analyst", f.customers, "sensitivity", "public"),
+            f.set_table_tag("analyst", f.customers, "sensitivity", "restricted"),
+        )
+    })
+    .await
+    .expect("both changes reach their checks and finish");
 
     let (winner, loser) = match (public, restricted) {
         (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
