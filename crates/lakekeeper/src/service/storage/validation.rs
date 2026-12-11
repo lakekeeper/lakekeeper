@@ -89,7 +89,7 @@ pub enum ValidationCheckName {
     /// Everything written during validation was removed again.
     Cleanup,
     /// The storage's CORS policy lets the Lakekeeper origin read and write
-    /// objects from a browser, as the in-browser query console (LoQE) does.
+    /// objects from a browser, as the SQL page of the Lakekeeper UI does.
     /// Reported as `warning` when it does not: the warehouse works without it.
     CorsOriginAllowed,
     /// The STACKIT bucket policy keeps out the project's other credentials

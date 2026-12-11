@@ -90,7 +90,7 @@ Lakekeeper reads and writes object data over HTTPS. It reads object metadata, li
 
 ## CORS
 
-[LoQE](engines.md#loqe) needs a [CORS policy](storage.md#cors) on the bucket. Save this policy as `cors.json`, replacing `https://lakekeeper.example.com` with the origin where your Lakekeeper instance is hosted:
+The [SQL page](engines.md#sql) needs a [CORS policy](storage.md#cors) on the bucket. Save this policy as `cors.json`, replacing `https://lakekeeper.example.com` with the origin where your Lakekeeper instance is hosted:
 
 ```json
 [
