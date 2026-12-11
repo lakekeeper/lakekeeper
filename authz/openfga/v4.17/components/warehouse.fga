@@ -68,6 +68,9 @@ type warehouse
     # Registering a view from a metadata file that is already in the warehouse's storage. Asked with can_create_view on the namespace. Separate from can_register_table, so that one can be granted without the other.
     define can_register_view: modify_effective
     define can_get_endpoint_statistics: describe_effective
+    # Table health shows the sizes of every table in the warehouse, without a check per table.
+    define can_list_table_health: describe_effective
+    define can_get_table_health_totals: describe_effective
     # Task permissions
     define can_get_all_tasks: describe_effective
     define can_control_all_tasks: modify_effective

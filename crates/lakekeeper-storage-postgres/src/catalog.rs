@@ -72,6 +72,10 @@ use lakekeeper::{
         cache_invalidation::{BoxedCacheChangeLog, ChangeSet},
         idempotency::{IdempotencyCheck, IdempotencyInfo, IdempotencyKey},
         storage::StorageProfile,
+        table_health::{
+            EarlierMeasurement, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
+            TableNeedingMeasurement, WaitingMeasurement, WarehouseToEnumerate,
+        },
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, MaterializedTick, PickTaskRequest,
@@ -410,6 +414,119 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> std::result::Result<Vec<TableInfo>, CommitTableTransactionError> {
         commit_table_transaction(warehouse_id, commits, transaction).await
+    }
+
+    // ---------------- Table Health ----------------
+    async fn write_table_health_impl<'a>(
+        write: &TableHealthWrite,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<TableHealthWriteOutcome> {
+        crate::table_health::write_table_health(write, transaction).await
+    }
+
+    async fn list_table_health_impl<'a>(
+        warehouse_id: WarehouseId,
+        order_by: lakekeeper::api::management::v1::table_health::TableHealthOrderBy,
+        include_soft_deleted: bool,
+        pagination_query: PaginationQuery,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<
+        PaginatedMapping<
+            TableId,
+            lakekeeper::api::management::v1::table_health::TableHealthSummary,
+        >,
+    > {
+        crate::table_health::list_table_health(
+            warehouse_id,
+            order_by,
+            include_soft_deleted,
+            pagination_query,
+            transaction,
+        )
+        .await
+    }
+
+    async fn get_table_health_impl(
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        state: CatalogState,
+    ) -> Result<Option<lakekeeper::api::management::v1::table_health::GetTableHealthResponse>> {
+        crate::table_health::get_table_health(warehouse_id, table_id, &state.read_pool()).await
+    }
+
+    async fn get_warehouse_health_totals_impl(
+        warehouse_id: WarehouseId,
+        state: CatalogState,
+    ) -> Result<lakekeeper::api::management::v1::table_health::GetTableHealthTotalsResponse> {
+        crate::table_health::get_warehouse_health_totals(warehouse_id, &state.read_pool()).await
+    }
+
+    async fn health_not_before_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_ids: &[TableId],
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<HealthCommitState> {
+        crate::table_health::health_not_before(warehouse_id, table_ids, transaction).await
+    }
+
+    async fn delete_table_health_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_ids: &[TableId],
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<()> {
+        crate::table_health::delete_table_health(warehouse_id, table_ids, transaction).await
+    }
+
+    async fn list_tables_needing_measurement_impl<'a>(
+        warehouse_id: WarehouseId,
+        version: i32,
+        after: Option<TableId>,
+        limit: i64,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<Vec<TableNeedingMeasurement>> {
+        crate::table_health::list_tables_needing_measurement(
+            warehouse_id,
+            version,
+            after,
+            limit,
+            transaction,
+        )
+        .await
+    }
+
+    async fn set_health_enumerated_impl<'a>(
+        warehouse_id: WarehouseId,
+        version: i32,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<()> {
+        crate::table_health::set_health_enumerated(warehouse_id, version, transaction).await
+    }
+
+    async fn list_waiting_health_measurements_impl<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<Vec<WaitingMeasurement>> {
+        crate::table_health::list_waiting_health_measurements(warehouse_id, transaction).await
+    }
+
+    async fn list_warehouses_to_enumerate_impl<'a>(
+        version: i32,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<Vec<WarehouseToEnumerate>> {
+        crate::table_health::list_warehouses_to_enumerate(version, transaction).await
+    }
+
+    async fn move_health_measurements_earlier_impl<'a>(
+        warehouse_id: WarehouseId,
+        measurements: &[EarlierMeasurement],
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<()> {
+        crate::table_health::move_health_measurements_earlier(
+            warehouse_id,
+            measurements,
+            transaction,
+        )
+        .await
     }
 
     // ---------------- Role Management API ----------------

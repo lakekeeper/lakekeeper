@@ -12,6 +12,7 @@ pub mod v1 {
     pub mod role_membership;
     pub mod server;
     pub mod table;
+    pub mod table_health;
     pub mod tabular;
     pub mod tag;
     pub mod task_queue;
@@ -75,6 +76,10 @@ pub mod v1 {
         SetMaintenanceModeRequest,
     };
     use table::TableManagementService as _;
+    use table_health::{
+        GetTableHealthResponse, GetTableHealthTotalsResponse, ListTableHealthQuery,
+        ListTableHealthResponse, TableHealthService as _,
+    };
     use tabular::TabularManagementService as _;
     use tag::{
         AppliedTag, CreateTagDefinitionRequest, ListColumnTagsResponse, ListTagAttachmentsQuery,
@@ -3405,6 +3410,91 @@ pub mod v1 {
         Ok(StatusCode::NO_CONTENT)
     }
 
+    /// List Table Health
+    ///
+    /// Returns the health of the measured Iceberg tables in the warehouse: measurements, highest
+    /// finding severity and number of findings. Tables that were never measured are not in the
+    /// list. Requires `list_table_health` on the warehouse.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::ListTableHealth.path(),
+        params(("warehouse_id" = Uuid,), ListTableHealthQuery),
+        responses(
+            (status = 200, description = "Health of the tables in the warehouse", body = ListTableHealthResponse),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn list_table_health<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(warehouse_id): Path<uuid::Uuid>,
+        Query(query): Query<ListTableHealthQuery>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<Json<ListTableHealthResponse>> {
+        ApiServer::<C, A, S>::list_table_health(warehouse_id.into(), query, api_context, metadata)
+            .await
+            .map(Json)
+    }
+
+    /// Get Warehouse Health Totals
+    ///
+    /// Returns the measurements of all Iceberg tables in the warehouse, summed, including
+    /// soft-deleted tables, the number of tables without a value, and the measurement versions in
+    /// use. Requires `get_table_health_totals` on the warehouse.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::GetWarehouseHealthTotals.path(),
+        params(("warehouse_id" = Uuid,)),
+        responses(
+            (status = 200, description = "Health totals of the warehouse", body = GetTableHealthTotalsResponse),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn get_warehouse_health_totals<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(warehouse_id): Path<uuid::Uuid>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<Json<GetTableHealthTotalsResponse>> {
+        ApiServer::<C, A, S>::get_warehouse_health_totals(
+            warehouse_id.into(),
+            api_context,
+            metadata,
+        )
+        .await
+        .map(Json)
+    }
+
+    /// Get Table Health
+    ///
+    /// Returns the measurements and findings of a table. A table without a result yet has the
+    /// status `not-measured`. The table's `table_health` task is included if the current user may
+    /// see the table's tasks. Requires `get_health` on the table.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::GetTableHealth.path(),
+        params(("warehouse_id" = Uuid,), ("table_id" = Uuid,)),
+        responses(
+            (status = 200, description = "Health of the table", body = GetTableHealthResponse),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn get_table_health<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path((warehouse_id, table_id)): Path<(uuid::Uuid, uuid::Uuid)>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<Json<GetTableHealthResponse>> {
+        ApiServer::<C, A, S>::get_table_health(
+            warehouse_id.into(),
+            table_id.into(),
+            api_context,
+            metadata,
+        )
+        .await
+        .map(Json)
+    }
+
     #[derive(Serialize, Deserialize, Debug)]
     #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
     pub struct ProtectionResponse {
@@ -4923,6 +5013,18 @@ pub mod v1 {
                 .route(
                     "/warehouse/{warehouse_id}/deleted-tabulars/undrop",
                     post(undrop_tabulars),
+                )
+                .route(
+                    ManagementV1Endpoint::ListTableHealth.path_in_management_v1(),
+                    get(list_table_health),
+                )
+                .route(
+                    ManagementV1Endpoint::GetWarehouseHealthTotals.path_in_management_v1(),
+                    get(get_warehouse_health_totals),
+                )
+                .route(
+                    ManagementV1Endpoint::GetTableHealth.path_in_management_v1(),
+                    get(get_table_health),
                 )
                 .route(
                     "/warehouse/{warehouse_id}/delete-profile",

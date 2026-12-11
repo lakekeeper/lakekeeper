@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT s.enabled AS \"warehouse_enabled!\",\n               h.table_id AS \"table_id?\",\n               h.next_not_before AS \"next_not_before?\"\n        FROM (SELECT coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb\n                               FROM task_config\n                               WHERE warehouse_id = $1 AND queue_name = $3), false) AS enabled) s\n        LEFT JOIN health_iceberg_table h\n               ON h.warehouse_id = $1 AND h.table_id = ANY($2::uuid[])\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "warehouse_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "table_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "health_iceberg_table",
+            "name": "table_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "next_not_before?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "health_iceberg_table",
+            "name": "next_not_before"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "1daba0cb398e8990b084b6296d22b7a43bcd474d5c80f5867e1a98c79da6c271"
+}
