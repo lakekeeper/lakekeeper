@@ -486,7 +486,7 @@ OSS supports only [virtual-hosted-style addressing](https://www.alibabacloud.com
 
 ## CORS
 
-[LoQE](engines.md#loqe) needs a [CORS policy](storage.md#cors) on the bucket. We recommend:
+The [SQL page](engines.md#sql) needs a [CORS policy](storage.md#cors) on the bucket. We recommend:
 
 ```json
 [

@@ -250,9 +250,8 @@
   background-position: center;
 }
 
-/* LoQE is a Lakekeeper feature rather than a third-party engine, so it
-   carries the Lakekeeper bear rather than a vendor mark. (The other rules
-   map data-icon straight onto a matching filename; this one does not.) */
+/* The SQL page is a Lakekeeper feature, so its section carries the Lakekeeper bear.
+   (The other rules map data-icon straight onto a matching filename; this one does not.) */
 .md-typeset h2.engine[data-icon="lakekeeper"] { --lk-engine-icon: url("/assets/bear.svg"); }
 .md-typeset h2.engine[data-icon="athena"] { --lk-engine-icon: url("/assets/athena.svg"); }
 .md-typeset h2.engine[data-icon="duckdb"] { --lk-engine-icon: url("/assets/duckdb.svg"); }
