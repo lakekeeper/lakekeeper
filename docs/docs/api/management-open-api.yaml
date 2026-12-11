@@ -6638,9 +6638,9 @@ paths:
         - warehouse
       summary: List Table Health
       description: |-
-        Returns the health of the measured Iceberg tables in the warehouse whose metadata the
-        current user may read: measurements, highest finding severity and number of findings.
-        Tables that were never measured are not in the list.
+        Returns the health of the measured Iceberg tables in the warehouse: measurements, highest
+        finding severity and number of findings. Tables that were never measured are not in the
+        list. Requires `list_table_health` on the warehouse.
       operationId: list_table_health
       parameters:
         - name: warehouse_id
@@ -6701,7 +6701,7 @@ paths:
       description: |-
         Returns the measurements of all Iceberg tables in the warehouse, summed, including
         soft-deleted tables, the number of tables without a value, and the measurement versions in
-        use.
+        use. Requires `get_table_health_totals` on the warehouse.
       operationId: get_warehouse_health_totals
       parameters:
         - name: warehouse_id
@@ -6716,7 +6716,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WarehouseHealthTotalsResponse'
+                $ref: '#/components/schemas/GetTableHealthTotalsResponse'
         4XX:
           description: ''
           content:
@@ -7218,7 +7218,7 @@ paths:
       description: |-
         Returns the measurements and findings of a table. A table without a result yet has the
         status `not-measured`. The table's `table_health` task is included if the current user may
-        see the table's tasks.
+        see the table's tasks. Requires `get_health` on the table.
       operationId: get_table_health
       parameters:
         - name: warehouse_id
@@ -7699,7 +7699,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GetHealthQueueConfig'
+                $ref: '#/components/schemas/GetTableHealthQueueConfig'
         '404':
           description: This server has no queue of this name (`QueueNotFound`), or the warehouse does not exist.
           content:
@@ -7729,7 +7729,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SetHealthQueueConfig'
+              $ref: '#/components/schemas/SetTableHealthQueueConfig'
         required: true
       responses:
         '204':
@@ -7768,7 +7768,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ScheduleHealthTaskRequest'
+              $ref: '#/components/schemas/ScheduleTableHealthTaskRequest'
         required: true
       responses:
         '200':
@@ -9753,13 +9753,6 @@ components:
         type:
           type: string
           description: Internal type definition of the error
-    FindingSeverity:
-      type: string
-      description: Severity of a finding.
-      enum:
-        - info
-        - warning
-        - critical
     GcsCredential:
       oneOf:
         - $ref: '#/components/schemas/GcsCredentialServiceAccountKey'
@@ -10071,18 +10064,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/GenericTableAssignment'
-    GetHealthQueueConfig:
-      type: object
-      required:
-        - queue-config
-      properties:
-        max-seconds-since-last-heartbeat:
-          type:
-            - integer
-            - 'null'
-          format: int64
-        queue-config:
-          $ref: '#/components/schemas/HealthQueueConfig'
     GetLakekeeperGenericTableActionsResponse:
       type: object
       required:
@@ -10415,6 +10396,18 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TableAssignment'
+    GetTableHealthQueueConfig:
+      type: object
+      required:
+        - queue-config
+      properties:
+        max-seconds-since-last-heartbeat:
+          type:
+            - integer
+            - 'null'
+          format: int64
+        queue-config:
+          $ref: '#/components/schemas/TableHealthQueueConfig'
     GetTableHealthResponse:
       type: object
       required:
@@ -10459,7 +10452,7 @@ components:
         max-severity:
           oneOf:
             - type: 'null'
-            - $ref: '#/components/schemas/FindingSeverity'
+            - $ref: '#/components/schemas/TableHealthFindingSeverity'
               description: |-
                 Highest severity of the table's findings. `warning` for a table that cannot be measured.
                 Not set if the table has no findings.
@@ -10499,7 +10492,7 @@ components:
         not-measurable-reason:
           oneOf:
             - type: 'null'
-            - $ref: '#/components/schemas/NotMeasurableReason'
+            - $ref: '#/components/schemas/TableHealthNotMeasurableReason'
               description: Set if `status` is `not-measurable`
         scan-duration-ms:
           type:
@@ -10525,6 +10518,60 @@ components:
             - type: 'null'
             - $ref: '#/components/schemas/TableHealthTask'
               description: Only set if the caller may see the table's tasks
+    GetTableHealthTotalsResponse:
+      type: object
+      description: Health totals of the Iceberg tables of a warehouse. Sums include soft-deleted tables.
+      required:
+        - tables
+        - tables-measured
+        - tables-not-measurable
+        - tables-without-value
+        - live-data-bytes
+        - live-delete-bytes
+        - live-metadata-bytes
+        - soft-deleted
+        - measurement-versions
+        - enabled
+      properties:
+        enabled:
+          type: boolean
+          description: |-
+            The warehouse switch `enable-table-health` of the `table_health` queue config. A table
+            with the property `lakekeeper.health.enabled=true` is measured even if it is off.
+        live-data-bytes:
+          type: integer
+          format: int64
+          description: Sum over the measured tables
+        live-delete-bytes:
+          type: integer
+          format: int64
+          description: Sum over the measured tables
+        live-metadata-bytes:
+          type: integer
+          format: int64
+          description: Sum over the measured tables
+        measurement-versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableHealthMeasurementVersionCount'
+          description: Measurement versions in use, with the number of tables measured by each
+        soft-deleted:
+          $ref: '#/components/schemas/TableHealthSoftDeletedTotals'
+          description: The part of the counts and sums that comes from soft-deleted tables
+        tables:
+          type: integer
+          format: int64
+          description: Number of Iceberg tables, soft-deleted tables included
+        tables-measured:
+          type: integer
+          format: int64
+        tables-not-measurable:
+          type: integer
+          format: int64
+        tables-without-value:
+          type: integer
+          format: int64
+          description: Tables never measured or not measurable
     GetTagAssignmentsResponse:
       type: object
       required:
@@ -10939,26 +10986,6 @@ components:
               $ref: '#/components/schemas/PrivilegeDescriptor'
           propertyNames:
             type: string
-    HealthQueueConfig:
-      type: object
-      properties:
-        enable-table-health:
-          type:
-            - boolean
-            - 'null'
-          description: |-
-            Measure the tables of this warehouse. A table overrides it with the table property
-            `lakekeeper.health.enabled`. New warehouses start with `true`.
-          default: 'false'
-        max-run-seconds:
-          type:
-            - integer
-            - 'null'
-          format: int64
-          description: |-
-            How long one measurement may run, in seconds. A table whose scan takes longer is reported
-            as not measurable. Default: 900
-          minimum: 0
     IcebergErrorResponse:
       type: object
       description: JSON wrapper for all error responses (non-2xx)
@@ -14573,18 +14600,6 @@ components:
       enum:
         - self-managed
         - instance-admin
-    MeasurementVersionCount:
-      type: object
-      required:
-        - version
-        - tables
-      properties:
-        tables:
-          type: integer
-          format: int64
-        version:
-          type: integer
-          format: int32
     MoveNamespaceRequest:
       type: object
       description: Request to move a namespace to a new location in the hierarchy.
@@ -14816,84 +14831,6 @@ components:
         - write
         - modify
         - manage_tags
-    NotMeasurableReason:
-      oneOf:
-        - $ref: '#/components/schemas/NotMeasurableReasonEncrypted'
-        - $ref: '#/components/schemas/NotMeasurableReasonTimeLimit'
-        - $ref: '#/components/schemas/NotMeasurableReasonMissingFileSize'
-        - $ref: '#/components/schemas/NotMeasurableReasonMetadataUnreadable'
-        - $ref: '#/components/schemas/NotMeasurableReasonMetadataMissing'
-      description: Why a table cannot be measured.
-      discriminator:
-        propertyName: reason
-        mapping:
-          encrypted: '#/components/schemas/NotMeasurableReasonEncrypted'
-          metadata-missing: '#/components/schemas/NotMeasurableReasonMetadataMissing'
-          metadata-unreadable: '#/components/schemas/NotMeasurableReasonMetadataUnreadable'
-          missing-file-size: '#/components/schemas/NotMeasurableReasonMissingFileSize'
-          time-limit: '#/components/schemas/NotMeasurableReasonTimeLimit'
-    NotMeasurableReasonEncrypted:
-      type: object
-      description: The table is encrypted.
-      required:
-        - reason
-      properties:
-        reason:
-          type: string
-          enum:
-            - encrypted
-    NotMeasurableReasonMetadataMissing:
-      type: object
-      description: The metadata file, the manifest list or a manifest does not exist.
-      required:
-        - path
-        - reason
-      properties:
-        path:
-          type: string
-          description: The missing file
-        reason:
-          type: string
-          enum:
-            - metadata-missing
-    NotMeasurableReasonMetadataUnreadable:
-      type: object
-      description: A manifest list or manifest cannot be read.
-      required:
-        - path
-        - reason
-      properties:
-        path:
-          type: string
-          description: The file that cannot be read
-        reason:
-          type: string
-          enum:
-            - metadata-unreadable
-    NotMeasurableReasonMissingFileSize:
-      type: object
-      description: A data or delete file in the current snapshot has no file size.
-      required:
-        - path
-        - reason
-      properties:
-        path:
-          type: string
-          description: The file without a size
-        reason:
-          type: string
-          enum:
-            - missing-file-size
-    NotMeasurableReasonTimeLimit:
-      type: object
-      description: The scan ran over the run time limit.
-      required:
-        - reason
-      properties:
-        reason:
-          type: string
-          enum:
-            - time-limit
     OneLakeProfile:
       type: object
       description: |-
@@ -16072,7 +16009,7 @@ components:
         - path
         - virtual_host
         - auto
-    ScheduleHealthTaskRequest:
+    ScheduleTableHealthTaskRequest:
       type: object
       description: Request body for scheduling a task.
       required:
@@ -16383,18 +16320,6 @@ components:
       enum:
         - admin
         - operator
-    SetHealthQueueConfig:
-      type: object
-      required:
-        - queue-config
-      properties:
-        max-seconds-since-last-heartbeat:
-          type:
-            - integer
-            - 'null'
-          format: int64
-        queue-config:
-          $ref: '#/components/schemas/HealthQueueConfig'
     SetMaintenanceModeRequest:
       type: object
       description: Request to switch this process into or out of read-only maintenance mode.
@@ -16445,6 +16370,18 @@ components:
           format: int64
         queue-config:
           $ref: '#/components/schemas/SoftDeletionQueueConfig'
+    SetTableHealthQueueConfig:
+      type: object
+      required:
+        - queue-config
+      properties:
+        max-seconds-since-last-heartbeat:
+          type:
+            - integer
+            - 'null'
+          format: int64
+        queue-config:
+          $ref: '#/components/schemas/TableHealthQueueConfig'
     SetTagRequest:
       type: object
       properties:
@@ -16477,28 +16414,6 @@ components:
           description: |-
             New managed-by marker. Use `self-managed` to clear. Setting or clearing the
             marker requires instance-admin privilege.
-    SoftDeletedHealthTotals:
-      type: object
-      description: The part of the health totals of a warehouse that comes from soft-deleted tables.
-      required:
-        - tables
-        - live-data-bytes
-        - live-delete-bytes
-        - live-metadata-bytes
-      properties:
-        live-data-bytes:
-          type: integer
-          format: int64
-        live-delete-bytes:
-          type: integer
-          format: int64
-        live-metadata-bytes:
-          type: integer
-          format: int64
-        tables:
-          type: integer
-          format: int64
-          description: Number of soft-deleted Iceberg tables
     SoftDeletionQueueConfig:
       type: object
       description: Warehouse-specific configuration for the soft-deletion (tabular expiration) queue.
@@ -17401,14 +17316,153 @@ components:
           type: string
           description: Kind of the finding, e.g. `manifest-length-mismatch`
         severity:
-          $ref: '#/components/schemas/FindingSeverity'
+          $ref: '#/components/schemas/TableHealthFindingSeverity'
         thresholds:
           description: The values the decision used
+    TableHealthFindingSeverity:
+      type: string
+      description: Severity of a finding.
+      enum:
+        - info
+        - warning
+        - critical
+    TableHealthMeasurementVersionCount:
+      type: object
+      required:
+        - version
+        - tables
+      properties:
+        tables:
+          type: integer
+          format: int64
+        version:
+          type: integer
+          format: int32
+    TableHealthNotMeasurableReason:
+      oneOf:
+        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonEncrypted'
+        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonTimeLimit'
+        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonMissingFileSize'
+        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonMetadataUnreadable'
+        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonMetadataMissing'
+      description: Why a table cannot be measured.
+      discriminator:
+        propertyName: reason
+        mapping:
+          encrypted: '#/components/schemas/TableHealthNotMeasurableReasonEncrypted'
+          metadata-missing: '#/components/schemas/TableHealthNotMeasurableReasonMetadataMissing'
+          metadata-unreadable: '#/components/schemas/TableHealthNotMeasurableReasonMetadataUnreadable'
+          missing-file-size: '#/components/schemas/TableHealthNotMeasurableReasonMissingFileSize'
+          time-limit: '#/components/schemas/TableHealthNotMeasurableReasonTimeLimit'
+    TableHealthNotMeasurableReasonEncrypted:
+      type: object
+      description: The table is encrypted.
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+          enum:
+            - encrypted
+    TableHealthNotMeasurableReasonMetadataMissing:
+      type: object
+      description: The metadata file, the manifest list or a manifest does not exist.
+      required:
+        - path
+        - reason
+      properties:
+        path:
+          type: string
+          description: The missing file
+        reason:
+          type: string
+          enum:
+            - metadata-missing
+    TableHealthNotMeasurableReasonMetadataUnreadable:
+      type: object
+      description: A manifest list or manifest cannot be read.
+      required:
+        - path
+        - reason
+      properties:
+        path:
+          type: string
+          description: The file that cannot be read
+        reason:
+          type: string
+          enum:
+            - metadata-unreadable
+    TableHealthNotMeasurableReasonMissingFileSize:
+      type: object
+      description: A data or delete file in the current snapshot has no file size.
+      required:
+        - path
+        - reason
+      properties:
+        path:
+          type: string
+          description: The file without a size
+        reason:
+          type: string
+          enum:
+            - missing-file-size
+    TableHealthNotMeasurableReasonTimeLimit:
+      type: object
+      description: The scan ran over the run time limit.
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+          enum:
+            - time-limit
     TableHealthOrderBy:
       type: string
       description: Sort order of the table health ranking.
       enum:
         - severity
+    TableHealthQueueConfig:
+      type: object
+      properties:
+        enable-table-health:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Measure the tables of this warehouse. A table overrides it with the table property
+            `lakekeeper.health.enabled`. New warehouses start with `true`.
+          default: 'false'
+        max-run-seconds:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: |-
+            How long one measurement may run, in seconds. A table whose scan takes longer is reported
+            as not measurable. Default: 900
+          minimum: 0
+    TableHealthSoftDeletedTotals:
+      type: object
+      description: The part of the health totals of a warehouse that comes from soft-deleted tables.
+      required:
+        - tables
+        - live-data-bytes
+        - live-delete-bytes
+        - live-metadata-bytes
+      properties:
+        live-data-bytes:
+          type: integer
+          format: int64
+        live-delete-bytes:
+          type: integer
+          format: int64
+        live-metadata-bytes:
+          type: integer
+          format: int64
+        tables:
+          type: integer
+          format: int64
+          description: Number of soft-deleted Iceberg tables
     TableHealthStatus:
       type: string
       description: Whether the last run measured the table.
@@ -17456,7 +17510,7 @@ components:
         max-severity:
           oneOf:
             - type: 'null'
-            - $ref: '#/components/schemas/FindingSeverity'
+            - $ref: '#/components/schemas/TableHealthFindingSeverity'
               description: |-
                 Highest severity of the table's findings. `warning` for a table that cannot be measured.
                 Not set if the table has no findings.
@@ -17479,7 +17533,7 @@ components:
         not-measurable-reason:
           oneOf:
             - type: 'null'
-            - $ref: '#/components/schemas/NotMeasurableReason'
+            - $ref: '#/components/schemas/TableHealthNotMeasurableReason'
               description: Set if `status` is `not-measurable`
         status:
           $ref: '#/components/schemas/TableHealthStatus'
@@ -18966,60 +19020,6 @@ components:
           type: string
           enum:
             - warehouse-id
-    WarehouseHealthTotalsResponse:
-      type: object
-      description: Health totals of the Iceberg tables of a warehouse. Sums include soft-deleted tables.
-      required:
-        - tables
-        - tables-measured
-        - tables-not-measurable
-        - tables-without-value
-        - live-data-bytes
-        - live-delete-bytes
-        - live-metadata-bytes
-        - soft-deleted
-        - measurement-versions
-        - enabled
-      properties:
-        enabled:
-          type: boolean
-          description: |-
-            The warehouse switch `enable-table-health` of the `table_health` queue config. A table
-            with the property `lakekeeper.health.enabled=true` is measured even if it is off.
-        live-data-bytes:
-          type: integer
-          format: int64
-          description: Sum over the measured tables
-        live-delete-bytes:
-          type: integer
-          format: int64
-          description: Sum over the measured tables
-        live-metadata-bytes:
-          type: integer
-          format: int64
-          description: Sum over the measured tables
-        measurement-versions:
-          type: array
-          items:
-            $ref: '#/components/schemas/MeasurementVersionCount'
-          description: Measurement versions in use, with the number of tables measured by each
-        soft-deleted:
-          $ref: '#/components/schemas/SoftDeletedHealthTotals'
-          description: The part of the counts and sums that comes from soft-deleted tables
-        tables:
-          type: integer
-          format: int64
-          description: Number of Iceberg tables, soft-deleted tables included
-        tables-measured:
-          type: integer
-          format: int64
-        tables-not-measurable:
-          type: integer
-          format: int64
-        tables-without-value:
-          type: integer
-          format: int64
-          description: Tables never measured or not measurable
     WarehouseRelation:
       type: string
       enum:

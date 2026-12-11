@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n                SELECT h.table_id,\n                       t.tabular_namespace_name AS namespace,\n                       t.name,\n                       h.status AS \"status: DbHealthStatus\",\n                       h.max_severity,\n                       h.finding_count,\n                       h.live_data_bytes,\n                       h.live_delete_bytes,\n                       h.live_metadata_bytes,\n                       CASE WHEN h.status = 'not-measurable' THEN h.result -> 'not-measurable' END\n                           AS \"not_measurable: Json<NotMeasurableReason>\",\n                       h.measured_at,\n                       h.measurement_version,\n                       coalesce(h.live_data_bytes, -1) AS \"rank_bytes!\"\n                FROM health_iceberg_table h\n                JOIN tabular t ON t.warehouse_id = h.warehouse_id AND t.tabular_id = h.table_id\n                WHERE h.warehouse_id = $1\n                  AND t.typ = 'table'\n                  AND ($2 OR t.deleted_at IS NULL)\n                  AND ($3::smallint IS NULL\n                       OR (h.max_severity, coalesce(h.live_data_bytes, -1), h.table_id)\n                          < ($3, $4, $5))\n                ORDER BY h.max_severity DESC,\n                         coalesce(h.live_data_bytes, -1) DESC,\n                         h.table_id DESC\n                LIMIT $6\n                ",
+  "query": "\n                SELECT h.table_id,\n                       t.tabular_namespace_name AS namespace,\n                       t.name,\n                       h.status AS \"status: DbHealthStatus\",\n                       h.max_severity,\n                       h.finding_count,\n                       h.live_data_bytes,\n                       h.live_delete_bytes,\n                       h.live_metadata_bytes,\n                       CASE WHEN h.status = 'not-measurable' THEN h.result -> 'not-measurable' END\n                           AS \"not_measurable: Json<TableHealthNotMeasurableReason>\",\n                       h.measured_at,\n                       h.measurement_version,\n                       coalesce(h.live_data_bytes, -1) AS \"rank_bytes!\"\n                FROM health_iceberg_table h\n                JOIN tabular t ON t.warehouse_id = h.warehouse_id AND t.tabular_id = h.table_id\n                WHERE h.warehouse_id = $1\n                  AND t.typ = 'table'\n                  AND ($2 OR t.deleted_at IS NULL)\n                  AND ($3::smallint IS NULL\n                       OR (h.max_severity, coalesce(h.live_data_bytes, -1), h.table_id)\n                          < ($3, $4, $5))\n                ORDER BY h.max_severity DESC,\n                         coalesce(h.live_data_bytes, -1) DESC,\n                         h.table_id DESC\n                LIMIT $6\n                ",
   "describe": {
     "columns": [
       {
@@ -114,7 +114,7 @@
       },
       {
         "ordinal": 9,
-        "name": "not_measurable: Json<NotMeasurableReason>",
+        "name": "not_measurable: Json<TableHealthNotMeasurableReason>",
         "type_info": "Jsonb",
         "origin": "Expression"
       },
@@ -173,5 +173,5 @@
       null
     ]
   },
-  "hash": "a249526b4f1ab4cd98da8e4609abd95cb079ec3c0c443ccd7b1bf5439cb23638"
+  "hash": "09526832e2661406e8d8a5628cf65e52dbcf52056baace613748aaca55e0b33b"
 }

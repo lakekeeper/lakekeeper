@@ -56,8 +56,8 @@ pub static QUEUE_NAME: LazyLock<TaskQueueName> = LazyLock::new(|| QN_STR.into())
 pub(crate) static API_CONFIG: LazyLock<super::QueueApiConfig> =
     LazyLock::new(|| super::QueueApiConfig {
         queue_name: &QUEUE_NAME,
-        utoipa_type_name: HealthQueueConfig::name(),
-        utoipa_schema: HealthQueueConfig::schema(),
+        utoipa_type_name: TableHealthQueueConfig::name(),
+        utoipa_schema: TableHealthQueueConfig::schema(),
         scope: super::QueueScope::Warehouse,
         user_scheduling: super::UserScheduling::Enabled {
             payload_schema: None,
@@ -77,18 +77,18 @@ const MAINTENANCE_DELAY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 /// Run time limit of a measurement if the queue config sets none.
 const DEFAULT_MAX_RUN_SECONDS: u64 = 900;
 /// How often a running measurement renews its heartbeat, well within
-/// [`HealthQueueConfig::max_time_since_last_heartbeat`].
+/// [`TableHealthQueueConfig::max_time_since_last_heartbeat`].
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Longest wait before a failed measurement is retried.
 const MAX_RETRY_BACKOFF: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 
 pub type TableHealthTask =
-    SpecializedTask<HealthQueueConfig, HealthQueuePayload, HealthExecutionDetails>;
+    SpecializedTask<TableHealthQueueConfig, HealthQueuePayload, HealthExecutionDetails>;
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[cfg_attr(feature = "open-api", derive(ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub struct HealthQueueConfig {
+pub struct TableHealthQueueConfig {
     /// Measure the tables of this warehouse. A table overrides it with the table property
     /// `lakekeeper.health.enabled`. New warehouses start with `true`.
     #[serde(default)]
@@ -100,14 +100,14 @@ pub struct HealthQueueConfig {
     pub max_run_seconds: Option<u64>,
 }
 
-impl HealthQueueConfig {
+impl TableHealthQueueConfig {
     #[must_use]
     pub fn max_run_time(&self) -> Duration {
         Duration::from_secs(self.max_run_seconds.unwrap_or(DEFAULT_MAX_RUN_SECONDS))
     }
 }
 
-impl TaskConfig for HealthQueueConfig {
+impl TaskConfig for TableHealthQueueConfig {
     fn max_time_since_last_heartbeat() -> chrono::Duration {
         chrono::Duration::minutes(5)
     }
@@ -284,7 +284,7 @@ pub(crate) async fn apply_queue_config<C: CatalogStore>(
     config: &serde_json::Value,
     transaction: &mut C::Transaction,
 ) -> Result<()> {
-    let enabled = serde_json::from_value::<HealthQueueConfig>(config.clone())
+    let enabled = serde_json::from_value::<TableHealthQueueConfig>(config.clone())
         .map_err(|e| {
             ErrorModel::bad_request(
                 format!("Failed to read the `{QN_STR}` queue config."),
@@ -417,9 +417,9 @@ pub(crate) async fn enable_for_new_warehouse<C: CatalogStore>(
     warehouse_id: WarehouseId,
     transaction: <C::Transaction as Transaction<C::State>>::Transaction<'_>,
 ) -> Result<()> {
-    let config = HealthQueueConfig {
+    let config = TableHealthQueueConfig {
         enable_table_health: true,
-        ..HealthQueueConfig::default()
+        ..TableHealthQueueConfig::default()
     };
     C::set_task_queue_config(
         project_id,
@@ -457,7 +457,7 @@ pub(crate) async fn register<C: CatalogStore, S: SecretStore>(
     // The registered payload type only validates the payload of a manual schedule; workers
     // read the stored payload as `HealthQueuePayload`.
     registry
-        .register_queue::<HealthQueueConfig, ManualHealthPayload>(QueueRegistration {
+        .register_queue::<TableHealthQueueConfig, ManualHealthPayload>(QueueRegistration {
             queue_name: &QUEUE_NAME,
             worker_fn: Arc::new(move |cancellation_token| {
                 let catalog_state = catalog_state.clone();
@@ -798,8 +798,8 @@ async fn scan<C: CatalogStore>(
 ) -> Result<RunEnd> {
     let tracker = ProgressTracker::new();
     let max_run_time = task.config.as_ref().map_or_else(
-        || HealthQueueConfig::default().max_run_time(),
-        HealthQueueConfig::max_run_time,
+        || TableHealthQueueConfig::default().max_run_time(),
+        TableHealthQueueConfig::max_run_time,
     );
     let started = tokio::time::Instant::now();
     let scan = async {
@@ -957,7 +957,7 @@ mod tests {
     /// to a day, less up to 10% jitter.
     #[test]
     fn a_failed_measurement_is_retried_without_limit_at_most_a_day_apart() {
-        let policy = RetryPolicy::of::<HealthQueueConfig>();
+        let policy = RetryPolicy::of::<TableHealthQueueConfig>();
         assert_eq!(policy.max_retries, i32::MAX);
 
         let task_id =

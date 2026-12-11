@@ -15,10 +15,10 @@ use lakekeeper::{
         },
         management::v1::{
             ApiServer,
-            health::{
-                GetTableHealthResponse, ListTableHealthQuery, MeasurementVersionCount,
-                SoftDeletedHealthTotals, TableHealthOrderBy, TableHealthService as _,
-                TableHealthStatus, TableHealthTask, WarehouseHealthTotalsResponse,
+            table_health::{
+                GetTableHealthResponse, GetTableHealthTotalsResponse, ListTableHealthQuery,
+                TableHealthMeasurementVersionCount, TableHealthOrderBy, TableHealthService as _,
+                TableHealthSoftDeletedTotals, TableHealthStatus, TableHealthTask,
             },
             tasks::TaskStatus,
             warehouse::{Service as _, TabularDeleteProfile},
@@ -187,7 +187,7 @@ async fn detail(setup: &Setup, table_id: TableId) -> GetTableHealthResponse {
     .unwrap()
 }
 
-async fn totals(setup: &Setup) -> lakekeeper::api::Result<WarehouseHealthTotalsResponse> {
+async fn totals(setup: &Setup) -> lakekeeper::api::Result<GetTableHealthTotalsResponse> {
     Api::get_warehouse_health_totals(
         setup.warehouse_id,
         setup.ctx.clone(),
@@ -403,7 +403,7 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
 
     assert_eq!(
         measured_totals,
-        WarehouseHealthTotalsResponse {
+        GetTableHealthTotalsResponse {
             tables: 4,
             tables_measured: 2,
             tables_not_measurable: 1,
@@ -411,13 +411,13 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
             live_data_bytes: 110,
             live_delete_bytes: 20,
             live_metadata_bytes: 8,
-            soft_deleted: SoftDeletedHealthTotals {
+            soft_deleted: TableHealthSoftDeletedTotals {
                 tables: 1,
                 live_data_bytes: 10,
                 live_delete_bytes: 0,
                 live_metadata_bytes: 5,
             },
-            measurement_versions: vec![MeasurementVersionCount {
+            measurement_versions: vec![TableHealthMeasurementVersionCount {
                 version: 1,
                 tables: 3
             }],
@@ -433,7 +433,7 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let measured_totals = WarehouseHealthTotalsResponse {
+    let measured_totals = GetTableHealthTotalsResponse {
         enabled: false,
         ..measured_totals
     };

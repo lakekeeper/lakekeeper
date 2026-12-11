@@ -980,24 +980,26 @@ where
     /// A page of the stored health of the Iceberg tables of a warehouse, in the given order.
     async fn list_table_health_impl<'a>(
         warehouse_id: WarehouseId,
-        order_by: crate::api::management::v1::health::TableHealthOrderBy,
+        order_by: crate::api::management::v1::table_health::TableHealthOrderBy,
         include_soft_deleted: bool,
         pagination_query: PaginationQuery,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<PaginatedMapping<TableId, crate::api::management::v1::health::TableHealthSummary>>;
+    ) -> Result<
+        PaginatedMapping<TableId, crate::api::management::v1::table_health::TableHealthSummary>,
+    >;
 
     /// The stored health of a table. `None` if the table has no result. `task` is not set.
     async fn get_table_health_impl(
         warehouse_id: WarehouseId,
         table_id: TableId,
         state: Self::State,
-    ) -> Result<Option<crate::api::management::v1::health::GetTableHealthResponse>>;
+    ) -> Result<Option<crate::api::management::v1::table_health::GetTableHealthResponse>>;
 
     /// Health totals of the Iceberg tables of a warehouse.
     async fn get_warehouse_health_totals_impl(
         warehouse_id: WarehouseId,
         state: Self::State,
-    ) -> Result<crate::api::management::v1::health::WarehouseHealthTotalsResponse>;
+    ) -> Result<crate::api::management::v1::table_health::GetTableHealthTotalsResponse>;
 
     /// See [`CatalogTableHealthOps::health_not_before`].
     async fn health_not_before_impl<'a>(

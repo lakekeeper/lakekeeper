@@ -5,7 +5,6 @@ pub mod v1 {
     pub mod extension;
     pub mod generic_table;
     pub mod grant;
-    pub mod health;
     pub mod lakekeeper_actions;
     pub mod namespace;
     pub mod project;
@@ -13,6 +12,7 @@ pub mod v1 {
     pub mod role_membership;
     pub mod server;
     pub mod table;
+    pub mod table_health;
     pub mod tabular;
     pub mod tag;
     pub mod task_queue;
@@ -39,10 +39,6 @@ pub mod v1 {
         ListGrantsResponse, ListSubtreeGrantsQuery, ListSubtreeGrantsResponse,
         ResourceGrantablePrivilegesResponse, RevokeSubtreeGrantsRequest,
         RevokeSubtreeGrantsResponse, Service as _,
-    };
-    use health::{
-        GetTableHealthResponse, ListTableHealthQuery, ListTableHealthResponse,
-        TableHealthService as _, WarehouseHealthTotalsResponse,
     };
     use http::StatusCode;
     use iceberg_ext::catalog::rest::ErrorModel;
@@ -80,6 +76,10 @@ pub mod v1 {
         SetMaintenanceModeRequest,
     };
     use table::TableManagementService as _;
+    use table_health::{
+        GetTableHealthResponse, GetTableHealthTotalsResponse, ListTableHealthQuery,
+        ListTableHealthResponse, TableHealthService as _,
+    };
     use tabular::TabularManagementService as _;
     use tag::{
         AppliedTag, CreateTagDefinitionRequest, ListColumnTagsResponse, ListTagAttachmentsQuery,
@@ -3447,7 +3447,7 @@ pub mod v1 {
         path = ManagementV1Endpoint::GetWarehouseHealthTotals.path(),
         params(("warehouse_id" = Uuid,)),
         responses(
-            (status = 200, description = "Health totals of the warehouse", body = WarehouseHealthTotalsResponse),
+            (status = 200, description = "Health totals of the warehouse", body = GetTableHealthTotalsResponse),
             (status = "4XX", body = IcebergErrorResponse),
         )
     ))]
@@ -3455,7 +3455,7 @@ pub mod v1 {
         Path(warehouse_id): Path<uuid::Uuid>,
         AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
         Extension(metadata): Extension<RequestMetadata>,
-    ) -> Result<Json<WarehouseHealthTotalsResponse>> {
+    ) -> Result<Json<GetTableHealthTotalsResponse>> {
         ApiServer::<C, A, S>::get_warehouse_health_totals(
             warehouse_id.into(),
             api_context,

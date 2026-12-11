@@ -89,7 +89,7 @@ pub enum TableHealthStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case", tag = "reason")]
-pub enum NotMeasurableReason {
+pub enum TableHealthNotMeasurableReason {
     /// The table is encrypted.
     Encrypted,
     /// The scan ran over the run time limit.
@@ -115,7 +115,7 @@ pub enum NotMeasurableReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub enum FindingSeverity {
+pub enum TableHealthFindingSeverity {
     Info,
     Warning,
     Critical,
@@ -135,10 +135,10 @@ pub struct TableHealthSummary {
     /// `measured` or `not-measurable`
     pub status: TableHealthStatus,
     /// Set if `status` is `not-measurable`
-    pub not_measurable_reason: Option<NotMeasurableReason>,
+    pub not_measurable_reason: Option<TableHealthNotMeasurableReason>,
     /// Highest severity of the table's findings. `warning` for a table that cannot be measured.
     /// Not set if the table has no findings.
-    pub max_severity: Option<FindingSeverity>,
+    pub max_severity: Option<TableHealthFindingSeverity>,
     pub finding_count: i32,
     /// Bytes of the data files of the current snapshot. Not set if `status` is `not-measurable`.
     pub live_data_bytes: Option<i64>,
@@ -170,7 +170,7 @@ pub struct ListTableHealthResponse {
 pub struct TableHealthFinding {
     /// Kind of the finding, e.g. `manifest-length-mismatch`
     pub kind: String,
-    pub severity: FindingSeverity,
+    pub severity: TableHealthFindingSeverity,
     /// Kind-specific data that shows the problem
     #[serde(default)]
     pub evidence: serde_json::Value,
@@ -223,10 +223,10 @@ pub struct GetTableHealthResponse {
     pub name: String,
     pub status: TableHealthStatus,
     /// Set if `status` is `not-measurable`
-    pub not_measurable_reason: Option<NotMeasurableReason>,
+    pub not_measurable_reason: Option<TableHealthNotMeasurableReason>,
     /// Highest severity of the table's findings. `warning` for a table that cannot be measured.
     /// Not set if the table has no findings.
-    pub max_severity: Option<FindingSeverity>,
+    pub max_severity: Option<TableHealthFindingSeverity>,
     pub finding_count: i32,
     /// Bytes of the data files of the current snapshot. Set if `status` is `measured`.
     pub live_data_bytes: Option<i64>,
@@ -287,7 +287,7 @@ impl GetTableHealthResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub struct SoftDeletedHealthTotals {
+pub struct TableHealthSoftDeletedTotals {
     /// Number of soft-deleted Iceberg tables
     pub tables: i64,
     pub live_data_bytes: i64,
@@ -298,7 +298,7 @@ pub struct SoftDeletedHealthTotals {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub struct MeasurementVersionCount {
+pub struct TableHealthMeasurementVersionCount {
     pub version: i32,
     pub tables: i64,
 }
@@ -307,7 +307,7 @@ pub struct MeasurementVersionCount {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub struct WarehouseHealthTotalsResponse {
+pub struct GetTableHealthTotalsResponse {
     /// Number of Iceberg tables, soft-deleted tables included
     pub tables: i64,
     pub tables_measured: i64,
@@ -321,9 +321,9 @@ pub struct WarehouseHealthTotalsResponse {
     /// Sum over the measured tables
     pub live_metadata_bytes: i64,
     /// The part of the counts and sums that comes from soft-deleted tables
-    pub soft_deleted: SoftDeletedHealthTotals,
+    pub soft_deleted: TableHealthSoftDeletedTotals,
     /// Measurement versions in use, with the number of tables measured by each
-    pub measurement_versions: Vec<MeasurementVersionCount>,
+    pub measurement_versions: Vec<TableHealthMeasurementVersionCount>,
     /// The warehouse switch `enable-table-health` of the `table_health` queue config. A table
     /// with the property `lakekeeper.health.enabled=true` is measured even if it is off.
     pub enabled: bool,
@@ -470,7 +470,7 @@ where
         warehouse_id: WarehouseId,
         context: ApiContext<State<A, C, S>>,
         request_metadata: RequestMetadata,
-    ) -> Result<WarehouseHealthTotalsResponse> {
+    ) -> Result<GetTableHealthTotalsResponse> {
         // ------------------- AuthZ -------------------
         let catalog = context.v1_state.catalog;
         let authorizer = context.v1_state.authz;

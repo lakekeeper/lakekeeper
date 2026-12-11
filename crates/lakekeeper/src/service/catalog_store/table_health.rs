@@ -2,9 +2,9 @@ use crate::{
     WarehouseId,
     api::{
         iceberg::v1::{PaginatedMapping, PaginationQuery},
-        management::v1::health::{
-            GetTableHealthResponse, TableHealthOrderBy, TableHealthSummary,
-            WarehouseHealthTotalsResponse,
+        management::v1::table_health::{
+            GetTableHealthResponse, GetTableHealthTotalsResponse, TableHealthOrderBy,
+            TableHealthSummary,
         },
     },
     service::{
@@ -72,7 +72,7 @@ where
     async fn get_warehouse_health_totals(
         warehouse_id: WarehouseId,
         state: Self::State,
-    ) -> super::Result<WarehouseHealthTotalsResponse> {
+    ) -> super::Result<GetTableHealthTotalsResponse> {
         Self::get_warehouse_health_totals_impl(warehouse_id, state).await
     }
 

@@ -426,12 +426,15 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_table_health_impl<'a>(
         warehouse_id: WarehouseId,
-        order_by: lakekeeper::api::management::v1::health::TableHealthOrderBy,
+        order_by: lakekeeper::api::management::v1::table_health::TableHealthOrderBy,
         include_soft_deleted: bool,
         pagination_query: PaginationQuery,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> Result<
-        PaginatedMapping<TableId, lakekeeper::api::management::v1::health::TableHealthSummary>,
+        PaginatedMapping<
+            TableId,
+            lakekeeper::api::management::v1::table_health::TableHealthSummary,
+        >,
     > {
         crate::table_health::list_table_health(
             warehouse_id,
@@ -447,14 +450,14 @@ impl CatalogStore for super::PostgresBackend {
         warehouse_id: WarehouseId,
         table_id: TableId,
         state: CatalogState,
-    ) -> Result<Option<lakekeeper::api::management::v1::health::GetTableHealthResponse>> {
+    ) -> Result<Option<lakekeeper::api::management::v1::table_health::GetTableHealthResponse>> {
         crate::table_health::get_table_health(warehouse_id, table_id, &state.read_pool()).await
     }
 
     async fn get_warehouse_health_totals_impl(
         warehouse_id: WarehouseId,
         state: CatalogState,
-    ) -> Result<lakekeeper::api::management::v1::health::WarehouseHealthTotalsResponse> {
+    ) -> Result<lakekeeper::api::management::v1::table_health::GetTableHealthTotalsResponse> {
         crate::table_health::get_warehouse_health_totals(warehouse_id, &state.read_pool()).await
     }
 

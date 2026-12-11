@@ -204,7 +204,7 @@ use crate::{
         // `$ref`s those params emit resolve instead of dangling.
         crate::api::management::v1::role_membership::RoleMemberType,
         // Referenced only through the `?orderBy=` query parameter of the table health ranking.
-        crate::api::management::v1::health::TableHealthOrderBy,
+        crate::api::management::v1::table_health::TableHealthOrderBy,
     )),
     modifiers(&SecurityAddon)
 )]

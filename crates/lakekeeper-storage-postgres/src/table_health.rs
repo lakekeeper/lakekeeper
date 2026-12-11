@@ -5,10 +5,11 @@ use lakekeeper::{
     api::{
         ErrorModel, Result,
         iceberg::v1::{PaginatedMapping, PaginationQuery},
-        management::v1::health::{
-            FindingSeverity, GetTableHealthResponse, MeasurementVersionCount, NotMeasurableReason,
-            SoftDeletedHealthTotals, TableHealthFinding, TableHealthOrderBy, TableHealthStatus,
-            TableHealthSummary, WarehouseHealthTotalsResponse,
+        management::v1::table_health::{
+            GetTableHealthResponse, GetTableHealthTotalsResponse, TableHealthFinding,
+            TableHealthFindingSeverity, TableHealthMeasurementVersionCount,
+            TableHealthNotMeasurableReason, TableHealthOrderBy, TableHealthSoftDeletedTotals,
+            TableHealthStatus, TableHealthSummary,
         },
     },
     service::{
@@ -54,11 +55,11 @@ fn db_severity(severity: Option<Severity>) -> i16 {
 }
 
 /// The severity of a stored `max_severity`. The table's check allows 0 to 3 only.
-fn severity_from_db(severity: i16) -> Option<FindingSeverity> {
+fn severity_from_db(severity: i16) -> Option<TableHealthFindingSeverity> {
     match severity {
-        1 => Some(FindingSeverity::Info),
-        2 => Some(FindingSeverity::Warning),
-        3.. => Some(FindingSeverity::Critical),
+        1 => Some(TableHealthFindingSeverity::Info),
+        2 => Some(TableHealthFindingSeverity::Warning),
+        3.. => Some(TableHealthFindingSeverity::Critical),
         _ => None,
     }
 }
@@ -449,7 +450,7 @@ struct RankingRow {
     live_data_bytes: Option<i64>,
     live_delete_bytes: Option<i64>,
     live_metadata_bytes: Option<i64>,
-    not_measurable: Option<Json<NotMeasurableReason>>,
+    not_measurable: Option<Json<TableHealthNotMeasurableReason>>,
     measured_at: DateTime<Utc>,
     measurement_version: i32,
     rank_bytes: i64,
@@ -488,7 +489,7 @@ pub(crate) async fn list_table_health(
                        h.live_delete_bytes,
                        h.live_metadata_bytes,
                        CASE WHEN h.status = 'not-measurable' THEN h.result -> 'not-measurable' END
-                           AS "not_measurable: Json<NotMeasurableReason>",
+                           AS "not_measurable: Json<TableHealthNotMeasurableReason>",
                        h.measured_at,
                        h.measurement_version,
                        coalesce(h.live_data_bytes, -1) AS "rank_bytes!"
@@ -552,7 +553,7 @@ pub(crate) async fn list_table_health(
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct StoredResult {
-    not_measurable: Option<NotMeasurableReason>,
+    not_measurable: Option<TableHealthNotMeasurableReason>,
     #[serde(default)]
     findings: Vec<TableHealthFinding>,
     metadata_location: Option<String>,
@@ -621,7 +622,7 @@ pub(crate) async fn get_table_health(
 pub(crate) async fn get_warehouse_health_totals(
     warehouse_id: WarehouseId,
     connection: &sqlx::PgPool,
-) -> Result<WarehouseHealthTotalsResponse> {
+) -> Result<GetTableHealthTotalsResponse> {
     let row = sqlx::query!(
         r#"
         WITH t AS (
@@ -656,7 +657,7 @@ pub(crate) async fn get_warehouse_health_totals(
                       FROM t
                       WHERE measurement_version IS NOT NULL
                       GROUP BY measurement_version) v
-               ) AS "measurement_versions!: Json<Vec<MeasurementVersionCount>>",
+               ) AS "versions!: Json<Vec<TableHealthMeasurementVersionCount>>",
                coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
                          FROM task_config
                          WHERE warehouse_id = $1 AND queue_name = $2), false) AS "enabled!"
@@ -669,7 +670,7 @@ pub(crate) async fn get_warehouse_health_totals(
     .await
     .map_err(|e| e.into_error_model("Error reading warehouse health totals".to_string()))?;
 
-    Ok(WarehouseHealthTotalsResponse {
+    Ok(GetTableHealthTotalsResponse {
         tables: row.tables,
         tables_measured: row.tables_measured,
         tables_not_measurable: row.tables_not_measurable,
@@ -677,13 +678,13 @@ pub(crate) async fn get_warehouse_health_totals(
         live_data_bytes: row.live_data_bytes,
         live_delete_bytes: row.live_delete_bytes,
         live_metadata_bytes: row.live_metadata_bytes,
-        soft_deleted: SoftDeletedHealthTotals {
+        soft_deleted: TableHealthSoftDeletedTotals {
             tables: row.soft_deleted_tables,
             live_data_bytes: row.soft_deleted_live_data_bytes,
             live_delete_bytes: row.soft_deleted_live_delete_bytes,
             live_metadata_bytes: row.soft_deleted_live_metadata_bytes,
         },
-        measurement_versions: row.measurement_versions.0,
+        measurement_versions: row.versions.0,
         enabled: row.enabled,
     })
 }
@@ -698,9 +699,10 @@ mod tests {
         WarehouseId,
         api::{
             iceberg::{types::PageToken, v1::PaginationQuery},
-            management::v1::health::{
-                FindingSeverity, GetTableHealthResponse, NotMeasurableReason as ApiReason,
-                TableHealthFinding, TableHealthOrderBy, TableHealthStatus, TableHealthSummary,
+            management::v1::table_health::{
+                GetTableHealthResponse, TableHealthFinding, TableHealthFindingSeverity,
+                TableHealthNotMeasurableReason as ApiReason, TableHealthOrderBy, TableHealthStatus,
+                TableHealthSummary,
             },
         },
         service::{
@@ -1351,7 +1353,7 @@ mod tests {
                     name: table.table_ident.name.clone(),
                     status: TableHealthStatus::Measured,
                     not_measurable_reason: None,
-                    max_severity: Some(FindingSeverity::Warning),
+                    max_severity: Some(TableHealthFindingSeverity::Warning),
                     finding_count: 1,
                     live_data_bytes: Some(100),
                     live_delete_bytes: Some(20),
@@ -1365,7 +1367,7 @@ mod tests {
                     name: other.table_ident.name.clone(),
                     status: TableHealthStatus::NotMeasurable,
                     not_measurable_reason: Some(ApiReason::Encrypted),
-                    max_severity: Some(FindingSeverity::Warning),
+                    max_severity: Some(TableHealthFindingSeverity::Warning),
                     finding_count: 0,
                     live_data_bytes: None,
                     live_delete_bytes: None,
@@ -1486,7 +1488,7 @@ mod tests {
                 name: table.table_ident.name.clone(),
                 status: TableHealthStatus::Measured,
                 not_measurable_reason: None,
-                max_severity: Some(FindingSeverity::Warning),
+                max_severity: Some(TableHealthFindingSeverity::Warning),
                 finding_count: 1,
                 live_data_bytes: Some(100),
                 live_delete_bytes: Some(20),
@@ -1495,7 +1497,7 @@ mod tests {
                 measurement_version: Some(1),
                 findings: vec![TableHealthFinding {
                     kind: "manifest-length-mismatch".to_string(),
-                    severity: FindingSeverity::Warning,
+                    severity: TableHealthFindingSeverity::Warning,
                     evidence: json!({"count": 1}),
                     thresholds: json!({}),
                 }],
@@ -1552,11 +1554,11 @@ mod tests {
                 Some(7),
                 vec![TableHealthFinding {
                     kind: "future-finding".to_string(),
-                    severity: FindingSeverity::Critical,
+                    severity: TableHealthFindingSeverity::Critical,
                     evidence: json!({"x": 1}),
                     thresholds: json!({"y": 2}),
                 }],
-                Some(FindingSeverity::Critical),
+                Some(TableHealthFindingSeverity::Critical),
                 None
             )
         );
@@ -1597,7 +1599,7 @@ mod tests {
                 not_measurable: None,
                 findings: vec![TableHealthFinding {
                     kind: "manifest-length-mismatch".to_string(),
-                    severity: FindingSeverity::Warning,
+                    severity: TableHealthFindingSeverity::Warning,
                     evidence: json!({
                         "count": 1,
                         "examples": [{ "path": "s3://b/m.avro", "recorded": 7000, "actual": 7012 }],
