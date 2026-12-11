@@ -4873,6 +4873,9 @@ pub mod tests {
         /// The tag that denies every check on an object it reaches. See
         /// [`Self::deny_when_tag`].
         deny_when_tag: Arc<RwLock<Option<String>>>,
+        /// Decides tag changes on tables and tag definitions. See
+        /// [`Self::with_tag_change_policy`].
+        tag_change_policy: Option<TagChangePolicy>,
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4899,6 +4902,36 @@ pub mod tests {
     impl std::fmt::Debug for CheckHook {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("CheckHook")
+        }
+    }
+
+    /// A tag change, as [`HidingAuthorizer::with_tag_change_policy`] asks its policy about it.
+    #[derive(Debug)]
+    pub enum TagChangeQuestion<'a> {
+        /// The object decision: `ManageTags` with a change, on a table.
+        Table {
+            /// Whom the decision is for.
+            subject: Option<&'a UserOrRole>,
+            change: &'a TagChange,
+            /// The tags of the table, its own and those it inherits, the nearest winning.
+            effective_tags: &'a [crate::service::EffectiveTagCandidate],
+        },
+        /// The tag decision: `Apply` or `Remove` on the tag's definition.
+        Tag {
+            /// Whom the decision is for.
+            subject: Option<&'a UserOrRole>,
+            definition: &'a TagDefinition,
+            action: &'a CatalogTagAction,
+        },
+    }
+
+    /// A policy on [`TagChangeQuestion`]s, as `HidingAuthorizer` holds it. `true` allows.
+    #[derive(Clone)]
+    struct TagChangePolicy(Arc<dyn Fn(&TagChangeQuestion<'_>) -> bool + Send + Sync>);
+
+    impl std::fmt::Debug for TagChangePolicy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TagChangePolicy")
         }
     }
 
@@ -4957,6 +4990,7 @@ pub mod tests {
                 failing_tabular_subjects: Arc::default(),
                 failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
+                tag_change_policy: None,
             }
         }
 
@@ -5093,6 +5127,45 @@ pub mod tests {
         ) -> Self {
             self.check_hook = Some(CheckHook(Arc::new(hook)));
             self
+        }
+
+        /// Asks `policy` as well about every table `ManageTags` with a change, and every
+        /// `Apply` and `Remove` on a tag definition. A question it answers `false` is denied.
+        /// The authorizer then decides on tags.
+        #[must_use]
+        pub fn with_tag_change_policy(
+            mut self,
+            policy: impl Fn(&TagChangeQuestion<'_>) -> bool + Send + Sync + 'static,
+        ) -> Self {
+            self.tag_change_policy = Some(TagChangePolicy(Arc::new(policy)));
+            self
+        }
+
+        /// Whether the policy of [`Self::with_tag_change_policy`] allows `action` on the table
+        /// `target`, which sits in `ancestors`, nearest first.
+        fn tag_change_policy_allows_table(
+            &self,
+            subject: Option<&UserOrRole>,
+            action: &CatalogTableAction,
+            tags: &TagsOfRequestedObjects,
+            target: TagTarget,
+            ancestors: &[TagTarget],
+        ) -> Result<bool, IsAllowedActionError> {
+            let (
+                Some(TagChangePolicy(policy)),
+                CatalogTableAction::ManageTags {
+                    change: Some(change),
+                },
+            ) = (&self.tag_change_policy, action)
+            else {
+                return Ok(true);
+            };
+            let effective_tags = tags.effective_tags(target, ancestors)?;
+            Ok(policy(&TagChangeQuestion::Table {
+                subject,
+                change,
+                effective_tags: &effective_tags,
+            }))
         }
 
         async fn run_check_hook(&self) {
@@ -5315,7 +5388,7 @@ pub mod tests {
         type TagAction = CatalogTagAction;
 
         fn needs_tags_for_decisions(&self) -> bool {
-            self.deny_when_tag.read().unwrap().is_some()
+            self.tag_change_policy.is_some() || self.deny_when_tag.read().unwrap().is_some()
         }
 
         fn implementation_name() -> &'static str {
@@ -5477,14 +5550,31 @@ pub mod tests {
 
         async fn are_allowed_tag_actions_impl(
             &self,
-            _metadata: &RequestMetadata,
-            _for_user: Option<&UserOrRole>,
+            metadata: &RequestMetadata,
+            for_user: Option<&UserOrRole>,
             tags_with_actions: &[(&TagDefinition, Self::TagAction)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+            // `None` means the caller.
+            let subject = for_user
+                .cloned()
+                .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = tags_with_actions
                 .iter()
                 .map(|(tag, action)| {
                     if self.action_is_blocked(format!("tag:{action:?}").as_str()) {
+                        return false;
+                    }
+                    if let Some(TagChangePolicy(policy)) = &self.tag_change_policy
+                        && matches!(
+                            action,
+                            CatalogTagAction::Apply { .. } | CatalogTagAction::Remove { .. }
+                        )
+                        && !policy(&TagChangeQuestion::Tag {
+                            subject: subject.as_ref(),
+                            definition: tag,
+                            action,
+                        })
+                    {
                         return false;
                     }
                     self.check_available(format!("tag:{}", tag.tag_definition_id).as_str())
@@ -5668,6 +5758,32 @@ pub mod tests {
                     let object = format!("table:{warehouse_id}/{table_id}");
                     self.check_available_for_user(&object, subject)
                 })
+                .collect();
+            let warehouse_id = warehouse.warehouse_id;
+            let allowed_by_policy = actions
+                .iter()
+                .map(|(namespace, action)| {
+                    let target = TagTarget::Tabular {
+                        warehouse_id,
+                        tabular_id: TabularId::Table(action.info.table_id()),
+                    };
+                    // The warehouse comes first here and last among the ancestors.
+                    let mut ancestors =
+                        namespace_tag_targets(warehouse_id, *namespace, parent_namespaces);
+                    ancestors.rotate_left(1);
+                    self.tag_change_policy_allows_table(
+                        subject,
+                        &action.action.clone().into(),
+                        tags,
+                        target,
+                        &ancestors,
+                    )
+                })
+                .collect::<Result<Vec<bool>, _>>()?;
+            let results = results
+                .into_iter()
+                .zip(allowed_by_policy)
+                .map(|(allowed, allowed_by_policy)| allowed && allowed_by_policy)
                 .collect();
             let denied = self.denied_by_tags(
                 tags,
