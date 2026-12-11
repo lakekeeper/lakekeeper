@@ -219,7 +219,7 @@ Replace the file atomically: write the new token to a temporary file, then renam
 
 ### Startup
 
-The file must hold a valid token when Lakekeeper starts. A missing or unreadable file, an expired JWT, or a three-part token that cannot be read as a JWT counts as a failed read. Lakekeeper tries three more times, about 7 to 14 seconds in all, and then does not start. If a sidecar writes the file, start the sidecar first, for example as a Kubernetes native sidecar (an init container with `restartPolicy: Always`). Give the sidecar a `startupProbe` that succeeds only once the token file exists and is not empty, so that Lakekeeper starts after the first token is written.
+The file must hold a valid token when Lakekeeper starts. A missing or unreadable file, an expired JWT, or a three-part token that cannot be read as a JWT counts as a failed read. Lakekeeper tries up to three more times and then does not start. When each read fails at once, this takes about 7 to 14 seconds; a slow read can use up the 30-second limit for the first token, with fewer retries. If a sidecar writes the file, start the sidecar first, for example as a Kubernetes native sidecar (an init container with `restartPolicy: Always`). Give the sidecar a `startupProbe` that succeeds only once the token file exists and is not empty, so that Lakekeeper starts after the first token is written.
 
 ## Reconciling OpenFGA against the catalog
 
