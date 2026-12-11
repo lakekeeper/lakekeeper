@@ -3990,12 +3990,14 @@ name = "lakekeeper-authz-openfga"
 version = "0.15.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "fastrand",
  "figment",
  "futures",
  "http 1.5.0",
  "itertools 0.14.0",
+ "jsonwebtoken",
  "lakekeeper",
  "lakekeeper-integration-tests",
  "lakekeeper-storage-postgres",
@@ -4005,7 +4007,9 @@ dependencies = [
  "sqlx",
  "strum 0.27.2",
  "strum_macros 0.27.2",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-test",
  "typed-builder 0.23.2",
@@ -4042,8 +4046,8 @@ dependencies = [
 
 [[package]]
 name = "lakekeeper-console"
-version = "0.34.0"
-source = "git+https://github.com/lakekeeper/console?rev=v0.34.0#92654d6478e8c3a3a7a733ad860621bfa7088437"
+version = "0.35.0"
+source = "git+https://github.com/lakekeeper/console?rev=v0.35.0#32c4463466f109bed780e3ab3d4f5b4f78c6e5a1"
 dependencies = [
  "bytes",
  "flate2",

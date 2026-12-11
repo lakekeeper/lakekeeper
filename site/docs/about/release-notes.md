@@ -16,6 +16,12 @@ For Lakekeeper+ releases, see the [Lakekeeper+ Release Notes](enterprise-release
 
 _[Subscribe by email](subscribe.md) to hear about new releases, or **Watch → Releases** on [GitHub](https://github.com/lakekeeper/lakekeeper/releases)._
 
+## v0.15.3 (2026-12-11)
+
+### Features
+
+- **Console v0.35.0:** S3 warehouses have an "Allow object tagging" switch, and the warehouse page shows the setting. See [Object Tags](https://docs.lakekeeper.io/docs/0.15.x/storage-s3/#object-tags). LoQE is now called SQL; old `/loqe` links still work. ([#2397](https://github.com/lakekeeper/lakekeeper/pull/2397)).
+
 ## v0.15.2 (2026-12-10)
 
 **If your engines tag files on S3 with remote signing, set `allow-object-tagging` in the storage profile right after you upgrade.** See Breaking Changes.
