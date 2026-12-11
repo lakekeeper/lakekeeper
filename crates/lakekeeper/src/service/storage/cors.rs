@@ -1,10 +1,11 @@
 //! Whether storage lets the Lakekeeper UI reach it from the browser.
 //!
-//! LoQE runs DuckDB-WASM in the browser and talks to object storage directly with
-//! vended credentials, so the bucket's CORS policy must allow the Lakekeeper
-//! origin. The check sends the preflight a browser would send and grades the
-//! answer. A preflight cannot show which response headers are exposed, so the
-//! `ETag` / `Content-Range` requirement is stated in the warning instead.
+//! The SQL page of the Lakekeeper UI runs DuckDB-WASM in the browser and talks to
+//! object storage directly with vended credentials, so the bucket's CORS policy
+//! must allow the Lakekeeper origin. The check sends the preflight a browser
+//! would send and grades the answer. A preflight cannot show which response
+//! headers are exposed, so the `ETag` / `Content-Range` requirement is stated in
+//! the warning instead.
 
 use std::{
     sync::LazyLock,
@@ -19,7 +20,7 @@ use super::{
     validation::{ProbeDeadlines, ValidationCheck, ValidationCheckName, elapsed_ms},
 };
 
-/// The methods LoQE uses on storage it reads and writes.
+/// The methods the SQL page uses on storage it reads and writes.
 pub(crate) const READ_WRITE_METHODS: &[&str] = &["GET", "HEAD", "PUT", "POST", "DELETE"];
 
 /// `scheme://host[:port]` of `base_url`, as a browser sends it in `Origin`.
@@ -154,7 +155,7 @@ pub(crate) fn finding_lines(findings: &[(&str, Mismatch)]) -> Vec<String> {
 
 const PROBE_KEY: &str = ".lakekeeper-cors-probe";
 
-/// What LoQE sends to one kind of storage, and what to change when a preflight
+/// What the SQL page sends to one kind of storage, and what to change when a preflight
 /// refuses it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BrowserAccess {
@@ -163,8 +164,8 @@ pub(crate) struct BrowserAccess {
     pub(crate) fix_hint: &'static str,
 }
 
-const READ_WRITE_HINT: &str = "Browser-based access from the Lakekeeper UI (LoQE) needs a CORS \
-    policy allowing GET, HEAD, PUT, POST and DELETE from this origin, all request headers, \
+const READ_WRITE_HINT: &str = "Browser-based access from the SQL page of the Lakekeeper UI needs \
+    a CORS policy allowing GET, HEAD, PUT, POST and DELETE from this origin, all request headers, \
     and exposing ETag and Content-Range. See the storage documentation, section \"CORS\".";
 
 pub(crate) const S3_ACCESS: BrowserAccess = BrowserAccess {
@@ -186,14 +187,15 @@ pub(crate) const GCS_ACCESS: BrowserAccess = BrowserAccess {
     fix_hint: READ_WRITE_HINT,
 };
 
-/// LoQE reads ADLS and does not write it. The SAS token travels in the query
-/// string, so `Range` is the only request header.
+/// The SQL page reads ADLS and does not write it. The SAS token travels in the
+/// query string, so `Range` is the only request header.
 pub(crate) const ADLS_ACCESS: BrowserAccess = BrowserAccess {
     methods: &["GET", "HEAD"],
     request_headers: &["range"],
-    fix_hint: "Browser-based reads from the Lakekeeper UI (LoQE) need CORS rules on the storage \
-        account's Blob service, which also apply to its Data Lake endpoint, allowing GET and HEAD \
-        from this origin and all request headers. See the storage documentation, section \"CORS\".",
+    fix_hint: "Browser-based reads from the SQL page of the Lakekeeper UI need CORS rules on the \
+        storage account's Blob service, which also apply to its Data Lake endpoint, allowing GET \
+        and HEAD from this origin and all request headers. See the storage documentation, \
+        section \"CORS\".",
 };
 
 /// Where to send the preflight, or why there is nothing to probe.
@@ -236,8 +238,8 @@ pub(crate) fn probe_target(profile: &StorageProfile) -> Result<ProbeTarget, Stri
             })
         }
         StorageProfile::Adls(adls) => {
-            // LoQE reads `abfss://` locations on the Data Lake endpoint they name,
-            // where Azure applies the Blob service's CORS rules.
+            // The SQL page reads `abfss://` locations on the Data Lake endpoint they
+            // name, where Azure applies the Blob service's CORS rules.
             let host = base.host_str().ok_or("ADLS location has no host")?;
             let mut url = Url::parse(&format!("https://{host}")).map_err(|e| e.to_string())?;
             push_path(
@@ -250,7 +252,7 @@ pub(crate) fn probe_target(profile: &StorageProfile) -> Result<ProbeTarget, Stri
             })
         }
         StorageProfile::OneLake(_) => Ok(ProbeTarget::Unsupported(
-            "LoQE does not support OneLake storage.",
+            "The SQL page of the Lakekeeper UI does not support OneLake storage.",
         )),
         #[cfg(feature = "test-utils")]
         StorageProfile::Memory(_) => Ok(ProbeTarget::Unsupported(
@@ -324,13 +326,13 @@ pub(crate) async fn cors_check(
     deadlines: ProbeDeadlines,
 ) -> ValidationCheck {
     let name = ValidationCheckName::CorsOriginAllowed;
-    // DuckDB cannot use remote signing, so LoQE reads storage only with vended
-    // credentials; without them the storage's CORS policy never comes into play.
+    // DuckDB cannot use remote signing, so the SQL page reads storage only with
+    // vended credentials; without them the storage's CORS policy never comes into play.
     if !profile.credential_vending_enabled() {
         return ValidationCheck::skipped(
             name,
-            "LoQE reads storage only with vended credentials, which this storage profile does \
-             not issue.",
+            "The SQL page of the Lakekeeper UI reads storage only with vended credentials, which \
+             this storage profile does not issue.",
         );
     }
     match probe_target(profile) {
@@ -611,8 +613,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_profile_without_vended_credentials_is_skipped() {
-        // LoQE cannot use remote signing, so without vended credentials it never
-        // reads the storage and its CORS policy does not matter.
+        // The SQL page cannot use remote signing, so without vended credentials it
+        // never reads the storage and its CORS policy does not matter.
         let url = serve(Router::new().route("/{*path}", options(|| async { "" }))).await;
         let s3 = profile(serde_json::json!({
             "type": "s3", "bucket": "my-wh", "region": "local", "flavor": "s3-compat",
@@ -639,8 +641,8 @@ mod tests {
 
     #[test]
     fn adls_is_probed_on_the_host_its_locations_name() {
-        // LoQE reads `abfss://` locations on the Data Lake endpoint they name;
-        // Azure applies the Blob service's CORS rules there.
+        // The SQL page reads `abfss://` locations on the Data Lake endpoint they
+        // name; Azure applies the Blob service's CORS rules there.
         let adls = |host: Option<&str>| {
             profile(serde_json::json!({
                 "type": "adls", "account-name": "myaccount", "filesystem": "my-wh",
@@ -658,7 +660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn onelake_is_skipped_because_loqe_does_not_read_it() {
+    async fn onelake_is_skipped_because_the_sql_page_does_not_read_it() {
         let onelake = profile(serde_json::json!({
             "type": "onelake",
             "workspace-id": "11111111-1111-4111-8111-111111111111",
@@ -669,13 +671,13 @@ mod tests {
         assert_eq!(check.status, ValidationCheckStatus::Skipped);
         assert_eq!(
             check.reason.as_deref(),
-            Some("LoQE does not support OneLake storage.")
+            Some("The SQL page of the Lakekeeper UI does not support OneLake storage.")
         );
     }
 
     #[tokio::test]
     async fn adls_is_probed_for_reads_only() {
-        // LoQE only reads ADLS, so write methods need no CORS rule.
+        // The SQL page only reads ADLS, so write methods need no CORS rule.
         use std::sync::{Arc, Mutex};
 
         let methods = Arc::new(Mutex::new(Vec::new()));

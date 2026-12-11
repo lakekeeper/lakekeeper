@@ -25,20 +25,21 @@ A request is decided in the project that `x-project-id` names. A catalog request
 
 When using Lakekeeper with authentication enabled, remember that you can follow the approaches described at the beginning of this page: either use credentials specific to individual users or leverage OAuth2 token exchange for shared query engines. The authentication parameters typically include credential pairs, OAuth2 server URIs, and scopes as shown in the examples above.
 
-<!-- Alias for the section's former id. Released docs and anything already
-     linking to `engines/#duckdb-wasm` must keep landing here. -->
+<!-- Aliases for the section's former ids. Released docs and anything already
+     linking to `engines/#duckdb-wasm` or `engines/#loqe` must keep landing here. -->
 <a id="duckdb-wasm"></a>
+<a id="loqe"></a>
 
-## LoQE: Local Query Engine (DuckDB WASM) { #loqe .engine data-icon="lakekeeper" }
+## SQL in the Lakekeeper UI (DuckDB WASM) { #sql .engine data-icon="lakekeeper" }
 
-**LoQE** (Local Query Engine) is Lakekeeper's built-in SQL console. It runs DuckDB WASM inside your browser, so you can browse a Warehouse and query it straight from the Lakekeeper UI — nothing to install, no engine to deploy. It ships pre-configured with the Lakekeeper UI and is part of the open-source console.
+The **SQL** page is Lakekeeper's built-in SQL console. It runs DuckDB WASM inside your browser, so you can browse a Warehouse and query it straight from the Lakekeeper UI — nothing to install, no engine to deploy. It ships pre-configured with the Lakekeeper UI and is part of the open-source console.
 
 <figure markdown="span">
-  ![The LoQE console in the Lakekeeper UI, running a SQL query against a Warehouse](../../assets/LoQE.png){ width="100%" }
-  <figcaption>LoQE: browse namespaces and tables, run SQL, then view the result as a table or chart — or export it as CSV.</figcaption>
+  ![The SQL page in the Lakekeeper UI, running a query against a Warehouse](../../assets/sql-page.png){ width="100%" }
+  <figcaption>The SQL page: browse namespaces and tables, run SQL, then view the result as a table or download it as CSV.</figcaption>
 </figure>
 
-Because the queries execute in your browser rather than on the server, your object storage (S3, STACKIT, Google Cloud Storage or ADLS) must return a CORS policy that allows requests from the Lakekeeper origin. LoQE reads and writes S3, STACKIT and Google Cloud Storage, and only reads ADLS. It needs vended credentials, because DuckDB does not support remote signing. See [CORS](storage.md#cors) for setup instructions.
+Because the queries execute in your browser rather than on the server, your object storage (S3, STACKIT, Google Cloud Storage or ADLS) must return a CORS policy that allows requests from the Lakekeeper origin. The SQL page reads and writes S3, STACKIT and Google Cloud Storage, and only reads ADLS. It needs vended credentials, because DuckDB does not support remote signing. See [CORS](storage.md#cors) for setup instructions.
 
 ## DuckDB { .engine data-icon="duckdb" }
 
