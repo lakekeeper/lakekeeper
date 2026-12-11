@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.3](https://github.com/lakekeeper/lakekeeper/compare/v0.15.2...v0.15.3) (2026-12-11)
+
+
+### Features
+
+* **ui:** console 0.35.0 with the S3 object tagging switch ([#2397](https://github.com/lakekeeper/lakekeeper/issues/2397)) ([a6ebc49](https://github.com/lakekeeper/lakekeeper/commit/a6ebc49bf4ff3c97b4de5243b85541d586721617))
+
 ## [0.15.2](https://github.com/lakekeeper/lakekeeper/compare/v0.15.1...v0.15.2) (2026-12-09)
 
 
