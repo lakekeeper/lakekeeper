@@ -2049,7 +2049,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::MAX_OBJECT_TAGS;
+    use crate::{MAX_OBJECT_TAGS, error::read_error_kind};
 
     #[test]
     fn test_s3_key_to_str() {
@@ -2588,13 +2588,6 @@ mod tests {
         ] {
             let error = next_version_markers(response, markers, &base).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ConditionNotMatch, "{error}");
-        }
-    }
-
-    fn read_error_kind(error: &ReadError) -> Option<ErrorKind> {
-        match error {
-            ReadError::IOError(e) => Some(e.kind()),
-            ReadError::InvalidLocation(_) => None,
         }
     }
 

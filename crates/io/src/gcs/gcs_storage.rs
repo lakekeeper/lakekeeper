@@ -1286,14 +1286,10 @@ mod tests {
     /// Tests against the GCS bucket configured via `LAKEKEEPER_TEST__GCS_*`.
     mod gcs_integration_tests {
         use super::*;
-        use crate::gcs::{GCSSettings, GcsAuth, GcsServiceAccountKey};
-
-        fn read_error_kind(error: &ReadError) -> Option<ErrorKind> {
-            match error {
-                ReadError::IOError(e) => Some(e.kind()),
-                ReadError::InvalidLocation(_) => None,
-            }
-        }
+        use crate::{
+            error::read_error_kind,
+            gcs::{GCSSettings, GcsAuth, GcsServiceAccountKey},
+        };
 
         async fn storage() -> GcsStorage {
             let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} not set"));

@@ -1939,14 +1939,7 @@ mod tests {
     /// Tests against the ADLS account configured via `LAKEKEEPER_TEST__AZURE_*`.
     mod azure_integration_tests {
         use super::*;
-        use crate::adls::AzureClientCredentialsAuth;
-
-        fn read_error_kind(error: &ReadError) -> Option<ErrorKind> {
-            match error {
-                ReadError::IOError(e) => Some(e.kind()),
-                ReadError::InvalidLocation(_) => None,
-            }
-        }
+        use crate::{adls::AzureClientCredentialsAuth, error::read_error_kind};
 
         /// Storage of the test account and a fresh path in its test filesystem.
         async fn storage_and_path() -> (AdlsStorage, String) {
