@@ -1625,6 +1625,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_empty_file_is_read_after_an_unsatisfiable_range() {
+        use axum::response::IntoResponse as _;
+
+        // A range of an empty file is unsatisfiable, so the read sizes it with a HEAD.
+        let requests = Requests::default();
+        let app = axum::Router::new().fallback({
+            let requests = requests.clone();
+            move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                let status = if method == HEAD {
+                    axum::http::StatusCode::OK
+                } else {
+                    axum::http::StatusCode::RANGE_NOT_SATISFIABLE
+                };
+                let if_match = headers
+                    .get("if-match")
+                    .map(|value| value.to_str().unwrap().to_string());
+                requests.lock().unwrap().push((method, if_match));
+                std::future::ready(
+                    (
+                        status,
+                        [
+                            ("etag", "\"0x1\""),
+                            ("last-modified", "Thu, 05 Nov 2026 10:00:00 GMT"),
+                            ("content-length", "0"),
+                        ],
+                    )
+                        .into_response(),
+                )
+            }
+        });
+        let (storage, _) = storage_serving("account", app).await;
+
+        let read = storage.read(FILE).await.unwrap();
+
+        assert_eq!(read.bytes, Bytes::new());
+        assert_eq!(read.info.size(), Some(0));
+        assert_eq!(read.info.e_tag(), Some("\"0x1\""));
+        assert_eq!(*requests.lock().unwrap(), vec![(GET, None), (HEAD, None)]);
+    }
+
     /// Asserts that a chunked read without an `ETag` failed because the file changed between
     /// its chunks: both chunks were pinned to the `ETag` of the `HEAD`, and the second failed.
     fn assert_changed_between_the_chunks(error: ReadError, requests: &Requests) {

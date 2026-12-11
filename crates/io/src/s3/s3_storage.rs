@@ -2926,6 +2926,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_larger_than_a_window_without_an_etag_is_sized_with_a_head() {
+        // Without an `ETag` the bytes after the window cannot be pinned. The read
+        // never polls the window body, so the response ends after its headers.
+        let window = MAX_BYTES_PER_REQUEST;
+        let (storage, requests) = storage_serving(vec![
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {window}\r\nConnection: close\r\n\r\n",
+                window - 1,
+                window + 1
+            ),
+            head_response(5),
+            object_response("200 OK", "", "hello"),
+        ])
+        .await;
+
+        let read = storage.read(PATH).await.unwrap();
+
+        assert_eq!(read.bytes, Bytes::from_static(b"hello"));
+        assert_eq!(*requests.lock().unwrap(), ["GET", "HEAD", "GET"]);
+    }
+
+    #[tokio::test]
     async fn an_empty_object_is_read_after_an_unsatisfiable_range() {
         let (storage, requests) = storage_serving(vec![
             object_response(
