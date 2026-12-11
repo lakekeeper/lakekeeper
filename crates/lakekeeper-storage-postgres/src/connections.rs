@@ -77,18 +77,11 @@ pub(crate) async fn create_connection(
             _ => e.into_catalog_backend_error().into(),
         },
     )?;
-    sqlx::query!(
-        r#"
-        INSERT INTO connection_postgres_database (connection_id, system_identifier, database_oid)
-        VALUES ($1, $2, $3)
-        "#,
-        *connection.connection_id,
-        database.system_identifier,
-        Oid(database.database_oid) as _,
-    )
-    .execute(&mut **transaction)
-    .await
-    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    let database = connections::PostgresDatabase {
+        identity: database,
+        wal: None,
+    };
+    upsert_postgres_database(connection.connection_id, database, false, transaction).await?;
     Ok(connection)
 }
 
@@ -113,13 +106,20 @@ pub(crate) async fn get_connection<'e, 'c: 'e, E: sqlx::Executor<'c, Database = 
     Ok(row.map(connections::Connection::from))
 }
 
+/// A row of `connection_postgres_database`.
+struct StoredPostgresDatabase {
+    database: connections::PostgresDatabase,
+    objects_from_other_database: bool,
+}
+
 async fn get_postgres_database(
     connection_id: ConnectionId,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<Option<connections::PostgresDatabase>, CatalogBackendError> {
+) -> Result<Option<StoredPostgresDatabase>, CatalogBackendError> {
     let row = sqlx::query!(
         r#"
-        SELECT system_identifier, database_oid, wal_position, wal_timeline
+        SELECT system_identifier, database_oid, wal_position, wal_timeline,
+            objects_from_other_database
         FROM connection_postgres_database
         WHERE connection_id = $1
         "#,
@@ -128,16 +128,74 @@ async fn get_postgres_database(
     .fetch_optional(&mut **transaction)
     .await
     .map_err(DBErrorHandler::into_catalog_backend_error)?;
-    Ok(row.map(|r| connections::PostgresDatabase {
-        identity: connections::PostgresDatabaseIdentity {
-            system_identifier: r.system_identifier,
-            database_oid: r.database_oid.0,
+    Ok(row.map(|r| StoredPostgresDatabase {
+        database: connections::PostgresDatabase {
+            identity: connections::PostgresDatabaseIdentity {
+                system_identifier: r.system_identifier,
+                database_oid: r.database_oid.0,
+            },
+            wal: r
+                .wal_position
+                .zip(r.wal_timeline)
+                .map(|(position, timeline)| Wal { position, timeline }),
         },
-        wal: r
-            .wal_position
-            .zip(r.wal_timeline)
-            .map(|(position, timeline)| Wal { position, timeline }),
+        objects_from_other_database: r.objects_from_other_database,
     }))
+}
+
+async fn upsert_postgres_database(
+    connection_id: ConnectionId,
+    database: connections::PostgresDatabase,
+    objects_from_other_database: bool,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), CatalogBackendError> {
+    sqlx::query!(
+        r#"
+        INSERT INTO connection_postgres_database (connection_id, system_identifier, database_oid,
+            wal_position, wal_timeline, objects_from_other_database)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (connection_id) DO UPDATE SET
+            system_identifier = EXCLUDED.system_identifier,
+            database_oid = EXCLUDED.database_oid,
+            wal_position = EXCLUDED.wal_position,
+            wal_timeline = EXCLUDED.wal_timeline,
+            objects_from_other_database = EXCLUDED.objects_from_other_database
+        "#,
+        *connection_id,
+        database.identity.system_identifier,
+        Oid(database.identity.database_oid) as _,
+        database.wal.map(|wal| wal.position),
+        database.wal.map(|wal| wal.timeline),
+        objects_from_other_database,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    Ok(())
+}
+
+/// Reads the connection and locks its row. Other syncs of the connection, and changes to it, wait
+/// here until this transaction ends. Inserts of rows that reference the connection do not wait.
+async fn lock_connection(
+    connection_id: ConnectionId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Option<connections::Connection>, CatalogBackendError> {
+    let row = sqlx::query_as!(
+        ConnectionRow,
+        r#"
+        SELECT connection_id, project_id, name,
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
+            created_at, updated_at
+        FROM connection
+        WHERE connection_id = $1
+        FOR NO KEY UPDATE
+        "#,
+        *connection_id
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    Ok(row.map(connections::Connection::from))
 }
 
 pub(crate) async fn list_connections<
@@ -175,31 +233,17 @@ pub(crate) async fn update_connection(
     update: connections::ConnectionUpdate,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<connections::UpdatedConnection, connections::UpdateConnectionError> {
-    let current = sqlx::query_as!(
-        ConnectionRow,
-        r#"
-        SELECT connection_id, project_id, name,
-            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
-            created_at, updated_at
-        FROM connection
-        WHERE connection_id = $1
-        FOR NO KEY UPDATE
-        "#,
-        *connection_id
-    )
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(DBErrorHandler::into_catalog_backend_error)?
-    .map(connections::Connection::from)
-    .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id))?;
-    let stored_database = get_postgres_database(connection_id, transaction).await?;
-    let write = update.apply(&current, stored_database.as_ref().map(|d| &d.identity))?;
+    let current = lock_connection(connection_id, transaction)
+        .await?
+        .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id))?;
+    let stored = get_postgres_database(connection_id, transaction).await?;
+    let write = update.apply(&current, stored.as_ref().map(|s| &s.database.identity))?;
 
     let updated = sqlx::query_as!(
         ConnectionRow,
         r#"
         UPDATE connection
-        SET name = $2, profile = $3, secret_id = $4
+        SET name = $2, profile = COALESCE($3, profile), secret_id = $4
         WHERE connection_id = $1
         RETURNING connection_id, project_id, name,
             profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
@@ -207,7 +251,7 @@ pub(crate) async fn update_connection(
         "#,
         *connection_id,
         &write.name,
-        Json(&write.profile) as _,
+        write.profile.as_ref().map(Json) as _,
         write.secret_id.into_uuid(),
     )
     .fetch_one(&mut **transaction)
@@ -220,14 +264,12 @@ pub(crate) async fn update_connection(
             _ => e.into_catalog_backend_error().into(),
         },
     )?;
-    if write.forget_database {
-        sqlx::query!(
-            "DELETE FROM connection_postgres_database WHERE connection_id = $1",
-            *connection_id
-        )
-        .execute(&mut **transaction)
-        .await
-        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    if let Some(identity) = write.new_database {
+        let database = connections::PostgresDatabase {
+            identity,
+            wal: None,
+        };
+        upsert_postgres_database(connection_id, database, true, transaction).await?;
     }
     Ok(connections::UpdatedConnection {
         connection: updated.into(),
@@ -242,26 +284,14 @@ pub(crate) async fn load_postgres_objects(
     (connections::Connection, connections::PostgresObjects),
     connections::StorePostgresDiscoveryError,
 > {
-    // Other syncs of the connection, and changes to it, wait here until this transaction ends.
-    // Inserts of rows that reference the connection do not wait.
-    let connection = sqlx::query_as!(
-        ConnectionRow,
-        r#"
-        SELECT connection_id, project_id, name,
-            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
-            created_at, updated_at
-        FROM connection
-        WHERE connection_id = $1
-        FOR NO KEY UPDATE
-        "#,
-        *connection_id
-    )
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(DBErrorHandler::into_catalog_backend_error)?
-    .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id))?;
+    let connection = lock_connection(connection_id, transaction)
+        .await?
+        .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id))?;
 
-    let database = get_postgres_database(connection_id, transaction).await?;
+    let database = get_postgres_database(connection_id, transaction)
+        .await?
+        .filter(|stored| !stored.objects_from_other_database)
+        .map(|stored| stored.database);
 
     let schemas = sqlx::query!(
         r#"
@@ -338,7 +368,7 @@ pub(crate) async fn load_postgres_objects(
     .collect();
 
     Ok((
-        connection.into(),
+        connection,
         connections::PostgresObjects {
             database,
             schemas,
@@ -359,26 +389,7 @@ pub(crate) async fn apply_postgres_discovery(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), connections::StorePostgresDiscoveryError> {
     if let Some(database) = changes.upsert_database {
-        sqlx::query!(
-            r#"
-            INSERT INTO connection_postgres_database
-                (connection_id, system_identifier, database_oid, wal_position, wal_timeline)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (connection_id) DO UPDATE SET
-                system_identifier = EXCLUDED.system_identifier,
-                database_oid = EXCLUDED.database_oid,
-                wal_position = EXCLUDED.wal_position,
-                wal_timeline = EXCLUDED.wal_timeline
-            "#,
-            *connection_id,
-            database.identity.system_identifier,
-            Oid(database.identity.database_oid) as _,
-            database.wal.map(|wal| wal.position),
-            database.wal.map(|wal| wal.timeline),
-        )
-        .execute(&mut **transaction)
-        .await
-        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+        upsert_postgres_database(connection_id, database, false, transaction).await?;
     }
 
     sqlx::query!(
@@ -557,12 +568,13 @@ mod tests {
     use lakekeeper::service::{
         CatalogStore, SecretStore, Transaction as _,
         connections::{
-            Connection, ConnectionLogin, ConnectionProfile, CreateConnectionError,
-            CreateConnectionRequest, PostgresColumn, PostgresConnectionProfile,
-            PostgresConnectionSettings, PostgresDatabase, PostgresDatabaseIdentity,
-            PostgresDiscoveryChanges, PostgresEndpoint, PostgresHost, PostgresObjects,
-            PostgresRelation, PostgresRelationKind, PostgresSchema, PostgresTlsMode,
-            SyncPostgresConnectionError, store_postgres_discovery, sync_postgres_connection,
+            Connection, ConnectionLogin, ConnectionProfile, ConnectionUpdate,
+            CreateConnectionError, CreateConnectionRequest, PostgresColumn,
+            PostgresConnectionProfile, PostgresConnectionSettings, PostgresDatabase,
+            PostgresDatabaseIdentity, PostgresDiscoveryChanges, PostgresEndpoint, PostgresHost,
+            PostgresObjects, PostgresRelation, PostgresRelationKind, PostgresSchema,
+            PostgresTlsMode, SyncPostgresConnectionError, UpdateConnectionError, UpdatedConnection,
+            store_postgres_discovery, sync_postgres_connection,
         },
     };
     use lakekeeper_connections_postgres::{Database, Wal, read_database_with};
@@ -684,6 +696,52 @@ mod tests {
             err,
             CreateConnectionError::ProjectIdNotFoundError(_)
         ));
+    }
+
+    async fn update(
+        state: &CatalogState,
+        connection_id: ConnectionId,
+        update: ConnectionUpdate,
+    ) -> Result<UpdatedConnection, UpdateConnectionError> {
+        let mut t = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let updated =
+            PostgresBackend::update_connection_impl(connection_id, update, t.transaction()).await;
+        t.commit().await.unwrap();
+        updated
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_rename_keeps_the_stored_profile_as_it_is(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let project_id = create_project(&state).await;
+        let connection = create(&state, request(&project_id, "sales")).await.unwrap();
+        // A newer release may store a field that this one does not know.
+        sqlx::query(
+            r#"UPDATE connection SET profile = profile || '{"from-a-newer-release": true}'
+            WHERE connection_id = $1"#,
+        )
+        .bind(*connection.connection_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        update(
+            &state,
+            connection.connection_id,
+            ConnectionUpdate::Rename("orders".to_string()),
+        )
+        .await
+        .unwrap();
+        let kept: bool = sqlx::query_scalar(
+            "SELECT profile ? 'from-a-newer-release' FROM connection WHERE connection_id = $1",
+        )
+        .bind(*connection.connection_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(kept);
     }
 
     /// Reads the test database, which is also the connected database, and keeps only schema `shop`.
@@ -1386,5 +1444,84 @@ mod tests {
         let after = load(&state, connection_id).await;
         assert_eq!(column(&after, orders, "note").column_id, note.column_id);
         assert_eq!(after, stored_by_b);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_new_endpoint_to_another_database_makes_the_next_sync_match_by_name(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let project_id = create_project(&state).await;
+        let connection = create(&state, request(&project_id, "self")).await.unwrap();
+        let connection_id = connection.connection_id;
+        sqlx::raw_sql("CREATE SCHEMA shop; CREATE TABLE shop.orders (id int);")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let t0 = Utc::now().trunc_subsecs(6);
+        let first = sync(&pool, &state, connection_id, t0).await;
+        let read = first.database.unwrap();
+        let orders = relation(&first, "orders").relation_id;
+        let new_endpoint = |database| ConnectionUpdate::Endpoint {
+            endpoint: connection.profile.endpoint(),
+            secret_id: SecretId::from(Uuid::now_v7()),
+            database,
+        };
+
+        // A new endpoint that reaches the same database keeps it, with its WAL.
+        update(&state, connection_id, new_endpoint(read.identity))
+            .await
+            .unwrap();
+        assert_eq!(load(&state, connection_id).await.database, Some(read));
+
+        // After a new endpoint to another database, a new login must reach that one.
+        let other = PostgresDatabaseIdentity {
+            system_identifier: 7,
+            database_oid: 16384,
+        };
+        update(&state, connection_id, new_endpoint(other))
+            .await
+            .unwrap();
+        let err = update(
+            &state,
+            connection_id,
+            ConnectionUpdate::Login {
+                secret_id: SecretId::from(Uuid::now_v7()),
+                endpoint: connection.profile.endpoint(),
+                database: read.identity,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            UpdateConnectionError::LoginReachesAnotherDatabase(_)
+        ));
+
+        // Back on the first database, the stored objects still came from the other one, so the
+        // next sync matches by name only: the renamed table gets a new id.
+        update(&state, connection_id, new_endpoint(read.identity))
+            .await
+            .unwrap();
+        assert_eq!(load(&state, connection_id).await.database, None);
+        sqlx::raw_sql("ALTER TABLE shop.orders RENAME TO purchases")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = sync(&pool, &state, connection_id, t0).await;
+        let purchases = relation(&second, "purchases").relation_id;
+        assert_ne!(purchases, orders);
+        assert_eq!(
+            second.database.map(|database| database.identity),
+            Some(read.identity)
+        );
+
+        // That sync stored the database it read, so the next one follows oids again.
+        sqlx::raw_sql("ALTER TABLE shop.purchases RENAME TO invoices")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let third = sync(&pool, &state, connection_id, t0).await;
+        assert_eq!(relation(&third, "invoices").relation_id, purchases);
     }
 }

@@ -413,6 +413,15 @@ pub const SKIPPED_BY_CONFIG: &str =
 /// Reason recorded when a check could not run because an earlier one failed.
 pub const SKIPPED_PREREQUISITE: &str = "Not attempted: a prerequisite check failed.";
 
+/// What a probe reaches. The error of a probe that runs out of time names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeTarget {
+    /// A warehouse's storage.
+    Storage,
+    /// The database of a connection, while Lakekeeper tests a login for it.
+    ConnectionDatabase,
+}
+
 /// Time limits for the storage probes of one validation, counted from the
 /// request's arrival.
 ///
@@ -452,16 +461,25 @@ impl ProbeDeadlines {
         }
     }
 
-    /// `probe`, failed if it has not finished by [`Self::probes`].
+    /// `probe` of a storage, failed if it has not finished by [`Self::probes`].
     pub fn probe<T, E: Into<ErrorModel>>(
         &self,
+        probe: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, ErrorModel>> {
+        self.probe_reaching(ProbeTarget::Storage, probe)
+    }
+
+    /// `probe` of `target`, failed if it has not finished by [`Self::probes`].
+    pub fn probe_reaching<T, E: Into<ErrorModel>>(
+        &self,
+        target: ProbeTarget,
         probe: impl Future<Output = Result<T, E>>,
     ) -> impl Future<Output = Result<T, ErrorModel>> {
         // Boxed before the returned future captures it: probes are large storage
         // futures, and every caller awaits this one.
         let probe = Box::pin(probe);
         let deadline = self.probes;
-        let error = exceeded_error("probe", self.probe_budget, "two thirds");
+        let error = exceeded_error(target, "probe", self.probe_budget, "two thirds");
         async move {
             match tokio::time::timeout_at(deadline, probe).await {
                 Ok(result) => result.map_err(Into::into),
@@ -479,6 +497,7 @@ impl ProbeDeadlines {
         let cleanup = Box::pin(cleanup);
         let deadline = self.cleanup;
         let error = exceeded_error(
+            ProbeTarget::Storage,
             "cleanup",
             self.cleanup_budget,
             "the sixth after the probes' two thirds",
@@ -503,18 +522,31 @@ pub(crate) fn far_future() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_hours(24 * 365 * 30)
 }
 
-fn exceeded_error(stage: &str, budget: Duration, share: &str) -> ErrorModel {
-    ErrorModel::precondition_failed(
-        format!(
-            "Storage did not respond within the validation's {stage} time limit ({}, {share} of \
-             LAKEKEEPER__MAX_REQUEST_TIME counted from the request's arrival). Check that \
-             Lakekeeper can reach the storage and its credential endpoints: DNS resolution, \
-             firewalls and egress rules.",
-            format_budget(budget)
+fn exceeded_error(target: ProbeTarget, stage: &str, budget: Duration, share: &str) -> ErrorModel {
+    let limit = format!(
+        "{stage} time limit ({}, {share} of LAKEKEEPER__MAX_REQUEST_TIME counted from the \
+         request's arrival)",
+        format_budget(budget)
+    );
+    match target {
+        ProbeTarget::Storage => ErrorModel::precondition_failed(
+            format!(
+                "Storage did not respond within the validation's {limit}. Check that Lakekeeper \
+                 can reach the storage and its credential endpoints: DNS resolution, firewalls \
+                 and egress rules."
+            ),
+            "StorageProbeTimeout",
+            None,
         ),
-        "StorageProbeTimeout",
-        None,
-    )
+        ProbeTarget::ConnectionDatabase => ErrorModel::bad_request(
+            format!(
+                "The database did not respond within the login check's {limit}. Check that \
+                 Lakekeeper can reach the database: DNS resolution, firewalls and egress rules."
+            ),
+            "PostgresLoginCheckFailed",
+            None,
+        ),
+    }
 }
 
 fn format_budget(budget: Duration) -> String {
@@ -605,6 +637,26 @@ mod tests {
         assert_eq!(error.r#type, "StorageProbeTimeout");
         assert!(error.message.contains("probe time limit (20s"), "{error:?}");
         assert!(tokio::time::Instant::now() >= deadlines.probes);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_login_check_names_the_database() {
+        let deadlines = deadlines(Duration::from_secs(30));
+        let error = deadlines
+            .probe_reaching(
+                ProbeTarget::ConnectionDatabase,
+                std::future::pending::<Result<(), ErrorModel>>(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 400);
+        assert_eq!(error.r#type, "PostgresLoginCheckFailed");
+        assert_eq!(
+            error.message,
+            "The database did not respond within the login check's probe time limit (20s, two \
+             thirds of LAKEKEEPER__MAX_REQUEST_TIME counted from the request's arrival). Check \
+             that Lakekeeper can reach the database: DNS resolution, firewalls and egress rules."
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -54,14 +54,16 @@ CREATE TABLE connection_column (
 
 -- ---- Postgres ----
 
--- The database that the last sync read, or that the login reached at creation, as Postgres identifies it, and its WAL. A sync compares them with its own read to decide whether it may follow oids to find renames. A new login must reach this database.
+-- The database that a new login must reach, as Postgres identifies it: the one the login reached at creation or at the last change of the endpoint, or that the last sync read. A sync compares it and its WAL with its own read to decide whether it may follow oids to find renames.
 CREATE TABLE connection_postgres_database (
-    connection_id     uuid PRIMARY KEY REFERENCES connection ON DELETE CASCADE,
-    system_identifier bigint NOT NULL,
-    database_oid      oid NOT NULL,
+    connection_id               uuid PRIMARY KEY REFERENCES connection ON DELETE CASCADE,
+    system_identifier           bigint NOT NULL,
+    database_oid                oid NOT NULL,
     -- WAL position in bytes and WAL timeline at the last read of this database identity that gave them. Both are null if no such read gave them.
-    wal_position      bigint,
-    wal_timeline      bigint
+    wal_position                bigint,
+    wal_timeline                bigint,
+    -- True from a change of the endpoint to another database until the next sync, which matches objects by name only: the stored oids belong to the old database.
+    objects_from_other_database boolean NOT NULL
 );
 
 CREATE TABLE connection_postgres_schema (

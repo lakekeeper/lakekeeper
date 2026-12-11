@@ -2661,7 +2661,10 @@ pub mod v1 {
     /// This API may change in a backward-incompatible way in a future release.
     ///
     /// Replaces the username and password that Lakekeeper uses to connect to the database.
-    /// Lakekeeper tests the new ones by connecting to the database before it saves them.
+    /// Lakekeeper tests the new ones by connecting to the database before it saves them. They must
+    /// reach the same database as before; if they reach another one, for example because the
+    /// database was created again, the request fails with 409. Updating the endpoint with the new
+    /// username and password switches the connection to that database.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "connection",
@@ -2691,7 +2694,8 @@ pub mod v1 {
     /// Replaces the endpoint of a connection: where its database is and how Lakekeeper secures the
     /// link to it. A field that the request leaves out gets its default. The request must also
     /// contain a username and password for the new endpoint. Lakekeeper connects to the database
-    /// with them before it saves the change.
+    /// with them before it saves the change. If they reach another database than before, Lakekeeper
+    /// matches that database's schemas, relations and columns by name the next time it reads it.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "connection",

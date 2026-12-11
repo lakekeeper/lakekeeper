@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT system_identifier, database_oid, wal_position, wal_timeline\n        FROM connection_postgres_database\n        WHERE connection_id = $1\n        ",
+  "query": "\n        SELECT system_identifier, database_oid, wal_position, wal_timeline,\n            objects_from_other_database\n        FROM connection_postgres_database\n        WHERE connection_id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "wal_timeline"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "objects_from_other_database",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "connection_postgres_database",
+            "name": "objects_from_other_database"
+          }
+        }
       }
     ],
     "parameters": {
@@ -57,8 +68,9 @@
       false,
       false,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "0f21a468069f9959dfdff69e922cb4eaa84726020852266c8409ee97f478c40d"
+  "hash": "a72cfc97379f2993a63f4223a12dc4b16427bde5a8e20c62b8574c54cd9b2cc7"
 }
