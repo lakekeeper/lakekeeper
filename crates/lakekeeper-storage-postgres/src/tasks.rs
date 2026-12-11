@@ -3699,6 +3699,10 @@ mod test {
         .unwrap()
         .unwrap();
         assert_eq!(task.task_metadata.resource_demand(), Some(7));
+        assert_eq!(
+            task.retry_decision("boom"),
+            RetryDecision::retry(chrono::Duration::zero()).with_resource_demand(8)
+        );
         task.record_failure::<PostgresBackend>(state.clone(), "boom")
             .await;
         assert_eq!(
