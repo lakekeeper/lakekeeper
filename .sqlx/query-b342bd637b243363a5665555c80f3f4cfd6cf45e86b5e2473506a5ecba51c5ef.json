@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO connection_postgres_database (connection_id, system_identifier, database_oid,\n            wal_position, wal_timeline, objects_from_other_database)\n        VALUES ($1, $2, $3, $4, $5, $6)\n        ON CONFLICT (connection_id) DO UPDATE SET\n            system_identifier = EXCLUDED.system_identifier,\n            database_oid = EXCLUDED.database_oid,\n            wal_position = EXCLUDED.wal_position,\n            wal_timeline = EXCLUDED.wal_timeline,\n            objects_from_other_database = EXCLUDED.objects_from_other_database\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Oid",
+        "Int8",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b342bd637b243363a5665555c80f3f4cfd6cf45e86b5e2473506a5ecba51c5ef"
+}

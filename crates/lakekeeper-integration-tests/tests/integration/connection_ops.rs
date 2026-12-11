@@ -274,33 +274,38 @@ async fn test_connection_lifecycle(pool: PgPool) {
     assert_eq!(secret_count(&pool).await, secrets);
 }
 
-/// The oid of the database that the connection keeps for login checks and syncs, if it keeps one.
-async fn stored_database_oid(pool: &PgPool, connection_id: ConnectionId) -> Option<u32> {
+/// The oid of the database that a new login of the connection must reach.
+async fn stored_database_oid(pool: &PgPool, connection_id: ConnectionId) -> u32 {
     sqlx::query_scalar::<_, Oid>(
         "SELECT database_oid FROM connection_postgres_database WHERE connection_id = $1",
     )
     .bind(uuid::Uuid::from(connection_id))
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await
     .unwrap()
-    .map(|oid| oid.0)
+    .0
 }
 
 #[lakekeeper_storage_postgres::db_test]
 async fn test_a_new_login_must_reach_the_same_database(pool: PgPool) {
     let (ctx, project_id) = setup(pool.clone()).await;
-    // Databases belong to the whole server, which other tests share.
-    let name = format!("connection_{}", uuid::Uuid::now_v7().simple());
+    // Databases belong to the whole server, which other tests share. The fixed name lets a run drop
+    // what a failed run left behind.
+    let name = "lk_test_connection_login_same_database";
     let create_database = format!(r#"CREATE DATABASE "{name}" TEMPLATE template0"#);
-    let drop_database = format!(r#"DROP DATABASE "{name}" WITH (FORCE)"#);
+    let drop_database = format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#);
     let database_oid = async || -> u32 {
         sqlx::query_scalar::<_, Oid>("SELECT oid FROM pg_database WHERE datname = $1")
-            .bind(&name)
+            .bind(name)
             .fetch_one(&pool)
             .await
             .unwrap()
             .0
     };
+    sqlx::query(AssertSqlSafe(drop_database.clone()))
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(AssertSqlSafe(create_database.clone()))
         .execute(&pool)
         .await
@@ -317,10 +322,7 @@ async fn test_a_new_login_must_reach_the_same_database(pool: PgPool) {
     .await
     .unwrap()
     .connection_id;
-    assert_eq!(
-        stored_database_oid(&pool, id).await,
-        Some(database_oid().await)
-    );
+    assert_eq!(stored_database_oid(&pool, id).await, database_oid().await);
 
     // A database dropped and created again under the same name is another database.
     sqlx::query(AssertSqlSafe(drop_database.clone()))
@@ -350,8 +352,7 @@ async fn test_a_new_login_must_reach_the_same_database(pool: PgPool) {
     assert_eq!(stored_secret_id(&pool, id).await, first_secret);
     assert_eq!(secret_count(&pool).await, secrets);
 
-    // Setting the endpoint again accepts the new database. The connection forgets the old one, so
-    // the next sync matches objects by name only.
+    // Setting the endpoint again switches the connection to the new database.
     Server::update_connection_endpoint(
         id,
         UpdateConnectionEndpointRequest {
@@ -363,7 +364,7 @@ async fn test_a_new_login_must_reach_the_same_database(pool: PgPool) {
     )
     .await
     .unwrap();
-    assert_eq!(stored_database_oid(&pool, id).await, None);
+    assert_eq!(stored_database_oid(&pool, id).await, database_oid().await);
     update_login().await.unwrap();
 
     sqlx::query(AssertSqlSafe(drop_database))

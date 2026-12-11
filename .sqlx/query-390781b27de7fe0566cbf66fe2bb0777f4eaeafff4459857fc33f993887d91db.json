@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE connection\n        SET name = $2, profile = $3, secret_id = $4\n        WHERE connection_id = $1\n        RETURNING connection_id, project_id, name,\n            profile AS \"profile: Json<connections::ConnectionProfile>\", secret_id, version,\n            created_at, updated_at\n        ",
+  "query": "\n        UPDATE connection\n        SET name = $2, profile = COALESCE($3, profile), secret_id = $4\n        WHERE connection_id = $1\n        RETURNING connection_id, project_id, name,\n            profile AS \"profile: Json<connections::ConnectionProfile>\", secret_id, version,\n            created_at, updated_at\n        ",
   "describe": {
     "columns": [
       {
@@ -111,5 +111,5 @@
       true
     ]
   },
-  "hash": "11178cbd8899d16d2535e907599261639ffbcd686febf6f22dc5fe4ed2a6387b"
+  "hash": "390781b27de7fe0566cbf66fe2bb0777f4eaeafff4459857fc33f993887d91db"
 }

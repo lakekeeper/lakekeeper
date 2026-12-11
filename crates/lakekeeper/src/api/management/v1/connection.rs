@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
+use iceberg_ext::catalog::rest::IcebergErrorResponse;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
             identify_postgres_database,
         },
         events::{APIEventContext, context::Unresolved},
-        storage::validation::ProbeDeadlines,
+        storage::validation::{ProbeDeadlines, ProbeTarget},
     },
 };
 
@@ -373,7 +373,7 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
         let (event_ctx, _connection) = event_ctx.record_authorization_result(authz_result)?;
-        check_login(&endpoint, login.clone(), event_ctx.request_metadata()).await?;
+        let database = check_login(&endpoint, login.clone(), event_ctx.request_metadata()).await?;
         replace_login::<C, S>(
             context.v1_state.catalog,
             &context.v1_state.secrets,
@@ -382,6 +382,7 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
             |secret_id| ConnectionUpdate::Endpoint {
                 endpoint,
                 secret_id,
+                database,
             },
         )
         .await
@@ -390,19 +391,21 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
 /// Tests `login` by connecting to the database at `endpoint`, and returns the identity of the
 /// database it reached. The test ends at two thirds of `LAKEKEEPER__MAX_REQUEST_TIME`, counted from
-/// the arrival of the request, so the caller gets this error and not a request timeout.
+/// the arrival of the request, so that its own error reaches the caller before the request times
+/// out.
 async fn check_login(
     endpoint: &ConnectionEndpoint,
     login: ConnectionLogin,
     request_metadata: &RequestMetadata,
 ) -> Result<PostgresDatabaseIdentity> {
     let ConnectionEndpoint::Postgres(endpoint) = endpoint;
-    let deadline =
-        ProbeDeadlines::from_request_limit(request_metadata.received_at(), CONFIG.max_request_time)
-            .probes;
-    identify_postgres_database(endpoint, login, deadline)
+    ProbeDeadlines::from_request_limit(request_metadata.received_at(), CONFIG.max_request_time)
+        .probe_reaching(
+            ProbeTarget::ConnectionDatabase,
+            identify_postgres_database(endpoint, login),
+        )
         .await
-        .map_err(|e| ErrorModel::from(e).into())
+        .map_err(Into::into)
 }
 
 async fn authorize_connection_action<A: Authorizer, C: CatalogStore>(
@@ -462,8 +465,9 @@ async fn update_connection<C: CatalogStore>(
     Ok(updated)
 }
 
-/// Stores `login` in the secret store and saves the update that `update` builds with its id. Once
-/// that is committed, deletes the login it replaced; if it failed, deletes the new one.
+/// Stores `login` in the secret store and saves the update that `update` builds from the new
+/// login's id. After the commit, deletes the login that the update replaced. If the update failed,
+/// deletes the new login, unless the commit may have been applied.
 async fn replace_login<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secrets: &S,
@@ -480,7 +484,13 @@ async fn replace_login<C: CatalogStore, S: SecretStore>(
             Ok(updated.connection.into())
         }
         Err(error) => {
-            if error.error.r#type != COMMIT_STATE_UNKNOWN_ERROR_TYPE {
+            if error.error.r#type == COMMIT_STATE_UNKNOWN_ERROR_TYPE {
+                tracing::error!(
+                    %connection_id,
+                    %secret_id,
+                    "A login change of a connection may have been committed, skipping cleanup"
+                );
+            } else {
                 delete_secret_best_effort(secrets, secret_id, Some(connection_id)).await;
             }
             Err(error)

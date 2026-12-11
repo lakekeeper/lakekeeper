@@ -1077,8 +1077,9 @@
       "x-audit-descriptions": {
         "get_metadata": "See the connection: its name, type, endpoint and settings.",
         "include_in_list": "See the connection in the list of its project's connections.",
+        "rename": "Change the connection's name.",
         "update_connection_login": "Replace the login Lakekeeper uses for the database.",
-        "update_endpoint": "Change where the connection reaches its database. The request carries a login too.",
+        "update_endpoint": "Change the connection's endpoint, and replace its login with one for the new endpoint.",
         "update_settings": "Change how Lakekeeper syncs the connection."
       }
     },
@@ -1879,9 +1880,9 @@
       "x-audit-kind": "enum",
       "x-audit-field": "tls_mode",
       "x-audit-descriptions": {
-        "disable": "No encryption.",
-        "require": "Encrypts the connection, but does not check the server's certificate.",
-        "verify_full": "Encrypts the connection and checks that the server's certificate is valid and matches the\nhost name."
+        "disable": "Sends the login and the data unencrypted. A root certificate is ignored.",
+        "require": "Encrypts the connection. With a root certificate, it checks the server's certificate\nagainst it, but not the host name. Without one, it checks nothing, so it does not protect\nthe password from someone who can pose as the server.",
+        "verify_full": "Encrypts the connection and checks the server's certificate and host name."
       }
     },
     "PrincipalScope": {
