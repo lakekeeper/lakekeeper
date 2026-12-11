@@ -4,10 +4,12 @@ CREATE TABLE connection (
     connection_id uuid PRIMARY KEY DEFAULT uuid_generate_v1mc(),
     project_id    text NOT NULL,
     name          text COLLATE case_insensitive NOT NULL,
-    -- The engine and its settings, typed in Rust like a warehouse's storage profile.
+    -- The engine, such as `postgres`, and its settings, typed in Rust like a warehouse's storage profile.
     profile       jsonb NOT NULL,
     -- Login for the database, in the secret store.
-    secret_id     uuid,
+    secret_id     uuid NOT NULL,
+    -- Raised by every sync that stores a change. A sync stores nothing if another sync raised it after this sync began.
+    version       bigint NOT NULL DEFAULT 0,
     CONSTRAINT connection_project_id_fkey FOREIGN KEY (project_id) REFERENCES project (project_id),
     CONSTRAINT connection_name_unique UNIQUE (project_id, name)
 );
@@ -21,7 +23,7 @@ CREATE TABLE connection_database_schema (
     -- Byte-exact: `Orders` and `orders` are two objects.
     name               text COLLATE "C" NOT NULL,
     comment            text,
-    -- Set while the schema is missing from the database; the row is deleted once the connection's grace period has passed.
+    -- Set while the schema is missing from the database. The first sync after it has been missing for the profile's `missing-object-grace-seconds` deletes the row.
     missing_since      timestamptz,
     CONSTRAINT connection_database_schema_name_unique UNIQUE (connection_id, name)
 );
@@ -48,15 +50,14 @@ CREATE TABLE connection_column (
 
 -- ---- Postgres ----
 
--- The database that discovery read last, as Postgres identifies it. Oids are followed to find renames only while it stays the same database and its WAL did not go back.
+-- The database that discovery read last, as Postgres identifies it, and its WAL. A sync compares them with its own read to decide whether it may follow oids to find renames.
 CREATE TABLE connection_postgres_database (
     connection_id     uuid PRIMARY KEY REFERENCES connection ON DELETE CASCADE,
     system_identifier bigint NOT NULL,
     database_oid      oid NOT NULL,
-    -- WAL position in bytes at the last read that gave one; null if the database never gave it.
+    -- WAL position in bytes and WAL timeline at the last read of this database identity that gave them. Both are null if no such read gave them.
     wal_position      bigint,
-    -- Only one connection on the server may read a database.
-    CONSTRAINT connection_postgres_database_identity_unique UNIQUE (system_identifier, database_oid)
+    wal_timeline      bigint
 );
 
 CREATE TABLE connection_postgres_schema (

@@ -33,7 +33,7 @@ use lakekeeper::{
         CatalogRoleForAssignment, CatalogSearchTabularResponse, CatalogSetNamespaceProtectedError,
         CatalogStore, CatalogUpdateNamespacePropertiesError, CatalogUserRoleAssignmentUser,
         CatalogView, ClearTabularDeletedAtError, CommitTableTransactionError, CommitViewError,
-        CreateGenericTableError, CreateNamespaceRequest, CreateOrUpdateUserResponse,
+        ConnectionId, CreateGenericTableError, CreateNamespaceRequest, CreateOrUpdateUserResponse,
         CreateRoleError, CreateTableError, CreateTagDefinitionError, CreateViewError,
         DeleteRoleError, DeleteTagDefinitionError, DeletedUser, DeletedWarehouse,
         DropGenericTableError, DropTabularError, EffectiveTagCandidate,
@@ -1689,14 +1689,15 @@ impl CatalogStore for super::PostgresBackend {
     }
 
     async fn get_connection_impl(
-        connection_id: connections::ConnectionId,
+        connection_id: ConnectionId,
         state: Self::State,
     ) -> std::result::Result<Option<connections::Connection>, CatalogBackendError> {
-        super::connections::get_connection(connection_id, &state.read_pool()).await
+        // Read from the primary; a replica may lag.
+        super::connections::get_connection(connection_id, &state.write_pool()).await
     }
 
     async fn load_connection_postgres_objects_impl<'a>(
-        connection_id: connections::ConnectionId,
+        connection_id: ConnectionId,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<
         (connections::Connection, connections::PostgresObjects),
@@ -1706,7 +1707,7 @@ impl CatalogStore for super::PostgresBackend {
     }
 
     async fn apply_connection_postgres_discovery_impl<'a>(
-        connection_id: connections::ConnectionId,
+        connection_id: ConnectionId,
         changes: &connections::PostgresDiscoveryChanges,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<(), connections::StorePostgresDiscoveryError> {

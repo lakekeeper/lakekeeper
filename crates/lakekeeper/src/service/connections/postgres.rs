@@ -8,18 +8,15 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use http::StatusCode;
 use iceberg_ext::catalog::rest::ErrorModel;
 use lakekeeper_connections_postgres as reader;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    ConnectionColumnId, ConnectionDatabaseSchemaId, ConnectionId, ConnectionIdNotFound,
-    ConnectionLogin, ConnectionProfile, ConnectionRelationId,
-};
+use super::{Connection, ConnectionIdNotFound, ConnectionLogin, ConnectionProfile};
 use crate::service::{
-    CatalogBackendError, CatalogStore, SecretStore, Transaction, define_transparent_error,
-    impl_error_stack_methods, impl_from_with_detail,
+    CatalogBackendError, CatalogStore, ConnectionColumnId, ConnectionDatabaseSchemaId,
+    ConnectionId, ConnectionRelationId, SecretStore, Transaction, define_transparent_error,
+    impl_from_with_detail,
 };
 
 const DEFAULT_MISSING_OBJECT_GRACE_SECONDS: NonZeroU64 = NonZeroU64::new(7 * 24 * 60 * 60).unwrap();
@@ -33,13 +30,15 @@ pub struct PostgresConnectionProfile {
     pub database: String,
     #[serde(default)]
     pub tls_mode: PostgresTlsMode,
-    /// PEM with the CA certificates that sign the database's certificate. If set, the certificate
-    /// check trusts only these; if not set, it trusts the public certificate authorities built into
-    /// Lakekeeper. The system's certificate store is not used.
+    /// PEM with the CA certificates that sign the database's certificate. If set, Lakekeeper trusts
+    /// only these. If not set, `verify-full` trusts the public certificate authorities built into
+    /// Lakekeeper, not the system's certificate store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
-    /// How long a schema or relation that disappeared from the database keeps its id. If it comes
-    /// back under the same name within this time, it is the same object.
+    /// How long a schema or relation keeps its id after a sync first finds it missing. If a sync
+    /// within this time finds it again under the same name, it keeps its id. A relation must also
+    /// be back in the same schema. The first sync after this time removes the id, and if the object
+    /// is back by then, it gets a new one.
     #[serde(default = "default_missing_object_grace_seconds")]
     pub missing_object_grace_seconds: NonZeroU64,
 }
@@ -59,8 +58,8 @@ fn non_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String
     Ok(name)
 }
 
-/// A DNS name or an IP address, stored in lower case. sqlx opens a host that starts with `/` as a
-/// Unix socket on Lakekeeper's own machine, so a path is refused.
+/// A DNS name or an IP address, stored in lower case. A path is refused: sqlx would treat it as a
+/// Unix socket directory on Lakekeeper's own machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PostgresHost(String);
@@ -80,7 +79,8 @@ impl TryFrom<String> for PostgresHost {
     type Error = InvalidPostgresHost;
 
     fn try_from(host: String) -> Result<Self, Self::Error> {
-        // libpq takes an IPv6 address without brackets, `url::Host` only with them.
+        // sqlx connects to an IPv6 address only without brackets, and `url::Host` parses one only
+        // with them.
         if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
             return Ok(Self(ip.to_string()));
         }
@@ -98,12 +98,17 @@ impl From<PostgresHost> for String {
     }
 }
 
+/// How the connection to the database is secured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PostgresTlsMode {
+    /// Sends the login and the data unencrypted. A root certificate is ignored.
     Disable,
-    /// Encrypts without checking the server's certificate.
+    /// Encrypts the connection. With a root certificate, it checks the server's certificate
+    /// against it, but not the host name. Without one, it checks nothing, so it does not protect
+    /// the password from someone who can pose as the server.
     Require,
+    /// Encrypts the connection and checks the server's certificate and host name.
     #[default]
     VerifyFull,
 }
@@ -137,8 +142,8 @@ impl From<reader::RelationKind> for PostgresRelationKind {
     }
 }
 
-/// Changes when the connection reaches another cluster or database, as after `pg_upgrade` or a
-/// logical restore. A physical copy keeps it.
+/// The identity of a Postgres database: the system identifier of its cluster and the database's
+/// oid. [`lakekeeper_connections_postgres::Database::system_identifier`] says when it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostgresDatabaseIdentity {
     pub system_identifier: i64,
@@ -149,8 +154,9 @@ pub struct PostgresDatabaseIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostgresDatabase {
     pub identity: PostgresDatabaseIdentity,
-    /// `None` if the database never gave it.
-    pub wal_position: Option<i64>,
+    /// The WAL position and timeline at the last read of this identity that gave them. `None` if
+    /// no read of this identity gave them.
+    pub wal: Option<reader::Wal>,
 }
 
 impl PostgresDatabaseIdentity {
@@ -159,37 +165,6 @@ impl PostgresDatabaseIdentity {
             system_identifier: live.system_identifier,
             database_oid: live.database_oid,
         }
-    }
-}
-
-/// Only one connection on the server may read a database.
-#[derive(thiserror::Error, Debug, PartialEq)]
-#[error(
-    "Another connection already reads the database with system identifier {}, database oid {}",
-    .identity.system_identifier, .identity.database_oid
-)]
-pub struct PostgresDatabaseOfAnotherConnection {
-    pub identity: PostgresDatabaseIdentity,
-    pub stack: Vec<String>,
-}
-impl PostgresDatabaseOfAnotherConnection {
-    #[must_use]
-    pub fn new(identity: PostgresDatabaseIdentity) -> Self {
-        Self {
-            identity,
-            stack: Vec::new(),
-        }
-    }
-}
-impl_error_stack_methods!(PostgresDatabaseOfAnotherConnection);
-impl From<PostgresDatabaseOfAnotherConnection> for ErrorModel {
-    fn from(err: PostgresDatabaseOfAnotherConnection) -> Self {
-        ErrorModel::builder()
-            .r#type("PostgresDatabaseOfAnotherConnection")
-            .code(StatusCode::CONFLICT.as_u16())
-            .message(err.to_string())
-            .stack(err.stack)
-            .build()
     }
 }
 
@@ -253,10 +228,19 @@ impl PostgresDiscoveryChanges {
     }
 }
 
-/// Matches a read to the stored objects, by name first. An object with a new name is matched by
-/// its Postgres id (oid, attnum), but only if the database has the identity read before and its
-/// WAL did not go back. Unmatched schemas and relations become missing and are removed after
-/// `grace`; unmatched columns at once.
+/// Matches a read to the stored objects. A schema's name is compared within the database, a
+/// relation's within its schema, and a column's within its relation. A live object takes the id of
+/// the stored object with the same name, even one marked missing, unless it has been missing for
+/// `grace` or longer; such an object is removed.
+///
+/// A live object without such a match takes the id of a stored object with the same oid (attnum
+/// for a column) if no live object has that stored object's name, the stored object is not marked
+/// missing, and the database has the identity read before. If this read and the stored data both
+/// have a WAL, the WAL must also not have gone back or moved to another timeline. A column also
+/// needs its relation to keep its oid and not be marked missing.
+///
+/// Other live objects get new ids. Unmatched schemas and relations are marked missing; unmatched
+/// columns of a live relation are removed at once.
 fn plan_postgres_discovery(
     stored: &PostgresObjects,
     live: &reader::Database,
@@ -264,33 +248,60 @@ fn plan_postgres_discovery(
     grace: Duration,
 ) -> PostgresDiscoveryChanges {
     let identity = PostgresDatabaseIdentity::of(live);
-    // A major-version upgrade gives a new identity but keeps the oids, and a restored dump gets new
-    // oids. Names are right in both cases, so a new identity gets one sync by name only.
-    let before = stored.database.filter(|d| d.identity == identity);
-    let same_database = before.is_some() && !wal_went_back(before, live);
+    // After `pg_upgrade` or a restore from a dump into a new database, the database has a new
+    // identity, and a stored oid may belong to another object: `pg_upgrade` keeps relation oids but
+    // not schema oids, and a restore gives objects new oids. So this sync matches by name only. It
+    // stores the new identity, so the next sync follows oids again.
+    let follow_oids = match stored.database {
+        None => false,
+        Some(stored_database) if stored_database.identity != identity => {
+            tracing::warn!(
+                before = ?stored_database.identity,
+                after = ?identity,
+                "The database of this Postgres connection has a new identity, for example after pg_upgrade or a restore from a dump into a new database, or because the connection now reaches a different database. This sync matches objects by name only: objects with the same name as before keep their ids, and objects renamed or moved since the last sync get new ids, as does everything inside them."
+            );
+            false
+        }
+        Some(stored_database)
+            if stored_database
+                .wal
+                .zip(live.wal)
+                .is_some_and(|(before, after)| wal_may_have_gone_back(before, after)) =>
+        {
+            tracing::warn!(
+                before_wal = ?stored_database.wal,
+                after_wal = ?live.wal,
+                "This read of the Postgres connection's database shows an older WAL position than an earlier sync, or a different WAL timeline, for example after a failover or a point-in-time restore, or because the read came from a standby that lags behind. This sync matches objects by name only: objects renamed or moved since the last sync get new ids, and so does everything inside them. If the connection's host spreads reads over several standbys, point it at one server."
+            );
+            false
+        }
+        Some(_) => true,
+    };
+    // A negative time since `missing_since` means not expired.
     let expired = |missing_since: DateTime<Utc>| {
-        chrono::Duration::from_std(grace)
-            .ok()
-            .and_then(|grace| missing_since.checked_add_signed(grace))
-            .is_some_and(|end| end <= now)
+        (now - missing_since)
+            .to_std()
+            .is_ok_and(|elapsed| elapsed >= grace)
     };
     let mut changes = PostgresDiscoveryChanges::default();
-    let schema_id_by_oid = plan_schemas(stored, live, same_database, now, &expired, &mut changes);
-    let relation_by_oid = plan_relations(
+    let schema_id_by_oid = plan_schemas(stored, live, follow_oids, now, &expired, &mut changes);
+    let relations = plan_relations(
         stored,
         live,
-        same_database,
+        follow_oids,
         now,
         &schema_id_by_oid,
         &expired,
         &mut changes,
     );
-    plan_columns(stored, live, &relation_by_oid, &mut changes);
+    plan_columns(stored, live, &relations, &mut changes);
 
-    // Every read's WAL position is kept, so a later read below it shows a rewind.
+    // A read that gives no WAL keeps the one stored for this identity, so a later read can still
+    // show a rewind.
+    let before = stored.database.filter(|d| d.identity == identity);
     let database = PostgresDatabase {
         identity,
-        wal_position: live.wal_position.or(before.and_then(|d| d.wal_position)),
+        wal: live.wal.or(before.and_then(|d| d.wal)),
     };
     if stored.database != Some(database) {
         changes.upsert_database = Some(database);
@@ -298,19 +309,20 @@ fn plan_postgres_discovery(
     changes
 }
 
-/// `before` is the stored database with the identity of `live`.
-fn wal_went_back(before: Option<PostgresDatabase>, live: &reader::Database) -> bool {
-    matches!(
-        (before.and_then(|d| d.wal_position), live.wal_position),
-        (Some(before), Some(now)) if now < before
-    )
+/// `before` is the WAL stored for the identity that `after` was read from. True if the position is
+/// smaller or the timeline differs: promoting a standby or a point-in-time restore starts a new
+/// timeline and can drop writes that the stored read saw. A restore that runs only crash recovery,
+/// such as one from a disk snapshot, keeps the timeline, so it shows only while the position is
+/// still below the stored one.
+fn wal_may_have_gone_back(before: reader::Wal, after: reader::Wal) -> bool {
+    after.position < before.position || after.timeline != before.timeline
 }
 
 /// Returns the schema id of every live schema oid.
 fn plan_schemas(
     stored: &PostgresObjects,
     live: &reader::Database,
-    same_database: bool,
+    follow_oids: bool,
     now: DateTime<Utc>,
     expired: &impl Fn(DateTime<Utc>) -> bool,
     changes: &mut PostgresDiscoveryChanges,
@@ -321,13 +333,13 @@ fn plan_schemas(
             .iter()
             .map(|s| (s.name.as_str(), s.oid))
             .collect::<Vec<_>>(),
-        // An object missing for longer than `grace` is removed below, even if its name is back.
+        // An object missing for `grace` or longer is removed below, even if its name is back.
         &stored
             .schemas
             .iter()
             .filter(|s| !s.missing_since.is_some_and(expired))
             .map(|s| {
-                let follow = same_database && s.missing_since.is_none();
+                let follow = follow_oids && s.missing_since.is_none();
                 (s.name.as_str(), s.oid, follow, s.database_schema_id)
             })
             .collect::<Vec<_>>(),
@@ -376,22 +388,27 @@ fn plan_schemas(
     schema_id_by_oid
 }
 
-/// Returns, for every live relation oid, its relation id and whether its columns may be followed
-/// by column number (same database, same oid).
+/// Returns, for each live relation in the order of the read, its oid, its relation id, and whether
+/// its columns may be matched by column number. They may if `follow_oids` is true, the relation
+/// kept its oid, and it was not marked missing.
 fn plan_relations(
     stored: &PostgresObjects,
     live: &reader::Database,
-    same_database: bool,
+    follow_oids: bool,
     now: DateTime<Utc>,
     schema_id_by_oid: &HashMap<u32, ConnectionDatabaseSchemaId>,
     expired: &impl Fn(DateTime<Utc>) -> bool,
     changes: &mut PostgresDiscoveryChanges,
-) -> HashMap<u32, (ConnectionRelationId, bool)> {
-    // The reader returns only relations of the schemas it returns.
+) -> Vec<(u32, ConnectionRelationId, bool)> {
     let live_relations: Vec<_> = live
         .relations
         .iter()
-        .filter_map(|r| Some((*schema_id_by_oid.get(&r.schema_oid)?, r)))
+        .map(|r| {
+            let database_schema_id = schema_id_by_oid
+                .get(&r.schema_oid)
+                .expect("the reader returns only relations of the schemas it returns");
+            (*database_schema_id, r)
+        })
         .collect();
     let relation_ids = match_level(
         &live_relations
@@ -403,7 +420,7 @@ fn plan_relations(
             .iter()
             .filter(|r| !r.missing_since.is_some_and(expired))
             .map(|r| {
-                let follow = same_database && r.missing_since.is_none();
+                let follow = follow_oids && r.missing_since.is_none();
                 (
                     (r.database_schema_id, r.name.as_str()),
                     r.oid,
@@ -419,14 +436,15 @@ fn plan_relations(
         .iter()
         .map(|r| (r.relation_id, r))
         .collect();
-    let mut relation_by_oid = HashMap::new();
+    let mut relations = Vec::with_capacity(live_relations.len());
     for ((database_schema_id, live_relation), relation_id) in
         live_relations.iter().zip(&relation_ids)
     {
         let stored_relation = stored_by_id.get(relation_id);
-        let follow_columns =
-            same_database && stored_relation.is_some_and(|r| r.oid == live_relation.oid);
-        relation_by_oid.insert(live_relation.oid, (*relation_id, follow_columns));
+        let follow_columns = follow_oids
+            && stored_relation
+                .is_some_and(|r| r.oid == live_relation.oid && r.missing_since.is_none());
+        relations.push((live_relation.oid, *relation_id, follow_columns));
         let row = PostgresRelation {
             relation_id: *relation_id,
             database_schema_id: *database_schema_id,
@@ -442,8 +460,8 @@ fn plan_relations(
     }
 
     let matched: HashSet<_> = relation_ids.into_iter().collect();
-    // A relation of a missing schema went missing no later than the schema, so it is removed with
-    // it at the latest.
+    // Deleting a schema also deletes its relations. This never ends a relation's grace period
+    // early, because a relation in a missing schema was marked missing no later than its schema.
     for relation in stored
         .relations
         .iter()
@@ -460,14 +478,14 @@ fn plan_relations(
             Some(_) => {}
         }
     }
-    relation_by_oid
+    relations
 }
 
 /// Columns of a missing relation stay as they are.
 fn plan_columns(
     stored: &PostgresObjects,
     live: &reader::Database,
-    relation_by_oid: &HashMap<u32, (ConnectionRelationId, bool)>,
+    relations: &[(u32, ConnectionRelationId, bool)],
     changes: &mut PostgresDiscoveryChanges,
 ) {
     let mut stored_columns: HashMap<ConnectionRelationId, Vec<&PostgresColumn>> = HashMap::new();
@@ -485,7 +503,7 @@ fn plan_columns(
             .push(column);
     }
 
-    for (relation_oid, (relation_id, follow_columns)) in relation_by_oid {
+    for (relation_oid, relation_id, follow_columns) in relations {
         let live_of_relation = live_columns.remove(relation_oid).unwrap_or_default();
         let stored_of_relation = stored_columns.remove(relation_id).unwrap_or_default();
         let column_ids = match_level(
@@ -529,7 +547,8 @@ fn plan_columns(
 
 /// Gives each live `(key, native id)` the id of the stored object with the same key; else of a
 /// stored object with the same native id whose key is gone, if it may be followed; else a new id.
-/// Stored objects are `(key, native id, may be followed, id)`.
+/// Stored objects are `(key, native id, may be followed, id)`. A native id is the database's own id
+/// for the object: its oid, or its attnum for a column.
 fn match_level<K, N, I>(live: &[(K, N)], stored: &[(K, N, bool, I)], new_id: fn() -> I) -> Vec<I>
 where
     K: Eq + std::hash::Hash + Copy,
@@ -556,10 +575,9 @@ where
 
 define_transparent_error! {
     pub enum StorePostgresDiscoveryError,
-    stack_message: "Error storing the discovered objects of a Postgres connection",
+    stack_message: "Error syncing a Postgres connection",
     variants: [
         ConnectionIdNotFound,
-        PostgresDatabaseOfAnotherConnection,
         CatalogBackendError,
     ]
 }
@@ -568,33 +586,30 @@ define_transparent_error! {
 pub enum SyncPostgresConnectionError {
     #[error(transparent)]
     Store(#[from] StorePostgresDiscoveryError),
-    #[error("The catalog transaction failed")]
+    #[error("Could not start or commit the transaction that stores the discovered objects")]
     CatalogTransaction(#[source] Box<ErrorModel>),
-    #[error("Connection '{0}' has no login")]
-    NoLogin(ConnectionId),
     #[error("The login of connection '{0}' is missing from the secret store")]
     LoginNotFound(ConnectionId),
     #[error("Could not read the login of connection '{0}'")]
     Login(ConnectionId, #[source] Box<ErrorModel>),
-    #[error(transparent)]
-    Read(#[from] reader::ReadDatabaseError),
-    /// An empty read is treated as a failed one, so it never marks every object missing.
-    #[error("The database of connection '{0}' returned no schemas")]
-    NothingFound(ConnectionId),
-    /// The read may come from the database the connection pointed at before.
-    #[error("The settings of connection '{0}' changed during the sync; nothing was stored")]
-    SettingsChanged(ConnectionId),
+    #[error("Could not read the database of connection '{0}'")]
+    Read(ConnectionId, #[source] reader::ReadDatabaseError),
+    #[error(
+        "Another sync of connection '{0}' stored a change while this sync was running, so this sync stored nothing"
+    )]
+    ConnectionChanged(ConnectionId),
 }
 
 /// Reads the database of a Postgres connection and stores what changed.
 ///
-/// The governed database is read before the catalog transaction starts, so the two are never open
-/// at the same time.
+/// The connected database is read before the transaction that stores the result starts, so the two
+/// are never open at the same time.
 ///
 /// # Errors
-/// Fails if the connection is gone, its login or database cannot be read, the database returns no
-/// schemas, another connection already reads it, or the settings changed during the read. Nothing
-/// is stored then.
+/// Fails, and stores nothing, if the connection is gone, its login or database cannot be read, or
+/// another sync raised the connection's version after this sync began. In the last case a retry can
+/// succeed.
+#[tracing::instrument(skip_all, fields(connection_id = %connection_id))]
 pub async fn sync_postgres_connection<C: CatalogStore, S: SecretStore>(
     connection_id: ConnectionId,
     catalog_state: C::State,
@@ -607,64 +622,65 @@ pub async fn sync_postgres_connection<C: CatalogStore, S: SecretStore>(
             StorePostgresDiscoveryError::from(ConnectionIdNotFound::new(connection_id))
         })?;
     let ConnectionProfile::Postgres(profile) = &connection.profile;
-    let secret_id = connection
-        .secret_id
-        .ok_or(SyncPostgresConnectionError::NoLogin(connection_id))?;
     let ConnectionLogin::Password { username, password } = secret_store
-        .get_secret_by_id_impl::<ConnectionLogin>(secret_id)
+        .get_secret_by_id_impl::<ConnectionLogin>(connection.secret_id)
         .await
         .map_err(|e| SyncPostgresConnectionError::Login(connection_id, Box::new(e.error)))?
         .ok_or(SyncPostgresConnectionError::LoginNotFound(connection_id))?
         .secret;
 
-    let database = reader::read_database(&reader::ConnectOptions {
+    let database = reader::read_database(&connect_options(profile, username, password))
+        .await
+        .map_err(|e| SyncPostgresConnectionError::Read(connection_id, e))?;
+
+    store_postgres_discovery::<C>(&connection, &database, Utc::now(), catalog_state).await
+}
+
+fn connect_options(
+    profile: &PostgresConnectionProfile,
+    username: String,
+    password: String,
+) -> reader::ConnectOptions {
+    reader::ConnectOptions {
         host: profile.host.as_str().to_owned(),
         port: profile.port,
         database: profile.database.clone(),
         username,
         password,
-        ssl_mode: match profile.tls_mode {
-            PostgresTlsMode::Disable => reader::PgSslMode::Disable,
-            PostgresTlsMode::Require => reader::PgSslMode::Require,
-            PostgresTlsMode::VerifyFull => reader::PgSslMode::VerifyFull,
+        ssl_mode: match (profile.tls_mode, &profile.root_certificate) {
+            (PostgresTlsMode::Disable, _) => reader::PgSslMode::Disable,
+            (PostgresTlsMode::Require, None) => reader::PgSslMode::Require,
+            // libpq treats `require` with a root certificate as `verify-ca`; sqlx's `Require` would
+            // check nothing.
+            (PostgresTlsMode::Require, Some(_)) => reader::PgSslMode::VerifyCa,
+            (PostgresTlsMode::VerifyFull, _) => reader::PgSslMode::VerifyFull,
         },
         root_certificate: profile.root_certificate.clone(),
-    })
-    .await?;
-
-    store_postgres_discovery::<C>(
-        connection_id,
-        &connection.profile,
-        &database,
-        Utc::now(),
-        catalog_state,
-    )
-    .await
+    }
 }
 
-/// Stores the changes from one read of the database, made with the settings `read_with`, in one
-/// transaction. Other syncs of the connection wait for it.
+/// Stores the changes from one read of the database in one transaction.
 ///
 /// # Errors
-/// Fails if the connection is gone, its settings differ from `read_with`, `database` has no
-/// schemas, or another connection already reads `database`.
+/// Fails if the connection is gone, or if another sync raised its version after
+/// `connection_before_read` was read. That sync may have read the database later, and storing this
+/// read would undo its changes.
 pub async fn store_postgres_discovery<C: CatalogStore>(
-    connection_id: ConnectionId,
-    read_with: &ConnectionProfile,
+    connection_before_read: &Connection,
     database: &reader::Database,
     now: DateTime<Utc>,
     catalog_state: C::State,
 ) -> Result<PostgresDiscoveryChanges, SyncPostgresConnectionError> {
-    if database.schemas.is_empty() {
-        return Err(SyncPostgresConnectionError::NothingFound(connection_id));
-    }
+    let connection_id = connection_before_read.connection_id;
     let mut transaction = C::Transaction::begin_write(catalog_state)
         .await
         .map_err(|e| SyncPostgresConnectionError::CatalogTransaction(Box::new(e.error)))?;
     let (connection, stored) =
         C::load_connection_postgres_objects_impl(connection_id, transaction.transaction()).await?;
-    if connection.profile != *read_with {
-        return Err(SyncPostgresConnectionError::SettingsChanged(connection_id));
+    if connection.version != connection_before_read.version {
+        return Err(SyncPostgresConnectionError::ConnectionChanged(
+            connection_id,
+        ));
     }
     let ConnectionProfile::Postgres(profile) = &connection.profile;
     let changes = plan_postgres_discovery(
@@ -673,20 +689,6 @@ pub async fn store_postgres_discovery<C: CatalogStore>(
         now,
         Duration::from_secs(profile.missing_object_grace_seconds.get()),
     );
-    let identity = PostgresDatabaseIdentity::of(database);
-    match stored.database {
-        Some(before) if before.identity != identity => tracing::warn!(
-            %connection_id,
-            ?before.identity,
-            ?identity,
-            "The identity of a Postgres connection's database changed, as after a major-version upgrade; this sync matched by name only"
-        ),
-        before if wal_went_back(before, database) => tracing::warn!(
-            %connection_id,
-            "The WAL position of a Postgres connection's database went back; this sync matched by name only"
-        ),
-        _ => {}
-    }
     if !changes.is_empty() {
         C::apply_connection_postgres_discovery_impl(
             connection_id,
@@ -729,7 +731,7 @@ mod tests {
         reader::Database {
             system_identifier: identity.system_identifier,
             database_oid: identity.database_oid,
-            wal_position: None,
+            wal: None,
             schemas,
             relations,
             columns,
@@ -807,11 +809,22 @@ mod tests {
         PostgresObjects {
             database: Some(PostgresDatabase {
                 identity: IDENTITY,
-                wal_position: None,
+                wal: None,
             }),
             schemas,
             relations,
             columns,
+        }
+    }
+
+    fn profile() -> PostgresConnectionProfile {
+        PostgresConnectionProfile {
+            host: PostgresHost::try_from("db.example.com".to_string()).unwrap(),
+            port: 5432,
+            database: "sales".to_string(),
+            tls_mode: PostgresTlsMode::VerifyFull,
+            root_certificate: None,
+            missing_object_grace_seconds: NonZeroU64::new(2 * 24 * 60 * 60).unwrap(),
         }
     }
 
@@ -877,15 +890,16 @@ mod tests {
     }
 
     #[test]
-    fn swapped_names_stay_with_their_names() {
+    fn a_swapped_in_table_takes_the_id_of_its_new_name() {
         let schema = stored_schema(1, "s");
-        let a = stored_table(&schema, 10, "a");
-        let b = stored_table(&schema, 11, "b");
-        let stored = stored(vec![schema], vec![a.clone(), b.clone()], vec![]);
+        let t = stored_table(&schema, 10, "t");
+        let tmp = stored_table(&schema, 20, "t__dbt_tmp");
+        let stored = stored(vec![schema], vec![t.clone(), tmp.clone()], vec![]);
+        // dbt dropped `t` and renamed `t__dbt_tmp` to `t`.
         let live = database(
             IDENTITY,
             vec![live_schema(1, "s")],
-            vec![live_table(11, 1, "a"), live_table(10, 1, "b")],
+            vec![live_table(20, 1, "t")],
             vec![],
         );
 
@@ -895,8 +909,11 @@ mod tests {
             changes,
             PostgresDiscoveryChanges {
                 upsert_relations: vec![
-                    PostgresRelation { oid: 11, ..a },
-                    PostgresRelation { oid: 10, ..b }
+                    PostgresRelation { oid: 20, ..t },
+                    PostgresRelation {
+                        missing_since: Some(now()),
+                        ..tmp
+                    },
                 ],
                 ..Default::default()
             }
@@ -911,7 +928,7 @@ mod tests {
             ..stored_table(&schema, 10, "gone")
         };
         let stored = stored(vec![schema.clone()], vec![gone.clone()], vec![]);
-        // Postgres handed the old oid to a new table.
+        // Postgres handed the old oid to a new table, as it can after its oid counter wraps around.
         let live = database(
             IDENTITY,
             vec![live_schema(1, "s")],
@@ -936,16 +953,61 @@ mod tests {
     }
 
     #[test]
+    fn a_relation_that_comes_back_matches_its_columns_by_name_only() {
+        let schema = stored_schema(1, "s");
+        let people = PostgresRelation {
+            missing_since: Some(now() - days(1)),
+            ..stored_table(&schema, 11, "people")
+        };
+        let name = stored_column(&people, 1, "name");
+        let ssn = stored_column(&people, 2, "ssn");
+        let stored = stored(vec![schema], vec![people.clone()], vec![name, ssn.clone()]);
+        // `people` was dropped, and Postgres handed its oid to a new `people`, as it can after its
+        // oid counter wraps around.
+        let live = database(
+            IDENTITY,
+            vec![live_schema(1, "s")],
+            vec![live_table(11, 1, "people")],
+            vec![live_column(11, 1, "name"), live_column(11, 2, "tax_id")],
+        );
+
+        let changes = plan_postgres_discovery(&stored, &live, now(), GRACE);
+
+        let tax_id_id = changes.upsert_columns[0].column_id;
+        assert_ne!(tax_id_id, ssn.column_id);
+        assert_eq!(
+            changes,
+            PostgresDiscoveryChanges {
+                upsert_relations: vec![PostgresRelation {
+                    missing_since: None,
+                    ..people
+                }],
+                upsert_columns: vec![PostgresColumn {
+                    column_id: tax_id_id,
+                    name: "tax_id".to_string(),
+                    ..ssn.clone()
+                }],
+                delete_columns: vec![ssn.column_id],
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
     fn oids_are_not_followed_into_another_identity() {
         let tenant_a = stored_schema(16390, "tenant_a");
         let stored = PostgresObjects {
             database: Some(PostgresDatabase {
                 identity: IDENTITY,
-                wal_position: Some(1000),
+                wal: Some(reader::Wal {
+                    position: 1000,
+                    timeline: 1,
+                }),
             }),
             ..stored(vec![tenant_a.clone()], vec![], vec![])
         };
-        // A restore into another cluster, which gives no WAL position.
+        // A restore into another cluster. This read gives no WAL, as on Aurora, and the WAL stored
+        // for the old cluster is not kept.
         let restored = PostgresDatabaseIdentity {
             system_identifier: 8,
             database_oid: 5,
@@ -966,7 +1028,7 @@ mod tests {
             PostgresDiscoveryChanges {
                 upsert_database: Some(PostgresDatabase {
                     identity: restored,
-                    wal_position: None,
+                    wal: None,
                 }),
                 upsert_schemas: vec![
                     PostgresSchema {
@@ -993,7 +1055,10 @@ mod tests {
         let stored = PostgresObjects {
             database: Some(PostgresDatabase {
                 identity: IDENTITY,
-                wal_position: Some(1000),
+                wal: Some(reader::Wal {
+                    position: 1000,
+                    timeline: 1,
+                }),
             }),
             ..stored(
                 vec![schema.clone()],
@@ -1001,10 +1066,13 @@ mod tests {
                 vec![name, ssn.clone()],
             )
         };
-        // A point-in-time restore: `a` and `ssn` are gone, and Postgres handed their oid and
-        // column number to `b` and `tax_id`.
+        // A restore from a disk snapshot, which keeps the timeline: `a` and `ssn` are gone, and
+        // Postgres handed their oid and column number to `b` and `tax_id`.
         let live = reader::Database {
-            wal_position: Some(500),
+            wal: Some(reader::Wal {
+                position: 500,
+                timeline: 1,
+            }),
             ..database(
                 IDENTITY,
                 vec![live_schema(1, "s")],
@@ -1024,7 +1092,10 @@ mod tests {
             PostgresDiscoveryChanges {
                 upsert_database: Some(PostgresDatabase {
                     identity: IDENTITY,
-                    wal_position: Some(500),
+                    wal: Some(reader::Wal {
+                        position: 500,
+                        timeline: 1,
+                    }),
                 }),
                 upsert_relations: vec![
                     PostgresRelation {
@@ -1048,17 +1119,108 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_wal_position_is_stored() {
+    fn oids_are_not_followed_onto_a_new_timeline() {
+        let schema = stored_schema(1, "s");
+        let a = stored_table(&schema, 10, "a");
         let stored = PostgresObjects {
             database: Some(PostgresDatabase {
                 identity: IDENTITY,
-                wal_position: Some(1000),
+                wal: Some(reader::Wal {
+                    position: 1000,
+                    timeline: 1,
+                }),
+            }),
+            ..stored(vec![schema.clone()], vec![a.clone()], vec![])
+        };
+        // A point-in-time restore to before `a` existed, followed by enough writes to pass the
+        // stored position. Postgres handed the oid of `a` to `b`.
+        let live = reader::Database {
+            wal: Some(reader::Wal {
+                position: 2000,
+                timeline: 2,
+            }),
+            ..database(
+                IDENTITY,
+                vec![live_schema(1, "s")],
+                vec![live_table(10, 1, "b")],
+                vec![],
+            )
+        };
+
+        let changes = plan_postgres_discovery(&stored, &live, now(), GRACE);
+
+        let b_id = changes.upsert_relations[0].relation_id;
+        assert_ne!(b_id, a.relation_id);
+        assert_eq!(
+            changes,
+            PostgresDiscoveryChanges {
+                upsert_database: Some(PostgresDatabase {
+                    identity: IDENTITY,
+                    wal: Some(reader::Wal {
+                        position: 2000,
+                        timeline: 2,
+                    }),
+                }),
+                upsert_relations: vec![
+                    PostgresRelation {
+                        relation_id: b_id,
+                        ..stored_table(&schema, 10, "b")
+                    },
+                    PostgresRelation {
+                        missing_since: Some(now()),
+                        ..a
+                    },
+                ],
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_read_without_wal_keeps_the_stored_wal() {
+        let stored = PostgresObjects {
+            database: Some(PostgresDatabase {
+                identity: IDENTITY,
+                wal: Some(reader::Wal {
+                    position: 1000,
+                    timeline: 1,
+                }),
             }),
             ..stored(vec![stored_schema(1, "s")], vec![], vec![])
         };
+        let live = database(IDENTITY, vec![live_schema(1, "s")], vec![], vec![]);
+
+        let changes = plan_postgres_discovery(&stored, &live, now(), GRACE);
+
+        assert_eq!(changes, PostgresDiscoveryChanges::default());
+    }
+
+    #[test]
+    fn a_rename_keeps_its_id_while_the_wal_moves_forward_on_one_timeline() {
+        let schema = stored_schema(1, "s");
+        let orders = stored_table(&schema, 10, "orders");
+        let stored = PostgresObjects {
+            database: Some(PostgresDatabase {
+                identity: IDENTITY,
+                wal: Some(reader::Wal {
+                    position: 1000,
+                    timeline: 1,
+                }),
+            }),
+            ..stored(vec![schema], vec![orders.clone()], vec![])
+        };
+        // A read on the same timeline with a larger position follows renames.
         let live = reader::Database {
-            wal_position: Some(2000),
-            ..database(IDENTITY, vec![live_schema(1, "s")], vec![], vec![])
+            wal: Some(reader::Wal {
+                position: 2000,
+                timeline: 1,
+            }),
+            ..database(
+                IDENTITY,
+                vec![live_schema(1, "s")],
+                vec![live_table(10, 1, "purchases")],
+                vec![],
+            )
         };
 
         let changes = plan_postgres_discovery(&stored, &live, now(), GRACE);
@@ -1068,26 +1230,18 @@ mod tests {
             PostgresDiscoveryChanges {
                 upsert_database: Some(PostgresDatabase {
                     identity: IDENTITY,
-                    wal_position: Some(2000),
+                    wal: Some(reader::Wal {
+                        position: 2000,
+                        timeline: 1,
+                    }),
                 }),
+                upsert_relations: vec![PostgresRelation {
+                    name: "purchases".to_string(),
+                    ..orders
+                }],
                 ..Default::default()
             }
         );
-    }
-
-    #[test]
-    fn a_grace_period_past_the_last_representable_date_never_ends() {
-        let missing = PostgresSchema {
-            missing_since: Some(now() - days(8)),
-            ..stored_schema(2, "old")
-        };
-        let stored = stored(vec![stored_schema(1, "kept"), missing], vec![], vec![]);
-        let live = database(IDENTITY, vec![live_schema(1, "kept")], vec![], vec![]);
-
-        let changes =
-            plan_postgres_discovery(&stored, &live, now(), Duration::from_hours(2_500_000_000));
-
-        assert!(changes.is_empty(), "{changes:?}");
     }
 
     #[test]
@@ -1176,6 +1330,57 @@ mod tests {
                     PostgresRelation { oid: 20, ..t },
                 ],
                 ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn the_tls_mode_and_root_certificate_choose_the_ssl_mode() {
+        let ssl_mode = |tls_mode, root_certificate: Option<&str>| {
+            let profile = PostgresConnectionProfile {
+                tls_mode,
+                root_certificate: root_certificate.map(str::to_string),
+                ..profile()
+            };
+            connect_options(&profile, "user".to_string(), "password".to_string()).ssl_mode
+        };
+        assert!(matches!(
+            ssl_mode(PostgresTlsMode::Require, Some("pem")),
+            reader::PgSslMode::VerifyCa
+        ));
+        assert!(matches!(
+            ssl_mode(PostgresTlsMode::Require, None),
+            reader::PgSslMode::Require
+        ));
+        assert!(matches!(
+            ssl_mode(PostgresTlsMode::VerifyFull, Some("pem")),
+            reader::PgSslMode::VerifyFull
+        ));
+        assert!(matches!(
+            ssl_mode(PostgresTlsMode::VerifyFull, None),
+            reader::PgSslMode::VerifyFull
+        ));
+        assert!(matches!(
+            ssl_mode(PostgresTlsMode::Disable, Some("pem")),
+            reader::PgSslMode::Disable
+        ));
+    }
+
+    #[test]
+    fn a_minimal_profile_gets_the_defaults() {
+        let minimal: PostgresConnectionProfile = serde_json::from_value(serde_json::json!({
+            "host": "db.example.com", "port": 5432, "database": "sales"
+        }))
+        .unwrap();
+        assert_eq!(
+            minimal,
+            PostgresConnectionProfile {
+                host: PostgresHost::try_from("db.example.com".to_string()).unwrap(),
+                port: 5432,
+                database: "sales".to_string(),
+                tls_mode: PostgresTlsMode::VerifyFull,
+                root_certificate: None,
+                missing_object_grace_seconds: NonZeroU64::new(7 * 24 * 60 * 60).unwrap(),
             }
         );
     }

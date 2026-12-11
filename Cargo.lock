@@ -4053,6 +4053,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "veil 0.2.0",
 ]
 
 [[package]]

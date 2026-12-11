@@ -6,11 +6,11 @@ homepage = { workspace = true }
 repository = { workspace = true }
 rust-version = { workspace = true }
 license = { workspace = true }
-description = "Reads the system catalogs of a Postgres database that a Lakekeeper connection governs"
+description = "Reads the system catalogs of a Postgres database that a Lakekeeper connection points to"
 
 [dependencies]
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
-
+veil = { workspace = true }

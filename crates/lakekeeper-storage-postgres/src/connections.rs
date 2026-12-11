@@ -2,8 +2,12 @@
 
 use lakekeeper::{
     ProjectId, SecretId,
-    service::{CatalogBackendError, ProjectIdNotFoundError, connections},
+    service::{
+        CatalogBackendError, ConnectionColumnId, ConnectionDatabaseSchemaId, ConnectionId,
+        ConnectionRelationId, ProjectIdNotFoundError, connections,
+    },
 };
+use lakekeeper_connections_postgres::Wal;
 use sqlx::{postgres::types::Oid, types::Json};
 use uuid::Uuid;
 
@@ -14,17 +18,19 @@ struct ConnectionRow {
     project_id: String,
     name: String,
     profile: Json<connections::ConnectionProfile>,
-    secret_id: Option<Uuid>,
+    secret_id: Uuid,
+    version: i64,
 }
 
 impl From<ConnectionRow> for connections::Connection {
     fn from(row: ConnectionRow) -> Self {
         connections::Connection {
-            connection_id: connections::ConnectionId::new(row.connection_id),
+            connection_id: ConnectionId::new(row.connection_id),
             project_id: ProjectId::from_db_unchecked(row.project_id),
             name: row.name,
             profile: row.profile.0,
-            secret_id: row.secret_id.map(SecretId::from),
+            secret_id: SecretId::from(row.secret_id),
+            version: row.version,
         }
     }
 }
@@ -45,12 +51,12 @@ pub(crate) async fn create_connection(
         INSERT INTO connection (project_id, name, profile, secret_id)
         VALUES ($1, $2, $3, $4)
         RETURNING connection_id, project_id, name,
-            profile AS "profile: Json<connections::ConnectionProfile>", secret_id
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version
         "#,
         &project_id,
         &name,
         Json(profile) as _,
-        secret_id.map(|id| id.into_uuid()),
+        secret_id.into_uuid(),
     )
     .fetch_one(&mut **transaction)
     .await
@@ -67,14 +73,14 @@ pub(crate) async fn create_connection(
 }
 
 pub(crate) async fn get_connection<'e, 'c: 'e, E: sqlx::Executor<'c, Database = sqlx::Postgres>>(
-    connection_id: connections::ConnectionId,
+    connection_id: ConnectionId,
     executor: E,
 ) -> Result<Option<connections::Connection>, CatalogBackendError> {
     let row = sqlx::query_as!(
         ConnectionRow,
         r#"
         SELECT connection_id, project_id, name,
-            profile AS "profile: Json<connections::ConnectionProfile>", secret_id
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version
         FROM connection
         WHERE connection_id = $1
         "#,
@@ -86,19 +92,47 @@ pub(crate) async fn get_connection<'e, 'c: 'e, E: sqlx::Executor<'c, Database = 
     Ok(row.map(connections::Connection::from))
 }
 
+async fn get_postgres_database(
+    connection_id: ConnectionId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Option<connections::PostgresDatabase>, CatalogBackendError> {
+    let row = sqlx::query!(
+        r#"
+        SELECT system_identifier, database_oid, wal_position, wal_timeline
+        FROM connection_postgres_database
+        WHERE connection_id = $1
+        "#,
+        *connection_id
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    Ok(row.map(|r| connections::PostgresDatabase {
+        identity: connections::PostgresDatabaseIdentity {
+            system_identifier: r.system_identifier,
+            database_oid: r.database_oid.0,
+        },
+        wal: r
+            .wal_position
+            .zip(r.wal_timeline)
+            .map(|(position, timeline)| Wal { position, timeline }),
+    }))
+}
+
 pub(crate) async fn load_postgres_objects(
-    connection_id: connections::ConnectionId,
+    connection_id: ConnectionId,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<
     (connections::Connection, connections::PostgresObjects),
     connections::StorePostgresDiscoveryError,
 > {
-    // Holds back other syncs of the connection, not inserts that reference it.
+    // Other syncs of the connection, and changes to it, wait here until this transaction ends.
+    // Inserts of rows that reference the connection do not wait.
     let connection = sqlx::query_as!(
         ConnectionRow,
         r#"
         SELECT connection_id, project_id, name,
-            profile AS "profile: Json<connections::ConnectionProfile>", secret_id
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version
         FROM connection
         WHERE connection_id = $1
         FOR NO KEY UPDATE
@@ -110,24 +144,7 @@ pub(crate) async fn load_postgres_objects(
     .map_err(DBErrorHandler::into_catalog_backend_error)?
     .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id))?;
 
-    let database = sqlx::query!(
-        r#"
-        SELECT system_identifier, database_oid, wal_position
-        FROM connection_postgres_database
-        WHERE connection_id = $1
-        "#,
-        *connection_id
-    )
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(DBErrorHandler::into_catalog_backend_error)?
-    .map(|r| connections::PostgresDatabase {
-        identity: connections::PostgresDatabaseIdentity {
-            system_identifier: r.system_identifier,
-            database_oid: r.database_oid.0,
-        },
-        wal_position: r.wal_position,
-    });
+    let database = get_postgres_database(connection_id, transaction).await?;
 
     let schemas = sqlx::query!(
         r#"
@@ -143,7 +160,7 @@ pub(crate) async fn load_postgres_objects(
     .map_err(DBErrorHandler::into_catalog_backend_error)?
     .into_iter()
     .map(|r| connections::PostgresSchema {
-        database_schema_id: connections::ConnectionDatabaseSchemaId::new(r.database_schema_id),
+        database_schema_id: ConnectionDatabaseSchemaId::new(r.database_schema_id),
         name: r.name,
         oid: r.oid.0,
         comment: r.comment,
@@ -167,8 +184,8 @@ pub(crate) async fn load_postgres_objects(
     .map_err(DBErrorHandler::into_catalog_backend_error)?
     .into_iter()
     .map(|r| connections::PostgresRelation {
-        relation_id: connections::ConnectionRelationId::new(r.relation_id),
-        database_schema_id: connections::ConnectionDatabaseSchemaId::new(r.database_schema_id),
+        relation_id: ConnectionRelationId::new(r.relation_id),
+        database_schema_id: ConnectionDatabaseSchemaId::new(r.database_schema_id),
         name: r.name,
         oid: r.oid.0,
         kind: r.kind,
@@ -193,8 +210,8 @@ pub(crate) async fn load_postgres_objects(
     .map_err(DBErrorHandler::into_catalog_backend_error)?
     .into_iter()
     .map(|r| connections::PostgresColumn {
-        column_id: connections::ConnectionColumnId::new(r.column_id),
-        relation_id: connections::ConnectionRelationId::new(r.relation_id),
+        column_id: ConnectionColumnId::new(r.column_id),
+        relation_id: ConnectionRelationId::new(r.relation_id),
         name: r.name,
         attnum: r.attnum,
         data_type: r.data_type,
@@ -214,11 +231,13 @@ pub(crate) async fn load_postgres_objects(
     ))
 }
 
-/// Deletes first, then writes parents before children, each shared row before its Postgres row.
-/// Names never collide, because a row only gets a name that no remaining stored row holds.
-/// Deleting a shared row deletes its Postgres row.
+/// Deletes objects first, then writes parents before children, and each row of
+/// `connection_database_schema`, `connection_relation` or `connection_column` before its row in the
+/// matching `connection_postgres_*` table. Names never collide, because a row only takes a name
+/// that no other remaining row holds. Deleting a row deletes its Postgres row through the foreign
+/// key. Last, it raises the connection's version.
 pub(crate) async fn apply_postgres_discovery(
-    connection_id: connections::ConnectionId,
+    connection_id: ConnectionId,
     changes: &connections::PostgresDiscoveryChanges,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), connections::StorePostgresDiscoveryError> {
@@ -226,30 +245,23 @@ pub(crate) async fn apply_postgres_discovery(
         sqlx::query!(
             r#"
             INSERT INTO connection_postgres_database
-                (connection_id, system_identifier, database_oid, wal_position)
-            VALUES ($1, $2, $3, $4)
+                (connection_id, system_identifier, database_oid, wal_position, wal_timeline)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (connection_id) DO UPDATE SET
                 system_identifier = EXCLUDED.system_identifier,
                 database_oid = EXCLUDED.database_oid,
-                wal_position = EXCLUDED.wal_position
+                wal_position = EXCLUDED.wal_position,
+                wal_timeline = EXCLUDED.wal_timeline
             "#,
             *connection_id,
             database.identity.system_identifier,
             Oid(database.identity.database_oid) as _,
-            database.wal_position,
+            database.wal.map(|wal| wal.position),
+            database.wal.map(|wal| wal.timeline),
         )
         .execute(&mut **transaction)
         .await
-        .map_err(
-            |e| match e.as_database_error().and_then(|d| d.constraint()) {
-                Some("connection_postgres_database_identity_unique") => {
-                    connections::StorePostgresDiscoveryError::from(
-                        connections::PostgresDatabaseOfAnotherConnection::new(database.identity),
-                    )
-                }
-                _ => e.into_catalog_backend_error().into(),
-            },
-        )?;
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
     }
 
     sqlx::query!(
@@ -409,6 +421,14 @@ pub(crate) async fn apply_postgres_discovery(
     .await
     .map_err(DBErrorHandler::into_catalog_backend_error)?;
 
+    sqlx::query!(
+        "UPDATE connection SET version = version + 1 WHERE connection_id = $1",
+        *connection_id
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
     Ok(())
 }
 
@@ -420,15 +440,14 @@ mod tests {
     use lakekeeper::service::{
         CatalogStore, SecretStore, Transaction as _,
         connections::{
-            Connection, ConnectionId, ConnectionLogin, ConnectionProfile, ConnectionRelationId,
-            CreateConnectionError, CreateConnectionRequest, PostgresColumn,
-            PostgresConnectionProfile, PostgresDatabaseIdentity, PostgresDiscoveryChanges,
-            PostgresHost, PostgresObjects, PostgresRelation, PostgresRelationKind, PostgresTlsMode,
-            StorePostgresDiscoveryError, SyncPostgresConnectionError, store_postgres_discovery,
-            sync_postgres_connection,
+            Connection, ConnectionLogin, ConnectionProfile, CreateConnectionError,
+            CreateConnectionRequest, PostgresColumn, PostgresConnectionProfile, PostgresDatabase,
+            PostgresDatabaseIdentity, PostgresDiscoveryChanges, PostgresHost, PostgresObjects,
+            PostgresRelation, PostgresRelationKind, PostgresSchema, PostgresTlsMode,
+            SyncPostgresConnectionError, store_postgres_discovery, sync_postgres_connection,
         },
     };
-    use lakekeeper_connections_postgres::{Database, read_database_with};
+    use lakekeeper_connections_postgres::{Database, Wal, read_database_with};
 
     use super::*;
     use crate::{CatalogState, PostgresBackend, PostgresTransaction, SecretsState};
@@ -440,7 +459,7 @@ mod tests {
             database: database.to_string(),
             tls_mode: PostgresTlsMode::Disable,
             root_certificate: None,
-            missing_object_grace_seconds: NonZeroU64::new(7 * 24 * 60 * 60).unwrap(),
+            missing_object_grace_seconds: NonZeroU64::new(2 * 24 * 60 * 60).unwrap(),
         })
     }
 
@@ -473,6 +492,7 @@ mod tests {
             .project_id(project_id.clone())
             .name(name.to_string())
             .profile(profile("localhost", 5432, "sales"))
+            .secret_id(SecretId::from(Uuid::now_v7()))
             .build()
     }
 
@@ -484,7 +504,7 @@ mod tests {
         let sales = create(
             &state,
             CreateConnectionRequest {
-                secret_id: Some(secret_id),
+                secret_id,
                 ..request(&project_id, "sales")
             },
         )
@@ -497,7 +517,8 @@ mod tests {
                 project_id: project_id.clone(),
                 name: "sales".to_string(),
                 profile: profile("localhost", 5432, "sales"),
-                secret_id: Some(secret_id),
+                secret_id,
+                version: 0,
             }
         );
 
@@ -523,13 +544,13 @@ mod tests {
         ));
     }
 
-    /// The test database is also the governed database; only schema `gov` is looked at.
-    async fn read_gov(pool: &sqlx::PgPool) -> Database {
+    /// Reads the test database, which is also the connected database, and keeps only schema `shop`.
+    async fn read_shop(pool: &sqlx::PgPool) -> Database {
         let mut connection = pool.acquire().await.unwrap();
         let mut database = read_database_with(&mut connection).await.unwrap();
-        database.schemas.retain(|s| s.name == "gov");
-        let gov_oid = database.schemas[0].oid;
-        database.relations.retain(|r| r.schema_oid == gov_oid);
+        database.schemas.retain(|s| s.name == "shop");
+        let shop_oid = database.schemas[0].oid;
+        database.relations.retain(|r| r.schema_oid == shop_oid);
         let relation_oids: Vec<u32> = database.relations.iter().map(|r| r.oid).collect();
         database
             .columns
@@ -549,17 +570,42 @@ mod tests {
         objects
     }
 
-    /// Stores a read of schema `gov`, made with the settings of `request`.
+    async fn apply(
+        state: &CatalogState,
+        connection_id: ConnectionId,
+        changes: &PostgresDiscoveryChanges,
+    ) {
+        let mut t = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::apply_connection_postgres_discovery_impl(
+            connection_id,
+            changes,
+            t.transaction(),
+        )
+        .await
+        .unwrap();
+        t.commit().await.unwrap();
+    }
+
+    async fn read_connection(state: &CatalogState, connection_id: ConnectionId) -> Connection {
+        PostgresBackend::get_connection_impl(connection_id, state.clone())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Reads the connection, then schema `shop`, and stores the read, as a sync does.
     async fn store(
         pool: &sqlx::PgPool,
         state: &CatalogState,
         connection_id: ConnectionId,
         now: DateTime<Utc>,
     ) -> Result<PostgresDiscoveryChanges, SyncPostgresConnectionError> {
-        let database = read_gov(pool).await;
+        let connection_before_read = read_connection(state, connection_id).await;
+        let database = read_shop(pool).await;
         store_postgres_discovery::<PostgresBackend>(
-            connection_id,
-            &profile("localhost", 5432, "sales"),
+            &connection_before_read,
             &database,
             now,
             state.clone(),
@@ -581,6 +627,12 @@ mod tests {
         objects.relations.iter().find(|r| r.name == name).unwrap()
     }
 
+    fn relation_names(objects: &PostgresObjects) -> Vec<&str> {
+        let mut names: Vec<&str> = objects.relations.iter().map(|r| r.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+
     fn column<'a>(
         objects: &'a PostgresObjects,
         relation_id: ConnectionRelationId,
@@ -593,6 +645,223 @@ mod tests {
             .unwrap()
     }
 
+    /// Name, column number, type, whether nullable and comment of each column of a relation, in
+    /// column order.
+    fn columns_of(
+        objects: &PostgresObjects,
+        relation_id: ConnectionRelationId,
+    ) -> Vec<(&str, i16, &str, bool, Option<&str>)> {
+        let mut columns: Vec<_> = objects
+            .columns
+            .iter()
+            .filter(|c| c.relation_id == relation_id)
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.attnum,
+                    c.data_type.as_str(),
+                    c.nullable,
+                    c.comment.as_deref(),
+                )
+            })
+            .collect();
+        columns.sort_by_key(|c| c.1);
+        columns
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn the_store_reads_back_what_it_wrote(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let project_id = create_project(&state).await;
+        let connection = create(&state, request(&project_id, "self")).await.unwrap();
+        let t0 = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+
+        let a = PostgresSchema {
+            database_schema_id: ConnectionDatabaseSchemaId::new_random(),
+            name: "a".to_string(),
+            oid: 16400,
+            comment: None,
+            missing_since: None,
+        };
+        let b = PostgresSchema {
+            database_schema_id: ConnectionDatabaseSchemaId::new_random(),
+            name: "b".to_string(),
+            oid: 16401,
+            ..a.clone()
+        };
+        let gone_schema = PostgresSchema {
+            database_schema_id: ConnectionDatabaseSchemaId::new_random(),
+            name: "gone".to_string(),
+            oid: 16402,
+            ..a.clone()
+        };
+        let table = PostgresRelation {
+            relation_id: ConnectionRelationId::new_random(),
+            database_schema_id: a.database_schema_id,
+            name: "t".to_string(),
+            oid: 16500,
+            kind: PostgresRelationKind::Table,
+            comment: None,
+            missing_since: None,
+        };
+        let partitioned = PostgresRelation {
+            relation_id: ConnectionRelationId::new_random(),
+            name: "p".to_string(),
+            oid: 16501,
+            kind: PostgresRelationKind::PartitionedTable,
+            ..table.clone()
+        };
+        let view = PostgresRelation {
+            relation_id: ConnectionRelationId::new_random(),
+            database_schema_id: b.database_schema_id,
+            name: "v".to_string(),
+            oid: 16502,
+            kind: PostgresRelationKind::View,
+            ..table.clone()
+        };
+        let gone_relation = PostgresRelation {
+            relation_id: ConnectionRelationId::new_random(),
+            name: "gone".to_string(),
+            oid: 16503,
+            ..table.clone()
+        };
+        let x = PostgresColumn {
+            column_id: ConnectionColumnId::new_random(),
+            relation_id: table.relation_id,
+            name: "x".to_string(),
+            attnum: 1,
+            data_type: "integer".to_string(),
+            nullable: true,
+            comment: None,
+        };
+        let y = PostgresColumn {
+            column_id: ConnectionColumnId::new_random(),
+            name: "y".to_string(),
+            attnum: 2,
+            data_type: "text".to_string(),
+            nullable: false,
+            ..x.clone()
+        };
+        let gone_column = PostgresColumn {
+            column_id: ConnectionColumnId::new_random(),
+            name: "gone".to_string(),
+            attnum: 3,
+            ..x.clone()
+        };
+        apply(
+            &state,
+            connection.connection_id,
+            &PostgresDiscoveryChanges {
+                upsert_database: Some(PostgresDatabase {
+                    identity: PostgresDatabaseIdentity {
+                        system_identifier: 7,
+                        database_oid: 16384,
+                    },
+                    wal: Some(Wal {
+                        position: 1000,
+                        timeline: 1,
+                    }),
+                }),
+                upsert_schemas: vec![a.clone(), b.clone(), gone_schema.clone()],
+                upsert_relations: vec![
+                    table.clone(),
+                    partitioned.clone(),
+                    view.clone(),
+                    gone_relation.clone(),
+                ],
+                upsert_columns: vec![x.clone(), y.clone(), gone_column.clone()],
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // Each field changes in at least one row, except a column's relation, which a sync never
+        // changes.
+        let database = PostgresDatabase {
+            identity: PostgresDatabaseIdentity {
+                system_identifier: 8,
+                database_oid: 16385,
+            },
+            wal: Some(Wal {
+                position: 2000,
+                timeline: 2,
+            }),
+        };
+        let a = PostgresSchema {
+            name: "a2".to_string(),
+            oid: 16410,
+            comment: Some("schema a".to_string()),
+            missing_since: Some(t0),
+            ..a
+        };
+        let table = PostgresRelation {
+            database_schema_id: b.database_schema_id,
+            name: "t2".to_string(),
+            oid: 16510,
+            kind: PostgresRelationKind::MaterializedView,
+            comment: Some("relation t".to_string()),
+            missing_since: Some(t0),
+            ..table
+        };
+        let partitioned = PostgresRelation {
+            kind: PostgresRelationKind::ForeignTable,
+            ..partitioned
+        };
+        let x = PostgresColumn {
+            name: "x2".to_string(),
+            attnum: 5,
+            data_type: "bigint".to_string(),
+            nullable: false,
+            comment: Some("column x".to_string()),
+            ..x
+        };
+        let y = PostgresColumn {
+            nullable: true,
+            ..y
+        };
+        apply(
+            &state,
+            connection.connection_id,
+            &PostgresDiscoveryChanges {
+                upsert_database: Some(database),
+                upsert_schemas: vec![a.clone()],
+                upsert_relations: vec![table.clone(), partitioned.clone()],
+                upsert_columns: vec![x.clone(), y.clone()],
+                delete_schemas: vec![gone_schema.database_schema_id],
+                delete_relations: vec![gone_relation.relation_id],
+                delete_columns: vec![gone_column.column_id],
+            },
+        )
+        .await;
+
+        let mut loaded = load(&state, connection.connection_id).await;
+        loaded.schemas.sort_by_key(|s| s.database_schema_id);
+        loaded.relations.sort_by_key(|r| r.relation_id);
+        loaded.columns.sort_by_key(|c| c.column_id);
+        let mut schemas = vec![a, b];
+        schemas.sort_by_key(|s| s.database_schema_id);
+        let mut relations = vec![table, partitioned, view];
+        relations.sort_by_key(|r| r.relation_id);
+        let mut columns = vec![x, y];
+        columns.sort_by_key(|c| c.column_id);
+        assert_eq!(
+            loaded,
+            PostgresObjects {
+                database: Some(database),
+                schemas,
+                relations,
+                columns,
+            }
+        );
+        // Each of the two applies raised the connection's version.
+        assert_eq!(
+            read_connection(&state, connection.connection_id)
+                .await
+                .version,
+            2
+        );
+    }
+
     #[lakekeeper_storage_postgres::db_test]
     async fn postgres_discovery_follows_the_database(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
@@ -600,65 +869,108 @@ mod tests {
         let connection = create(&state, request(&project_id, "self")).await.unwrap();
         sqlx::raw_sql(
             r"
-            CREATE SCHEMA gov;
-            COMMENT ON SCHEMA gov IS 'governed';
-            CREATE TABLE gov.orders (id int PRIMARY KEY, note text);
-            COMMENT ON COLUMN gov.orders.note IS 'free text';
-            CREATE VIEW gov.open_orders AS SELECT id FROM gov.orders;
+            CREATE SCHEMA shop;
+            COMMENT ON SCHEMA shop IS 'web shop';
+            CREATE TABLE shop.orders (id int PRIMARY KEY, note text);
+            ALTER TABLE shop.orders ADD COLUMN dropped int;
+            ALTER TABLE shop.orders DROP COLUMN dropped;
+            ALTER TABLE shop.orders ADD COLUMN title varchar(200);
+            COMMENT ON TABLE shop.orders IS 'one row per order';
+            COMMENT ON COLUMN shop.orders.note IS 'free text';
+            CREATE VIEW shop.open_orders AS SELECT id FROM shop.orders;
+            CREATE TABLE shop.trigrams (t text);
+            ALTER EXTENSION pg_trgm ADD TABLE shop.trigrams;
             ",
         )
         .execute(&pool)
+        .await
+        .unwrap();
+        let (shop_oid, orders_oid, open_orders_oid): (Oid, Oid, Oid) = sqlx::query_as(
+            "SELECT 'shop'::regnamespace::oid, 'shop.orders'::regclass::oid,
+                'shop.open_orders'::regclass::oid",
+        )
+        .fetch_one(&pool)
         .await
         .unwrap();
         // Postgres keeps microseconds.
         let t0 = Utc::now().trunc_subsecs(6);
 
         let first = sync(&pool, &state, connection.connection_id, t0).await;
-        assert_eq!(first.schemas.len(), 1);
-        assert_eq!(first.schemas[0].comment.as_deref(), Some("governed"));
+        assert_eq!(
+            first.schemas,
+            vec![PostgresSchema {
+                database_schema_id: first.schemas[0].database_schema_id,
+                name: "shop".to_string(),
+                oid: shop_oid.0,
+                comment: Some("web shop".to_string()),
+                missing_since: None,
+            }]
+        );
+        // A table that belongs to an extension is left out.
+        assert_eq!(relation_names(&first), vec!["open_orders", "orders"]);
         let orders = relation(&first, "orders").clone();
         assert_eq!(
             orders,
             PostgresRelation {
+                relation_id: orders.relation_id,
                 database_schema_id: first.schemas[0].database_schema_id,
                 name: "orders".to_string(),
+                oid: orders_oid.0,
                 kind: PostgresRelationKind::Table,
-                comment: None,
+                comment: Some("one row per order".to_string()),
                 missing_since: None,
-                ..orders.clone()
             }
+        );
+        // The dropped column is left out but still holds column number 3, so `title` has 4.
+        assert_eq!(
+            columns_of(&first, orders.relation_id),
+            vec![
+                ("id", 1, "integer", false, None),
+                ("note", 2, "text", true, Some("free text")),
+                ("title", 4, "character varying(200)", true, None),
+            ]
         );
         let view = relation(&first, "open_orders").clone();
-        assert_eq!(view.kind, PostgresRelationKind::View);
-        let note = column(&first, orders.relation_id, "note").clone();
         assert_eq!(
-            note,
-            PostgresColumn {
-                relation_id: orders.relation_id,
-                name: "note".to_string(),
-                attnum: 2,
-                data_type: "text".to_string(),
-                nullable: true,
-                comment: Some("free text".to_string()),
-                ..note.clone()
+            view,
+            PostgresRelation {
+                relation_id: view.relation_id,
+                database_schema_id: first.schemas[0].database_schema_id,
+                name: "open_orders".to_string(),
+                oid: open_orders_oid.0,
+                kind: PostgresRelationKind::View,
+                comment: None,
+                missing_since: None,
             }
         );
-        assert!(!column(&first, orders.relation_id, "id").nullable);
+        assert_eq!(
+            columns_of(&first, view.relation_id),
+            vec![("id", 1, "integer", true, None)]
+        );
+        let note = column(&first, orders.relation_id, "note").clone();
+        let view_column = column(&first, view.relation_id, "id").clone();
 
         // A second sync of an unchanged database only stores the new WAL position.
         let changes = store(&pool, &state, connection.connection_id, t0)
             .await
             .unwrap();
+        let first_database = first.database.unwrap();
+        let first_wal = first_database.wal.unwrap();
+        let wal = changes.upsert_database.unwrap().wal.unwrap();
         assert_eq!(
             changes,
             PostgresDiscoveryChanges {
-                upsert_database: changes.upsert_database,
+                upsert_database: Some(PostgresDatabase {
+                    wal: Some(Wal {
+                        position: wal.position,
+                        ..first_wal
+                    }),
+                    ..first_database
+                }),
                 ..Default::default()
             }
         );
-        assert!(
-            changes.upsert_database.unwrap().wal_position > first.database.unwrap().wal_position
-        );
+        assert!(wal.position > first_wal.position);
 
         // The reader leaves no prepared statement behind, which PgBouncer in transaction mode
         // would hand to the next sync.
@@ -674,27 +986,12 @@ mod tests {
             .unwrap();
         assert_eq!(prepared, 0);
 
-        // A read made with settings that differ from the connection's stores nothing.
-        let database = read_gov(&pool).await;
-        let err = store_postgres_discovery::<PostgresBackend>(
-            connection.connection_id,
-            &profile("localhost", 5432, "old-sales"),
-            &database,
-            t0,
-            state.clone(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, SyncPostgresConnectionError::SettingsChanged(id) if id == connection.connection_id)
-        );
-
         // Renames keep ids; a dropped view is marked missing.
         sqlx::raw_sql(
             r"
-            DROP VIEW gov.open_orders;
-            ALTER TABLE gov.orders RENAME TO purchases;
-            ALTER TABLE gov.purchases RENAME COLUMN note TO memo;
+            DROP VIEW shop.open_orders;
+            ALTER TABLE shop.orders RENAME TO purchases;
+            ALTER TABLE shop.purchases RENAME COLUMN note TO memo;
             ",
         )
         .execute(&pool)
@@ -712,8 +1009,9 @@ mod tests {
         );
         assert_eq!(relation(&second, "open_orders").missing_since, Some(t1));
 
-        // The view comes back under its name within the grace period: same object.
-        sqlx::raw_sql("CREATE VIEW gov.open_orders AS SELECT id FROM gov.purchases")
+        // The view comes back under its name within the grace period: same object, and its
+        // column keeps its id.
+        sqlx::raw_sql("CREATE VIEW shop.open_orders AS SELECT id FROM shop.purchases")
             .execute(&pool)
             .await
             .unwrap();
@@ -727,9 +1025,13 @@ mod tests {
         let back = relation(&third, "open_orders");
         assert_eq!(back.relation_id, view.relation_id);
         assert_eq!(back.missing_since, None);
+        assert_eq!(
+            column(&third, view.relation_id, "id").column_id,
+            view_column.column_id
+        );
 
-        // Missing for longer than the grace period: removed with its columns.
-        sqlx::raw_sql("DROP VIEW gov.open_orders")
+        // Missing for the profile's grace period of two days: removed with its columns.
+        sqlx::raw_sql("DROP VIEW shop.open_orders")
             .execute(&pool)
             .await
             .unwrap();
@@ -739,55 +1041,76 @@ mod tests {
             &pool,
             &state,
             connection.connection_id,
-            t2 + Duration::days(7),
+            t2 + Duration::days(2),
         )
         .await;
-        let names: Vec<&str> = last.relations.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["purchases"]);
-        assert_eq!(last.columns.len(), 2);
-        column(&last, orders.relation_id, "id");
-        column(&last, orders.relation_id, "memo");
+        assert_eq!(relation_names(&last), vec!["purchases"]);
+        let mut columns: Vec<_> = last
+            .columns
+            .iter()
+            .map(|c| (c.relation_id, c.name.as_str()))
+            .collect();
+        columns.sort_unstable();
+        assert_eq!(
+            columns,
+            vec![
+                (orders.relation_id, "id"),
+                (orders.relation_id, "memo"),
+                (orders.relation_id, "title"),
+            ]
+        );
     }
 
-    /// Reads the test database over TCP with the login from the secret store.
+    /// Reads the test database over TCP with the login from the secret store. The login's role has
+    /// only LOGIN, and gets CONNECT on the database from PUBLIC.
     #[lakekeeper_storage_postgres::db_test]
     async fn a_sync_reads_the_database_with_the_stored_login(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let secrets = SecretsState::from_pools(pool.clone(), pool.clone());
         let project_id = create_project(&state).await;
-        sqlx::raw_sql("CREATE SCHEMA gov; CREATE TABLE gov.orders (id int)")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(
+            r"
+            CREATE SCHEMA shop;
+            CREATE TABLE shop.orders (id int);
+            CREATE MATERIALIZED VIEW shop.order_count AS SELECT count(*) FROM shop.orders;
+            CREATE TABLE shop.events (day date) PARTITION BY RANGE (day);
+            CREATE TABLE shop.events_2026 PARTITION OF shop.events
+                FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+            CREATE SCHEMA tools;
+            ALTER EXTENSION pg_trgm ADD SCHEMA tools;
+            CREATE TABLE tools.later (x int);
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Roles belong to the whole server, which other tests share.
+        let role = format!("discovery_{}", Uuid::now_v7().simple());
+        let password = "discovery-password";
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"CREATE ROLE "{role}" LOGIN PASSWORD '{password}'"#
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
         let options = pool.connect_options();
-        let url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
         let secret_id = secrets
             .create_secret_impl(ConnectionLogin::Password {
-                username: options.get_username().to_string(),
-                password: url.password().unwrap_or_default().to_string(),
+                username: role.clone(),
+                password: password.to_string(),
             })
             .await
             .unwrap();
-        let profile = profile(
-            options.get_host(),
-            options.get_port(),
-            options.get_database().unwrap(),
-        );
         let connection = create(
             &state,
             CreateConnectionRequest {
-                profile: profile.clone(),
-                secret_id: Some(secret_id),
+                profile: profile(
+                    options.get_host(),
+                    options.get_port(),
+                    options.get_database().unwrap(),
+                ),
+                secret_id,
                 ..request(&project_id, "self")
-            },
-        )
-        .await
-        .unwrap();
-        let without_login = create(
-            &state,
-            CreateConnectionRequest {
-                profile,
-                ..request(&project_id, "no-login")
             },
         )
         .await
@@ -801,100 +1124,125 @@ mod tests {
         .await
         .unwrap();
         let objects = load(&state, connection.connection_id).await;
-        let gov = objects.schemas.iter().find(|s| s.name == "gov").unwrap();
-        let orders = relation(&objects, "orders");
-        assert_eq!(orders.database_schema_id, gov.database_schema_id);
-        assert_eq!(orders.kind, PostgresRelationKind::Table);
-        let (system_identifier, database_oid): (i64, Oid) = sqlx::query_as(
+        let mut schema_names: Vec<&str> = objects.schemas.iter().map(|s| s.name.as_str()).collect();
+        schema_names.sort_unstable();
+        // `tools` belongs to an extension and is left out, with the table created in it later.
+        assert_eq!(schema_names, vec!["public", "shop"]);
+        let shop = objects.schemas.iter().find(|s| s.name == "shop").unwrap();
+        // The partition is part of its parent and is left out.
+        let mut shop_relations: Vec<_> = objects
+            .relations
+            .iter()
+            .filter(|r| r.database_schema_id == shop.database_schema_id)
+            .map(|r| (r.name.as_str(), r.kind))
+            .collect();
+        shop_relations.sort_by_key(|(name, _)| *name);
+        assert_eq!(
+            shop_relations,
+            vec![
+                ("events", PostgresRelationKind::PartitionedTable),
+                ("order_count", PostgresRelationKind::MaterializedView),
+                ("orders", PostgresRelationKind::Table),
+            ]
+        );
+        let (system_identifier, database_oid, wal_timeline): (i64, Oid, i64) = sqlx::query_as(
             "SELECT (SELECT system_identifier FROM pg_control_system()),
-                (SELECT oid FROM pg_database WHERE datname = current_database())",
+                (SELECT oid FROM pg_database WHERE datname = current_database()),
+                (SELECT timeline_id FROM pg_control_checkpoint())::int8",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
         let database = objects.database.unwrap();
         assert_eq!(
-            database.identity,
-            PostgresDatabaseIdentity {
-                system_identifier,
-                database_oid: database_oid.0,
+            database,
+            PostgresDatabase {
+                identity: PostgresDatabaseIdentity {
+                    system_identifier,
+                    database_oid: database_oid.0,
+                },
+                wal: Some(Wal {
+                    position: database.wal.unwrap().position,
+                    timeline: wal_timeline,
+                }),
             }
         );
-        assert!(database.wal_position.is_some());
 
-        let err = sync_postgres_connection::<PostgresBackend, _>(
-            without_login.connection_id,
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"DROP ROLE "{role}""#)))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_sync_stores_nothing_if_another_sync_stored_first(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let project_id = create_project(&state).await;
+        let connection_id = create(&state, request(&project_id, "self"))
+            .await
+            .unwrap()
+            .connection_id;
+        sqlx::raw_sql("CREATE SCHEMA shop; CREATE TABLE shop.orders (id int)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let t0 = Utc::now().trunc_subsecs(6);
+        // The reads drop their WAL, which moves with every write, so that a sync that finds only a
+        // new column stores nothing else.
+        let without_wal = |database: Database| Database {
+            wal: None,
+            ..database
+        };
+        store_postgres_discovery::<PostgresBackend>(
+            &read_connection(&state, connection_id).await,
+            &without_wal(read_shop(&pool).await),
+            t0,
             state.clone(),
-            &secrets,
+        )
+        .await
+        .unwrap();
+
+        // Syncs A and B read the connection. A reads the database; then B reads it with a new
+        // column and stores first.
+        let connection_before_read = read_connection(&state, connection_id).await;
+        let read_by_a = without_wal(read_shop(&pool).await);
+        sqlx::raw_sql("ALTER TABLE shop.orders ADD COLUMN note text")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let read_by_b = without_wal(read_shop(&pool).await);
+        let changes_by_b = store_postgres_discovery::<PostgresBackend>(
+            &connection_before_read,
+            &read_by_b,
+            t0,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        let stored_by_b = load(&state, connection_id).await;
+        let orders = relation(&stored_by_b, "orders").relation_id;
+        let note = column(&stored_by_b, orders, "note").clone();
+        assert_eq!(
+            changes_by_b,
+            PostgresDiscoveryChanges {
+                upsert_columns: vec![note.clone()],
+                ..Default::default()
+            }
+        );
+
+        let err = store_postgres_discovery::<PostgresBackend>(
+            &connection_before_read,
+            &read_by_a,
+            t0,
+            state.clone(),
         )
         .await
         .unwrap_err();
         assert!(
-            matches!(err, SyncPostgresConnectionError::NoLogin(id) if id == without_login.connection_id)
+            matches!(err, SyncPostgresConnectionError::ConnectionChanged(id) if id == connection_id)
         );
-    }
-
-    #[lakekeeper_storage_postgres::db_test]
-    async fn a_new_identity_gets_one_sync_by_name_only(pool: sqlx::PgPool) {
-        let state = CatalogState::from_pools(pool.clone(), pool.clone());
-        let project_id = create_project(&state).await;
-        let connection = create(&state, request(&project_id, "self")).await.unwrap();
-        sqlx::raw_sql("CREATE SCHEMA gov; CREATE TABLE gov.orders (id int)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let t0 = Utc::now().trunc_subsecs(6);
-        let first = sync(&pool, &state, connection.connection_id, t0).await;
-        let identity = first.database.unwrap().identity;
-
-        // As if the connection had read another cluster before.
-        sqlx::raw_sql(
-            "UPDATE connection_postgres_database SET system_identifier = system_identifier + 1",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::raw_sql("ALTER TABLE gov.orders RENAME TO invoices")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let after = sync(&pool, &state, connection.connection_id, t0).await;
-
-        assert_eq!(after.database.unwrap().identity, identity);
-        assert_eq!(relation(&after, "orders").missing_since, Some(t0));
-        assert_ne!(
-            relation(&after, "invoices").relation_id,
-            relation(&first, "orders").relation_id
-        );
-    }
-
-    #[lakekeeper_storage_postgres::db_test]
-    async fn only_one_connection_reads_a_database(pool: sqlx::PgPool) {
-        let state = CatalogState::from_pools(pool.clone(), pool.clone());
-        let project_id = create_project(&state).await;
-        let connection = create(&state, request(&project_id, "self")).await.unwrap();
-        let copy = create(&state, request(&project_id, "copy")).await.unwrap();
-        sqlx::raw_sql("CREATE SCHEMA gov; CREATE TABLE gov.orders (id int)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let t0 = Utc::now().trunc_subsecs(6);
-        let identity = sync(&pool, &state, connection.connection_id, t0)
-            .await
-            .database
-            .unwrap()
-            .identity;
-
-        let err = store(&pool, &state, copy.connection_id, t0)
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            err,
-            SyncPostgresConnectionError::Store(
-                StorePostgresDiscoveryError::PostgresDatabaseOfAnotherConnection(e)
-            ) if e.identity == identity
-        ));
-        assert_eq!(load(&state, copy.connection_id).await.database, None);
+        let after = load(&state, connection_id).await;
+        assert_eq!(column(&after, orders, "note").column_id, note.column_id);
+        assert_eq!(after, stored_by_b);
     }
 }
