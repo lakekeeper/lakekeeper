@@ -99,6 +99,12 @@ class Settings(BaseSettings):
         return self.spark_iceberg_at_least(1, 10)
 
     @property
+    def spark_supports_geo(self) -> bool:
+        # Iceberg 1.12.0 reads and writes geometry and geography on Spark 4.1,
+        # the Spark image `common.sh` selects for Iceberg 1.12 and later
+        return self.spark_iceberg_at_least(1, 12)
+
+    @property
     def spark_supports_rest_catalog_purge(self) -> bool:
         # The Spark catalog option `rest-catalog-purge` ships with Iceberg 1.12.0
         return self.spark_iceberg_at_least(1, 12)
