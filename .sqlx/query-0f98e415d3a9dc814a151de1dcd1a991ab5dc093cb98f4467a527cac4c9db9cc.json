@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n                UPDATE tag SET value = $7\n                WHERE warehouse_id = $1\n                  AND namespace_id IS NOT DISTINCT FROM $2\n                  AND tabular_id IS NOT DISTINCT FROM $3\n                  AND field_id IS NOT DISTINCT FROM $4\n                  AND tag_definition_id = $5\n                  AND source = $6\n                  AND value IS NOT DISTINCT FROM $8\n                RETURNING tag_id, value, created_at, updated_at\n                ",
+  "query": "\n                    UPDATE tag SET value = $7\n                    WHERE warehouse_id = $1\n                      AND namespace_id IS NOT DISTINCT FROM $2\n                      AND tabular_id IS NOT DISTINCT FROM $3\n                      AND field_id IS NOT DISTINCT FROM $4\n                      AND tag_definition_id = $5\n                      AND source = $6\n                      AND value IS NOT DISTINCT FROM $8\n                    RETURNING tag_id, value, created_at, updated_at\n                    ",
   "describe": {
     "columns": [
       {
@@ -76,5 +76,5 @@
       true
     ]
   },
-  "hash": "2a1bcae7a5c57527f93515f3bdff59723fe1b7702d3fe60a99b47422d6c97de5"
+  "hash": "0f98e415d3a9dc814a151de1dcd1a991ab5dc093cb98f4467a527cac4c9db9cc"
 }
