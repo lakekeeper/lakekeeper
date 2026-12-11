@@ -4356,6 +4356,7 @@ mod openapi_tests {
                 "SubtreeGrantPrincipal",
                 "SubtreeGrantPrivileges",
                 "TabularIdentOrUuid",
+                "TagValueChange",
             ])
         );
         assert_eq!(warnings, Vec::<String>::new());
