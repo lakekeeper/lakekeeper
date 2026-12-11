@@ -2354,6 +2354,7 @@ pub mod spec_integrity {
                     "SubtreeGrantPrincipal",
                     "SubtreeGrantPrivileges",
                     "TabularIdentOrUuid",
+                    "TagValueChange",
                 ])
             );
             assert_eq!(warnings, Vec::<String>::new());
