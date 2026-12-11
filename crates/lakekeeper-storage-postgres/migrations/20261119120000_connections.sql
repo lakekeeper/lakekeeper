@@ -54,7 +54,7 @@ CREATE TABLE connection_column (
 
 -- ---- Postgres ----
 
--- The database that discovery read last, as Postgres identifies it, and its WAL. A sync compares them with its own read to decide whether it may follow oids to find renames.
+-- The database that the last sync read, or that the login reached at creation, as Postgres identifies it, and its WAL. A sync compares them with its own read to decide whether it may follow oids to find renames. A new login must reach this database.
 CREATE TABLE connection_postgres_database (
     connection_id     uuid PRIMARY KEY REFERENCES connection ON DELETE CASCADE,
     system_identifier bigint NOT NULL,

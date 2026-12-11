@@ -639,9 +639,7 @@ pub enum SyncPostgresConnectionError {
     Login(ConnectionId, #[source] Box<ErrorModel>),
     #[error("Could not read the database of connection '{0}'")]
     Read(ConnectionId, #[source] reader::ReadDatabaseError),
-    #[error(
-        "Another sync of connection '{0}' stored a change while this sync was running, so this sync stored nothing"
-    )]
+    #[error("Connection '{0}' changed while this sync was running, so this sync stored nothing")]
     ConnectionChanged(ConnectionId),
 }
 
@@ -669,46 +667,53 @@ impl PostgresEndpoint {
 
 /// Lakekeeper could not connect to the database with the address and login of a request.
 #[derive(thiserror::Error, Debug)]
-#[error("Lakekeeper could not connect to the database with the given address and login")]
-pub struct PostgresLoginCheckFailed(#[source] pub reader::ReadDatabaseError);
+pub enum PostgresLoginCheckFailed {
+    /// The messages of these errors are Lakekeeper's own and tell the caller what to check.
+    #[error(transparent)]
+    Database(reader::ReadDatabaseError),
+    #[error(
+        "The check of the login did not finish within two thirds of LAKEKEEPER__MAX_REQUEST_TIME, counted from the arrival of the request"
+    )]
+    Deadline,
+}
 
 impl From<PostgresLoginCheckFailed> for ErrorModel {
     fn from(err: PostgresLoginCheckFailed) -> Self {
-        let code = match err.0 {
-            reader::ReadDatabaseError::LeakingEnvironment { .. } => {
-                StatusCode::INTERNAL_SERVER_ERROR
+        let code = match &err {
+            PostgresLoginCheckFailed::Database(reader::ReadDatabaseError::LeakingEnvironment {
+                ..
+            }) => StatusCode::INTERNAL_SERVER_ERROR,
+            PostgresLoginCheckFailed::Database(_) | PostgresLoginCheckFailed::Deadline => {
+                StatusCode::BAD_REQUEST
             }
-            reader::ReadDatabaseError::LoginRefused(_)
-            | reader::ReadDatabaseError::Unreachable(_)
-            | reader::ReadDatabaseError::Tls(_)
-            | reader::ReadDatabaseError::Connect(_)
-            | reader::ReadDatabaseError::ConnectTimeout
-            | reader::ReadDatabaseError::ReadTimeout
-            | reader::ReadDatabaseError::TooManyObjects { .. }
-            | reader::ReadDatabaseError::Read(_) => StatusCode::BAD_REQUEST,
         };
         ErrorModel::builder()
             .r#type("PostgresLoginCheckFailed")
             .code(code.as_u16())
             .message(err.to_string())
-            .stack(vec![err.0.to_string()])
             .source(Some(Box::new(err)))
             .build()
     }
 }
 
-/// Connects to the database at `endpoint` with `login` and returns the database's identity.
+/// Connects to the database at `endpoint` with `login` and returns the database's identity. Gives
+/// up at `deadline`.
 ///
 /// # Errors
-/// Fails if the database cannot be reached or refuses the login.
+/// Fails if the database cannot be reached, refuses the login, or does not answer in time.
 pub async fn identify_postgres_database(
     endpoint: &PostgresEndpoint,
     login: ConnectionLogin,
+    deadline: tokio::time::Instant,
 ) -> Result<PostgresDatabaseIdentity, PostgresLoginCheckFailed> {
-    reader::identify_database(&endpoint.connect_options(login))
-        .await
-        .map(Into::into)
-        .map_err(PostgresLoginCheckFailed)
+    tokio::time::timeout_at(
+        deadline,
+        reader::identify_database(&endpoint.connect_options(login)),
+    )
+    .await
+    .map_err(|_| PostgresLoginCheckFailed::Deadline)?
+    .map(Into::into)
+    .map_err(PostgresLoginCheckFailed::Database)
 }
 
 /// Reads the database of a Postgres connection and stores what changed.
@@ -718,8 +723,7 @@ pub async fn identify_postgres_database(
 ///
 /// # Errors
 /// Fails, and stores nothing, if the connection is gone, its login or database cannot be read, or
-/// another sync raised the connection's version after this sync began. In the last case a retry can
-/// succeed.
+/// the connection changed after this sync began. In the last case a retry can succeed.
 #[tracing::instrument(skip_all, fields(connection_id = %connection_id))]
 pub async fn sync_postgres_connection<C: CatalogStore, S: SecretStore>(
     connection_id: ConnectionId,
@@ -750,9 +754,9 @@ pub async fn sync_postgres_connection<C: CatalogStore, S: SecretStore>(
 /// Stores the changes from one read of the database in one transaction.
 ///
 /// # Errors
-/// Fails if the connection is gone, or if another sync raised its version after
-/// `connection_before_read` was read. That sync may have read the database later, and storing this
-/// read would undo its changes.
+/// Fails if the connection is gone, or if it changed after `connection_before_read` was read:
+/// another sync may have read the database later, and storing this read would undo its changes, or
+/// the endpoint or settings that this read used were replaced.
 pub async fn store_postgres_discovery<C: CatalogStore>(
     connection_before_read: &Connection,
     database: &reader::Database,

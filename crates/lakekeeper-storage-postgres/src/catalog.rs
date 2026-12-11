@@ -1707,7 +1707,8 @@ impl CatalogStore for super::PostgresBackend {
         connection_id: ConnectionId,
         update: connections::ConnectionUpdate,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> std::result::Result<connections::Connection, connections::UpdateConnectionError> {
+    ) -> std::result::Result<connections::UpdatedConnection, connections::UpdateConnectionError>
+    {
         super::connections::update_connection(connection_id, update, transaction).await
     }
 
