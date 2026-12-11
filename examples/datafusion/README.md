@@ -15,6 +15,13 @@ The default Lakekeeper URL, `http://lakekeeper:8181`, is for that private networ
 To point the client at another catalog, set `LAKEKEEPER_URL` in its environment, or
 pass `-e LAKEKEEPER_URL=https://catalog.example.com` to `docker compose run`.
 
+Use HTTPS for catalog endpoints outside the private Compose network. An alternate
+catalog must allow unauthenticated management and Iceberg REST requests and reach
+the S3 and STS endpoint in [the demo warehouse settings](../minimal/create-default-warehouse.json).
+The default storage endpoint is http://silo:9000 on the Compose network. If the
+demo warehouse already exists, its storage type, endpoint, bucket and key prefix
+must match the demo settings.
+
 The client creates the `datafusion_demo.trips` table, adds three rows and filters them with SQL. Re-running the command uses the same demo table. The result contains two rows.
 
 ```text
