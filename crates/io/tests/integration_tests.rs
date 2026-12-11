@@ -3,11 +3,12 @@ use std::{
     collections::HashMap,
     future::Future,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
+use anyhow::Context as _;
 use bytes::Bytes;
 use futures::StreamExt;
 #[cfg(feature = "storage-gcs")]
@@ -2344,93 +2345,134 @@ async fn test_read_during_overwrite_impl(
     const EMPTY: usize = 2;
     let path = config.test_path("read-during-overwrite.bin");
     let versions = [Bytes::from(vec![0x11; SIZE]), Bytes::from(vec![0x22; SIZE])];
-    storage.write(&path, versions[0].clone()).await?;
-    let read = storage.read(&path).await?;
-    assert!(read.bytes == versions[0], "the first version is read");
+    // Every ETag a write created, with the version it holds.
+    let written = Arc::new(Mutex::new(HashMap::new()));
+    let outcome = storage.write(&path, versions[0].clone()).await?;
 
-    let returns_empty_file_during_write = is_adls(storage);
+    // The checks run in one block, so the object is deleted whatever their outcome.
+    let checked = async {
+        written
+            .lock()
+            .unwrap()
+            .insert(outcome.e_tag.context("the write returns its ETag")?, 0);
+        let read = storage.read(&path).await?;
+        anyhow::ensure!(read.bytes == versions[0], "the first version is read");
 
-    // The writer alternates the two versions. After each write it waits for one
-    // more read, so reads keep running during the writes even on a backend whose
-    // writes are instant.
-    let completed_reads = Arc::new(AtomicUsize::new(0));
-    let writer = {
-        let storage = storage.clone();
-        let path = path.clone();
-        let versions = versions.clone();
-        let completed_reads = completed_reads.clone();
-        tokio::spawn(async move {
-            for i in 1..=OVERWRITES {
-                let reads_before = completed_reads.load(Ordering::SeqCst);
-                storage.write(&path, versions[i % 2].clone()).await?;
-                while completed_reads.load(Ordering::SeqCst) == reads_before {
-                    sleep(Duration::from_millis(1)).await;
+        let returns_empty_file_during_write = is_adls(storage);
+
+        // The writer alternates the two versions. After each write it waits for
+        // one more read, so reads keep running during the writes even on a
+        // backend whose writes are instant.
+        let completed_reads = Arc::new(AtomicUsize::new(0));
+        let writer = {
+            let storage = storage.clone();
+            let path = path.clone();
+            let versions = versions.clone();
+            let written = written.clone();
+            let completed_reads = completed_reads.clone();
+            tokio::spawn(async move {
+                for i in 1..=OVERWRITES {
+                    let reads_before = completed_reads.load(Ordering::SeqCst);
+                    let outcome = storage.write(&path, versions[i % 2].clone()).await?;
+                    written
+                        .lock()
+                        .unwrap()
+                        .insert(outcome.e_tag.context("the write returns its ETag")?, i % 2);
+                    while completed_reads.load(Ordering::SeqCst) == reads_before {
+                        sleep(Duration::from_millis(1)).await;
+                    }
                 }
-            }
-            anyhow::Ok(())
-        })
-    };
+                anyhow::Ok(())
+            })
+        };
 
-    let expected_error = overwritten_during_read_kind(storage);
-    let mut content_by_e_tag = HashMap::new();
-    let mut reads = 0;
-    let mut raced_reads = 0;
-    while !writer.is_finished() {
-        // Only the overwrite error or the empty file show that a read raced a
-        // write. A clean read of either version can follow a finished write.
-        match storage.read(&path).await {
-            Ok(read) => {
-                let content = if read.bytes == versions[0] {
-                    0
-                } else if read.bytes == versions[1] {
-                    1
-                } else if returns_empty_file_during_write && read.bytes.is_empty() {
-                    raced_reads += 1;
-                    EMPTY
-                } else {
-                    return Err(anyhow::anyhow!(
-                        "read returned {} bytes that are not one written version",
-                        read.bytes.len()
-                    ));
-                };
-                assert_eq!(read.info.size(), Some(read.bytes.len() as u64));
-                if let Some(e_tag) = read.info.e_tag()
-                    && let Some(previous) = content_by_e_tag.insert(e_tag.to_string(), content)
-                {
-                    assert_eq!(
-                        previous, content,
-                        "ETag {e_tag} was returned with two different contents"
-                    );
+        let expected_error = overwritten_during_read_kind(storage);
+        let read_outcome = async {
+            let mut read_e_tags = Vec::new();
+            let mut reads = 0;
+            let mut raced_reads = 0;
+            while !writer.is_finished() {
+                // Only the overwrite error or the empty file show that a read
+                // raced a write. A clean read of either version can follow a
+                // finished write.
+                match storage.read(&path).await {
+                    Ok(read) => {
+                        anyhow::ensure!(
+                            read.info.size() == Some(read.bytes.len() as u64),
+                            "read reported size {:?} for {} bytes",
+                            read.info.size(),
+                            read.bytes.len()
+                        );
+                        let content = if read.bytes == versions[0] {
+                            0
+                        } else if read.bytes == versions[1] {
+                            1
+                        } else if returns_empty_file_during_write && read.bytes.is_empty() {
+                            // No write returns the ETag of the empty file.
+                            raced_reads += 1;
+                            EMPTY
+                        } else {
+                            anyhow::bail!(
+                                "read returned {} bytes that are not one written version",
+                                read.bytes.len()
+                            );
+                        };
+                        if content != EMPTY
+                            && let Some(e_tag) = read.info.e_tag()
+                        {
+                            read_e_tags.push((e_tag.to_string(), content));
+                        }
+                    }
+                    Err(ReadError::IOError(e)) if Some(e.kind()) == expected_error => {
+                        raced_reads += 1;
+                    }
+                    Err(e) => anyhow::bail!("read failed during overwrites: {e:?}"),
                 }
+                reads += 1;
+                completed_reads.store(reads, Ordering::SeqCst);
             }
-            Err(ReadError::IOError(e)) if Some(e.kind()) == expected_error => raced_reads += 1,
-            Err(e) => return Err(anyhow::anyhow!("read failed during overwrites: {e:?}")),
+            anyhow::Ok((reads, raced_reads, read_e_tags))
         }
-        reads += 1;
-        completed_reads.store(reads, Ordering::SeqCst);
-    }
-    if let Err(e) = writer.await? {
-        // Leave no test object behind when an overwrite fails.
-        let _ = storage.delete(&path).await;
-        return Err(e);
-    }
-    // S3 PUTs are atomic and in-memory writes are instant, so a run can end
-    // without a race. The count is logged and not asserted.
-    println!("{reads} reads during {OVERWRITES} overwrites, {raced_reads} of them raced a write");
+        .await;
+        // Stop the writer if the reads failed, and wait until it has stopped.
+        writer.abort();
+        let write_outcome = writer.await;
+        let (reads, raced_reads, read_e_tags) = read_outcome?;
+        write_outcome??;
 
-    let read = storage.read(&path).await?;
-    assert!(
-        read.bytes == versions[0],
-        "the last written version is read"
-    );
-    let meta = storage.metadata(&path).await?;
-    assert_eq!(
-        read.info.e_tag(),
-        meta.e_tag(),
-        "the final read reports the ETag of the object"
-    );
+        // A read can see a new version before the writer has recorded its ETag,
+        // so the ETags are checked once the writer has finished.
+        let written = written.lock().unwrap().clone();
+        for (e_tag, content) in &read_e_tags {
+            anyhow::ensure!(
+                written.get(e_tag) == Some(content),
+                "ETag {e_tag} was returned with version {content}"
+            );
+        }
+        // S3 PUTs are atomic and in-memory writes are instant, so a run can end
+        // without a race. The count is logged and not asserted.
+        println!(
+            "{reads} reads during {OVERWRITES} overwrites, {raced_reads} of them raced a write"
+        );
 
-    storage.delete(&path).await?;
+        let read = storage.read(&path).await?;
+        anyhow::ensure!(
+            read.bytes == versions[0],
+            "the last written version is read"
+        );
+        let meta = storage.metadata(&path).await?;
+        anyhow::ensure!(
+            read.info.e_tag() == meta.e_tag(),
+            "the final read reports the ETag of the object"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+
+    // Delete the object in every case, and return the first error.
+    let deleted = storage.delete(&path).await;
+    checked?;
+    deleted?;
     Ok(())
 }
 

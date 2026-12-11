@@ -1075,14 +1075,17 @@ struct FirstWindow {
 /// Request `[0, window)` of an object in one GET and return once its headers
 /// arrive.
 ///
-/// A response without `Content-Range` is the whole object: the server ignored
-/// the range, and its `Content-Length` is the object size.
+/// A response without `Content-Range` and with a body shorter than the window
+/// is the whole object, whatever its status: a server that ignored the range
+/// sent all of it, and its `Content-Length` is the object size. A body as long
+/// as the window may be the first part of a larger object.
 ///
 /// Returns `None` when the response does not give the object size: the range
 /// is unsatisfiable (`416`, an empty object), `Content-Range` has an unknown
-/// (`*`) total or does not cover exactly the bytes requested, or a whole object
-/// comes without a `Content-Length`. The caller sizes the object with a `HEAD`
-/// then, so a server that answers in an unexpected way cannot truncate the read.
+/// (`*`) total or does not cover exactly the bytes requested, or a response
+/// without `Content-Range` has no `Content-Length` or fills the window. The
+/// caller sizes the object with a `HEAD` then, so a server that answers in an
+/// unexpected way cannot truncate the read.
 async fn fetch_first_window(
     client: &aws_sdk_s3::Client,
     location: &S3Location,
@@ -1115,6 +1118,7 @@ async fn fetch_first_window(
         None => response
             .content_length()
             .and_then(|len| u64::try_from(len).ok())
+            .filter(|&len| len < window_len)
             .map(|len| (len, len)),
     };
     let Some((Ok(size), total_size)) = sizes.map(|(size, total)| (usize::try_from(size), total))
@@ -2843,6 +2847,27 @@ mod tests {
         assert_eq!(read.info.size(), Some(5));
         assert_eq!(read.info.e_tag(), Some("\"v1\""));
         assert_eq!(*requests.lock().unwrap(), ["GET"]);
+    }
+
+    #[tokio::test]
+    async fn a_window_without_content_range_is_the_object_only_when_shorter() {
+        // Without `Content-Range` a body that fills the window may be the first
+        // part of a larger object, so only a shorter body gives the size.
+        let location = S3Location::try_from_str(PATH, true).unwrap();
+        for (body, size) in [("hell", None), ("hel", Some(3))] {
+            let (storage, _) =
+                storage_serving(vec![object_response("206 Partial Content", "", body)]).await;
+
+            let window = fetch_first_window(&storage.client, &location, 4)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                window.map(|w| (w.size, w.total_size)),
+                size.map(|s| (s, 3)),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]
