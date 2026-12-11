@@ -3997,6 +3997,7 @@ dependencies = [
  "futures",
  "http 1.5.0",
  "itertools 0.14.0",
+ "jsonwebtoken",
  "lakekeeper",
  "lakekeeper-integration-tests",
  "lakekeeper-storage-postgres",

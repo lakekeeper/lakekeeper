@@ -27,11 +27,11 @@ test-utils = []
 
 [dependencies]
 anyhow = { workspace = true }
-base64 = { workspace = true }
 chrono = { workspace = true }
 figment = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+jsonwebtoken = { workspace = true }
 lakekeeper = { path = "../lakekeeper", default-features = false }
 openfga-client = { version = "0.7", features = [
     "auth-middle",
@@ -53,6 +53,7 @@ uuid = { workspace = true }
 veil = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 fastrand = { workspace = true }
 figment = { workspace = true, features = ["test"] }
 itertools = { workspace = true }
