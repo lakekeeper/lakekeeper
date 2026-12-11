@@ -1,6 +1,9 @@
+use std::{ops::Deref, str::FromStr};
+
 use http::StatusCode;
 use iceberg::TableIdent;
 use iceberg_ext::catalog::rest::ErrorModel;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use self::named_entity::NamedEntity;
@@ -26,7 +29,7 @@ mod named_entity {
 
 macro_rules! define_id_type {
     ($name:ident, true) => {
-        #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq, Hash, PartialOrd, Ord, Copy)]
+        #[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord, Copy)]
         #[serde(transparent)]
         pub struct $name(uuid::Uuid);
 
@@ -58,48 +61,39 @@ macro_rules! define_id_type_impl {
                 Self(uuid::Uuid::now_v7())
             }
 
-            fn from_str_with_code(
-                s: &str,
-                code: http::StatusCode,
-            ) -> Result<Self, iceberg_ext::catalog::rest::ErrorModel> {
-                Ok($name(
-                    <uuid::Uuid as std::str::FromStr>::from_str(s).map_err(|e| {
-                        iceberg_ext::catalog::rest::ErrorModel::builder()
-                            .code(code.into())
-                            .message(format!(concat!(
-                                "Provided ",
-                                stringify!($name),
-                                " is not a valid UUID. Got: {{s}}"
-                            )))
-                            .r#type(concat!(stringify!($name), "IsNotUUID"))
-                            .source(Some(Box::new(e)))
-                            .build()
-                    })?,
-                ))
+            fn from_str_with_code(s: &str, code: StatusCode) -> Result<Self, ErrorModel> {
+                Ok($name(uuid::Uuid::from_str(s).map_err(|e| {
+                    ErrorModel::builder()
+                        .code(code.into())
+                        .message(format!(concat!(
+                            "Provided ",
+                            stringify!($name),
+                            " is not a valid UUID. Got: {{s}}"
+                        )))
+                        .r#type(concat!(stringify!($name), "IsNotUUID"))
+                        .source(Some(Box::new(e)))
+                        .build()
+                })?))
             }
 
             /// Parses the ID from a string
             ///
             /// # Errors
             /// Returns `ErrorModel` with `BAD_REQUEST` status code if the string is not a valid UUID
-            pub fn from_str_or_bad_request(
-                s: &str,
-            ) -> Result<Self, iceberg_ext::catalog::rest::ErrorModel> {
-                Self::from_str_with_code(s, http::StatusCode::BAD_REQUEST)
+            pub fn from_str_or_bad_request(s: &str) -> Result<Self, ErrorModel> {
+                Self::from_str_with_code(s, StatusCode::BAD_REQUEST)
             }
 
             /// Parses the ID from a string
             ///
             /// # Errors
             /// Returns `ErrorModel` with `INTERNAL_SERVER_ERROR` status code if the string is not a valid UUID
-            pub fn from_str_or_internal(
-                s: &str,
-            ) -> Result<Self, iceberg_ext::catalog::rest::ErrorModel> {
-                Self::from_str_with_code(s, http::StatusCode::INTERNAL_SERVER_ERROR)
+            pub fn from_str_or_internal(s: &str) -> Result<Self, ErrorModel> {
+                Self::from_str_with_code(s, StatusCode::INTERNAL_SERVER_ERROR)
             }
         }
 
-        impl std::ops::Deref for $name {
+        impl Deref for $name {
             type Target = uuid::Uuid;
 
             fn deref(&self) -> &Self::Target {
@@ -138,27 +132,22 @@ macro_rules! define_id_type_impl {
         }
 
         // Deserialize is separately implemented to provide better error messages
-        impl<'de> serde::Deserialize<'de> for $name {
+        impl<'de> Deserialize<'de> for $name {
             fn deserialize<D>(deserializer: D) -> std::result::Result<$name, D::Error>
             where
                 D: serde::Deserializer<'de>,
             {
-                let s = <String as serde::Deserialize>::deserialize(deserializer)?;
-                Ok($name::from(
-                    <uuid::Uuid as std::str::FromStr>::from_str(&s).map_err(|_| {
-                        serde::de::Error::custom(format!(
-                            "Provided {} is not a valid UUID. Got {s}.",
-                            stringify!($name),
-                        ))
-                    })?,
-                ))
+                let s = String::deserialize(deserializer)?;
+                Ok($name::from(uuid::Uuid::from_str(&s).map_err(|_| {
+                    serde::de::Error::custom(format!(
+                        "Provided {} is not a valid UUID. Got {s}.",
+                        stringify!($name),
+                    ))
+                })?))
             }
         }
     };
 }
-
-pub(crate) use define_id_type;
-pub(crate) use define_id_type_impl;
 
 // Generate all your ID types
 define_id_type!(ServerId, true);
@@ -170,6 +159,10 @@ define_id_type!(RoleId, true);
 define_id_type!(GenericTableId, true);
 define_id_type!(TagDefinitionId, true);
 define_id_type!(TagId, true);
+define_id_type!(ConnectionId, true);
+define_id_type!(ConnectionDatabaseSchemaId, true);
+define_id_type!(ConnectionRelationId, true);
+define_id_type!(ConnectionColumnId, true);
 // Derived from a task schedule's project, warehouse, queue and key, so it stays the same when the
 // schedule is deleted and created again.
 define_id_type!(TaskScheduleId, true);

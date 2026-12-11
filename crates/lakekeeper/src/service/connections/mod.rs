@@ -1,7 +1,7 @@
 //! Connections: a project's links to external databases.
 //!
 //! Lakekeeper discovers the schemas, relations and columns of a connected database and keeps an id
-//! for each. The crate `lakekeeper-connections-postgres` reads a governed Postgres database.
+//! for each. The crate `lakekeeper-connections-postgres` reads a connected Postgres database.
 
 mod postgres;
 
@@ -13,17 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ProjectId, SecretId,
     service::{
-        CatalogBackendError, ProjectIdNotFoundError, define_transparent_error,
-        identifier::entity_id::{define_id_type, define_id_type_impl},
-        impl_error_stack_methods, impl_from_with_detail,
-        secrets::SecretInStorage,
+        CatalogBackendError, ConnectionId, ProjectIdNotFoundError, define_transparent_error,
+        impl_error_stack_methods, impl_from_with_detail, secrets::SecretInStorage,
     },
 };
-
-define_id_type!(ConnectionId, true);
-define_id_type!(ConnectionDatabaseSchemaId, true);
-define_id_type!(ConnectionRelationId, true);
-define_id_type!(ConnectionColumnId, true);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
@@ -31,7 +24,10 @@ pub struct Connection {
     pub project_id: ProjectId,
     pub name: String,
     pub profile: ConnectionProfile,
-    pub secret_id: Option<SecretId>,
+    pub secret_id: SecretId,
+    /// Raised by every sync that stores a change. A sync stores nothing if another sync raised it
+    /// after this sync began.
+    pub version: i64,
 }
 
 /// The engine of a connection and its settings.
@@ -59,8 +55,7 @@ pub struct CreateConnectionRequest {
     pub project_id: ProjectId,
     pub name: String,
     pub profile: ConnectionProfile,
-    #[builder(default)]
-    pub secret_id: Option<SecretId>,
+    pub secret_id: SecretId,
 }
 
 #[derive(thiserror::Error, Debug, PartialEq)]

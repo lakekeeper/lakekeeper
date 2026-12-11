@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT connection_id, project_id, name,\n            profile AS \"profile: Json<connections::ConnectionProfile>\", secret_id\n        FROM connection\n        WHERE connection_id = $1\n        FOR NO KEY UPDATE\n        ",
+  "query": "\n        INSERT INTO connection (project_id, name, profile, secret_id)\n        VALUES ($1, $2, $3, $4)\n        RETURNING connection_id, project_id, name,\n            profile AS \"profile: Json<connections::ConnectionProfile>\", secret_id, version\n        ",
   "describe": {
     "columns": [
       {
@@ -57,10 +57,24 @@
             "name": "secret_id"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "connection",
+            "name": "version"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
         "Uuid"
       ]
     },
@@ -69,8 +83,9 @@
       false,
       false,
       false,
-      true
+      false,
+      false
     ]
   },
-  "hash": "8a1db250c6bc2501f8b0ddf248c3778475cf403e7a4b880227f419f0f56bcf7c"
+  "hash": "20f05aab490a0d256f40ae9b62e64b659053a6ec25f7ae8a2f5602bb5c9cc027"
 }
