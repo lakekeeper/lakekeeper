@@ -57,8 +57,8 @@ use lakekeeper::{
         SyncRoleMembersError, SyncRoleMembersResult, SyncUserRoleAssignmentsError,
         SyncUserRoleAssignmentsResult, TableCommit, TableCreation, TableId, TableIdent, TableInfo,
         TabularId, TabularIdentBorrowed, TabularListFlags, Tag, TagAttachmentFilter, TagDefinition,
-        TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, TagsToRead, TaskDetails,
-        TaskList, Transaction, UniqueMembers, UniqueRoles, UpdateRoleError,
+        TagDefinitionId, TagId, TagReadRecency, TagSource, TagTarget, TagWithName, TagsToRead,
+        TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles, UpdateRoleError,
         UpdateTagDefinitionError, UpdateTagDefinitionRequest, UpdateWarehouseStorageProfileError,
         UpdatedNamespaceProperties, UpdatedWarehouseStorage, UserMembershipEntry, UserUpsertMode,
         ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
@@ -690,9 +690,14 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_tags_on_targets_impl(
         reads: &[TagsToRead],
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        list_tags_on_targets(reads, &catalog_state.read_pool()).await
+        let pool = match recency {
+            TagReadRecency::MayLag => catalog_state.read_pool(),
+            TagReadRecency::Latest => catalog_state.write_pool(),
+        };
+        list_tags_on_targets(reads, &pool).await
     }
 
     async fn list_tag_attachments_impl(

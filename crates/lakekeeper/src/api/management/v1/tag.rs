@@ -2025,6 +2025,7 @@ async fn authorize_warehouse_tag_target<A: Authorizer + Clone, C: CatalogStore, 
     state: &State<A, C, S>,
     event_ctx: &APIEventContext<WarehouseId, Unresolved, CatalogWarehouseAction>,
     request_project_id: &ProjectId,
+    target_tags: TargetTags,
 ) -> Result<AuthorizedTagTarget, AuthZError> {
     let warehouse_id = *event_ctx.user_provided_entity();
     let warehouse = resolve_warehouse_in_project(
@@ -2033,7 +2034,7 @@ async fn authorize_warehouse_tag_target<A: Authorizer + Clone, C: CatalogStore, 
         WarehouseStatus::active_and_inactive(),
         request_project_id,
         warehouse_id,
-        TargetTags::Read,
+        target_tags,
     )
     .await?;
     let warehouse_scope = state
@@ -2056,6 +2057,7 @@ async fn authorize_namespace_tag_target<A: Authorizer + Clone, C: CatalogStore, 
     event_ctx: &APIEventContext<UserProvidedNamespace, Unresolved, CatalogNamespaceAction>,
     namespace_id: NamespaceId,
     request_project_id: &ProjectId,
+    target_tags: TargetTags,
 ) -> Result<AuthorizedTagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
     let namespace = resolve_namespace_by_id_in_project(
@@ -2064,7 +2066,7 @@ async fn authorize_namespace_tag_target<A: Authorizer + Clone, C: CatalogStore, 
         request_project_id,
         warehouse_id,
         namespace_id,
-        TargetTags::Read,
+        target_tags,
     )
     .await?;
     let namespace_scope = state
@@ -2095,6 +2097,7 @@ async fn authorize_table_tag_target<A: Authorizer + Clone, C: CatalogStore, S: S
     event_ctx: &APIEventContext<UserProvidedTable, Unresolved, CatalogTableAction>,
     table_id: TableId,
     request_project_id: &ProjectId,
+    target_tags: TargetTags,
 ) -> Result<AuthorizedTagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
     let table = resolve_table_by_id_in_project(
@@ -2104,7 +2107,7 @@ async fn authorize_table_tag_target<A: Authorizer + Clone, C: CatalogStore, S: S
         warehouse_id,
         table_id,
         TabularListFlags::all(),
-        TargetTags::Read,
+        target_tags,
     )
     .await?;
     let table_scope = state
@@ -2135,6 +2138,7 @@ async fn authorize_table_column_tag_target<
     table_id: TableId,
     column_name: &str,
     request_project_id: &ProjectId,
+    target_tags: TargetTags,
 ) -> Result<AuthorizedTagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
     let table = resolve_table_by_id_in_project(
@@ -2144,7 +2148,7 @@ async fn authorize_table_column_tag_target<
         warehouse_id,
         table_id,
         TabularListFlags::all(),
-        TargetTags::Read,
+        target_tags,
     )
     .await?;
     let table_scope = state
@@ -2174,6 +2178,7 @@ async fn authorize_view_tag_target<A: Authorizer + Clone, C: CatalogStore, S: Se
     event_ctx: &APIEventContext<UserProvidedView, Unresolved, CatalogViewAction>,
     view_id: ViewId,
     request_project_id: &ProjectId,
+    target_tags: TargetTags,
 ) -> Result<AuthorizedTagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
     let view = resolve_view_by_id_in_project(
@@ -2183,7 +2188,7 @@ async fn authorize_view_tag_target<A: Authorizer + Clone, C: CatalogStore, S: Se
         warehouse_id,
         view_id,
         TabularListFlags::all(),
-        TargetTags::Read,
+        target_tags,
     )
     .await?;
     let view_scope = state
@@ -2213,6 +2218,7 @@ async fn authorize_generic_table_tag_target<
     event_ctx: &APIEventContext<UserProvidedGenericTable, Unresolved, CatalogGenericTableAction>,
     generic_table_id: GenericTableId,
     request_project_id: &ProjectId,
+    target_tags: TargetTags,
 ) -> Result<AuthorizedTagTarget, AuthZError> {
     let warehouse_id = event_ctx.user_provided_entity().warehouse_id;
     let generic_table = resolve_generic_table_by_id_in_project(
@@ -2222,7 +2228,7 @@ async fn authorize_generic_table_tag_target<
         warehouse_id,
         generic_table_id,
         TabularListFlags::all(),
-        TargetTags::Read,
+        target_tags,
     )
     .await?;
     let generic_table_scope = state
@@ -2508,7 +2514,9 @@ async fn authorize_set_warehouse_tag<A: Authorizer + Clone, C: CatalogStore, S: 
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target = authorize_warehouse_tag_target(state, event_ctx, project_id).await?;
+    let target =
+        authorize_warehouse_tag_target(state, event_ctx, project_id, TargetTags::ReadLatest)
+            .await?;
     check_set_tag_on_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2527,7 +2535,9 @@ async fn authorize_delete_warehouse_tag<A: Authorizer + Clone, C: CatalogStore, 
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target = authorize_warehouse_tag_target(state, event_ctx, project_id).await?;
+    let target =
+        authorize_warehouse_tag_target(state, event_ctx, project_id, TargetTags::ReadLatest)
+            .await?;
     check_delete_tag_from_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2545,7 +2555,7 @@ async fn authorize_list_warehouse_tags<A: Authorizer + Clone, C: CatalogStore, S
     project_id: &ProjectId,
     effective: bool,
 ) -> Result<ListTagsResponse, AuthZError> {
-    authorize_warehouse_tag_target(state, event_ctx, project_id)
+    authorize_warehouse_tag_target(state, event_ctx, project_id, TargetTags::Read)
         .await?
         .list_tags(effective)
 }
@@ -2558,7 +2568,14 @@ async fn authorize_set_namespace_tag<A: Authorizer + Clone, C: CatalogStore, S: 
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target = authorize_namespace_tag_target(state, event_ctx, namespace_id, project_id).await?;
+    let target = authorize_namespace_tag_target(
+        state,
+        event_ctx,
+        namespace_id,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_set_tag_on_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2578,7 +2595,14 @@ async fn authorize_delete_namespace_tag<A: Authorizer + Clone, C: CatalogStore, 
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target = authorize_namespace_tag_target(state, event_ctx, namespace_id, project_id).await?;
+    let target = authorize_namespace_tag_target(
+        state,
+        event_ctx,
+        namespace_id,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_delete_tag_from_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2597,7 +2621,7 @@ async fn authorize_list_namespace_tags<A: Authorizer + Clone, C: CatalogStore, S
     project_id: &ProjectId,
     effective: bool,
 ) -> Result<ListTagsResponse, AuthZError> {
-    authorize_namespace_tag_target(state, event_ctx, namespace_id, project_id)
+    authorize_namespace_tag_target(state, event_ctx, namespace_id, project_id, TargetTags::Read)
         .await?
         .list_tags(effective)
 }
@@ -2610,7 +2634,14 @@ async fn authorize_set_table_tag<A: Authorizer + Clone, C: CatalogStore, S: Secr
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target = authorize_table_tag_target(state, event_ctx, table_id, project_id).await?;
+    let target = authorize_table_tag_target(
+        state,
+        event_ctx,
+        table_id,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_set_tag_on_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2630,7 +2661,14 @@ async fn authorize_delete_table_tag<A: Authorizer + Clone, C: CatalogStore, S: S
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target = authorize_table_tag_target(state, event_ctx, table_id, project_id).await?;
+    let target = authorize_table_tag_target(
+        state,
+        event_ctx,
+        table_id,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_delete_tag_from_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2649,7 +2687,7 @@ async fn authorize_list_table_tags<A: Authorizer + Clone, C: CatalogStore, S: Se
     project_id: &ProjectId,
     effective: bool,
 ) -> Result<ListTagsResponse, AuthZError> {
-    authorize_table_tag_target(state, event_ctx, table_id, project_id)
+    authorize_table_tag_target(state, event_ctx, table_id, project_id, TargetTags::Read)
         .await?
         .list_tags(effective)
 }
@@ -2664,9 +2702,15 @@ async fn authorize_set_table_column_tag<A: Authorizer + Clone, C: CatalogStore, 
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target =
-        authorize_table_column_tag_target(state, event_ctx, table_id, column_name, project_id)
-            .await?;
+    let target = authorize_table_column_tag_target(
+        state,
+        event_ctx,
+        table_id,
+        column_name,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_set_tag_on_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2691,9 +2735,15 @@ async fn authorize_delete_table_column_tag<
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target =
-        authorize_table_column_tag_target(state, event_ctx, table_id, column_name, project_id)
-            .await?;
+    let target = authorize_table_column_tag_target(
+        state,
+        event_ctx,
+        table_id,
+        column_name,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_delete_tag_from_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2717,9 +2767,16 @@ async fn authorize_list_table_column_tags<
     project_id: &ProjectId,
     effective: bool,
 ) -> Result<ListTagsResponse, AuthZError> {
-    authorize_table_column_tag_target(state, event_ctx, table_id, column_name, project_id)
-        .await?
-        .list_tags(effective)
+    authorize_table_column_tag_target(
+        state,
+        event_ctx,
+        table_id,
+        column_name,
+        project_id,
+        TargetTags::Read,
+    )
+    .await?
+    .list_tags(effective)
 }
 
 /// Authorize the table (`GetMetadata`), then group the column tags its resolve read per
@@ -2731,7 +2788,9 @@ async fn authorize_list_column_tags<A: Authorizer + Clone, C: CatalogStore, S: S
     project_id: &ProjectId,
 ) -> Result<ListColumnTagsResponse, AuthZError> {
     // Authorizes the table for the event's action (`GetMetadata`) and checks project.
-    let table = authorize_table_tag_target(state, event_ctx, table_id, project_id).await?;
+    let table =
+        authorize_table_tag_target(state, event_ctx, table_id, project_id, TargetTags::Read)
+            .await?;
     let tags = table
         .tags
         .column_tags(table.target)
@@ -2779,7 +2838,14 @@ async fn authorize_set_view_tag<A: Authorizer + Clone, C: CatalogStore, S: Secre
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target = authorize_view_tag_target(state, event_ctx, view_id, project_id).await?;
+    let target = authorize_view_tag_target(
+        state,
+        event_ctx,
+        view_id,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_set_tag_on_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2799,7 +2865,14 @@ async fn authorize_delete_view_tag<A: Authorizer + Clone, C: CatalogStore, S: Se
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target = authorize_view_tag_target(state, event_ctx, view_id, project_id).await?;
+    let target = authorize_view_tag_target(
+        state,
+        event_ctx,
+        view_id,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_delete_tag_from_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2818,7 +2891,7 @@ async fn authorize_list_view_tags<A: Authorizer + Clone, C: CatalogStore, S: Sec
     project_id: &ProjectId,
     effective: bool,
 ) -> Result<ListTagsResponse, AuthZError> {
-    authorize_view_tag_target(state, event_ctx, view_id, project_id)
+    authorize_view_tag_target(state, event_ctx, view_id, project_id, TargetTags::Read)
         .await?
         .list_tags(effective)
 }
@@ -2835,8 +2908,14 @@ async fn authorize_set_generic_table_tag<A: Authorizer + Clone, C: CatalogStore,
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target =
-        authorize_generic_table_tag_target(state, event_ctx, generic_table_id, project_id).await?;
+    let target = authorize_generic_table_tag_target(
+        state,
+        event_ctx,
+        generic_table_id,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_set_tag_on_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2864,8 +2943,14 @@ async fn authorize_delete_generic_table_tag<
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target =
-        authorize_generic_table_tag_target(state, event_ctx, generic_table_id, project_id).await?;
+    let target = authorize_generic_table_tag_target(
+        state,
+        event_ctx,
+        generic_table_id,
+        project_id,
+        TargetTags::ReadLatest,
+    )
+    .await?;
     check_delete_tag_from_target::<A, C>(
         &state.authz,
         state.catalog.clone(),
@@ -2888,9 +2973,15 @@ async fn authorize_list_generic_table_tags<
     project_id: &ProjectId,
     effective: bool,
 ) -> Result<ListTagsResponse, AuthZError> {
-    authorize_generic_table_tag_target(state, event_ctx, generic_table_id, project_id)
-        .await?
-        .list_tags(effective)
+    authorize_generic_table_tag_target(
+        state,
+        event_ctx,
+        generic_table_id,
+        project_id,
+        TargetTags::Read,
+    )
+    .await?
+    .list_tags(effective)
 }
 
 #[cfg(test)]

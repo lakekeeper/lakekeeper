@@ -410,6 +410,17 @@ pub enum TagsToRead {
     },
 }
 
+/// How recent the rows of [`CatalogStore::list_tags_on_targets_impl`] must be.
+///
+/// [`CatalogStore::list_tags_on_targets_impl`]: crate::service::CatalogStore::list_tags_on_targets_impl
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagReadRecency {
+    /// The rows may lag behind the latest write, as a read replica answers.
+    MayLag,
+    /// The rows include every committed write: for a read that a write compares against.
+    Latest,
+}
+
 /// A registered tag name in a project's vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagDefinition {

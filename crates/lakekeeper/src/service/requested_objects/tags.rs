@@ -16,7 +16,7 @@ use crate::{
     service::{
         AuthZNamespaceInfo, CatalogBackendError, CatalogStore, EffectiveTagCandidate,
         NamespaceHierarchy, NamespaceId, NamespaceWithParent, SecretStore, State, TabularId,
-        TagTarget, TagWithName, TagsToRead,
+        TagReadRecency, TagTarget, TagWithName, TagsToRead,
         authz::{AuthorizationInternalError, Authorizer, IsAllowedActionError},
         resolve_effective_tags_from_chain,
     },
@@ -280,14 +280,28 @@ impl From<TagTargetNotRead> for ErrorModel {
 /// decides on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetTags {
-    /// Read the target's own tags, those it inherits and a table's column tags: the labels
-    /// of `loadTable` and `loadView`, and the current tag a tag change compares against.
+    /// Read the target's own tags, those it inherits and a table's column tags, which may lag
+    /// behind the latest write: the labels of `loadTable` and `loadView`, and the tag lists.
     Read,
+    /// Read the tags of [`Self::Read`] with every committed write, and the tags of the
+    /// decision with them: the current tag a tag change decides on and its write compares
+    /// against.
+    ReadLatest,
     /// Read none for the route.
     Skip,
 }
 
-/// The reads `target_tags` asks for: with [`TargetTags::Read`], the tags of `chain`, the
+impl TargetTags {
+    /// How recent the tags of a round that reads `self` must be.
+    pub(in crate::service) fn recency(self) -> TagReadRecency {
+        match self {
+            Self::ReadLatest => TagReadRecency::Latest,
+            Self::Read | Self::Skip => TagReadRecency::MayLag,
+        }
+    }
+}
+
+/// The reads `target_tags` asks for: unless [`TargetTags::Skip`], the tags of `chain`, the
 /// target and what it inherits tags from, and the column tags of a table in it.
 pub(in crate::service) fn target_tag_reads(
     target_tags: TargetTags,
@@ -391,12 +405,13 @@ where
     C: CatalogStore,
     S: SecretStore,
 {
-    read_tags(state, earlier, targets, []).await
+    read_tags(state, earlier, targets, [], TagReadRecency::MayLag).await
 }
 
 /// The tags of a round: [`read_decision_tags`] for `decision_targets`, and in the same
 /// statement `response_reads`, which the response needs whether or not the authorizer
-/// decides on tags, such as the labels of a load. Nothing `earlier` covers is read again.
+/// decides on tags, such as the labels of a load. The statement reads as recent as
+/// `recency` asks. Nothing `earlier` covers is read again.
 ///
 /// # Errors
 /// The store's error if the read fails. Never an empty set in its place.
@@ -405,6 +420,7 @@ pub(in crate::service) async fn read_tags<A, C, S>(
     earlier: Option<&ArcTagsOfRequestedObjects>,
     decision_targets: impl IntoIterator<Item = TagTarget>,
     response_reads: impl IntoIterator<Item = TagsToRead>,
+    recency: TagReadRecency,
 ) -> Result<ArcTagsOfRequestedObjects, CatalogBackendError>
 where
     A: Authorizer + Clone,
@@ -428,7 +444,7 @@ where
     }
     #[cfg(any(test, feature = "test-utils"))]
     let _ = TAG_STATEMENTS.try_with(|sent| sent.set(sent.get() + 1));
-    let rows = C::list_tags_on_targets_impl(&reads, state.catalog.clone()).await?;
+    let rows = C::list_tags_on_targets_impl(&reads, recency, state.catalog.clone()).await?;
     let read = TagsOfRequestedObjects::from_rows(&reads, rows);
     Ok(Arc::new(earlier.as_ref().clone().merged_with(read)))
 }

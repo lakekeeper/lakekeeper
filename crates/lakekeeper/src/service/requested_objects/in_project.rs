@@ -6,8 +6,8 @@
 //! answers like a missing object, whether the object exists or not, and the record says the
 //! caller cannot see it.
 //!
-//! With [`TargetTags::Read`], a resolve also reads the tags of its target for the route, in
-//! the statement that reads the tags of the decision.
+//! With [`TargetTags::Read`] or [`TargetTags::ReadLatest`], a resolve also reads the tags of its
+//! target for the route, in the statement that reads the tags of the decision.
 
 use super::{
     AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, NamespaceDecisionScope,
@@ -106,7 +106,7 @@ where
         WarehouseInProject::Found(warehouse) => {
             let targets = [TagTarget::Warehouse(warehouse_id)];
             let target_reads = target_tag_reads(target_tags, &targets);
-            let tags = read_tags(state, None, targets, target_reads).await?;
+            let tags = read_tags(state, None, targets, target_reads, target_tags.recency()).await?;
             WarehouseDecisionScope::new(warehouse)
                 .with_tags(tags)
                 .into()
@@ -162,7 +162,7 @@ where
     };
     let targets = tag_ancestors(&namespace);
     let target_reads = target_tag_reads(target_tags, &targets);
-    let tags = read_tags(state, None, targets, target_reads).await?;
+    let tags = read_tags(state, None, targets, target_reads, target_tags.recency()).await?;
     Ok(NamespaceDecisionScope::new(warehouse, namespace, requested)
         .with_tags(tags)
         .into())

@@ -136,7 +136,7 @@ pub(crate) async fn load_table_with_flags<
     // Read with the decision, so the 304 check below covers them: a tag change on the table, a
     // column or an ancestor changes the body while the metadata stays.
     let labels = match target_tags {
-        TargetTags::Read => {
+        TargetTags::Read | TargetTags::ReadLatest => {
             let table_id = TabularId::Table(table_scope.tabular().table_id());
             build_labels_from_tags(table_scope.tags(), table_scope.namespace(), table_id)
                 .map_err(ErrorModel::from)?

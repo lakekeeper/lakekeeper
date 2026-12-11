@@ -476,7 +476,8 @@ where
 
 /// The namespace of `tabular`, loaded by id in `warehouse` at least at the version the tabular
 /// carries, and the scope of both. `earlier` holds the tags an earlier round of the request
-/// read; with [`TargetTags::Read`], the tabular's tags are read for the route as well.
+/// read; with [`TargetTags::Read`] or [`TargetTags::ReadLatest`], the tabular's tags are read
+/// for the route as well.
 pub(super) async fn resolve_parents_of_tabular<A, C, S, T, I>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
@@ -507,7 +508,8 @@ where
 /// The scope of `tabular`, with the warehouse and the tabular's namespace brought up to the
 /// versions the tabular carries from what `loaded` holds, and the tags of all three after that
 /// refresh. `earlier` holds the tags an earlier round of the request read; with
-/// [`TargetTags::Read`], the tabular's tags are read for the route in the same statement.
+/// [`TargetTags::Read`] or [`TargetTags::ReadLatest`], the tabular's tags are read for the
+/// route in the same statement.
 async fn complete_tabular_scope<A, C, S, T, I>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
@@ -551,7 +553,7 @@ where
         .chain([tabular_target])
         .collect();
     let target_reads = target_tag_reads(target_tags, &targets);
-    let tags = read_tags(state, earlier, targets, target_reads).await?;
+    let tags = read_tags(state, earlier, targets, target_reads, target_tags.recency()).await?;
     Ok(
         TabularDecisionScope::new(parents.warehouse, namespace, tabular, requested)
             .with_tags(tags)

@@ -1357,8 +1357,11 @@ where
     /// column named on its own keeps its kind over a [`TagsToRead::AllColumnsOf`] of the same
     /// tabular. A target that does not exist gives no rows, and a soft-deleted tabular keeps
     /// its tags.
+    ///
+    /// `recency` says whether the rows may lag behind the latest write.
     async fn list_tags_on_targets_impl(
         reads: &[TagsToRead],
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError>;
 

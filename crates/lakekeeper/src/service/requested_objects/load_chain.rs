@@ -248,9 +248,9 @@ impl DecisionScope for LoadChain {
 
 /// The load chain `chain` names: its referencing views in chain order, then the target. The
 /// warehouse, the namespaces and the tabulars load at the same time, the warehouse with
-/// `cache_policy`, the tabulars in one of the states of `flags`. With
-/// [`TargetTags::Read`], the target's tags are read in the same statement as the tags of the
-/// decision.
+/// `cache_policy`, the tabulars in one of the states of `flags`. With [`TargetTags::Read`] or
+/// [`TargetTags::ReadLatest`], the target's tags are read in the same statement as the tags of
+/// the decision.
 ///
 /// The chain ends at its first entry that is missing, or whose namespace is missing or still
 /// older after a reload than an entry in it needs: one version counts for the whole
@@ -305,7 +305,14 @@ pub async fn resolve_load_chain<A: Authorizer + Clone, C: CatalogStore, S: Secre
     let chain =
         LoadChain::from_loaded(chain, parents, &tabulars).map_err(GetTabularInfoError::from)?;
     let response_reads = chain.target_tag_reads(target_tags);
-    let tags = read_tags(state, None, chain.tag_targets(), response_reads).await?;
+    let tags = read_tags(
+        state,
+        None,
+        chain.tag_targets(),
+        response_reads,
+        target_tags.recency(),
+    )
+    .await?;
     Ok(LoadChain { tags, ..chain }.into())
 }
 
