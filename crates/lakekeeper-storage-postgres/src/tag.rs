@@ -651,13 +651,20 @@ pub(crate) async fn remove_tag(
     Ok(())
 }
 
+/// How often [`remove_tag_for_target`] deletes a tag that is removed and set again with the
+/// expected value while it runs.
+const REMOVE_TAG_ATTEMPTS: usize = 3;
+
 /// Atomically delete the `(target, definition, source)` attachment if its value is still that
 /// of `expected_tag`, compared with `IS NOT DISTINCT FROM`, and return it; `None` if it was not
 /// attached. Runs in the caller's write transaction: it reads its own primary (no replica lag
 /// between "find" and "delete") and is safe under concurrent deletes — the row is locked, so a
 /// losing racer sees no row and gets `None`, idempotently. A tag stored with
 /// another value, or stored at all when `expected_tag` is `None`, fails with
-/// [`TagConcurrentUpdate`]. The full unique key is matched, so at most one row is affected.
+/// [`TagConcurrentUpdate`]. Each statement sees the latest commits, so a delete can find
+/// nothing while the next read finds the expected value: the tag was removed and set again in
+/// between, and the delete runs again, up to [`REMOVE_TAG_ATTEMPTS`] times. The full unique key
+/// is matched, so at most one row is affected.
 pub(crate) async fn remove_tag_for_target(
     target: TagTarget,
     tag_definition_id: TagDefinitionId,
@@ -667,42 +674,42 @@ pub(crate) async fn remove_tag_for_target(
 ) -> Result<Option<Tag>, RemoveTagError> {
     let cols = TagTargetColumns::from_target(target);
 
-    if let Some(expected) = expected_tag {
-        let removed = sqlx::query_as!(
-            TagRow,
-            r#"
-            DELETE FROM tag
-            WHERE warehouse_id = $1
-              AND namespace_id IS NOT DISTINCT FROM $2
-              AND tabular_id IS NOT DISTINCT FROM $3
-              AND field_id IS NOT DISTINCT FROM $4
-              AND tag_definition_id = $5
-              AND source = $6
-              AND value IS NOT DISTINCT FROM $7
-            RETURNING tag_id, value, created_at, updated_at
-            "#,
-            cols.warehouse_id,
-            cols.namespace_id,
-            cols.tabular_id,
-            cols.field_id,
-            *tag_definition_id,
-            source as _,
-            expected.value,
-        )
-        .fetch_optional(&mut **transaction)
-        .await
-        .map_err(|e| RemoveTagError::from(e.into_catalog_backend_error()))?;
-        if let Some(row) = removed {
-            return Ok(Some(row.into_tag(tag_definition_id, target, source)));
+    for _ in 0..REMOVE_TAG_ATTEMPTS {
+        if let Some(expected) = expected_tag {
+            let removed = sqlx::query_as!(
+                TagRow,
+                r#"
+                DELETE FROM tag
+                WHERE warehouse_id = $1
+                  AND namespace_id IS NOT DISTINCT FROM $2
+                  AND tabular_id IS NOT DISTINCT FROM $3
+                  AND field_id IS NOT DISTINCT FROM $4
+                  AND tag_definition_id = $5
+                  AND source = $6
+                  AND value IS NOT DISTINCT FROM $7
+                RETURNING tag_id, value, created_at, updated_at
+                "#,
+                cols.warehouse_id,
+                cols.namespace_id,
+                cols.tabular_id,
+                cols.field_id,
+                *tag_definition_id,
+                source as _,
+                expected.value,
+            )
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|e| RemoveTagError::from(e.into_catalog_backend_error()))?;
+            if let Some(row) = removed {
+                return Ok(Some(row.into_tag(tag_definition_id, target, source)));
+            }
         }
-    }
 
-    // Nothing removed: idempotent if the tag is not set, a conflict if it is set
-    // with a value the caller did not decide on.
-    let is_set = sqlx::query_scalar!(
-        r#"
-        SELECT EXISTS (
-            SELECT 1
+        // Nothing removed: idempotent if the tag is not set, a conflict if it is set
+        // with a value the caller did not decide on.
+        let stored = sqlx::query_scalar!(
+            r#"
+            SELECT value
             FROM tag
             WHERE warehouse_id = $1
               AND namespace_id IS NOT DISTINCT FROM $2
@@ -710,22 +717,25 @@ pub(crate) async fn remove_tag_for_target(
               AND field_id IS NOT DISTINCT FROM $4
               AND tag_definition_id = $5
               AND source = $6
-        ) AS "is_set!"
-        "#,
-        cols.warehouse_id,
-        cols.namespace_id,
-        cols.tabular_id,
-        cols.field_id,
-        *tag_definition_id,
-        source as _,
-    )
-    .fetch_one(&mut **transaction)
-    .await
-    .map_err(|e| RemoveTagError::from(e.into_catalog_backend_error()))?;
-    if is_set {
-        return Err(TagConcurrentUpdate::new().into());
+            "#,
+            cols.warehouse_id,
+            cols.namespace_id,
+            cols.tabular_id,
+            cols.field_id,
+            *tag_definition_id,
+            source as _,
+        )
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|e| RemoveTagError::from(e.into_catalog_backend_error()))?;
+        let Some(stored_value) = stored else {
+            return Ok(None);
+        };
+        if expected_tag.is_none_or(|expected| expected.value != stored_value) {
+            return Err(TagConcurrentUpdate::new().into());
+        }
     }
-    Ok(None)
+    Err(TagConcurrentUpdate::new().into())
 }
 
 /// The direct tags of every read in `reads`, echoing the caller's own `TagTarget`. A row of
@@ -2042,6 +2052,70 @@ mod tests {
                 .unwrap(),
             None
         );
+        assert!(tags_on(&[wh], &pool).await.is_empty());
+    }
+
+    /// A remove whose delete finds nothing, while the next read finds the expected value,
+    /// deletes again: the tag was removed and set again in between.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_remove_deletes_a_tag_set_again_with_the_expected_value(pool: sqlx::PgPool) {
+        // Stands in for the race: the first `test.skip_tag_deletes` deletes of a transaction
+        // touch no row.
+        sqlx::raw_sql(
+            r"
+            CREATE FUNCTION skip_tag_deletes() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE
+                skip int := COALESCE(NULLIF(current_setting('test.skip_tag_deletes', true), '')::int, 0);
+            BEGIN
+                IF skip > 0 THEN
+                    PERFORM set_config('test.skip_tag_deletes', (skip - 1)::text, true);
+                    RETURN NULL;
+                END IF;
+                RETURN OLD;
+            END $$;
+            CREATE TRIGGER skip_tag_deletes BEFORE DELETE ON tag
+                FOR EACH ROW EXECUTE FUNCTION skip_tag_deletes();
+            ",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        let wh = TagTarget::Warehouse(warehouse_id);
+        let def_pii = marker_definition(&pool, &project_id, "pii").await;
+        let (pii, _) = apply_in_own_transaction(&pool, def_pii, wh, None, None)
+            .await
+            .unwrap();
+
+        let remove_skipping = |skip: usize| {
+            let (pool, pii) = (pool.clone(), pii.clone());
+            async move {
+                let mut txn = pool.begin().await.unwrap();
+                sqlx::query("SELECT set_config('test.skip_tag_deletes', $1, true)")
+                    .bind(skip.to_string())
+                    .execute(&mut *txn)
+                    .await
+                    .unwrap();
+                let result =
+                    remove_tag_for_target(wh, def_pii, Some(&pii), TagSource::Manual, &mut txn)
+                        .await;
+                txn.commit().await.unwrap();
+                result
+            }
+        };
+
+        // Every delete finds nothing: the remove gives up with a conflict and the tag stays.
+        let err = remove_skipping(REMOVE_TAG_ATTEMPTS).await.unwrap_err();
+        assert!(
+            matches!(err, RemoveTagError::TagConcurrentUpdate(_)),
+            "{err:?}"
+        );
+        assert_eq!(tags_on(&[wh], &pool).await.len(), 1);
+
+        // The first delete finds nothing: the second removes the tag.
+        assert_eq!(remove_skipping(1).await.unwrap(), Some(pii));
         assert!(tags_on(&[wh], &pool).await.is_empty());
     }
 
