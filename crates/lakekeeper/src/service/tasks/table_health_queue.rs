@@ -603,9 +603,7 @@ async fn finish_in_transaction<C: CatalogStore>(
     let Some((warehouse_id, &WarehouseTaskEntityId::Table { table_id }, _)) =
         task.task_metadata.warehouse_task_sub_entity()
     else {
-        task.record_success::<C>(catalog_state, Some("The task's entity is not a table."))
-            .await;
-        return Ok(());
+        return Err(unexpected_task_scope());
     };
     let details = HealthExecutionDetails {
         measurement_version: MEASUREMENT_VERSION,
@@ -709,6 +707,17 @@ struct ScanEnd {
     metadata_location: Location,
 }
 
+/// A task whose entity is not a table fails, so it is retried until a worker that knows it picks
+/// it up.
+fn unexpected_task_scope() -> IcebergErrorResponse {
+    ErrorModel::internal(
+        format!("Unexpected task scope for `{QN_STR}` task. Task must have a table scope."),
+        "UnexpectedTaskScopeForTableHealth",
+        None,
+    )
+    .into()
+}
+
 /// How a measurement task ended without an error.
 enum RunEnd {
     /// Nothing to measure.
@@ -729,7 +738,7 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
     let Some((warehouse_id, &WarehouseTaskEntityId::Table { table_id }, _)) =
         task.task_metadata.warehouse_task_sub_entity()
     else {
-        return Ok(RunEnd::Skipped("The task's entity is not a table."));
+        return Err(unexpected_task_scope());
     };
 
     let Some(warehouse) = C::get_warehouse_by_id(
