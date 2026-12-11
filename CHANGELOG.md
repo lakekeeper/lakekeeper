@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.4](https://github.com/lakekeeper/lakekeeper/compare/v0.15.3...v0.15.4) (2026-12-11)
+
+
+### Bug Fixes
+
+* name the SQL page in docs and storage validation messages ([#2402](https://github.com/lakekeeper/lakekeeper/issues/2402)) ([c4ffbb0](https://github.com/lakekeeper/lakekeeper/commit/c4ffbb0ee78342b7006a6636b940f47fee66c7d9))
+
 ## [0.15.3](https://github.com/lakekeeper/lakekeeper/compare/v0.15.2...v0.15.3) (2026-12-11)
 
 
