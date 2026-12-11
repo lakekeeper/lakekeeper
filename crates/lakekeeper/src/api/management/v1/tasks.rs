@@ -376,6 +376,8 @@ pub struct TaskAttempt {
     pub scheduled_for: chrono::DateTime<chrono::Utc>,
     /// When this attempt started
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When this attempt last sent a heartbeat. Its start counts as one.
+    pub last_heartbeat_at: Option<chrono::DateTime<chrono::Utc>>,
     /// How long this attempt took
     #[cfg_attr(feature = "open-api", schema(example = "PT1H30M45.5S"))]
     #[serde(with = "crate::utils::time_conversion::iso8601_option_duration_serde")]

@@ -70,6 +70,7 @@ fn parse_task_details(
                 status: task_status_from_db(r.task_status, r.task_log_status)
                     .map_err(|e| DatabaseIntegrityError::new(e.to_string()))?,
                 started_at: r.started_at,
+                last_heartbeat_at: r.last_heartbeat_at,
                 scheduled_for: r.attempt_scheduled_for,
                 duration: r
                     .duration
@@ -1047,6 +1048,70 @@ mod tests {
         assert_eq!(attempt1.attempt, 1);
         assert!(matches!(attempt1.status, TaskStatus::Failed));
         assert_eq!(attempt1.message, Some("First attempt failed".to_string()));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_get_task_details_attempt_keeps_its_last_heartbeat(pool: PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let entity_id = WarehouseTaskEntityId::Table {
+            table_id: Uuid::now_v7().into(),
+        };
+        let tq_name = generate_tq_name();
+        let task_id = queue_wh_task_helper(
+            &mut conn,
+            &tq_name,
+            None,
+            entity_id,
+            vec!["ns".to_string(), "table".to_string()],
+            project_id.clone(),
+            warehouse_id,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let task1 = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .unwrap();
+        let last_heartbeat_at = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        sqlx::query("UPDATE task SET last_heartbeat_at = $2 WHERE task_id = $1")
+            .bind(*task_id)
+            .bind(last_heartbeat_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_failure_without_backoff(&task1, 5, "First attempt failed", &mut conn)
+            .await
+            .unwrap();
+        let task2 = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task2.attempt(), 2);
+
+        let result = get_task_details(
+            task_id,
+            TaskDetailsScope::Warehouse {
+                project_id,
+                warehouse_id,
+            },
+            10,
+            &pool,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(result.attempts.len(), 1);
+        assert_eq!(result.attempts[0].attempt, 1);
+        assert_eq!(
+            result.attempts[0].last_heartbeat_at,
+            Some(last_heartbeat_at)
+        );
     }
 
     #[lakekeeper_storage_postgres::db_test]
