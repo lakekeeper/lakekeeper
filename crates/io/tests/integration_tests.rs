@@ -2347,10 +2347,10 @@ async fn test_read_during_overwrite_impl(
     let versions = [Bytes::from(vec![0x11; SIZE]), Bytes::from(vec![0x22; SIZE])];
     // Every ETag a write created, with the version it holds.
     let written = Arc::new(Mutex::new(HashMap::new()));
-    let outcome = storage.write(&path, versions[0].clone()).await?;
 
     // The checks run in one block, so the object is deleted whatever their outcome.
     let checked = async {
+        let outcome = storage.write(&path, versions[0].clone()).await?;
         written
             .lock()
             .unwrap()
@@ -2417,9 +2417,8 @@ async fn test_read_during_overwrite_impl(
                                 read.bytes.len()
                             );
                         };
-                        if content != EMPTY
-                            && let Some(e_tag) = read.info.e_tag()
-                        {
+                        if content != EMPTY {
+                            let e_tag = read.info.e_tag().context("a read returns its ETag")?;
                             read_e_tags.push((e_tag.to_string(), content));
                         }
                     }
