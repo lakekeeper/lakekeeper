@@ -3039,6 +3039,96 @@ async fn seed_reserved_definition(
     tag_definition_id
 }
 
+/// A tag change records the tag as the request read it, before the tag decision, on an
+/// allowed and on a denied record. A request that fails before it reads the tag records
+/// neither key.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_tag_change_records_the_current_tag(pool: PgPool) {
+    use lakekeeper::service::authz::tests::HidingAuthorizer;
+
+    type HidingCtx = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
+    type HidingServer = ApiServer<PostgresBackend, HidingAuthorizer, SecretsState>;
+
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse): (HidingCtx, _) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(authz.clone())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let pid = &warehouse.project_id;
+    HidingServer::create_tag_definition(
+        CreateTagDefinitionRequest {
+            name: "sensitivity".to_string(),
+            description: None,
+            scope: vec![TagScope::Warehouse],
+            value_kind: TagValueKind::FreeText,
+            allowed_values: None,
+        },
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .unwrap();
+
+    // Attach after setup so only the tag changes below are captured.
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    let set_sensitivity = |value: &str| {
+        HidingServer::set_warehouse_tag(
+            warehouse.warehouse_id,
+            "sensitivity".to_string(),
+            SetTagRequest {
+                value: Some(value.to_string()),
+            },
+            ctx.clone(),
+            request_metadata_with_project(pid),
+        )
+    };
+    set_sensitivity("internal").await.unwrap();
+    set_sensitivity("restricted").await.unwrap();
+    authz.block_action("tag:Apply");
+    set_sensitivity("public")
+        .await
+        .expect_err("Apply is denied");
+    HidingServer::delete_warehouse_tag(
+        warehouse.warehouse_id,
+        "missing".to_string(),
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .expect_err("the tag does not exist");
+
+    assert_eq!(listener.settled_counts(2, 2).await, (2, 2));
+    let (succeeded, failed) = listener.recorded_contexts();
+    assert_eq!(
+        succeeded,
+        vec![
+            vec![("current_tag_set", serde_json::json!(false))],
+            vec![
+                ("current_tag_set", serde_json::json!(true)),
+                ("current_tag_value", serde_json::json!("internal")),
+            ],
+        ]
+    );
+    assert_eq!(
+        failed,
+        vec![
+            vec![
+                ("current_tag_set", serde_json::json!(true)),
+                ("current_tag_value", serde_json::json!("restricted")),
+            ],
+            Vec::new(),
+        ]
+    );
+}
+
 /// The reserved-namespace guard refuses a definition the authorizer already
 /// allowed the action on, so it is audited as a denial — not an "allowed" record
 /// for a change that never happened. The guard lives in

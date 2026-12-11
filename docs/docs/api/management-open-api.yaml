@@ -17366,7 +17366,7 @@ components:
       oneOf:
         - type: object
           title: TagValueChangeSet
-          description: Set the tag to this value. `None` sets a marker, a tag without a value.
+          description: Set the tag, with a value, or without one as a marker.
           required:
             - set
           properties:
@@ -17374,7 +17374,7 @@ components:
               type:
                 - string
                 - 'null'
-              description: Set the tag to this value. `None` sets a marker, a tag without a value.
+              description: Set the tag, with a value, or without one as a marker.
         - type: string
           title: TagValueChangeRemove
           description: Remove the tag.

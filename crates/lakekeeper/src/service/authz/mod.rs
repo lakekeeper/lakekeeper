@@ -675,14 +675,32 @@ pub struct TagChange {
 /// What a [`TagChange`] does to the tag.
 #[derive(Debug, Hash, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[crate::audit::audit_part(field = "tag_change", closed)]
 #[serde(rename_all = "snake_case")]
 pub enum TagValueChange {
-    /// Set the tag to this value. `None` sets a marker, a tag without a value.
+    /// Set the tag, with a value, or without one as a marker.
     #[cfg_attr(feature = "open-api", schema(title = "TagValueChangeSet"))]
     Set(Option<String>),
     /// Remove the tag.
     #[cfg_attr(feature = "open-api", schema(title = "TagValueChangeRemove"))]
     Remove,
+}
+
+impl TagChange {
+    /// The action context of this change: `tag_name`, `column_name` for a column tag,
+    /// `tag_change`, and `new_tag_value` when it sets a value.
+    #[must_use]
+    pub fn context(&self) -> Vec<ActionContextKey> {
+        let mut context = vec![ActionContextKey::TagName(self.tag_name.clone())];
+        if let Some(column_name) = &self.column_name {
+            context.push(ActionContextKey::ColumnName(column_name.clone()));
+        }
+        context.push(ActionContextKey::TagChange(self.change.as_wire()));
+        if let TagValueChange::Set(Some(value)) = &self.change {
+            context.push(ActionContextKey::NewTagValue(value.clone()));
+        }
+        context
+    }
 }
 
 // Both parts in one type make a partial binding unrepresentable. Used as the
@@ -1187,7 +1205,7 @@ pub enum CatalogWarehouseAction {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
         /// listing or a batch check that names none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[audit(expands_to = "")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
     },
     /// Accept a namespace being moved in from elsewhere as a child of this entity.
@@ -1355,6 +1373,9 @@ impl EventAction for CatalogWarehouseAction {
             Self::Delete { force } => {
                 b = b.context(ActionContextKey::Force(*force));
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::UpdateStorage { .. }
             | Self::UpdateStorageCredential { .. }
@@ -1378,7 +1399,6 @@ impl EventAction for CatalogWarehouseAction {
             | Self::GetEndpointStatistics { .. }
             | Self::RegisterTable { .. }
             | Self::RegisterView { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()
@@ -1489,7 +1509,7 @@ pub enum CatalogNamespaceAction {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
         /// listing or a batch check that names none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[audit(expands_to = "")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
     },
     /// Move this namespace to a new path, re-parenting and/or renaming it.
@@ -1733,6 +1753,9 @@ impl EventAction for CatalogNamespaceAction {
                         .unwrap_or_default(),
                 );
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::GetMetadata { .. }
             | Self::ListTables { .. }
@@ -1742,7 +1765,6 @@ impl EventAction for CatalogNamespaceAction {
             | Self::SetProtection { .. }
             | Self::IncludeInList { .. }
             | Self::ListGenericTables { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()
@@ -1828,7 +1850,7 @@ pub enum CatalogTableAction {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
         /// listing or a batch check that names none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[audit(expands_to = "")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
     },
     /// Can list the grants held on this table.
@@ -2024,6 +2046,9 @@ impl EventAction for CatalogTableAction {
                 b = b.context(ActionContextKey::Force(*force));
                 b = b.context(ActionContextKey::Purge(*purge));
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::WriteData { .. }
             | Self::ReadData { .. }
@@ -2034,7 +2059,6 @@ impl EventAction for CatalogTableAction {
             | Self::GetTasks { .. }
             | Self::ControlTasks { .. }
             | Self::SetProtection { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()
@@ -2099,7 +2123,7 @@ pub enum CatalogViewAction {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
         /// listing or a batch check that names none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[audit(expands_to = "")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
     },
     /// Can list the grants held on this view.
@@ -2165,6 +2189,9 @@ impl EventAction for CatalogViewAction {
                 b = b.context(ActionContextKey::Force(*force));
                 b = b.context(ActionContextKey::Purge(*purge));
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::GetMetadata { .. }
             | Self::Select { .. }
@@ -2174,7 +2201,6 @@ impl EventAction for CatalogViewAction {
             | Self::GetTasks { .. }
             | Self::ControlTasks { .. }
             | Self::SetProtection { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. }
             | Self::ChangeSecurityMode { .. } => {}
         }
@@ -2234,7 +2260,7 @@ pub enum CatalogGenericTableAction {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
         /// listing or a batch check that names none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[audit(expands_to = "")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
     },
     /// Can list the grants held on this generic table.
@@ -2281,6 +2307,9 @@ impl EventAction for CatalogGenericTableAction {
                 b = b.context(ActionContextKey::Force(*force));
                 b = b.context(ActionContextKey::Purge(*purge));
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::ReadData { .. }
             | Self::WriteData { .. }
@@ -2291,7 +2320,6 @@ impl EventAction for CatalogGenericTableAction {
             | Self::GetTasks { .. }
             | Self::ControlTasks { .. }
             | Self::SetProtection { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()

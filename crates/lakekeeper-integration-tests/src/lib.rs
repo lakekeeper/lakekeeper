@@ -342,6 +342,37 @@ impl CapturingAuthzListener {
         )
     }
 
+    /// The `context` of each succeeded and each failed record, in order.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    #[must_use]
+    pub fn recorded_contexts(&self) -> (Vec<RecordedContext>, Vec<RecordedContext>) {
+        fn recorded(
+            context: &std::collections::BTreeMap<
+                &'static str,
+                lakekeeper::service::events::context::ContextEntry,
+            >,
+        ) -> RecordedContext {
+            context
+                .iter()
+                .map(|(key, entry)| (*key, entry.value.clone()))
+                .collect()
+        }
+        let events = self.events.lock().unwrap();
+        (
+            events
+                .succeeded
+                .iter()
+                .map(|e| recorded(&e.extra_context))
+                .collect(),
+            events
+                .failed
+                .iter()
+                .map(|e| recorded(&e.extra_context))
+                .collect(),
+        )
+    }
+
     /// The entity types each failed record names, in order — so a test can pin which
     /// resource a refusal was recorded on.
     ///
@@ -434,6 +465,9 @@ pub struct RecordedDecision {
     pub for_principal: Option<lakekeeper::service::authz::UserOrRoleId>,
     pub allowed: Option<bool>,
 }
+
+/// The `context` of a captured authorization record: each key with its value, ordered by key.
+pub type RecordedContext = Vec<(&'static str, serde_json::Value)>;
 
 /// One action of a captured authorization record: its name and its context keys.
 #[derive(Debug, Clone, PartialEq, Eq)]

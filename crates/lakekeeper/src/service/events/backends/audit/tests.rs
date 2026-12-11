@@ -30,7 +30,8 @@ use crate::{
             CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
             CatalogWarehouseAction, DeterminingFactor, EventAction as _, GrantResource,
             PolicyEffect, ResourceType, RoleSourceSystem, RootLevelGrants, SubtreeGrantPrincipal,
-            SubtreeGrantPrivileges, SubtreeGrantScope, SubtreeResourceTypes, UserOrRoleId,
+            SubtreeGrantPrivileges, SubtreeGrantScope, SubtreeResourceTypes, TagChange,
+            TagValueChange, UserOrRoleId,
         },
         events::{
             Authorization, EventDispatcher,
@@ -582,6 +583,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_view_security_mode_change",
     "authz_succeeded_rich_action_context",
     "authz_succeeded_create_role_source_system",
+    "authz_succeeded_set_column_tag",
     "authz_succeeded_revoke_subtree_grants",
     "authz_succeeded_project_subtree_grants",
     "authz_succeeded_apply_grants",
@@ -1077,6 +1079,33 @@ fn fixture_authz_succeeded_create_role_source_system() {
         "authz_succeeded_create_role_source_system",
         &contract_fields(record),
     );
+}
+
+/// A column tag set to a new value: `manage_tags` on the table carries `tag_name`,
+/// `column_name`, `tag_change` and `new_tag_value`, and the record's `context` the tag as the
+/// request read it. Built from the real action, with the keys the tag routes push.
+#[test]
+fn fixture_authz_succeeded_set_column_tag() {
+    let action = CatalogTableAction::ManageTags {
+        change: Some(TagChange {
+            tag_name: "sensitivity".to_string(),
+            column_name: Some("email".to_string()),
+            change: TagValueChange::Set(Some("restricted".to_string())),
+        }),
+    };
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            EventEntities::one(fixture_table_entity()),
+            vec![action.action_descriptor()],
+            fixture_context(&[
+                HandlerContextKey::CurrentTagSet(true),
+                HandlerContextKey::CurrentTagValue("internal".to_string()),
+            ]),
+        ))
+    });
+
+    assert_matches_fixture("authz_succeeded_set_column_tag", &contract_fields(record));
 }
 
 /// `GET /management/v1/grants` about another principal: `read_subtree_grants` on the
