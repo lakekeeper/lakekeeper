@@ -452,7 +452,7 @@
               },
               "tag_name": {
                 "type": "string",
-                "description": "The tag a tag change addresses, as the request names it."
+                "description": "The tag a tag change addresses, as its definition spells it; as the request names it\nwhen no definition has that name."
               }
             }
           }

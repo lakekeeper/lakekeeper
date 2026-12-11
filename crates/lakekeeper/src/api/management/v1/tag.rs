@@ -2292,18 +2292,60 @@ async fn resolve_column_field_id<C: CatalogStore>(
 
 // -------------------- Tag-side flows --------------------
 
-/// Load the definition `tag_name` names in the project.
-async fn load_tag_definition_by_name<C: CatalogStore>(
+/// An object action that can carry a tag change: `ManageTags` of a warehouse, namespace, table,
+/// view or generic table.
+trait CarriesTagChange: APIEventActions + Clone {
+    /// The tag change a `ManageTags` action carries; `None` for another action or no change.
+    fn tag_change_mut(&mut self) -> Option<&mut TagChange>;
+}
+
+macro_rules! impl_carries_tag_change {
+    ($($action:ty),+) => {$(
+        impl CarriesTagChange for $action {
+            fn tag_change_mut(&mut self) -> Option<&mut TagChange> {
+                if let Self::ManageTags { change } = self {
+                    change.as_mut()
+                } else {
+                    None
+                }
+            }
+        }
+    )+};
+}
+
+impl_carries_tag_change!(
+    CatalogWarehouseAction,
+    CatalogNamespaceAction,
+    CatalogTableAction,
+    CatalogViewAction,
+    CatalogGenericTableAction
+);
+
+/// Load the definition `tag_name` names in the project, from the primary, before the object
+/// decision. When it exists, the tag change of `event_ctx` names the tag as the definition
+/// does, so both decisions and the audit record see one spelling, whatever case the request
+/// used.
+///
+/// `None` when no definition has that name. The caller answers [`TagNameNotFound`] after the
+/// object decision, so a caller who may not change the object's tags learns no tag names.
+async fn load_definition_of_tag_change<C: CatalogStore, A: CarriesTagChange>(
+    catalog_state: C::State,
+    event_ctx: &mut APIEventContext<impl UserProvidedEntity, Unresolved, A>,
     project_id: &ProjectId,
     tag_name: &str,
-    catalog_state: C::State,
-) -> Result<crate::service::TagDefinition, AuthZError> {
-    Ok(
+) -> Result<Option<crate::service::TagDefinition>, AuthZError> {
+    let definition =
         C::get_tag_definition_by_name(project_id, tag_name, TagReadRecency::Latest, catalog_state)
             .await
-            .map_err(RequireTagActionError::from)?
-            .ok_or_else(|| TagNameNotFound::new(tag_name))?,
-    )
+            .map_err(RequireTagActionError::from)?;
+    if let Some(definition) = &definition {
+        let mut action = event_ctx.action().clone();
+        if let Some(change) = action.tag_change_mut() {
+            change.tag_name.clone_from(&definition.name);
+        }
+        event_ctx.override_action(action);
+    }
+    Ok(definition)
 }
 
 /// A tag change whose target and definition both passed authorization. Carries
@@ -2330,20 +2372,20 @@ fn record_current_tag(
     }
 }
 
-/// Authorize applying `tag_name` to an already-authorized `target`: load the definition,
-/// check `Apply` on it with the target, its current tag and the new value, and validate the
-/// target scope and the value against it. Writes nothing.
+/// Authorize applying `tag_name` to an already-authorized `target`: check `Apply` on its
+/// `definition` with the target, its current tag and the new value, and validate the target
+/// scope and the value against it. `definition` is `None` when no definition has the name,
+/// which answers [`TagNameNotFound`]. Writes nothing.
 async fn check_set_tag_on_target<A: Authorizer, C: CatalogStore>(
     authorizer: &A,
     catalog_state: C::State,
     event_ctx: &mut APIEventContext<impl UserProvidedEntity, Unresolved, impl APIEventActions>,
-    project_id: &ProjectId,
     tag_name: &str,
+    definition: Option<crate::service::TagDefinition>,
     value: Option<&str>,
     target: AuthorizedTagTarget,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let definition =
-        load_tag_definition_by_name::<C>(project_id, tag_name, catalog_state.clone()).await?;
+    let definition = definition.ok_or_else(|| TagNameNotFound::new(tag_name))?;
     let current_tag = target.current_tag(definition.tag_definition_id)?;
     record_current_tag(event_ctx, current_tag.as_ref());
     let action = CatalogTagAction::Apply {
@@ -2421,17 +2463,17 @@ async fn apply_set_tag_on_target<C: CatalogStore>(
     })
 }
 
-/// Authorize removing `tag_name` from an already-authorized `target`: load the definition
-/// and check `Remove` on it with the target and its current tag. Writes nothing.
-async fn check_delete_tag_from_target<A: Authorizer, C: CatalogStore>(
+/// Authorize removing `tag_name` from an already-authorized `target`: check `Remove` on its
+/// `definition` with the target and its current tag. `definition` is `None` when no
+/// definition has the name, which answers [`TagNameNotFound`]. Writes nothing.
+async fn check_delete_tag_from_target<A: Authorizer>(
     authorizer: &A,
-    catalog_state: C::State,
     event_ctx: &mut APIEventContext<impl UserProvidedEntity, Unresolved, impl APIEventActions>,
-    project_id: &ProjectId,
     tag_name: &str,
+    definition: Option<crate::service::TagDefinition>,
     target: AuthorizedTagTarget,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let definition = load_tag_definition_by_name::<C>(project_id, tag_name, catalog_state).await?;
+    let definition = definition.ok_or_else(|| TagNameNotFound::new(tag_name))?;
     let current_tag = target.current_tag(definition.tag_definition_id)?;
     record_current_tag(event_ctx, current_tag.as_ref());
     let action = CatalogTagAction::Remove {
@@ -2519,6 +2561,13 @@ async fn authorize_set_warehouse_tag<A: Authorizer + Clone, C: CatalogStore, S: 
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target =
         authorize_warehouse_tag_target(state, event_ctx, project_id, TargetTags::ReadLatest)
             .await?;
@@ -2526,8 +2575,8 @@ async fn authorize_set_warehouse_tag<A: Authorizer + Clone, C: CatalogStore, S: 
         &state.authz,
         state.catalog.clone(),
         event_ctx,
-        project_id,
         tag_name,
+        definition,
         value,
         target,
     )
@@ -2540,18 +2589,17 @@ async fn authorize_delete_warehouse_tag<A: Authorizer + Clone, C: CatalogStore, 
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
-    let target =
-        authorize_warehouse_tag_target(state, event_ctx, project_id, TargetTags::ReadLatest)
-            .await?;
-    check_delete_tag_from_target::<A, C>(
-        &state.authz,
+    let definition = load_definition_of_tag_change::<C, _>(
         state.catalog.clone(),
         event_ctx,
         project_id,
         tag_name,
-        target,
     )
-    .await
+    .await?;
+    let target =
+        authorize_warehouse_tag_target(state, event_ctx, project_id, TargetTags::ReadLatest)
+            .await?;
+    check_delete_tag_from_target(&state.authz, event_ctx, tag_name, definition, target).await
 }
 
 async fn authorize_list_warehouse_tags<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
@@ -2573,6 +2621,13 @@ async fn authorize_set_namespace_tag<A: Authorizer + Clone, C: CatalogStore, S: 
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_namespace_tag_target(
         state,
         event_ctx,
@@ -2585,8 +2640,8 @@ async fn authorize_set_namespace_tag<A: Authorizer + Clone, C: CatalogStore, S: 
         &state.authz,
         state.catalog.clone(),
         event_ctx,
-        project_id,
         tag_name,
+        definition,
         value,
         target,
     )
@@ -2600,6 +2655,13 @@ async fn authorize_delete_namespace_tag<A: Authorizer + Clone, C: CatalogStore, 
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_namespace_tag_target(
         state,
         event_ctx,
@@ -2608,15 +2670,7 @@ async fn authorize_delete_namespace_tag<A: Authorizer + Clone, C: CatalogStore, 
         TargetTags::ReadLatest,
     )
     .await?;
-    check_delete_tag_from_target::<A, C>(
-        &state.authz,
-        state.catalog.clone(),
-        event_ctx,
-        project_id,
-        tag_name,
-        target,
-    )
-    .await
+    check_delete_tag_from_target(&state.authz, event_ctx, tag_name, definition, target).await
 }
 
 async fn authorize_list_namespace_tags<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
@@ -2639,6 +2693,13 @@ async fn authorize_set_table_tag<A: Authorizer + Clone, C: CatalogStore, S: Secr
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_table_tag_target(
         state,
         event_ctx,
@@ -2651,8 +2712,8 @@ async fn authorize_set_table_tag<A: Authorizer + Clone, C: CatalogStore, S: Secr
         &state.authz,
         state.catalog.clone(),
         event_ctx,
-        project_id,
         tag_name,
+        definition,
         value,
         target,
     )
@@ -2666,6 +2727,13 @@ async fn authorize_delete_table_tag<A: Authorizer + Clone, C: CatalogStore, S: S
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_table_tag_target(
         state,
         event_ctx,
@@ -2674,15 +2742,7 @@ async fn authorize_delete_table_tag<A: Authorizer + Clone, C: CatalogStore, S: S
         TargetTags::ReadLatest,
     )
     .await?;
-    check_delete_tag_from_target::<A, C>(
-        &state.authz,
-        state.catalog.clone(),
-        event_ctx,
-        project_id,
-        tag_name,
-        target,
-    )
-    .await
+    check_delete_tag_from_target(&state.authz, event_ctx, tag_name, definition, target).await
 }
 
 async fn authorize_list_table_tags<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
@@ -2707,6 +2767,13 @@ async fn authorize_set_table_column_tag<A: Authorizer + Clone, C: CatalogStore, 
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_table_column_tag_target(
         state,
         event_ctx,
@@ -2720,8 +2787,8 @@ async fn authorize_set_table_column_tag<A: Authorizer + Clone, C: CatalogStore, 
         &state.authz,
         state.catalog.clone(),
         event_ctx,
-        project_id,
         tag_name,
+        definition,
         value,
         target,
     )
@@ -2740,6 +2807,13 @@ async fn authorize_delete_table_column_tag<
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_table_column_tag_target(
         state,
         event_ctx,
@@ -2749,15 +2823,7 @@ async fn authorize_delete_table_column_tag<
         TargetTags::ReadLatest,
     )
     .await?;
-    check_delete_tag_from_target::<A, C>(
-        &state.authz,
-        state.catalog.clone(),
-        event_ctx,
-        project_id,
-        tag_name,
-        target,
-    )
-    .await
+    check_delete_tag_from_target(&state.authz, event_ctx, tag_name, definition, target).await
 }
 
 async fn authorize_list_table_column_tags<
@@ -2843,6 +2909,13 @@ async fn authorize_set_view_tag<A: Authorizer + Clone, C: CatalogStore, S: Secre
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_view_tag_target(
         state,
         event_ctx,
@@ -2855,8 +2928,8 @@ async fn authorize_set_view_tag<A: Authorizer + Clone, C: CatalogStore, S: Secre
         &state.authz,
         state.catalog.clone(),
         event_ctx,
-        project_id,
         tag_name,
+        definition,
         value,
         target,
     )
@@ -2870,6 +2943,13 @@ async fn authorize_delete_view_tag<A: Authorizer + Clone, C: CatalogStore, S: Se
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_view_tag_target(
         state,
         event_ctx,
@@ -2878,15 +2958,7 @@ async fn authorize_delete_view_tag<A: Authorizer + Clone, C: CatalogStore, S: Se
         TargetTags::ReadLatest,
     )
     .await?;
-    check_delete_tag_from_target::<A, C>(
-        &state.authz,
-        state.catalog.clone(),
-        event_ctx,
-        project_id,
-        tag_name,
-        target,
-    )
-    .await
+    check_delete_tag_from_target(&state.authz, event_ctx, tag_name, definition, target).await
 }
 
 async fn authorize_list_view_tags<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
@@ -2913,6 +2985,13 @@ async fn authorize_set_generic_table_tag<A: Authorizer + Clone, C: CatalogStore,
     tag_name: &str,
     value: Option<&str>,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_generic_table_tag_target(
         state,
         event_ctx,
@@ -2925,8 +3004,8 @@ async fn authorize_set_generic_table_tag<A: Authorizer + Clone, C: CatalogStore,
         &state.authz,
         state.catalog.clone(),
         event_ctx,
-        project_id,
         tag_name,
+        definition,
         value,
         target,
     )
@@ -2948,6 +3027,13 @@ async fn authorize_delete_generic_table_tag<
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<AuthorizedTagChange, AuthZError> {
+    let definition = load_definition_of_tag_change::<C, _>(
+        state.catalog.clone(),
+        event_ctx,
+        project_id,
+        tag_name,
+    )
+    .await?;
     let target = authorize_generic_table_tag_target(
         state,
         event_ctx,
@@ -2956,15 +3042,7 @@ async fn authorize_delete_generic_table_tag<
         TargetTags::ReadLatest,
     )
     .await?;
-    check_delete_tag_from_target::<A, C>(
-        &state.authz,
-        state.catalog.clone(),
-        event_ctx,
-        project_id,
-        tag_name,
-        target,
-    )
-    .await
+    check_delete_tag_from_target(&state.authz, event_ctx, tag_name, definition, target).await
 }
 
 async fn authorize_list_generic_table_tags<

@@ -393,7 +393,7 @@ When a field appears:
 | `update_kinds`          | Array  | Commit only. The kinds of update the commit contains; `[]` when it names none |
 | `requested_provider_id` | String | The role provider the client named                   |
 | `requested_source_id`   | String | The source identifier the client named               |
-| `tag_name`              | String | `manage_tags` only. The tag the request sets or removes, by name |
+| `tag_name`              | String | `manage_tags` only. The tag the request sets or removes, by the name its definition has |
 | `column_name`           | String | `manage_tags` only. The column, for a column tag        |
 | `tag_change`            | String | `manage_tags` only. `set` or `remove`                   |
 | `new_tag_value`         | String | `manage_tags` only. The value a set writes. Absent for a marker, a tag without a value, and for a remove |

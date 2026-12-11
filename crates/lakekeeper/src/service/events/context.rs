@@ -270,7 +270,8 @@ pub enum ActionContextKey {
     TableId(String),
     /// `set` when a tag change sets the tag, `remove` when it removes it.
     TagChange(Wire<TagValueChange>),
-    /// The tag a tag change addresses, as the request names it.
+    /// The tag a tag change addresses, as its definition spells it; as the request names it
+    /// when no definition has that name.
     TagName(String),
     /// The branch or tag references the commit targets.
     TargetRefs(Vec<String>),

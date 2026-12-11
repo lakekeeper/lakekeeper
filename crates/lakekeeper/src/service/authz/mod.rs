@@ -663,7 +663,8 @@ impl EventAction for CatalogProjectAction {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct TagChange {
-    /// Name of the tag, as the request names it.
+    /// Name of the tag, as its definition spells it, whatever case the request used. A name
+    /// that matches no definition stays as the request spells it, and the change fails.
     pub tag_name: String,
     /// Name of the column, for a column tag. `None`: the tag is on the object itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -389,14 +389,15 @@ async fn test_example_policies_decide_tag_changes(pool: PgPool) {
     );
 
     // 2. Only `steward` lowers `sensitivity`: through the value `customers` inherits from the
-    // namespace, then through its own value.
-    assert_eq!(
-        outcome(
-            f.set_table_tag("analyst", customers, "sensitivity", "public")
-                .await
-        ),
-        Err(403)
-    );
+    // namespace, then through its own value. The change names the tag as its definition does,
+    // whatever case the request uses.
+    for tag in ["sensitivity", "SENSITIVITY"] {
+        assert_eq!(
+            outcome(f.set_table_tag("analyst", customers, tag, "public").await),
+            Err(403),
+            "{tag}"
+        );
+    }
     assert_eq!(
         outcome(
             f.set_table_tag("steward", customers, "sensitivity", "public")
@@ -455,6 +456,55 @@ async fn test_example_policies_decide_tag_changes(pool: PgPool) {
     assert_eq!(
         f.table_tags(customers).await,
         vec![("sensitivity".to_string(), Some("internal".to_string()))]
+    );
+}
+
+/// A tag change answers for its table before its tag, whether or not the tag exists: a hidden
+/// table answers that the table does not exist, a refused `manage_tags` that the caller may
+/// not change its tags. Only a change the table allows answers that the tag does not exist, so
+/// the answer tells no other caller which tag names exist.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_a_tag_change_answers_for_its_table_before_its_tag(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let f = fixture(pool, authz.clone()).await;
+    let error_of = |result: lakekeeper::api::Result<AppliedTag>| {
+        let error = result.expect_err("the change must fail").error;
+        (error.code, error.r#type)
+    };
+
+    let customers = format!("table:{}/{}", f.warehouse_id, f.customers);
+    authz.hide(&customers);
+    for tag in ["sensitivity", "missing"] {
+        assert_eq!(
+            error_of(
+                f.set_table_tag("analyst", f.customers, tag, "internal")
+                    .await
+            ),
+            (404, "NoSuchTableException".to_string()),
+            "hidden table, tag {tag}"
+        );
+    }
+    authz.unhide(&customers);
+
+    authz.block_action("table:ManageTags");
+    for tag in ["sensitivity", "missing"] {
+        assert_eq!(
+            error_of(
+                f.set_table_tag("analyst", f.customers, tag, "internal")
+                    .await
+            ),
+            (403, "TableActionForbidden".to_string()),
+            "refused manage_tags, tag {tag}"
+        );
+    }
+    authz.unblock_action("table:ManageTags");
+
+    assert_eq!(
+        error_of(
+            f.set_table_tag("analyst", f.customers, "missing", "internal")
+                .await
+        ),
+        (404, "TagNameNotFound".to_string())
     );
 }
 

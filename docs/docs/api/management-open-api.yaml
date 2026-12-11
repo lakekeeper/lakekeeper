@@ -17275,7 +17275,9 @@ components:
           description: 'Name of the column, for a column tag. `None`: the tag is on the object itself.'
         tag_name:
           type: string
-          description: Name of the tag, as the request names it.
+          description: |-
+            Name of the tag, as its definition spells it, whatever case the request used. A name
+            that matches no definition stays as the request spells it, and the change fails.
     TagDefinition:
       type: object
       required:
