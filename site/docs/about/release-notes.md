@@ -20,7 +20,7 @@ _[Subscribe by email](subscribe.md) to hear about new releases, or **Watch → R
 
 ### Features
 
-- **Console v0.35.0:** S3 warehouses have an "Allow object tagging" switch, and the warehouse page shows the setting. See [Object Tags](https://docs.lakekeeper.io/docs/0.15.x/storage-s3/#object-tags). LoQE is now called SQL; old `/loqe` links still work. Queries can be pinned in the navigation ([#2397](https://github.com/lakekeeper/lakekeeper/pull/2397)).
+- **Console v0.35.0:** S3 warehouses have an "Allow object tagging" switch, and the warehouse page shows the setting. See [Object Tags](https://docs.lakekeeper.io/docs/0.15.x/storage-s3/#object-tags). LoQE is now called SQL; old `/loqe` links still work. ([#2397](https://github.com/lakekeeper/lakekeeper/pull/2397)).
 
 ## v0.15.2 (2026-12-10)
 
