@@ -10752,7 +10752,9 @@ components:
             - $ref: '#/components/schemas/TagChange'
               description: |-
                 The tag change asked about. `None`: no specific change, as in the allowed-actions
-                listing or a batch check that names none.
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperGenericTableActionMove:
       type: object
       description: |-
@@ -11367,7 +11369,9 @@ components:
             - $ref: '#/components/schemas/TagChange'
               description: |-
                 The tag change asked about. `None`: no specific change, as in the allowed-actions
-                listing or a batch check that names none.
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperNamespaceActionMove:
       type: object
       description: |-
@@ -12468,7 +12472,9 @@ components:
             - $ref: '#/components/schemas/TagChange'
               description: |-
                 The tag change asked about. `None`: no specific change, as in the allowed-actions
-                listing or a batch check that names none.
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperTableActionMove:
       type: object
       description: |-
@@ -12969,7 +12975,9 @@ components:
             - $ref: '#/components/schemas/TagChange'
               description: |-
                 The tag change asked about. `None`: no specific change, as in the allowed-actions
-                listing or a batch check that names none.
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperViewActionMove:
       type: object
       description: |-
@@ -13604,7 +13612,9 @@ components:
             - $ref: '#/components/schemas/TagChange'
               description: |-
                 The tag change asked about. `None`: no specific change, as in the allowed-actions
-                listing or a batch check that names none.
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperWarehouseActionModifySoftDeletion:
       type: object
       required:

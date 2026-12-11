@@ -1203,7 +1203,9 @@ pub enum CatalogWarehouseAction {
     /// Attach/detach governance tags on this warehouse.
     ManageTags {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
-        /// listing or a batch check that names none.
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
@@ -1507,7 +1509,9 @@ pub enum CatalogNamespaceAction {
     /// Attach/detach governance tags on this namespace.
     ManageTags {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
-        /// listing or a batch check that names none.
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
@@ -1848,7 +1852,9 @@ pub enum CatalogTableAction {
     /// Attach/detach governance tags on this table and its columns.
     ManageTags {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
-        /// listing or a batch check that names none.
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
@@ -2121,7 +2127,9 @@ pub enum CatalogViewAction {
     /// Attach/detach governance tags on this view.
     ManageTags {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
-        /// listing or a batch check that names none.
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
@@ -2258,7 +2266,9 @@ pub enum CatalogGenericTableAction {
     /// Attach/detach governance tags on this generic table.
     ManageTags {
         /// The tag change asked about. `None`: no specific change, as in the allowed-actions
-        /// listing or a batch check that names none.
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
         change: Option<TagChange>,
