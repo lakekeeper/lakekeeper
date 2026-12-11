@@ -462,7 +462,8 @@ async fn test_example_policies_decide_tag_changes(pool: PgPool) {
 /// A tag change answers for its table before its tag, whether or not the tag exists: a hidden
 /// table answers that the table does not exist, a refused `manage_tags` that the caller may
 /// not change its tags. Only a change the table allows answers that the tag does not exist, so
-/// the answer tells no other caller which tag names exist.
+/// the answer tells no other caller which tag names exist. A name no definition can have, one
+/// with a NUL character, answers the same way.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_a_tag_change_answers_for_its_table_before_its_tag(pool: PgPool) {
     let authz = HidingAuthorizer::new();
@@ -474,7 +475,7 @@ async fn test_a_tag_change_answers_for_its_table_before_its_tag(pool: PgPool) {
 
     let customers = format!("table:{}/{}", f.warehouse_id, f.customers);
     authz.hide(&customers);
-    for tag in ["sensitivity", "missing"] {
+    for tag in ["sensitivity", "missing", "miss\0ing"] {
         assert_eq!(
             error_of(
                 f.set_table_tag("analyst", f.customers, tag, "internal")
@@ -487,7 +488,7 @@ async fn test_a_tag_change_answers_for_its_table_before_its_tag(pool: PgPool) {
     authz.unhide(&customers);
 
     authz.block_action("table:ManageTags");
-    for tag in ["sensitivity", "missing"] {
+    for tag in ["sensitivity", "missing", "miss\0ing"] {
         assert_eq!(
             error_of(
                 f.set_table_tag("analyst", f.customers, tag, "internal")
@@ -499,13 +500,16 @@ async fn test_a_tag_change_answers_for_its_table_before_its_tag(pool: PgPool) {
     }
     authz.unblock_action("table:ManageTags");
 
-    assert_eq!(
-        error_of(
-            f.set_table_tag("analyst", f.customers, "missing", "internal")
-                .await
-        ),
-        (404, "TagNameNotFound".to_string())
-    );
+    for tag in ["missing", "miss\0ing"] {
+        assert_eq!(
+            error_of(
+                f.set_table_tag("analyst", f.customers, tag, "internal")
+                    .await
+            ),
+            (404, "TagNameNotFound".to_string()),
+            "allowed change, tag {tag}"
+        );
+    }
 }
 
 /// The allowed-actions listing of a definition asks about no specific change, so policies on

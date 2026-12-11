@@ -2334,6 +2334,10 @@ async fn load_definition_of_tag_change<C: CatalogStore, A: CarriesTagChange>(
     project_id: &ProjectId,
     tag_name: &str,
 ) -> Result<Option<crate::service::TagDefinition>, AuthZError> {
+    // Postgres text cannot hold NUL, so no definition has such a name.
+    if tag_name.contains('\0') {
+        return Ok(None);
+    }
     let definition =
         C::get_tag_definition_by_name(project_id, tag_name, TagReadRecency::Latest, catalog_state)
             .await
