@@ -613,9 +613,10 @@ impl CatalogStore for super::PostgresBackend {
     async fn get_tag_definition_by_name_impl(
         project_id: &ProjectId,
         name: &str,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Option<TagDefinition>, CatalogBackendError> {
-        get_tag_definition_by_name(project_id, name, &catalog_state.read_pool()).await
+        get_tag_definition_by_name(project_id, name, &tag_read_pool(&catalog_state, recency)).await
     }
 
     async fn list_tag_definitions_impl(
@@ -628,9 +629,10 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn get_tag_allowed_values_impl(
         tag_definition_id: TagDefinitionId,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<String>, CatalogBackendError> {
-        get_tag_allowed_values(tag_definition_id, &catalog_state.read_pool()).await
+        get_tag_allowed_values(tag_definition_id, &tag_read_pool(&catalog_state, recency)).await
     }
 
     async fn update_tag_definition_impl<'a>(
@@ -693,11 +695,7 @@ impl CatalogStore for super::PostgresBackend {
         recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        let pool = match recency {
-            TagReadRecency::MayLag => catalog_state.read_pool(),
-            TagReadRecency::Latest => catalog_state.write_pool(),
-        };
-        list_tags_on_targets(reads, &pool).await
+        list_tags_on_targets(reads, &tag_read_pool(&catalog_state, recency)).await
     }
 
     async fn list_tag_attachments_impl(
@@ -1661,5 +1659,13 @@ impl CatalogStore for super::PostgresBackend {
             transaction,
         )
         .await
+    }
+}
+
+/// The pool that answers a tag read as recent as `recency` asks.
+fn tag_read_pool(catalog_state: &CatalogState, recency: TagReadRecency) -> sqlx::PgPool {
+    match recency {
+        TagReadRecency::MayLag => catalog_state.read_pool(),
+        TagReadRecency::Latest => catalog_state.write_pool(),
     }
 }

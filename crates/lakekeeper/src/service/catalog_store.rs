@@ -1266,10 +1266,11 @@ where
     ) -> Result<Option<TagDefinition>, CatalogBackendError>;
 
     /// Case-insensitive name lookup within the project (matches the `lower(name)`
-    /// unique index).
+    /// unique index). `recency` says whether the row may lag behind the latest write.
     async fn get_tag_definition_by_name_impl(
         project_id: &ProjectId,
         name: &str,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Option<TagDefinition>, CatalogBackendError>;
 
@@ -1280,8 +1281,10 @@ where
     ) -> Result<ListTagDefinitionsResponse, ListTagDefinitionsError>;
 
     /// The permitted values of an enumerated definition, sorted; empty for other kinds.
+    /// `recency` says whether the rows may lag behind the latest write.
     async fn get_tag_allowed_values_impl(
         tag_definition_id: TagDefinitionId,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<String>, CatalogBackendError>;
 

@@ -410,14 +410,12 @@ pub enum TagsToRead {
     },
 }
 
-/// How recent the rows of [`CatalogStore::list_tags_on_targets_impl`] must be.
-///
-/// [`CatalogStore::list_tags_on_targets_impl`]: crate::service::CatalogStore::list_tags_on_targets_impl
+/// How recent the rows of a tag read must be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagReadRecency {
     /// The rows may lag behind the latest write, as a read replica answers.
     MayLag,
-    /// The rows include every committed write: for a read that a write compares against.
+    /// The rows include every committed write: for a read that decides what a write does.
     Latest,
 }
 
@@ -1131,9 +1129,10 @@ where
     async fn get_tag_definition_by_name(
         project_id: &ProjectId,
         name: &str,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Option<TagDefinition>, CatalogBackendError> {
-        Self::get_tag_definition_by_name_impl(project_id, name, catalog_state).await
+        Self::get_tag_definition_by_name_impl(project_id, name, recency, catalog_state).await
     }
 
     async fn list_tag_definitions(
@@ -1146,9 +1145,10 @@ where
 
     async fn get_tag_allowed_values(
         tag_definition_id: TagDefinitionId,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<String>, CatalogBackendError> {
-        Self::get_tag_allowed_values_impl(tag_definition_id, catalog_state).await
+        Self::get_tag_allowed_values_impl(tag_definition_id, recency, catalog_state).await
     }
 
     async fn update_tag_definition<'a>(

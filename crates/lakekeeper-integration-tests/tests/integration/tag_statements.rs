@@ -1033,16 +1033,20 @@ impl Fixture {
 }
 
 /// `ctx` with a read pool that answers like a read replica that has seen no tag write yet: every
-/// tag read through it comes back empty. Writes and all other reads are unchanged.
+/// tag, tag definition and allowed value read through it comes back empty. Writes and all other
+/// reads are unchanged.
 async fn with_replica_without_tags(ctx: &Ctx, pool: &PgPool) -> Ctx {
-    sqlx::query("CREATE SCHEMA replica_without_tags")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("CREATE VIEW replica_without_tags.tag AS SELECT * FROM public.tag WHERE false")
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "CREATE SCHEMA replica_without_tags;
+        CREATE VIEW replica_without_tags.tag AS SELECT * FROM public.tag WHERE false;
+        CREATE VIEW replica_without_tags.tag_definition
+            AS SELECT * FROM public.tag_definition WHERE false;
+        CREATE VIEW replica_without_tags.tag_allowed_value
+            AS SELECT * FROM public.tag_allowed_value WHERE false;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     let options = pool
         .connect_options()
         .as_ref()
@@ -1054,8 +1058,9 @@ async fn with_replica_without_tags(ctx: &Ctx, pool: &PgPool) -> Ctx {
     ctx
 }
 
-/// A tag change reads the tag it changes with every committed write. A read replica that has
-/// not seen the tag yet does not make changing or removing it conflict.
+/// A tag change reads the tag it changes, its definition and the definition's allowed values
+/// with every committed write. A read replica that has not seen them yet neither hides the
+/// definition nor makes changing or removing the tag conflict.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_tag_change_reads_its_tag_past_a_lagging_replica(pool: PgPool) {
     let fixture = Fixture::new(pool.clone()).await;
@@ -1070,7 +1075,8 @@ async fn a_tag_change_reads_its_tag_past_a_lagging_replica(pool: PgPool) {
                 TagScope::View,
                 TagScope::GenericTable,
             ])
-            .value_kind(TagValueKind::FreeText)
+            .value_kind(TagValueKind::Enumerated)
+            .allowed_values(Some(vec!["a".to_string(), "b".to_string()]))
             .build(),
         fixture.ctx.clone(),
         fixture.project_metadata(),

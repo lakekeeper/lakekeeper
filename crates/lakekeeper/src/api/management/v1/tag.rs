@@ -21,8 +21,8 @@ use crate::{
         ColumnNotFound, CreateTagDefinitionError, DeleteTagDefinitionError, GenericTableId,
         InvalidTagDefinition, LoadTableError, NamespaceId, RemoveTagError, Result, SecretStore,
         State, TableId, TabularId, TabularListFlags, TagAttachmentFilter, TagDefinitionId,
-        TagDefinitionReserved, TagId, TagNameNotFound, TagScope, TagSource, TagTarget,
-        TagTargetNotFound, TagValueKind, TagValueSpec, TagWithName, Transaction,
+        TagDefinitionReserved, TagId, TagNameNotFound, TagReadRecency, TagScope, TagSource,
+        TagTarget, TagTargetNotFound, TagValueKind, TagValueSpec, TagWithName, Transaction,
         UpdateTagDefinitionError, UpdateTagDefinitionRequest as CatalogUpdateTagDefinitionRequest,
         ViewId, WarehouseStatus,
         authz::{
@@ -1709,11 +1709,12 @@ async fn authorize_list_tag_definitions<A: Authorizer, C: CatalogStore>(
 
     // -------------------- Business Logic --------------------
     if let Some(name) = &query.name {
-        let tag_definitions = C::get_tag_definition_by_name(project_id, name, catalog_state)
-            .await
-            .map_err(crate::service::ListTagDefinitionsError::from)?
-            .into_iter()
-            .collect();
+        let tag_definitions =
+            C::get_tag_definition_by_name(project_id, name, TagReadRecency::MayLag, catalog_state)
+                .await
+                .map_err(crate::service::ListTagDefinitionsError::from)?
+                .into_iter()
+                .collect();
         return Ok(crate::service::ListTagDefinitionsResponse {
             tag_definitions,
             next_page_token: None,
@@ -1788,7 +1789,7 @@ async fn authorize_get_tag_definition<A: Authorizer, C: CatalogStore>(
     // -------------------- Business Logic --------------------
     let allowed_values = if tag_definition.value_kind == TagValueKind::Enumerated {
         Some(
-            C::get_tag_allowed_values(tag_definition_id, catalog_state)
+            C::get_tag_allowed_values(tag_definition_id, TagReadRecency::MayLag, catalog_state)
                 .await
                 .map_err(RequireTagActionError::from)?,
         )
@@ -2298,7 +2299,7 @@ async fn load_tag_definition_by_name<C: CatalogStore>(
     catalog_state: C::State,
 ) -> Result<crate::service::TagDefinition, AuthZError> {
     Ok(
-        C::get_tag_definition_by_name(project_id, tag_name, catalog_state)
+        C::get_tag_definition_by_name(project_id, tag_name, TagReadRecency::Latest, catalog_state)
             .await
             .map_err(RequireTagActionError::from)?
             .ok_or_else(|| TagNameNotFound::new(tag_name))?,
@@ -2362,9 +2363,13 @@ async fn check_set_tag_on_target<A: Authorizer, C: CatalogStore>(
         .await?;
     validate_tag_scope(&definition.scope, target.target.scope()).map_err(ApplyTagError::from)?;
     let allowed_values = if definition.value_kind == TagValueKind::Enumerated {
-        C::get_tag_allowed_values(definition.tag_definition_id, catalog_state)
-            .await
-            .map_err(RequireTagActionError::from)?
+        C::get_tag_allowed_values(
+            definition.tag_definition_id,
+            TagReadRecency::Latest,
+            catalog_state,
+        )
+        .await
+        .map_err(RequireTagActionError::from)?
     } else {
         Vec::new()
     };
