@@ -15,9 +15,9 @@ use crate::{
     ProjectId, SecretId,
     audit::audit_part,
     service::{
-        CatalogBackendError, ConnectionId, ProjectIdNotFoundError, define_transparent_error,
-        events::context::ActionContextKey, impl_error_stack_methods, impl_from_with_detail,
-        secrets::SecretInStorage,
+        CONCURRENT_UPDATE_ERROR_TYPE, CatalogBackendError, ConnectionId, ProjectIdNotFoundError,
+        define_transparent_error, events::context::ActionContextKey, impl_error_stack_methods,
+        impl_from_with_detail, secrets::SecretInStorage,
     },
 };
 
@@ -136,17 +136,94 @@ pub struct CreateConnectionRequest {
     pub name: String,
     pub profile: ConnectionProfile,
     pub secret_id: SecretId,
+    /// The database that the login reached when Lakekeeper tested it.
+    pub database: PostgresDatabaseIdentity,
 }
 
-/// Changes to a connection; `None` keeps the stored value.
-#[derive(Debug, Clone, Default, PartialEq, Eq, typed_builder::TypedBuilder)]
-pub struct ConnectionUpdate {
-    #[builder(default, setter(strip_option))]
-    pub name: Option<String>,
-    #[builder(default, setter(strip_option))]
-    pub profile: Option<ConnectionProfile>,
-    #[builder(default, setter(strip_option))]
-    pub secret_id: Option<SecretId>,
+/// A change to a connection. The store applies it with [`ConnectionUpdate::apply`] to the
+/// connection as stored when the change runs, so changes to other parts of the connection that
+/// were saved in the meantime are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionUpdate {
+    Rename(String),
+    Settings(ConnectionSettings),
+    /// A new login that Lakekeeper tested against `endpoint`, where it reached `database`.
+    Login {
+        secret_id: SecretId,
+        endpoint: ConnectionEndpoint,
+        database: PostgresDatabaseIdentity,
+    },
+    /// A new endpoint and a login that Lakekeeper tested against it.
+    Endpoint {
+        endpoint: ConnectionEndpoint,
+        secret_id: SecretId,
+    },
+}
+
+/// What a [`ConnectionUpdate`] stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionWrite {
+    pub name: String,
+    pub profile: ConnectionProfile,
+    pub secret_id: SecretId,
+    /// Delete the stored database, so the next sync matches objects by name only.
+    pub forget_database: bool,
+}
+
+impl ConnectionUpdate {
+    /// Applies the change to `connection`. `stored_database` is the database that the last sync
+    /// read, or that the login reached at creation.
+    ///
+    /// # Errors
+    /// A new login fails if the endpoint changed after Lakekeeper tested the login, or if the login
+    /// reaches a different database than the stored one: only a new endpoint may switch the
+    /// connection to another database.
+    pub fn apply(
+        self,
+        connection: &Connection,
+        stored_database: Option<&PostgresDatabaseIdentity>,
+    ) -> Result<ConnectionWrite, UpdateConnectionError> {
+        let mut write = ConnectionWrite {
+            name: connection.name.clone(),
+            profile: connection.profile.clone(),
+            secret_id: connection.secret_id,
+            forget_database: false,
+        };
+        match self {
+            Self::Rename(name) => write.name = name,
+            Self::Settings(settings) => write.profile = write.profile.with_settings(settings),
+            Self::Login {
+                secret_id,
+                endpoint,
+                database,
+            } => {
+                if connection.profile.endpoint() != endpoint {
+                    return Err(ConnectionChanged::new(connection.connection_id).into());
+                }
+                if stored_database.is_some_and(|stored| *stored != database) {
+                    return Err(LoginReachesAnotherDatabase::new(connection.connection_id).into());
+                }
+                write.secret_id = secret_id;
+            }
+            Self::Endpoint {
+                endpoint,
+                secret_id,
+            } => {
+                write.profile = write.profile.with_endpoint(endpoint);
+                write.secret_id = secret_id;
+                write.forget_database = true;
+            }
+        }
+        Ok(write)
+    }
+}
+
+/// A connection after an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedConnection {
+    pub connection: Connection,
+    /// The login that the update replaced. Delete it from the secret store after the commit.
+    pub replaced_secret_id: Option<SecretId>,
 }
 
 #[derive(thiserror::Error, Debug, PartialEq)]
@@ -213,12 +290,135 @@ define_transparent_error! {
     ]
 }
 
+#[derive(thiserror::Error, Debug, PartialEq)]
+#[error(
+    "Connection '{connection_id}' changed while this request was running. Send the request again."
+)]
+pub struct ConnectionChanged {
+    pub connection_id: ConnectionId,
+    pub stack: Vec<String>,
+}
+impl ConnectionChanged {
+    #[must_use]
+    pub fn new(connection_id: ConnectionId) -> Self {
+        Self {
+            connection_id,
+            stack: Vec::new(),
+        }
+    }
+}
+impl_error_stack_methods!(ConnectionChanged);
+impl From<ConnectionChanged> for ErrorModel {
+    fn from(err: ConnectionChanged) -> Self {
+        ErrorModel::builder()
+            .r#type(CONCURRENT_UPDATE_ERROR_TYPE)
+            .code(StatusCode::CONFLICT.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
+#[derive(thiserror::Error, Debug, PartialEq)]
+#[error(
+    "The new login reaches a different database than connection '{connection_id}' reached before. To use that database, set the connection's endpoint again and send this login with it."
+)]
+pub struct LoginReachesAnotherDatabase {
+    pub connection_id: ConnectionId,
+    pub stack: Vec<String>,
+}
+impl LoginReachesAnotherDatabase {
+    #[must_use]
+    pub fn new(connection_id: ConnectionId) -> Self {
+        Self {
+            connection_id,
+            stack: Vec::new(),
+        }
+    }
+}
+impl_error_stack_methods!(LoginReachesAnotherDatabase);
+impl From<LoginReachesAnotherDatabase> for ErrorModel {
+    fn from(err: LoginReachesAnotherDatabase) -> Self {
+        ErrorModel::builder()
+            .r#type("ConnectionLoginReachesAnotherDatabase")
+            .code(StatusCode::CONFLICT.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
 define_transparent_error! {
     pub enum UpdateConnectionError,
     stack_message: "Error updating connection in catalog",
     variants: [
         ConnectionIdNotFound,
         ConnectionAlreadyExists,
+        ConnectionChanged,
+        LoginReachesAnotherDatabase,
         CatalogBackendError,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use super::*;
+
+    fn endpoint(database: &str) -> ConnectionEndpoint {
+        ConnectionEndpoint::Postgres(PostgresEndpoint {
+            host: PostgresHost::try_from("localhost".to_string()).unwrap(),
+            port: 5432,
+            database: database.to_string(),
+            tls_mode: PostgresTlsMode::Disable,
+            root_certificate: None,
+        })
+    }
+
+    #[test]
+    fn a_login_tested_against_a_replaced_endpoint_is_refused() {
+        let ConnectionEndpoint::Postgres(sales) = endpoint("sales");
+        let connection = Connection {
+            connection_id: ConnectionId::new_random(),
+            project_id: ProjectId::new_random(),
+            name: "sales".to_string(),
+            profile: ConnectionProfile::Postgres(PostgresConnectionProfile {
+                endpoint: sales,
+                settings: PostgresConnectionSettings {
+                    missing_object_grace_seconds: NonZeroU64::new(60).unwrap(),
+                },
+            }),
+            secret_id: SecretId::from(uuid::Uuid::now_v7()),
+            version: 3,
+            created_at: Utc::now(),
+            updated_at: None,
+        };
+        let database = PostgresDatabaseIdentity {
+            system_identifier: 7,
+            database_oid: 16384,
+        };
+        let login = |endpoint| ConnectionUpdate::Login {
+            secret_id: SecretId::from(uuid::Uuid::now_v7()),
+            endpoint,
+            database,
+        };
+
+        // The endpoint changed between the login check and the update.
+        let err = login(endpoint("orders"))
+            .apply(&connection, Some(&database))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            UpdateConnectionError::ConnectionChanged(ConnectionChanged { connection_id, .. })
+                if connection_id == connection.connection_id
+        ));
+
+        let write = login(endpoint("sales"))
+            .apply(&connection, Some(&database))
+            .unwrap();
+        assert_eq!(write.profile, connection.profile);
+        assert_ne!(write.secret_id, connection.secret_id);
+        assert!(!write.forget_database);
+    }
 }

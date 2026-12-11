@@ -24,7 +24,8 @@ use crate::{
         },
         connections::{
             self, ConnectionEndpoint, ConnectionLogin, ConnectionProfile, ConnectionSettings,
-            ConnectionUpdate, identify_postgres_database,
+            ConnectionUpdate, PostgresDatabaseIdentity, UpdatedConnection,
+            identify_postgres_database,
         },
         events::{APIEventContext, context::Unresolved},
         storage::validation::ProbeDeadlines,
@@ -166,7 +167,7 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
             profile,
             login,
         } = request;
-        check_login(
+        let database = check_login(
             &profile.endpoint(),
             login.clone(),
             event_ctx.request_metadata(),
@@ -184,6 +185,7 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 .name(name)
                 .profile(profile)
                 .secret_id(secret_id)
+                .database(database)
                 .build(),
             &mut connection_id,
         )
@@ -272,12 +274,13 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
         let (_event_ctx, _connection) = event_ctx.record_authorization_result(authz_result)?;
-        update_connection::<C>(
+        let updated = update_connection::<C>(
             context.v1_state.catalog,
             connection_id,
-            ConnectionUpdate::builder().name(request.new_name).build(),
+            ConnectionUpdate::Rename(request.new_name),
         )
-        .await
+        .await?;
+        Ok(updated.connection.into())
     }
 
     async fn update_connection_settings(
@@ -298,15 +301,14 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &event_ctx,
         )
         .await;
-        let (_event_ctx, connection) = event_ctx.record_authorization_result(authz_result)?;
-        update_connection::<C>(
+        let (_event_ctx, _connection) = event_ctx.record_authorization_result(authz_result)?;
+        let updated = update_connection::<C>(
             context.v1_state.catalog,
             connection_id,
-            ConnectionUpdate::builder()
-                .profile(connection.profile.with_settings(request.settings))
-                .build(),
+            ConnectionUpdate::Settings(request.settings),
         )
-        .await
+        .await?;
+        Ok(updated.connection.into())
     }
 
     async fn update_connection_login(
@@ -328,8 +330,9 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
         let (event_ctx, connection) = event_ctx.record_authorization_result(authz_result)?;
-        check_login(
-            &connection.profile.endpoint(),
+        let endpoint = connection.profile.endpoint();
+        let database = check_login(
+            &endpoint,
             request.login.clone(),
             event_ctx.request_metadata(),
         )
@@ -337,9 +340,13 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
         replace_login::<C, S>(
             context.v1_state.catalog,
             &context.v1_state.secrets,
-            &connection,
+            connection_id,
             request.login,
-            ConnectionUpdate::default(),
+            |secret_id| ConnectionUpdate::Login {
+                secret_id,
+                endpoint,
+                database,
+            },
         )
         .await
     }
@@ -365,45 +372,37 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &event_ctx,
         )
         .await;
-        let (event_ctx, connection) = event_ctx.record_authorization_result(authz_result)?;
-        // A new database under the endpoint is matched by name at the next sync.
+        let (event_ctx, _connection) = event_ctx.record_authorization_result(authz_result)?;
         check_login(&endpoint, login.clone(), event_ctx.request_metadata()).await?;
-        let profile = connection.profile.clone().with_endpoint(endpoint);
         replace_login::<C, S>(
             context.v1_state.catalog,
             &context.v1_state.secrets,
-            &connection,
+            connection_id,
             login,
-            ConnectionUpdate::builder().profile(profile).build(),
+            |secret_id| ConnectionUpdate::Endpoint {
+                endpoint,
+                secret_id,
+            },
         )
         .await
     }
 }
 
-/// Tests `login` by connecting to the database at `endpoint`. The test ends at two thirds of
-/// `LAKEKEEPER__MAX_REQUEST_TIME`, counted from the arrival of the request, so the caller gets
-/// this error and not a request timeout.
+/// Tests `login` by connecting to the database at `endpoint`, and returns the identity of the
+/// database it reached. The test ends at two thirds of `LAKEKEEPER__MAX_REQUEST_TIME`, counted from
+/// the arrival of the request, so the caller gets this error and not a request timeout.
 async fn check_login(
     endpoint: &ConnectionEndpoint,
     login: ConnectionLogin,
     request_metadata: &RequestMetadata,
-) -> Result<()> {
+) -> Result<PostgresDatabaseIdentity> {
     let ConnectionEndpoint::Postgres(endpoint) = endpoint;
     let deadline =
         ProbeDeadlines::from_request_limit(request_metadata.received_at(), CONFIG.max_request_time)
             .probes;
-    match tokio::time::timeout_at(deadline, identify_postgres_database(endpoint, login)).await {
-        Ok(checked) => checked.map(|_| ()).map_err(|e| ErrorModel::from(e).into()),
-        Err(_) => Err(ErrorModel::bad_request(
-            "Lakekeeper could not connect to the database with the given address and login",
-            "PostgresLoginCheckFailed",
-            None,
-        )
-        .append_detail(
-            "The check did not finish within two thirds of LAKEKEEPER__MAX_REQUEST_TIME, counted from the arrival of the request",
-        )
-        .into()),
-    }
+    identify_postgres_database(endpoint, login, deadline)
+        .await
+        .map_err(|e| ErrorModel::from(e).into())
 }
 
 async fn authorize_connection_action<A: Authorizer, C: CatalogStore>(
@@ -455,48 +454,38 @@ async fn update_connection<C: CatalogStore>(
     catalog_state: C::State,
     connection_id: ConnectionId,
     update: ConnectionUpdate,
-) -> Result<Connection> {
+) -> Result<UpdatedConnection> {
     let mut transaction = C::Transaction::begin_write(catalog_state).await?;
-    let connection =
+    let updated =
         C::update_connection_impl(connection_id, update, transaction.transaction()).await?;
     transaction.commit().await?;
-    Ok(connection.into())
+    Ok(updated)
 }
 
-/// Stores `login` as the connection's new login, together with `update`, and deletes the old
-/// login once that is committed.
+/// Stores `login` in the secret store and saves the update that `update` builds with its id. Once
+/// that is committed, deletes the login it replaced; if it failed, deletes the new one.
 async fn replace_login<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secrets: &S,
-    connection: &connections::Connection,
+    connection_id: ConnectionId,
     login: ConnectionLogin,
-    update: ConnectionUpdate,
+    update: impl FnOnce(SecretId) -> ConnectionUpdate,
 ) -> Result<Connection> {
     let secret_id = secrets.create_secret_impl(login).await?;
-    let updated = update_connection::<C>(
-        catalog_state,
-        connection.connection_id,
-        ConnectionUpdate {
-            secret_id: Some(secret_id),
-            ..update
-        },
-    )
-    .await;
-    match &updated {
-        Ok(_) => {
-            delete_secret_best_effort(
-                secrets,
-                connection.secret_id,
-                Some(connection.connection_id),
-            )
-            .await;
+    match update_connection::<C>(catalog_state, connection_id, update(secret_id)).await {
+        Ok(updated) => {
+            if let Some(replaced) = updated.replaced_secret_id {
+                delete_secret_best_effort(secrets, replaced, Some(connection_id)).await;
+            }
+            Ok(updated.connection.into())
         }
-        Err(error) if error.error.r#type != COMMIT_STATE_UNKNOWN_ERROR_TYPE => {
-            delete_secret_best_effort(secrets, secret_id, Some(connection.connection_id)).await;
+        Err(error) => {
+            if error.error.r#type != COMMIT_STATE_UNKNOWN_ERROR_TYPE {
+                delete_secret_best_effort(secrets, secret_id, Some(connection_id)).await;
+            }
+            Err(error)
         }
-        Err(_) => {}
     }
-    updated
 }
 
 /// Deletes a login from the secret store and logs a failure. `connection_id` is `None` if the

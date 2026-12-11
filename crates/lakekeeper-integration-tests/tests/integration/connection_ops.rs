@@ -24,7 +24,7 @@ use lakekeeper::{
 use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool, postgres::types::Oid};
 
 type Ctx = ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>;
 type Server = ApiServer<PostgresBackend, AllowAllAuthorizer, SecretsState>;
@@ -272,6 +272,104 @@ async fn test_connection_lifecycle(pool: PgPool) {
     assert_ne!(third_secret, second_secret);
     assert!(!secret_exists(&pool, second_secret).await);
     assert_eq!(secret_count(&pool).await, secrets);
+}
+
+/// The oid of the database that the connection keeps for login checks and syncs, if it keeps one.
+async fn stored_database_oid(pool: &PgPool, connection_id: ConnectionId) -> Option<u32> {
+    sqlx::query_scalar::<_, Oid>(
+        "SELECT database_oid FROM connection_postgres_database WHERE connection_id = $1",
+    )
+    .bind(uuid::Uuid::from(connection_id))
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+    .map(|oid| oid.0)
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn test_a_new_login_must_reach_the_same_database(pool: PgPool) {
+    let (ctx, project_id) = setup(pool.clone()).await;
+    // Databases belong to the whole server, which other tests share.
+    let name = format!("connection_{}", uuid::Uuid::now_v7().simple());
+    let create_database = format!(r#"CREATE DATABASE "{name}" TEMPLATE template0"#);
+    let drop_database = format!(r#"DROP DATABASE "{name}" WITH (FORCE)"#);
+    let database_oid = async || -> u32 {
+        sqlx::query_scalar::<_, Oid>("SELECT oid FROM pg_database WHERE datname = $1")
+            .bind(&name)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .0
+    };
+    sqlx::query(AssertSqlSafe(create_database.clone()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut profile = endpoint(&pool, None);
+    profile["database"] = json!(name);
+    let id = create(
+        &ctx,
+        &project_id,
+        "orders",
+        profile.clone(),
+        login(&pool, None),
+    )
+    .await
+    .unwrap()
+    .connection_id;
+    assert_eq!(
+        stored_database_oid(&pool, id).await,
+        Some(database_oid().await)
+    );
+
+    // A database dropped and created again under the same name is another database.
+    sqlx::query(AssertSqlSafe(drop_database.clone()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(create_database))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first_secret = stored_secret_id(&pool, id).await;
+    let secrets = secret_count(&pool).await;
+    let update_login = async || {
+        Server::update_connection_login(
+            id,
+            UpdateConnectionLoginRequest {
+                login: login(&pool, None),
+            },
+            ctx.clone(),
+            metadata(&project_id),
+        )
+        .await
+    };
+    let err = update_login().await.unwrap_err();
+    assert_eq!(err.error.r#type, "ConnectionLoginReachesAnotherDatabase");
+    assert_eq!(err.error.code, StatusCode::CONFLICT.as_u16());
+    assert_eq!(stored_secret_id(&pool, id).await, first_secret);
+    assert_eq!(secret_count(&pool).await, secrets);
+
+    // Setting the endpoint again accepts the new database. The connection forgets the old one, so
+    // the next sync matches objects by name only.
+    Server::update_connection_endpoint(
+        id,
+        UpdateConnectionEndpointRequest {
+            endpoint: serde_json::from_value(profile).unwrap(),
+            login: login(&pool, None),
+        },
+        ctx.clone(),
+        metadata(&project_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored_database_oid(&pool, id).await, None);
+    update_login().await.unwrap();
+
+    sqlx::query(AssertSqlSafe(drop_database))
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 #[lakekeeper_storage_postgres::db_test]

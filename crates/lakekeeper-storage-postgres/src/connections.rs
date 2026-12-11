@@ -49,8 +49,9 @@ pub(crate) async fn create_connection(
         name,
         profile,
         secret_id,
+        database,
     } = request;
-    sqlx::query_as!(
+    let connection = sqlx::query_as!(
         ConnectionRow,
         r#"
         INSERT INTO connection (project_id, name, profile, secret_id)
@@ -69,13 +70,26 @@ pub(crate) async fn create_connection(
     .map(connections::Connection::from)
     .map_err(
         |e| match e.as_database_error().and_then(|d| d.constraint()) {
-            Some("connection_name_unique") => {
-                connections::ConnectionAlreadyExists::new(name).into()
-            }
+            Some("connection_name_unique") => connections::CreateConnectionError::from(
+                connections::ConnectionAlreadyExists::new(name),
+            ),
             Some("connection_project_id_fkey") => ProjectIdNotFoundError::new(project_id).into(),
             _ => e.into_catalog_backend_error().into(),
         },
+    )?;
+    sqlx::query!(
+        r#"
+        INSERT INTO connection_postgres_database (connection_id, system_identifier, database_oid)
+        VALUES ($1, $2, $3)
+        "#,
+        *connection.connection_id,
+        database.system_identifier,
+        Oid(database.database_oid) as _,
     )
+    .execute(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    Ok(connection)
 }
 
 pub(crate) async fn get_connection<'e, 'c: 'e, E: sqlx::Executor<'c, Database = sqlx::Postgres>>(
@@ -155,45 +169,70 @@ pub(crate) async fn list_connections<
         .collect())
 }
 
+/// Applies `update` to the connection as it is stored, under the connection's lock.
 pub(crate) async fn update_connection(
     connection_id: ConnectionId,
     update: connections::ConnectionUpdate,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<connections::Connection, connections::UpdateConnectionError> {
-    let connections::ConnectionUpdate {
-        name,
-        profile,
-        secret_id,
-    } = update;
-    sqlx::query_as!(
+) -> Result<connections::UpdatedConnection, connections::UpdateConnectionError> {
+    let current = sqlx::query_as!(
+        ConnectionRow,
+        r#"
+        SELECT connection_id, project_id, name,
+            profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
+            created_at, updated_at
+        FROM connection
+        WHERE connection_id = $1
+        FOR NO KEY UPDATE
+        "#,
+        *connection_id
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?
+    .map(connections::Connection::from)
+    .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id))?;
+    let stored_database = get_postgres_database(connection_id, transaction).await?;
+    let write = update.apply(&current, stored_database.as_ref().map(|d| &d.identity))?;
+
+    let updated = sqlx::query_as!(
         ConnectionRow,
         r#"
         UPDATE connection
-        SET name = COALESCE($2, name),
-            profile = COALESCE($3, profile),
-            secret_id = COALESCE($4, secret_id)
+        SET name = $2, profile = $3, secret_id = $4
         WHERE connection_id = $1
         RETURNING connection_id, project_id, name,
             profile AS "profile: Json<connections::ConnectionProfile>", secret_id, version,
             created_at, updated_at
         "#,
         *connection_id,
-        name.as_deref(),
-        profile.map(Json) as _,
-        secret_id.map(|id| id.into_uuid()),
+        &write.name,
+        Json(&write.profile) as _,
+        write.secret_id.into_uuid(),
     )
-    .fetch_optional(&mut **transaction)
+    .fetch_one(&mut **transaction)
     .await
     .map_err(
         |e| match e.as_database_error().and_then(|d| d.constraint()) {
             Some("connection_name_unique") => connections::UpdateConnectionError::from(
-                connections::ConnectionAlreadyExists::new(name.unwrap_or_default()),
+                connections::ConnectionAlreadyExists::new(write.name.clone()),
             ),
             _ => e.into_catalog_backend_error().into(),
         },
-    )?
-    .map(connections::Connection::from)
-    .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id).into())
+    )?;
+    if write.forget_database {
+        sqlx::query!(
+            "DELETE FROM connection_postgres_database WHERE connection_id = $1",
+            *connection_id
+        )
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    }
+    Ok(connections::UpdatedConnection {
+        connection: updated.into(),
+        replaced_secret_id: (current.secret_id != write.secret_id).then_some(current.secret_id),
+    })
 }
 
 pub(crate) async fn load_postgres_objects(
@@ -576,6 +615,10 @@ mod tests {
             .name(name.to_string())
             .profile(profile("localhost", 5432, "sales"))
             .secret_id(SecretId::from(Uuid::now_v7()))
+            .database(PostgresDatabaseIdentity {
+                system_identifier: 7,
+                database_oid: 16384,
+            })
             .build()
     }
 
@@ -610,7 +653,21 @@ mod tests {
         let got = PostgresBackend::get_connection_impl(sales.connection_id, state.clone())
             .await
             .unwrap();
-        assert_eq!(got, Some(sales));
+        assert_eq!(got, Some(sales.clone()));
+        // The connection keeps the database that its login reached, so a later login must reach it
+        // too.
+        assert_eq!(
+            load(&state, sales.connection_id).await,
+            PostgresObjects {
+                database: Some(PostgresDatabase {
+                    identity: request(&project_id, "sales").database,
+                    wal: None,
+                }),
+                schemas: vec![],
+                relations: vec![],
+                columns: vec![],
+            }
+        );
 
         // Names compare without regard to upper and lower case, as warehouse names do.
         let err = create(&state, request(&project_id, "SALES"))
