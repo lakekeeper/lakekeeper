@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration};
-use iceberg_ext::catalog::rest::ErrorModel;
+use chrono::DateTime;
 use itertools::Itertools;
 use lakekeeper::{
     ProjectId,
@@ -20,7 +19,9 @@ use uuid::Uuid;
 use super::TaskEntityTypeDB;
 use crate::{
     dbutils::DBErrorHandler,
-    tasks::{task_entity_from_db, task_schedule_id_from_db, task_status_from_db},
+    tasks::{
+        pg_interval_to_duration, task_entity_from_db, task_schedule_id_from_db, task_status_from_db,
+    },
 };
 
 #[derive(sqlx::FromRow, Debug)]
@@ -128,24 +129,6 @@ fn parse_task_details(
         execution_details: most_recent.execution_details,
         message: most_recent.message,
     }))
-}
-
-fn pg_interval_to_duration(interval: PgInterval) -> Result<Duration, ErrorModel> {
-    let PgInterval {
-        months,
-        days,
-        microseconds,
-    } = interval;
-
-    if months != 0 {
-        return Err(ErrorModel::internal(
-            "Cannot convert PgInterval with non-zero months to Duration",
-            "InternalError",
-            None,
-        ));
-    }
-
-    Ok(Duration::days(days.into()) + Duration::microseconds(microseconds))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1271,7 +1254,7 @@ mod tests {
         };
         let entity_name_2 = vec![format!("entity-{}", entity_uuid_2)];
 
-        let schedule_for = Some(Utc::now() + Duration::minutes(5));
+        let schedule_for = Some(Utc::now() + chrono::Duration::minutes(5));
         let parent_task_id = None;
 
         let project_payload = serde_json::json!({"data": "project_task"});

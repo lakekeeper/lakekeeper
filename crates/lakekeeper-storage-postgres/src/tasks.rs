@@ -146,6 +146,24 @@ fn pg_interval(duration: chrono::Duration) -> Result<PgInterval, IntervalOverflo
     })
 }
 
+fn pg_interval_to_duration(interval: PgInterval) -> Result<chrono::Duration, ErrorModel> {
+    let PgInterval {
+        months,
+        days,
+        microseconds,
+    } = interval;
+
+    if months != 0 {
+        return Err(ErrorModel::internal(
+            "Cannot convert PgInterval with non-zero months to Duration",
+            "InternalError",
+            None,
+        ));
+    }
+
+    Ok(chrono::Duration::days(days.into()) + chrono::Duration::microseconds(microseconds))
+}
+
 /// The active task holding the unique key (project, warehouse, entity type, entity id, queue).
 /// One query per shape of the key, so that each can use an index.
 async fn lookup_active_task(
@@ -668,7 +686,7 @@ pub(crate) async fn pick_task_with_retry_policy(
             -- name. Prefer the canonical queue's config ($2) and fall back to a
             -- legacy-named config row only when the canonical one is unset, so a
             -- row enqueued under an old name still loads the right config.
-            SELECT cfg.config
+            SELECT cfg.config, cfg.max_time_since_last_heartbeat
             FROM picked_task p
             JOIN task_config cfg
                 ON cfg.queue_name = ANY($1)
@@ -700,6 +718,10 @@ pub(crate) async fn pick_task_with_retry_policy(
             task.parent_task_id,
             task.queue_name,
             (select config from picked_config),
+            -- The heartbeat timeout as in `fail_timed_out_attempt`.
+            COALESCE(
+                (select max_time_since_last_heartbeat from picked_config), $5
+            ) as "max_time_since_last_heartbeat!",
             task.project_id,
             task.resource_demand
             "#,
@@ -707,6 +729,7 @@ pub(crate) async fn pick_task_with_retry_policy(
         queue_name,
         above,
         at_most,
+        pg_interval(default_max_time_since_last_heartbeat)?,
     )
     .fetch_optional(pool)
     .await
@@ -742,6 +765,9 @@ pub(crate) async fn pick_task_with_retry_policy(
             status: task.status,
             queue_name: task.queue_name.into(),
             picked_up_at: task.picked_up_at,
+            max_time_since_last_heartbeat: pg_interval_to_duration(
+                task.max_time_since_last_heartbeat,
+            )?,
             data: task.task_data,
         }));
     }
@@ -4431,6 +4457,10 @@ mod test {
 
         assert_eq!(task.queue_name, tq_name);
         assert_eq!(task.config, Some(serde_json::json!({"max_attempts": 5})));
+        assert_eq!(
+            task.max_time_since_last_heartbeat,
+            chrono::Duration::seconds(3600)
+        );
         assert_eq!(task.data, payload);
 
         let other_tq_name = generate_tq_name();
@@ -4455,17 +4485,14 @@ mod test {
         .unwrap()
         .unwrap();
 
-        let task = pick_task(
-            &pool,
-            &other_tq_name,
-            &[],
-            DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let queue_default = chrono::Duration::seconds(17);
+        let task = pick_task(&pool, &other_tq_name, &[], queue_default)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(task.queue_name, other_tq_name);
         assert_eq!(task.config, None);
+        assert_eq!(task.max_time_since_last_heartbeat, queue_default);
         assert_eq!(task.data, other_payload);
     }
 

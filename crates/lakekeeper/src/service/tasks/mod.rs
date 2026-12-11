@@ -903,6 +903,11 @@ pub struct Task {
     pub id: TaskAttemptId,
     pub status: TaskIntermediateStatus,
     pub picked_up_at: Option<chrono::DateTime<Utc>>,
+    /// The heartbeat timeout of the queue for this attempt, read when it was picked: the one
+    /// configured for the task's warehouse (for a project task, its project), else the queue's
+    /// default. An attempt whose last heartbeat is older than the timeout fails when a worker of the
+    /// queue next picks; that check reads the configuration again.
+    pub max_time_since_last_heartbeat: chrono::Duration,
     pub config: Option<serde_json::Value>,
     pub data: serde_json::Value,
 }
@@ -994,6 +999,8 @@ pub struct SpecializedTask<C: TaskConfig, P: TaskData, E: TaskExecutionDetails> 
     pub id: TaskAttemptId,
     pub status: TaskIntermediateStatus,
     pub picked_up_at: Option<chrono::DateTime<Utc>>,
+    /// See [`Task::max_time_since_last_heartbeat`].
+    pub max_time_since_last_heartbeat: chrono::Duration,
     pub config: Option<C>,
     pub data: P,
     execution_details: PhantomData<E>,
@@ -1317,6 +1324,7 @@ impl<Q: TaskConfig, D: TaskData, E: TaskExecutionDetails> SpecializedTask<Q, D, 
                 id: task.id,
                 status: task.status,
                 picked_up_at: task.picked_up_at,
+                max_time_since_last_heartbeat: task.max_time_since_last_heartbeat,
                 config,
                 data: state,
                 execution_details: PhantomData,
