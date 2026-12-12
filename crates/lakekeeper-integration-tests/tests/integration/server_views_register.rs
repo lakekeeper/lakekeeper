@@ -576,7 +576,7 @@ async fn test_register_view_requires_the_register_right(pool: PgPool) {
 /// The register right on the warehouse is not enough: registering also needs `create_view` on
 /// the namespace. It is checked with the view ID and the properties from the file, before the
 /// view location in the file is validated, so a caller who may not create views here learns
-/// nothing about a file the warehouse would refuse.
+/// only that the file exists and parses, and nothing from the validation.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_register_view_requires_create_view(pool: PgPool) {
     use lakekeeper::service::events::{

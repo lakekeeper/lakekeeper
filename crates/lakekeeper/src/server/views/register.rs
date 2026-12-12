@@ -228,7 +228,10 @@ struct AuthorizedRegistration {
 /// before the file is read; a missing warehouse, or one the caller cannot use, answers like the
 /// namespace. `CreateView` on the namespace is asked after the read, with the view id and
 /// properties from the file, and before the file's contents are validated, so a caller who may
-/// not create here learns only that the file exists and parses.
+/// not create here learns only that the file exists and parses, and nothing from the validation.
+/// What the refusal shows depends on the authorizer: one whose action type is
+/// `CatalogNamespaceAction` names the action with its context, so it shows the view id and the
+/// properties from the file.
 async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     state: &ApiContext<State<A, C, S>>,
     target: RegistrationTarget<'_>,

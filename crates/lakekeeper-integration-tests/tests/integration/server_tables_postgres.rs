@@ -3805,8 +3805,8 @@ async fn test_register_table_requires_create_table(pool: PgPool) {
     assert_eq!(exists.error.code, StatusCode::NOT_FOUND, "{exists:?}");
 }
 
-/// `create_table` is checked before the file's contents are validated: a caller who may
-/// not create tables learns nothing about a file the warehouse would refuse.
+/// `create_table` is checked before the file's contents are validated, so a caller who may not
+/// create tables learns only that the file exists and parses, and nothing from the validation.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_register_table_checks_create_table_before_validating_the_file(pool: PgPool) {
     let (ctx, authz, ns_params, existing_location, _) = register_table_setup(pool).await;

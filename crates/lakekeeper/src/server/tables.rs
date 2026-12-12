@@ -403,7 +403,10 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let storage_secret_ref = storage_secret.as_deref();
 
         // Checked before the file's contents are validated, so a caller who may not create
-        // here learns only that the file exists and parses.
+        // here learns only that the file exists and parses, and nothing from the validation.
+        // What the refusal shows depends on the authorizer: one whose action type is
+        // `CatalogNamespaceAction` names the action with its context, so it shows the table id
+        // and the properties from the file.
         let action = CatalogNamespaceAction::CreateTable {
             name: Some(request.name.clone()),
             table_id: Some(TableId::from(table_metadata.uuid())),
