@@ -55,7 +55,7 @@
   "error": {
     "type": "ProtectedPropertyModification",
     "code": 403,
-    "message": "View property 'trino.run-as-owner' names the user that query engines run this view as. Only a trusted engine whose owner property is exactly 'trino.run-as-owner' may set, change or remove it. Send the request without this property. Trino writes it for SECURITY DEFINER views: to create them, configure Trino as a trusted engine in Lakekeeper (see \"Trusted Engines\" in the configuration documentation), or create the view with SECURITY INVOKER.",
+    "message": "View property 'trino.run-as-owner' in the registered metadata file names the user that query engines run this view as. A register cannot set it, also not from a trusted engine. Register the view from a metadata file without this property, then set the owner from the trusted engine whose owner property is 'trino.run-as-owner'. In Trino, run CREATE OR REPLACE VIEW ... SECURITY DEFINER as the user who should own the view.",
     "stack": [],
     "error_id": "019684ff-0000-7000-8000-000000000006"
   }

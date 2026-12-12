@@ -14,6 +14,6 @@ A register produces an authorization record for `register_view` on the warehouse
 
 `view_id` is the view UUID from the registered metadata file, and `properties` are the properties in the file. A `create_view` record of a normal create or a rename has no `view_id`.
 
-If the file holds an engine owner property such as `trino.run-as-owner` and the client is not a trusted engine that owns it, the register writes a refused `create_view` record with error type `ProtectedPropertyModification` after the allowed one.
+If the file holds an engine owner property such as `trino.run-as-owner`, the register writes a refused `create_view` record with error type `ProtectedPropertyModification` after the allowed one. This holds for every client, trusted engines included.
 
 **What to do:** Accept the key `view_id` in the context of `create_view`. To find registered views, match `register_view`, or `create_view` with `view_id`.

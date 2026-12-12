@@ -14,11 +14,11 @@ use lakekeeper::{
         },
     },
     server::CatalogServer,
-    service::{State, authz::Authorizer},
+    service::{ServerAuthentication, State, authz::Authorizer},
 };
 use lakekeeper_integration_tests::{
-    OWNER_PROPERTY, create_view_helper, create_view_request, memory_files_under, user_request,
-    views_test_setup,
+    OWNER_PROPERTY, create_view_helper, create_view_request, memory_files_under,
+    trino_engine_request, user_request, views_test_setup,
 };
 use lakekeeper_io::LakekeeperStorage as _;
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState, test_utils::memory_io_profile};
@@ -363,6 +363,70 @@ async fn test_register_view_with_owner_property_refused_from_untrusted_client(po
         .await
         .unwrap_err();
     assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
+}
+
+/// A trusted engine that registers a file only passes on its location: it vouches neither for
+/// the owner nor for the query, which both come from storage. So a register refuses the owner
+/// property also from the engine that owns it.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_view_with_owner_property_refused_from_trusted_engine(pool: PgPool) {
+    let (ctx, namespace, warehouse_id, template, location) = register_setup(pool).await;
+    let mut file = ViewFile::from_template(&template, &location);
+    file.metadata["properties"][OWNER_PROPERTY] = serde_json::json!("admin");
+    let metadata_location = file.write().await;
+
+    let err = register_view(
+        ctx.clone(),
+        warehouse_id,
+        namespace.clone(),
+        "registered",
+        &metadata_location,
+        trino_engine_request(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(err.error.code, StatusCode::FORBIDDEN, "{err:?}");
+    assert_eq!(err.error.r#type, "ProtectedPropertyModification");
+    assert_eq!(
+        err.error.message,
+        "View property 'trino.run-as-owner' in the registered metadata file names the user that \
+         query engines run this view as. A register cannot set it, also not from a trusted \
+         engine. Register the view from a metadata file without this property, then set the \
+         owner from the trusted engine whose owner property is 'trino.run-as-owner'. In Trino, \
+         run CREATE OR REPLACE VIEW ... SECURITY DEFINER as the user who should own the view."
+    );
+    let err = load_view(ctx, warehouse_id, namespace, "registered")
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
+}
+
+/// A server without authentication cannot trust any client as an engine, so the owner
+/// property is not protected there, as for a create.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_view_with_owner_property_without_authentication(pool: PgPool) {
+    let (mut ctx, namespace, warehouse_id, template, location) = register_setup(pool).await;
+    ctx.v1_state.authentication = ServerAuthentication::Disabled;
+    let mut file = ViewFile::from_template(&template, &location);
+    file.metadata["properties"][OWNER_PROPERTY] = serde_json::json!("admin");
+    let metadata_location = file.write().await;
+
+    let registered = register_view(
+        ctx,
+        warehouse_id,
+        namespace,
+        "registered",
+        &metadata_location,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        registered.metadata.properties().get(OWNER_PROPERTY),
+        Some(&"admin".to_string())
+    );
 }
 
 /// A warehouse on a [`HidingAuthorizer`](lakekeeper::service::authz::tests::HidingAuthorizer)

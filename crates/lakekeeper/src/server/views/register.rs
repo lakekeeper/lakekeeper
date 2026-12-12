@@ -284,12 +284,12 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
     let (_, namespace) = namespace.into_parts();
 
     // Security: an engine owner property (e.g. `trino.run-as-owner`) names the user an engine
-    // runs the view as. Registering writes the file's properties as a create writes the
-    // request's, so the same rule applies.
-    owner_property::check_property_writes(
+    // runs the view as. A register refuses it from every client, trusted engines included: the
+    // engine only passes on the file's location, so it vouches neither for the owner nor for
+    // the query, which both come from storage.
+    owner_property::check_registered_properties(
         metadata.properties().keys().map(String::as_str),
         owner_property::protected_properties(state.v1_state.authentication),
-        event_ctx.request_metadata().engines(),
     )
     .map_err(|e| event_ctx.record_late_authorization_failure(e))?;
 
