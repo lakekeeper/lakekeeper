@@ -785,9 +785,10 @@ struct FirstWindow {
 /// Read `[0, MAX_BYTES_PER_REQUEST)` of a file in one GET.
 ///
 /// Returns `None` when the response does not give the file size: the range is
-/// unsatisfiable (`416`, an empty file), or `Content-Range` is missing. The
-/// caller sizes the file with a `HEAD` then, so a server that ignores the range
-/// cannot truncate the read.
+/// unsatisfiable (`416`, an empty file), or `Content-Range` is missing or does
+/// not cover exactly the first `min(window, size)` bytes. The caller sizes the
+/// file with a `HEAD` then, so a server that ignores the range cannot truncate
+/// the read.
 async fn fetch_first_window(
     client: &FileClient,
     adls_location: &AdlsLocation,
@@ -807,7 +808,12 @@ async fn fetch_first_window(
             ));
         }
     };
-    let Some(content_range) = response.content_range else {
+    // The SDK parses `Content-Range` without comparing it with the request.
+    let window = MAX_BYTES_PER_REQUEST as u64;
+    let Some(content_range) = response.content_range.filter(|range| {
+        let total = range.total_length();
+        range.start() == 0 && total > 0 && range.end() == window.min(total) - 1
+    }) else {
         return Ok(None);
     };
     Ok(Some(FirstWindow {
@@ -1664,6 +1670,73 @@ mod tests {
         assert_eq!(read.info.size(), Some(0));
         assert_eq!(read.info.e_tag(), Some("\"0x1\""));
         assert_eq!(*requests.lock().unwrap(), vec![(GET, None), (HEAD, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_first_window_without_its_span_is_read_after_a_head() {
+        use axum::{http::StatusCode, response::IntoResponse as _};
+
+        // A first response without `Content-Range`, or with a span other than
+        // the requested window, does not size the file `hello`.
+        for content_range in [None, Some("bytes 1-4/5")] {
+            let requests = Requests::default();
+            let app = axum::Router::new().fallback({
+                let requests = requests.clone();
+                move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                    let if_match = headers
+                        .get("if-match")
+                        .map(|value| value.to_str().unwrap().to_string());
+                    let mut requests = requests.lock().unwrap();
+                    requests.push((method.clone(), if_match));
+                    let version = [
+                        ("etag", "\"0x1\""),
+                        ("last-modified", "Thu, 05 Nov 2026 10:00:00 GMT"),
+                    ];
+                    let response = match (method == HEAD, requests.len(), content_range) {
+                        (true, _, _) => (
+                            version,
+                            [("content-length", "5")],
+                            axum::body::Body::empty(),
+                        )
+                            .into_response(),
+                        (false, 1, None) => (version, "hello").into_response(),
+                        (false, 1, Some(span)) => (
+                            StatusCode::PARTIAL_CONTENT,
+                            version,
+                            [("content-range", span)],
+                            "ello",
+                        )
+                            .into_response(),
+                        (false, _, _) => (
+                            StatusCode::PARTIAL_CONTENT,
+                            version,
+                            [("content-range", "bytes 0-4/5")],
+                            "hello",
+                        )
+                            .into_response(),
+                    };
+                    std::future::ready(response)
+                }
+            });
+            let (storage, _) = storage_serving("account", app).await;
+
+            let read = storage.read(FILE).await.unwrap();
+
+            assert_eq!(
+                read.bytes,
+                Bytes::from_static(b"hello"),
+                "{content_range:?}"
+            );
+            assert_eq!(
+                *requests.lock().unwrap(),
+                vec![
+                    (GET, None),
+                    (HEAD, None),
+                    (GET, Some("\"0x1\"".to_string()))
+                ],
+                "{content_range:?}"
+            );
+        }
     }
 
     /// Asserts that a chunked read without an `ETag` failed because the file changed between
