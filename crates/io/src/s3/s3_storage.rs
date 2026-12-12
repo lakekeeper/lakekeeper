@@ -2724,6 +2724,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_rest_of_a_read_is_pinned_to_the_etag_of_its_first_window() {
+        use axum::{http::StatusCode, response::IntoResponse as _};
+
+        // An object one byte larger than the window: the window holds `w`, the
+        // last byte is `r`.
+        let total = MAX_BYTES_PER_REQUEST + 1;
+        let if_matches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new().fallback({
+            let if_matches = if_matches.clone();
+            move |headers: axum::http::HeaderMap| {
+                let header = |name: &str| {
+                    headers
+                        .get(name)
+                        .map(|value| value.to_str().unwrap().to_string())
+                };
+                if_matches.lock().unwrap().push(header("if-match"));
+                let window = format!("0-{}", total - 2);
+                let (span, body) = if header("range") == Some(format!("bytes={window}")) {
+                    (window, vec![b'w'; total - 1])
+                } else {
+                    (format!("{0}-{0}", total - 1), b"r".to_vec())
+                };
+                std::future::ready(
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            ("etag", "\"w\"".to_string()),
+                            ("content-range", format!("bytes {span}/{total}")),
+                        ],
+                        body,
+                    )
+                        .into_response(),
+                )
+            }
+        });
+        let storage = storage_at(&serve(app).await).await;
+
+        let read = storage.read("s3://bucket/key").await.unwrap();
+
+        assert_eq!(read.bytes.len(), total);
+        assert_eq!(read.bytes[total - 1], b'r');
+        assert_eq!(
+            *if_matches.lock().unwrap(),
+            [None, Some("\"w\"".to_string())]
+        );
+    }
+
+    #[tokio::test]
     async fn a_single_delete_does_not_wait_for_the_delete_limit() {
         let endpoint =
             serve(axum::Router::new().fallback(|| async { axum::http::StatusCode::NO_CONTENT }))
