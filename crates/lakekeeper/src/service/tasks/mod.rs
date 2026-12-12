@@ -903,6 +903,11 @@ pub struct Task {
     pub id: TaskAttemptId,
     pub status: TaskIntermediateStatus,
     pub picked_up_at: Option<chrono::DateTime<Utc>>,
+    /// The heartbeat timeout of the queue for this attempt, read when it was picked: the one
+    /// configured for the task's warehouse (for a project task, its project), else the queue's
+    /// default. An attempt whose last heartbeat is older than the timeout fails when a worker of the
+    /// queue next picks; that check reads the configuration again.
+    pub max_time_since_last_heartbeat: chrono::Duration,
     pub config: Option<serde_json::Value>,
     pub data: serde_json::Value,
 }
@@ -994,6 +999,8 @@ pub struct SpecializedTask<C: TaskConfig, P: TaskData, E: TaskExecutionDetails> 
     pub id: TaskAttemptId,
     pub status: TaskIntermediateStatus,
     pub picked_up_at: Option<chrono::DateTime<Utc>>,
+    /// See [`Task::max_time_since_last_heartbeat`].
+    pub max_time_since_last_heartbeat: chrono::Duration,
     pub config: Option<C>,
     pub data: P,
     execution_details: PhantomData<E>,
@@ -1317,6 +1324,7 @@ impl<Q: TaskConfig, D: TaskData, E: TaskExecutionDetails> SpecializedTask<Q, D, 
                 id: task.id,
                 status: task.status,
                 picked_up_at: task.picked_up_at,
+                max_time_since_last_heartbeat: task.max_time_since_last_heartbeat,
                 config,
                 data: state,
                 execution_details: PhantomData,
@@ -1488,7 +1496,18 @@ impl<Q: TaskConfig, D: TaskData, E: TaskExecutionDetails> SpecializedTask<Q, D, 
     ///
     /// Does not return an error, but logs it.
     pub async fn record_failure<C: CatalogStore>(&self, catalog_state: C::State, error: &str) {
-        let failed = FailedAttempt {
+        let decision = self.retry_decision(error);
+        self.record_failure_with_decision::<C>(catalog_state, error, decision)
+            .await;
+    }
+
+    /// The retry decision of the task's queue for this attempt failing with `error`: the one
+    /// [`Self::record_failure`] records. Use it when a worker records the failure itself, for
+    /// example in a transaction of its own. After [`TaskConfig::max_retries`] attempts a retry is
+    /// ignored and the task fails.
+    #[must_use]
+    pub fn retry_decision(&self, error: &str) -> RetryDecision {
+        RetryPolicy::of::<Q>().decide(&FailedAttempt {
             task_id: self.task_id(),
             attempt: self.attempt(),
             schedule_id: self.task_metadata.schedule_id(),
@@ -1496,10 +1515,7 @@ impl<Q: TaskConfig, D: TaskData, E: TaskExecutionDetails> SpecializedTask<Q, D, 
             error,
             resource_demand: self.task_metadata.resource_demand(),
             execution_details: None,
-        };
-        let decision = RetryPolicy::of::<Q>().decide(&failed);
-        self.record_failure_with_decision::<C>(catalog_state, error, decision)
-            .await;
+        })
     }
 
     /// Records a failure like [`Self::record_failure`], but `decision` says whether and how it is

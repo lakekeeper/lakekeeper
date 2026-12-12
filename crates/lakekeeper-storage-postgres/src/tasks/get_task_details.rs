@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration};
-use iceberg_ext::catalog::rest::ErrorModel;
+use chrono::DateTime;
 use itertools::Itertools;
 use lakekeeper::{
     ProjectId,
@@ -20,7 +19,9 @@ use uuid::Uuid;
 use super::TaskEntityTypeDB;
 use crate::{
     dbutils::DBErrorHandler,
-    tasks::{task_entity_from_db, task_schedule_id_from_db, task_status_from_db},
+    tasks::{
+        pg_interval_to_duration, task_entity_from_db, task_schedule_id_from_db, task_status_from_db,
+    },
 };
 
 #[derive(sqlx::FromRow, Debug)]
@@ -69,6 +70,7 @@ fn parse_task_details(
                 status: task_status_from_db(r.task_status, r.task_log_status)
                     .map_err(|e| DatabaseIntegrityError::new(e.to_string()))?,
                 started_at: r.started_at,
+                last_heartbeat_at: r.last_heartbeat_at,
                 scheduled_for: r.attempt_scheduled_for,
                 duration: r
                     .duration
@@ -128,24 +130,6 @@ fn parse_task_details(
         execution_details: most_recent.execution_details,
         message: most_recent.message,
     }))
-}
-
-fn pg_interval_to_duration(interval: PgInterval) -> Result<Duration, ErrorModel> {
-    let PgInterval {
-        months,
-        days,
-        microseconds,
-    } = interval;
-
-    if months != 0 {
-        return Err(ErrorModel::internal(
-            "Cannot convert PgInterval with non-zero months to Duration",
-            "InternalError",
-            None,
-        ));
-    }
-
-    Ok(Duration::days(days.into()) + Duration::microseconds(microseconds))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1067,6 +1051,70 @@ mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
+    async fn test_get_task_details_attempt_keeps_its_last_heartbeat(pool: PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let entity_id = WarehouseTaskEntityId::Table {
+            table_id: Uuid::now_v7().into(),
+        };
+        let tq_name = generate_tq_name();
+        let task_id = queue_wh_task_helper(
+            &mut conn,
+            &tq_name,
+            None,
+            entity_id,
+            vec!["ns".to_string(), "table".to_string()],
+            project_id.clone(),
+            warehouse_id,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let task1 = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .unwrap();
+        let last_heartbeat_at = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        sqlx::query("UPDATE task SET last_heartbeat_at = $2 WHERE task_id = $1")
+            .bind(*task_id)
+            .bind(last_heartbeat_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_failure_without_backoff(&task1, 5, "First attempt failed", &mut conn)
+            .await
+            .unwrap();
+        let task2 = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task2.attempt(), 2);
+
+        let result = get_task_details(
+            task_id,
+            TaskDetailsScope::Warehouse {
+                project_id,
+                warehouse_id,
+            },
+            10,
+            &pool,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(result.attempts.len(), 1);
+        assert_eq!(result.attempts[0].attempt, 1);
+        assert_eq!(
+            result.attempts[0].last_heartbeat_at,
+            Some(last_heartbeat_at)
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
     async fn test_get_task_details_limit_attempts(pool: PgPool) {
         let mut conn = pool.acquire().await.unwrap();
         let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
@@ -1271,7 +1319,7 @@ mod tests {
         };
         let entity_name_2 = vec![format!("entity-{}", entity_uuid_2)];
 
-        let schedule_for = Some(Utc::now() + Duration::minutes(5));
+        let schedule_for = Some(Utc::now() + chrono::Duration::minutes(5));
         let parent_task_id = None;
 
         let project_payload = serde_json::json!({"data": "project_task"});
