@@ -210,15 +210,22 @@ pub(crate) fn parse_get_object_error(
 ) -> IOError {
     let transport_kind = transport_error_kind(&err);
     let no_response = sent_no_response(&err);
+    let status = err
+        .raw_response()
+        .map(|response| response.status().as_u16());
     let e = err.into_service_error();
 
+    // An error response without a body carries no S3 error code, so its HTTP
+    // status decides. The SDK names a bodiless 404 `NotFound`.
     let lakekeeper_kind = match &e {
         aws_sdk_s3::operation::get_object::GetObjectError::NoSuchKey(_) => ErrorKind::NotFound,
-        _ => e
-            .meta()
-            .code()
-            .and_then(|s| S3ErrorCode::from_str(s).ok())
-            .map_or(ErrorKind::Unexpected, |kind| kind.as_lakekeeper_kind()),
+        _ => match e.meta().code() {
+            Some(code) if code != "NotFound" => S3ErrorCode::from_str(code)
+                .map_or(ErrorKind::Unexpected, |kind| kind.as_lakekeeper_kind()),
+            _ => status
+                .and_then(|status| bodiless_status_kind(status, false))
+                .unwrap_or(ErrorKind::Unexpected),
+        },
     };
 
     let msg = e.meta().message().map_or_else(
@@ -258,7 +265,7 @@ pub(crate) fn parse_head_object_error(
             .code()
             .and_then(|s| S3ErrorCode::from_str(s).ok())
             .map(|kind| kind.as_lakekeeper_kind())
-            .or_else(|| status.and_then(|status| head_status_kind(status, version.is_some())))
+            .or_else(|| status.and_then(|status| bodiless_status_kind(status, version.is_some())))
             .unwrap_or(ErrorKind::Unexpected),
     };
 
@@ -276,10 +283,10 @@ pub(crate) fn parse_head_object_error(
     .set_no_response(no_response)
 }
 
-/// The kind of a bodiless `HeadObject` error, by HTTP status. S3 answers a version id it
-/// cannot parse with 400; without a version id, a 400 can mean anything, such as an
-/// expired token.
-fn head_status_kind(status: u16, names_version: bool) -> Option<ErrorKind> {
+/// The kind of a bodiless `HeadObject` or `GetObject` error, by HTTP status. S3 answers a
+/// version id it cannot parse with 400; without a version id, a 400 can mean anything, such
+/// as an expired token.
+fn bodiless_status_kind(status: u16, names_version: bool) -> Option<ErrorKind> {
     match status {
         400 if names_version => Some(ErrorKind::ConditionNotMatch),
         412 => Some(ErrorKind::ConditionNotMatch),

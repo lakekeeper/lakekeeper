@@ -137,6 +137,22 @@ impl RetryableError for ReadError {
     }
 }
 
+/// The kind of a read's IO error, or `None` for an invalid location.
+#[cfg(all(
+    test,
+    any(
+        feature = "storage-s3",
+        feature = "storage-gcs",
+        feature = "storage-adls"
+    )
+))]
+pub(crate) fn read_error_kind(error: &ReadError) -> Option<ErrorKind> {
+    match error {
+        ReadError::IOError(e) => Some(e.kind()),
+        ReadError::InvalidLocation(_) => None,
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum DeleteBatchError {
     #[error("{0}")]

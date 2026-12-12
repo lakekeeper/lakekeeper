@@ -1,6 +1,14 @@
 use core::panic;
-use std::{future::Future, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
+use anyhow::Context as _;
 use bytes::Bytes;
 use futures::StreamExt;
 #[cfg(feature = "storage-gcs")]
@@ -423,6 +431,11 @@ test_all_storages!(
     test_write_then_read_single_and_read_impl
 );
 test_all_storages!(test_read_returns_metadata, test_read_returns_metadata_impl);
+test_all_storages!(
+    test_read_window_boundaries,
+    test_read_window_boundaries_impl
+);
+test_all_storages!(test_read_during_overwrite, test_read_during_overwrite_impl);
 test_all_storages!(
     test_write_outcome_identifies_the_object,
     test_write_outcome_identifies_the_object_impl
@@ -1184,18 +1197,20 @@ async fn test_remove_all_treats_input_as_dir_impl(
     Ok(())
 }
 
+/// Whether `storage` is ADLS. The `Adls` variant only exists with `storage-adls`.
+fn is_adls(storage: &StorageBackend) -> bool {
+    match storage {
+        #[cfg(feature = "storage-adls")]
+        StorageBackend::Adls(_) => true,
+        _ => false,
+    }
+}
+
 /// Test with empty files implementation
 async fn test_empty_files_impl(
     storage: &StorageBackend,
     config: &TestConfig,
 ) -> anyhow::Result<()> {
-    // ToDo: Revisit with new Azure storage. Azure blob client currently
-    // can't delete empty files, which fails with: <Error><Code>InvalidRange</Code><Message>The range specified is invalid for the current size of the resource
-    if matches!(storage, StorageBackend::Adls(_)) {
-        println!("Skipping empty files test for ADLS due to known issue with empty file deletion");
-        return Ok(());
-    }
-
     let test_path = config.test_path("empty-file.txt");
     let empty_data = Bytes::new();
 
@@ -1203,9 +1218,13 @@ async fn test_empty_files_impl(
     storage.write(&test_path, empty_data.clone()).await?;
 
     // Read empty file back
-    let read_data = storage.read(&test_path).await?.bytes;
+    let read = storage.read(&test_path).await?;
+    let read_data = read.bytes;
     assert_eq!(read_data.len(), 0, "Empty file should have zero length");
     assert_eq!(read_data, empty_data, "Empty file content should match");
+    assert_eq!(read.info.size(), Some(0), "Empty file should report size 0");
+    let meta = storage.metadata(&test_path).await?;
+    assert_eq!(read.info.e_tag(), meta.e_tag());
 
     // Clean up
     storage.delete(&test_path).await?;
@@ -2256,6 +2275,201 @@ async fn test_read_returns_metadata_impl(
     assert_eq!(read.info.e_tag(), meta.e_tag());
 
     storage.delete(&path).await?;
+    Ok(())
+}
+
+/// `read` returns every byte and the exact size for objects at and just past
+/// the size a backend reads in its first request (7 MiB for ADLS, 25 MiB for
+/// S3 and GCS).
+async fn test_read_window_boundaries_impl(
+    storage: &StorageBackend,
+    config: &TestConfig,
+) -> anyhow::Result<()> {
+    const MIB: usize = 1024 * 1024;
+    let data = generate_test_data(26);
+    for size in [7 * MIB, 7 * MIB + 1, 25 * MIB, 25 * MIB + 1] {
+        let path = config.test_path(&format!("read-window-{size}.bin"));
+        let expected = data.slice(0..size);
+        storage.write(&path, expected.clone()).await?;
+
+        let read = storage.read(&path).await;
+        let meta = storage.metadata(&path).await;
+        // Deleted before the checks, so a failed check leaves no object behind.
+        storage.delete(&path).await?;
+        let (read, meta) = (read?, meta?);
+        assert_eq!(
+            read.bytes.len(),
+            size,
+            "read length for a {size} byte object"
+        );
+        assert!(
+            read.bytes == expected,
+            "read content for a {size} byte object"
+        );
+        assert_eq!(read.info.size(), Some(size as u64));
+        assert_eq!(read.info.e_tag(), meta.e_tag());
+        assert_eq!(read.info.last_modified(), meta.last_modified());
+    }
+    Ok(())
+}
+
+/// The error a `read` fails with when the object is overwritten between two of
+/// its requests, or `None` if the backend never fails a read that way.
+fn overwritten_during_read_kind(storage: &StorageBackend) -> Option<ErrorKind> {
+    // Every request after the first is pinned to the version the first one
+    // saw. The backend rejects it once an overwrite has replaced that version.
+    match storage {
+        #[cfg(feature = "storage-s3")]
+        StorageBackend::S3(_) => Some(ErrorKind::ConditionNotMatch),
+        #[cfg(feature = "storage-gcs")]
+        StorageBackend::Gcs(_) => Some(ErrorKind::ConditionNotMatch),
+        #[cfg(feature = "storage-adls")]
+        StorageBackend::Adls(_) => Some(ErrorKind::ConditionNotMatch),
+        _ => None,
+    }
+}
+
+/// A `read` that races with overwrites of a multi-request object returns one
+/// written version in full, or fails with the backend's overwrite error. It
+/// never mixes the bytes of two versions, and its `info` describes the bytes
+/// it returns.
+///
+/// An ADLS write creates an empty file and then appends to it, so on ADLS a
+/// read during a write can also return the empty file.
+async fn test_read_during_overwrite_impl(
+    storage: &StorageBackend,
+    config: &TestConfig,
+) -> anyhow::Result<()> {
+    const SIZE: usize = 30 * 1024 * 1024;
+    const LAST_VERSION: u8 = 11;
+    // Version `n` is `SIZE` bytes of value `n`. Every write has its own content,
+    // so each ETag belongs to exactly one content, and a zero-filled gap is no
+    // version.
+    let version = |n: u8| Bytes::from(vec![n; SIZE]);
+    let path = config.test_path("read-during-overwrite.bin");
+    // Every ETag a write created, with the version it holds.
+    let written = Arc::new(Mutex::new(HashMap::new()));
+
+    // The checks run in one block, so the object is deleted whatever their outcome.
+    let checked = async {
+        let outcome = storage.write(&path, version(1)).await?;
+        written
+            .lock()
+            .unwrap()
+            .insert(outcome.e_tag.context("the write returns its ETag")?, 1);
+        let read = storage.read(&path).await?;
+        anyhow::ensure!(read.bytes == version(1), "the first version is read");
+
+        let returns_empty_file_during_write = is_adls(storage);
+
+        // The writer writes the next versions. After each write it waits for
+        // one more read, so reads keep running during the writes even on a
+        // backend whose writes are instant.
+        let completed_reads = Arc::new(AtomicUsize::new(0));
+        let writer = {
+            let storage = storage.clone();
+            let path = path.clone();
+            let written = written.clone();
+            let completed_reads = completed_reads.clone();
+            tokio::spawn(async move {
+                for n in 2..=LAST_VERSION {
+                    let reads_before = completed_reads.load(Ordering::SeqCst);
+                    let outcome = storage.write(&path, version(n)).await?;
+                    written
+                        .lock()
+                        .unwrap()
+                        .insert(outcome.e_tag.context("the write returns its ETag")?, n);
+                    while completed_reads.load(Ordering::SeqCst) == reads_before {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                anyhow::Ok(())
+            })
+        };
+
+        let expected_error = overwritten_during_read_kind(storage);
+        let read_outcome = async {
+            let mut read_e_tags = Vec::new();
+            let mut reads = 0;
+            let mut raced_reads = 0;
+            while !writer.is_finished() {
+                // Only the overwrite error or the empty file show that a read
+                // raced a write. A clean read of any version can follow a
+                // finished write.
+                match storage.read(&path).await {
+                    Ok(read) => {
+                        anyhow::ensure!(
+                            read.info.size() == Some(read.bytes.len() as u64),
+                            "read reported size {:?} for {} bytes",
+                            read.info.size(),
+                            read.bytes.len()
+                        );
+                        if returns_empty_file_during_write && read.bytes.is_empty() {
+                            // No write returns the ETag of the empty file.
+                            raced_reads += 1;
+                        } else {
+                            let content = read.bytes.first().copied().unwrap_or_default();
+                            anyhow::ensure!(
+                                read.bytes.len() == SIZE
+                                    && read.bytes.iter().all(|&byte| byte == content),
+                                "read returned {} bytes that are not one written version",
+                                read.bytes.len()
+                            );
+                            let e_tag = read.info.e_tag().context("a read returns its ETag")?;
+                            read_e_tags.push((e_tag.to_string(), content));
+                        }
+                    }
+                    Err(ReadError::IOError(e)) if Some(e.kind()) == expected_error => {
+                        raced_reads += 1;
+                    }
+                    Err(e) => anyhow::bail!("read failed during overwrites: {e:?}"),
+                }
+                reads += 1;
+                completed_reads.store(reads, Ordering::SeqCst);
+            }
+            anyhow::Ok((reads, raced_reads, read_e_tags))
+        }
+        .await;
+        // Stop the writer if the reads failed, and wait until it has stopped.
+        writer.abort();
+        let write_outcome = writer.await;
+        let (reads, raced_reads, read_e_tags) = read_outcome?;
+        write_outcome??;
+
+        // A read can see a new version before the writer has recorded its ETag,
+        // so the ETags are checked once the writer has finished.
+        let written = written.lock().unwrap().clone();
+        for (e_tag, content) in &read_e_tags {
+            anyhow::ensure!(
+                written.get(e_tag) == Some(content),
+                "ETag {e_tag} was returned with version {content}"
+            );
+        }
+        // S3 PUTs are atomic and in-memory writes are instant, so a run can end
+        // without a race. The count is logged and not asserted.
+        println!(
+            "{reads} reads during {} overwrites, {raced_reads} of them raced a write",
+            LAST_VERSION - 1
+        );
+
+        let read = storage.read(&path).await?;
+        anyhow::ensure!(
+            read.bytes == version(LAST_VERSION),
+            "the last written version is read"
+        );
+        let meta = storage.metadata(&path).await?;
+        anyhow::ensure!(
+            read.info.e_tag() == meta.e_tag(),
+            "the final read reports the ETag of the object"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+
+    // Delete the object in every case, and return the first error.
+    let deleted = storage.delete(&path).await;
+    checked?;
+    deleted?;
     Ok(())
 }
 

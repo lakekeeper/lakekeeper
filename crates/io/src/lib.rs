@@ -491,11 +491,14 @@ pub(crate) fn unsupported(operation: &str, path: &str) -> IOError {
 /// The result of [`LakekeeperStorage::read`]: the object's bytes plus the
 /// [`FileInfo`] the backend surfaced while fetching them.
 ///
-/// A read already yields the object metadata (the cloud backends issue a `head`
-/// to size the request; the in-memory backend holds it directly), so returning
-/// it here lets callers get the bytes and the metadata (`last_modified`, `size`,
-/// `e_tag`) in one call — a separate [`LakekeeperStorage::metadata`] request is
-/// not needed.
+/// A read already yields the object metadata (S3 and ADLS take it from the
+/// response of the GET that returns the first bytes, or from the `HEAD` they
+/// send when that response does not give the object size, as for an empty
+/// object; GCS takes it from the `head` the download is pinned to, and the
+/// in-memory backend holds it directly), so
+/// returning it here lets callers get the bytes and the metadata
+/// (`last_modified`, `size`, `e_tag`) in one call — a separate
+/// [`LakekeeperStorage::metadata`] request is not needed.
 #[derive(Debug, Clone)]
 pub struct ObjectRead {
     /// The object's bytes.
@@ -1373,11 +1376,11 @@ pub(crate) fn calculate_ranges(total_size: usize, chunksize: usize) -> Vec<(usiz
 }
 
 /// Helper function to assemble downloaded chunks into a final buffer.
-/// Takes a stream of results containing `(chunk_index, chunk_data)` pairs and assembles them
-/// into `combined_data`, which has room for `total_size` bytes. A chunk that does not hold
-/// exactly the bytes of its range fails the read. The buffer is zero-filled only up to the
-/// chunks that arrived, so memory the allocator granted for a bogus size stays untouched
-/// when the download fails.
+/// Takes a stream of results containing `(chunk_index, chunk_data)` pairs and writes them
+/// into `combined_data` after its first `offset` bytes, in chunks of `chunk_size` that
+/// together hold `total_size` bytes. A chunk that does not hold exactly the bytes of its
+/// range fails the read. The buffer is zero-filled only up to the chunks that arrived, so
+/// memory the allocator granted for a bogus size stays untouched when the download fails.
 #[cfg(any(
     feature = "storage-s3",
     feature = "storage-gcs",
@@ -1386,19 +1389,20 @@ pub(crate) fn calculate_ranges(total_size: usize, chunksize: usize) -> Vec<(usiz
 pub(crate) async fn assemble_chunks<S>(
     mut chunk_stream: S,
     mut combined_data: Vec<u8>,
+    offset: usize,
     total_size: usize,
     chunk_size: usize,
     error_context: &str,
-) -> Result<bytes::Bytes, ReadError>
+) -> Result<Vec<u8>, ReadError>
 where
     S: futures::StreamExt<Item = Result<(usize, bytes::Bytes), ReadError>> + Unpin,
 {
     while let Some(result) = chunk_stream.next().await {
         let (chunk_index, chunk_data) = result?;
 
-        // Calculate the offset for this chunk
-        let offset = chunk_index * chunk_size;
-        let expected = chunk_size.min(total_size.saturating_sub(offset));
+        // Calculate the position of this chunk within the chunked bytes
+        let position = chunk_index * chunk_size;
+        let expected = chunk_size.min(total_size.saturating_sub(position));
         if chunk_data.len() != expected {
             return Err(ReadError::IOError(IOError::new(
                 ErrorKind::Unexpected,
@@ -1409,25 +1413,34 @@ where
                 error_context.to_string(),
             )));
         }
-        let end_offset = offset + expected;
+        let start_offset = offset + position;
+        let end_offset = start_offset + expected;
         if combined_data.len() < end_offset {
             combined_data.resize(end_offset, 0);
         }
 
         // Write directly to the pre-allocated buffer
-        combined_data[offset..end_offset].copy_from_slice(&chunk_data);
+        combined_data[start_offset..end_offset].copy_from_slice(&chunk_data);
     }
 
-    let bytes = bytes::Bytes::from(combined_data);
-    Ok(bytes)
+    Ok(combined_data)
 }
 
+/// Download `range_size` bytes in parallel chunks of `chunk_size`, after the
+/// `prefix_len` bytes that `prefix` yields.
+///
+/// `fetch_chunk` receives the inclusive start and end of a chunk relative to
+/// the bytes after the prefix, and the chunk's index. The prefix is awaited
+/// while the chunks download, and every piece is written into one buffer of
+/// `prefix_len + range_size` bytes.
 #[cfg(any(
     feature = "storage-s3",
     feature = "storage-gcs",
     feature = "storage-adls"
 ))]
-pub(crate) async fn parallel_chunked_read<F, Fut>(
+pub(crate) async fn parallel_chunked_read<P, F, Fut>(
+    prefix: P,
+    prefix_len: usize,
     range_size: usize,
     chunk_size: usize,
     parallelism: usize,
@@ -1435,17 +1448,25 @@ pub(crate) async fn parallel_chunked_read<F, Fut>(
     fetch_chunk: F,
 ) -> Result<bytes::Bytes, ReadError>
 where
+    P: Future<Output = Result<bytes::Bytes, ReadError>>,
     F: Fn(usize, usize, usize) -> Fut + Send + Sync + Clone + 'static,
     Fut: Future<Output = Result<(usize, bytes::Bytes), ReadError>> + Send + 'static,
 {
     use futures::StreamExt as _;
 
-    // Fallible, so a bogus size fails the read and cannot abort the process.
-    let mut combined_data = Vec::new();
-    combined_data.try_reserve_exact(range_size).map_err(|e| {
+    let total_size = prefix_len.checked_add(range_size).ok_or_else(|| {
         ReadError::IOError(IOError::new(
             ErrorKind::Unexpected,
-            format!("Cannot reserve {range_size} bytes for a parallel download: {e}"),
+            format!("Object of {prefix_len} + {range_size} bytes too large for this platform"),
+            error_context.to_string(),
+        ))
+    })?;
+    // Fallible, so a bogus size fails the read and cannot abort the process.
+    let mut combined_data = Vec::new();
+    combined_data.try_reserve_exact(total_size).map_err(|e| {
+        ReadError::IOError(IOError::new(
+            ErrorKind::Unexpected,
+            format!("Cannot reserve {total_size} bytes for a parallel download: {e}"),
             error_context.to_string(),
         ))
     })?;
@@ -1474,12 +1495,89 @@ where
                 .and_then(|inner| inner)
         });
     tokio::pin!(download_stream);
-    assemble_chunks(
-        download_stream,
-        combined_data,
-        range_size,
+    let prefix = async {
+        let prefix = prefix.await?;
+        if prefix.len() != prefix_len {
+            return Err(ReadError::IOError(IOError::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "Received {} bytes for the first {prefix_len} bytes of the object",
+                    prefix.len()
+                ),
+                error_context.to_string(),
+            )));
+        }
+        Ok(prefix)
+    };
+    let (prefix, mut combined_data) = futures::try_join!(
+        prefix,
+        assemble_chunks(
+            download_stream,
+            combined_data,
+            prefix_len,
+            range_size,
+            chunk_size,
+            error_context,
+        )
+    )?;
+    if combined_data.len() < prefix_len {
+        combined_data.resize(prefix_len, 0);
+    }
+    combined_data[..prefix_len].copy_from_slice(&prefix);
+    Ok(bytes::Bytes::from(combined_data))
+}
+
+/// Read an object of `total_size` bytes whose first `window_size` bytes are
+/// served by `window`.
+///
+/// An object that fits the window is the window. For a larger object, the
+/// bytes after the window are read with `fetch_chunk` (see
+/// [`parallel_chunked_read`]) while the window body is still arriving.
+#[cfg(any(feature = "storage-s3", feature = "storage-adls"))]
+pub(crate) async fn read_from_window<P, F, Fut>(
+    window: P,
+    window_size: usize,
+    total_size: u64,
+    chunk_size: usize,
+    parallelism: usize,
+    location: &str,
+    fetch_chunk: F,
+) -> Result<bytes::Bytes, ReadError>
+where
+    P: Future<Output = Result<bytes::Bytes, ReadError>>,
+    F: Fn(usize, usize, usize) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = Result<(usize, bytes::Bytes), ReadError>> + Send + 'static,
+{
+    if total_size <= window_size as u64 {
+        let bytes = window.await?;
+        if bytes.len() as u64 != total_size {
+            return Err(ReadError::IOError(IOError::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "Received {} bytes for an object of {total_size} bytes",
+                    bytes.len()
+                ),
+                location.to_string(),
+            )));
+        }
+        return Ok(bytes);
+    }
+    let total = usize::try_from(total_size).map_err(|_| {
+        ReadError::IOError(IOError::new(
+            ErrorKind::ConditionNotMatch,
+            format!("Object size {total_size} too large for this platform"),
+            location.to_string(),
+        ))
+    })?;
+    let rest_size = total - window_size;
+    parallel_chunked_read(
+        window,
+        window_size,
+        rest_size,
         chunk_size,
-        error_context,
+        parallelism,
+        location,
+        fetch_chunk,
     )
     .await
 }
@@ -1604,9 +1702,10 @@ mod tests {
             Ok((0, bytes::Bytes::from_static(b"abcd"))),
             Ok((1, bytes::Bytes::from_static(b"efgh"))),
         ]);
-        let assembled = assemble_chunks(chunks, Vec::with_capacity(10), 10, 4, "s3://bucket/key")
-            .await
-            .unwrap();
+        let assembled =
+            assemble_chunks(chunks, Vec::with_capacity(10), 0, 10, 4, "s3://bucket/key")
+                .await
+                .unwrap();
         assert_eq!(&assembled[..], b"abcdefghij");
     }
 
@@ -1618,9 +1717,10 @@ mod tests {
                 Ok((0, bytes::Bytes::from_static(b"abcd"))),
                 Ok((index, bytes::Bytes::from_static(chunk))),
             ]);
-            let error = assemble_chunks(chunks, Vec::with_capacity(10), 10, 4, "s3://bucket/key")
-                .await
-                .unwrap_err();
+            let error =
+                assemble_chunks(chunks, Vec::with_capacity(10), 0, 10, 4, "s3://bucket/key")
+                    .await
+                    .unwrap_err();
             let ReadError::IOError(error) = error else {
                 panic!("{error:?}");
             };
