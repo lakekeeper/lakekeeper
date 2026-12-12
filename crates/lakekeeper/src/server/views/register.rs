@@ -228,7 +228,10 @@ struct AuthorizedRegistration {
 /// before the file is read; a missing warehouse, or one the caller cannot use, answers like the
 /// namespace. `CreateView` on the namespace is asked after the read, with the view id and
 /// properties from the file, and before the file's contents are validated, so a caller who may
-/// not create here learns only that the file exists and parses.
+/// not create here learns only that the file exists and parses, and nothing from the validation.
+/// What the refusal shows depends on the authorizer: one whose action type is
+/// `CatalogNamespaceAction` names the action with its context, so it shows the view id and the
+/// properties from the file.
 async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     state: &ApiContext<State<A, C, S>>,
     target: RegistrationTarget<'_>,
@@ -284,12 +287,12 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
     let (_, namespace) = namespace.into_parts();
 
     // Security: an engine owner property (e.g. `trino.run-as-owner`) names the user an engine
-    // runs the view as. Registering writes the file's properties as a create writes the
-    // request's, so the same rule applies.
-    owner_property::check_property_writes(
+    // runs the view as. A register refuses it from every client, trusted engines included: the
+    // engine only passes on the file's location, so it vouches neither for the owner nor for
+    // the query, which both come from storage.
+    owner_property::check_registered_properties(
         metadata.properties().keys().map(String::as_str),
         owner_property::protected_properties(state.v1_state.authentication),
-        event_ctx.request_metadata().engines(),
     )
     .map_err(|e| event_ctx.record_late_authorization_failure(e))?;
 
