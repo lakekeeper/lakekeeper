@@ -38,7 +38,13 @@ The following command removes the demo containers and their data volumes.
 docker compose -p lakekeeper-datafusion -f ../minimal/docker-compose.yaml -f docker-compose.yaml down --volumes
 ```
 
-To check the example, run `python -m pytest tests/test_datafusion_example.py` from
-the repository root. The test runs the query twice in a separate Compose project,
-checks that a mismatched warehouse and an external HTTP catalog are rejected,
-and removes the test containers and volumes.
+To check the example, run the integration test from `examples/datafusion`.
+It uses a separate Compose project and the same Python dependencies as the
+example. It runs the query twice, checks that the rows are not duplicated,
+and verifies that the client rejects a mismatched warehouse and an external
+HTTP catalog.
+
+```bash
+docker compose -p lakekeeper-datafusion-test -f ../minimal/docker-compose.yaml -f docker-compose.yaml run --rm datafusion python /example/test_query.py
+docker compose -p lakekeeper-datafusion-test -f ../minimal/docker-compose.yaml -f docker-compose.yaml down --volumes
+```
