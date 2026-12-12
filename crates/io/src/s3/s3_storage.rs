@@ -841,9 +841,12 @@ async fn read_object(
     version: Option<&str>,
 ) -> Result<ObjectRead, ReadError> {
     let head_response = head(client, s3_location, version).await?;
+    // The current object is read from here only after a `GET` of it, so an
+    // empty one needs no second `GET`. A version still gets its `GET`, which
+    // fails for a version that cannot be read, such as an archived one.
     // Without a reported length the size is unknown, not zero: the full `GET`
     // below reads whatever the object holds.
-    if head_response.content_length() == Some(0) {
+    if version.is_none() && head_response.content_length() == Some(0) {
         return Ok(ObjectRead {
             bytes: Bytes::new(),
             info: head_file_info(s3_location, &head_response),
@@ -3021,6 +3024,24 @@ Connection: close
             "{error:?}"
         );
         assert_eq!(*requests.lock().unwrap(), ["GET"]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_version_is_read_with_a_get() {
+        // No `GET` has reached the version before its `HEAD`.
+        let version = "x-amz-version-id: v1\r\n";
+        let (storage, requests) = storage_serving(vec![
+            format!(
+                "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\n{version}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            object_response("200 OK", version, ""),
+        ])
+        .await;
+
+        let read = storage.read_version(PATH, "v1").await.unwrap();
+
+        assert_eq!(read.bytes, Bytes::new());
+        assert_eq!(*requests.lock().unwrap(), ["HEAD", "GET"]);
     }
 
     #[tokio::test]
