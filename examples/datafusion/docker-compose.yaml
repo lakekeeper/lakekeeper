@@ -28,6 +28,8 @@ services:
 
   datafusion:
     image: python:3.13-slim
+    environment:
+      LAKEKEEPER_URL: http://lakekeeper:8181
     depends_on:
       lakekeeper:
         condition: service_healthy
