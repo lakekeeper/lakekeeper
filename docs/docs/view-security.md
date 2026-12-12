@@ -113,7 +113,7 @@ Lakekeeper trusts the identity of the token, not the software that sends it. Any
 **What happens when a request is not matched as a trusted engine:**
 
 - `loadTable` / `loadView` requests that include a `referenced-by` parameter are **silently ignored** with respect to that parameter — the load still succeeds, but the DEFINER chain is not resolved and permissions are evaluated against the caller only. This is logged at debug level; no error is returned. The exceptions are malformed chains, rejected with `400` before engine trust is considered: a chain deeper than the configured maximum (`ReferencedByDepthExceeded`), or one that names the object being loaded (`ReferencedByContainsTarget`).
-- A view create or commit that writes a protected owner property is rejected with `403 ProtectedPropertyModification`. A commit that changes the current version of a view that has a protected owner property is rejected with `403 ProtectedViewVersionChange`. See [Property Protection](#property-protection). An ignored `referenced-by` on a load does **not** trigger these errors.
+- A view create or commit that writes a protected owner property is rejected with `403 ProtectedPropertyModification`. Registering a view from a metadata file that holds a protected owner property is rejected with the same error, whether or not the request comes from a trusted engine. A commit that changes the current version of a view that has a protected owner property is rejected with `403 ProtectedViewVersionChange`. See [Property Protection](#property-protection). An ignored `referenced-by` on a load does **not** trigger these errors.
 
 !!! note "When using the OPA bridge"
 
@@ -145,6 +145,13 @@ Trino automatically sets the `trino.run-as-owner` property on the view with the 
 
     If an owner referenced in a view property does not exist or lacks permissions, queries through that view will fail once trusted engines are enabled.
 
+### Registering DEFINER Views
+
+To move a DEFINER view into Lakekeeper by registering its metadata file, register it as an INVOKER view first and then set the owner from the trusted engine. If authentication is enabled, Lakekeeper refuses to register a view from a metadata file that holds a protected owner property, even for a trusted engine. See [Property Protection](#property-protection). `SECURITY DEFINER` is Trino's default, so the metadata file of a view that Trino created usually holds `trino.run-as-owner`.
+
+1. Write a copy of the metadata file without the owner property in `properties`, and register the copy. Like every registered file, it must be inside the Warehouse's storage location. See [Storage](./storage.md). The registered view is an INVOKER view.
+2. Set the owner from the trusted engine. Trino must be [configured as a trusted engine](#setting-up-trusted-engines). In Trino, run `CREATE OR REPLACE VIEW ... SECURITY DEFINER` as the user who should own the view. This commit adds the owner property, so it needs `change_security_mode` on the view for the identity that sends the commit and for the new owner. See [Property Protection](#property-protection). The view keeps its id and the grants on it.
+
 ### Property Protection
 
 The protection applies only if [authentication](./authentication.md) is enabled. Without authentication, Lakekeeper cannot tell clients apart and cannot trust any of them as an engine.
@@ -152,6 +159,7 @@ The protection applies only if [authentication](./authentication.md) is enabled.
 Lakekeeper protects views that an engine runs as their owner. It protects `trino.run-as-owner` and the owner property of every configured trusted engine:
 
 - **Owner property:** only a request from a matched engine whose owner property is exactly that key can set, change or remove it. Other requests that name the property receive `403 ProtectedPropertyModification`, even if they send the value the view already has. A commit that leaves the property out can change the other properties of the view.
+- **Register:** registering a view from a metadata file that holds a protected owner property fails with `403 ProtectedPropertyModification` for every client, including trusted engines. The owner and the query come from a file in storage, and no engine checked that this owner defined this query. See [Registering DEFINER Views](#registering-definer-views).
 - **View version:** on a view that has a protected owner property, only a request from a matched engine that owns this property can change the current view version, for example add a version with new SQL or go back to an older version. Other requests receive `403 ProtectedViewVersionChange`.
 - **New query:** if the matched engine changes the SQL, default catalog or default namespace of such a view, and the same commit leaves the owner property out, Lakekeeper removes the owner property in that commit. The view becomes an INVOKER view, so the new query never runs as the previous owner. `CREATE OR REPLACE VIEW ... SECURITY DEFINER` in Trino sends the owner property with the user who runs the statement as the new owner, and the view stays a DEFINER view.
 - **Same query:** a change that keeps the SQL, default catalog and default namespace keeps the owner, for example `COMMENT ON COLUMN` in Trino. Lakekeeper cannot tell such a change from `CREATE OR REPLACE VIEW ... SECURITY INVOKER` with the same query, so that statement also leaves the view a DEFINER view. To make it an INVOKER view, change the query in the same statement, or drop the view and create it again; dropping loses the grants on the view.
@@ -217,6 +225,7 @@ Every view in a referenced-by chain is checked for *both* actions. The target of
 The owner property on a view is critical for security. Lakekeeper ensures that:
 
 - Only matched trusted engines can **set or remove** the owner property, and change the current version of a view that has it.
+- Registering a view never sets the owner property, even for a trusted engine. See [Registering DEFINER Views](#registering-definer-views).
 - Adding or removing the owner property needs the `change_security_mode` permission, see [Property Protection](#property-protection).
 - The owner string is resolved to a user in the engine's Identity Provider.
 - If the owner cannot be resolved, the request fails with a clear error.
