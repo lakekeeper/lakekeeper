@@ -31,5 +31,8 @@ COPY --chmod=555 --from=cleaner /clean /
 # copy the build artifact from the build stage
 COPY --chmod=555 ${BIN} /home/nonroot/lakekeeper
 
+# run as the nonroot user of the distroless base image
+USER 65532:65532
+
 # # set the startup command to run your binary
 ENTRYPOINT ["/home/nonroot/lakekeeper"]
