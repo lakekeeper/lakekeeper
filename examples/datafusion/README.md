@@ -11,12 +11,11 @@ docker compose -p lakekeeper-datafusion -f ../minimal/docker-compose.yaml -f doc
 
 The command starts Lakekeeper, PostgreSQL and Silo on a private Docker network. The catalog in this demo runs without authentication. Compose keeps its ports inside the network.
 
-The default Lakekeeper URL, `http://lakekeeper:8181`, is for that private network.
-To point the client at another catalog, set `LAKEKEEPER_URL` in its environment, or
-pass `-e LAKEKEEPER_URL=https://catalog.example.com` to `docker compose run`.
+Compose sets `LAKEKEEPER_URL=http://lakekeeper:8181` for the private network.
+The client requires HTTPS for any other address. To use another catalog, pass
+`-e LAKEKEEPER_URL=https://catalog.example.com` to `docker compose run`.
 
-Use HTTPS for catalog endpoints outside the private Compose network. An alternate
-catalog must allow unauthenticated management and Iceberg REST requests and reach
+An alternate catalog must allow unauthenticated management and Iceberg REST requests and reach
 the S3 and STS endpoint in [the demo warehouse settings](../minimal/create-default-warehouse.json).
 The default storage endpoint is http://silo:9000 on the Compose network. If the
 demo warehouse already exists, its storage type, endpoint, bucket and key prefix
@@ -38,3 +37,8 @@ The following command removes the demo containers and their data volumes.
 ```bash
 docker compose -p lakekeeper-datafusion -f ../minimal/docker-compose.yaml -f docker-compose.yaml down --volumes
 ```
+
+To check the example, run `python -m pytest tests/test_datafusion_example.py` from
+the repository root. The test runs the query twice in a separate Compose project,
+checks that a mismatched warehouse and an external HTTP catalog are rejected,
+and removes the test containers and volumes.

@@ -8,7 +8,10 @@ from datafusion import SessionContext
 from pyiceberg.catalog import load_catalog
 from pyiceberg_core.datafusion import IcebergDataFusionTable
 
-LAKEKEEPER_URL = os.environ.get("LAKEKEEPER_URL", "http://lakekeeper:8181").rstrip("/")
+LAKEKEEPER_URL = os.environ["LAKEKEEPER_URL"].rstrip("/")
+# Only the demo service on the private Compose network uses plaintext HTTP.
+if LAKEKEEPER_URL != "http://lakekeeper:8181" and not LAKEKEEPER_URL.startswith("https://"):
+    raise ValueError("Use HTTPS for a Lakekeeper catalog outside the demo network.")
 
 
 def check_response(response: requests.Response, already_exists: tuple[int, str] | None = None) -> None:
