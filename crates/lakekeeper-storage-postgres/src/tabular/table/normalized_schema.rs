@@ -8,8 +8,8 @@ use std::{
 };
 
 use iceberg::spec::{
-    ListType, MapType, NestedField, NestedFieldRef, PrimitiveType, Schema, SchemaId, StructType,
-    Type, VariantType,
+    GeographyType, GeometryType, ListType, MapType, NestedField, NestedFieldRef, PrimitiveType,
+    Schema, SchemaId, StructType, Type, VariantType, geospatial::EdgeInterpolationAlgorithm,
 };
 use serde_json::Value;
 
@@ -56,6 +56,8 @@ pub enum IcebergTypeKind {
     Uuid,
     Fixed,
     Binary,
+    Geometry,
+    Geography,
     Unknown,
     Variant,
     Struct,
@@ -75,7 +77,10 @@ impl IcebergTypeKind {
     /// Exhaustive (no wildcard) so a future kind forces a decision here, like `type_kind_and_params`.
     fn permits_non_null_default(self) -> bool {
         match self {
-            IcebergTypeKind::Variant | IcebergTypeKind::Unknown => false,
+            IcebergTypeKind::Variant
+            | IcebergTypeKind::Unknown
+            | IcebergTypeKind::Geometry
+            | IcebergTypeKind::Geography => false,
             IcebergTypeKind::Boolean
             | IcebergTypeKind::Int
             | IcebergTypeKind::Long
@@ -281,6 +286,17 @@ fn type_kind_and_params(ty: &Type) -> (IcebergTypeKind, Option<Value>) {
                 Some(serde_json::json!({ "length": length })),
             ),
             PrimitiveType::Binary => (IcebergTypeKind::Binary, None),
+            PrimitiveType::Geometry(geometry) => (
+                IcebergTypeKind::Geometry,
+                Some(serde_json::json!({ "crs": geometry.crs() })),
+            ),
+            PrimitiveType::Geography(geography) => (
+                IcebergTypeKind::Geography,
+                Some(serde_json::json!({
+                    "crs": geography.crs(),
+                    "algorithm": geography.algorithm(),
+                })),
+            ),
             PrimitiveType::Unknown => (IcebergTypeKind::Unknown, None),
         },
         Type::Struct(_) => (IcebergTypeKind::Struct, None),
@@ -629,6 +645,24 @@ fn primitive_from_row(row: &SchemaFieldRow, kind: &str) -> Result<Type, SchemaNo
             PrimitiveType::Fixed(length)
         }
         "binary" => PrimitiveType::Binary,
+        "geometry" => {
+            let crs = geospatial_param(row, kind, "crs")?;
+            PrimitiveType::Geometry(
+                GeometryType::new(Some(crs))
+                    .map_err(|e| geospatial_params_error(row, kind, &e.to_string()))?,
+            )
+        }
+        "geography" => {
+            let crs = geospatial_param(row, kind, "crs")?;
+            let algorithm = geospatial_param(row, kind, "algorithm")?;
+            let algorithm: EdgeInterpolationAlgorithm =
+                serde_json::from_value(Value::String(algorithm))
+                    .map_err(|e| geospatial_params_error(row, kind, &e.to_string()))?;
+            PrimitiveType::Geography(
+                GeographyType::new(Some(crs), algorithm)
+                    .map_err(|e| geospatial_params_error(row, kind, &e.to_string()))?,
+            )
+        }
         "unknown" => PrimitiveType::Unknown,
         other => {
             return Err(SchemaNormError::Assembly {
@@ -640,6 +674,29 @@ fn primitive_from_row(row: &SchemaFieldRow, kind: &str) -> Result<Type, SchemaNo
         }
     };
     Ok(Type::Primitive(p))
+}
+
+/// Reads the string `key` from the `type_params` of a geometry or geography row.
+fn geospatial_param(
+    row: &SchemaFieldRow,
+    kind: &str,
+    key: &str,
+) -> Result<String, SchemaNormError> {
+    row.type_params
+        .as_ref()
+        .and_then(|params| params.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| geospatial_params_error(row, kind, &format!("missing {key} in type_params")))
+}
+
+fn geospatial_params_error(row: &SchemaFieldRow, kind: &str, detail: &str) -> SchemaNormError {
+    SchemaNormError::Assembly {
+        detail: format!(
+            "{kind} field '{}' (field_id={}): {detail}",
+            row.name, row.field_id
+        ),
+    }
 }
 
 // ─── Helper: FlatField → SchemaFieldRow ──────────────────────────────────────
@@ -855,6 +912,26 @@ mod tests {
             NestedField::required(15, "f_fixed", Type::Primitive(PrimitiveType::Fixed(16))).into(),
             NestedField::required(16, "f_binary", Type::Primitive(PrimitiveType::Binary)).into(),
             NestedField::optional(25, "f_unknown", Type::Primitive(PrimitiveType::Unknown)).into(),
+            NestedField::required(
+                26,
+                "f_geometry",
+                Type::Primitive(PrimitiveType::Geometry(
+                    GeometryType::new(Some("srid:3857".to_string())).unwrap(),
+                )),
+            )
+            .into(),
+            NestedField::optional(
+                27,
+                "f_geography",
+                Type::Primitive(PrimitiveType::Geography(
+                    GeographyType::new(
+                        Some("EPSG:4326".to_string()),
+                        EdgeInterpolationAlgorithm::Karney,
+                    )
+                    .unwrap(),
+                )),
+            )
+            .into(),
             NestedField::required(17, "f_variant", Type::Variant(VariantType)).into(),
             NestedField::required(
                 18,
@@ -1077,6 +1154,39 @@ mod tests {
     }
 
     #[test]
+    fn test_invalid_geospatial_type_params_error() {
+        let row = |type_kind: &str, type_params: Option<Value>| SchemaFieldRow {
+            schema_id: 1,
+            field_id: 99,
+            parent_field_id: None,
+            ordinal: 0,
+            name: "g".to_string(),
+            required: false,
+            doc: None,
+            type_kind: type_kind.to_string(),
+            type_params,
+            initial_default: None,
+            write_default: None,
+            is_identifier: false,
+        };
+        for row in [
+            row("geometry", None),
+            row("geometry", Some(serde_json::json!({ "crs": "" }))),
+            row("geography", Some(serde_json::json!({ "crs": "OGC:CRS84" }))),
+            row(
+                "geography",
+                Some(serde_json::json!({ "crs": "OGC:CRS84", "algorithm": "flat" })),
+            ),
+        ] {
+            let err = assemble_schemas(vec![row.clone()], &[]).unwrap_err();
+            assert!(
+                matches!(err, SchemaNormError::Assembly { .. }),
+                "{row:?}: expected Assembly, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_unknown_type_kind_errors() {
         let row = SchemaFieldRow {
             schema_id: 1,
@@ -1295,6 +1405,8 @@ mod tests {
         assert_eq!(IcebergTypeKind::Uuid.as_str(), "uuid");
         assert_eq!(IcebergTypeKind::Fixed.as_str(), "fixed");
         assert_eq!(IcebergTypeKind::Binary.as_str(), "binary");
+        assert_eq!(IcebergTypeKind::Geometry.as_str(), "geometry");
+        assert_eq!(IcebergTypeKind::Geography.as_str(), "geography");
         assert_eq!(IcebergTypeKind::Variant.as_str(), "variant");
         assert_eq!(IcebergTypeKind::Struct.as_str(), "struct");
         assert_eq!(IcebergTypeKind::List.as_str(), "list");
@@ -1461,8 +1573,7 @@ mod pg_enum_db_test {
     use super::*;
 
     // PG-side guard (DB test): the `iceberg_type_kind` enum must contain every kind Rust can
-    // emit. It is a SUPERSET — it also pre-includes released v3 types (geometry/geography/unknown)
-    // not yet in iceberg-rust, so adopting those is a pure-Rust change with no enum migration.
+    // emit.
     #[lakekeeper_storage_postgres::db_test]
     async fn pg_enum_covers_all_type_kinds(pool: sqlx::PgPool) {
         let labels: Vec<String> = sqlx::query_scalar(
@@ -1477,12 +1588,6 @@ mod pg_enum_db_test {
                 labels.iter().any(|l| l == kind.as_str()),
                 "PG iceberg_type_kind enum is missing '{}' — add it via migration",
                 kind.as_str()
-            );
-        }
-        for pre in ["geometry", "geography", "unknown"] {
-            assert!(
-                labels.iter().any(|l| l == pre),
-                "pre-added v3 label '{pre}' missing from iceberg_type_kind"
             );
         }
     }
