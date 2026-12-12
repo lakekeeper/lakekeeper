@@ -276,7 +276,8 @@ select(.decision == "denied" and .failure_reason as $r
 
 The same set is selected by `authorizations[].allowed == false`. Because one request can produce both an `"allowed"` and a `"denied"` record (see the warehouse spec lock, the view version change and the soft-deletion window above), count denials per request, not per record.
 
-**Actor Types** {#actor-types}
+**Actor Types**
+{: #actor-types }
 
 ```json
 // Anonymous
@@ -306,7 +307,8 @@ The same set is selected by `authorizations[].allowed == false`. Because one req
 
 **`principal` has three meanings, depending on its path.** `actor.principal` is a string naming who acted. `context.principal` is an object naming who holds a grant (`{"user": "oidc~alice"}`). `actions[].principal` is an object naming the one principal whose grants a subtree request reaches (`{"user": "oidc~alice"}`), present only when `principal_scope` is `one`. A query on `principal.user` finds nothing in `actor`, where the value is a string.
 
-**Context fields** {#audit-context-fields}
+**Context fields**
+{: #audit-context-fields }
 
 The `context` object of an authorization record holds facts about the request that are not an action or an entity. Lakekeeper defines the keys below; the [schema](audit/schema.json) gives the type of each on the `HandlerContext` definition. Only the keys that apply to the request appear, and the object is left out when none apply. A product on top of Lakekeeper can add its own keys, described in that product's schema.
 
@@ -320,7 +322,8 @@ The `context` object of an authorization record holds facts about the request th
 
 New keys may be added in any minor version. On operation records, `context` has a different, per-operation layout; see [Operational Audit Events](#operational-audit-events).
 
-**Entity Format** {#entity-format}
+**Entity Format**
+{: #entity-format }
 
 Each entity has an `entity_type` and the fields that identify it. `entity_type` is one of `server`, `project`, `warehouse`, `namespace`, `table`, `view`, `task`, `role`, `user`, `generic-table` or `tag`.
 
@@ -347,7 +350,8 @@ Which fields appear depends on the entity type and on what the request gave. A f
 | `user_id`            | User identifier                                                    |
 | `tag_definition_id`  | Tag-definition identifier                                          |
 
-**Action Format** {#action-format}
+**Action Format**
+{: #action-format }
 
 Each action has an `action_name` and, for some actions, fields describing what the caller asked for:
 
