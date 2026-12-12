@@ -22,7 +22,8 @@
 //! of a grant change. Views are reached through the owner property rules, refused before
 //! and after authorization, and through a register, which records its warehouse right. A
 //! second test refuses that right with a blocking test authorizer, for the denied form. A
-//! storage profile change records two actions on one warehouse.
+//! storage profile change records two actions on one warehouse. A tag set records the tag,
+//! the change and the tag before the request.
 //! Not yet reached, cheapest to add first: table commits; several entities in one record;
 //! per-decision `id`/`for_principal`/`determined_by`, which need a batch-style check;
 //! and a real authorizer with an authenticated actor (`AllowAllAuthorizer` and
@@ -73,6 +74,7 @@ use lakekeeper::{
             grant::{ApplyGrantsRequest, GrantEntry, ListGrantsQuery, Service as _},
             role::Service as _,
             server::{BootstrapRequest, Service as _},
+            tag::{CreateTagDefinitionRequest, Service as _, SetTagRequest},
             warehouse::{
                 Service as _, UpdateWarehouseCredentialRequest, UpdateWarehouseStorageRequest,
             },
@@ -80,7 +82,7 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        RoleId, UserId, authn::Actor, authz::AllowAllAuthorizer,
+        RoleId, TagScope, TagValueKind, UserId, authn::Actor, authz::AllowAllAuthorizer,
         events::backends::audit::AuditEventListener, idempotency::IdempotencyKey,
     },
 };
@@ -98,7 +100,7 @@ use lakekeeper_integration_tests::{
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 40;
+const EXPECTED_RECORDS: usize = 43;
 
 /// How long to wait for [`EXPECTED_RECORDS`] before failing.
 ///
@@ -592,6 +594,38 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
     )
     .await
     .expect("granting to both roles");
+
+    // A tag definition, then the same tag set twice on the warehouse: `manage_tags` names the
+    // tag and the change, and `context` the tag before the request, first not set, then set.
+    let tagging = || {
+        RequestMetadataTestBuilder::builder()
+            .project_id(Some(project_id.clone()))
+            .build()
+    };
+    lakekeeper::api::management::v1::ApiServer::create_tag_definition(
+        CreateTagDefinitionRequest::builder()
+            .name("sensitivity".to_string())
+            .scope(vec![TagScope::Warehouse])
+            .value_kind(TagValueKind::FreeText)
+            .build(),
+        ctx.clone(),
+        tagging(),
+    )
+    .await
+    .expect("creating a tag definition");
+    for value in ["internal", "restricted"] {
+        lakekeeper::api::management::v1::ApiServer::set_warehouse_tag(
+            warehouse_response.warehouse_id,
+            "sensitivity".to_string(),
+            SetTagRequest {
+                value: Some(value.to_string()),
+            },
+            ctx.clone(),
+            tagging(),
+        )
+        .await
+        .expect("setting a warehouse tag");
+    }
 
     // Replacing the storage credential records `update_storage_credential`. Changing the
     // storage profile also replaces the credential, so its record carries both actions.

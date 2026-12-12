@@ -36,33 +36,33 @@ use lakekeeper::{
         CreateGenericTableError, CreateNamespaceRequest, CreateOrUpdateUserResponse,
         CreateRoleError, CreateTableError, CreateTagDefinitionError, CreateViewError,
         DeleteRoleError, DeleteTagDefinitionError, DeletedUser, DeletedWarehouse,
-        DropGenericTableError, DropTabularError, EffectiveTagCandidate,
-        EnsureWarehouseSpecMutableError, GenericTableCreation, GenericTableId, GenericTableInfo,
-        GenericTableListEntry, GetProjectResponse, GetTabularInfoByLocationError,
-        GetTabularInfoError, GetTaskDetailsError, ListCatalogRoleMembersPage,
-        ListGenericTablesError, ListGrantsStoreError, ListNamespacesQuery, ListRoleMembersResult,
-        ListRolesError, ListRolesPage, ListRolesResponse, ListTabularsError,
-        ListTagAttachmentsError, ListTagAttachmentsResponse, ListTagDefinitionsError,
-        ListTagDefinitionsResponse, ListUserRoleAssignmentsResult, LoadGenericTableError,
-        LoadTableError, LoadTableResponse, LoadViewError, ManagedBy, MarkTabularAsDeletedError,
-        MovedNamespace, NamespaceDropInfo, NamespaceId, NamespaceWithParent, ProjectId,
-        ReboundRole, RemoveRoleMembersError, RemoveRoleMembersResult, RemoveTagError,
-        RemoveUserRoleAssignmentsError, RemoveUserRoleAssignmentsResult, RenameTabularError,
-        RenamedWarehouse, ResolveTasksError, ResolvedTask, ResolvedWarehouse, Result,
-        RevokeSubtreeGrantsStoreError, Role, RoleId, RoleIdent, RoleMemberKind,
-        RoleMembershipDirection, RoleMembershipEntry, RoleProviderId, SearchRoleResponse,
-        SearchRolesError, SearchTabularError, ServerId, ServerInfo, SetTabularProtectionError,
-        SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
-        SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
-        StagedTableId, SyncFor, SyncRoleMembersError, SyncRoleMembersResult,
-        SyncUserRoleAssignmentsError, SyncUserRoleAssignmentsResult, TableCommit, TableCreation,
-        TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags, Tag,
-        TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource, TagTarget,
-        TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles,
-        UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
-        UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
-        UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
-        ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
+        DropGenericTableError, DropTabularError, EnsureWarehouseSpecMutableError,
+        GenericTableCreation, GenericTableId, GenericTableInfo, GenericTableListEntry,
+        GetProjectResponse, GetTabularInfoByLocationError, GetTabularInfoError,
+        GetTaskDetailsError, ListCatalogRoleMembersPage, ListGenericTablesError,
+        ListGrantsStoreError, ListNamespacesQuery, ListRoleMembersResult, ListRolesError,
+        ListRolesPage, ListRolesResponse, ListTabularsError, ListTagAttachmentsError,
+        ListTagAttachmentsResponse, ListTagDefinitionsError, ListTagDefinitionsResponse,
+        ListUserRoleAssignmentsResult, LoadGenericTableError, LoadTableError, LoadTableResponse,
+        LoadViewError, ManagedBy, MarkTabularAsDeletedError, MovedNamespace, NamespaceDropInfo,
+        NamespaceId, NamespaceWithParent, ProjectId, ReboundRole, RemoveRoleMembersError,
+        RemoveRoleMembersResult, RemoveTagError, RemoveUserRoleAssignmentsError,
+        RemoveUserRoleAssignmentsResult, RenameTabularError, RenamedWarehouse, ResolveTasksError,
+        ResolvedTask, ResolvedWarehouse, Result, RevokeSubtreeGrantsStoreError, Role, RoleId,
+        RoleIdent, RoleMemberKind, RoleMembershipDirection, RoleMembershipEntry, RoleProviderId,
+        SearchRoleResponse, SearchRolesError, SearchTabularError, ServerId, ServerInfo,
+        SetTabularProtectionError, SetWarehouseDeletionProfileError,
+        SetWarehouseFormatVersionPolicyError, SetWarehouseManagedByError,
+        SetWarehouseProtectedError, SetWarehouseStatusError, StagedTableId, SyncFor,
+        SyncRoleMembersError, SyncRoleMembersResult, SyncUserRoleAssignmentsError,
+        SyncUserRoleAssignmentsResult, TableCommit, TableCreation, TableId, TableIdent, TableInfo,
+        TabularId, TabularIdentBorrowed, TabularListFlags, Tag, TagAttachmentFilter, TagDefinition,
+        TagDefinitionId, TagId, TagReadRecency, TagSource, TagTarget, TagWithName, TagsToRead,
+        TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles, UpdateRoleError,
+        UpdateTagDefinitionError, UpdateTagDefinitionRequest, UpdateWarehouseStorageProfileError,
+        UpdatedNamespaceProperties, UpdatedWarehouseStorage, UserMembershipEntry, UserUpsertMode,
+        ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
+        WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
             AppliedGrants, GrantCandidate, GrantFilter, GrantResource, GrantRevokeCandidates,
@@ -110,10 +110,8 @@ use super::{
     tabular::table::load_tables,
     tag::{
         apply_tag, create_tag_definition, delete_tag_definition, get_tag_allowed_values,
-        get_tag_definition, get_tag_definition_by_name, list_column_tags_for_tabular,
-        list_effective_tag_candidates, list_tag_attachments, list_tag_definitions,
-        list_tags_for_target, list_tags_on_targets, remove_tag, remove_tag_for_target,
-        update_tag_definition,
+        get_tag_definition, get_tag_definition_by_name, list_tag_attachments, list_tag_definitions,
+        list_tags_on_targets, remove_tag, remove_tag_for_target, update_tag_definition,
     },
     warehouse::{
         create_project, create_warehouse, delete_project, delete_warehouse, get_project,
@@ -615,9 +613,10 @@ impl CatalogStore for super::PostgresBackend {
     async fn get_tag_definition_by_name_impl(
         project_id: &ProjectId,
         name: &str,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Option<TagDefinition>, CatalogBackendError> {
-        get_tag_definition_by_name(project_id, name, &catalog_state.read_pool()).await
+        get_tag_definition_by_name(project_id, name, &tag_read_pool(&catalog_state, recency)).await
     }
 
     async fn list_tag_definitions_impl(
@@ -630,9 +629,10 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn get_tag_allowed_values_impl(
         tag_definition_id: TagDefinitionId,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<String>, CatalogBackendError> {
-        get_tag_allowed_values(tag_definition_id, &catalog_state.read_pool()).await
+        get_tag_allowed_values(tag_definition_id, &tag_read_pool(&catalog_state, recency)).await
     }
 
     async fn update_tag_definition_impl<'a>(
@@ -657,6 +657,7 @@ impl CatalogStore for super::PostgresBackend {
         tag_definition_id: TagDefinitionId,
         target: TagTarget,
         value: Option<&str>,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> Result<(Tag, bool), ApplyTagError> {
@@ -665,6 +666,7 @@ impl CatalogStore for super::PostgresBackend {
             tag_definition_id,
             target,
             value,
+            expected_tag,
             source,
             transaction,
         )
@@ -681,32 +683,19 @@ impl CatalogStore for super::PostgresBackend {
     async fn remove_tag_for_target_impl<'a>(
         target: TagTarget,
         tag_definition_id: TagDefinitionId,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> Result<Option<Tag>, RemoveTagError> {
-        remove_tag_for_target(target, tag_definition_id, source, transaction).await
-    }
-
-    async fn list_tags_for_target_impl(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        list_tags_for_target(target, &catalog_state.read_pool()).await
+        remove_tag_for_target(target, tag_definition_id, expected_tag, source, transaction).await
     }
 
     async fn list_tags_on_targets_impl(
         reads: &[TagsToRead],
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        list_tags_on_targets(reads, &catalog_state.read_pool()).await
-    }
-
-    async fn list_column_tags_for_tabular_impl(
-        warehouse_id: WarehouseId,
-        tabular_id: TabularId,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        list_column_tags_for_tabular(warehouse_id, tabular_id, &catalog_state.read_pool()).await
+        list_tags_on_targets(reads, &tag_read_pool(&catalog_state, recency)).await
     }
 
     async fn list_tag_attachments_impl(
@@ -722,13 +711,6 @@ impl CatalogStore for super::PostgresBackend {
             &catalog_state.read_pool(),
         )
         .await
-    }
-
-    async fn list_effective_tag_candidates_impl(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<EffectiveTagCandidate>, CatalogBackendError> {
-        list_effective_tag_candidates(target, &catalog_state.read_pool()).await
     }
 
     // ---------------- Role Assignment Management ----------------
@@ -1677,5 +1659,13 @@ impl CatalogStore for super::PostgresBackend {
             transaction,
         )
         .await
+    }
+}
+
+/// The pool that answers a tag read as recent as `recency` asks.
+fn tag_read_pool(catalog_state: &CatalogState, recency: TagReadRecency) -> sqlx::PgPool {
+    match recency {
+        TagReadRecency::MayLag => catalog_state.read_pool(),
+        TagReadRecency::Latest => catalog_state.write_pool(),
     }
 }

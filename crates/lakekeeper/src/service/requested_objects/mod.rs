@@ -52,14 +52,17 @@ pub use self::{
         resolve_table_by_id_in_project, resolve_view_by_id_in_project,
         resolve_warehouse_in_project,
     },
-    load_chain::{LoadChain, RequestedLoadChain, TargetTags, resolve_load_chain},
-    tags::{ArcTagsOfRequestedObjects, TagTargetNotRead, TagsOfRequestedObjects, tag_ancestors},
+    load_chain::{LoadChain, RequestedLoadChain, resolve_load_chain},
+    tags::{
+        ArcTagsOfRequestedObjects, TagTargetNotRead, TagsOfRequestedObjects, TargetTags,
+        tag_ancestors,
+    },
 };
 pub(in crate::service) use self::{
     load_chain::LoadChainEnd,
     tags::{
         namespace_tag_targets, read_decision_tags, read_tags, require_decision_tags,
-        tabular_tag_targets,
+        tabular_tag_targets, target_tag_reads,
     },
 };
 use crate::{
@@ -367,7 +370,15 @@ where
 {
     let earlier = Some(warehouse.tags());
     let warehouse = warehouse.warehouse().clone();
-    resolve_parents_of_tabular(state, warehouse, requested, tabular, earlier).await
+    resolve_parents_of_tabular(
+        state,
+        warehouse,
+        requested,
+        tabular,
+        earlier,
+        TargetTags::Skip,
+    )
+    .await
 }
 
 /// A tabular named by name: its warehouse, its namespace and the tabular load at the same
@@ -420,7 +431,16 @@ where
         .chain(namespace.parents)
         .map(|namespace| (namespace.namespace_id(), namespace))
         .collect();
-    complete_tabular_scope(state, warehouse, loaded, tabular, requested, None).await
+    complete_tabular_scope(
+        state,
+        warehouse,
+        loaded,
+        tabular,
+        requested,
+        None,
+        TargetTags::Skip,
+    )
+    .await
 }
 
 /// A tabular named by id: the warehouse, with `cache_policy`, and the tabular load at the
@@ -451,18 +471,20 @@ where
     let Some(tabular) = tabular? else {
         return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
     };
-    resolve_parents_of_tabular(state, warehouse, requested, tabular, None).await
+    resolve_parents_of_tabular(state, warehouse, requested, tabular, None, TargetTags::Skip).await
 }
 
 /// The namespace of `tabular`, loaded by id in `warehouse` at least at the version the tabular
 /// carries, and the scope of both. `earlier` holds the tags an earlier round of the request
-/// read.
+/// read; with [`TargetTags::Read`] or [`TargetTags::ReadLatest`], the tabular's tags are read
+/// for the route as well.
 pub(super) async fn resolve_parents_of_tabular<A, C, S, T, I>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
     requested: I,
     tabular: T,
     earlier: Option<&ArcTagsOfRequestedObjects>,
+    target_tags: TargetTags,
 ) -> Resolved<TabularDecisionScope<T, I>>
 where
     A: Authorizer + Clone,
@@ -478,13 +500,16 @@ where
         tabular,
         requested,
         earlier,
+        target_tags,
     )
     .await
 }
 
 /// The scope of `tabular`, with the warehouse and the tabular's namespace brought up to the
 /// versions the tabular carries from what `loaded` holds, and the tags of all three after that
-/// refresh. `earlier` holds the tags an earlier round of the request read.
+/// refresh. `earlier` holds the tags an earlier round of the request read; with
+/// [`TargetTags::Read`] or [`TargetTags::ReadLatest`], the tabular's tags are read for the
+/// route in the same statement.
 async fn complete_tabular_scope<A, C, S, T, I>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
@@ -492,6 +517,7 @@ async fn complete_tabular_scope<A, C, S, T, I>(
     tabular: T,
     requested: I,
     earlier: Option<&ArcTagsOfRequestedObjects>,
+    target_tags: TargetTags,
 ) -> Resolved<TabularDecisionScope<T, I>>
 where
     A: Authorizer + Clone,
@@ -522,10 +548,12 @@ where
         warehouse_id,
         tabular_id: tabular.tabular_id(),
     };
-    let targets = tag_ancestors(&namespace)
+    let targets: Vec<TagTarget> = tag_ancestors(&namespace)
         .into_iter()
-        .chain([tabular_target]);
-    let tags = read_decision_tags(state, earlier, targets).await?;
+        .chain([tabular_target])
+        .collect();
+    let target_reads = target_tag_reads(target_tags, &targets);
+    let tags = read_tags(state, earlier, targets, target_reads, target_tags.recency()).await?;
     Ok(
         TabularDecisionScope::new(parents.warehouse, namespace, tabular, requested)
             .with_tags(tags)

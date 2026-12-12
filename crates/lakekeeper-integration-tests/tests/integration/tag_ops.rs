@@ -41,6 +41,7 @@ use lakekeeper::{
     service::{
         CatalogNamespaceOps as _, GenericTableId, NamespaceId, State, TableId, TagScope, TagSource,
         TagValueKind, ViewId, authz::AllowAllAuthorizer, events::EventListener,
+        requested_objects::count_tag_statements,
     },
 };
 use lakekeeper_integration_tests::{
@@ -1089,6 +1090,129 @@ async fn test_list_column_tags(pool: PgPool) {
         resp.columns
             .iter()
             .all(|c| c.tags.iter().all(|t| t.tag_definition_id != tbl_def.id))
+    );
+}
+
+/// A tag list answers from the tags its target's resolve read. The resolve reads the
+/// target's own tags, those it inherits and its column tags in one statement, also for an
+/// authorizer that decides on no tags. `count_tag_statements` counts only the resolve's
+/// reads: a store read a route makes by itself does not show in the count.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_tag_lists_answer_from_their_resolve(pool: PgPool) {
+    let (ctx, wh) = setup_catalog(pool).await;
+    let pid = &wh.project_id;
+    let warehouse_id = wh.warehouse_id;
+    let namespace_id = create_nested_namespace(&ctx, warehouse_id, &["tag_ns"]).await;
+    let table_id = create_table_in(&ctx, warehouse_id, &["tag_ns"], "tagged_table").await;
+    for (name, scope) in [
+        ("ns-owner", TagScope::Namespace),
+        ("table-owner", TagScope::Table),
+        ("column-pii", TagScope::Column),
+    ] {
+        create_def(&ctx, pid, name, vec![scope], TagValueKind::Marker, None)
+            .await
+            .unwrap();
+    }
+    Server::set_namespace_tag(
+        warehouse_id,
+        namespace_id,
+        "ns-owner".to_string(),
+        SetTagRequest { value: None },
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .unwrap();
+    Server::set_table_tag(
+        warehouse_id,
+        table_id,
+        "table-owner".to_string(),
+        SetTagRequest { value: None },
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .unwrap();
+    Server::set_table_column_tag(
+        warehouse_id,
+        table_id,
+        "email".to_string(),
+        "column-pii".to_string(),
+        SetTagRequest { value: None },
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .unwrap();
+
+    let (direct, statements) = count_tag_statements(Server::list_table_tags(
+        warehouse_id,
+        table_id,
+        ctx.clone(),
+        request_metadata_with_project(pid),
+        ListTagsQuery::default(),
+    ))
+    .await;
+    let direct = direct.unwrap();
+    assert_eq!(statements, 1, "direct list");
+    assert_eq!(
+        direct
+            .tags
+            .iter()
+            .map(|t| (t.name.as_str(), t.inherited_from.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![("table-owner", None)]
+    );
+
+    let (effective, statements) = count_tag_statements(Server::list_table_tags(
+        warehouse_id,
+        table_id,
+        ctx.clone(),
+        request_metadata_with_project(pid),
+        ListTagsQuery {
+            effective: Some(true),
+        },
+    ))
+    .await;
+    let effective = effective.unwrap();
+    assert_eq!(statements, 1, "effective list");
+    assert_eq!(
+        effective
+            .tags
+            .iter()
+            .map(|t| (t.name.as_str(), t.inherited_from.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("table-owner", None),
+            (
+                "ns-owner",
+                Some(&TagInheritanceSource::Namespace {
+                    warehouse_id,
+                    namespace_id
+                })
+            ),
+        ]
+    );
+
+    let (columns, statements) = count_tag_statements(Server::list_column_tags(
+        warehouse_id,
+        table_id,
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    ))
+    .await;
+    let columns = columns.unwrap();
+    assert_eq!(statements, 1, "column list");
+    assert_eq!(
+        columns
+            .columns
+            .iter()
+            .map(|c| (
+                c.field_id,
+                c.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(2, vec!["column-pii"])]
     );
 }
 
@@ -2913,6 +3037,106 @@ async fn seed_reserved_definition(
         .unwrap();
     tx.commit().await.unwrap();
     tag_definition_id
+}
+
+/// A tag change records the tag as the request read it, before the tag decision, on an
+/// allowed and on a denied record. A request that fails before it reads the tag records
+/// neither key.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_tag_change_records_the_current_tag(pool: PgPool) {
+    use lakekeeper::service::authz::tests::HidingAuthorizer;
+
+    type HidingCtx = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
+    type HidingServer = ApiServer<PostgresBackend, HidingAuthorizer, SecretsState>;
+
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse): (HidingCtx, _) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(authz.clone())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let pid = &warehouse.project_id;
+    HidingServer::create_tag_definition(
+        CreateTagDefinitionRequest {
+            name: "sensitivity".to_string(),
+            description: None,
+            scope: vec![TagScope::Warehouse],
+            value_kind: TagValueKind::FreeText,
+            allowed_values: None,
+        },
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .unwrap();
+
+    // Attach after setup so only the tag changes below are captured.
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    let set_sensitivity = |value: &str| {
+        HidingServer::set_warehouse_tag(
+            warehouse.warehouse_id,
+            "sensitivity".to_string(),
+            SetTagRequest {
+                value: Some(value.to_string()),
+            },
+            ctx.clone(),
+            request_metadata_with_project(pid),
+        )
+    };
+    set_sensitivity("internal").await.unwrap();
+    set_sensitivity("restricted").await.unwrap();
+    authz.block_action("tag:Apply");
+    let denied = set_sensitivity("public")
+        .await
+        .expect_err("Apply is denied")
+        .error;
+    assert_eq!(
+        (denied.code, denied.r#type.as_str()),
+        (403, "TagActionForbidden")
+    );
+    let missing = HidingServer::delete_warehouse_tag(
+        warehouse.warehouse_id,
+        "missing".to_string(),
+        ctx.clone(),
+        request_metadata_with_project(pid),
+    )
+    .await
+    .expect_err("the tag does not exist")
+    .error;
+    assert_eq!(
+        (missing.code, missing.r#type.as_str()),
+        (404, "TagNameNotFound")
+    );
+
+    assert_eq!(listener.settled_counts(2, 2).await, (2, 2));
+    let (succeeded, failed) = listener.recorded_contexts();
+    assert_eq!(
+        succeeded,
+        vec![
+            vec![("current_tag_set", serde_json::json!(false))],
+            vec![
+                ("current_tag_set", serde_json::json!(true)),
+                ("current_tag_value", serde_json::json!("internal")),
+            ],
+        ]
+    );
+    assert_eq!(
+        failed,
+        vec![
+            vec![
+                ("current_tag_set", serde_json::json!(true)),
+                ("current_tag_value", serde_json::json!("restricted")),
+            ],
+            Vec::new(),
+        ]
+    );
 }
 
 /// The reserved-namespace guard refuses a definition the authorizer already

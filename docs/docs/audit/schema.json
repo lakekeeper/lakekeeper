@@ -429,6 +429,38 @@
           "if": {
             "properties": {
               "action_name": {
+                "const": "manage_tags"
+              }
+            },
+            "required": [
+              "action_name"
+            ]
+          },
+          "then": {
+            "properties": {
+              "column_name": {
+                "type": "string",
+                "description": "The column a tag change addresses, as the request names it. Absent for a tag on the\nobject itself."
+              },
+              "new_tag_value": {
+                "type": "string",
+                "description": "The value a tag change asks to set. Absent when it sets a marker, a tag without a value,\nand when it removes the tag."
+              },
+              "tag_change": {
+                "$ref": "#/$defs/TagValueChange",
+                "description": "`set` when a tag change asks to set the tag, `remove` when it asks to remove it."
+              },
+              "tag_name": {
+                "type": "string",
+                "description": "The tag a tag change addresses. A tag route names it as its definition spells it, or as\nthe request does when no definition has that name. A batch check names it as the request\ndoes."
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action_name": {
                 "const": "move"
               }
             },
@@ -1143,7 +1175,7 @@
       "x-audit-kind": "enum",
       "x-audit-field": "action_name",
       "x-audit-descriptions": {
-        "manage_tags": "Attach/detach governance tags on this table.",
+        "manage_tags": "Attach/detach governance tags on this table and its columns.",
         "move": "Rename this table into another namespace. Asked in addition to `rename` when a\nrename changes the namespace.\n\nThe move changes which grants the table inherits, as moving a namespace does, so it\nis gated on grant authority in addition to write access. The destination is gated by\nthe matching `create_*` action plus `accept_moved_tabular`.",
         "read_grants": "Can list the grants held on this table."
       }
@@ -1600,6 +1632,14 @@
         "self_read": {
           "type": "boolean",
           "description": "Whether a grant read asked about the caller's own grants."
+        },
+        "current_tag_set": {
+          "type": "boolean",
+          "description": "Whether the tag a tag change addresses was set on its target when the request read it,\nbefore the decisions."
+        },
+        "current_tag_value": {
+          "type": "string",
+          "description": "The value of the tag a tag change addresses when the request read it, before the\ndecisions. Absent when the tag was not set, or was set as a marker without a value."
         }
       }
     },
@@ -1983,6 +2023,20 @@
       ],
       "x-audit-kind": "enum",
       "x-audit-field": "update_kinds"
+    },
+    "TagValueChange": {
+      "type": "string",
+      "description": "Values of `tag_change`. A new value is a major format change.",
+      "enum": [
+        "remove",
+        "set"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "tag_change",
+      "x-audit-descriptions": {
+        "remove": "Remove the tag.",
+        "set": "Set the tag, with a value, or without one as a marker."
+      }
     },
     "UserSubjectRecord": {
       "type": "object",

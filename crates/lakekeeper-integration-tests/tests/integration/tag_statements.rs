@@ -1,6 +1,6 @@
 //! The statements a request sends to read the tags its decisions need. A round reads the tags
 //! of the objects it resolved in one statement, and an authorizer that decides on no tags
-//! causes none.
+//! causes none. A tag change reads them with every committed write.
 
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_ext::catalog::rest::{
@@ -32,15 +32,16 @@ use lakekeeper::{
             },
             grant::{GetGrantAccessQuery, Service as _},
             tabular::{SearchTabularRequest, TabularManagementService as _},
-            tag::{CreateTagDefinitionRequest, Service as _, SetTagRequest},
+            tag::{CreateTagDefinitionRequest, ListTagsQuery, Service as _, SetTagRequest},
             warehouse::{ListWarehousesRequest, Service as _},
         },
     },
     server::CatalogServer,
     service::{
-        CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, ListNamespacesQuery,
-        NamespaceIdentOrId, State, TabularId, TabularIdentBorrowed, TabularIdentOrId,
-        TabularListFlags, TagScope, TagTarget, TagValueKind, WarehouseId, WriteTransaction,
+        CachePolicy, CatalogNamespaceOps as _, CatalogTabularOps as _, GenericTableId,
+        ListNamespacesQuery, NamespaceId, NamespaceIdentOrId, State, TableId, TabularId,
+        TabularIdentBorrowed, TabularIdentOrId, TabularListFlags, TagScope, TagTarget,
+        TagValueKind, ViewId, WarehouseId, WriteTransaction,
         authz::{
             AuthZGenericTableOps as _, AuthZTableOps as _, CatalogNamespaceAction,
             CatalogTableAction, tests::HidingAuthorizer,
@@ -56,8 +57,8 @@ use lakekeeper_integration_tests::{
     SetupTestCatalog, create_generic_table, create_ns, create_table, create_view,
     memory_io_profile, random_request_metadata,
 };
-use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
-use sqlx::PgPool;
+use lakekeeper_storage_postgres::{CatalogState, PostgresBackend, SecretsState};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 
 type Ctx = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
 type Server = ApiServer<PostgresBackend, HidingAuthorizer, SecretsState>;
@@ -823,4 +824,319 @@ async fn a_load_chain_reads_the_tags_of_its_target_only_when_asked(pool: PgPool)
         .unwrap();
     assert_eq!(statements, 0);
     assert!(!scope.tags().contains_tags_of(table_target));
+}
+
+/// A tag change reads the tags of its target in the statement that reads the tags of its
+/// decision, also for a column and also when the authorizer decides on no tags. Changing a
+/// value succeeds only because the write compares against the tag that statement read.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_tag_change_reads_the_tags_of_its_target_in_one_statement(pool: PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let warehouse_id = fixture.warehouse_id;
+    let ctx = || fixture.ctx.clone();
+    let metadata = || fixture.project_metadata();
+    Server::create_tag_definition(
+        CreateTagDefinitionRequest::builder()
+            .name("owner".to_string())
+            .scope(vec![TagScope::Table, TagScope::Column])
+            .value_kind(TagValueKind::FreeText)
+            .build(),
+        ctx(),
+        metadata(),
+    )
+    .await
+    .unwrap();
+    let table_id = PostgresBackend::get_table_info(
+        warehouse_id,
+        TableIdent::new(ns(&["ns"]), "t".to_string()),
+        TabularListFlags::active(),
+        fixture.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .tabular_id;
+    let owner = |value: &str| SetTagRequest {
+        value: Some(value.to_string()),
+    };
+    let set_table_tag = |value| {
+        count_tag_statements(Server::set_table_tag(
+            warehouse_id,
+            table_id,
+            "owner".to_string(),
+            owner(value),
+            ctx(),
+            metadata(),
+        ))
+    };
+    let set_column_tag = |value| {
+        count_tag_statements(Server::set_table_column_tag(
+            warehouse_id,
+            table_id,
+            "id".to_string(),
+            "owner".to_string(),
+            owner(value),
+            ctx(),
+            metadata(),
+        ))
+    };
+
+    for value in ["a", "b"] {
+        let (set, statements) = set_table_tag(value).await;
+        set.unwrap();
+        assert_eq!(
+            statements, 1,
+            "set table tag {value}, no tags for decisions"
+        );
+    }
+
+    fixture.authz.deny_when_tag("deny");
+    for value in ["c", "d"] {
+        let (set, statements) = set_table_tag(value).await;
+        set.unwrap();
+        assert_eq!(statements, 1, "set table tag {value}");
+    }
+    for value in ["a", "b"] {
+        let (set, statements) = set_column_tag(value).await;
+        set.unwrap();
+        assert_eq!(statements, 1, "set column tag {value}");
+    }
+    let (removed, statements) = count_tag_statements(Server::delete_table_column_tag(
+        warehouse_id,
+        table_id,
+        "id".to_string(),
+        "owner".to_string(),
+        ctx(),
+        metadata(),
+    ))
+    .await;
+    removed.unwrap();
+    assert_eq!(statements, 1, "remove column tag");
+    let (removed, statements) = count_tag_statements(Server::delete_table_tag(
+        warehouse_id,
+        table_id,
+        "owner".to_string(),
+        ctx(),
+        metadata(),
+    ))
+    .await;
+    removed.unwrap();
+    assert_eq!(statements, 1, "remove table tag");
+}
+
+/// An object a tag change addresses, by the id its route takes. `Column` is column `id` of the
+/// table.
+#[derive(Debug, Clone, Copy)]
+enum ChangedObject {
+    Warehouse,
+    Namespace(NamespaceId),
+    Table(TableId),
+    Column(TableId),
+    View(ViewId),
+    GenericTable(GenericTableId),
+}
+
+impl Fixture {
+    /// Every object of the fixture that a tag can be set on.
+    async fn changed_objects(&self) -> [ChangedObject; 6] {
+        let catalog = self.ctx.v1_state.catalog.clone();
+        let warehouse_id = self.warehouse_id;
+        let ident = |name: &str| TableIdent::new(ns(&["ns"]), name.to_string());
+        let flags = TabularListFlags::active();
+        let namespace_id =
+            PostgresBackend::get_namespace(warehouse_id, ns(&["ns"]), catalog.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .namespace_id();
+        let table =
+            PostgresBackend::get_table_info(warehouse_id, ident("t"), flags, catalog.clone());
+        let view = PostgresBackend::get_view_info(warehouse_id, ident("v"), flags, catalog.clone());
+        let generic_table =
+            PostgresBackend::get_generic_table_info(warehouse_id, ident("g"), flags, catalog);
+        let table_id = table.await.unwrap().unwrap().tabular_id;
+        [
+            ChangedObject::Warehouse,
+            ChangedObject::Namespace(namespace_id),
+            ChangedObject::Table(table_id),
+            ChangedObject::Column(table_id),
+            ChangedObject::View(view.await.unwrap().unwrap().tabular_id),
+            ChangedObject::GenericTable(generic_table.await.unwrap().unwrap().tabular_id),
+        ]
+    }
+
+    /// Sets tag `owner` of `object` to `value` through `ctx`.
+    async fn set_owner(&self, ctx: Ctx, object: ChangedObject, value: &str) -> Result<(), u16> {
+        let (warehouse_id, tag, metadata) = (
+            self.warehouse_id,
+            "owner".to_string(),
+            self.project_metadata(),
+        );
+        let request = SetTagRequest {
+            value: Some(value.to_string()),
+        };
+        let set = match object {
+            ChangedObject::Warehouse => {
+                Server::set_warehouse_tag(warehouse_id, tag, request, ctx, metadata).await
+            }
+            ChangedObject::Namespace(id) => {
+                Server::set_namespace_tag(warehouse_id, id, tag, request, ctx, metadata).await
+            }
+            ChangedObject::Table(id) => {
+                Server::set_table_tag(warehouse_id, id, tag, request, ctx, metadata).await
+            }
+            ChangedObject::Column(id) => {
+                let column = "id".to_string();
+                Server::set_table_column_tag(warehouse_id, id, column, tag, request, ctx, metadata)
+                    .await
+            }
+            ChangedObject::View(id) => {
+                Server::set_view_tag(warehouse_id, id, tag, request, ctx, metadata).await
+            }
+            ChangedObject::GenericTable(id) => {
+                Server::set_generic_table_tag(warehouse_id, id, tag, request, ctx, metadata).await
+            }
+        };
+        set.map(drop).map_err(|e| e.error.code)
+    }
+
+    /// Removes tag `owner` from `object` through `ctx`.
+    async fn remove_owner(&self, ctx: Ctx, object: ChangedObject) -> Result<(), u16> {
+        let (warehouse_id, tag, metadata) = (
+            self.warehouse_id,
+            "owner".to_string(),
+            self.project_metadata(),
+        );
+        let removed = match object {
+            ChangedObject::Warehouse => {
+                Server::delete_warehouse_tag(warehouse_id, tag, ctx, metadata).await
+            }
+            ChangedObject::Namespace(id) => {
+                Server::delete_namespace_tag(warehouse_id, id, tag, ctx, metadata).await
+            }
+            ChangedObject::Table(id) => {
+                Server::delete_table_tag(warehouse_id, id, tag, ctx, metadata).await
+            }
+            ChangedObject::Column(id) => {
+                let column = "id".to_string();
+                Server::delete_table_column_tag(warehouse_id, id, column, tag, ctx, metadata).await
+            }
+            ChangedObject::View(id) => {
+                Server::delete_view_tag(warehouse_id, id, tag, ctx, metadata).await
+            }
+            ChangedObject::GenericTable(id) => {
+                Server::delete_generic_table_tag(warehouse_id, id, tag, ctx, metadata).await
+            }
+        };
+        removed.map_err(|e| e.error.code)
+    }
+}
+
+/// `ctx` with a read pool that answers like a read replica that has seen no tag write yet: every
+/// tag, tag definition and allowed value read through it comes back empty. Writes and all other
+/// reads are unchanged.
+async fn with_replica_without_tags(ctx: &Ctx, pool: &PgPool) -> Ctx {
+    sqlx::raw_sql(
+        "CREATE SCHEMA replica_without_tags;
+        CREATE VIEW replica_without_tags.tag AS SELECT * FROM public.tag WHERE false;
+        CREATE VIEW replica_without_tags.tag_definition
+            AS SELECT * FROM public.tag_definition WHERE false;
+        CREATE VIEW replica_without_tags.tag_allowed_value
+            AS SELECT * FROM public.tag_allowed_value WHERE false;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let options = pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", "replica_without_tags,public")]);
+    let read_pool = PgPoolOptions::new().connect_with(options).await.unwrap();
+    let mut ctx = ctx.clone();
+    ctx.v1_state.catalog = CatalogState::from_pools(read_pool, pool.clone());
+    ctx
+}
+
+/// A tag change reads the tag it changes, its definition and the definition's allowed values
+/// with every committed write. A read replica that has not seen them yet neither hides the
+/// definition nor makes changing or removing the tag conflict.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_tag_change_reads_its_tag_past_a_lagging_replica(pool: PgPool) {
+    let fixture = Fixture::new(pool.clone()).await;
+    Server::create_tag_definition(
+        CreateTagDefinitionRequest::builder()
+            .name("owner".to_string())
+            .scope(vec![
+                TagScope::Warehouse,
+                TagScope::Namespace,
+                TagScope::Table,
+                TagScope::Column,
+                TagScope::View,
+                TagScope::GenericTable,
+            ])
+            .value_kind(TagValueKind::Enumerated)
+            .allowed_values(Some(vec!["a".to_string(), "b".to_string()]))
+            .build(),
+        fixture.ctx.clone(),
+        fixture.project_metadata(),
+    )
+    .await
+    .unwrap();
+    let objects = fixture.changed_objects().await;
+    let lagging = with_replica_without_tags(&fixture.ctx, &pool).await;
+    let stored_values = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT value FROM tag")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+
+    for object in objects {
+        for value in ["a", "b"] {
+            assert_eq!(
+                fixture.set_owner(lagging.clone(), object, value).await,
+                Ok(()),
+                "set {value} on {object:?}"
+            );
+            assert_eq!(
+                stored_values().await,
+                [Some(value.to_string())],
+                "{object:?}"
+            );
+        }
+        assert_eq!(
+            fixture.remove_owner(lagging.clone(), object).await,
+            Ok(()),
+            "remove from {object:?}"
+        );
+        assert_eq!(stored_values().await, [], "{object:?}");
+    }
+
+    // The replica does lag: a tag list, which may read it, misses a tag the primary holds.
+    let table = objects[2];
+    let ChangedObject::Table(table_id) = table else {
+        panic!("{table:?} is not the table");
+    };
+    fixture
+        .set_owner(fixture.ctx.clone(), table, "a")
+        .await
+        .unwrap();
+    let list_through = |ctx: Ctx| async {
+        Server::list_table_tags(
+            fixture.warehouse_id,
+            table_id,
+            ctx,
+            fixture.project_metadata(),
+            ListTagsQuery::default(),
+        )
+        .await
+        .unwrap()
+        .tags
+        .into_iter()
+        .map(|tag| tag.name)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(list_through(lagging.clone()).await, Vec::<String>::new());
+    assert_eq!(list_through(fixture.ctx.clone()).await, ["owner"]);
 }

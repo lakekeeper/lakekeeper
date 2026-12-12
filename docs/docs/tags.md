@@ -89,6 +89,8 @@ Each supports `PUT` (attach or update the value) and `DELETE` (detach). `GET` on
 
 **Applying is idempotent.** Re-applying the same value is a no-op — it does not change the attachment's timestamp. Applying a *different* value updates it in place.
 
+**Concurrent changes conflict.** Lakekeeper reads a tag's current value before it applies or removes the tag, and writes only if the value is still the same. An apply fails with `409 Conflict` and the type `ConcurrentUpdateError` if the tag is no longer as the request read it: set to another value, set when it was not, or removed. A remove fails the same way if the tag now has another value. If the tag is gone, the remove succeeds without a change. A tag that was removed and set again with the same value counts as unchanged. Both also fail if the tag keeps changing while they write. Retry a request that fails this way.
+
 ### Column tags
 
 In the path, give the column name. For a nested field, join the names with `.`, for example `address.city`. Lakekeeper stores the tag on the column's field ID, so the tag stays when the column is renamed. `GET /management/v1/warehouse/{warehouse_id}/table/{table_id}/column-tags` lists every tagged column of a table with its tags in one call.

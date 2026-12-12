@@ -11,8 +11,8 @@ use strum_macros::EnumString;
 
 use super::{
     CatalogStore, GenericTableId, NamespaceId, ProjectId, RoleId, RoleProviderId, RoleSourceId,
-    SecretStore, State, TableId, TabularId, TagDefinition, TagDefinitionId, ViewId, WarehouseId,
-    health::HealthExt,
+    SecretStore, State, TableId, TabularId, Tag, TagDefinition, TagDefinitionId, TagTarget, ViewId,
+    WarehouseId, health::HealthExt,
 };
 use crate::{
     api::{
@@ -657,6 +657,54 @@ impl EventAction for CatalogProjectAction {
     }
 }
 
+/// The tag change a `manage_tags` action asks about: which tag, on the object or on one of its
+/// columns, and its new value or its removal.
+#[derive(Debug, Hash, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct TagChange {
+    /// Name of the tag. A tag route names it as its definition spells it, whatever case the
+    /// request used; a name that matches no definition stays as the request spells it, and the
+    /// change fails. A batch check passes the name as the request spells it.
+    pub tag_name: String,
+    /// Name of the column, for a column tag. `None`: the tag is on the object itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_name: Option<String>,
+    /// The new value of the tag, or its removal.
+    pub change: TagValueChange,
+}
+
+/// What a [`TagChange`] does to the tag.
+#[derive(Debug, Hash, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[crate::audit::audit_part(field = "tag_change", closed)]
+#[serde(rename_all = "snake_case")]
+pub enum TagValueChange {
+    /// Set the tag, with a value, or without one as a marker.
+    #[cfg_attr(feature = "open-api", schema(title = "TagValueChangeSet"))]
+    Set(Option<String>),
+    /// Remove the tag.
+    #[cfg_attr(feature = "open-api", schema(title = "TagValueChangeRemove"))]
+    Remove,
+}
+
+impl TagChange {
+    /// The action context of this change: `tag_name`, `column_name` for a column tag,
+    /// `tag_change`, and `new_tag_value` when it sets a value.
+    #[must_use]
+    pub fn context(&self) -> Vec<ActionContextKey> {
+        let mut context = vec![ActionContextKey::TagName(self.tag_name.clone())];
+        if let Some(column_name) = &self.column_name {
+            context.push(ActionContextKey::ColumnName(column_name.clone()));
+        }
+        context.push(ActionContextKey::TagChange(self.change.as_wire()));
+        if let TagValueChange::Set(Some(value)) = &self.change {
+            context.push(ActionContextKey::NewTagValue(value.clone()));
+        }
+        context
+    }
+}
+
 // Both parts in one type make a partial binding unrepresentable. Used as the
 // requested identity in `CatalogProjectAction::CreateRole` and as the rebind
 // destination in `CatalogRoleAction::UpdateSourceSystem`.
@@ -1155,7 +1203,15 @@ pub enum CatalogWarehouseAction {
     /// that an authorizer can allow one without the other.
     RegisterView,
     /// Attach/detach governance tags on this warehouse.
-    ManageTags,
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
+        change: Option<TagChange>,
+    },
     /// Accept a namespace being moved in from elsewhere as a child of this entity.
     ///
     /// Distinct from `create_namespace`: creating adds an *empty* child, so exposing it to
@@ -1232,7 +1288,7 @@ static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 29]> = LazyL
         CatalogWarehouseAction::GetEndpointStatistics,
         CatalogWarehouseAction::RegisterTable,
         CatalogWarehouseAction::RegisterView,
-        CatalogWarehouseAction::ManageTags,
+        CatalogWarehouseAction::ManageTags { change: None },
         CatalogWarehouseAction::AcceptMovedNamespace {
             source: Arc::new(Vec::new()),
         },
@@ -1288,7 +1344,7 @@ impl CatalogWarehouseAction {
             | CatalogWarehouseAction::RegisterTable
             | CatalogWarehouseAction::RegisterView
             // Governance tag attachment is metadata, not part of the reconciled spec.
-            | CatalogWarehouseAction::ManageTags
+            | CatalogWarehouseAction::ManageTags { .. }
             // Grant administration is not part of the reconciled spec.
             | CatalogWarehouseAction::ReadGrants
             | CatalogWarehouseAction::ReadSubtreeGrants { .. }
@@ -1321,6 +1377,9 @@ impl EventAction for CatalogWarehouseAction {
             Self::Delete { force } => {
                 b = b.context(ActionContextKey::Force(*force));
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::UpdateStorage { .. }
             | Self::UpdateStorageCredential { .. }
@@ -1344,7 +1403,6 @@ impl EventAction for CatalogWarehouseAction {
             | Self::GetEndpointStatistics { .. }
             | Self::RegisterTable { .. }
             | Self::RegisterView { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()
@@ -1451,7 +1509,15 @@ pub enum CatalogNamespaceAction {
     },
     ListGenericTables,
     /// Attach/detach governance tags on this namespace.
-    ManageTags,
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
+        change: Option<TagChange>,
+    },
     /// Move this namespace to a new path, re-parenting and/or renaming it.
     ///
     /// Gated on grant-level authority *in addition to* plain write access. Re-parenting a
@@ -1567,7 +1633,7 @@ static NAMESPACE_ACTION_VARIANTS: LazyLock<[CatalogNamespaceAction; 21]> = LazyL
             properties: Arc::new(BTreeMap::new()),
         },
         CatalogNamespaceAction::ListGenericTables,
-        CatalogNamespaceAction::ManageTags,
+        CatalogNamespaceAction::ManageTags { change: None },
         CatalogNamespaceAction::Move {
             destination: Arc::new(Vec::new()),
             force: false,
@@ -1693,6 +1759,9 @@ impl EventAction for CatalogNamespaceAction {
                         .unwrap_or_default(),
                 );
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::GetMetadata { .. }
             | Self::ListTables { .. }
@@ -1702,7 +1771,6 @@ impl EventAction for CatalogNamespaceAction {
             | Self::SetProtection { .. }
             | Self::IncludeInList { .. }
             | Self::ListGenericTables { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()
@@ -1783,8 +1851,16 @@ pub enum CatalogTableAction {
     GetTasks,
     ControlTasks,
     SetProtection,
-    /// Attach/detach governance tags on this table.
-    ManageTags,
+    /// Attach/detach governance tags on this table and its columns.
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
+        change: Option<TagChange>,
+    },
     /// Can list the grants held on this table.
     ReadGrants,
 }
@@ -1807,7 +1883,7 @@ static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 14]> = LazyLock::new
         CatalogTableAction::GetTasks,
         CatalogTableAction::ControlTasks,
         CatalogTableAction::SetProtection,
-        CatalogTableAction::ManageTags,
+        CatalogTableAction::ManageTags { change: None },
         CatalogTableAction::ReadGrants,
     ]
 });
@@ -1978,6 +2054,9 @@ impl EventAction for CatalogTableAction {
                 b = b.context(ActionContextKey::Force(*force));
                 b = b.context(ActionContextKey::Purge(*purge));
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::WriteData { .. }
             | Self::ReadData { .. }
@@ -1988,7 +2067,6 @@ impl EventAction for CatalogTableAction {
             | Self::GetTasks { .. }
             | Self::ControlTasks { .. }
             | Self::SetProtection { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()
@@ -2049,7 +2127,15 @@ pub enum CatalogViewAction {
     ControlTasks,
     SetProtection,
     /// Attach/detach governance tags on this view.
-    ManageTags,
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
+        change: Option<TagChange>,
+    },
     /// Can list the grants held on this view.
     ReadGrants,
     /// Switch the view between running as its owner and running as the caller: a commit that
@@ -2078,7 +2164,7 @@ static VIEW_ACTION_VARIANTS: LazyLock<[CatalogViewAction; 14]> = LazyLock::new(|
         CatalogViewAction::GetTasks,
         CatalogViewAction::ControlTasks,
         CatalogViewAction::SetProtection,
-        CatalogViewAction::ManageTags,
+        CatalogViewAction::ManageTags { change: None },
         CatalogViewAction::ReadGrants,
         CatalogViewAction::ChangeSecurityMode,
     ]
@@ -2113,6 +2199,9 @@ impl EventAction for CatalogViewAction {
                 b = b.context(ActionContextKey::Force(*force));
                 b = b.context(ActionContextKey::Purge(*purge));
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::GetMetadata { .. }
             | Self::Select { .. }
@@ -2122,7 +2211,6 @@ impl EventAction for CatalogViewAction {
             | Self::GetTasks { .. }
             | Self::ControlTasks { .. }
             | Self::SetProtection { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. }
             | Self::ChangeSecurityMode { .. } => {}
         }
@@ -2178,7 +2266,15 @@ pub enum CatalogGenericTableAction {
     ControlTasks,
     SetProtection,
     /// Attach/detach governance tags on this generic table.
-    ManageTags,
+    ManageTags {
+        /// The tag change asked about. `None`: no specific change, as in the allowed-actions
+        /// listing or a batch check that names none. A batch check answers only for this
+        /// action on the object. The change also needs `apply` or `remove` on the tag
+        /// definition, which a batch check does not ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[audit(expands_to = "tag_name, column_name, tag_change, new_tag_value")]
+        change: Option<TagChange>,
+    },
     /// Can list the grants held on this generic table.
     ReadGrants,
 }
@@ -2201,7 +2297,7 @@ static GENERIC_TABLE_ACTION_VARIANTS: LazyLock<[CatalogGenericTableAction; 13]> 
             CatalogGenericTableAction::GetTasks,
             CatalogGenericTableAction::ControlTasks,
             CatalogGenericTableAction::SetProtection,
-            CatalogGenericTableAction::ManageTags,
+            CatalogGenericTableAction::ManageTags { change: None },
             CatalogGenericTableAction::ReadGrants,
         ]
     });
@@ -2223,6 +2319,9 @@ impl EventAction for CatalogGenericTableAction {
                 b = b.context(ActionContextKey::Force(*force));
                 b = b.context(ActionContextKey::Purge(*purge));
             }
+            Self::ManageTags { change } => {
+                b = b.contexts(change.as_ref().map(TagChange::context).unwrap_or_default());
+            }
             // Contribute no audit context. Listed, not `_`, so a new variant cannot be missed.
             Self::ReadData { .. }
             | Self::WriteData { .. }
@@ -2233,28 +2332,35 @@ impl EventAction for CatalogGenericTableAction {
             | Self::GetTasks { .. }
             | Self::ControlTasks { .. }
             | Self::SetProtection { .. }
-            | Self::ManageTags { .. }
             | Self::ReadGrants { .. } => {}
         }
         b.build()
     }
 }
 
+/// The application of a tag to a target that an `apply` action asks about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagApplication {
+    /// Where the tag is applied. A column is named by its field id.
+    pub target: TagTarget,
+    /// The target's tag of this definition before the change. `None`: the tag is not set.
+    pub current_tag: Option<Tag>,
+    /// The new value. `None` sets a marker, a tag without a value.
+    pub new_value: Option<String>,
+}
+
+/// The removal of a tag from a target that a `remove` action asks about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRemoval {
+    /// Where the tag is removed from. A column is named by its field id.
+    pub target: TagTarget,
+    /// The target's tag of this definition before the change. `None`: the tag is not set.
+    pub current_tag: Option<Tag>,
+}
+
 #[audit_part(field = "action_name")]
-#[derive(
-    Debug,
-    Clone,
-    Eq,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    strum_macros::EnumCount,
-    strum_macros::VariantNames,
-)]
-#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "open-api", schema(as=LakekeeperTagAction))]
+#[derive(Debug, Clone, Eq, PartialEq, strum_macros::EnumCount, strum_macros::VariantNames)]
 #[strum(serialize_all = "snake_case")]
-#[serde(rename_all = "snake_case", tag = "action")]
 pub enum CatalogTagAction {
     /// Read the tag definition (name, description, value kind, allowed values).
     Read,
@@ -2263,9 +2369,21 @@ pub enum CatalogTagAction {
     /// Delete the tag definition.
     Delete,
     /// Attach this tag to a target. Also requires `manage_tags` on the target.
-    Apply,
+    Apply {
+        /// The application asked about. `None`: no specific application, as in the
+        /// allowed-actions listing.
+        // Never an event's action: a tag change is recorded as `manage_tags`.
+        #[audit(expands_to = "")]
+        change: Option<TagApplication>,
+    },
     /// Detach this tag from a target. Also requires `manage_tags` on the target.
-    Remove,
+    Remove {
+        /// The removal asked about. `None`: no specific removal, as in the allowed-actions
+        /// listing.
+        // Never an event's action: a tag change is recorded as `manage_tags`.
+        #[audit(expands_to = "")]
+        change: Option<TagRemoval>,
+    },
     /// List the targets this tag is attached to (reverse lookup). Broader disclosure
     /// than `read`, so restricted to tag owners / project security admins. Distinct
     /// from `can_read_assignments`, which reads who holds apply/ownership (grants).
@@ -2278,8 +2396,8 @@ static TAG_ACTION_VARIANTS: LazyLock<[CatalogTagAction; 7]> = LazyLock::new(|| {
         CatalogTagAction::Read,
         CatalogTagAction::Update,
         CatalogTagAction::Delete,
-        CatalogTagAction::Apply,
-        CatalogTagAction::Remove,
+        CatalogTagAction::Apply { change: None },
+        CatalogTagAction::Remove { change: None },
         CatalogTagAction::ReadAttachments,
         CatalogTagAction::ReadGrants,
     ]
@@ -2308,8 +2426,8 @@ impl EventAction for CatalogTagAction {
 // kinds of action* a principal may perform. These stateless companions are what
 // those responses serialize — `{"action":"drop"}` and nothing more.
 //
-// Only resources whose actions carry context need a companion; `CatalogUserAction`
-// and `CatalogGenericTableAction` are already fieldless and are used directly.
+// Only resources whose actions carry context need a companion; `CatalogUserAction` is
+// fieldless and is used directly.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -2476,7 +2594,7 @@ impl From<&CatalogWarehouseAction> for CatalogWarehouseActionKind {
             CatalogWarehouseAction::GetEndpointStatistics => Self::GetEndpointStatistics,
             CatalogWarehouseAction::RegisterTable => Self::RegisterTable,
             CatalogWarehouseAction::RegisterView => Self::RegisterView,
-            CatalogWarehouseAction::ManageTags => Self::ManageTags,
+            CatalogWarehouseAction::ManageTags { .. } => Self::ManageTags,
             CatalogWarehouseAction::ReadGrants => Self::ReadGrants,
             CatalogWarehouseAction::ReadSubtreeGrants { .. } => Self::ReadSubtreeGrants,
             CatalogWarehouseAction::RevokeSubtreeGrants { .. } => Self::RevokeSubtreeGrants,
@@ -2531,7 +2649,7 @@ impl From<&CatalogNamespaceAction> for CatalogNamespaceActionKind {
             CatalogNamespaceAction::IncludeInList => Self::IncludeInList,
             CatalogNamespaceAction::CreateGenericTable { .. } => Self::CreateGenericTable,
             CatalogNamespaceAction::ListGenericTables => Self::ListGenericTables,
-            CatalogNamespaceAction::ManageTags => Self::ManageTags,
+            CatalogNamespaceAction::ManageTags { .. } => Self::ManageTags,
             CatalogNamespaceAction::ReadGrants => Self::ReadGrants,
             CatalogNamespaceAction::ReadSubtreeGrants { .. } => Self::ReadSubtreeGrants,
             CatalogNamespaceAction::RevokeSubtreeGrants { .. } => Self::RevokeSubtreeGrants,
@@ -2574,7 +2692,7 @@ impl From<&CatalogTableAction> for CatalogTableActionKind {
             CatalogTableAction::GetTasks => Self::GetTasks,
             CatalogTableAction::ControlTasks => Self::ControlTasks,
             CatalogTableAction::SetProtection => Self::SetProtection,
-            CatalogTableAction::ManageTags => Self::ManageTags,
+            CatalogTableAction::ManageTags { .. } => Self::ManageTags,
             CatalogTableAction::ReadGrants => Self::ReadGrants,
         }
     }
@@ -2614,9 +2732,75 @@ impl From<&CatalogViewAction> for CatalogViewActionKind {
             CatalogViewAction::GetTasks => Self::GetTasks,
             CatalogViewAction::ControlTasks => Self::ControlTasks,
             CatalogViewAction::SetProtection => Self::SetProtection,
-            CatalogViewAction::ManageTags => Self::ManageTags,
+            CatalogViewAction::ManageTags { .. } => Self::ManageTags,
             CatalogViewAction::ReadGrants => Self::ReadGrants,
             CatalogViewAction::ChangeSecurityMode => Self::ChangeSecurityMode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "open-api", schema(as=LakekeeperGenericTableActionKind))]
+#[serde(rename_all = "snake_case", tag = "action")]
+pub enum CatalogGenericTableActionKind {
+    Drop,
+    ReadData,
+    WriteData,
+    GetMetadata,
+    Rename,
+    Move,
+    IncludeInList,
+    Undrop,
+    GetTasks,
+    ControlTasks,
+    SetProtection,
+    ManageTags,
+    ReadGrants,
+}
+impl From<&CatalogGenericTableAction> for CatalogGenericTableActionKind {
+    fn from(action: &CatalogGenericTableAction) -> Self {
+        match action {
+            CatalogGenericTableAction::Drop { .. } => Self::Drop,
+            CatalogGenericTableAction::ReadData => Self::ReadData,
+            CatalogGenericTableAction::WriteData => Self::WriteData,
+            CatalogGenericTableAction::GetMetadata => Self::GetMetadata,
+            CatalogGenericTableAction::Rename => Self::Rename,
+            CatalogGenericTableAction::Move { .. } => Self::Move,
+            CatalogGenericTableAction::IncludeInList => Self::IncludeInList,
+            CatalogGenericTableAction::Undrop => Self::Undrop,
+            CatalogGenericTableAction::GetTasks => Self::GetTasks,
+            CatalogGenericTableAction::ControlTasks => Self::ControlTasks,
+            CatalogGenericTableAction::SetProtection => Self::SetProtection,
+            CatalogGenericTableAction::ManageTags { .. } => Self::ManageTags,
+            CatalogGenericTableAction::ReadGrants => Self::ReadGrants,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "open-api", schema(as=LakekeeperTagActionKind))]
+#[serde(rename_all = "snake_case", tag = "action")]
+pub enum CatalogTagActionKind {
+    Read,
+    Update,
+    Delete,
+    Apply,
+    Remove,
+    ReadAttachments,
+    ReadGrants,
+}
+impl From<&CatalogTagAction> for CatalogTagActionKind {
+    fn from(action: &CatalogTagAction) -> Self {
+        match action {
+            CatalogTagAction::Read => Self::Read,
+            CatalogTagAction::Update => Self::Update,
+            CatalogTagAction::Delete => Self::Delete,
+            CatalogTagAction::Apply { .. } => Self::Apply,
+            CatalogTagAction::Remove { .. } => Self::Remove,
+            CatalogTagAction::ReadAttachments => Self::ReadAttachments,
+            CatalogTagAction::ReadGrants => Self::ReadGrants,
         }
     }
 }
@@ -3485,7 +3669,7 @@ pub mod tests {
             A::GetEndpointStatistics,
             A::RegisterTable,
             A::RegisterView,
-            A::ManageTags,
+            A::ManageTags { change: None },
         ] {
             assert!(!a.is_spec_mutation(), "{a:?} should not be a spec mutation");
         }
@@ -4701,6 +4885,9 @@ pub mod tests {
         /// The tag that denies every check on an object it reaches. See
         /// [`Self::deny_when_tag`].
         deny_when_tag: Arc<RwLock<Option<String>>>,
+        /// Decides tag changes on tables and tag definitions. See
+        /// [`Self::with_tag_change_policy`].
+        tag_change_policy: Option<TagChangePolicy>,
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4727,6 +4914,36 @@ pub mod tests {
     impl std::fmt::Debug for CheckHook {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("CheckHook")
+        }
+    }
+
+    /// A tag change, as [`HidingAuthorizer::with_tag_change_policy`] asks its policy about it.
+    #[derive(Debug)]
+    pub enum TagChangeQuestion<'a> {
+        /// The object decision: `ManageTags` with a change, on a table.
+        Table {
+            /// Whom the decision is for.
+            subject: Option<&'a UserOrRole>,
+            change: &'a TagChange,
+            /// The tags of the table, its own and those it inherits, the nearest winning.
+            effective_tags: &'a [crate::service::EffectiveTagCandidate],
+        },
+        /// The tag decision: `Apply` or `Remove` on the tag's definition.
+        Tag {
+            /// Whom the decision is for.
+            subject: Option<&'a UserOrRole>,
+            definition: &'a TagDefinition,
+            action: &'a CatalogTagAction,
+        },
+    }
+
+    /// A policy on [`TagChangeQuestion`]s, as `HidingAuthorizer` holds it. `true` allows.
+    #[derive(Clone)]
+    struct TagChangePolicy(Arc<dyn Fn(&TagChangeQuestion<'_>) -> bool + Send + Sync>);
+
+    impl std::fmt::Debug for TagChangePolicy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TagChangePolicy")
         }
     }
 
@@ -4785,6 +5002,7 @@ pub mod tests {
                 failing_tabular_subjects: Arc::default(),
                 failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
+                tag_change_policy: None,
             }
         }
 
@@ -4921,6 +5139,45 @@ pub mod tests {
         ) -> Self {
             self.check_hook = Some(CheckHook(Arc::new(hook)));
             self
+        }
+
+        /// Asks `policy` as well about every table `ManageTags` with a change, and every
+        /// `Apply` and `Remove` on a tag definition. A question it answers `false` is denied.
+        /// The authorizer then decides on tags.
+        #[must_use]
+        pub fn with_tag_change_policy(
+            mut self,
+            policy: impl Fn(&TagChangeQuestion<'_>) -> bool + Send + Sync + 'static,
+        ) -> Self {
+            self.tag_change_policy = Some(TagChangePolicy(Arc::new(policy)));
+            self
+        }
+
+        /// Whether the policy of [`Self::with_tag_change_policy`] allows `action` on the table
+        /// `target`, which sits in `ancestors`, nearest first.
+        fn tag_change_policy_allows_table(
+            &self,
+            subject: Option<&UserOrRole>,
+            action: &CatalogTableAction,
+            tags: &TagsOfRequestedObjects,
+            target: TagTarget,
+            ancestors: &[TagTarget],
+        ) -> Result<bool, IsAllowedActionError> {
+            let (
+                Some(TagChangePolicy(policy)),
+                CatalogTableAction::ManageTags {
+                    change: Some(change),
+                },
+            ) = (&self.tag_change_policy, action)
+            else {
+                return Ok(true);
+            };
+            let effective_tags = tags.effective_tags(target, ancestors)?;
+            Ok(policy(&TagChangeQuestion::Table {
+                subject,
+                change,
+                effective_tags: &effective_tags,
+            }))
         }
 
         async fn run_check_hook(&self) {
@@ -5143,7 +5400,7 @@ pub mod tests {
         type TagAction = CatalogTagAction;
 
         fn needs_tags_for_decisions(&self) -> bool {
-            self.deny_when_tag.read().unwrap().is_some()
+            self.tag_change_policy.is_some() || self.deny_when_tag.read().unwrap().is_some()
         }
 
         fn implementation_name() -> &'static str {
@@ -5305,14 +5562,31 @@ pub mod tests {
 
         async fn are_allowed_tag_actions_impl(
             &self,
-            _metadata: &RequestMetadata,
-            _for_user: Option<&UserOrRole>,
+            metadata: &RequestMetadata,
+            for_user: Option<&UserOrRole>,
             tags_with_actions: &[(&TagDefinition, Self::TagAction)],
         ) -> Result<Vec<AuthorizationDecision>, IsAllowedActionError> {
+            // `None` means the caller.
+            let subject = for_user
+                .cloned()
+                .or_else(|| metadata.actor().to_user_or_role());
             let results: Vec<bool> = tags_with_actions
                 .iter()
                 .map(|(tag, action)| {
                     if self.action_is_blocked(format!("tag:{action:?}").as_str()) {
+                        return false;
+                    }
+                    if let Some(TagChangePolicy(policy)) = &self.tag_change_policy
+                        && matches!(
+                            action,
+                            CatalogTagAction::Apply { .. } | CatalogTagAction::Remove { .. }
+                        )
+                        && !policy(&TagChangeQuestion::Tag {
+                            subject: subject.as_ref(),
+                            definition: tag,
+                            action,
+                        })
+                    {
                         return false;
                     }
                     self.check_available(format!("tag:{}", tag.tag_definition_id).as_str())
@@ -5496,6 +5770,32 @@ pub mod tests {
                     let object = format!("table:{warehouse_id}/{table_id}");
                     self.check_available_for_user(&object, subject)
                 })
+                .collect();
+            let warehouse_id = warehouse.warehouse_id;
+            let allowed_by_policy = actions
+                .iter()
+                .map(|(namespace, action)| {
+                    let target = TagTarget::Tabular {
+                        warehouse_id,
+                        tabular_id: TabularId::Table(action.info.table_id()),
+                    };
+                    // The warehouse comes first here and last among the ancestors.
+                    let mut ancestors =
+                        namespace_tag_targets(warehouse_id, *namespace, parent_namespaces);
+                    ancestors.rotate_left(1);
+                    self.tag_change_policy_allows_table(
+                        subject,
+                        &action.action.clone().into(),
+                        tags,
+                        target,
+                        &ancestors,
+                    )
+                })
+                .collect::<Result<Vec<bool>, _>>()?;
+            let results = results
+                .into_iter()
+                .zip(allowed_by_policy)
+                .map(|(allowed, allowed_by_policy)| allowed && allowed_by_policy)
                 .collect();
             let denied = self.denied_by_tags(
                 tags,

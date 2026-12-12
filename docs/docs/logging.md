@@ -317,6 +317,8 @@ The `context` object of an authorization record holds facts about the request th
 | `self_read`                | Boolean. `true` when the caller reads their own grants, not another principal's. Always present on the endpoints that set it, so do not read its presence as `true`. |
 | `queue_name`               | The task queue the request addressed.                                                         |
 | `entity_id`                | Identifier of the entity the task acts on.                                                    |
+| `current_tag_set`          | Boolean. Tag changes only. `true` when the tag was set on its object when the request read it, before the decisions. Present once the request has read the tag, so do not read its presence as `true`. |
+| `current_tag_value`        | Tag changes only. The value the request read, before the decisions. Absent when the tag was not set, or set as a marker without a value. |
 
 New keys may be added in any minor version. On operation records, `context` has a different, per-operation layout; see [Operational Audit Events](#operational-audit-events).
 
@@ -391,6 +393,10 @@ When a field appears:
 | `update_kinds`          | Array  | Commit only. The kinds of update the commit contains; `[]` when it names none |
 | `requested_provider_id` | String | The role provider the client named                   |
 | `requested_source_id`   | String | The source identifier the client named               |
+| `tag_name`              | String | `manage_tags` only. The tag the request sets or removes. A tag route names it as its definition spells it; a batch check as the request does |
+| `column_name`           | String | `manage_tags` only. The column, for a column tag        |
+| `tag_change`            | String | `manage_tags` only. `set` or `remove`, as the request asks |
+| `new_tag_value`         | String | `manage_tags` only. The value the request asks to set; the record does not show that it was stored. Absent for a marker, a tag without a value, and for a remove |
 
 New fields may be added in any minor version. The values are what the client *asked for*: a `table_id` here is the id requested, not necessarily the one created.
 

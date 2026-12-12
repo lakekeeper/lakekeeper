@@ -336,9 +336,9 @@ fn names<K: serde::Serialize>(kinds: impl IntoIterator<Item = K>) -> Vec<String>
 /// order of [`Fixture::objects`]: warehouse, namespace, table, view and generic table.
 fn every_action() -> [Vec<String>; 5] {
     use lakekeeper::service::authz::{
-        CatalogGenericTableAction, CatalogNamespaceAction, CatalogNamespaceActionKind,
-        CatalogTableAction, CatalogTableActionKind, CatalogViewAction, CatalogViewActionKind,
-        CatalogWarehouseAction, CatalogWarehouseActionKind,
+        CatalogGenericTableAction, CatalogGenericTableActionKind, CatalogNamespaceAction,
+        CatalogNamespaceActionKind, CatalogTableAction, CatalogTableActionKind, CatalogViewAction,
+        CatalogViewActionKind, CatalogWarehouseAction, CatalogWarehouseActionKind,
     };
     [
         names(
@@ -361,7 +361,11 @@ fn every_action() -> [Vec<String>; 5] {
                 .iter()
                 .map(CatalogViewActionKind::from),
         ),
-        names(CatalogGenericTableAction::variants()),
+        names(
+            CatalogGenericTableAction::variants()
+                .iter()
+                .map(CatalogGenericTableActionKind::from),
+        ),
     ]
 }
 

@@ -88,7 +88,7 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
+            TargetTags, resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
             resolve_table_by_id_in_project, resolve_view_by_id_in_project,
             resolve_warehouse_in_project,
         },
@@ -1836,6 +1836,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 WarehouseStatus::active_and_inactive(),
                 &project_id,
                 warehouse_id,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -1900,6 +1901,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &project_id,
                 warehouse_id,
                 namespace_id,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -1959,6 +1961,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 WarehouseStatus::active(),
                 &project_id,
                 warehouse_id,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -2018,6 +2021,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &project_id,
                 warehouse_id,
                 namespace_id,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -2101,6 +2105,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 WarehouseStatus::active_and_inactive(),
                 &project_id,
                 warehouse_id,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -2439,6 +2444,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &project_id,
                 warehouse_id,
                 namespace_id,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -2502,6 +2508,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &project_id,
                 warehouse_id,
                 namespace_id,
+                TargetTags::Skip,
             )
             .await?;
             require_grant_authority(
@@ -2706,6 +2713,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 table_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -2771,6 +2779,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 table_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             require_grant_authority(
@@ -2839,6 +2848,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 view_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -2902,6 +2912,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 view_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             require_grant_authority(
@@ -2970,6 +2981,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 generic_table_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             authorizer
@@ -3033,6 +3045,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 generic_table_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             require_grant_authority(
@@ -3103,6 +3116,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 WarehouseStatus::active_and_inactive(),
                 &project_id,
                 warehouse_id,
+                TargetTags::Skip,
             )
             .await?;
             require_grant_authority(
@@ -3237,6 +3251,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 WarehouseStatus::active_and_inactive(),
                 &project_id,
                 warehouse_id,
+                TargetTags::Skip,
             )
             .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
@@ -3285,6 +3300,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &project_id,
                 warehouse_id,
                 namespace_id,
+                TargetTags::Skip,
             )
             .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
@@ -3334,6 +3350,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 table_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
@@ -3383,6 +3400,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 view_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
@@ -3432,6 +3450,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
                 generic_table_id,
                 TABULAR_FLAGS,
+                TargetTags::Skip,
             )
             .await?;
             let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;

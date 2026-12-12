@@ -12,9 +12,9 @@ use crate::{
     ProjectId,
     api::iceberg::v1::PaginationQuery,
     service::{
-        CatalogBackendError, CatalogStore, InvalidPaginationToken, NamespaceId,
-        ProjectIdNotFoundError, TabularId, TagDefinitionId, TagId, Transaction, WarehouseId,
-        define_transparent_error, impl_error_stack_methods, impl_from_with_detail,
+        CONCURRENT_UPDATE_ERROR_TYPE, CatalogBackendError, CatalogStore, InvalidPaginationToken,
+        NamespaceId, ProjectIdNotFoundError, TabularId, TagDefinitionId, TagId, Transaction,
+        WarehouseId, define_transparent_error, impl_error_stack_methods, impl_from_with_detail,
     },
 };
 
@@ -410,6 +410,15 @@ pub enum TagsToRead {
     },
 }
 
+/// How recent the rows of a tag read must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagReadRecency {
+    /// The rows may lag behind the latest write, as a read replica answers.
+    MayLag,
+    /// The rows include every committed write: for a read that decides what a write does.
+    Latest,
+}
+
 /// A registered tag name in a project's vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagDefinition {
@@ -537,7 +546,7 @@ pub fn resolve_effective_tags(
 
 /// The effective tags on ONE object, folded from the direct tags of its chain.
 ///
-/// Gives the same set `?effective=true` returns, from rows read with
+/// The set `?effective=true` returns, from rows read with
 /// [`CatalogStore::list_tags_on_targets_impl`]. `ancestors` lists what the object sits
 /// in, nearest first: for a tabular its namespace, then each parent namespace, then the
 /// warehouse. The order decides which tag wins, and nothing here can check it. Only the
@@ -553,8 +562,8 @@ pub fn resolve_effective_tags(
 /// cannot be an ancestor — a tabular, a column, anything in another warehouse — is skipped
 /// and takes no depth.
 ///
-/// One difference from the API: if the object itself no longer exists, the API returns
-/// nothing, while this still returns its ancestors' tags.
+/// If the object itself no longer exists, this still returns its ancestors' tags. The
+/// tag routes fold only for an object their resolve found.
 ///
 /// [`CatalogStore::list_tags_on_targets_impl`]: crate::service::CatalogStore::list_tags_on_targets_impl
 #[must_use]
@@ -760,9 +769,8 @@ define_transparent_error! {
 }
 
 /// A page of the targets a definition is directly attached to, plus the cursor for
-/// the next page (`None` when there are no further rows). Reverse of
-/// [`CatalogTagOps::list_tags_for_target`]: keyed by definition, it answers "which
-/// objects carry this tag". Direct attachments only — no hierarchy expansion.
+/// the next page (`None` when there are no further rows). Keyed by definition, it answers
+/// "which objects carry this tag". Direct attachments only — no hierarchy expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListTagAttachmentsResponse {
     pub tags: Vec<Tag>,
@@ -903,6 +911,7 @@ define_transparent_error! {
         TagTargetNotFound,
         TagScopeNotAllowed,
         InvalidTagValue,
+        TagConcurrentUpdate,
         CatalogBackendError
     ]
 }
@@ -986,12 +995,38 @@ impl From<TagTargetNotFound> for ErrorModel {
     }
 }
 
+/// The tag on the target is not in the state the caller expected: it was set, changed or
+/// removed after the caller read it. The client can retry.
+#[derive(thiserror::Error, PartialEq, Debug, Default)]
+#[error("The tag on the target was concurrently updated")]
+pub struct TagConcurrentUpdate {
+    pub stack: Vec<String>,
+}
+impl TagConcurrentUpdate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { stack: Vec::new() }
+    }
+}
+impl_error_stack_methods!(TagConcurrentUpdate);
+impl From<TagConcurrentUpdate> for ErrorModel {
+    fn from(err: TagConcurrentUpdate) -> Self {
+        ErrorModel::builder()
+            .r#type(CONCURRENT_UPDATE_ERROR_TYPE)
+            .code(StatusCode::CONFLICT.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
 // --------------------------- REMOVE TAG ERROR ---------------------------
 define_transparent_error! {
     pub enum RemoveTagError,
     stack_message: "Error removing tag in catalog",
     variants: [
         TagNotFound,
+        TagConcurrentUpdate,
         CatalogBackendError
     ]
 }
@@ -1094,9 +1129,10 @@ where
     async fn get_tag_definition_by_name(
         project_id: &ProjectId,
         name: &str,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Option<TagDefinition>, CatalogBackendError> {
-        Self::get_tag_definition_by_name_impl(project_id, name, catalog_state).await
+        Self::get_tag_definition_by_name_impl(project_id, name, recency, catalog_state).await
     }
 
     async fn list_tag_definitions(
@@ -1109,9 +1145,10 @@ where
 
     async fn get_tag_allowed_values(
         tag_definition_id: TagDefinitionId,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<String>, CatalogBackendError> {
-        Self::get_tag_allowed_values_impl(tag_definition_id, catalog_state).await
+        Self::get_tag_allowed_values_impl(tag_definition_id, recency, catalog_state).await
     }
 
     async fn update_tag_definition<'a>(
@@ -1131,13 +1168,20 @@ where
         Self::delete_tag_definition_impl(project_id, tag_definition_id, transaction).await
     }
 
-    /// Returns the attachment and whether it changed (`false` = idempotent re-apply of an
-    /// identical value → no write, no change event).
+    /// Set the `(target, definition, source)` tag to `value`, if the stored tag is still
+    /// `expected_tag`. Returns the attachment and whether it changed (`false` = the tag
+    /// already has `value` → no write, no change event).
+    ///
+    /// `expected_tag` is the tag the caller read and decided on; `None` if the tag was not
+    /// set. Only its value is compared, exactly, and a marker's missing value counts as a
+    /// value of its own. Any other stored state, including a tag that was set or removed
+    /// since, fails with [`TagConcurrentUpdate`].
     async fn apply_tag<'a>(
         tag_id: TagId,
         tag_definition_id: TagDefinitionId,
         target: TagTarget,
         value: Option<&str>,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<(Tag, bool), ApplyTagError> {
@@ -1146,6 +1190,7 @@ where
             tag_definition_id,
             target,
             value,
+            expected_tag,
             source,
             transaction,
         )
@@ -1159,32 +1204,29 @@ where
         Self::remove_tag_impl(tag_id, transaction).await
     }
 
-    /// Atomically delete the `(target, definition, source)` attachment, returning it
-    /// (or `None` if not attached). Idempotent and concurrent-delete-safe.
+    /// Atomically delete the `(target, definition, source)` attachment if it is still
+    /// `expected_tag`, returning it, or `None` if not attached. Idempotent and
+    /// concurrent-delete-safe.
+    ///
+    /// `expected_tag` is the tag the caller read and decided on; `None` if the tag was not
+    /// set. Only its value is compared, exactly, and a marker's missing value counts as a
+    /// value of its own. A tag stored with another value, or stored at all when
+    /// `expected_tag` is `None`, fails with [`TagConcurrentUpdate`].
     async fn remove_tag_for_target<'a>(
         target: TagTarget,
         tag_definition_id: TagDefinitionId,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<Tag>, RemoveTagError> {
-        Self::remove_tag_for_target_impl(target, tag_definition_id, source, transaction).await
-    }
-
-    async fn list_tags_for_target(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        Self::list_tags_for_target_impl(target, catalog_state).await
-    }
-
-    /// All direct column tags on `tabular_id`, for reading a whole table's column tags
-    /// in one call. Ordered by field-id so the caller can group per column.
-    async fn list_column_tags_for_tabular(
-        warehouse_id: WarehouseId,
-        tabular_id: TabularId,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError> {
-        Self::list_column_tags_for_tabular_impl(warehouse_id, tabular_id, catalog_state).await
+        Self::remove_tag_for_target_impl(
+            target,
+            tag_definition_id,
+            expected_tag,
+            source,
+            transaction,
+        )
+        .await
     }
 
     /// The targets a definition is directly attached to (reverse lookup), narrowed by
@@ -1198,19 +1240,6 @@ where
         catalog_state: Self::State,
     ) -> Result<ListTagAttachmentsResponse, ListTagAttachmentsError> {
         Self::list_tag_attachments_impl(tag_definition_id, filter, pagination, catalog_state).await
-    }
-
-    /// Gather the candidate effective tags for `target`: its own direct tags plus
-    /// tags on its ancestors (parent namespaces + warehouse), each annotated with a
-    /// containment `distance` and its [`EffectiveTagSource`]. Unresolved and
-    /// unfiltered — the caller applies per-ancestor visibility and most-specific-wins
-    /// resolution via [`resolve_effective_tags`]. Direct-only targets (warehouse has
-    /// no ancestors; columns never inherit) return only distance-0 candidates.
-    async fn list_effective_tag_candidates(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<EffectiveTagCandidate>, CatalogBackendError> {
-        Self::list_effective_tag_candidates_impl(target, catalog_state).await
     }
 
     // Deliberately no wrapper for `list_tags_on_targets_impl`: the evaluation-path fetch

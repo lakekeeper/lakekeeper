@@ -30,7 +30,8 @@ use crate::{
             CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
             CatalogWarehouseAction, DeterminingFactor, EventAction as _, GrantResource,
             PolicyEffect, ResourceType, RoleSourceSystem, RootLevelGrants, SubtreeGrantPrincipal,
-            SubtreeGrantPrivileges, SubtreeGrantScope, SubtreeResourceTypes, UserOrRoleId,
+            SubtreeGrantPrivileges, SubtreeGrantScope, SubtreeResourceTypes, TagChange,
+            TagValueChange, UserOrRoleId,
         },
         events::{
             Authorization, EventDispatcher,
@@ -582,6 +583,9 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_view_security_mode_change",
     "authz_succeeded_rich_action_context",
     "authz_succeeded_create_role_source_system",
+    "authz_succeeded_set_column_tag",
+    "authz_succeeded_set_marker_tag",
+    "authz_succeeded_remove_marker_tag",
     "authz_succeeded_revoke_subtree_grants",
     "authz_succeeded_project_subtree_grants",
     "authz_succeeded_apply_grants",
@@ -1075,6 +1079,82 @@ fn fixture_authz_succeeded_create_role_source_system() {
 
     assert_matches_fixture(
         "authz_succeeded_create_role_source_system",
+        &contract_fields(record),
+    );
+}
+
+/// A column tag set to a new value: `manage_tags` on the table carries `tag_name`,
+/// `column_name`, `tag_change` and `new_tag_value`, and the record's `context` the tag as the
+/// request read it. Built from the real action, with the keys the tag routes push.
+#[test]
+fn fixture_authz_succeeded_set_column_tag() {
+    let action = CatalogTableAction::ManageTags {
+        change: Some(TagChange {
+            tag_name: "sensitivity".to_string(),
+            column_name: Some("email".to_string()),
+            change: TagValueChange::Set(Some("restricted".to_string())),
+        }),
+    };
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            EventEntities::one(fixture_table_entity()),
+            vec![action.action_descriptor()],
+            fixture_context(&[
+                HandlerContextKey::CurrentTagSet(true),
+                HandlerContextKey::CurrentTagValue("internal".to_string()),
+            ]),
+        ))
+    });
+
+    assert_matches_fixture("authz_succeeded_set_column_tag", &contract_fields(record));
+}
+
+/// A marker tag set on a table that does not have it: no `new_tag_value`, and the context
+/// records `current_tag_set: false` without a `current_tag_value`.
+#[test]
+fn fixture_authz_succeeded_set_marker_tag() {
+    let action = CatalogTableAction::ManageTags {
+        change: Some(TagChange {
+            tag_name: "pii".to_string(),
+            column_name: None,
+            change: TagValueChange::Set(None),
+        }),
+    };
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            EventEntities::one(fixture_table_entity()),
+            vec![action.action_descriptor()],
+            fixture_context(&[HandlerContextKey::CurrentTagSet(false)]),
+        ))
+    });
+
+    assert_matches_fixture("authz_succeeded_set_marker_tag", &contract_fields(record));
+}
+
+/// A marker tag removed from a table: `tag_change` is `remove` without a `new_tag_value`, and
+/// the context records `current_tag_set: true` without a `current_tag_value`.
+#[test]
+fn fixture_authz_succeeded_remove_marker_tag() {
+    let action = CatalogTableAction::ManageTags {
+        change: Some(TagChange {
+            tag_name: "pii".to_string(),
+            column_name: None,
+            change: TagValueChange::Remove,
+        }),
+    };
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            EventEntities::one(fixture_table_entity()),
+            vec![action.action_descriptor()],
+            fixture_context(&[HandlerContextKey::CurrentTagSet(true)]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_remove_marker_tag",
         &contract_fields(record),
     );
 }

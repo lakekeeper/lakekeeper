@@ -1266,10 +1266,11 @@ where
     ) -> Result<Option<TagDefinition>, CatalogBackendError>;
 
     /// Case-insensitive name lookup within the project (matches the `lower(name)`
-    /// unique index).
+    /// unique index). `recency` says whether the row may lag behind the latest write.
     async fn get_tag_definition_by_name_impl(
         project_id: &ProjectId,
         name: &str,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Option<TagDefinition>, CatalogBackendError>;
 
@@ -1280,8 +1281,10 @@ where
     ) -> Result<ListTagDefinitionsResponse, ListTagDefinitionsError>;
 
     /// The permitted values of an enumerated definition, sorted; empty for other kinds.
+    /// `recency` says whether the rows may lag behind the latest write.
     async fn get_tag_allowed_values_impl(
         tag_definition_id: TagDefinitionId,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<String>, CatalogBackendError>;
 
@@ -1303,12 +1306,16 @@ where
     ) -> Result<(), DeleteTagDefinitionError>;
 
     /// Attach a definition to a target. Idempotent per (target, definition, source):
-    /// re-applying updates the value. Value legality is validated by the caller.
+    /// re-applying updates the value. Value legality is validated by the caller. Writes only
+    /// if the stored tag is still `expected_tag`, as [`CatalogTagOps::apply_tag`] describes.
+    ///
+    /// [`CatalogTagOps::apply_tag`]: crate::service::CatalogTagOps::apply_tag
     async fn apply_tag_impl<'a>(
         tag_id: TagId,
         tag_definition_id: TagDefinitionId,
         target: TagTarget,
         value: Option<&str>,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<(Tag, bool), ApplyTagError>;
@@ -1319,27 +1326,24 @@ where
     ) -> Result<(), RemoveTagError>;
 
     /// Atomically delete the `(target, definition, source)` attachment and return it
-    /// (or `None` if absent). Single-statement `DELETE ... RETURNING` in the write
-    /// transaction — no replica read, idempotent, and safe under concurrent deletes.
+    /// (or `None` if absent), if it is still `expected_tag`, as
+    /// [`CatalogTagOps::remove_tag_for_target`] describes. Runs in the write transaction —
+    /// no replica read, idempotent, and safe under concurrent deletes.
+    ///
+    /// [`CatalogTagOps::remove_tag_for_target`]: crate::service::CatalogTagOps::remove_tag_for_target
     async fn remove_tag_for_target_impl<'a>(
         target: TagTarget,
         tag_definition_id: TagDefinitionId,
+        expected_tag: Option<&Tag>,
         source: TagSource,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<Tag>, RemoveTagError>;
-
-    /// The tags directly on `target`, each paired with its definition's name.
-    async fn list_tags_for_target_impl(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError>;
 
     /// The direct tags of each of `reads`, with the definition's name. A row of a
     /// [`TagsToRead::Target`] echoes that target; a row of a [`TagsToRead::AllColumnsOf`] comes
     /// back as a [`TagTarget::Column`] carrying the kind given there.
     ///
-    /// The batched form of [`list_tags_for_target_impl`](Self::list_tags_for_target_impl):
-    /// one round trip for a whole containment chain instead of one per object.
+    /// One round trip reads a whole containment chain.
     ///
     /// Direct tags only: no ancestors are walked and no children expanded. For inherited
     /// tags, also name each object's ancestors, and fold the rows with
@@ -1356,17 +1360,11 @@ where
     /// column named on its own keeps its kind over a [`TagsToRead::AllColumnsOf`] of the same
     /// tabular. A target that does not exist gives no rows, and a soft-deleted tabular keeps
     /// its tags.
+    ///
+    /// `recency` says whether the rows may lag behind the latest write.
     async fn list_tags_on_targets_impl(
         reads: &[TagsToRead],
-        catalog_state: Self::State,
-    ) -> Result<Vec<TagWithName>, CatalogBackendError>;
-
-    /// All direct column tags on `tabular_id` (every column with a tag), each paired
-    /// with its definition's name; the column is carried as the field-id in each
-    /// `TagWithName`'s `Column` target. Ordered by field-id for per-column grouping.
-    async fn list_column_tags_for_tabular_impl(
-        warehouse_id: WarehouseId,
-        tabular_id: TabularId,
+        recency: TagReadRecency,
         catalog_state: Self::State,
     ) -> Result<Vec<TagWithName>, CatalogBackendError>;
 
@@ -1378,14 +1376,6 @@ where
         pagination: PaginationQuery,
         catalog_state: Self::State,
     ) -> Result<ListTagAttachmentsResponse, ListTagAttachmentsError>;
-
-    /// Gather candidate effective tags for `target` (direct + ancestor tags with
-    /// containment distance and source). Unresolved/unfiltered; caller applies
-    /// visibility + most-specific-wins.
-    async fn list_effective_tag_candidates_impl(
-        target: TagTarget,
-        catalog_state: Self::State,
-    ) -> Result<Vec<EffectiveTagCandidate>, CatalogBackendError>;
 
     // ---------------- Role Assignment Management ----------------
     async fn sync_role_members_by_ident_impl<'a>(

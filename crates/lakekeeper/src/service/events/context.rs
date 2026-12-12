@@ -27,7 +27,7 @@ use crate::{
         authz::{
             ActionDescriptor, CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
             EventAction, PrincipalScope, PrivilegeScope, ResourceType, RootLevelGrants,
-            UserOrRoleId,
+            TagValueChange, UserOrRoleId,
         },
         events::{
             Authorization, AuthorizationError, AuthorizationFailedEvent,
@@ -147,6 +147,12 @@ pub enum HandlerContextKey {
     EntityId(String),
     /// Whether a grant read asked about the caller's own grants.
     SelfRead(bool),
+    /// Whether the tag a tag change addresses was set on its target when the request read it,
+    /// before the decisions.
+    CurrentTagSet(bool),
+    /// The value of the tag a tag change addresses when the request read it, before the
+    /// decisions. Absent when the tag was not set, or was set as a marker without a value.
+    CurrentTagValue(String),
 }
 
 /// An operation that performs an authorized action on behalf of itself.
@@ -202,6 +208,9 @@ pub enum ActionContextKey {
     AllowPartial(bool),
     /// The storage location the client requested.
     BaseLocation(String),
+    /// The column a tag change addresses, as the request names it. Absent for a tag on the
+    /// object itself.
+    ColumnName(String),
     /// RFC 3339 time: only grants created before it are in range. Absent when the request does not narrow on it.
     CreatedBefore(String),
     /// The number of entries the request asked to revoke, before deduplication.
@@ -223,6 +232,9 @@ pub enum ActionContextKey {
     Name(String),
     /// The privileges named when `privilege_scope` is `only`; `[]` when it is `every`.
     NarrowedPrivileges(Vec<String>),
+    /// The value a tag change asks to set. Absent when it sets a marker, a tag without a value,
+    /// and when it removes the tag.
+    NewTagValue(String),
     /// The one principal whose grants are in range, as `{"user": …}` or `{"role": …}`, present when `principal_scope` is `one`. A user also carries `email` when audit records carry emails and it is known.
     Principal(SubjectRecord<'static>),
     /// `every` when the request reaches the grants of every principal, `one` when it names one in `principal`.
@@ -256,6 +268,12 @@ pub enum ActionContextKey {
     Source(Vec<String>),
     /// The table id the client requested.
     TableId(String),
+    /// `set` when a tag change asks to set the tag, `remove` when it asks to remove it.
+    TagChange(Wire<TagValueChange>),
+    /// The tag a tag change addresses. A tag route names it as its definition spells it, or as
+    /// the request does when no definition has that name. A batch check names it as the request
+    /// does.
+    TagName(String),
     /// The branch or tag references the commit targets.
     TargetRefs(Vec<String>),
     /// The kinds of update the commit contains.

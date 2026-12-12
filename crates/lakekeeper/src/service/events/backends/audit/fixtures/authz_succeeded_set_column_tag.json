@@ -1,0 +1,58 @@
+{
+  "event_source": "audit",
+  "audit_format": "1.2",
+  "record_type": "authorization",
+  "emitters": {
+    "lakekeeper": "1.2"
+  },
+  "event_id": "019b76da-a800-7000-8000-000000000000",
+  "request_id": "019684ff-0000-7000-8000-000000000005",
+  "time": "2026-01-01T00:00:00.000000Z",
+  "actions": [
+    {
+      "action_name": "manage_tags",
+      "tag_name": "sensitivity",
+      "column_name": "email",
+      "tag_change": "set",
+      "new_tag_value": "restricted"
+    }
+  ],
+  "entities": [
+    {
+      "entity_type": "table",
+      "warehouse_id": "019684ff-0000-7000-8000-000000000001",
+      "table_id": "019684ff-0000-7000-8000-000000000002",
+      "table": "sales.orders"
+    }
+  ],
+  "actor": {
+    "actor_type": "principal",
+    "principal": "oidc~alice"
+  },
+  "privilege_source": "authorizer",
+  "user_agent": "Apache-Spark/3.5.1 (Scala/2.12)",
+  "context": {
+    "current_tag_set": true,
+    "current_tag_value": "internal"
+  },
+  "authorizations": [
+    {
+      "action": {
+        "action_name": "manage_tags",
+        "tag_name": "sensitivity",
+        "column_name": "email",
+        "tag_change": "set",
+        "new_tag_value": "restricted"
+      },
+      "entity": {
+        "entity_type": "table",
+        "warehouse_id": "019684ff-0000-7000-8000-000000000001",
+        "table_id": "019684ff-0000-7000-8000-000000000002",
+        "table": "sales.orders"
+      },
+      "allowed": true,
+      "determined_by": []
+    }
+  ],
+  "decision": "allowed"
+}

@@ -5,11 +5,14 @@
 //! object below it load. A warehouse of another project hides what the request names: it
 //! answers like a missing object, whether the object exists or not, and the record says the
 //! caller cannot see it.
+//!
+//! With [`TargetTags::Read`] or [`TargetTags::ReadLatest`], a resolve also reads the tags of its
+//! target for the route, in the statement that reads the tags of the decision.
 
 use super::{
     AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, NamespaceDecisionScope,
-    Resolved, TableDecisionScope, TabularDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
-    read_decision_tags, resolve_parents_of_tabular, tag_ancestors,
+    Resolved, TableDecisionScope, TabularDecisionScope, TargetTags, ViewDecisionScope,
+    WarehouseDecisionScope, read_tags, resolve_parents_of_tabular, tag_ancestors, target_tag_reads,
 };
 use crate::{
     WarehouseId,
@@ -89,6 +92,7 @@ pub async fn resolve_warehouse_in_project<A, C, S>(
     status_filter: &[WarehouseStatus],
     project_id: &ProjectId,
     warehouse_id: WarehouseId,
+    target_tags: TargetTags,
 ) -> Resolved<WarehouseDecisionScope>
 where
     A: Authorizer + Clone,
@@ -100,8 +104,9 @@ where
             .await?;
     Ok(match warehouse {
         WarehouseInProject::Found(warehouse) => {
-            let tags =
-                read_decision_tags(state, None, [TagTarget::Warehouse(warehouse_id)]).await?;
+            let targets = [TagTarget::Warehouse(warehouse_id)];
+            let target_reads = target_tag_reads(target_tags, &targets);
+            let tags = read_tags(state, None, targets, target_reads, target_tags.recency()).await?;
             WarehouseDecisionScope::new(warehouse)
                 .with_tags(tags)
                 .into()
@@ -125,6 +130,7 @@ pub async fn resolve_namespace_by_id_in_project<A, C, S>(
     project_id: &ProjectId,
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
+    target_tags: TargetTags,
 ) -> Resolved<NamespaceDecisionScope>
 where
     A: Authorizer + Clone,
@@ -154,7 +160,9 @@ where
     let Some(namespace) = namespace else {
         return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
     };
-    let tags = read_decision_tags(state, None, tag_ancestors(&namespace)).await?;
+    let targets = tag_ancestors(&namespace);
+    let target_reads = target_tag_reads(target_tags, &targets);
+    let tags = read_tags(state, None, targets, target_reads, target_tags.recency()).await?;
     Ok(NamespaceDecisionScope::new(warehouse, namespace, requested)
         .with_tags(tags)
         .into())
@@ -173,6 +181,7 @@ pub async fn resolve_table_by_id_in_project<A, C, S>(
     warehouse_id: WarehouseId,
     table_id: TableId,
     flags: TabularListFlags,
+    target_tags: TargetTags,
 ) -> Resolved<TableDecisionScope>
 where
     A: Authorizer + Clone,
@@ -188,6 +197,7 @@ where
         warehouse_id,
         requested,
         table,
+        target_tags,
     )
     .await
 }
@@ -204,6 +214,7 @@ pub async fn resolve_view_by_id_in_project<A, C, S>(
     warehouse_id: WarehouseId,
     view_id: ViewId,
     flags: TabularListFlags,
+    target_tags: TargetTags,
 ) -> Resolved<ViewDecisionScope>
 where
     A: Authorizer + Clone,
@@ -219,6 +230,7 @@ where
         warehouse_id,
         requested,
         view,
+        target_tags,
     )
     .await
 }
@@ -235,6 +247,7 @@ pub async fn resolve_generic_table_by_id_in_project<A, C, S>(
     warehouse_id: WarehouseId,
     generic_table_id: GenericTableId,
     flags: TabularListFlags,
+    target_tags: TargetTags,
 ) -> Resolved<GenericTableDecisionScope>
 where
     A: Authorizer + Clone,
@@ -251,6 +264,7 @@ where
         warehouse_id,
         requested,
         generic_table,
+        target_tags,
     )
     .await
 }
@@ -265,6 +279,7 @@ async fn resolve_tabular_by_id_in_project<A, C, S, T, I>(
     warehouse_id: WarehouseId,
     requested: I,
     tabular: impl Future<Output = Result<Option<T>, GetTabularInfoError>> + Send,
+    target_tags: TargetTags,
 ) -> Resolved<TabularDecisionScope<T, I>>
 where
     A: Authorizer + Clone,
@@ -287,7 +302,8 @@ where
     };
     match tabular.await? {
         Some(tabular) => {
-            resolve_parents_of_tabular(state, warehouse, requested, tabular, None).await
+            resolve_parents_of_tabular(state, warehouse, requested, tabular, None, target_tags)
+                .await
         }
         None => Ok(AwaitingAuthorization::missing(warehouse_id, requested)),
     }

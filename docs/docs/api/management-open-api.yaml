@@ -9758,7 +9758,7 @@ components:
         allowed-actions:
           type: array
           items:
-            $ref: '#/components/schemas/LakekeeperGenericTableAction'
+            $ref: '#/components/schemas/LakekeeperGenericTableActionKind'
     GetLakekeeperNamespaceActionsResponse:
       type: object
       required:
@@ -9812,7 +9812,7 @@ components:
         allowed-actions:
           type: array
           items:
-            $ref: '#/components/schemas/LakekeeperTagAction'
+            $ref: '#/components/schemas/LakekeeperTagActionKind'
     GetLakekeeperUserActionsResponse:
       type: object
       required:
@@ -10588,6 +10588,154 @@ components:
           type: string
           enum:
             - include_in_list
+    LakekeeperGenericTableActionKind:
+      oneOf:
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindDrop'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindReadData'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindWriteData'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindGetMetadata'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindRename'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindMove'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindIncludeInList'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindUndrop'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindGetTasks'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindControlTasks'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindSetProtection'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindManageTags'
+        - $ref: '#/components/schemas/LakekeeperGenericTableActionKindReadGrants'
+      discriminator:
+        propertyName: action
+        mapping:
+          control_tasks: '#/components/schemas/LakekeeperGenericTableActionKindControlTasks'
+          drop: '#/components/schemas/LakekeeperGenericTableActionKindDrop'
+          get_metadata: '#/components/schemas/LakekeeperGenericTableActionKindGetMetadata'
+          get_tasks: '#/components/schemas/LakekeeperGenericTableActionKindGetTasks'
+          include_in_list: '#/components/schemas/LakekeeperGenericTableActionKindIncludeInList'
+          manage_tags: '#/components/schemas/LakekeeperGenericTableActionKindManageTags'
+          move: '#/components/schemas/LakekeeperGenericTableActionKindMove'
+          read_data: '#/components/schemas/LakekeeperGenericTableActionKindReadData'
+          read_grants: '#/components/schemas/LakekeeperGenericTableActionKindReadGrants'
+          rename: '#/components/schemas/LakekeeperGenericTableActionKindRename'
+          set_protection: '#/components/schemas/LakekeeperGenericTableActionKindSetProtection'
+          undrop: '#/components/schemas/LakekeeperGenericTableActionKindUndrop'
+          write_data: '#/components/schemas/LakekeeperGenericTableActionKindWriteData'
+    LakekeeperGenericTableActionKindControlTasks:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - control_tasks
+    LakekeeperGenericTableActionKindDrop:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - drop
+    LakekeeperGenericTableActionKindGetMetadata:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - get_metadata
+    LakekeeperGenericTableActionKindGetTasks:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - get_tasks
+    LakekeeperGenericTableActionKindIncludeInList:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - include_in_list
+    LakekeeperGenericTableActionKindManageTags:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - manage_tags
+    LakekeeperGenericTableActionKindMove:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - move
+    LakekeeperGenericTableActionKindReadData:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - read_data
+    LakekeeperGenericTableActionKindReadGrants:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - read_grants
+    LakekeeperGenericTableActionKindRename:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - rename
+    LakekeeperGenericTableActionKindSetProtection:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - set_protection
+    LakekeeperGenericTableActionKindUndrop:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - undrop
+    LakekeeperGenericTableActionKindWriteData:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - write_data
     LakekeeperGenericTableActionManageTags:
       type: object
       description: Attach/detach governance tags on this generic table.
@@ -10598,6 +10746,15 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperGenericTableActionMove:
       type: object
       description: |-
@@ -11206,6 +11363,15 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperNamespaceActionMove:
       type: object
       description: |-
@@ -12292,7 +12458,7 @@ components:
             - write_data
     LakekeeperTableActionManageTags:
       type: object
-      description: Attach/detach governance tags on this table.
+      description: Attach/detach governance tags on this table and its columns.
       required:
         - action
       properties:
@@ -12300,6 +12466,15 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperTableActionMove:
       type: object
       description: |-
@@ -12376,26 +12551,26 @@ components:
           type: string
           enum:
             - write_data
-    LakekeeperTagAction:
+    LakekeeperTagActionKind:
       oneOf:
-        - $ref: '#/components/schemas/LakekeeperTagActionRead'
-        - $ref: '#/components/schemas/LakekeeperTagActionUpdate'
-        - $ref: '#/components/schemas/LakekeeperTagActionDelete'
-        - $ref: '#/components/schemas/LakekeeperTagActionApply'
-        - $ref: '#/components/schemas/LakekeeperTagActionRemove'
-        - $ref: '#/components/schemas/LakekeeperTagActionReadAttachments'
-        - $ref: '#/components/schemas/LakekeeperTagActionReadGrants'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindRead'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindUpdate'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindDelete'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindApply'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindRemove'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindReadAttachments'
+        - $ref: '#/components/schemas/LakekeeperTagActionKindReadGrants'
       discriminator:
         propertyName: action
         mapping:
-          apply: '#/components/schemas/LakekeeperTagActionApply'
-          delete: '#/components/schemas/LakekeeperTagActionDelete'
-          read: '#/components/schemas/LakekeeperTagActionRead'
-          read_attachments: '#/components/schemas/LakekeeperTagActionReadAttachments'
-          read_grants: '#/components/schemas/LakekeeperTagActionReadGrants'
-          remove: '#/components/schemas/LakekeeperTagActionRemove'
-          update: '#/components/schemas/LakekeeperTagActionUpdate'
-    LakekeeperTagActionApply:
+          apply: '#/components/schemas/LakekeeperTagActionKindApply'
+          delete: '#/components/schemas/LakekeeperTagActionKindDelete'
+          read: '#/components/schemas/LakekeeperTagActionKindRead'
+          read_attachments: '#/components/schemas/LakekeeperTagActionKindReadAttachments'
+          read_grants: '#/components/schemas/LakekeeperTagActionKindReadGrants'
+          remove: '#/components/schemas/LakekeeperTagActionKindRemove'
+          update: '#/components/schemas/LakekeeperTagActionKindUpdate'
+    LakekeeperTagActionKindApply:
       type: object
       required:
         - action
@@ -12404,7 +12579,7 @@ components:
           type: string
           enum:
             - apply
-    LakekeeperTagActionDelete:
+    LakekeeperTagActionKindDelete:
       type: object
       required:
         - action
@@ -12413,7 +12588,7 @@ components:
           type: string
           enum:
             - delete
-    LakekeeperTagActionRead:
+    LakekeeperTagActionKindRead:
       type: object
       required:
         - action
@@ -12422,7 +12597,7 @@ components:
           type: string
           enum:
             - read
-    LakekeeperTagActionReadAttachments:
+    LakekeeperTagActionKindReadAttachments:
       type: object
       required:
         - action
@@ -12431,7 +12606,7 @@ components:
           type: string
           enum:
             - read_attachments
-    LakekeeperTagActionReadGrants:
+    LakekeeperTagActionKindReadGrants:
       type: object
       required:
         - action
@@ -12440,7 +12615,7 @@ components:
           type: string
           enum:
             - read_grants
-    LakekeeperTagActionRemove:
+    LakekeeperTagActionKindRemove:
       type: object
       required:
         - action
@@ -12449,7 +12624,7 @@ components:
           type: string
           enum:
             - remove
-    LakekeeperTagActionUpdate:
+    LakekeeperTagActionKindUpdate:
       type: object
       required:
         - action
@@ -12794,6 +12969,15 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperViewActionMove:
       type: object
       description: |-
@@ -13422,6 +13606,15 @@ components:
           type: string
           enum:
             - manage_tags
+        change:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/TagChange'
+              description: |-
+                The tag change asked about. `None`: no specific change, as in the allowed-actions
+                listing or a batch check that names none. A batch check answers only for this
+                action on the object. The change also needs `apply` or `remove` on the tag
+                definition, which a batch check does not ask.
     LakekeeperWarehouseActionModifySoftDeletion:
       type: object
       required:
@@ -17063,6 +17256,29 @@ components:
         warehouse-id:
           type: string
           format: uuid
+    TagChange:
+      type: object
+      description: |-
+        The tag change a `manage_tags` action asks about: which tag, on the object or on one of its
+        columns, and its new value or its removal.
+      required:
+        - tag_name
+        - change
+      properties:
+        change:
+          $ref: '#/components/schemas/TagValueChange'
+          description: The new value of the tag, or its removal.
+        column_name:
+          type:
+            - string
+            - 'null'
+          description: 'Name of the column, for a column tag. `None`: the tag is on the object itself.'
+        tag_name:
+          type: string
+          description: |-
+            Name of the tag. A tag route names it as its definition spells it, whatever case the
+            request used; a name that matches no definition stays as the request spells it, and the
+            change fails. A batch check passes the name as the request spells it.
     TagDefinition:
       type: object
       required:
@@ -17176,6 +17392,25 @@ components:
       description: How a tag came to exist. Server-assigned; currently always `manual`.
       enum:
         - manual
+    TagValueChange:
+      oneOf:
+        - type: object
+          title: TagValueChangeSet
+          description: Set the tag, with a value, or without one as a marker.
+          required:
+            - set
+          properties:
+            set:
+              type:
+                - string
+                - 'null'
+              description: Set the tag, with a value, or without one as a marker.
+        - type: string
+          title: TagValueChangeRemove
+          description: Remove the tag.
+          enum:
+            - remove
+      description: What a [`TagChange`] does to the tag.
     TagValueKind:
       type: string
       description: |-

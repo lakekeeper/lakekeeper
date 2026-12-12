@@ -8,7 +8,8 @@ use itertools::Itertools as _;
 
 use super::{
     ArcTagsOfRequestedObjects, AwaitingAuthorization, CurrentParents, DecisionScope, MissingObject,
-    Resolved, load_warehouse, read_tags, refresh_parents_to_versions_of, tag_ancestors,
+    Resolved, TargetTags, load_warehouse, read_tags, refresh_parents_to_versions_of, tag_ancestors,
+    target_tag_reads,
 };
 use crate::{
     CONFIG, WarehouseId,
@@ -156,28 +157,17 @@ impl LoadChain {
     /// The tags its target's response needs with `target_tags`: those of the target, of what
     /// it inherits tags from and, for a table, of its columns.
     fn target_tag_reads(&self, target_tags: TargetTags) -> Vec<TagsToRead> {
-        let (TargetTags::Read, LoadChainEnd::Target { target, namespace }) =
-            (target_tags, &self.end)
-        else {
+        let LoadChainEnd::Target { target, namespace } = &self.end else {
             return Vec::new();
         };
-        let warehouse_id = self.warehouse.warehouse_id;
-        let tabular_id = target.tabular_id();
-        let mut reads: Vec<TagsToRead> = tag_ancestors(namespace)
+        let chain: Vec<TagTarget> = tag_ancestors(namespace)
             .into_iter()
             .chain([TagTarget::Tabular {
-                warehouse_id,
-                tabular_id,
+                warehouse_id: self.warehouse.warehouse_id,
+                tabular_id: target.tabular_id(),
             }])
-            .map(TagsToRead::Target)
             .collect();
-        if matches!(tabular_id, TabularId::Table(_)) {
-            reads.push(TagsToRead::AllColumnsOf {
-                warehouse_id,
-                tabular_id,
-            });
-        }
-        reads
+        target_tag_reads(target_tags, &chain)
     }
 
     pub(in crate::service) fn into_parts(self) -> LoadChainParts {
@@ -256,21 +246,11 @@ impl DecisionScope for LoadChain {
     type Requested = TableIdent;
 }
 
-/// Whether a load reads the tags of its target, for what its response carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetTags {
-    /// Read the target's own tags, those it inherits and a table's column tags: `loadTable`
-    /// and `loadView`, whose labels they are.
-    Read,
-    /// Read none for the response: a load whose response carries no labels.
-    Skip,
-}
-
 /// The load chain `chain` names: its referencing views in chain order, then the target. The
 /// warehouse, the namespaces and the tabulars load at the same time, the warehouse with
-/// `cache_policy`, the tabulars in one of the states of `flags`. With
-/// [`TargetTags::Read`], the target's tags are read in the same statement as the tags of the
-/// decision.
+/// `cache_policy`, the tabulars in one of the states of `flags`. With [`TargetTags::Read`] or
+/// [`TargetTags::ReadLatest`], the target's tags are read in the same statement as the tags of
+/// the decision.
 ///
 /// The chain ends at its first entry that is missing, or whose namespace is missing or still
 /// older after a reload than an entry in it needs: one version counts for the whole
@@ -325,7 +305,14 @@ pub async fn resolve_load_chain<A: Authorizer + Clone, C: CatalogStore, S: Secre
     let chain =
         LoadChain::from_loaded(chain, parents, &tabulars).map_err(GetTabularInfoError::from)?;
     let response_reads = chain.target_tag_reads(target_tags);
-    let tags = read_tags(state, None, chain.tag_targets(), response_reads).await?;
+    let tags = read_tags(
+        state,
+        None,
+        chain.tag_targets(),
+        response_reads,
+        target_tags.recency(),
+    )
+    .await?;
     Ok(LoadChain { tags, ..chain }.into())
 }
 
