@@ -820,6 +820,7 @@ Trusted engines enable Lakekeeper to make context-aware authorization decisions 
 
 1. **Can write its owner property** — only requests from a matched engine can set, change or remove the view property that controls delegated execution (e.g. `trino.run-as-owner`), or change the current version of a view that has this property.
 2. **Has `referenced-by` chains evaluated** — when a trusted engine sends the `referenced-by` query parameter on `loadTable` / `loadView`, Lakekeeper resolves the full view chain and checks permissions for the correct user at each step.
+3. **Can skip authorization** — if you set `SKIP_AUTHORIZATION` for the engine, Lakekeeper allows its catalog requests without asking the authorizer. See [Skipping Authorization for a Trusted Engine](#skipping-authorization-for-a-trusted-engine).
 
 The protection applies only if [authentication](./authentication.md) is enabled; Lakekeeper logs a warning at startup if trusted engines are configured without authentication. Lakekeeper reserves `trino.run-as-owner` for a trusted engine even if no trusted engine is configured. If no trusted engine is configured, no request can write it, and Trino can create views only with `SECURITY INVOKER`: a `CREATE VIEW` with `SECURITY DEFINER`, which is Trino's default, fails with `403 ProtectedPropertyModification`. Views that already have the property cannot get a new view version. Configure Trino as a trusted engine for any Trino that creates or changes `SECURITY DEFINER` views. See [Property Protection](./view-security.md#property-protection) for all rules.
 
@@ -833,6 +834,7 @@ Trusted engines are configured as a map under `LAKEKEEPER__TRUSTED_ENGINES`. Eac
 |---|---|---|---|
 | <code>LAKEKEEPER__TRUSTED_ENGINES__<wbr>&lt;NAME&gt;__TYPE</code> | `trino` | — | Engine type. Currently only `trino` is supported. |
 | <code>LAKEKEEPER__TRUSTED_ENGINES__<wbr>&lt;NAME&gt;__OWNER_PROPERTY</code> | `trino.run-as-owner` | — | The view property in which the engine stores the owner of a DEFINER view. For `trino`, set `trino.run-as-owner`: Trino always stores the owner there, and only an engine with exactly this owner property can write it. Lakekeeper logs a warning at startup for a `trino` engine with another value. |
+| <code>LAKEKEEPER__TRUSTED_ENGINES__<wbr>&lt;NAME&gt;__SKIP_AUTHORIZATION</code> | `true` | `false` | If `true`, Lakekeeper allows the catalog requests of this engine without asking the authorizer. See [Skipping Authorization for a Trusted Engine](#skipping-authorization-for-a-trusted-engine). |
 
 Each engine requires one or more **identities** — keyed by Identity Provider ID (e.g. `oidc`, `kubernetes` as configured in [Authentication](./authentication.md)) — that define which tokens are trusted. A token matches an identity if the Identity Provider ID matches and the token meets **every** condition the identity configures: one of its audiences is listed in `AUDIENCES`, its subject is listed in `SUBJECTS`, and it satisfies every rule in `CLAIMS`. Configure at least one condition. Startup refuses an identity without conditions, an unknown field and a malformed rule. Multiple engines can match a single token. List values use bracket syntax: `[value1, value2]` — even for a single value: `[value]`.
 
@@ -866,6 +868,38 @@ LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__TYPE=trino
 LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__OWNER_PROPERTY=trino.run-as-owner
 LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__IDENTITIES__OIDC__CLAIMS__ROLE__CLAIM=roles
 LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__IDENTITIES__OIDC__CLAIMS__ROLE__ANY_OF='[lakekeeper-engine]'
+```
+
+#### Skipping Authorization for a Trusted Engine
+
+Use `SKIP_AUTHORIZATION` for an engine that enforces access to namespaces, tables and views with its own access control. Lakekeeper then does not decide the same access a second time. You manage the permissions of the users of that engine only in the engine. Clients that are not matched as this engine are authorized as before.
+
+If a request matches an engine with `SKIP_AUTHORIZATION=true`, Lakekeeper allows the request without asking the authorizer. Authentication and the conditions of the engine's identities still apply.
+
+- The setting covers the catalog API: the Iceberg REST API, the generic table API and S3 remote signing. Requests to the management API are authorized as before.
+- The setting covers reading and writing data. A matching request receives storage credentials and signed storage requests for every table in every project.
+- Lakekeeper does not evaluate `referenced-by` chains for such an engine. The engine enforces the security model of its views. The rules for the owner property are unchanged.
+- If the engine adds the owner property to an existing view and the property names a user other than the caller, the authorizer still decides whether that user may switch the security mode of the view. That user needs the `change_security_mode` permission on the view in Lakekeeper. See [Property Protection](./view-security.md#property-protection).
+- Lakekeeper still tells the authorizer about each namespace, table and view the engine creates or drops, and about each table or view the engine moves to another namespace, so that the permissions of other clients keep working. The authorizer must therefore stay reachable for the engine. For example, a request of the engine that creates an object fails if the authorizer cannot be reached.
+- If a request of the engine names a role in the `x-assume-role` header, the authorizer still decides whether the caller may assume that role.
+- The [audit log](./logging.md#audit-logs) records such a request with `privilege_source` set to `trusted_engine`.
+
+Lakekeeper identifies the engine only by its token. Every token that meets the conditions of the engine's identities skips authorization. Configure the identities so that only the engine can send such a token to Lakekeeper:
+
+- Match a credential that only the engine holds, for example the subject of the service account with which the engine authenticates.
+- If users can obtain a token that meets the conditions, for example because the engine forwards the token of its user, block such tokens from every other client in your network layer.
+
+Lakekeeper logs a warning at startup for each engine with this setting. The warning lists the audiences and subjects of each identity of the engine, and the names of its claim rules. It does not list the values of the claim rules. An engine without identities matches no token, so the setting has no effect for it. Lakekeeper logs a warning for such an engine as well.
+
+An engine entry must not use this setting if a client other than the engine can send Lakekeeper a token that meets its conditions. If other clients also send tokens that meet the conditions of an entry, add a second engine entry with a narrower identity and enable the setting only for the second entry. A request can match both entries.
+
+**Example:** Skip authorization for an engine that authenticates with its service account:
+
+```bash
+LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__TYPE=trino
+LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__OWNER_PROPERTY=trino.run-as-owner
+LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__IDENTITIES__OIDC__SUBJECTS=["<engine-service-account-subject>"]
+LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__SKIP_AUTHORIZATION=true
 ```
 
 ### Role Provider { .lkp }

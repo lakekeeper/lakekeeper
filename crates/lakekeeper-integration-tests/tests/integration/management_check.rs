@@ -1869,6 +1869,7 @@ async fn test_check_internal_view_in_definer_view_needs_an_owner(pool: sqlx::PgP
         TrinoEngineConfig {
             owner_property: "trino.run-as-owner".to_string(),
             identities: HashMap::new(),
+            skip_authorization: false,
         },
     )));
     let mut view_ids = HashMap::new();

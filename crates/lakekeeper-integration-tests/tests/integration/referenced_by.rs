@@ -7,6 +7,7 @@ use lakekeeper::{
     MatchedEngines, TrinoEngineConfig, TrustedEngine, WarehouseId,
     api::{
         ApiContext, RequestMetadata,
+        endpoints::CatalogV1Endpoint,
         iceberg::{
             types::{Prefix, ReferencingView},
             v1::{
@@ -47,6 +48,7 @@ fn trino_engine() -> TrustedEngine {
     TrustedEngine::Trino(TrinoEngineConfig {
         owner_property: "trino.run-as-owner".to_string(),
         identities: HashMap::new(),
+        skip_authorization: false,
     })
 }
 
@@ -419,6 +421,57 @@ async fn test_load_table_hidden_table_denied(pool: PgPool) {
         result.is_err(),
         "load_table should fail when table is hidden"
     );
+}
+
+/// A trusted engine that skips authorization loads a table through a `referenced-by` chain
+/// although the authorizer hides the table and the view. The same engine without the setting
+/// is refused.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_engine_skipping_authorization_loads_hidden_table(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, wh) = SetupTestCatalog::builder()
+        .pool(pool)
+        .authorizer(authz.clone())
+        .build()
+        .setup()
+        .await;
+    let whi = wh.warehouse_id;
+
+    setup_ns_and_table(&ctx, &wh).await;
+    create_invoker_view(&ctx, &wh, "my_view").await;
+
+    authz.hide(&table_object_key(&ctx, whi, &table_ident("ns", "my_table")).await);
+    authz.hide(&view_object_key(&ctx, whi, &table_ident("ns", "my_view")).await);
+
+    let load = |metadata: RequestMetadata| {
+        Server::load_table(
+            TableParameters {
+                prefix: Some(prefix(&wh)),
+                table: table_ident("ns", "my_table"),
+            },
+            LoadTableRequest::builder()
+                .referenced_by(Some(referenced_by(&[table_ident("ns", "my_view")])))
+                .build(),
+            ctx.clone(),
+            metadata,
+        )
+    };
+
+    let skipping_authorization = RequestMetadata::test_trusted_engine(
+        UserId::new_unchecked(ENGINE_IDP, "engine-user"),
+        CatalogV1Endpoint::LoadTable.into(),
+        TrustedEngine::Trino(TrinoEngineConfig {
+            owner_property: "trino.run-as-owner".to_string(),
+            identities: HashMap::new(),
+            skip_authorization: true,
+        }),
+    );
+    load(skipping_authorization).await.unwrap();
+
+    // The chain is decided in chain order, so the hidden view answers for the engine that
+    // does not skip authorization.
+    let err = load(request_with_engine()).await.unwrap_err();
+    assert_view_not_found(&err);
 }
 
 // ---- DEFINER delegation tests ----

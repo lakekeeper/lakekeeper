@@ -3231,6 +3231,41 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn the_authorizer_decides_assume_role_for_an_engine_that_skips_authorization() {
+            use crate::{
+                api::endpoints::CatalogV1Endpoint,
+                config::{TrinoEngineConfig, TrustedEngine},
+            };
+
+            let (role_id, assuming) = assuming_caller();
+            let actor = assuming.actor().clone();
+            let mut metadata = RequestMetadata::test_trusted_engine(
+                UserId::new_unchecked("oidc", "test-user-one"),
+                CatalogV1Endpoint::LoadTable.into(),
+                TrustedEngine::Trino(TrinoEngineConfig {
+                    owner_property: "trino.run-as-owner".to_string(),
+                    identities: std::collections::HashMap::new(),
+                    skip_authorization: true,
+                }),
+            );
+            assert!(metadata.trusted_engine_skips_authorization());
+            let authorizer = HidingAuthorizer::new();
+
+            let refusal = admit_then_check_actor(
+                &AdmissionGates::new(vec![]),
+                &authorizer,
+                &EventDispatcher::new(vec![]),
+                &actor,
+                Some(role_id),
+                &mut metadata,
+            )
+            .await;
+            assert!(refusal.is_none(), "the role may be assumed");
+
+            assert_eq!(authorizer.assume_role_checks(), vec![None]);
+        }
+
         /// Admits exactly the requests whose token is in group `data-team`.
         #[derive(Debug)]
         struct GroupGate(limes::ClaimRule);

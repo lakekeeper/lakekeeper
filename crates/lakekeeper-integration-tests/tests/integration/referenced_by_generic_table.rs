@@ -43,6 +43,7 @@ fn trino_engine() -> TrustedEngine {
     TrustedEngine::Trino(TrinoEngineConfig {
         owner_property: "trino.run-as-owner".to_string(),
         identities: HashMap::new(),
+        skip_authorization: false,
     })
 }
 

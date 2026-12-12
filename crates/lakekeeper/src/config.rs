@@ -124,6 +124,7 @@ pub(crate) fn get_config() -> DynAppConfig {
         }
     }
     warn_about_trino_owner_properties(&config.trusted_engines);
+    warn_about_engines_skipping_authorization(&config.trusted_engines);
     config.protected_properties = protected_properties(&config.trusted_engines);
 
     // Fail early if the base_uri is not a valid URL
@@ -409,6 +410,43 @@ fn warn_about_trino_owner_properties(trusted_engines: &HashMap<String, TrustedEn
     }
 }
 
+/// A token that matches an engine with `skip_authorization` is allowed every catalog action, so
+/// the conditions of the engine's identities are all that keeps other callers out. Names each
+/// such engine with those conditions. Claim rules are named, their values are not. An engine
+/// without identities matches no token, which is named as well.
+fn warn_about_engines_skipping_authorization(trusted_engines: &HashMap<String, TrustedEngine>) {
+    let engines = trusted_engines
+        .iter()
+        .filter(|(_, engine)| engine.skip_authorization())
+        .sorted_unstable_by_key(|(name, _)| *name);
+    for (name, engine) in engines {
+        if engine.identities().is_empty() {
+            tracing::warn!(
+                "Trusted engine '{name}' is configured to skip authorization but has no \
+                 identities. No token matches it, so the setting has no effect. Set \
+                 LAKEKEEPER__TRUSTED_ENGINES__{}__IDENTITIES__<IDP_ID>__....",
+                name.to_uppercase()
+            );
+        }
+        let identities = engine
+            .identities()
+            .iter()
+            .sorted_unstable_by_key(|(idp_id, _)| *idp_id);
+        for (idp_id, identity) in identities {
+            let claim_rules: Vec<&String> = identity.claims().keys().sorted_unstable().collect();
+            tracing::warn!(
+                "Trusted engine '{name}' skips authorization: a catalog request is allowed \
+                 without asking the authorizer if its token is from identity provider \
+                 '{idp_id}' and meets these conditions: audiences {:?}, subjects {:?}, claim \
+                 rules {claim_rules:?}. An empty list is no condition. Make sure that only \
+                 the engine can send such a token to Lakekeeper.",
+                identity.audiences(),
+                identity.subjects(),
+            );
+        }
+    }
+}
+
 /// `(name, owner property)` of each Trino engine whose owner property is not
 /// [`TRINO_OWNER_PROPERTY`], sorted by name.
 fn trino_engines_with_other_owner_property(
@@ -562,6 +600,10 @@ pub struct TrinoEngineConfig {
     /// Map from `IdP` ID to identity configuration.
     #[serde(default)]
     pub identities: HashMap<String, EngineIdentity>,
+    /// Whether catalog requests of this engine are allowed without asking the authorizer. The
+    /// engine then enforces access to namespaces, tables and views itself.
+    #[serde(default)]
+    pub skip_authorization: bool,
 }
 
 impl TrinoEngineConfig {
@@ -614,6 +656,14 @@ impl TrustedEngine {
     pub fn identities(&self) -> &HashMap<String, EngineIdentity> {
         match self {
             TrustedEngine::Trino(c) => &c.identities,
+        }
+    }
+
+    /// Whether catalog requests of this engine are allowed without asking the authorizer.
+    #[must_use]
+    pub fn skip_authorization(&self) -> bool {
+        match self {
+            TrustedEngine::Trino(c) => c.skip_authorization,
         }
     }
 }
@@ -676,6 +726,12 @@ impl MatchedEngines {
     #[must_use]
     pub fn owns_property(&self, property: &str) -> bool {
         self.engines.iter().any(|e| e.owner_property() == property)
+    }
+
+    /// Whether any matched engine is configured with `skip_authorization`.
+    #[must_use]
+    pub fn skips_authorization(&self) -> bool {
+        self.engines.iter().any(TrustedEngine::skip_authorization)
     }
 }
 
@@ -3509,6 +3565,7 @@ mod test {
             TrustedEngine::Trino(TrinoEngineConfig {
                 owner_property: owner_property.to_string(),
                 identities: HashMap::new(),
+                skip_authorization: false,
             })
         };
         let engines = HashMap::from([
@@ -3587,6 +3644,7 @@ mod test {
             let TrustedEngine::Trino(c) = engine;
             assert_eq!(c.owner_property, "trino.run-as-owner");
             assert_eq!(c.identities.len(), 2);
+            assert!(!c.skip_authorization);
 
             let oidc = c.identities.get("oidc").unwrap();
             assert_eq!(oidc.audiences(), &["trino_dev", "trino_prod"]);
@@ -3618,6 +3676,27 @@ mod test {
             let TrustedEngine::Trino(c) = engine;
             let oidc = c.identities.get("oidc").unwrap();
             assert_eq!(oidc.audiences(), &["trino"]);
+            Ok(())
+        });
+
+        // An engine skips authorization only if configured to.
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__TRUSTED_ENGINES__TRINO__TYPE", "trino");
+            jail.set_env(
+                "LAKEKEEPER_TEST__TRUSTED_ENGINES__TRINO__OWNER_PROPERTY",
+                "trino.run-as-owner",
+            );
+            jail.set_env(
+                "LAKEKEEPER_TEST__TRUSTED_ENGINES__TRINO__IDENTITIES__OIDC__SUBJECTS",
+                "[trino-sa]",
+            );
+            jail.set_env(
+                "LAKEKEEPER_TEST__TRUSTED_ENGINES__TRINO__SKIP_AUTHORIZATION",
+                "true",
+            );
+            let config = get_config();
+            let engine = config.trusted_engines.get("trino").unwrap();
+            assert!(engine.skip_authorization());
             Ok(())
         });
     }
@@ -3783,6 +3862,7 @@ mod test {
         TrustedEngine::Trino(TrinoEngineConfig {
             owner_property: property.to_string(),
             identities: HashMap::new(),
+            skip_authorization: false,
         })
     }
 
@@ -3791,6 +3871,7 @@ mod test {
         let config = TrinoEngineConfig {
             owner_property: "trino.run-as-owner".to_string(),
             identities: HashMap::new(),
+            skip_authorization: false,
         };
         let properties = HashMap::from([("trino.run-as-owner".to_string(), "alice".to_string())]);
         assert_eq!(
@@ -3804,6 +3885,7 @@ mod test {
         let config = TrinoEngineConfig {
             owner_property: "trino.run-as-owner".to_string(),
             identities: HashMap::new(),
+            skip_authorization: false,
         };
         assert_eq!(
             config.determine_security_model(&HashMap::new()),
@@ -3816,6 +3898,7 @@ mod test {
         let config = TrinoEngineConfig {
             owner_property: "trino.run-as-owner".to_string(),
             identities: HashMap::new(),
+            skip_authorization: false,
         };
         let properties = HashMap::from([("some.other.property".to_string(), "value".to_string())]);
         assert_eq!(
@@ -3853,6 +3936,21 @@ mod test {
         assert!(m.is_trusted());
         assert!(m.owns_property("trino.run-as-owner"));
         assert!(!m.owns_property("spark.run-as-owner"));
+    }
+
+    #[test]
+    fn test_matched_engines_skip_authorization_if_one_engine_does() {
+        let skipping = TrustedEngine::Trino(TrinoEngineConfig {
+            owner_property: "trino.run-as-owner".to_string(),
+            identities: HashMap::new(),
+            skip_authorization: true,
+        });
+        let checked = test_engine("trino.run-as-owner");
+
+        assert!(!MatchedEngines::default().skips_authorization());
+        assert!(!MatchedEngines::single(checked.clone()).skips_authorization());
+        assert!(MatchedEngines::single(skipping.clone()).skips_authorization());
+        assert!(MatchedEngines::new(vec![checked, skipping]).skips_authorization());
     }
 
     #[test]
@@ -3962,6 +4060,7 @@ mod test {
                     }),
                 ),
             ]),
+            skip_authorization: false,
         });
         assert_eq!(engine.identities().len(), 2);
         assert!(engine.identities().contains_key("oidc"));
