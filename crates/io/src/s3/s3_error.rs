@@ -216,16 +216,16 @@ pub(crate) fn parse_get_object_error(
     let e = err.into_service_error();
 
     // An error response without a body carries no S3 error code, so its HTTP
-    // status decides.
+    // status decides. The SDK names a bodiless 404 `NotFound`.
     let lakekeeper_kind = match &e {
         aws_sdk_s3::operation::get_object::GetObjectError::NoSuchKey(_) => ErrorKind::NotFound,
-        _ => e
-            .meta()
-            .code()
-            .and_then(|s| S3ErrorCode::from_str(s).ok())
-            .map(|kind| kind.as_lakekeeper_kind())
-            .or_else(|| status.and_then(|status| bodiless_status_kind(status, false)))
-            .unwrap_or(ErrorKind::Unexpected),
+        _ => match e.meta().code() {
+            Some(code) if code != "NotFound" => S3ErrorCode::from_str(code)
+                .map_or(ErrorKind::Unexpected, |kind| kind.as_lakekeeper_kind()),
+            _ => status
+                .and_then(|status| bodiless_status_kind(status, false))
+                .unwrap_or(ErrorKind::Unexpected),
+        },
     };
 
     let msg = e.meta().message().map_or_else(

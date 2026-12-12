@@ -3004,6 +3004,26 @@ Connection: close
     }
 
     #[tokio::test]
+    async fn an_error_code_without_a_kind_is_unexpected() {
+        // The HTTP status decides only for a response without an error code.
+        let (storage, requests) = storage_serving(vec![object_response(
+            "403 Forbidden",
+            "Content-Type: application/xml\r\n",
+            "<Error><Code>InvalidObjectState</Code><Message>The operation is not valid for the object's storage class</Message></Error>",
+        )])
+        .await;
+
+        let error = storage.read(PATH).await.unwrap_err();
+
+        assert_eq!(
+            read_error_kind(&error),
+            Some(ErrorKind::Unexpected),
+            "{error:?}"
+        );
+        assert_eq!(*requests.lock().unwrap(), ["GET"]);
+    }
+
+    #[tokio::test]
     async fn a_missing_object_without_an_error_body_is_not_found() {
         let (storage, requests) = storage_serving(vec![
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
