@@ -225,7 +225,7 @@ Every view in a referenced-by chain is checked for *both* actions. The target of
 The owner property on a view is critical for security. Lakekeeper ensures that:
 
 - Only matched trusted engines can **set or remove** the owner property, and change the current version of a view that has it.
-- Registering a view never sets the owner property, even for a trusted engine. See [Registering DEFINER Views](#registering-definer-views).
+- If authentication is enabled, registering a view never sets the owner property, even for a trusted engine. See [Registering DEFINER Views](#registering-definer-views).
 - Adding or removing the owner property needs the `change_security_mode` permission, see [Property Protection](#property-protection).
 - The owner string is resolved to a user in the engine's Identity Provider.
 - If the owner cannot be resolved, the request fails with a clear error.
