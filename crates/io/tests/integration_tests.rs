@@ -2292,7 +2292,11 @@ async fn test_read_window_boundaries_impl(
         let expected = data.slice(0..size);
         storage.write(&path, expected.clone()).await?;
 
-        let read = storage.read(&path).await?;
+        let read = storage.read(&path).await;
+        let meta = storage.metadata(&path).await;
+        // Deleted before the checks, so a failed check leaves no object behind.
+        storage.delete(&path).await?;
+        let (read, meta) = (read?, meta?);
         assert_eq!(
             read.bytes.len(),
             size,
@@ -2303,11 +2307,8 @@ async fn test_read_window_boundaries_impl(
             "read content for a {size} byte object"
         );
         assert_eq!(read.info.size(), Some(size as u64));
-        let meta = storage.metadata(&path).await?;
         assert_eq!(read.info.e_tag(), meta.e_tag());
         assert_eq!(read.info.last_modified(), meta.last_modified());
-
-        storage.delete(&path).await?;
     }
     Ok(())
 }

@@ -1345,28 +1345,19 @@ mod tests {
                 first,
             )
             .await;
-            if storage
+            let version_kept = storage
                 .read_version(&path, &first.to_string())
                 .await
-                .is_ok()
-            {
-                assert_eq!(&pinned_chunk.unwrap()[..], b"one");
-            } else {
-                let error = pinned_chunk.unwrap_err();
-                assert_eq!(
+                .is_ok();
+            // The read reports the chunk's error after checking that the object
+            // still exists, so the error is mapped before the delete.
+            let pinned_chunk = match pinned_chunk {
+                Ok(chunk) => Ok(chunk),
+                Err(error) => Err((
                     read_error_kind(&error),
-                    Some(ErrorKind::NotFound),
-                    "{error:?}"
-                );
-                let error = storage.overwrite_error(&location, first, error).await;
-                assert_eq!(
-                    read_error_kind(&error),
-                    Some(ErrorKind::ConditionNotMatch),
-                    "{error:?}"
-                );
-            }
-
-            // The same chunk pinned to the current generation reads the new bytes.
+                    storage.overwrite_error(&location, first, error).await,
+                )),
+            };
             let current = generation_of(storage.read(&path).await.unwrap());
             let chunk = parallel_chunked_read_with_fixed_generation(
                 &storage.storage,
@@ -1375,11 +1366,23 @@ mod tests {
                 3,
                 current,
             )
-            .await
-            .unwrap();
-            assert_eq!(&chunk[..], b"two");
-
+            .await;
+            // Deleted before the checks, so a failed check leaves no object behind.
             storage.delete(&path).await.unwrap();
+
+            if version_kept {
+                assert_eq!(&pinned_chunk.unwrap()[..], b"one");
+            } else {
+                let (chunk_error_kind, error) = pinned_chunk.unwrap_err();
+                assert_eq!(chunk_error_kind, Some(ErrorKind::NotFound), "{error:?}");
+                assert_eq!(
+                    read_error_kind(&error),
+                    Some(ErrorKind::ConditionNotMatch),
+                    "{error:?}"
+                );
+            }
+            // The same chunk pinned to the current generation reads the new bytes.
+            assert_eq!(&chunk.unwrap()[..], b"two");
         }
     }
 }

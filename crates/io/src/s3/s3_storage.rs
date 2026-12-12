@@ -3527,14 +3527,7 @@ Connection: close
                 )
             };
 
-            let error = pinned_to(first_e_tag)(8, 10, 0).await.unwrap_err();
-            assert_eq!(
-                read_error_kind(&error),
-                Some(ErrorKind::ConditionNotMatch),
-                "{error:?}"
-            );
-
-            // The same chunk pinned to the current `ETag` reads the new bytes.
+            let stale = pinned_to(first_e_tag)(8, 10, 0).await;
             let current_e_tag = storage
                 .read(&path)
                 .await
@@ -3543,10 +3536,19 @@ Connection: close
                 .e_tag()
                 .unwrap()
                 .to_string();
-            let (index, chunk) = pinned_to(current_e_tag)(8, 10, 0).await.unwrap();
-            assert_eq!((index, &chunk[..]), (0, &b"two"[..]));
-
+            let current = pinned_to(current_e_tag)(8, 10, 0).await;
+            // Deleted before the checks, so a failed check leaves no object behind.
             storage.delete(&path).await.unwrap();
+
+            let error = stale.unwrap_err();
+            assert_eq!(
+                read_error_kind(&error),
+                Some(ErrorKind::ConditionNotMatch),
+                "{error:?}"
+            );
+            // The same chunk pinned to the current `ETag` reads the new bytes.
+            let (index, chunk) = current.unwrap();
+            assert_eq!((index, &chunk[..]), (0, &b"two"[..]));
         }
     }
 }

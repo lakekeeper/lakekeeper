@@ -2065,16 +2065,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let error = chunk_fetcher(&client, &location, 0, first_e_tag)(8, 10, 0)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                read_error_kind(&error),
-                Some(ErrorKind::ConditionNotMatch),
-                "{error:?}"
-            );
-
-            // The same chunk pinned to the current `ETag` reads the new bytes.
+            let stale = chunk_fetcher(&client, &location, 0, first_e_tag)(8, 10, 0).await;
             let current_e_tag = storage
                 .read(&path)
                 .await
@@ -2083,12 +2074,19 @@ mod tests {
                 .e_tag()
                 .unwrap()
                 .to_string();
-            let (index, chunk) = chunk_fetcher(&client, &location, 0, current_e_tag)(8, 10, 0)
-                .await
-                .unwrap();
-            assert_eq!((index, &chunk[..]), (0, &b"two"[..]));
-
+            let current = chunk_fetcher(&client, &location, 0, current_e_tag)(8, 10, 0).await;
+            // Deleted before the checks, so a failed check leaves no file behind.
             storage.delete(&path).await.unwrap();
+
+            let error = stale.unwrap_err();
+            assert_eq!(
+                read_error_kind(&error),
+                Some(ErrorKind::ConditionNotMatch),
+                "{error:?}"
+            );
+            // The same chunk pinned to the current `ETag` reads the new bytes.
+            let (index, chunk) = current.unwrap();
+            assert_eq!((index, &chunk[..]), (0, &b"two"[..]));
         }
     }
 }
