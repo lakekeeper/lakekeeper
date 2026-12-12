@@ -37,8 +37,9 @@ services:
       iceberg_net:
     volumes:
       - ../datafusion/query.py:/example/query.py:ro
+      - ../../tests/test_datafusion_example.py:/example/test_query.py:ro
       - ../minimal/create-default-warehouse.json:/example/warehouse.json:ro
-    command:
+    entrypoint:
       - sh
       - -ec
       - |
@@ -47,4 +48,6 @@ services:
           'datafusion==53.0.0' \
           'pyiceberg-core==0.10.1' \
           'pyarrow==26.0.1'
-        python /example/query.py
+        exec "$$@"
+      - datafusion
+    command: ["python", "/example/query.py"]
