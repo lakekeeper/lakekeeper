@@ -26,6 +26,7 @@ ARG BIN
 ARG EXPIRES=Never
 LABEL maintainer="moderation@vakamo.com" quay.expires-after=${EXPIRES}
 
+# everything is read-only, /tmp included: Lakekeeper writes no files at runtime
 COPY --chmod=555 --from=cleaner /clean /
 
 # copy the build artifact from the build stage
