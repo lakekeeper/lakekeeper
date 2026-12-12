@@ -65,7 +65,7 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         id: install
         with:
-          version: v4.3.2
+          version: v4.3.3
       - run: helm repo add lakekeeper https://lakekeeper.github.io/lakekeeper-charts/
         name: Add lakekeeper helm repo
       # kind's containerd can't see the host docker credentials, so anonymous
