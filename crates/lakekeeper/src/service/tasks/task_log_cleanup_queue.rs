@@ -83,11 +83,17 @@ pub struct TaskLogCleanupConfig {
     /// How often to run the cleanup task in ISO8601 duration format. Defaults to once a day (P1D).
     /// Values below 1 day are raised to 1 day; values above 100 years are lowered to 100 years.
     #[cfg_attr(feature = "open-api", schema(example = "PT1H30M45.5S"))]
-    #[serde(with = "crate::utils::time_conversion::iso8601_option_duration_serde")]
+    #[serde(
+        default,
+        with = "crate::utils::time_conversion::iso8601_option_duration_serde"
+    )]
     cleanup_period: Option<Duration>,
     /// How long to retain task logs before deletion in ISO8601 duration format. Defaults to 90 days.
     #[cfg_attr(feature = "open-api", schema(example = "PT1H30M45.5S"))]
-    #[serde(with = "crate::utils::time_conversion::iso8601_option_duration_serde")]
+    #[serde(
+        default,
+        with = "crate::utils::time_conversion::iso8601_option_duration_serde"
+    )]
     retention_period: Option<Duration>,
 }
 impl TaskLogCleanupConfig {
@@ -124,6 +130,13 @@ impl TaskConfig for TaskLogCleanupConfig {
 
     fn queue_name() -> &'static TaskQueueName {
         &QUEUE_NAME
+    }
+
+    fn effective(self) -> Self {
+        Self {
+            cleanup_period: Some(self.cleanup_period()),
+            retention_period: Some(self.retention_period()),
+        }
     }
 }
 
@@ -398,6 +411,14 @@ mod test {
     use serde_json::from_str;
 
     use super::*;
+
+    #[test]
+    fn effective_fills_both_periods_with_their_defaults() {
+        assert_eq!(
+            serde_json::to_value(TaskLogCleanupConfig::default().effective()).unwrap(),
+            serde_json::json!({"cleanup-period": "P1D", "retention-period": "P90D"})
+        );
+    }
 
     #[test]
     fn test_parsing_task_cleanup_config_from_json() {

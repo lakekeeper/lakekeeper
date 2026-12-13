@@ -532,6 +532,14 @@ pub trait TaskConfig:
     fn check_config(_config: &Self) -> Result<(), ErrorModel> {
         Ok(())
     }
+
+    /// The values the queue runs with for this config: each value it leaves out filled in, and
+    /// each saved value the queue does not accept replaced by the one it uses. The config GET
+    /// shows it as `effective-config`. Default: the config unchanged.
+    #[must_use]
+    fn effective(self) -> Self {
+        self
+    }
 }
 
 #[cfg(not(feature = "open-api"))]
@@ -577,6 +585,12 @@ pub trait TaskConfig: Serialize + DeserializeOwned + Clone + Send + Sync {
     /// See the `open-api`-enabled trait for full documentation.
     fn check_config(_config: &Self) -> Result<(), ErrorModel> {
         Ok(())
+    }
+
+    /// See the `open-api`-enabled trait for full documentation.
+    #[must_use]
+    fn effective(self) -> Self {
+        self
     }
 }
 

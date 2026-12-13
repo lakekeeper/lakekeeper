@@ -824,7 +824,146 @@ async fn get_config_of_registered_queue_without_config_returns_empty_config(pool
             ("soft_deletion", serde_json::json!({}), None),
             "{queue_name}"
         );
+        assert_eq!(
+            response.effective_config,
+            Some(serde_json::json!({})),
+            "{queue_name}"
+        );
     }
+}
+
+static FILLED_QUEUE_NAME: LazyLock<TaskQueueName> =
+    LazyLock::new(|| "test_effective_config".into());
+
+/// A saved `level` is kept; a missing one reads as 7.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(lakekeeper::utoipa::ToSchema))]
+#[serde(default)]
+struct FilledWarehouseConfig {
+    level: Option<u32>,
+}
+
+impl TaskConfig for FilledWarehouseConfig {
+    fn queue_name() -> &'static TaskQueueName {
+        &FILLED_QUEUE_NAME
+    }
+    fn max_time_since_last_heartbeat() -> chrono::Duration {
+        chrono::Duration::seconds(60)
+    }
+    fn effective(self) -> Self {
+        Self {
+            level: Some(self.level.unwrap_or(7)),
+        }
+    }
+}
+
+async fn register_warehouse_queue<C: TaskConfig>(
+    registry: &lakekeeper::service::tasks::TaskQueueRegistry,
+    queue_name: &'static TaskQueueName,
+) {
+    registry
+        .register_queue::<C, TestSchedulablePayload>(QueueRegistration {
+            queue_name,
+            worker_fn: Arc::new(|_| Box::pin(async {})),
+            num_workers: 0,
+            scope: QueueScope::Warehouse,
+            user_scheduling: UserScheduling::Disabled,
+            user_configuration: UserConfiguration::Enabled,
+        })
+        .await;
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn get_config_without_saved_config_shows_the_effective_config(pool: PgPool) {
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_warehouse_queue::<FilledWarehouseConfig>(&registry, &FILLED_QUEUE_NAME).await;
+
+    let resp = ApiServer::get_task_queue_config(
+        warehouse.warehouse_id,
+        &FILLED_QUEUE_NAME,
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.queue_config.config, serde_json::json!({}));
+    assert_eq!(resp.effective_config, Some(serde_json::json!({"level": 7})));
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn get_config_shows_saved_config_and_effective_config(pool: PgPool) {
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_warehouse_queue::<FilledWarehouseConfig>(&registry, &FILLED_QUEUE_NAME).await;
+    ApiServer::set_task_queue_config(
+        warehouse.warehouse_id,
+        &FILLED_QUEUE_NAME,
+        set_config_request(2),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+
+    let resp = ApiServer::get_task_queue_config(
+        warehouse.warehouse_id,
+        &FILLED_QUEUE_NAME,
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.queue_config.config, serde_json::json!({"level": 2}));
+    assert_eq!(resp.effective_config, Some(serde_json::json!({"level": 2})));
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn get_config_leaves_out_the_effective_config_when_the_queue_cannot_read_the_config(
+    pool: PgPool,
+) {
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_warehouse_queue::<StrictWarehouseConfig>(&registry, &STRICT_WAREHOUSE_QUEUE_NAME)
+        .await;
+
+    let resp = ApiServer::get_task_queue_config(
+        warehouse.warehouse_id,
+        &STRICT_WAREHOUSE_QUEUE_NAME,
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.queue_config.config, serde_json::json!({}));
+    assert_eq!(resp.effective_config, None);
 }
 
 /// Scheduling a task for a table answers "not found" to a caller who cannot see the table,
