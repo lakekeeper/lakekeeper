@@ -417,7 +417,7 @@ pub fn due_tick(
 
 /// Period between materializer passes: the task poll interval, at most 30 seconds.
 #[must_use]
-fn materializer_period(poll_interval: Duration) -> Duration {
+pub fn materializer_period(poll_interval: Duration) -> Duration {
     poll_interval.min(MAX_MATERIALIZER_PERIOD)
 }
 
@@ -503,6 +503,17 @@ pub async fn task_schedule_materializer<C: CatalogStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_materializer_runs_each_poll_interval_and_at_least_every_30_seconds() {
+        for (poll, period) in [(1, 1), (10, 10), (30, 30), (300, 30)] {
+            assert_eq!(
+                materializer_period(Duration::from_secs(poll)),
+                Duration::from_secs(period),
+                "{poll}s"
+            );
+        }
+    }
 
     #[test]
     fn interval_is_accepted_from_one_minute_to_100_years() {
