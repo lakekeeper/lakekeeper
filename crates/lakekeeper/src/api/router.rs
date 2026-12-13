@@ -580,11 +580,14 @@ fn maybe_merge_swagger_router<C: CatalogStore, A: Authorizer + Clone, S: SecretS
 ///
 /// # Errors
 /// Returns `Ok` once draining finishes; the error type is kept for callers.
-pub async fn serve(
-    listener: tokio::net::TcpListener,
+pub async fn serve<L>(
+    listener: L,
     router: Router,
     cancellation_token: CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    L: Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr>,
+{
     // One accept loop of our own, because `axum::serve` exposes no way to reach
     // hyper's per-connection settings. Three of them matter here, and all three
     // are per-connection state that lives until the connection closes:
@@ -746,11 +749,18 @@ const SHUTDOWN_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_sec
 
 #[cfg(test)]
 mod test {
-    use std::collections::HashMap;
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use axum::{Router, body::Body, http::Request, response::IntoResponse as _, routing::get};
     use http::{HeaderMap, HeaderValue, StatusCode, header};
     use http_body_util::BodyExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tower::ServiceExt as _;
     use tower_http::ServiceBuilderExt as _;
 
@@ -1035,6 +1045,49 @@ mod test {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A listener that counts the connections it accepted.
+    struct Counting(tokio::net::TcpListener, Arc<AtomicUsize>);
+
+    impl axum::serve::Listener for Counting {
+        type Io = tokio::net::TcpStream;
+        type Addr = std::net::SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            let accepted = axum::serve::Listener::accept(&mut self.0).await;
+            self.1.fetch_add(1, Ordering::SeqCst);
+            accepted
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            self.0.local_addr()
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_answers_on_the_listener_it_is_given() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let token = crate::CancellationToken::new();
+        let router = Router::new().route("/", get(|| async { "served" }));
+        let listener = Counting(listener, Arc::clone(&accepted));
+        let server = tokio::spawn(super::serve(listener, router, token.clone()));
+
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("served"), "{response}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        token.cancel();
+        server.await.unwrap().unwrap();
     }
 
     #[cfg(feature = "open-api")]
