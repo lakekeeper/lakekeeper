@@ -141,7 +141,7 @@ Reading the policy needs `s3:GetBucketPolicy`, which the recommended policy leav
 
 ## CORS
 
-[LoQE](engines.md#loqe) needs a [CORS policy](storage.md#cors) on the bucket. STACKIT sets CORS through the S3 API, using an access key of the bucket's credentials group. Save the policy as `cors.json`:
+The [SQL page](engines.md#sql) needs a [CORS policy](storage.md#cors) on the bucket. STACKIT sets CORS through the S3 API, using an access key of the bucket's credentials group. Save the policy as `cors.json`:
 
 ```json
 {

@@ -8,7 +8,7 @@ description: "Configure Lakekeeper Warehouses on OneLake (Microsoft Fabric) lake
 
 Microsoft Fabric exposes its OneLake data lake through ADLS Gen2-compatible APIs, so Lakekeeper can back warehouses directly with a Fabric lakehouse using a dedicated `onelake` storage profile. The profile derives the OneLake URL conventions (`account_name = "onelake"`, container = workspace ID, key prefix = `<lakehouse>/Files/<dir>`) from the workspace and lakehouse UUIDs you provide, and computes the workspace-scoped private-link endpoint host.
 
-Table locations use `abfss://`. Lakekeeper vends user-delegated SAS tokens to clients; OneLake has no remote signing, and [LoQE](engines.md#loqe) does not support OneLake.
+Table locations use `abfss://`. Lakekeeper vends user-delegated SAS tokens to clients; OneLake has no remote signing, and the [SQL page](engines.md#sql) does not support OneLake.
 
 !!! note
     The generic [`adls` profile](storage-adls.md) also works against OneLake if you set the fields manually (`account-name: "onelake"`, `host: "dfs.fabric.microsoft.com"`, `filesystem: <workspace-id>`, `key-prefix: <lakehouse-id>/Files/<dir>`). The `onelake` profile is the recommended path because it validates the OneLake-specific constraints (SAS lifetime cap, supported credentials, endpoint shapes) for you and computes private-link FQDNs automatically.
