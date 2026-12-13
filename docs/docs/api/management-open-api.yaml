@@ -17261,6 +17261,12 @@ components:
             - object
             - 'null'
           description: Execution details for this attempt
+        last-heartbeat-at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When this attempt last sent a heartbeat. Its start counts as one.
         message:
           type:
             - string
