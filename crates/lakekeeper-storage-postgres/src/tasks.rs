@@ -1467,6 +1467,7 @@ pub(crate) async fn get_task_queue_config<
         max_seconds_since_last_heartbeat: result
             .max_time_since_last_heartbeat
             .map(|x| x.microseconds / 1_000_000),
+        effective_config: None,
     }))
 }
 
