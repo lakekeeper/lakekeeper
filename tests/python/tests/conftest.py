@@ -1,6 +1,7 @@
 import base64
 import dataclasses
 import json
+import time
 import urllib
 import uuid
 from typing import Optional
@@ -1068,3 +1069,90 @@ def starrocks(warehouse: Warehouse, storage_config):
     connection.execute("SET CATALOG rest_catalog")
 
     yield connection
+
+
+def measure_table_health(
+    warehouse: Warehouse, table_id: str, snapshot_id: int, timeout_seconds: int = 120
+) -> dict:
+    """Run the table's `table_health` task now and return the table's health once the
+    task has measured `snapshot_id`."""
+    base_url = f"{warehouse.server.warehouse_url}/{warehouse.warehouse_id}"
+    headers = {"Authorization": f"Bearer {warehouse.access_token}"}
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        response = requests.get(f"{base_url}/table/{table_id}/health", headers=headers)
+        response.raise_for_status()
+        health = response.json()
+        if health["status"] == "measured" and health["snapshot-id"] == snapshot_id:
+            return health
+        assert (
+            time.monotonic() < deadline
+        ), f"Table {table_id} not measured at snapshot {snapshot_id}: {health}"
+
+        # Creating the table and each commit schedule a task for later; run it now.
+        task = health.get("task") or {}
+        if task.get("task-id") is None:
+            response = requests.post(
+                f"{base_url}/task-queue/table_health/schedule",
+                headers=headers,
+                json={"entity": {"type": "table", "table-id": str(table_id)}},
+            )
+            # 409: a task was scheduled since the read; the next round runs it now.
+            if response.status_code != 409:
+                response.raise_for_status()
+        elif task.get("status") == "SCHEDULED":
+            requests.post(
+                f"{base_url}/task/control",
+                headers=headers,
+                json={
+                    "action": {"action-type": "run-now"},
+                    "task-ids": [task["task-id"]],
+                },
+            ).raise_for_status()
+        time.sleep(1)
+
+
+def assert_table_health_sizes(
+    warehouse: Warehouse,
+    table: "pyiceberg.table.Table",
+    data_bytes: int,
+    delete_bytes: int,
+    manifest_bytes: int,
+) -> None:
+    """Measure `table` with table health and compare its sizes with those of the engine
+    that wrote it.
+
+    `table` is loaded after the last commit. `data_bytes`, `delete_bytes` and
+    `manifest_bytes` come from the engine's `files` (content = 0), `delete_files`
+    (distinct paths) and `manifests` (sum of `length`) metadata tables.
+    """
+    snapshot = table.current_snapshot()
+    health = measure_table_health(
+        warehouse, table.metadata.table_uuid, snapshot.snapshot_id
+    )
+    assert health["metadata-location"] == table.metadata_location
+
+    statistics_bytes = sum(
+        file.file_size_in_bytes
+        for file in [*table.metadata.statistics, *table.metadata.partition_statistics]
+        if file.snapshot_id == snapshot.snapshot_id
+    )
+    metadata_bytes = (
+        len(table.io.new_input(table.metadata_location))
+        + len(table.io.new_input(snapshot.manifest_list))
+        + manifest_bytes
+        + statistics_bytes
+    )
+    # A wrong manifest length in the manifest list would make the sums differ.
+    assert "manifest-length-mismatch" not in [
+        finding["kind"] for finding in health["findings"]
+    ]
+    assert {
+        "live-data-bytes": health["live-data-bytes"],
+        "live-delete-bytes": health["live-delete-bytes"],
+        "live-metadata-bytes": health["live-metadata-bytes"],
+    } == {
+        "live-data-bytes": data_bytes,
+        "live-delete-bytes": delete_bytes,
+        "live-metadata-bytes": metadata_bytes,
+    }
