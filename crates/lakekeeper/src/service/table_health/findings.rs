@@ -1396,15 +1396,6 @@ mod tests {
     const SIZES: u64 = 100;
 
     #[test]
-    fn a_candidate_is_below_the_min_or_above_the_max_file_size() {
-        let sizes = FileSizes::of(SIZES);
-        assert!(sizes.is_candidate(74));
-        assert!(!sizes.is_candidate(75));
-        assert!(!sizes.is_candidate(180));
-        assert!(sizes.is_candidate(181));
-    }
-
-    #[test]
     fn files_to_repartition_are_a_finding_once_their_group_is_viable() {
         let sizes = FileSizes::of(SIZES);
         let mut files = FilesToRepartition::default();

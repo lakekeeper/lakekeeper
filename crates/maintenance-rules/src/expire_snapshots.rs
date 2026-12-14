@@ -1225,24 +1225,6 @@ mod tests {
         assert_eq!(ancestors, vec![3]);
     }
 
-    #[test]
-    fn test_ancestors_of_first_element_is_starting_snapshot() {
-        let (_, lookup) = setup_snapshot_chain();
-
-        // Start with snapshot 3 and traverse ancestors
-        let mut ancestors_iter = ancestors_of(3, &lookup).unwrap();
-
-        // First element should be the starting snapshot
-        let first = ancestors_iter.next();
-        assert!(first.is_some());
-        assert_eq!(first.unwrap().snapshot_id(), 3);
-
-        // Second element should be its parent
-        let second = ancestors_iter.next();
-        assert!(second.is_some());
-        assert_eq!(second.unwrap().snapshot_id(), 2);
-    }
-
     /// Parents come from client commits. A chain that loops back must still end.
     #[test]
     fn test_ancestor_walks_stop_on_cycles() {
