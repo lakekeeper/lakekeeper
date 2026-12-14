@@ -219,6 +219,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "approx"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -358,6 +367,10 @@ name = "arrow-schema"
 version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56aa009563c7100bafca7f0c4259b9ae83a439d676a6314b3a8c96f12a92f51"
+dependencies = [
+ "serde_core",
+ "serde_json",
+]
 
 [[package]]
 name = "arrow-select"
@@ -2652,6 +2665,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "geo-traits"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e7c353d12a704ccfab1ba8bfb1a7fe6cb18b665bf89d37f4f7890edcd260206"
+dependencies = [
+ "geo-types",
+]
+
+[[package]]
+name = "geo-types"
+version = "0.7.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c180387602f8ab649c98dd5e9540e42cdb40a62455fc4790f4d80e15d31daac5"
+dependencies = [
+ "approx",
+ "num-traits",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3298,7 +3332,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=42cab5d673f796fd4888fd1fec1fc89dccfbb2db#42cab5d673f796fd4888fd1fec1fc89dccfbb2db"
+source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=a5dc21d651048f75fe248d497ad30ca3c3dd14b9#a5dc21d651048f75fe248d497ad30ca3c3dd14b9"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3333,6 +3367,7 @@ dependencies = [
  "once_cell",
  "ordered-float 4.6.0",
  "parquet",
+ "parquet-geospatial",
  "rand 0.9.4",
  "reqwest 0.12.28",
  "roaring",
@@ -3384,7 +3419,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.10.1"
-source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=42cab5d673f796fd4888fd1fec1fc89dccfbb2db#42cab5d673f796fd4888fd1fec1fc89dccfbb2db"
+source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=a5dc21d651048f75fe248d497ad30ca3c3dd14b9#a5dc21d651048f75fe248d497ad30ca3c3dd14b9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5187,6 +5222,7 @@ dependencies = [
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
+ "parquet-geospatial",
  "ring",
  "seq-macro",
  "simdutf8",
@@ -5194,6 +5230,19 @@ dependencies = [
  "tokio",
  "twox-hash",
  "zstd 0.13.5",
+]
+
+[[package]]
+name = "parquet-geospatial"
+version = "59.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e082f4a376ea63ef8e8b10ead391a374e57980965d1d10988ede18fca5d0c40e"
+dependencies = [
+ "arrow-schema",
+ "geo-traits",
+ "serde",
+ "serde_json",
+ "wkb",
 ]
 
 [[package]]
@@ -8571,6 +8620,18 @@ dependencies = [
  "serde_json",
  "unicode-xid",
  "wasmparser",
+]
+
+[[package]]
+name = "wkb"
+version = "0.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04ab2f2845abe967a213998446345a1a6fc9a8f318cd88f668a8e507861d13bc"
+dependencies = [
+ "byteorder",
+ "geo-traits",
+ "num_enum",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

@@ -3,12 +3,15 @@ set -e
 
 # ── Spark Docker image constants ─────────────────────────────────────────────
 # Spark 3.5 is used for Iceberg < 1.10; Spark 4 is required for Iceberg >= 1.10
-# (VARIANT type, Iceberg format v3 reads, etc.).
+# (VARIANT type, Iceberg format v3 reads, etc.). Iceberg >= 1.12 uses Spark 4.1,
+# the first Spark with geometry and geography types.
 LAKEKEEPER_SPARK3_IMAGE="apache/spark:3.5.6-java17-python3"
 LAKEKEEPER_SPARK4_IMAGE="apache/spark:4.0.2-scala2.13-java21-python3-ubuntu"
+LAKEKEEPER_SPARK41_IMAGE="apache/spark:4.1.4-scala2.13-java21-python3-ubuntu"
 
 # Returns the appropriate Spark docker image tag for the given Iceberg version
-# string (e.g. "1.10.1" → Spark 4 image, "1.9.2" → Spark 3 image).
+# string (e.g. "1.12.0" → Spark 4.1 image, "1.10.1" → Spark 4 image,
+# "1.9.2" → Spark 3 image).
 # Non-numeric / absent version strings default to the Spark 3 image.
 function spark_image_for_iceberg_version() {
     local version="${1:-}"
@@ -24,7 +27,9 @@ function spark_image_for_iceberg_version() {
         echo "$LAKEKEEPER_SPARK3_IMAGE"
         return
     fi
-    if [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 10 ]; }; then
+    if [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 12 ]; }; then
+        echo "$LAKEKEEPER_SPARK41_IMAGE"
+    elif [ "$major" -eq 1 ] && [ "$minor" -ge 10 ]; then
         echo "$LAKEKEEPER_SPARK4_IMAGE"
     else
         echo "$LAKEKEEPER_SPARK3_IMAGE"
