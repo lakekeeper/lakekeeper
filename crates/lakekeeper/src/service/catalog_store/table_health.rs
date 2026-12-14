@@ -11,7 +11,7 @@ use crate::{
         CatalogStore, TableId, Transaction,
         table_health::{
             EarlierMeasurement, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
-            TableNeedingMeasurement, WaitingMeasurement, WarehouseToEnumerate,
+            TableNeedingMeasurement, WarehouseToEnumerate,
         },
     },
 };
@@ -116,14 +116,6 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> super::Result<()> {
         Self::set_health_enumerated_impl(warehouse_id, version, transaction).await
-    }
-
-    /// The waiting `table_health` measurements of the warehouse's tables, retries included.
-    async fn list_waiting_health_measurements(
-        warehouse_id: WarehouseId,
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> super::Result<Vec<WaitingMeasurement>> {
-        Self::list_waiting_health_measurements_impl(warehouse_id, transaction).await
     }
 
     /// The warehouses without a recorded enumeration of `version` or a newer one.

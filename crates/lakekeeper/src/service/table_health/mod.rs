@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     WarehouseId,
-    service::{ArcProjectId, TableId, tasks::TaskId},
+    service::{ArcProjectId, TableId},
 };
 
 /// Version of the measurement code. Stored with every result and in the task's execution details.
@@ -276,14 +276,6 @@ pub struct TableNeedingMeasurement {
     pub table_id: TableId,
     /// Namespace and table name.
     pub name: Vec<String>,
-    /// The table's [`PROPERTY_HEALTH_ENABLED`], if set.
-    pub health_property: Option<String>,
-}
-
-/// A waiting measurement of a table, as turning the warehouse switch off sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WaitingMeasurement {
-    pub task_id: TaskId,
     /// The table's [`PROPERTY_HEALTH_ENABLED`], if set.
     pub health_property: Option<String>,
 }

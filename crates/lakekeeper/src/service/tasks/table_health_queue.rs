@@ -24,10 +24,10 @@ use tracing::Instrument;
 use utoipa::{PartialSchema, ToSchema};
 
 use super::{
-    CancelTasksFilter, FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope,
-    RetryDecision, ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData,
-    TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration,
-    UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
+    FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope, RetryDecision,
+    ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData, TaskEntity,
+    TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration, UserScheduling,
+    WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
     table_health_enumeration_queue,
 };
 use crate::{
@@ -273,8 +273,8 @@ pub(crate) async fn schedule_new_table<C: CatalogStore>(
 }
 
 /// Apply a change of the warehouse switch, before the config save stores it: turning it on
-/// schedules an enumeration of the warehouse, turning it off cancels the waiting measurements of
-/// tables where health is then off. Stored results stay.
+/// schedules an enumeration of the warehouse. A waiting measurement of a table where health is
+/// off ends without a scan, see [`measure_task`]. Stored results stay.
 ///
 /// # Errors
 /// Returns an error if the config can't be read or a store call fails.
@@ -304,25 +304,6 @@ pub(crate) async fn apply_queue_config<C: CatalogStore>(
             transaction.transaction(),
         )
         .await?;
-    } else if was_enabled && !enabled {
-        let task_ids = C::list_waiting_health_measurements(warehouse_id, transaction.transaction())
-            .await?
-            .into_iter()
-            .filter(|waiting| {
-                health_switch(false, waiting.health_property.as_deref()) != HealthSwitch::On
-            })
-            .map(|waiting| waiting.task_id)
-            .collect::<Vec<_>>();
-        if !task_ids.is_empty() {
-            C::cancel_scheduled_tasks(
-                Some(&QUEUE_NAME),
-                &[],
-                CancelTasksFilter::TaskIds(task_ids),
-                false,
-                transaction.transaction(),
-            )
-            .await?;
-        }
     }
     Ok(())
 }
@@ -772,6 +753,18 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
     let Some(metadata_location) = table.metadata_location else {
         return Ok(RunEnd::Skipped("The table is staged."));
     };
+    let warehouse_enabled = task
+        .config
+        .as_ref()
+        .is_some_and(|config| config.enable_table_health);
+    let property = table
+        .table_metadata
+        .properties()
+        .get(PROPERTY_HEALTH_ENABLED)
+        .map(String::as_str);
+    if health_switch(warehouse_enabled, property) != HealthSwitch::On {
+        return Ok(RunEnd::Skipped("Table health is off for the table."));
+    }
 
     let secret = maybe_get_secret(warehouse.storage_secret_id, secret_state).await?;
     let storage = warehouse

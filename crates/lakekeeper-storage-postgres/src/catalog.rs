@@ -74,7 +74,7 @@ use lakekeeper::{
         storage::StorageProfile,
         table_health::{
             EarlierMeasurement, HealthCommitState, TableHealthWrite, TableHealthWriteOutcome,
-            TableNeedingMeasurement, WaitingMeasurement, WarehouseToEnumerate,
+            TableNeedingMeasurement, WarehouseToEnumerate,
         },
         task_configs::TaskQueueConfigFilter,
         tasks::{
@@ -500,13 +500,6 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> Result<()> {
         crate::table_health::set_health_enumerated(warehouse_id, version, transaction).await
-    }
-
-    async fn list_waiting_health_measurements_impl<'a>(
-        warehouse_id: WarehouseId,
-        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
-    ) -> Result<Vec<WaitingMeasurement>> {
-        crate::table_health::list_waiting_health_measurements(warehouse_id, transaction).await
     }
 
     async fn list_warehouses_to_enumerate_impl<'a>(

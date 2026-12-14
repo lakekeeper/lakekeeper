@@ -17,7 +17,7 @@ use lakekeeper::{
         table_health::{
             self, EarlierMeasurement, HealthCommitState, HealthSwitch, MeasureOutcome, NextRun,
             Severity, TableHealthWrite, TableHealthWriteOutcome, TableNeedingMeasurement,
-            WaitingMeasurement, WarehouseToEnumerate,
+            WarehouseToEnumerate,
         },
         tasks::table_health_queue,
     },
@@ -288,38 +288,6 @@ pub(crate) async fn set_health_enumerated(
     .await
     .map_err(|e| e.into_error_model("Error recording a table health enumeration".to_string()))?;
     Ok(())
-}
-
-pub(crate) async fn list_waiting_health_measurements(
-    warehouse_id: WarehouseId,
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<Vec<WaitingMeasurement>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT t.task_id AS "task_id!", p.value AS "health_property?"
-        FROM task t
-        LEFT JOIN table_properties p
-               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.entity_id AND p.key = $3
-        WHERE t.warehouse_id = $1
-          AND t.queue_name = $2
-          AND t.entity_type = 'table'
-          AND t.status = 'scheduled'
-        "#,
-        *warehouse_id,
-        table_health_queue::QUEUE_NAME.as_str(),
-        table_health::PROPERTY_HEALTH_ENABLED,
-    )
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(|e| e.into_error_model("Error listing waiting table health tasks".to_string()))?;
-
-    Ok(rows
-        .into_iter()
-        .map(|row| WaitingMeasurement {
-            task_id: row.task_id.into(),
-            health_property: row.health_property,
-        })
-        .collect())
 }
 
 pub(crate) async fn list_warehouses_to_enumerate(

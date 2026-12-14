@@ -1031,12 +1031,6 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<()>;
 
-    /// See [`CatalogTableHealthOps::list_waiting_health_measurements`].
-    async fn list_waiting_health_measurements_impl<'a>(
-        warehouse_id: WarehouseId,
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
-    ) -> Result<Vec<crate::service::table_health::WaitingMeasurement>>;
-
     /// See [`CatalogTableHealthOps::list_warehouses_to_enumerate`].
     async fn list_warehouses_to_enumerate_impl<'a>(
         version: i32,
