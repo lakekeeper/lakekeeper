@@ -654,8 +654,8 @@ pub(crate) async fn get_warehouse_health_totals(
                            'version', v.measurement_version,
                            'tables', v.tables) ORDER BY v.measurement_version), '[]'::jsonb)
                 FROM (SELECT measurement_version, count(*) AS tables
-                      FROM t
-                      WHERE measurement_version IS NOT NULL
+                      FROM health_iceberg_table
+                      WHERE warehouse_id = $1
                       GROUP BY measurement_version) v
                ) AS "versions!: Json<Vec<TableHealthMeasurementVersionCount>>",
                coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
