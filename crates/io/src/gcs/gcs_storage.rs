@@ -298,6 +298,29 @@ impl LakekeeperStorage for GcsStorage {
             .await
     }
 
+    /// Reads the generation `info` names. Once an overwrite replaced it, the read fails
+    /// with `ErrorKind::ConditionNotMatch`, as on S3 and ADLS. A bucket with object
+    /// versioning keeps the replaced generation, and the read returns its bytes.
+    async fn read_range_of(
+        &self,
+        path: &str,
+        info: &FileInfo,
+        range: std::ops::Range<u64>,
+    ) -> Result<Bytes, ReadError> {
+        let Some(version) = info.version() else {
+            return self.read_range(path, range).await;
+        };
+        let gcs_location = GcsLocation::try_from_str(path)?;
+        let generation = parse_generation(version, &gcs_location)?;
+        match self
+            .read_object_range(&gcs_location, Some(generation), range)
+            .await
+        {
+            Err(e) => Err(self.overwrite_error(&gcs_location, generation, e).await),
+            result => result,
+        }
+    }
+
     /// Lists every generation the bucket keeps: noncurrent ones exist only on a bucket
     /// with object versioning. [`LakekeeperStorage::list_soft_deleted`] lists soft-deleted
     /// generations. GCS has no delete markers.

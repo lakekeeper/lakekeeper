@@ -732,6 +732,10 @@ where
     /// no permission to read object versions. Without an `ETag` in `info`, both read as
     /// [`LakekeeperStorage::read_range`] does.
     ///
+    /// On GCS the read is pinned to the generation `info` names: it fails with
+    /// [`ErrorKind::ConditionNotMatch`] once an overwrite replaced that generation. A bucket
+    /// with object versioning keeps the replaced generation, and the read returns its bytes.
+    ///
     /// The default reads the version `info` names, or the current object, unpinned, if it
     /// names none. The in-memory backend uses the default, and its listings name no version.
     async fn read_range_of(

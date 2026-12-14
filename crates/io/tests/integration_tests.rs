@@ -463,7 +463,19 @@ test_versioned_storages!(
 fn test_read_range_of_a_described_file_adls() -> anyhow::Result<()> {
     execute_in_common_runtime(async {
         let (storage, config) = create_adls_storage().await?;
-        test_read_range_of_a_described_file_impl(&storage, &config).await
+        // ADLS reads up to 7 MiB in one request and refuses a stale `ETag` with `412`.
+        test_read_range_of_a_described_file_impl(&storage, &config, 7, Some(412)).await
+    })
+}
+
+#[cfg(feature = "storage-gcs")]
+#[test]
+fn test_read_range_of_a_described_file_gcs() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let (storage, config) = create_gcs_storage("LAKEKEEPER_TEST__GCS_BUCKET").await?;
+        // GCS reads up to 25 MiB in one request and answers a replaced generation with
+        // `404`; the `ConditionNotMatch` built from it carries no status.
+        test_read_range_of_a_described_file_impl(&storage, &config, 25, None).await
     })
 }
 
@@ -2141,16 +2153,19 @@ async fn test_read_range_large_impl(
 }
 
 /// A range read of a file described by a listing or by `metadata` returns its bytes while
-/// the file is unchanged, and fails with `412 Precondition Failed` once the file is
-/// replaced, also when the range is read in parallel chunks.
-#[cfg(feature = "storage-adls")]
+/// the file is unchanged, and fails with `ConditionNotMatch` and `stale_status` once the
+/// file is replaced, also when the range is read in parallel chunks. `request_mib` is the
+/// largest read, in MiB, the backend sends as one request.
+#[cfg(any(feature = "storage-adls", feature = "storage-gcs"))]
 async fn test_read_range_of_a_described_file_impl(
     storage: &StorageBackend,
     config: &TestConfig,
+    request_mib: usize,
+    stale_status: Option<u16>,
 ) -> anyhow::Result<()> {
     let dir = config.test_dir_path("pinned");
     let path = format!("{dir}object.bin");
-    let old_bytes = generate_test_data(8);
+    let old_bytes = generate_test_data(request_mib + 1);
     storage.write(&path, old_bytes.clone()).await?;
 
     let listed: Vec<_> = storage
@@ -2168,8 +2183,8 @@ async fn test_read_range_of_a_described_file_impl(
         ("listed", listed[0].clone()),
         ("metadata", storage.metadata(&path).await?),
     ];
-    // Larger than one request (7 MiB), so it is read in chunks.
-    let large = 1..7 * 1024 * 1024 + 2;
+    // Larger than one request, so it is read in chunks.
+    let large = 1..u64::try_from(request_mib * 1024 * 1024 + 2)?;
     for (source, info) in &described {
         assert_eq!(
             storage.read_range_of(&path, info, 1..4).await?,
@@ -2200,9 +2215,9 @@ async fn test_read_range_of_a_described_file_impl(
                 matches!(
                     &stale,
                     Err(ReadError::IOError(e))
-                        if e.kind() == ErrorKind::ConditionNotMatch && e.http_status() == Some(412)
+                        if e.kind() == ErrorKind::ConditionNotMatch && e.http_status() == stale_status
                 ),
-                "{source}: expected a 412 ConditionNotMatch for {range:?}, got {stale:?}"
+                "{source}: expected ConditionNotMatch with status {stale_status:?} for {range:?}, got {stale:?}"
             );
         }
     }
