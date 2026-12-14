@@ -1123,8 +1123,8 @@ async fn test_table_v3(pg_pool: PgPool) {
     );
 }
 
-/// Geometry and geography columns survive create, load and schema evolution with their CRS and
-/// edge interpolation algorithm.
+/// Geometry and geography columns survive create, load and schema evolution with their exact CRS
+/// text and edge interpolation algorithm.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_table_v3_geospatial_columns(pg_pool: PgPool) {
     let (ctx, ns, ns_params, _) = table_test_setup(pg_pool).await;
@@ -1173,6 +1173,7 @@ async fn test_table_v3_geospatial_columns(pg_pool: PgPool) {
         *loaded_schema.field_by_name("geog").unwrap().field_type,
         geography
     );
+    assert_exact_geo_columns(loaded_schema);
 
     // Evolve the schema with a second geometry column that uses the default CRS.
     let default_geometry = Type::Primitive(PrimitiveType::Geometry(GeometryType::default()));
@@ -1219,6 +1220,35 @@ async fn test_table_v3_geospatial_columns(pg_pool: PgPool) {
             .field_type,
         default_geometry
     );
+    assert_exact_geo_columns(reloaded_schema);
+    assert_eq!(
+        geometry_field(reloaded_schema, "geom_default").crs(),
+        "OGC:CRS84"
+    );
+}
+
+/// Asserts the exact CRS text and algorithm of the `geom` and `geog` columns of
+/// `test_table_v3_geospatial_columns`. `PartialEq` on the geo types compares the CRS ignoring
+/// upper and lower case.
+fn assert_exact_geo_columns(schema: &Schema) {
+    assert_eq!(geometry_field(schema, "geom").crs(), "srid:3857");
+    let geog = geography_field(schema, "geog");
+    assert_eq!(geog.crs(), "EPSG:4326");
+    assert_eq!(geog.algorithm(), EdgeInterpolationAlgorithm::Karney);
+}
+
+fn geometry_field<'a>(schema: &'a Schema, name: &str) -> &'a GeometryType {
+    match &*schema.field_by_name(name).unwrap().field_type {
+        Type::Primitive(PrimitiveType::Geometry(geometry)) => geometry,
+        other => panic!("column {name} is not a geometry: {other:?}"),
+    }
+}
+
+fn geography_field<'a>(schema: &'a Schema, name: &str) -> &'a GeographyType {
+    match &*schema.field_by_name(name).unwrap().field_type {
+        Type::Primitive(PrimitiveType::Geography(geography)) => geography,
+        other => panic!("column {name} is not a geography: {other:?}"),
+    }
 }
 
 #[lakekeeper_storage_postgres::db_test]
