@@ -75,7 +75,7 @@ pub(super) fn add_iceberg_error_responses(openapi: &mut OpenApi) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -151,10 +151,84 @@ mod tests {
         assert!(components["schemas"]["ErrorModel"].is_object());
     }
 
+    fn resolve_response<'a>(doc: &'a Value, response: &'a Value) -> &'a Value {
+        response["$ref"].as_str().map_or(response, |reference| {
+            doc.pointer(reference.strip_prefix('#').unwrap()).unwrap()
+        })
+    }
+
+    fn assert_error_ranges(doc: &Value) {
+        let paths = doc["paths"].as_object().unwrap();
+        assert!(!paths.is_empty());
+        for (uri, path) in paths {
+            for (method, op) in path.as_object().unwrap() {
+                if method == "head" || !op["responses"].is_object() {
+                    continue;
+                }
+                for status in ["4XX", "5XX"] {
+                    let response = resolve_response(doc, &op["responses"][status]);
+                    let content = &response["content"];
+                    assert_eq!(
+                        content["application/json"]["schema"]["$ref"],
+                        "#/components/schemas/IcebergErrorResponse",
+                        "{method} {uri} {status}"
+                    );
+                    assert_eq!(
+                        content["text/plain"]["schema"]["type"], "string",
+                        "{method} {uri} {status}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_apis_document_error_ranges_and_server_info_authentication() {
+        use crate::{
+            api::{
+                data::v1::generic_tables, management::v1::openapi::spec_integrity::management_spec,
+            },
+            service::authz::AllowAllAuthorizer,
+        };
+
+        let management = management_spec::<AllowAllAuthorizer>();
+        assert_error_ranges(&management);
+        let info = &management["paths"]["/management/v1/info"]["get"]["responses"];
+        assert_eq!(
+            info["401"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/IcebergErrorResponse"
+        );
+
+        let tables = serde_json::to_value(generic_tables::api_doc()).unwrap();
+        assert_error_ranges(&tables);
+    }
+
     #[test]
     fn rest_catalog_error_responses_match_the_iceberg_envelope() {
         let spec = include_str!("../../../../docs/docs/api/rest-catalog-open-api.yaml");
-        let doc: serde_json::Value = serde_norway::from_str(spec).unwrap();
+        let doc: Value = serde_norway::from_str(spec).unwrap();
+        let components = &doc["components"]["responses"];
+        for name in ["BadRequestErrorResponse", "ClientErrorResponse"] {
+            assert_eq!(
+                components[name]["content"]["text/plain"]["schema"]["type"], "string",
+                "{name}"
+            );
+        }
+        let oauth_error = json!({"$ref": "#/components/responses/OAuthErrorResponse"});
+        assert_eq!(
+            doc["paths"]["/v1/oauth/tokens"]["post"]["responses"],
+            json!({
+                "200": {"$ref": "#/components/responses/OAuthTokenResponse"},
+                "400": oauth_error,
+                "401": oauth_error,
+                "5XX": oauth_error,
+            })
+        );
+        assert_eq!(
+            components["OAuthErrorResponse"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/OAuthError"
+        );
+
         for (uri, path) in doc["paths"].as_object().unwrap() {
             if uri == "/v1/oauth/tokens" {
                 // OAuth uses its own error schema; Lakekeeper does not serve this route.
@@ -170,9 +244,7 @@ mod tests {
                     if !status.starts_with(['4', '5']) {
                         continue;
                     }
-                    let response = response["$ref"].as_str().map_or(response, |reference| {
-                        doc.pointer(reference.strip_prefix('#').unwrap()).unwrap()
-                    });
+                    let response = resolve_response(&doc, response);
                     if method == "head" {
                         assert!(response.get("content").is_none(), "HEAD {uri} {status}");
                     } else if let Some(json) = response["content"].get("application/json") {
