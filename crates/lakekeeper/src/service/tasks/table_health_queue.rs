@@ -615,7 +615,10 @@ async fn finish_in_transaction<C: CatalogStore>(
     };
     let mut message = match &scan.outcome {
         MeasureOutcome::Measured(_) => "Measured.".to_string(),
-        MeasureOutcome::NotMeasurable(reason) => format!("Not measurable: {reason:?}"),
+        MeasureOutcome::NotMeasurable(reason) => format!(
+            "Not measurable: {}",
+            serde_json::to_string(reason).expect("the reason serializes")
+        ),
     };
     let write = TableHealthWrite {
         warehouse_id,
