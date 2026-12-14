@@ -10,6 +10,7 @@ use lakekeeper::{
 use openfga_client::{
     client::{CheckError, check_error::Code},
     error::Error as OpenFGAClientError,
+    middle,
 };
 
 use crate::FgaType;
@@ -179,6 +180,9 @@ pub enum OpenFGAError {
     ActiveAuthModelNotFound(String),
     #[error(transparent)]
     AuthModel(#[from] AuthModelError),
+    /// The authorizer for `LAKEKEEPER__OPENFGA__TOKEN_FILE` could not be built.
+    #[error(transparent)]
+    TokenFile(middle::Error),
     #[error("OpenFGA Store not found: {0}. Make sure to run migration first!")]
     StoreNotFound(String),
     #[error(
@@ -268,6 +272,7 @@ impl AuthorizationFailureSource for OpenFGAError {
             }
             e @ (OpenFGAError::ActiveAuthModelNotFound(_)
             | OpenFGAError::AuthModel(_)
+            | OpenFGAError::TokenFile(_)
             | OpenFGAError::StoreNotFound(_)
             | OpenFGAError::GrantBatchLimitTooSmall { .. }
             | OpenFGAError::InvalidQuery(_)) => {
@@ -287,6 +292,7 @@ impl AuthorizationFailureSource for OpenFGAError {
             | OpenFGAError::MissingItemInBatchCheck(_)
             | OpenFGAError::ActiveAuthModelNotFound(_)
             | OpenFGAError::AuthModel(_)
+            | OpenFGAError::TokenFile(_)
             | OpenFGAError::StoreNotFound(_)
             | OpenFGAError::GrantBatchLimitTooSmall { .. } => {
                 AuthorizationFailureReason::InternalAuthorizationError

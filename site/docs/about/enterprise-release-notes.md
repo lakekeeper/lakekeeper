@@ -4,6 +4,18 @@ description: "Release notes for Lakekeeper+, the commercial distribution, coveri
 
 # Lakekeeper+ Release Notes
 
+## v0.15.3 (2026-12-11)
+
+_Based on Lakekeeper OSS v0.15.2._
+
+### Features
+
+- **Console v0.32.0:** S3 warehouses have an "Allow object tagging" switch, and the warehouse page shows the setting. See [Object Tags](https://docs.lakekeeper.io/docs/0.15.x/storage-s3/#object-tags). LoQE is now called SQL; old `/loqe` links still work.
+
+### Bug Fixes
+
+- **The maintenance schedule panel shows no warning for a table that turns on maintenance itself**, also when its warehouse leaves it off.
+
 ## v0.15.2 (2026-12-10)
 
 _Based on Lakekeeper OSS v0.15.2._
