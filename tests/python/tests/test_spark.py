@@ -2002,7 +2002,9 @@ def test_geo_create_insert_and_read(spark, namespace, warehouse: conftest.Wareho
         )
     )
     response = requests.get(
-        load_uri, headers={"Authorization": f"Bearer {warehouse.access_token}"}
+        load_uri,
+        headers={"Authorization": f"Bearer {warehouse.access_token}"},
+        timeout=30,
     )
     response.raise_for_status()
     metadata = response.json()["metadata"]
