@@ -586,7 +586,8 @@ async fn write_user_assignments(
                 email             = CASE WHEN $3 IS NULL THEN users.email ELSE NULLIF($3, '') END,
                 last_updated_with = EXCLUDED.last_updated_with,
                 user_type         = COALESCE($5, users.user_type),
-                deleted_at        = null
+                deleted_at        = null,
+                created_at        = CASE WHEN users.deleted_at IS NOT NULL THEN now() ELSE users.created_at END
             WHERE users.name IS DISTINCT FROM COALESCE($2, users.name)
                OR users.email IS DISTINCT FROM
                   CASE WHEN $3 IS NULL THEN users.email ELSE NULLIF($3, '') END
@@ -2483,7 +2484,7 @@ mod tests {
             CatalogRoleAssignmentOps, CatalogRoleForAssignment, CatalogRoleMember, CatalogRoleOps,
             CatalogStore, CatalogUserRoleAssignmentUser, RoleId, RoleIdent, RoleProviderId,
             RoleSourceId, SyncRoleMembersError, SyncUserRoleAssignmentsError, Transaction,
-            UniqueMembers, UniqueRoles, UserUpsertMode, WriteTransaction,
+            UniqueMembers, UniqueRoles, UserUpsertMode, UserWrite, WriteTransaction,
             authn::{ArcUserId, UserId},
             authz::UserOrRoleId,
         },
@@ -7973,6 +7974,15 @@ mod tests {
         let user = make_user(&user_id, "Test User 3");
         provision_user(&state, &user_id, "Test User 3").await;
         soft_delete_user(&state, &user_id).await;
+        let old_created_at = chrono::DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        sqlx::query("UPDATE users SET created_at = $2 WHERE id = $1")
+            .bind(user_id.to_string())
+            .bind(old_created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         let mut t = PostgresTransaction::begin_write(state.clone())
             .await
@@ -7989,6 +7999,17 @@ mod tests {
         .unwrap();
         t.commit().await.unwrap();
 
+        assert!(matches!(result.user_write, Some(UserWrite::Created(_))));
+        let restored_created_at: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT created_at FROM users WHERE id = $1")
+                .bind(user_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            restored_created_at > old_created_at,
+            "restoring the user resets created_at: {restored_created_at}"
+        );
         assert_eq!(result.added, vec![result.requested_roles[0].role_id]);
         assert_eq!(
             user_row(&pool, &user_id).await,

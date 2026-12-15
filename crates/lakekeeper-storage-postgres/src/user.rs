@@ -104,14 +104,15 @@ impl UserRow {
 
 /// What a write did to one user row: `None` when it changed none of the columns
 /// [`UserIdentity`] compares. `before` is the row as locked before the write, with
-/// whether it was deleted.
+/// whether it was deleted. Reviving a deleted row creates the user.
 pub(super) fn user_write(
     created: bool,
     after: (UserRow, bool),
     before: Option<(UserRow, bool)>,
 ) -> std::result::Result<Option<UserWrite>, DatabaseIntegrityError> {
     let (after, after_deleted) = after;
-    if created {
+    let revived = before.as_ref().is_some_and(|(_, deleted)| *deleted) && !after_deleted;
+    if created || revived {
         return Ok(Some(UserWrite::Created(Arc::new(after.into_user()?))));
     }
     if let Some((previous, was_deleted)) = &before
@@ -381,8 +382,8 @@ pub(crate) async fn delete_user(
     }))
 }
 
-/// Upserts a user and reports what the write did: created, updated with the row as it
-/// was before, or unchanged.
+/// Upserts a user and reports what the write did: created (including when a deleted
+/// row is revived), updated with the row as it was before, or unchanged.
 ///
 /// Locks the row first, like `delete_user` and the role-provider syncs, so the row read
 /// before the write is the row the write replaces. A row another transaction inserts
@@ -437,13 +438,14 @@ pub(crate) async fn create_or_update_user(
     });
 
     // One statement covers both modes. The `DO UPDATE` fires unconditionally for
-    // `Overwrite` (`NOT $6`), but for `BackfillUnnamedStub` only when the row is
-    // still an un-named role-provider stub — so a real name is never clobbered,
-    // atomically against a concurrent sync. In backfill a NULL incoming email keeps
-    // the stub's existing (provider-synced) email rather than clearing it; Overwrite
-    // stays an unconditional replace. The `UNION ALL` fallback returns the unchanged
-    // row when the guard skips the update, so a no-op still yields a row (and
-    // `fetch_one` holds).
+    // `Overwrite` (`NOT $6`), while for `BackfillUnnamedStub` it fires when the row is
+    // a deleted row or still an un-named role-provider stub — so a real name is never
+    // clobbered, atomically against a concurrent sync. In backfill a NULL incoming
+    // email keeps the stub's existing (provider-synced) email; Overwrite stays an
+    // unconditional replace. Reviving a deleted row resets `created_at` to the new
+    // user's creation time. The `UNION ALL` fallback returns the unchanged row when
+    // the guard skips the update, so a no-op still yields a row (and `fetch_one`
+    // holds).
     //
     // query_as doesn't respect FromRow: https://github.com/launchbadge/sqlx/issues/2584
     let user = sqlx::query!(
@@ -454,8 +456,10 @@ pub(crate) async fn create_or_update_user(
             ON CONFLICT (id) DO UPDATE
                 SET name = $2,
                     email = CASE WHEN $6 THEN COALESCE($3, users.email) ELSE $3 END,
-                    last_updated_with = $4, user_type = $5, deleted_at = null
+                    last_updated_with = $4, user_type = $5, deleted_at = null,
+                    created_at = CASE WHEN users.deleted_at IS NOT NULL THEN now() ELSE users.created_at END
                 WHERE NOT $6
+                   OR users.deleted_at IS NOT NULL
                    OR (users.name IS NULL
                        AND users.last_updated_with = 'role-provider'::user_last_updated_with)
             RETURNING (xmax = 0) AS created, id, name, email, created_at, updated_at, last_updated_with, user_type, deleted_at
@@ -507,7 +511,8 @@ pub(crate) async fn create_or_update_user(
         updated_at: user.updated_at,
     };
 
-    if created {
+    let revived = before.as_ref().is_some_and(|(_, was_deleted)| *was_deleted) && !deleted;
+    if created || revived {
         return Ok(CreateOrUpdateUserResponse::Created(User::try_from(user)?));
     }
     Ok(match before {
@@ -729,7 +734,8 @@ mod test {
     }
 
     /// The delete reports the row as it was, before it scrubbed the name and email.
-    /// Creating the user again reads as an update of the deleted row.
+    /// Creating the user again with the same id revives the deleted row as a creation
+    /// with a fresh `created_at`.
     #[lakekeeper_storage_postgres::db_test]
     async fn delete_user_reports_the_row_before_the_delete(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
@@ -751,6 +757,16 @@ mod test {
         assert_eq!(deleted.user.name, "Bob");
         assert_eq!(deleted.user.email.as_deref(), Some("bob@example.com"));
 
+        let old_created_at = chrono::DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        sqlx::query("UPDATE users SET created_at = $2 WHERE id = $1")
+            .bind(user_id.to_string())
+            .bind(old_created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+
         let again = create_or_update_user_committed(
             &user_id,
             "Bob",
@@ -761,10 +777,68 @@ mod test {
             &state,
         )
         .await;
-        let CreateOrUpdateUserResponse::Updated { previous, .. } = again else {
-            panic!("expected an update of the deleted row, got {again:?}");
+        let CreateOrUpdateUserResponse::Created(recreated) = again else {
+            panic!("expected the deleted row to be revived as a creation, got {again:?}");
         };
-        assert_eq!(previous.map(|p| p.name).as_deref(), Some("Deleted User"));
+        assert_eq!(recreated.name, "Bob");
+        assert_eq!(recreated.email.as_deref(), Some("bob@example.com"));
+        assert!(
+            recreated.created_at > old_created_at,
+            "recreating the user resets created_at: {}",
+            recreated.created_at
+        );
+    }
+
+    /// The first-login backfill revives a deleted row as a creation, with the
+    /// incoming profile and a fresh `created_at`.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn backfill_revives_a_deleted_user(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let user_id = UserId::new_unchecked("oidc", "deleted-stub");
+        create_or_update_user_committed(
+            &user_id,
+            "Old Name",
+            Some("old@example.com"),
+            UserLastUpdatedWith::CreateEndpoint,
+            UserType::Human,
+            UserUpsertMode::Overwrite,
+            &state,
+        )
+        .await;
+        delete_user_committed(&state, user_id.clone())
+            .await
+            .unwrap();
+
+        let old_created_at = chrono::DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        sqlx::query("UPDATE users SET created_at = $2 WHERE id = $1")
+            .bind(user_id.to_string())
+            .bind(old_created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let backfill = create_or_update_user_committed(
+            &user_id,
+            "New Name",
+            Some("new@example.com"),
+            UserLastUpdatedWith::ConfigCallCreation,
+            UserType::Human,
+            UserUpsertMode::BackfillUnnamedStub,
+            &state,
+        )
+        .await;
+        let CreateOrUpdateUserResponse::Created(recreated) = backfill else {
+            panic!("expected the deleted row to be revived as a creation, got {backfill:?}");
+        };
+        assert_eq!(recreated.name, "New Name");
+        assert_eq!(recreated.email.as_deref(), Some("new@example.com"));
+        assert!(
+            recreated.created_at > old_created_at,
+            "recreating the user resets created_at: {}",
+            recreated.created_at
+        );
     }
 
     /// The first-login backfill leaves a named row alone, and says so.

@@ -12,7 +12,7 @@ use crate::{
 /// whether the user is deleted; `last_updated_with` moving on its own is no change.
 #[derive(Debug, Clone)]
 pub enum CreateOrUpdateUserResponse {
-    /// No row existed; this is the new one.
+    /// No live row existed; this is the new one, with a fresh `created_at`.
     Created(User),
     /// The row changed. `previous` is the row as it was before the write, `None` only
     /// when another transaction created the user while this write ran.
@@ -55,7 +55,7 @@ impl CreateOrUpdateUserResponse {
 /// A user row a write created or changed, as the user lifecycle events carry it.
 #[derive(Debug, Clone)]
 pub enum UserWrite {
-    /// The row did not exist before the write.
+    /// No live row existed before the write; a deleted row with this id counts.
     Created(Arc<User>),
     /// The row changed. `previous` is the row as it was before the write, `None` only
     /// when another transaction created the user while this write ran.

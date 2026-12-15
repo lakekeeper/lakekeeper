@@ -21,7 +21,7 @@ pub struct UserCreatedEvent {
     pub request_metadata: Option<ArcRequestMetadata>,
 }
 
-/// Event emitted when a user is updated, including when a deleted user is created again.
+/// Event emitted when a user is updated.
 #[derive(Clone, Debug)]
 pub struct UserUpdatedEvent {
     pub user: Arc<User>,
