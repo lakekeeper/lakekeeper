@@ -218,8 +218,12 @@ async fn enumeration_worker<C: CatalogStore>(
 /// Enumerate the task's warehouse and record the outcome.
 async fn run<C: CatalogStore>(catalog_state: C::State, task: &EnumerationTask) {
     let TaskEntity::Warehouse { warehouse_id } = task.task_metadata.entity else {
-        task.record_success::<C>(catalog_state, Some("The task's entity is not a warehouse."))
-            .await;
+        // Fail so the task is retried by a worker that knows its scope.
+        task.record_failure::<C>(
+            catalog_state,
+            "Unexpected task scope for `table_health_enumeration` task. Task must have a warehouse scope.",
+        )
+        .await;
         return;
     };
     if let Err(err) = enumerate::<C>(catalog_state.clone(), task, warehouse_id).await {
