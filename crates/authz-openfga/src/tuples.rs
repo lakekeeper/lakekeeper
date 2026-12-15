@@ -15,8 +15,8 @@
 use lakekeeper::{
     ProjectId, WarehouseId,
     service::{
-        Actor, GenericTableId, NamespaceId, RoleId, TableId, TabularId, TagDefinitionId, ViewId,
-        authz::NamespaceParent,
+        Actor, ConnectionId, GenericTableId, NamespaceId, RoleId, TableId, TabularId,
+        TagDefinitionId, ViewId, authz::NamespaceParent,
     },
 };
 use openfga_client::client::TupleKey;
@@ -24,8 +24,8 @@ use openfga_client::client::TupleKey;
 use crate::{
     entities::OpenFgaEntity,
     relations::{
-        GenericTableRelation, NamespaceRelation, ProjectRelation, RoleRelation, ServerRelation,
-        TableRelation, TagRelation, ViewRelation, WarehouseRelation,
+        ConnectionRelation, GenericTableRelation, NamespaceRelation, ProjectRelation, RoleRelation,
+        ServerRelation, TableRelation, TagRelation, ViewRelation, WarehouseRelation,
     },
 };
 
@@ -289,6 +289,26 @@ pub(crate) fn ownership_tuples_for_tag(
         TagRelation::Ownership.to_string(),
         tag_definition_id.to_openfga(),
     )]
+}
+
+/// Tuples a new connection gets: `project -[project]-> connection` and the creator's ownership.
+pub(crate) fn tuples_for_new_connection(
+    actor: &Actor,
+    project: &ProjectId,
+    connection_id: ConnectionId,
+) -> Vec<TupleKey> {
+    vec![
+        tuple(
+            project.to_openfga(),
+            ConnectionRelation::Project.to_string(),
+            connection_id.to_openfga(),
+        ),
+        tuple(
+            actor.to_openfga(),
+            ConnectionRelation::Ownership.to_string(),
+            connection_id.to_openfga(),
+        ),
+    ]
 }
 
 #[cfg(test)]

@@ -8,25 +8,43 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
+use http::StatusCode;
 use iceberg_ext::catalog::rest::ErrorModel;
 use lakekeeper_connections_postgres as reader;
 use serde::{Deserialize, Serialize};
 
 use super::{Connection, ConnectionIdNotFound, ConnectionLogin, ConnectionProfile};
-use crate::service::{
-    CatalogBackendError, CatalogStore, ConnectionColumnId, ConnectionDatabaseSchemaId,
-    ConnectionId, ConnectionRelationId, SecretStore, Transaction, define_transparent_error,
-    impl_from_with_detail,
+use crate::{
+    audit::audit_part,
+    service::{
+        CatalogBackendError, CatalogStore, ConnectionColumnId, ConnectionDatabaseSchemaId,
+        ConnectionId, ConnectionRelationId, SecretStore, Transaction, define_transparent_error,
+        impl_from_with_detail,
+    },
 };
 
 const DEFAULT_MISSING_OBJECT_GRACE_SECONDS: NonZeroU64 = NonZeroU64::new(7 * 24 * 60 * 60).unwrap();
 
+/// A Postgres connection's endpoint and settings, stored as one JSON document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 pub struct PostgresConnectionProfile {
+    #[serde(flatten)]
+    pub endpoint: PostgresEndpoint,
+    #[serde(flatten)]
+    pub settings: PostgresConnectionSettings,
+}
+
+/// Address of a Postgres connection's database.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct PostgresEndpoint {
+    /// DNS name or IP address of the database server.
+    #[cfg_attr(feature = "open-api", schema(value_type = String))]
     pub host: PostgresHost,
     pub port: u16,
-    #[serde(deserialize_with = "non_empty")]
+    #[serde(deserialize_with = "database_name")]
     pub database: String,
     #[serde(default)]
     pub tls_mode: PostgresTlsMode,
@@ -35,24 +53,46 @@ pub struct PostgresConnectionProfile {
     /// Lakekeeper, not the system's certificate store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
+}
+
+/// How Lakekeeper syncs a Postgres connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct PostgresConnectionSettings {
     /// How long a schema or relation keeps its id after a sync first finds it missing. If a sync
     /// within this time finds it again under the same name, it keeps its id. A relation must also
     /// be back in the same schema. The first sync after this time removes the id, and if the object
     /// is back by then, it gets a new one.
     #[serde(default = "default_missing_object_grace_seconds")]
+    #[cfg_attr(feature = "open-api", schema(value_type = u64, minimum = 1))]
     pub missing_object_grace_seconds: NonZeroU64,
+}
+
+impl Default for PostgresConnectionSettings {
+    fn default() -> Self {
+        Self {
+            missing_object_grace_seconds: DEFAULT_MISSING_OBJECT_GRACE_SECONDS,
+        }
+    }
 }
 
 fn default_missing_object_grace_seconds() -> NonZeroU64 {
     DEFAULT_MISSING_OBJECT_GRACE_SECONDS
 }
 
-/// Postgres connects to the database named after the login if the name is empty.
-fn non_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+/// Postgres connects to the database named after the login if the name is empty. A NUL character
+/// would end the name early in the startup message, and the rest would set other parameters.
+fn database_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let name = String::deserialize(deserializer)?;
     if name.is_empty() {
         return Err(serde::de::Error::custom(
             "The database name must not be empty",
+        ));
+    }
+    if name.contains('\0') {
+        return Err(serde::de::Error::custom(
+            "The database name must not contain a NUL character",
         ));
     }
     Ok(name)
@@ -60,7 +100,7 @@ fn non_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String
 
 /// A DNS name or an IP address, stored in lower case. A path is refused: sqlx would treat it as a
 /// Unix socket directory on Lakekeeper's own machine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PostgresHost(String);
 
@@ -99,7 +139,9 @@ impl From<PostgresHost> for String {
 }
 
 /// How the connection to the database is secured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[audit_part(field = "tls_mode")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum PostgresTlsMode {
     /// Sends the login and the data unencrypted. A root certificate is ignored.
@@ -143,27 +185,27 @@ impl From<reader::RelationKind> for PostgresRelationKind {
 }
 
 /// The identity of a Postgres database: the system identifier of its cluster and the database's
-/// oid. [`lakekeeper_connections_postgres::Database::system_identifier`] says when it changes.
+/// oid. [`lakekeeper_connections_postgres::DatabaseIdentity`] says when it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostgresDatabaseIdentity {
     pub system_identifier: i64,
     pub database_oid: u32,
 }
 
-/// The database a connection read last.
+/// A database that a connection reached, and its WAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostgresDatabase {
     pub identity: PostgresDatabaseIdentity,
-    /// The WAL position and timeline at the last read of this identity that gave them. `None` if
-    /// no read of this identity gave them.
+    /// The WAL position and timeline from the latest sync that gave them since this identity was
+    /// stored. `None` if no such sync gave them.
     pub wal: Option<reader::Wal>,
 }
 
-impl PostgresDatabaseIdentity {
-    fn of(live: &reader::Database) -> Self {
+impl From<reader::DatabaseIdentity> for PostgresDatabaseIdentity {
+    fn from(identity: reader::DatabaseIdentity) -> Self {
         Self {
-            system_identifier: live.system_identifier,
-            database_oid: live.database_oid,
+            system_identifier: identity.system_identifier,
+            database_oid: identity.database_oid,
         }
     }
 }
@@ -202,7 +244,9 @@ pub struct PostgresColumn {
 /// Everything the catalog stores for one Postgres connection, missing objects included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostgresObjects {
-    /// `None` before the first sync.
+    /// The database that the stored objects came from: the one the last sync read, or before the
+    /// first sync, the one the login reached at creation. `None` if the endpoint changed to another
+    /// database after that, so the stored oids say nothing about the database the next sync reads.
     pub database: Option<PostgresDatabase>,
     pub schemas: Vec<PostgresSchema>,
     pub relations: Vec<PostgresRelation>,
@@ -247,7 +291,7 @@ fn plan_postgres_discovery(
     now: DateTime<Utc>,
     grace: Duration,
 ) -> PostgresDiscoveryChanges {
-    let identity = PostgresDatabaseIdentity::of(live);
+    let identity = PostgresDatabaseIdentity::from(live.identity);
     // After `pg_upgrade` or a restore from a dump into a new database, the database has a new
     // identity, and a stored oid may belong to another object: `pg_upgrade` keeps relation oids but
     // not schema oids, and a restore gives objects new oids. So this sync matches by name only. It
@@ -594,10 +638,84 @@ pub enum SyncPostgresConnectionError {
     Login(ConnectionId, #[source] Box<ErrorModel>),
     #[error("Could not read the database of connection '{0}'")]
     Read(ConnectionId, #[source] reader::ReadDatabaseError),
-    #[error(
-        "Another sync of connection '{0}' stored a change while this sync was running, so this sync stored nothing"
-    )]
+    #[error("Connection '{0}' changed while this sync was running, so this sync stored nothing")]
     ConnectionChanged(ConnectionId),
+}
+
+impl PostgresEndpoint {
+    fn connect_options(&self, login: ConnectionLogin) -> reader::ConnectOptions {
+        let ConnectionLogin::Password { username, password } = login;
+        reader::ConnectOptions {
+            host: self.host.as_str().to_owned(),
+            port: self.port,
+            database: self.database.clone(),
+            username,
+            password,
+            ssl_mode: match (self.tls_mode, &self.root_certificate) {
+                (PostgresTlsMode::Disable, _) => reader::PgSslMode::Disable,
+                (PostgresTlsMode::Require, None) => reader::PgSslMode::Require,
+                // libpq treats `require` with a root certificate as `verify-ca`; sqlx's `Require`
+                // would check nothing.
+                (PostgresTlsMode::Require, Some(_)) => reader::PgSslMode::VerifyCa,
+                (PostgresTlsMode::VerifyFull, _) => reader::PgSslMode::VerifyFull,
+            },
+            root_certificate: self.root_certificate.clone(),
+        }
+    }
+}
+
+/// Lakekeeper could not connect to the database with the endpoint and login of a request, or the
+/// database did not answer in time. The message says what to check.
+#[derive(thiserror::Error, Debug)]
+pub enum PostgresLoginCheckFailed {
+    #[error(transparent)]
+    Reader(reader::ReadDatabaseError),
+    #[error(
+        "The database did not answer within the login check's time limit, two thirds of LAKEKEEPER__MAX_REQUEST_TIME counted from the request's arrival. Check that Lakekeeper can reach the database: DNS resolution, firewalls and egress rules. Behind a connection pooler such as PgBouncer, also check that the pool has a free connection."
+    )]
+    TimedOut,
+}
+
+impl From<PostgresLoginCheckFailed> for ErrorModel {
+    fn from(err: PostgresLoginCheckFailed) -> Self {
+        let code = match &err {
+            PostgresLoginCheckFailed::Reader(reader::ReadDatabaseError::LeakingEnvironment {
+                ..
+            }) => StatusCode::INTERNAL_SERVER_ERROR,
+            PostgresLoginCheckFailed::Reader(
+                reader::ReadDatabaseError::LoginRefused(_)
+                | reader::ReadDatabaseError::Unreachable(_)
+                | reader::ReadDatabaseError::DatabaseNotFound(_)
+                | reader::ReadDatabaseError::Tls(_)
+                | reader::ReadDatabaseError::Connect(_)
+                | reader::ReadDatabaseError::ConnectTimeout
+                | reader::ReadDatabaseError::ReadTimeout
+                | reader::ReadDatabaseError::TooManyObjects { .. }
+                | reader::ReadDatabaseError::Read(_),
+            )
+            | PostgresLoginCheckFailed::TimedOut => StatusCode::BAD_REQUEST,
+        };
+        ErrorModel::builder()
+            .r#type("PostgresLoginCheckFailed")
+            .code(code.as_u16())
+            .message(err.to_string())
+            .source(Some(Box::new(err)))
+            .build()
+    }
+}
+
+/// Connects to the database at `endpoint` with `login` and returns the database's identity.
+///
+/// # Errors
+/// Fails if the database cannot be reached or refuses the login.
+pub async fn identify_postgres_database(
+    endpoint: &PostgresEndpoint,
+    login: ConnectionLogin,
+) -> Result<PostgresDatabaseIdentity, PostgresLoginCheckFailed> {
+    reader::identify_database(&endpoint.connect_options(login))
+        .await
+        .map(Into::into)
+        .map_err(PostgresLoginCheckFailed::Reader)
 }
 
 /// Reads the database of a Postgres connection and stores what changed.
@@ -607,8 +725,7 @@ pub enum SyncPostgresConnectionError {
 ///
 /// # Errors
 /// Fails, and stores nothing, if the connection is gone, its login or database cannot be read, or
-/// another sync raised the connection's version after this sync began. In the last case a retry can
-/// succeed.
+/// the connection changed after this sync began. In the last case a retry can succeed.
 #[tracing::instrument(skip_all, fields(connection_id = %connection_id))]
 pub async fn sync_postgres_connection<C: CatalogStore, S: SecretStore>(
     connection_id: ConnectionId,
@@ -622,49 +739,26 @@ pub async fn sync_postgres_connection<C: CatalogStore, S: SecretStore>(
             StorePostgresDiscoveryError::from(ConnectionIdNotFound::new(connection_id))
         })?;
     let ConnectionProfile::Postgres(profile) = &connection.profile;
-    let ConnectionLogin::Password { username, password } = secret_store
+    let login = secret_store
         .get_secret_by_id_impl::<ConnectionLogin>(connection.secret_id)
         .await
         .map_err(|e| SyncPostgresConnectionError::Login(connection_id, Box::new(e.error)))?
         .ok_or(SyncPostgresConnectionError::LoginNotFound(connection_id))?
         .secret;
 
-    let database = reader::read_database(&connect_options(profile, username, password))
+    let database = reader::read_database(&profile.endpoint.connect_options(login))
         .await
         .map_err(|e| SyncPostgresConnectionError::Read(connection_id, e))?;
 
     store_postgres_discovery::<C>(&connection, &database, Utc::now(), catalog_state).await
 }
 
-fn connect_options(
-    profile: &PostgresConnectionProfile,
-    username: String,
-    password: String,
-) -> reader::ConnectOptions {
-    reader::ConnectOptions {
-        host: profile.host.as_str().to_owned(),
-        port: profile.port,
-        database: profile.database.clone(),
-        username,
-        password,
-        ssl_mode: match (profile.tls_mode, &profile.root_certificate) {
-            (PostgresTlsMode::Disable, _) => reader::PgSslMode::Disable,
-            (PostgresTlsMode::Require, None) => reader::PgSslMode::Require,
-            // libpq treats `require` with a root certificate as `verify-ca`; sqlx's `Require` would
-            // check nothing.
-            (PostgresTlsMode::Require, Some(_)) => reader::PgSslMode::VerifyCa,
-            (PostgresTlsMode::VerifyFull, _) => reader::PgSslMode::VerifyFull,
-        },
-        root_certificate: profile.root_certificate.clone(),
-    }
-}
-
 /// Stores the changes from one read of the database in one transaction.
 ///
 /// # Errors
-/// Fails if the connection is gone, or if another sync raised its version after
-/// `connection_before_read` was read. That sync may have read the database later, and storing this
-/// read would undo its changes.
+/// Fails if the connection is gone, or if it changed after `connection_before_read` was read, for
+/// example through a rename, a new login or another sync. Another sync may have stored a later
+/// read, and this read may have used a login or endpoint that was replaced. A retry can succeed.
 pub async fn store_postgres_discovery<C: CatalogStore>(
     connection_before_read: &Connection,
     database: &reader::Database,
@@ -687,7 +781,7 @@ pub async fn store_postgres_discovery<C: CatalogStore>(
         &stored,
         database,
         now,
-        Duration::from_secs(profile.missing_object_grace_seconds.get()),
+        Duration::from_secs(profile.settings.missing_object_grace_seconds.get()),
     );
     if !changes.is_empty() {
         C::apply_connection_postgres_discovery_impl(
@@ -729,8 +823,10 @@ mod tests {
         columns: Vec<reader::Column>,
     ) -> reader::Database {
         reader::Database {
-            system_identifier: identity.system_identifier,
-            database_oid: identity.database_oid,
+            identity: reader::DatabaseIdentity {
+                system_identifier: identity.system_identifier,
+                database_oid: identity.database_oid,
+            },
             wal: None,
             schemas,
             relations,
@@ -819,12 +915,16 @@ mod tests {
 
     fn profile() -> PostgresConnectionProfile {
         PostgresConnectionProfile {
-            host: PostgresHost::try_from("db.example.com".to_string()).unwrap(),
-            port: 5432,
-            database: "sales".to_string(),
-            tls_mode: PostgresTlsMode::VerifyFull,
-            root_certificate: None,
-            missing_object_grace_seconds: NonZeroU64::new(2 * 24 * 60 * 60).unwrap(),
+            endpoint: PostgresEndpoint {
+                host: PostgresHost::try_from("db.example.com".to_string()).unwrap(),
+                port: 5432,
+                database: "sales".to_string(),
+                tls_mode: PostgresTlsMode::VerifyFull,
+                root_certificate: None,
+            },
+            settings: PostgresConnectionSettings {
+                missing_object_grace_seconds: NonZeroU64::new(2 * 24 * 60 * 60).unwrap(),
+            },
         }
     }
 
@@ -1337,12 +1437,17 @@ mod tests {
     #[test]
     fn the_tls_mode_and_root_certificate_choose_the_ssl_mode() {
         let ssl_mode = |tls_mode, root_certificate: Option<&str>| {
-            let profile = PostgresConnectionProfile {
+            let endpoint = PostgresEndpoint {
                 tls_mode,
                 root_certificate: root_certificate.map(str::to_string),
-                ..profile()
+                ..profile().endpoint
             };
-            connect_options(&profile, "user".to_string(), "password".to_string()).ssl_mode
+            endpoint
+                .connect_options(ConnectionLogin::Password {
+                    username: "user".to_string(),
+                    password: "password".to_string(),
+                })
+                .ssl_mode
         };
         assert!(matches!(
             ssl_mode(PostgresTlsMode::Require, Some("pem")),
@@ -1375,12 +1480,16 @@ mod tests {
         assert_eq!(
             minimal,
             PostgresConnectionProfile {
-                host: PostgresHost::try_from("db.example.com".to_string()).unwrap(),
-                port: 5432,
-                database: "sales".to_string(),
-                tls_mode: PostgresTlsMode::VerifyFull,
-                root_certificate: None,
-                missing_object_grace_seconds: NonZeroU64::new(7 * 24 * 60 * 60).unwrap(),
+                endpoint: PostgresEndpoint {
+                    host: PostgresHost::try_from("db.example.com".to_string()).unwrap(),
+                    port: 5432,
+                    database: "sales".to_string(),
+                    tls_mode: PostgresTlsMode::VerifyFull,
+                    root_certificate: None,
+                },
+                settings: PostgresConnectionSettings {
+                    missing_object_grace_seconds: NonZeroU64::new(7 * 24 * 60 * 60).unwrap(),
+                },
             }
         );
     }
@@ -1391,7 +1500,7 @@ mod tests {
             serde_json::from_value::<PostgresConnectionProfile>(serde_json::json!({
                 "host": host, "port": 5432, "database": database
             }))
-            .map(|p| p.host.as_str().to_owned())
+            .map(|p| p.endpoint.host.as_str().to_owned())
             .ok()
         };
         assert_eq!(
@@ -1408,5 +1517,6 @@ mod tests {
         assert_eq!(profile("", "d"), None);
         assert_eq!(profile("db example", "d"), None);
         assert_eq!(profile("db.example.com", ""), None);
+        assert_eq!(profile("db.example.com", "sales\0options\0-c x=y"), None);
     }
 }

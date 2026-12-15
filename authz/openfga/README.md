@@ -4,6 +4,28 @@
 
 `ADDS_TUPLES` indicates whether new tuples are added to the store during the migration.
 
+## `v4.17`
+
+```text
+MODIFIES_TUPLES: FALSE
+ADDS_TUPLES:     FALSE
+```
+
+Adds connections to external databases. No tuple is written, rewritten or backfilled.
+
+`lakekeeper_connection` (new type), parented to a project:
+
+- `ownership`, given to the creator.
+- `can_get_metadata` and `can_include_in_list`: from ownership and from `describe_effective` on the project, which includes `modify_effective` and `data_admin`.
+- `can_rename`, `can_update_settings` and `can_update_connection_login`, through `operate_effective`: from ownership, `modify_effective` on the project and `data_admin` on the project. They give no access to the data in the database.
+- `can_update_endpoint`: from ownership and `security_admin` on the project. A new endpoint can switch the connection to another database, whose schemas, relations and columns then take over the IDs of the old ones with the same names.
+
+`project`:
+
+- Add `can_create_connection` (from `create_effective`) and `can_list_connections` (from `can_get_metadata`).
+
+During a rolling upgrade from `v4.16`, pods of the previous release do not serve the connection routes, so they never ask these relations.
+
 ## `v4.16`
 
 ```text

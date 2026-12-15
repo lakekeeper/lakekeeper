@@ -67,6 +67,9 @@ type project
     # create/list here; per-definition update/delete/apply on lakekeeper_catalog_tag.
     define can_create_tag: tag_creator
     define can_list_tags: can_get_metadata
+    # Connections to external databases. Their own actions are on type lakekeeper_connection.
+    define can_create_connection: create_effective
+    define can_list_connections: can_get_metadata
     # Read PROJECT-level privilege grants (who holds security_admin/data_admin/etc.).
     # Distinct from role.can_read_assignments (role membership): only grantors may list
     # project grants. "Only if we can GRANT a privilege, we can LIST them for now."

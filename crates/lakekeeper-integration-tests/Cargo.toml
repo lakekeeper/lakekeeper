@@ -61,6 +61,7 @@ http-body-util = { workspace = true }
 # Its `open-api` is switched by this crate's own feature, not requested here.
 lakekeeper-authz-openfga = { path = "../authz-openfga", features = ["test-utils"] }
 mockall = { workspace = true }
+percent-encoding = { workspace = true }
 pretty_assertions = { workspace = true }
 reqwest = { workspace = true }
 similar = { workspace = true }

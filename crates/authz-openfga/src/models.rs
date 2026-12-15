@@ -27,6 +27,7 @@ impl OpenFgaType for FgaType {
                 FgaType::View,
                 FgaType::GenericTable,
                 FgaType::Tag,
+                FgaType::Connection,
             ],
             FgaType::Project => &[FgaType::Server, FgaType::Warehouse],
             FgaType::Warehouse => &[FgaType::Project, FgaType::Namespace],
@@ -43,7 +44,7 @@ impl OpenFgaType for FgaType {
             // model_version — it is a user of nothing. That is why deleting a tag
             // definition needs no user-side sweep; it says nothing about deleting a
             // principal that holds one, which is the arm above.
-            FgaType::Tag | FgaType::ModelVersion => &[],
+            FgaType::Tag | FgaType::Connection | FgaType::ModelVersion => &[],
             FgaType::AuthModelId => &[FgaType::ModelVersion],
         }
     }
