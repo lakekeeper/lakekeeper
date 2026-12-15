@@ -41,6 +41,15 @@ fn record_outcome(outcome: &'static str) {
     metrics::counter!(METRIC_RECORDS_TOTAL, "outcome" => outcome).increment(1);
 }
 
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn system_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Sends each audit record as one JSON POST to a configured URL.
 ///
 /// Records are queued in a bounded channel. When the queue is full, or the worker has stopped,
@@ -48,6 +57,7 @@ fn record_outcome(outcome: &'static str) {
 pub(crate) struct WebhookSink {
     sender: mpsc::Sender<ArcAuditFields>,
     last_drop_warning_secs: AtomicU64,
+    now_secs: Clock,
 }
 
 impl std::fmt::Debug for WebhookSink {
@@ -68,6 +78,14 @@ impl WebhookSink {
     }
 
     fn with_concurrency(config: &AuditWebhookConfig, concurrency: usize) -> anyhow::Result<Self> {
+        Self::with_concurrency_and_clock(config, concurrency, Arc::new(system_now_secs))
+    }
+
+    fn with_concurrency_and_clock(
+        config: &AuditWebhookConfig,
+        concurrency: usize,
+        now_secs: Clock,
+    ) -> anyhow::Result<Self> {
         match config.url.scheme() {
             "http" | "https" => {}
             scheme => bail!("Audit webhook URL must use http or https, got `{scheme}`"),
@@ -108,14 +126,12 @@ impl WebhookSink {
         Ok(Self {
             sender,
             last_drop_warning_secs: AtomicU64::new(0),
+            now_secs,
         })
     }
 
     fn warn_dropped(&self, message: &'static str) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = (self.now_secs)();
         let last = self.last_drop_warning_secs.load(Ordering::Relaxed);
         if now != last
             && self
@@ -255,7 +271,7 @@ mod tests {
         collections::HashMap,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -552,7 +568,14 @@ mod tests {
         let mut cfg = config(url);
         cfg.queue_size = 1;
 
-        let sink = WebhookSink::with_concurrency(&cfg, 1).expect("construct sink");
+        let now_secs = Arc::new(AtomicU64::new(100));
+        let clock = now_secs.clone();
+        let sink = WebhookSink::with_concurrency_and_clock(
+            &cfg,
+            1,
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        )
+        .expect("construct sink");
         let dispatch = AuditDispatch::new(vec![Arc::new(sink)]);
         dispatch.deliver(fixture_fields("first"), "Replay");
         assert_eq!(
@@ -569,16 +592,19 @@ mod tests {
             .with_writer(logs.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
+            let warning_count = || {
+                let text =
+                    String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
+                text.matches("Audit webhook queue is full; dropping record")
+                    .count()
+            };
             dispatch.deliver(fixture_fields("third"), "Replay");
             dispatch.deliver(fixture_fields("fourth"), "Replay");
+            assert_eq!(warning_count(), 1, "one warning in the first second");
+            now_secs.store(101, Ordering::SeqCst);
+            dispatch.deliver(fixture_fields("fifth"), "Replay");
+            assert_eq!(warning_count(), 2, "a new warning in the next second");
         });
-        let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
-        assert_eq!(
-            text.matches("Audit webhook queue is full; dropping record")
-                .count(),
-            1,
-            "queue-drop warnings are rate-limited to one per second"
-        );
         release.notify_one();
         assert_eq!(
             timeout(Duration::from_secs(5), arrived_rx.recv())
