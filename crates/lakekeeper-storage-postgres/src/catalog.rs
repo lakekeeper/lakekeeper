@@ -63,6 +63,7 @@ use lakekeeper::{
         UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
         UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
         ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
+        WarehouseVersion,
         authn::UserId,
         authz::{
             AppliedGrants, GrantCandidate, GrantFilter, GrantResource, GrantRevokeCandidates,
@@ -1189,12 +1190,14 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn update_storage_profile_impl<'a>(
         warehouse_id: WarehouseId,
+        expected_version: WarehouseVersion,
         storage_profile: StorageProfile,
         storage_secret_id: Option<SecretId>,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> std::result::Result<UpdatedWarehouseStorage, UpdateWarehouseStorageProfileError> {
         update_storage_profile(
             warehouse_id,
+            expected_version,
             storage_profile,
             storage_secret_id,
             transaction,

@@ -3970,6 +3970,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "serde_urlencoded",
+ "serde_with",
  "sha1 0.10.6",
  "similar",
  "socket2",

@@ -6,6 +6,10 @@ description: "How Lakekeeper Warehouses store data: storage profiles and credent
 
 Each Warehouse stores its data in one location, described by the Warehouse's storage profile. Lakekeeper accesses that location with the Warehouse's storage credential and gives query engines access to the tables in it. Profile and credential are set when the Warehouse is created, and Lakekeeper [validates](#validating-a-storage-configuration) them before it saves them.
 
+## Changing Storage Settings
+
+Settings such as token lifetimes can be changed later without sending the credential again. Lakekeeper keeps the stored credential and checks storage access with it before it saves the change. A setting can be changed this way only if its effect stays inside the Warehouse's storage location. Settings that reach other resources in the cloud account, or that decide where Lakekeeper connects or which identity it uses, need a full update of the storage profile together with the credential. The [Management API reference](./api/management.md) describes both requests.
+
 ## Supported Storage
 
 <a id="configuration-parameters"></a>

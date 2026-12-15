@@ -79,4 +79,5 @@ mod user_stub_backfill;
 mod view_owner_router;
 mod view_security_mode;
 mod warehouse_ops;
+mod warehouse_storage_settings;
 mod warehouse_validate;

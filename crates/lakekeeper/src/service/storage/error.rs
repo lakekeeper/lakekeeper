@@ -276,7 +276,7 @@ impl From<TableConfigError> for IcebergErrorResponse {
 pub enum UpdateError {
     #[error("Field `{0}` cannot be updated to prevent loss of data.")]
     ImmutableField(String),
-    #[error("Incompatible profiles: {0} cannot be updated with {0}")]
+    #[error("Incompatible profiles: {0} cannot be updated with {1}")]
     IncompatibleProfiles(String, String),
 }
 

@@ -184,6 +184,7 @@ use crate::{
         super::update_role,
         super::update_storage_credential,
         super::update_storage_profile,
+        super::update_storage_settings,
         super::update_tag_definition,
         super::update_user,
         super::update_warehouse_delete_profile,
@@ -262,11 +263,14 @@ pub fn api_doc<A: Authorizer>(
 
     // Order matters. `UserOrRole` must stop being a `oneOf` first, or the
     // `*Assignment` unions that embed it look like nested unions to the
-    // expansion pass and get multiplied out pointlessly. Hoisting runs last
-    // because it uses the titles the naming pass assigns as component names.
+    // expansion pass and get multiplied out pointlessly. Merging tags into
+    // closed variants runs before hoisting, because it rewrites union members
+    // and hoisting turns them into `$ref`s. Hoisting runs last because it uses
+    // the titles the naming pass assigns as component names.
     flatten_user_or_role(&mut doc);
     expand_unions_composing_unions(&mut doc);
     name_anonymous_one_of_variants(&mut doc);
+    merge_tags_into_closed_variants(&mut doc);
     hoist_and_discriminate_one_of_variants(&mut doc);
 
     doc
@@ -678,6 +682,70 @@ fn flatten_user_or_role(doc: &mut utoipa::openapi::OpenApi) {
     components
         .schemas
         .insert(USER_OR_ROLE.to_owned(), RefOr::T(Schema::Object(flattened)));
+}
+
+/// Merge the tag of a union member into the object it wraps, if that object
+/// refuses unknown properties.
+///
+/// utoipa renders a newtype variant of a `#[serde(tag = "...")]` enum as
+/// `allOf: [{$ref: X}, {tag}]`. If the struct behind `X` has
+/// `#[serde(deny_unknown_fields)]`, `X` carries `additionalProperties: false`.
+/// A strict validator checks each `allOf` member on its own, so it finds the
+/// tag unexpected in `X` and refuses every valid body. This pass replaces such
+/// a member with one object: `X` with the tag added. `X` itself stays in the
+/// components, like the inner unions that `expand_unions_composing_unions`
+/// leaves behind.
+fn merge_tags_into_closed_variants(doc: &mut utoipa::openapi::OpenApi) {
+    use utoipa::openapi::schema::AdditionalProperties;
+
+    let Some(components) = doc.components.as_mut() else {
+        return;
+    };
+
+    // Read the closed objects first: the loop below borrows `schemas` mutably.
+    let closed = components
+        .schemas
+        .iter()
+        .filter_map(|(name, schema)| match schema {
+            RefOr::T(Schema::Object(object))
+                if matches!(
+                    object.additional_properties.as_deref(),
+                    Some(AdditionalProperties::FreeForm(false))
+                ) =>
+            {
+                Some((name.clone(), object.clone()))
+            }
+            _ => None,
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+
+    for union in components.schemas.values_mut() {
+        let RefOr::T(Schema::OneOf(one_of)) = union else {
+            continue;
+        };
+        for member in &mut one_of.items {
+            let RefOr::T(Schema::AllOf(all_of)) = member else {
+                continue;
+            };
+            let [RefOr::Ref(reference), RefOr::T(Schema::Object(tag))] = all_of.items.as_slice()
+            else {
+                continue;
+            };
+            let Some(closed) = reference
+                .ref_location
+                .rsplit('/')
+                .next()
+                .and_then(|name| closed.get(name))
+            else {
+                continue;
+            };
+            let mut merged = closed.clone();
+            merged.properties.extend(tag.properties.clone());
+            merged.required.extend(tag.required.iter().cloned());
+            merged.title.clone_from(&all_of.title);
+            *member = RefOr::T(Schema::Object(merged));
+        }
+    }
 }
 
 /// Lift every `oneOf` member into a named component schema and declare the
@@ -1912,6 +1980,122 @@ mod name_allocation_tests {
         assert!(
             object.properties.contains_key("marker_Taken"),
             "`Taken` lost its properties to a hoisted variant"
+        );
+    }
+}
+
+#[cfg(test)]
+mod closed_variant_tests {
+    use serde_json::json;
+    use utoipa::openapi::{
+        AllOf, Components, Object, OneOf, Ref, RefOr, Schema, Type,
+        schema::{AdditionalProperties, SchemaType},
+    };
+
+    use super::{hoist_and_discriminate_one_of_variants, merge_tags_into_closed_variants};
+
+    /// A tagged newtype variant as utoipa renders it: `allOf: [{$ref}, {tag}]`.
+    fn variant(target: &str, value: &str, title: &str) -> RefOr<Schema> {
+        let tag = Object::builder()
+            .property(
+                "type",
+                Object::builder()
+                    .schema_type(Type::String)
+                    .enum_values(Some([value])),
+            )
+            .required("type")
+            .build();
+        let mut all_of = AllOf::new();
+        all_of.items = vec![
+            RefOr::Ref(Ref::from_schema_name(target)),
+            RefOr::T(Schema::Object(tag)),
+        ];
+        all_of.title = Some(title.to_owned());
+        RefOr::T(Schema::AllOf(all_of))
+    }
+
+    fn payload(property: &str, closed: bool) -> RefOr<Schema> {
+        let mut object = Object::builder()
+            .description(Some(format!("Payload with `{property}`.")))
+            .property(
+                property,
+                Object::builder().schema_type(SchemaType::from_iter([Type::Boolean, Type::Null])),
+            )
+            .build();
+        if closed {
+            object.additional_properties = Some(Box::new(AdditionalProperties::FreeForm(false)));
+        }
+        RefOr::T(Schema::Object(object))
+    }
+
+    /// A member wrapping a closed object becomes one object that accepts its
+    /// tag; a member wrapping an open object keeps its `allOf`. Hoisting still
+    /// publishes the discriminator for both.
+    #[test]
+    fn the_tag_is_merged_only_into_closed_objects() {
+        let mut one_of = OneOf::new();
+        one_of.items = vec![
+            variant("Closed", "closed", "UnionClosed"),
+            variant("Open", "open", "UnionOpen"),
+        ];
+        let mut components = Components::new();
+        components
+            .schemas
+            .insert("Closed".to_owned(), payload("a", true));
+        components
+            .schemas
+            .insert("Open".to_owned(), payload("b", false));
+        components
+            .schemas
+            .insert("Union".to_owned(), RefOr::T(Schema::OneOf(one_of)));
+        let mut doc = utoipa::openapi::OpenApiBuilder::new()
+            .components(Some(components))
+            .build();
+
+        merge_tags_into_closed_variants(&mut doc);
+        hoist_and_discriminate_one_of_variants(&mut doc);
+
+        let schemas = serde_json::to_value(doc.components.expect("components").schemas)
+            .expect("schemas serialise");
+        assert_eq!(
+            schemas["UnionClosed"],
+            json!({
+                "type": "object",
+                "description": "Payload with `a`.",
+                "properties": {
+                    "a": {"type": ["boolean", "null"]},
+                    "type": {"type": "string", "enum": ["closed"]},
+                },
+                "required": ["type"],
+                "additionalProperties": false,
+            })
+        );
+        assert_eq!(
+            schemas["UnionOpen"],
+            json!({
+                "allOf": [
+                    {"$ref": "#/components/schemas/Open"},
+                    {
+                        "type": "object",
+                        "properties": {"type": {"type": "string", "enum": ["open"]}},
+                        "required": ["type"],
+                    },
+                ],
+            })
+        );
+        assert_eq!(
+            schemas["Union"]["discriminator"],
+            json!({
+                "propertyName": "type",
+                "mapping": {
+                    "closed": "#/components/schemas/UnionClosed",
+                    "open": "#/components/schemas/UnionOpen",
+                },
+            })
+        );
+        assert_eq!(
+            schemas["Closed"],
+            serde_json::to_value(payload("a", true)).unwrap()
         );
     }
 }

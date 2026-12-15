@@ -512,3 +512,5 @@ To set the policy on AWS:
 ## Updating the Storage Profile
 
 `bucket` and `key-prefix` cannot change on `update-storage-profile`, and `region` cannot change unless the profile sets an `endpoint`. An update that omits `allow-alternative-protocols` or `storage-layout` keeps their current values.
+
+To change settings without sending the credential again, see [Changing Storage Settings](storage.md#changing-storage-settings).

@@ -274,6 +274,13 @@ impl EventDispatcher {
         dispatch_event!(self, warehouse_storage_updated, event);
     }
 
+    pub(crate) async fn warehouse_storage_settings_updated(
+        &self,
+        event: types::UpdateWarehouseStorageSettingsEvent,
+    ) {
+        dispatch_event!(self, warehouse_storage_settings_updated, event);
+    }
+
     pub(crate) async fn warehouse_storage_credential_updated(
         &self,
         event: types::UpdateWarehouseStorageCredentialEvent,
@@ -654,6 +661,14 @@ pub trait EventListener: Send + Sync + Debug + Display {
     async fn warehouse_storage_updated(
         &self,
         _event: types::UpdateWarehouseStorageEvent,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Invoked after warehouse storage settings have been successfully updated
+    async fn warehouse_storage_settings_updated(
+        &self,
+        _event: types::UpdateWarehouseStorageSettingsEvent,
     ) -> anyhow::Result<()> {
         Ok(())
     }

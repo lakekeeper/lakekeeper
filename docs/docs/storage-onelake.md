@@ -119,6 +119,8 @@ Older Spark 3 / Iceberg < 1.10 combinations are exercised by other suites in the
 
 Most fields are immutable on `update-storage-profile` because changing them would orphan every table previously written to the warehouse: `workspace-id`, `lakehouse-id`, `top-level-folder`, `directory-rel-path`, and `endpoint-mode`. The following fields can be updated: `sas-token-validity-seconds`, `sas-enabled`, `authority-host`, `storage-layout`.
 
+To change settings without sending the credential again, see [Changing Storage Settings](storage.md#changing-storage-settings).
+
 ## Troubleshooting
 
 With only the Fabric setting "Use short-lived user-delegated SAS tokens" enabled, creating the warehouse fails storage validation at the `vended-credentials-read-write` step with the error type `OneLakeSasRejected`. The `vended-credentials-read-write` check's stack holds what OneLake answered, a 401 `Authentication Failed with Access token validation failed`. Enable "Authenticate with OneLake user-delegated SAS tokens" as described in [Credentials](#credentials).

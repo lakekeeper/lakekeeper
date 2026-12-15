@@ -23,10 +23,11 @@ use lakekeeper::{
         SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
         SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
         StorageProfileSerializationError, UpdateWarehouseStorageProfileError,
-        UpdatedWarehouseStorage, UserId, WarehouseAlreadyExists, WarehouseFormatVersionPolicy,
-        WarehouseHasUnfinishedTasks, WarehouseIdAlreadyExists, WarehouseIdNotFound,
-        WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked, WarehouseStatus,
-        WarehouseVersion, registered_system_roles, storage::StorageProfile, system_role_requests,
+        UpdatedWarehouseStorage, UserId, WarehouseAlreadyExists, WarehouseConcurrentUpdate,
+        WarehouseFormatVersionPolicy, WarehouseHasUnfinishedTasks, WarehouseIdAlreadyExists,
+        WarehouseIdNotFound, WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked,
+        WarehouseStatus, WarehouseVersion, registered_system_roles, storage::StorageProfile,
+        system_role_requests,
     },
 };
 use sqlx::{PgPool, types::Json};
@@ -908,6 +909,7 @@ pub(crate) async fn set_warehouse_format_version_policy(
 
 pub(crate) async fn update_storage_profile(
     warehouse_id: WarehouseId,
+    expected_version: WarehouseVersion,
     storage_profile: StorageProfile,
     storage_secret_id: Option<SecretId>,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -915,14 +917,19 @@ pub(crate) async fn update_storage_profile(
     let storage_profile_ser =
         serde_json::to_value(storage_profile).map_err(StorageProfileSerializationError::from)?;
 
-    let previous_secret_id = sqlx::query_scalar!(
-        "SELECT storage_secret_id FROM warehouse WHERE warehouse_id = $1 AND status = 'active' FOR NO KEY UPDATE",
+    // The row stays locked until the transaction ends, so the version cannot change
+    // between this check and the update below.
+    let current = sqlx::query!(
+        "SELECT storage_secret_id, version FROM warehouse WHERE warehouse_id = $1 AND status = 'active' FOR NO KEY UPDATE",
         *warehouse_id
     )
     .fetch_optional(&mut **transaction)
     .await
     .map_err(DBErrorHandler::into_catalog_backend_error)?
     .ok_or_else(|| WarehouseIdNotFound::new(warehouse_id))?;
+    if current.version != *expected_version {
+        return Err(WarehouseConcurrentUpdate::new(warehouse_id).into());
+    }
 
     let warehouse = sqlx::query_as!(
         WarehouseRecord,
@@ -961,7 +968,7 @@ pub(crate) async fn update_storage_profile(
 
     Ok(UpdatedWarehouseStorage {
         warehouse: warehouse.try_into()?,
-        previous_secret_id: previous_secret_id.map(Into::into),
+        previous_secret_id: current.storage_secret_id.map(Into::into),
     })
 }
 
@@ -1877,14 +1884,16 @@ pub mod test {
         logged.push(committed_changes(t, &pool).await);
 
         let mut t = begin().await.unwrap();
-        PostgresBackend::set_warehouse_status(warehouse_id, WarehouseStatus::Active, &mut t)
-            .await
-            .unwrap();
+        let activated =
+            PostgresBackend::set_warehouse_status(warehouse_id, WarehouseStatus::Active, &mut t)
+                .await
+                .unwrap();
         logged.push(committed_changes(t, &pool).await);
 
         let mut t = begin().await.unwrap();
         let first = PostgresBackend::update_storage_profile(
             warehouse_id,
+            activated.version,
             crate::tests::memory_io_profile(),
             Some(first_secret),
             &mut t,
@@ -1896,6 +1905,7 @@ pub mod test {
         let mut t = begin().await.unwrap();
         let second = PostgresBackend::update_storage_profile(
             warehouse_id,
+            first.warehouse.version,
             crate::tests::memory_io_profile(),
             Some(second_secret),
             &mut t,

@@ -1118,9 +1118,10 @@ pub enum CatalogWarehouseAction {
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
     },
-    /// Change or validate the warehouse's storage profile, or validate the storage the warehouse
-    /// currently runs with. Changing or validating a profile also requires
-    /// `update_storage_credential`, because a profile change replaces or clears the credential.
+    /// Change the settings of the warehouse's storage profile, or validate the storage the
+    /// warehouse currently runs with. Replacing the profile, or validating a replacement, also
+    /// requires `update_storage_credential`, because replacing the profile replaces or clears the
+    /// credential.
     UpdateStorage,
     /// Replace or clear the warehouse's storage credential, or validate a replacement, leaving
     /// the storage profile as it is.

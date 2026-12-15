@@ -7,6 +7,7 @@ mod cors;
 pub mod error;
 pub(crate) mod gcs;
 pub mod s3;
+mod settings;
 pub mod stackit;
 pub mod storage_layout;
 pub mod validation;
@@ -36,6 +37,12 @@ use lakekeeper_io::{
 };
 pub use s3::{S3Credential, S3Flavor, S3Profile};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "test-utils")]
+pub use settings::MemoryStorageSettings;
+pub use settings::{
+    AdlsStorageSettings, GcsStorageSettings, OneLakeStorageSettings, S3StorageSettings,
+    StackitStorageSettings, StorageSettings,
+};
 pub use stackit::{
     StackitAccessKeyCredential, StackitCredential, StackitProfile, StackitStorageService,
 };

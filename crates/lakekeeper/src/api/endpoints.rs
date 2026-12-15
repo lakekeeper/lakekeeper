@@ -327,6 +327,7 @@ generate_endpoints! {
         DeactivateWarehouse(POST, "/management/v1/warehouse/{warehouse_id}/deactivate"),
         ActivateWarehouse(POST, "/management/v1/warehouse/{warehouse_id}/activate"),
         UpdateStorageProfile(POST, "/management/v1/warehouse/{warehouse_id}/storage"),
+        UpdateStorageSettings(PATCH, "/management/v1/warehouse/{warehouse_id}/storage/settings"),
         UpdateStorageCredential(POST, "/management/v1/warehouse/{warehouse_id}/storage-credential"),
         ValidateStorageProfile(POST, "/management/v1/warehouse/{warehouse_id}/storage/validate-profile"),
         ValidateStorageCredential(POST, "/management/v1/warehouse/{warehouse_id}/storage/validate-credential"),
@@ -1123,6 +1124,7 @@ mod test {
         "management-v1-revoke-warehouse-subtree-grants",
         "management-v1-set-maintenance-mode",
         "catalog-v1-register-view",
+        "management-v1-update-storage-settings",
     ];
 
     #[test]

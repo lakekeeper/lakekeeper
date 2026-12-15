@@ -6415,7 +6415,9 @@ paths:
       tags:
         - warehouse
       summary: Update Storage Profile
-      description: Updates both the storage profile and credentials of a warehouse.
+      description: |-
+        Updates both the storage profile and credentials of a warehouse.
+        To change settings without sending the credential again, use "Update Storage Settings".
       operationId: update_storage_profile
       parameters:
         - name: warehouse_id
@@ -6468,6 +6470,43 @@ paths:
       responses:
         '200':
           description: Storage credential updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetWarehouseResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/storage/settings:
+    patch:
+      tags:
+        - warehouse
+      summary: Update Storage Settings
+      description: |-
+        Changes settings of the storage profile of a warehouse and keeps the stored credential.
+        Fields that are not sent stay unchanged. `null` resets a field to its default where
+        the field allows it. Lakekeeper tests storage access with the stored credential before
+        it saves the change.
+      operationId: update_storage_settings
+      parameters:
+        - name: warehouse_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StorageSettings'
+        required: true
+      responses:
+        '200':
+          description: Storage settings updated successfully
           content:
             application/json:
               schema:
@@ -8255,6 +8294,35 @@ components:
             - type: 'null'
             - $ref: '#/components/schemas/StorageLayout'
               description: Storage layout for namespace and tabular paths.
+    AdlsStorageSettings:
+      type: object
+      description: Settings of an ADLS storage profile.
+      properties:
+        allow-alternative-protocols:
+          type: boolean
+          description: |-
+            Allow `wasbs://` in locations. We recommend it only to register old tables.
+            Default: false.
+        sas-enabled:
+          type: boolean
+          description: |-
+            Enable SAS token vending. When disabled, clients cannot use vended credentials.
+            Default: true.
+        sas-token-validity-seconds:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: |-
+            Validity of vended SAS tokens in seconds. Max: 7 days. `null` resets it to the
+            default, 3600.
+          minimum: 0
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+      additionalProperties: false
     AppliedTag:
       type: object
       required:
@@ -9565,6 +9633,21 @@ components:
           type: string
         universe_domain:
           type: string
+    GcsStorageSettings:
+      type: object
+      description: Settings of a GCS storage profile.
+      properties:
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+        sts-enabled:
+          type: boolean
+          description: |-
+            Enable STS downscoped token vending. When disabled, clients cannot use vended
+            credentials. Default: true.
+      additionalProperties: false
     GenericTableAction:
       type: string
       enum:
@@ -13579,9 +13662,10 @@ components:
     LakekeeperWarehouseActionUpdateStorage:
       type: object
       description: |-
-        Change or validate the warehouse's storage profile, or validate the storage the warehouse
-        currently runs with. Changing or validating a profile also requires
-        `update_storage_credential`, because a profile change replaces or clears the credential.
+        Change the settings of the warehouse's storage profile, or validate the storage the
+        warehouse currently runs with. Replacing the profile, or validating a replacement, also
+        requires `update_storage_credential`, because replacing the profile replaces or clears the
+        credential.
       required:
         - action
       properties:
@@ -14339,6 +14423,28 @@ components:
           type: string
           format: uuid
           description: UUID of the Fabric workspace this warehouse lives in.
+    OneLakeStorageSettings:
+      type: object
+      description: Settings of a `OneLake` storage profile.
+      properties:
+        sas-enabled:
+          type: boolean
+          description: 'Enable SAS token vending. Default: true.'
+        sas-token-validity-seconds:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: |-
+            Validity of vended SAS tokens in seconds. Max: 3600, the `OneLake` limit. `null`
+            resets it to the default, 3600.
+          minimum: 0
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+      additionalProperties: false
     OpenFGAGenericTableAction:
       type: string
       enum:
@@ -15463,6 +15569,75 @@ components:
           format: int64
           description: The validity of the sts tokens in seconds. Default is 3600
           minimum: 0
+    S3StorageSettings:
+      type: object
+      description: Settings of an S3 storage profile.
+      properties:
+        allow-alternative-protocols:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Allow `s3a://` and `s3n://` in locations. We recommend it only to register old
+            Hadoop-based tables. `null` resets it to the default, false.
+        allow-object-tagging:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Let clients that can write to a table also read and set the tags of its objects. The
+            identities that Lakekeeper uses for the bucket must allow tagging too. `null` resets it
+            to the default, false.
+        flavor:
+          $ref: '#/components/schemas/S3Flavor'
+          description: 'S3 flavor to use. Default: `aws`.'
+        legacy-md5-behavior:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Use the legacy MD5 checksum for S3 operations that require a checksum, such as
+            `DeleteObjects`. `null` resets it to the default, false.
+        path-style-access:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Use path style access for S3 requests. If the storage supports both styles, we
+            recommend not to set it. `null` removes the setting.
+        push-s3-delete-disabled:
+          type: boolean
+          description: |-
+            Push `s3.delete-enabled=false` to clients. This discourages Spark from deleting
+            files directly on `DROP TABLE ... PURGE`, which bypasses soft-deletion. Has no effect if
+            soft-deletion is disabled for the warehouse. Default: true.
+        remote-signing-enabled:
+          type: boolean
+          description: |-
+            Enable remote signing for S3 requests. When disabled, clients cannot use remote
+            signing even if STS is disabled. Default: true.
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+        sts-enabled:
+          type: boolean
+          description: Enable STS credential vending.
+        sts-session-policy-principal:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Add `"Principal": "*"` to every statement of the STS session policy. Some
+            S3-compatible STS implementations need it, while AWS and MinIO refuse a policy that has
+            one. `null` resets it to the default, false.
+        sts-token-validity-seconds:
+          type: integer
+          format: int64
+          description: 'Validity of vended STS credentials in seconds. Default: 3600.'
+          minimum: 0
+      additionalProperties: false
     S3UrlStyleDetectionMode:
       type: string
       enum:
@@ -15991,6 +16166,36 @@ components:
       enum:
         - object-storage
         - data-platform
+    StackitStorageSettings:
+      type: object
+      description: Settings of a STACKIT storage profile.
+      properties:
+        push-s3-delete-disabled:
+          type: boolean
+          description: |-
+            Push `s3.delete-enabled=false` to clients. This discourages Spark from deleting
+            files directly, which bypasses soft-deletion. Default: true.
+        remote-signing-enabled:
+          type: boolean
+          description: |-
+            Allow clients to have Lakekeeper sign their S3 requests. It is the only client path
+            when `sts-enabled` is false. Default: true.
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+        sts-enabled:
+          type: boolean
+          description: |-
+            Vend temporary downscoped credentials via STS. Requires `credentials-group-urn`.
+            Default: true.
+        sts-token-validity-seconds:
+          type: integer
+          format: int64
+          description: 'Validity of vended credentials in seconds. Default: 3600.'
+          minimum: 0
+      additionalProperties: false
     StorageCredential:
       oneOf:
         - $ref: '#/components/schemas/StorageCredentialAccessKey'
@@ -16508,6 +16713,222 @@ components:
       description: |-
         STACKIT Object Storage. S3 over `NetApp` `StorageGRID`, with a reduced knob
         set and STACKIT's own endpoint derivation and credentials-group STS.
+    StorageSettings:
+      oneOf:
+        - $ref: '#/components/schemas/StorageSettingsS3'
+        - $ref: '#/components/schemas/StorageSettingsStackit'
+        - $ref: '#/components/schemas/StorageSettingsAdls'
+        - $ref: '#/components/schemas/StorageSettingsOneLake'
+        - $ref: '#/components/schemas/StorageSettingsGcs'
+      description: |-
+        Changes to the settings of a storage profile.
+
+        `type` is required and must match the storage type of the warehouse. Every other
+        field is optional, and a field that is left out keeps its value. A field that can be
+        cleared is reset to its default when set to `null`.
+      discriminator:
+        propertyName: type
+        mapping:
+          adls: '#/components/schemas/StorageSettingsAdls'
+          gcs: '#/components/schemas/StorageSettingsGcs'
+          onelake: '#/components/schemas/StorageSettingsOneLake'
+          s3: '#/components/schemas/StorageSettingsS3'
+          stackit: '#/components/schemas/StorageSettingsStackit'
+    StorageSettingsAdls:
+      type: object
+      description: Settings of an ADLS storage profile.
+      required:
+        - type
+      properties:
+        allow-alternative-protocols:
+          type: boolean
+          description: |-
+            Allow `wasbs://` in locations. We recommend it only to register old tables.
+            Default: false.
+        sas-enabled:
+          type: boolean
+          description: |-
+            Enable SAS token vending. When disabled, clients cannot use vended credentials.
+            Default: true.
+        sas-token-validity-seconds:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: |-
+            Validity of vended SAS tokens in seconds. Max: 7 days. `null` resets it to the
+            default, 3600.
+          minimum: 0
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+        type:
+          type: string
+          enum:
+            - adls
+      additionalProperties: false
+    StorageSettingsGcs:
+      type: object
+      description: Settings of a GCS storage profile.
+      required:
+        - type
+      properties:
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+        sts-enabled:
+          type: boolean
+          description: |-
+            Enable STS downscoped token vending. When disabled, clients cannot use vended
+            credentials. Default: true.
+        type:
+          type: string
+          enum:
+            - gcs
+      additionalProperties: false
+    StorageSettingsOneLake:
+      type: object
+      description: Settings of a `OneLake` storage profile.
+      required:
+        - type
+      properties:
+        sas-enabled:
+          type: boolean
+          description: 'Enable SAS token vending. Default: true.'
+        sas-token-validity-seconds:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: |-
+            Validity of vended SAS tokens in seconds. Max: 3600, the `OneLake` limit. `null`
+            resets it to the default, 3600.
+          minimum: 0
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+        type:
+          type: string
+          enum:
+            - onelake
+      additionalProperties: false
+    StorageSettingsS3:
+      type: object
+      description: Settings of an S3 storage profile.
+      required:
+        - type
+      properties:
+        allow-alternative-protocols:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Allow `s3a://` and `s3n://` in locations. We recommend it only to register old
+            Hadoop-based tables. `null` resets it to the default, false.
+        allow-object-tagging:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Let clients that can write to a table also read and set the tags of its objects. The
+            identities that Lakekeeper uses for the bucket must allow tagging too. `null` resets it
+            to the default, false.
+        flavor:
+          $ref: '#/components/schemas/S3Flavor'
+          description: 'S3 flavor to use. Default: `aws`.'
+        legacy-md5-behavior:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Use the legacy MD5 checksum for S3 operations that require a checksum, such as
+            `DeleteObjects`. `null` resets it to the default, false.
+        path-style-access:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Use path style access for S3 requests. If the storage supports both styles, we
+            recommend not to set it. `null` removes the setting.
+        push-s3-delete-disabled:
+          type: boolean
+          description: |-
+            Push `s3.delete-enabled=false` to clients. This discourages Spark from deleting
+            files directly on `DROP TABLE ... PURGE`, which bypasses soft-deletion. Has no effect if
+            soft-deletion is disabled for the warehouse. Default: true.
+        remote-signing-enabled:
+          type: boolean
+          description: |-
+            Enable remote signing for S3 requests. When disabled, clients cannot use remote
+            signing even if STS is disabled. Default: true.
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+        sts-enabled:
+          type: boolean
+          description: Enable STS credential vending.
+        sts-session-policy-principal:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Add `"Principal": "*"` to every statement of the STS session policy. Some
+            S3-compatible STS implementations need it, while AWS and MinIO refuse a policy that has
+            one. `null` resets it to the default, false.
+        sts-token-validity-seconds:
+          type: integer
+          format: int64
+          description: 'Validity of vended STS credentials in seconds. Default: 3600.'
+          minimum: 0
+        type:
+          type: string
+          enum:
+            - s3
+      additionalProperties: false
+    StorageSettingsStackit:
+      type: object
+      description: Settings of a STACKIT storage profile.
+      required:
+        - type
+      properties:
+        push-s3-delete-disabled:
+          type: boolean
+          description: |-
+            Push `s3.delete-enabled=false` to clients. This discourages Spark from deleting
+            files directly, which bypasses soft-deletion. Default: true.
+        remote-signing-enabled:
+          type: boolean
+          description: |-
+            Allow clients to have Lakekeeper sign their S3 requests. It is the only client path
+            when `sts-enabled` is false. Default: true.
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: Storage layout for namespace and tabular paths. `null` resets it to the default layout.
+        sts-enabled:
+          type: boolean
+          description: |-
+            Vend temporary downscoped credentials via STS. Requires `credentials-group-urn`.
+            Default: true.
+        sts-token-validity-seconds:
+          type: integer
+          format: int64
+          description: 'Validity of vended credentials in seconds. Default: 3600.'
+          minimum: 0
+        type:
+          type: string
+          enum:
+            - stackit
+      additionalProperties: false
     SubtreeGrantPrincipal:
       oneOf:
         - type: object

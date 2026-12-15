@@ -111,3 +111,5 @@ The [SQL page](engines.md#sql) needs a [CORS policy](storage.md#cors) on the sto
 ## Updating the Storage Profile
 
 `filesystem`, `account-name`, `key-prefix`, `host` and `authority-host` cannot change on `update-storage-profile`. An update that omits `storage-layout` keeps the current layout.
+
+To change settings without sending the credential again, see [Changing Storage Settings](storage.md#changing-storage-settings).

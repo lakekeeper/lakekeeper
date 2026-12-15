@@ -684,8 +684,11 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<ResolvedWarehouse, SetWarehouseStatusError>;
 
+    /// Replace the storage profile and secret of a warehouse if its version equals
+    /// `expected_version`, and fail with `WarehouseConcurrentUpdate` otherwise.
     async fn update_storage_profile_impl<'a>(
         warehouse_id: WarehouseId,
+        expected_version: WarehouseVersion,
         storage_profile: StorageProfile,
         storage_secret_id: Option<SecretId>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
