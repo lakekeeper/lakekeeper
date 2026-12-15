@@ -15412,7 +15412,7 @@ components:
 
             Virtual host:
               - <https://bucket.s3.endpoint.com/bar/a/key>
-              - <https://bucket.s3-eu-central-1.amazonaws.com/file>
+              - <https://bucket.s3.eu-central-1.amazonaws.com/file>
 
             Path style:
               - <https://s3.endpoint.com/bucket/bar/a/key>

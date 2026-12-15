@@ -21,7 +21,7 @@ use lakekeeper_io::{
     InvalidLocationError, Location, S3_CUSTOM_SCHEMES,
     s3::{
         S3AccessKeyAuth, S3Auth, S3AwsSystemIdentityAuth, S3Location, S3Settings, S3Storage,
-        validate_bucket_name,
+        S3UrlStyle, validate_bucket_name,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -167,7 +167,7 @@ pub struct S3Profile {
     ///
     /// Virtual host:
     ///   - <https://bucket.s3.endpoint.com/bar/a/key>
-    ///   - <https://bucket.s3-eu-central-1.amazonaws.com/file>
+    ///   - <https://bucket.s3.eu-central-1.amazonaws.com/file>
     ///
     /// Path style:
     ///   - <https://s3.endpoint.com/bucket/bar/a/key>
@@ -315,6 +315,23 @@ impl S3Profile {
             .chain(self.endpoint.as_ref().and_then(host_of))
             .chain(self.sts_endpoint.as_ref().and_then(host_of))
             .collect()
+    }
+
+    /// The URLs at which the storage serves the bucket of this profile in `style`, see
+    /// [`S3Settings::bucket_urls`].
+    ///
+    /// With a custom endpoint and `path-style-access`, there are no virtual-host URLs: such a
+    /// store may serve buckets only by path and ignore the bucket in the host. Without
+    /// `path-style-access`, Lakekeeper's own client uses virtual-host style, so a store that
+    /// works with Lakekeeper takes the bucket from the host.
+    pub(crate) fn bucket_urls(&self, style: S3UrlStyle) -> Vec<url::Url> {
+        if style == S3UrlStyle::VirtualHost
+            && self.endpoint.is_some()
+            && self.path_style_access == Some(true)
+        {
+            return Vec::new();
+        }
+        storage_profile_to_s3_settings(self).bucket_urls(&self.bucket, style)
     }
 
     /// Allow alternate schemes for S3 locations.

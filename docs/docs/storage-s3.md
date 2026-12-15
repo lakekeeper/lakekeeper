@@ -52,7 +52,7 @@ The `storage-credential` of an S3 Warehouse has `"type": "s3"` and one of these 
 
 ## Remote Signing
 
-With remote signing, clients get no storage credentials. Before each S3 request, the client asks Lakekeeper to sign it. Lakekeeper checks that the user may access the table and that the request stays inside the table's location, then signs the request with the Warehouse's credentials. Lakekeeper refuses to sign requests that copy an object. The client sends the signed request to S3 itself, so data does not pass through Lakekeeper. Remote signing does not need STS, so it also works when the storage has no STS or `sts-enabled` is `false`. It is part of the [Iceberg REST specification](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) and works for Iceberg tables and [Generic Tables](./generic-tables.md#remote-signing-s3-without-sts).
+With remote signing, clients get no storage credentials. Before each S3 request, the client asks Lakekeeper to sign it. Lakekeeper checks that the user may access the table, that the request is addressed to the Warehouse's bucket and that it stays inside the table's location, then signs the request with the Warehouse's credentials. Lakekeeper refuses to sign requests that copy an object. The client sends the signed request to S3 itself, so data does not pass through Lakekeeper. Remote signing does not need STS, so it also works when the storage has no STS or `sts-enabled` is `false`. It is part of the [Iceberg REST specification](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) and works for Iceberg tables and [Generic Tables](./generic-tables.md#remote-signing-s3-without-sts).
 
 Lakekeeper also signs requests that list the files in a table location, for example for Spark's `remove_orphan_files` with `prefix_listing => true` (`iceberg-spark-runtime` 1.10 or newer). To list the whole table location, the prefix must end with `/`; otherwise it would also match other tables whose names start the same way. Iceberg adds the `/` itself.
 
@@ -61,6 +61,8 @@ To check a request, Lakekeeper reads the bucket and key from its URL. Older clie
 - `path` always uses the first path segment as the bucket name.
 - `virtual_host` always uses the first part of the host name as the bucket name.
 - `auto`, the default, uses the part of the host name before `.s3.` or `.s3-` (or the first part for Cloudflare R2), and otherwise the first path segment.
+
+So that the Warehouse's credentials only reach the Warehouse's bucket, Lakekeeper signs only requests addressed to that bucket at its storage endpoint. If the storage profile sets `endpoint`, a request must use the host and port of `endpoint`, with the bucket name in front of the host in virtual-host style. If `path-style-access` is also `true`, the request must use path style. If the storage profile does not set `endpoint`, a request must use an AWS S3 endpoint: the regional, dual-stack or FIPS endpoint of the profile's region, or the transfer acceleration endpoint. Clients that set their own `s3.endpoint` must use one of these addresses. If clients can reach the storage only under another name, set `endpoint` to that name, or let these clients use vended credentials.
 
 ## Object Tags
 
