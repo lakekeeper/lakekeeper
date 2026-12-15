@@ -13,6 +13,7 @@ pub mod schema;
 pub mod shapes;
 pub mod sink;
 mod webhook;
+pub(crate) use webhook::WebhookSink;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod validate;
 

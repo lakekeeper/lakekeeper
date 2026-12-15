@@ -56,6 +56,20 @@ LAKEKEEPER__AUDIT__TRACING__ENABLED=false
 
 **Note:** Audit logs contain PII: user identities, and a caller-supplied `user_agent` string that some clients fill with host names or OS user names. If you disable them, make sure you have another way to meet compliance and security monitoring needs.
 
+### Webhook Audit Sink {#audit-webhook}
+
+Audit records can also be sent to an HTTP endpoint, so an audit collector receives them without collecting all container logs. Set the endpoint URL:
+
+```bash
+LAKEKEEPER__AUDIT__WEBHOOK__URL=http://fluent-bit:9880/
+```
+
+With a URL set, Lakekeeper sends each audit record as one JSON `POST` to that URL. The console log stays on. The body is the same JSON object as an audit log line without the log subscriber's keys (`timestamp`, `level`, `target` and the message), so it starts with `event_source`, `audit_format` and `record_type`. Set `LAKEKEEPER__AUDIT__WEBHOOK__HEADERS` to a JSON object when the endpoint needs authentication, for example `{"Authorization":"Bearer <token>"}`.
+
+Delivery is best effort. Lakekeeper queues records in memory and a background worker sends them with a timeout. Network errors, `408`, `429` and `5xx` responses are retried; other `4xx` responses are not. A record is dropped when the queue is full or all attempts fail, and the drop is counted and logged. The [monitoring guide](./monitoring.md#audit-webhook-metrics) lists the counters. Redirects are not followed, so configured headers never reach another host. The sink sends records only while `LAKEKEEPER__AUDIT__TRACING__ENABLED` is `true`.
+
+The [configuration reference](./configuration.md#audit-logging) lists the timeout, retry and queue settings. For Fluent Bit, use the [`http` input](https://docs.fluentbit.io/manual/pipeline/inputs/http) as the webhook endpoint and route from there.
+
 ### User Emails on Audit Records {#audit-user-emails}
 
 Audit records name users by their principal id. To also put their email on the record, set:
