@@ -17,7 +17,7 @@ type lakekeeper_connection
     define manage_grants: ownership or security_admin from project
 
     # ------------------ Actions ------------------
-    define can_get_metadata: describe_effective or operate_effective
+    define can_get_metadata: describe_effective
     define can_include_in_list: can_get_metadata
     define can_rename: operate_effective
     define can_update_settings: operate_effective

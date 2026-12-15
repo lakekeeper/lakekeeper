@@ -4,11 +4,11 @@ CREATE TABLE connection (
     connection_id uuid PRIMARY KEY DEFAULT uuid_generate_v1mc(),
     project_id    text NOT NULL,
     name          text COLLATE case_insensitive NOT NULL,
-    -- The engine, such as `postgres`, and its settings, typed in Rust like a warehouse's storage profile.
+    -- The connection type, such as `postgres`, with its endpoint and settings, typed in Rust like a warehouse's storage profile.
     profile       jsonb NOT NULL,
     -- Login for the database, in the secret store.
     secret_id     uuid NOT NULL,
-    -- Raised by every change to the connection. A sync stores nothing if it changed after the sync began.
+    -- Raised by every change to the connection and by every sync that stores changes. A sync stores nothing if the version changed after the sync began.
     version       bigint NOT NULL DEFAULT 0,
     created_at    timestamptz NOT NULL DEFAULT now(),
     updated_at    timestamptz,
@@ -54,15 +54,15 @@ CREATE TABLE connection_column (
 
 -- ---- Postgres ----
 
--- The database that a new login must reach, as Postgres identifies it: the one the login reached at creation or at the last change of the endpoint, or that the last sync read. A sync compares it and its WAL with its own read to decide whether it may follow oids to find renames.
+-- The database that a new login must reach, as Postgres identifies it: the one the login reached at creation or at the last change of the endpoint to another database, or that the last sync read. A sync compares it and its WAL with its own read to decide whether it may follow oids to find renames.
 CREATE TABLE connection_postgres_database (
     connection_id               uuid PRIMARY KEY REFERENCES connection ON DELETE CASCADE,
     system_identifier           bigint NOT NULL,
     database_oid                oid NOT NULL,
-    -- WAL position in bytes and WAL timeline at the last read of this database identity that gave them. Both are null if no such read gave them.
+    -- WAL position in bytes and WAL timeline from the latest sync that gave them since this identity was stored. Both are null if no such sync gave them.
     wal_position                bigint,
     wal_timeline                bigint,
-    -- True from a change of the endpoint to another database until the next sync, which matches objects by name only: the stored oids belong to the old database.
+    -- True from a change of the endpoint to another database until the next sync, which matches objects by name only: the stored oids may belong to another database.
     objects_from_other_database boolean NOT NULL
 );
 

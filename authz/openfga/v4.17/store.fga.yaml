@@ -416,6 +416,9 @@ tuples:
   - user: user:project_describer
     relation: describe
     object: project:project_1
+  - user: user:project_1_modifier
+    relation: modify
+    object: project:project_1
 tests:
   - name: Connections - the owner administers the connection, endpoint included
     check:
@@ -444,6 +447,7 @@ tests:
           can_update_connection_login: true
           can_update_endpoint: false
   - name: Connections - security admin changes endpoints but administers nothing else
+    # A new endpoint comes with a login, so a security admin also sets the login through it.
     check:
       - user: user:sec_admin
         object: project:project_1
@@ -458,6 +462,35 @@ tests:
           can_update_settings: false
           can_update_connection_login: false
           can_update_endpoint: true
+  - name: Connections - project modify administers connections but cannot create one or change an endpoint
+    check:
+      - user: user:project_1_modifier
+        object: project:project_1
+        assertions:
+          can_create_connection: false
+          can_list_connections: true
+      - user: user:project_1_modifier
+        object: lakekeeper_connection:connection_1
+        assertions:
+          can_get_metadata: true
+          can_rename: true
+          can_update_settings: true
+          can_update_connection_login: true
+          can_update_endpoint: false
+  - name: Connections - project create creates connections but sees none that exist
+    check:
+      - user: user:project_1_create_only
+        object: project:project_1
+        assertions:
+          can_create_connection: true
+          can_list_connections: true
+      - user: user:project_1_create_only
+        object: lakekeeper_connection:connection_1
+        assertions:
+          can_get_metadata: false
+          can_include_in_list: false
+          can_rename: false
+          can_update_endpoint: false
   - name: Connections - project describe sees connections and changes nothing
     check:
       - user: user:project_describer

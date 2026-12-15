@@ -15,7 +15,8 @@
       "host": "db.example.com",
       "port": 5432,
       "database": "sales",
-      "tls_mode": "verify_full"
+      "tls_mode": "verify_full",
+      "root_certificate": false
     }
   ],
   "entities": [
@@ -38,7 +39,8 @@
         "host": "db.example.com",
         "port": 5432,
         "database": "sales",
-        "tls_mode": "verify_full"
+        "tls_mode": "verify_full",
+        "root_certificate": false
       },
       "entity": {
         "entity_type": "connection",

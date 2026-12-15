@@ -397,6 +397,7 @@ When a field appears:
 | `port`                  | Integer | The database port the client asked a connection to reach |
 | `database`              | String | The database name the client asked a connection to reach |
 | `tls_mode`              | String | How the client asked a connection to secure its link: `disable`, `require` or `verify_full` |
+| `root_certificate`      | Boolean | `true` when the client gave a connection a root certificate to check the database's TLS certificate with |
 
 New fields may be added in any minor version. The values are what the client *asked for*: a `table_id` here is the id requested, not necessarily the one created.
 

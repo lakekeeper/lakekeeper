@@ -44,7 +44,7 @@ pub struct PostgresEndpoint {
     #[cfg_attr(feature = "open-api", schema(value_type = String))]
     pub host: PostgresHost,
     pub port: u16,
-    #[serde(deserialize_with = "non_empty")]
+    #[serde(deserialize_with = "database_name")]
     pub database: String,
     #[serde(default)]
     pub tls_mode: PostgresTlsMode,
@@ -81,12 +81,18 @@ fn default_missing_object_grace_seconds() -> NonZeroU64 {
     DEFAULT_MISSING_OBJECT_GRACE_SECONDS
 }
 
-/// Postgres connects to the database named after the login if the name is empty.
-fn non_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+/// Postgres connects to the database named after the login if the name is empty. A NUL character
+/// would end the name early in the startup message, and the rest would set other parameters.
+fn database_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let name = String::deserialize(deserializer)?;
     if name.is_empty() {
         return Err(serde::de::Error::custom(
             "The database name must not be empty",
+        ));
+    }
+    if name.contains('\0') {
+        return Err(serde::de::Error::custom(
+            "The database name must not contain a NUL character",
         ));
     }
     Ok(name)
@@ -179,7 +185,7 @@ impl From<reader::RelationKind> for PostgresRelationKind {
 }
 
 /// The identity of a Postgres database: the system identifier of its cluster and the database's
-/// oid. [`lakekeeper_connections_postgres::Database::system_identifier`] says when it changes.
+/// oid. [`lakekeeper_connections_postgres::DatabaseIdentity`] says when it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostgresDatabaseIdentity {
     pub system_identifier: i64,
@@ -190,8 +196,8 @@ pub struct PostgresDatabaseIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostgresDatabase {
     pub identity: PostgresDatabaseIdentity,
-    /// The WAL position and timeline at the last read of this identity that gave them. `None` if
-    /// no read of this identity gave them.
+    /// The WAL position and timeline from the latest sync that gave them since this identity was
+    /// stored. `None` if no such sync gave them.
     pub wal: Option<reader::Wal>,
 }
 
@@ -200,15 +206,6 @@ impl From<reader::DatabaseIdentity> for PostgresDatabaseIdentity {
         Self {
             system_identifier: identity.system_identifier,
             database_oid: identity.database_oid,
-        }
-    }
-}
-
-impl PostgresDatabaseIdentity {
-    fn of(live: &reader::Database) -> Self {
-        Self {
-            system_identifier: live.system_identifier,
-            database_oid: live.database_oid,
         }
     }
 }
@@ -294,7 +291,7 @@ fn plan_postgres_discovery(
     now: DateTime<Utc>,
     grace: Duration,
 ) -> PostgresDiscoveryChanges {
-    let identity = PostgresDatabaseIdentity::of(live);
+    let identity = PostgresDatabaseIdentity::from(live.identity);
     // After `pg_upgrade` or a restore from a dump into a new database, the database has a new
     // identity, and a stored oid may belong to another object: `pg_upgrade` keeps relation oids but
     // not schema oids, and a restore gives objects new oids. So this sync matches by name only. It
@@ -667,26 +664,36 @@ impl PostgresEndpoint {
     }
 }
 
-/// Lakekeeper could not connect to the database with the address and login of a request. The
-/// message is the reader's own and tells the caller what to check.
+/// Lakekeeper could not connect to the database with the endpoint and login of a request, or the
+/// database did not answer in time. The message says what to check.
 #[derive(thiserror::Error, Debug)]
-#[error(transparent)]
-pub struct PostgresLoginCheckFailed(pub reader::ReadDatabaseError);
+pub enum PostgresLoginCheckFailed {
+    #[error(transparent)]
+    Reader(reader::ReadDatabaseError),
+    #[error(
+        "The database did not answer within the login check's time limit, two thirds of LAKEKEEPER__MAX_REQUEST_TIME counted from the request's arrival. Check that Lakekeeper can reach the database: DNS resolution, firewalls and egress rules. Behind a connection pooler such as PgBouncer, also check that the pool has a free connection."
+    )]
+    TimedOut,
+}
 
 impl From<PostgresLoginCheckFailed> for ErrorModel {
     fn from(err: PostgresLoginCheckFailed) -> Self {
-        let code = match err.0 {
-            reader::ReadDatabaseError::LeakingEnvironment { .. } => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-            reader::ReadDatabaseError::LoginRefused(_)
-            | reader::ReadDatabaseError::Unreachable(_)
-            | reader::ReadDatabaseError::Tls(_)
-            | reader::ReadDatabaseError::Connect(_)
-            | reader::ReadDatabaseError::ConnectTimeout
-            | reader::ReadDatabaseError::ReadTimeout
-            | reader::ReadDatabaseError::TooManyObjects { .. }
-            | reader::ReadDatabaseError::Read(_) => StatusCode::BAD_REQUEST,
+        let code = match &err {
+            PostgresLoginCheckFailed::Reader(reader::ReadDatabaseError::LeakingEnvironment {
+                ..
+            }) => StatusCode::INTERNAL_SERVER_ERROR,
+            PostgresLoginCheckFailed::Reader(
+                reader::ReadDatabaseError::LoginRefused(_)
+                | reader::ReadDatabaseError::Unreachable(_)
+                | reader::ReadDatabaseError::DatabaseNotFound(_)
+                | reader::ReadDatabaseError::Tls(_)
+                | reader::ReadDatabaseError::Connect(_)
+                | reader::ReadDatabaseError::ConnectTimeout
+                | reader::ReadDatabaseError::ReadTimeout
+                | reader::ReadDatabaseError::TooManyObjects { .. }
+                | reader::ReadDatabaseError::Read(_),
+            )
+            | PostgresLoginCheckFailed::TimedOut => StatusCode::BAD_REQUEST,
         };
         ErrorModel::builder()
             .r#type("PostgresLoginCheckFailed")
@@ -708,7 +715,7 @@ pub async fn identify_postgres_database(
     reader::identify_database(&endpoint.connect_options(login))
         .await
         .map(Into::into)
-        .map_err(PostgresLoginCheckFailed)
+        .map_err(PostgresLoginCheckFailed::Reader)
 }
 
 /// Reads the database of a Postgres connection and stores what changed.
@@ -816,8 +823,10 @@ mod tests {
         columns: Vec<reader::Column>,
     ) -> reader::Database {
         reader::Database {
-            system_identifier: identity.system_identifier,
-            database_oid: identity.database_oid,
+            identity: reader::DatabaseIdentity {
+                system_identifier: identity.system_identifier,
+                database_oid: identity.database_oid,
+            },
             wal: None,
             schemas,
             relations,
@@ -1508,5 +1517,6 @@ mod tests {
         assert_eq!(profile("", "d"), None);
         assert_eq!(profile("db example", "d"), None);
         assert_eq!(profile("db.example.com", ""), None);
+        assert_eq!(profile("db.example.com", "sales\0options\0-c x=y"), None);
     }
 }

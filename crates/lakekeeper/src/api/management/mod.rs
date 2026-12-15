@@ -2694,8 +2694,8 @@ pub mod v1 {
     /// Replaces the endpoint of a connection: where its database is and how Lakekeeper secures the
     /// link to it. A field that the request leaves out gets its default. The request must also
     /// contain a username and password for the new endpoint. Lakekeeper connects to the database
-    /// with them before it saves the change. If they reach another database than before, Lakekeeper
-    /// matches that database's schemas, relations and columns by name the next time it reads it.
+    /// with them before it saves the change. If they reach another database than before, the next
+    /// sync of the connection matches the objects it finds there by name only.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "connection",

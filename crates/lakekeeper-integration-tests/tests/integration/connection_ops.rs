@@ -17,7 +17,7 @@ use lakekeeper::{
     },
     service::{
         ConnectionId, State,
-        authz::AllowAllAuthorizer,
+        authz::tests::HidingAuthorizer,
         connections::{ConnectionEndpoint, ConnectionLogin},
     },
 };
@@ -26,14 +26,14 @@ use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use serde_json::json;
 use sqlx::{AssertSqlSafe, PgPool, postgres::types::Oid};
 
-type Ctx = ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>;
-type Server = ApiServer<PostgresBackend, AllowAllAuthorizer, SecretsState>;
+type Ctx = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
+type Server = ApiServer<PostgresBackend, HidingAuthorizer, SecretsState>;
 
 async fn setup(pool: PgPool) -> (Ctx, ProjectId) {
     let (ctx, warehouse) = SetupTestCatalog::builder()
         .pool(pool)
         .storage_profile(memory_io_profile())
-        .authorizer(AllowAllAuthorizer::default())
+        .authorizer(HidingAuthorizer::new())
         .build()
         .setup()
         .await;
@@ -60,11 +60,13 @@ fn endpoint(pool: &PgPool, port: Option<u16>) -> serde_json::Value {
 
 fn login(pool: &PgPool, password: Option<&str>) -> ConnectionLogin {
     let url = url::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+    // The URL holds the password percent-encoded.
+    let url_password = percent_encoding::percent_decode_str(url.password().unwrap_or_default())
+        .decode_utf8()
+        .unwrap();
     ConnectionLogin::Password {
         username: pool.connect_options().get_username().to_string(),
-        password: password
-            .unwrap_or(url.password().unwrap_or_default())
-            .to_string(),
+        password: password.map_or_else(|| url_password.into_owned(), str::to_owned),
     }
 }
 
@@ -237,6 +239,26 @@ async fn test_connection_lifecycle(pool: PgPool) {
     .unwrap_err();
     assert_eq!(err.error.r#type, "PostgresLoginCheckFailed");
     assert_eq!(err.error.code, StatusCode::BAD_REQUEST.as_u16());
+
+    // A database name that the server does not have gets its own message.
+    let mut missing_database = endpoint(&pool, None);
+    missing_database["database"] = json!("lk_test_no_such_database");
+    let err = Server::update_connection_endpoint(
+        id,
+        UpdateConnectionEndpointRequest {
+            endpoint: serde_json::from_value(missing_database).unwrap(),
+            login: login(&pool, None),
+        },
+        ctx.clone(),
+        metadata(&project_id),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::BAD_REQUEST.as_u16());
+    assert_eq!(
+        err.error.message,
+        "The database server accepted the login but has no database with this name."
+    );
     let fetched = Server::get_connection(id, ctx.clone(), metadata(&project_id))
         .await
         .unwrap();
@@ -289,29 +311,25 @@ async fn stored_database_oid(pool: &PgPool, connection_id: ConnectionId) -> u32 
 #[lakekeeper_storage_postgres::db_test]
 async fn test_a_new_login_must_reach_the_same_database(pool: PgPool) {
     let (ctx, project_id) = setup(pool.clone()).await;
-    // Databases belong to the whole server, which other tests share. The fixed name lets a run drop
-    // what a failed run left behind.
-    let name = "lk_test_connection_login_same_database";
+    // Databases belong to the whole server, which other tests share, so the name is new for every
+    // run.
+    let name = format!("connection_{}", uuid::Uuid::now_v7().simple());
     let create_database = format!(r#"CREATE DATABASE "{name}" TEMPLATE template0"#);
-    let drop_database = format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#);
+    let drop_database = format!(r#"DROP DATABASE "{name}" WITH (FORCE)"#);
     let database_oid = async || -> u32 {
         sqlx::query_scalar::<_, Oid>("SELECT oid FROM pg_database WHERE datname = $1")
-            .bind(name)
+            .bind(&name)
             .fetch_one(&pool)
             .await
             .unwrap()
             .0
     };
-    sqlx::query(AssertSqlSafe(drop_database.clone()))
-        .execute(&pool)
-        .await
-        .unwrap();
     sqlx::query(AssertSqlSafe(create_database.clone()))
         .execute(&pool)
         .await
         .unwrap();
     let mut profile = endpoint(&pool, None);
-    profile["database"] = json!(name);
+    profile["database"] = json!(&name);
     let id = create(
         &ctx,
         &project_id,
@@ -447,4 +465,35 @@ async fn test_get_unknown_connection_is_not_found(pool: PgPool) {
         .unwrap_err();
     assert_eq!(err.error.r#type, "ConnectionNotFound");
     assert_eq!(err.error.code, StatusCode::NOT_FOUND.as_u16());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn test_list_shows_only_the_connections_the_caller_may_see(pool: PgPool) {
+    let (ctx, project_id) = setup(pool.clone()).await;
+    let mut ids = Vec::new();
+    for name in ["orders", "sales", "stock"] {
+        let created = create(
+            &ctx,
+            &project_id,
+            name,
+            endpoint(&pool, None),
+            login(&pool, None),
+        )
+        .await
+        .unwrap();
+        ids.push(created.connection_id);
+    }
+    ctx.v1_state.authz.hide(&format!("connection:{}", ids[1]));
+
+    let listed = Server::list_connections(ctx.clone(), metadata(&project_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .connections
+            .iter()
+            .map(|c| c.connection_id)
+            .collect::<Vec<_>>(),
+        vec![ids[0], ids[2]]
+    );
 }

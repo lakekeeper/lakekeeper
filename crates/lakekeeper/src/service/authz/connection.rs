@@ -37,7 +37,7 @@ pub enum CatalogConnectionAction {
     UpdateConnectionLogin,
     /// Change the connection's endpoint, and replace its login with one for the new endpoint.
     UpdateEndpoint {
-        #[audit(expands_to = "connection_type, host, port, database, tls_mode")]
+        #[audit(expands_to = "connection_type, host, port, database, tls_mode, root_certificate")]
         endpoint: ConnectionEndpoint,
     },
 }

@@ -187,6 +187,10 @@
                 "format": "int64",
                 "description": "The database port the client requested for a connection."
               },
+              "root_certificate": {
+                "type": "boolean",
+                "description": "`true` when the client gave a connection a root certificate to check the database's TLS\ncertificate with."
+              },
               "tls_mode": {
                 "$ref": "#/$defs/PostgresTlsMode",
                 "description": "How the client asked a connection to secure its link to the database."
@@ -637,6 +641,10 @@
                 "type": "integer",
                 "format": "int64",
                 "description": "The database port the client requested for a connection."
+              },
+              "root_certificate": {
+                "type": "boolean",
+                "description": "`true` when the client gave a connection a root certificate to check the database's TLS\ncertificate with."
               },
               "tls_mode": {
                 "$ref": "#/$defs/PostgresTlsMode",

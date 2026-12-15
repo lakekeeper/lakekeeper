@@ -77,11 +77,7 @@ pub struct DatabaseIdentity {
 /// out with everything in it, including tables that users created there later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Database {
-    /// Identifies the cluster. Together with `database_oid`, it identifies the database. The pair
-    /// changes after `pg_upgrade` or a restore from a dump into a new database; a physical
-    /// copy, such as a base backup, keeps it.
-    pub system_identifier: i64,
-    pub database_oid: u32,
+    pub identity: DatabaseIdentity,
     /// The server's WAL position and timeline at the end of the read. On a standby, the position is
     /// the WAL replayed so far, and the timeline can stay the old one for a while after a failover.
     /// `None` if the server refuses to give them, as Amazon Aurora does on its read replicas, and
@@ -151,6 +147,8 @@ pub enum ReadDatabaseError {
     LoginRefused(#[source] sqlx::Error),
     #[error("Could not reach the database server at the configured host and port")]
     Unreachable(#[source] sqlx::Error),
+    #[error("The database server accepted the login but has no database with this name.")]
+    DatabaseNotFound(#[source] sqlx::Error),
     #[error(
         "The TLS connection to the database failed. Check the TLS mode and the root certificate. The server's certificate must not be a CA certificate, which `openssl req -x509` makes by default: sign it with a separate CA and give that CA as the root certificate. With `verify-full`, the certificate must also list the connection's host as a subject alternative name. The common name is not checked."
     )]
@@ -265,10 +263,15 @@ fn connect_error(e: sqlx::Error) -> ReadDatabaseError {
     // SQLSTATE class 28 covers a wrong password and a login that pg_hba.conf rejects, for example
     // one without TLS where the server requires it. A login without the CONNECT privilege on the
     // database gets 42501.
-    let login_refused = e
+    let code = e
         .as_database_error()
         .and_then(|d| d.code())
+        .map(std::borrow::Cow::into_owned);
+    let login_refused = code
+        .as_deref()
         .is_some_and(|code| code.starts_with("28") || code == "42501");
+    // The server looks the database up only after it accepted the login.
+    let database_not_found = code.as_deref() == Some("3D000");
     // rustls reports a failed handshake, such as an untrusted certificate, as an I/O error of
     // this kind.
     let tls_handshake = matches!(
@@ -277,6 +280,8 @@ fn connect_error(e: sqlx::Error) -> ReadDatabaseError {
     );
     if login_refused {
         ReadDatabaseError::LoginRefused(e)
+    } else if database_not_found {
+        ReadDatabaseError::DatabaseNotFound(e)
     } else if tls_handshake || matches!(e, sqlx::Error::Tls(_)) {
         ReadDatabaseError::Tls(e)
     } else if matches!(e, sqlx::Error::Io(_)) {
@@ -320,10 +325,7 @@ pub async fn read_database_with(
     .execute(&mut *transaction)
     .await?;
 
-    let DatabaseIdentity {
-        system_identifier,
-        database_oid,
-    } = identity(&mut transaction).await?;
+    let identity = identity(&mut transaction).await?;
 
     // initdb gives its schemas oids below 16384, and of these only `public` holds user objects. The
     // oid filter removes the others, also those that a fork of Postgres creates at initdb under its
@@ -442,8 +444,7 @@ pub async fn read_database_with(
     transaction.rollback().await?;
 
     Ok(Database {
-        system_identifier,
-        database_oid,
+        identity,
         wal,
         schemas: schemas
             .into_iter()

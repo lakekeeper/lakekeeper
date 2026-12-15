@@ -263,6 +263,9 @@ pub enum ActionContextKey {
     RequestedSourceId(String),
     /// The resource kinds the request reaches.
     ResourceTypes(Vec<Wire<ResourceType>>),
+    /// `true` when the client gave a connection a root certificate to check the database's TLS
+    /// certificate with.
+    RootCertificate(bool),
     /// `included` when the addressed resource's own grants are in range, `excluded` when only those beneath it are.
     RootLevel(Wire<RootLevelGrants>),
     /// Where the entity is being moved from: for a namespace, its current full path; for a

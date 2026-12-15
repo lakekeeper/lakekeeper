@@ -77,11 +77,14 @@ pub(crate) async fn create_connection(
             _ => e.into_catalog_backend_error().into(),
         },
     )?;
-    let database = connections::PostgresDatabase {
-        identity: database,
-        wal: None,
+    let database = StoredPostgresDatabase {
+        database: connections::PostgresDatabase {
+            identity: database,
+            wal: None,
+        },
+        objects_from_other_database: false,
     };
-    upsert_postgres_database(connection.connection_id, database, false, transaction).await?;
+    upsert_postgres_database(connection.connection_id, &database, transaction).await?;
     Ok(connection)
 }
 
@@ -106,7 +109,9 @@ pub(crate) async fn get_connection<'e, 'c: 'e, E: sqlx::Executor<'c, Database = 
     Ok(row.map(connections::Connection::from))
 }
 
-/// A row of `connection_postgres_database`.
+/// A row of `connection_postgres_database`. Every connection has one from its creation on. It is
+/// written only in the transaction that creates the connection or under the connection's lock from
+/// [`lock_connection`], so a reader that holds the lock sees it match the connection.
 struct StoredPostgresDatabase {
     database: connections::PostgresDatabase,
     objects_from_other_database: bool,
@@ -115,7 +120,7 @@ struct StoredPostgresDatabase {
 async fn get_postgres_database(
     connection_id: ConnectionId,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<Option<StoredPostgresDatabase>, CatalogBackendError> {
+) -> Result<StoredPostgresDatabase, CatalogBackendError> {
     let row = sqlx::query!(
         r#"
         SELECT system_identifier, database_oid, wal_position, wal_timeline,
@@ -125,30 +130,33 @@ async fn get_postgres_database(
         "#,
         *connection_id
     )
-    .fetch_optional(&mut **transaction)
+    .fetch_one(&mut **transaction)
     .await
     .map_err(DBErrorHandler::into_catalog_backend_error)?;
-    Ok(row.map(|r| StoredPostgresDatabase {
+    Ok(StoredPostgresDatabase {
         database: connections::PostgresDatabase {
             identity: connections::PostgresDatabaseIdentity {
-                system_identifier: r.system_identifier,
-                database_oid: r.database_oid.0,
+                system_identifier: row.system_identifier,
+                database_oid: row.database_oid.0,
             },
-            wal: r
+            wal: row
                 .wal_position
-                .zip(r.wal_timeline)
+                .zip(row.wal_timeline)
                 .map(|(position, timeline)| Wal { position, timeline }),
         },
-        objects_from_other_database: r.objects_from_other_database,
-    }))
+        objects_from_other_database: row.objects_from_other_database,
+    })
 }
 
 async fn upsert_postgres_database(
     connection_id: ConnectionId,
-    database: connections::PostgresDatabase,
-    objects_from_other_database: bool,
+    stored: &StoredPostgresDatabase,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), CatalogBackendError> {
+    let StoredPostgresDatabase {
+        database,
+        objects_from_other_database,
+    } = stored;
     sqlx::query!(
         r#"
         INSERT INTO connection_postgres_database (connection_id, system_identifier, database_oid,
@@ -166,7 +174,7 @@ async fn upsert_postgres_database(
         Oid(database.identity.database_oid) as _,
         database.wal.map(|wal| wal.position),
         database.wal.map(|wal| wal.timeline),
-        objects_from_other_database,
+        *objects_from_other_database,
     )
     .execute(&mut **transaction)
     .await
@@ -237,7 +245,7 @@ pub(crate) async fn update_connection(
         .await?
         .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id))?;
     let stored = get_postgres_database(connection_id, transaction).await?;
-    let write = update.apply(&current, stored.as_ref().map(|s| &s.database.identity))?;
+    let write = update.apply(&current, &stored.database.identity)?;
 
     let updated = sqlx::query_as!(
         ConnectionRow,
@@ -265,15 +273,18 @@ pub(crate) async fn update_connection(
         },
     )?;
     if let Some(identity) = write.new_database {
-        let database = connections::PostgresDatabase {
-            identity,
-            wal: None,
+        let database = StoredPostgresDatabase {
+            database: connections::PostgresDatabase {
+                identity,
+                wal: None,
+            },
+            objects_from_other_database: true,
         };
-        upsert_postgres_database(connection_id, database, true, transaction).await?;
+        upsert_postgres_database(connection_id, &database, transaction).await?;
     }
     Ok(connections::UpdatedConnection {
         connection: updated.into(),
-        replaced_secret_id: (current.secret_id != write.secret_id).then_some(current.secret_id),
+        previous_secret_id: write.previous_secret_id,
     })
 }
 
@@ -288,10 +299,8 @@ pub(crate) async fn load_postgres_objects(
         .await?
         .ok_or_else(|| connections::ConnectionIdNotFound::new(connection_id))?;
 
-    let database = get_postgres_database(connection_id, transaction)
-        .await?
-        .filter(|stored| !stored.objects_from_other_database)
-        .map(|stored| stored.database);
+    let stored = get_postgres_database(connection_id, transaction).await?;
+    let database = (!stored.objects_from_other_database).then_some(stored.database);
 
     let schemas = sqlx::query!(
         r#"
@@ -389,7 +398,11 @@ pub(crate) async fn apply_postgres_discovery(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), connections::StorePostgresDiscoveryError> {
     if let Some(database) = changes.upsert_database {
-        upsert_postgres_database(connection_id, database, false, transaction).await?;
+        let database = StoredPostgresDatabase {
+            database,
+            objects_from_other_database: false,
+        };
+        upsert_postgres_database(connection_id, &database, transaction).await?;
     }
 
     sqlx::query!(
@@ -717,7 +730,7 @@ mod tests {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let project_id = create_project(&state).await;
         let connection = create(&state, request(&project_id, "sales")).await.unwrap();
-        // A newer release may store a field that this one does not know.
+        // A key that the profile type does not know shows whether the rename wrote the profile.
         sqlx::query(
             r#"UPDATE connection SET profile = profile || '{"from-a-newer-release": true}'
             WHERE connection_id = $1"#,
@@ -1447,6 +1460,48 @@ mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
+    async fn a_sync_stores_nothing_if_the_connection_changed_after_it_began(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let project_id = create_project(&state).await;
+        let connection_id = create(&state, request(&project_id, "self"))
+            .await
+            .unwrap()
+            .connection_id;
+        sqlx::raw_sql("CREATE SCHEMA shop; CREATE TABLE shop.orders (id int)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let connection_before_read = read_connection(&state, connection_id).await;
+        let read = read_shop(&pool).await;
+        let stored_before = load(&state, connection_id).await;
+
+        let updated = update(
+            &state,
+            connection_id,
+            ConnectionUpdate::Rename("renamed".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            updated.connection.version,
+            connection_before_read.version + 1
+        );
+
+        let err = store_postgres_discovery::<PostgresBackend>(
+            &connection_before_read,
+            &read,
+            Utc::now(),
+            state.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SyncPostgresConnectionError::ConnectionChanged(id) if id == connection_id)
+        );
+        assert_eq!(load(&state, connection_id).await, stored_before);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
     async fn a_new_endpoint_to_another_database_makes_the_next_sync_match_by_name(
         pool: sqlx::PgPool,
     ) {
@@ -1461,6 +1516,7 @@ mod tests {
         let t0 = Utc::now().trunc_subsecs(6);
         let first = sync(&pool, &state, connection_id, t0).await;
         let read = first.database.unwrap();
+        assert!(read.wal.is_some());
         let orders = relation(&first, "orders").relation_id;
         let new_endpoint = |database| ConnectionUpdate::Endpoint {
             endpoint: connection.profile.endpoint(),
@@ -1482,24 +1538,30 @@ mod tests {
         update(&state, connection_id, new_endpoint(other))
             .await
             .unwrap();
-        let err = update(
-            &state,
-            connection_id,
-            ConnectionUpdate::Login {
-                secret_id: SecretId::from(Uuid::now_v7()),
-                endpoint: connection.profile.endpoint(),
-                database: read.identity,
-            },
-        )
-        .await
-        .unwrap_err();
+        let new_login = |database| ConnectionUpdate::Login {
+            secret_id: SecretId::from(Uuid::now_v7()),
+            endpoint: connection.profile.endpoint(),
+            database,
+        };
+        let err = update(&state, connection_id, new_login(read.identity))
+            .await
+            .unwrap_err();
         assert!(matches!(
             err,
             UpdateConnectionError::LoginReachesAnotherDatabase(_)
         ));
+        update(&state, connection_id, new_login(other))
+            .await
+            .unwrap();
 
-        // Back on the first database, the stored objects still came from the other one, so the
-        // next sync matches by name only: the renamed table gets a new id.
+        // A second new endpoint to the same database leaves the next sync on names.
+        update(&state, connection_id, new_endpoint(other))
+            .await
+            .unwrap();
+        assert_eq!(load(&state, connection_id).await.database, None);
+
+        // An endpoint change to another database leaves the next sync on names, even if it leads
+        // back to the database that the stored objects came from: the renamed table gets a new id.
         update(&state, connection_id, new_endpoint(read.identity))
             .await
             .unwrap();

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use iceberg_ext::catalog::rest::IcebergErrorResponse;
+use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -24,11 +24,11 @@ use crate::{
         },
         connections::{
             self, ConnectionEndpoint, ConnectionLogin, ConnectionProfile, ConnectionSettings,
-            ConnectionUpdate, PostgresDatabaseIdentity, UpdatedConnection,
-            identify_postgres_database,
+            ConnectionUpdate, PostgresDatabaseIdentity, PostgresLoginCheckFailed,
+            UpdatedConnection, identify_postgres_database,
         },
         events::{APIEventContext, context::Unresolved},
-        storage::validation::{ProbeDeadlines, ProbeTarget},
+        storage::validation::ProbeDeadlines,
     },
 };
 
@@ -57,6 +57,8 @@ pub struct Connection {
     pub name: String,
     pub profile: ConnectionProfile,
     pub created_at: DateTime<Utc>,
+    /// When the connection last changed, through a request or through a sync that found changed
+    /// objects in the database. Absent if it never changed.
     pub updated_at: Option<DateTime<Utc>>,
 }
 
@@ -340,7 +342,7 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
         replace_login::<C, S>(
             context.v1_state.catalog,
             &context.v1_state.secrets,
-            connection_id,
+            &connection,
             request.login,
             |secret_id| ConnectionUpdate::Login {
                 secret_id,
@@ -372,12 +374,12 @@ pub trait ConnectionService<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &event_ctx,
         )
         .await;
-        let (event_ctx, _connection) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, connection) = event_ctx.record_authorization_result(authz_result)?;
         let database = check_login(&endpoint, login.clone(), event_ctx.request_metadata()).await?;
         replace_login::<C, S>(
             context.v1_state.catalog,
             &context.v1_state.secrets,
-            connection_id,
+            &connection,
             login,
             |secret_id| ConnectionUpdate::Endpoint {
                 endpoint,
@@ -399,13 +401,14 @@ async fn check_login(
     request_metadata: &RequestMetadata,
 ) -> Result<PostgresDatabaseIdentity> {
     let ConnectionEndpoint::Postgres(endpoint) = endpoint;
-    ProbeDeadlines::from_request_limit(request_metadata.received_at(), CONFIG.max_request_time)
-        .probe_reaching(
-            ProbeTarget::ConnectionDatabase,
-            identify_postgres_database(endpoint, login),
-        )
+    let deadline =
+        ProbeDeadlines::from_request_limit(request_metadata.received_at(), CONFIG.max_request_time)
+            .probes;
+    let identity = tokio::time::timeout_at(deadline, identify_postgres_database(endpoint, login))
         .await
-        .map_err(Into::into)
+        .unwrap_or(Err(PostgresLoginCheckFailed::TimedOut))
+        .map_err(ErrorModel::from)?;
+    Ok(identity)
 }
 
 async fn authorize_connection_action<A: Authorizer, C: CatalogStore>(
@@ -467,19 +470,21 @@ async fn update_connection<C: CatalogStore>(
 
 /// Stores `login` in the secret store and saves the update that `update` builds from the new
 /// login's id. After the commit, deletes the login that the update replaced. If the update failed,
-/// deletes the new login, unless the commit may have been applied.
+/// deletes the new login, unless the commit may have been applied. `connection` is the connection
+/// as read before the update.
 async fn replace_login<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secrets: &S,
-    connection_id: ConnectionId,
+    connection: &connections::Connection,
     login: ConnectionLogin,
     update: impl FnOnce(SecretId) -> ConnectionUpdate,
 ) -> Result<Connection> {
+    let connection_id = connection.connection_id;
     let secret_id = secrets.create_secret_impl(login).await?;
     match update_connection::<C>(catalog_state, connection_id, update(secret_id)).await {
         Ok(updated) => {
-            if let Some(replaced) = updated.replaced_secret_id {
-                delete_secret_best_effort(secrets, replaced, Some(connection_id)).await;
+            if let Some(previous) = updated.previous_secret_id {
+                delete_secret_best_effort(secrets, previous, Some(connection_id)).await;
             }
             Ok(updated.connection.into())
         }
@@ -487,8 +492,9 @@ async fn replace_login<C: CatalogStore, S: SecretStore>(
             if error.error.r#type == COMMIT_STATE_UNKNOWN_ERROR_TYPE {
                 tracing::error!(
                     %connection_id,
-                    %secret_id,
-                    "A login change of a connection may have been committed, skipping cleanup"
+                    new_secret_id = %secret_id,
+                    old_secret_id = %connection.secret_id,
+                    "Saving a new login of a connection may have been committed or not, so both logins stay in the secret store. The one that the connection does not use is orphaned."
                 );
             } else {
                 delete_secret_best_effort(secrets, secret_id, Some(connection_id)).await;
@@ -591,4 +597,43 @@ async fn clean_up_failed_connection_creation<A: Authorizer, S: SecretStore>(
             .ok();
     }
     delete_secret_best_effort(secrets, secret_id, connection_id).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::connections::{PostgresEndpoint, PostgresHost, PostgresTlsMode};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_check_fails_in_time_if_the_database_never_answers() {
+        // Accepts the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let endpoint = ConnectionEndpoint::Postgres(PostgresEndpoint {
+            host: PostgresHost::try_from("127.0.0.1".to_string()).unwrap(),
+            port,
+            database: "sales".to_string(),
+            tls_mode: PostgresTlsMode::Disable,
+            root_certificate: None,
+        });
+        let login = ConnectionLogin::Password {
+            username: "lakekeeper".to_string(),
+            password: "secret".to_string(),
+        };
+
+        let error = check_login(&endpoint, login, &RequestMetadata::new_unauthenticated())
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(error.code, 400);
+        assert_eq!(error.r#type, "PostgresLoginCheckFailed");
+        assert_eq!(
+            error.message,
+            PostgresLoginCheckFailed::TimedOut.to_string()
+        );
+    }
 }

@@ -28,10 +28,11 @@ pub struct Connection {
     pub name: String,
     pub profile: ConnectionProfile,
     pub secret_id: SecretId,
-    /// Raised by every change to the connection. A sync stores nothing if it changed after the
-    /// sync began.
+    /// Raised by every change to the connection and by every sync that stores changes. A sync
+    /// stores nothing if the version changed after the sync began.
     pub version: i64,
     pub created_at: DateTime<Utc>,
+    /// Set whenever [`Self::version`] is raised.
     pub updated_at: Option<DateTime<Utc>>,
 }
 
@@ -104,7 +105,7 @@ impl ConnectionProfile {
 impl ConnectionEndpoint {
     /// What the audit log records about a requested endpoint.
     #[must_use]
-    pub fn context(&self) -> [ActionContextKey; 5] {
+    pub fn context(&self) -> [ActionContextKey; 6] {
         let Self::Postgres(endpoint) = self;
         [
             ActionContextKey::ConnectionType(ConnectionType::Postgres.as_wire()),
@@ -112,6 +113,7 @@ impl ConnectionEndpoint {
             ActionContextKey::Port(i64::from(endpoint.port)),
             ActionContextKey::Database(endpoint.database.clone()),
             ActionContextKey::TlsMode(endpoint.tls_mode.as_wire()),
+            ActionContextKey::RootCertificate(endpoint.root_certificate.is_some()),
         ]
     }
 }
@@ -122,6 +124,7 @@ impl ConnectionEndpoint {
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ConnectionLogin {
     Password {
+        #[serde(deserialize_with = "username")]
         username: String,
         #[redact]
         password: String,
@@ -129,6 +132,18 @@ pub enum ConnectionLogin {
 }
 
 impl SecretInStorage for ConnectionLogin {}
+
+/// A NUL character would end the user name early in the database's startup message, and the rest
+/// would set other parameters.
+fn username<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let username = String::deserialize(deserializer)?;
+    if username.contains('\0') {
+        return Err(serde::de::Error::custom(
+            "The user name must not contain a NUL character",
+        ));
+    }
+    Ok(username)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, typed_builder::TypedBuilder)]
 pub struct CreateConnectionRequest {
@@ -168,6 +183,8 @@ pub struct ConnectionWrite {
     /// `None` keeps the stored profile as it is.
     pub profile: Option<ConnectionProfile>,
     pub secret_id: SecretId,
+    /// The login that the update replaces.
+    pub previous_secret_id: Option<SecretId>,
     /// The database that a new endpoint reaches, if it is not the stored one. From then on a new
     /// login must reach it, and the next sync matches objects by name only.
     pub new_database: Option<PostgresDatabaseIdentity>,
@@ -175,8 +192,8 @@ pub struct ConnectionWrite {
 
 impl ConnectionUpdate {
     /// Applies the change to `connection`. `stored_database` is the database that a new login must
-    /// reach: the one that the login reached at creation or at the last change of the endpoint, or
-    /// that the last sync read.
+    /// reach: the one that the login reached at creation or at the last change of the endpoint to
+    /// another database, or that the last sync read.
     ///
     /// # Errors
     /// A new login fails if the endpoint changed after Lakekeeper tested the login, or if the login
@@ -184,12 +201,13 @@ impl ConnectionUpdate {
     pub fn apply(
         self,
         connection: &Connection,
-        stored_database: Option<&PostgresDatabaseIdentity>,
+        stored_database: &PostgresDatabaseIdentity,
     ) -> Result<ConnectionWrite, UpdateConnectionError> {
         let mut write = ConnectionWrite {
             name: connection.name.clone(),
             profile: None,
             secret_id: connection.secret_id,
+            previous_secret_id: None,
             new_database: None,
         };
         match self {
@@ -205,10 +223,14 @@ impl ConnectionUpdate {
                 if connection.profile.endpoint() != endpoint {
                     return Err(ConnectionEndpointChanged::new(connection.connection_id).into());
                 }
-                if stored_database != Some(&database) {
+                // Only the right to change the endpoint may move a connection to another database,
+                // and a login change needs less. A sync that finds another database behind the
+                // stored endpoint and login keeps it: no request chose it.
+                if *stored_database != database {
                     return Err(LoginReachesAnotherDatabase::new(connection.connection_id).into());
                 }
                 write.secret_id = secret_id;
+                write.previous_secret_id = Some(connection.secret_id);
             }
             Self::Endpoint {
                 endpoint,
@@ -217,7 +239,8 @@ impl ConnectionUpdate {
             } => {
                 write.profile = Some(connection.profile.clone().with_endpoint(endpoint));
                 write.secret_id = secret_id;
-                write.new_database = (stored_database != Some(&database)).then_some(database);
+                write.previous_secret_id = Some(connection.secret_id);
+                write.new_database = (*stored_database != database).then_some(database);
             }
         }
         Ok(write)
@@ -229,7 +252,7 @@ impl ConnectionUpdate {
 pub struct UpdatedConnection {
     pub connection: Connection,
     /// The login that the update replaced. Delete it from the secret store after the commit.
-    pub replaced_secret_id: Option<SecretId>,
+    pub previous_secret_id: Option<SecretId>,
 }
 
 #[derive(thiserror::Error, Debug, PartialEq)]
@@ -327,7 +350,7 @@ impl From<ConnectionEndpointChanged> for ErrorModel {
 
 #[derive(thiserror::Error, Debug, PartialEq)]
 #[error(
-    "The new login reaches a different database than connection '{connection_id}' reached before. The database may have been created again, restored from a dump or upgraded with pg_upgrade, or the address may lead to another server now. To use the database that the new login reaches, set the connection's endpoint again with this login. That needs the right to change the endpoint."
+    "The new login reaches a different database than connection '{connection_id}' reached before. The database may have been created again, restored from a dump or upgraded with pg_upgrade. Or the address may lead to another server now, for example to another node of a cluster, or through a connection pooler or proxy that routes this username to another server. To use the database that the new login reaches, set the connection's endpoint again with this login. That needs the right to change the endpoint."
 )]
 pub struct LoginReachesAnotherDatabase {
     pub connection_id: ConnectionId,
@@ -426,7 +449,7 @@ mod tests {
 
         // The endpoint changed between the login check and the update.
         let err = login(endpoint("orders"), SALES)
-            .apply(&connection, Some(&SALES))
+            .apply(&connection, &SALES)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -434,19 +457,17 @@ mod tests {
                 if connection_id == connection.connection_id
         ));
 
-        for stored in [Some(&SALES_CREATED_AGAIN), None] {
-            let err = login(endpoint("sales"), SALES)
-                .apply(&connection, stored)
-                .unwrap_err();
-            assert!(matches!(
-                err,
-                UpdateConnectionError::LoginReachesAnotherDatabase(LoginReachesAnotherDatabase { connection_id, .. })
-                    if connection_id == connection.connection_id
-            ));
-        }
+        let err = login(endpoint("sales"), SALES)
+            .apply(&connection, &SALES_CREATED_AGAIN)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            UpdateConnectionError::LoginReachesAnotherDatabase(LoginReachesAnotherDatabase { connection_id, .. })
+                if connection_id == connection.connection_id
+        ));
 
         let write = login(endpoint("sales"), SALES)
-            .apply(&connection, Some(&SALES))
+            .apply(&connection, &SALES)
             .unwrap();
         assert_eq!(
             write,
@@ -454,6 +475,7 @@ mod tests {
                 name: connection.name.clone(),
                 profile: None,
                 secret_id,
+                previous_secret_id: Some(connection.secret_id),
                 new_database: None,
             }
         );
@@ -470,21 +492,20 @@ mod tests {
         };
         let profile = Some(connection.profile.clone().with_endpoint(endpoint("sales")));
 
-        let write = new_endpoint(SALES)
-            .apply(&connection, Some(&SALES))
-            .unwrap();
+        let write = new_endpoint(SALES).apply(&connection, &SALES).unwrap();
         assert_eq!(
             write,
             ConnectionWrite {
                 name: connection.name.clone(),
                 profile: profile.clone(),
                 secret_id,
+                previous_secret_id: Some(connection.secret_id),
                 new_database: None,
             }
         );
 
         let write = new_endpoint(SALES_CREATED_AGAIN)
-            .apply(&connection, Some(&SALES))
+            .apply(&connection, &SALES)
             .unwrap();
         assert_eq!(
             write,
@@ -492,8 +513,20 @@ mod tests {
                 name: connection.name.clone(),
                 profile,
                 secret_id,
+                previous_secret_id: Some(connection.secret_id),
                 new_database: Some(SALES_CREATED_AGAIN),
             }
         );
+    }
+
+    #[test]
+    fn a_user_name_with_a_nul_character_is_refused() {
+        let login = |username: &str| {
+            serde_json::from_value::<ConnectionLogin>(serde_json::json!({
+                "type": "password", "username": username, "password": "secret"
+            }))
+        };
+        assert!(login("alice").is_ok());
+        assert!(login("alice\0options\0-c x=y").is_err());
     }
 }

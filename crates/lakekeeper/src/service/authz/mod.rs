@@ -568,7 +568,7 @@ pub enum CatalogProjectAction {
         name: Option<String>,
         /// Where the connection reaches its database.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[audit(expands_to = "connection_type, host, port, database, tls_mode")]
+        #[audit(expands_to = "connection_type, host, port, database, tls_mode, root_certificate")]
         endpoint: Option<ConnectionEndpoint>,
     },
     /// List the connections in this project.
@@ -3033,7 +3033,7 @@ where
         parent_project_id: ArcProjectId,
     ) -> Result<()>;
 
-    /// Hook that is called when a connection is deleted, or when its creation failed after
+    /// Hook that is called when the creation of a connection failed after
     /// [`Self::create_connection`]. Removes its permissions.
     async fn delete_connection(
         &self,
