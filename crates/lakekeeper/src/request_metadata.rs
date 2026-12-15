@@ -285,6 +285,12 @@ impl RequestMetadata {
         self.idempotency_key.as_ref()
     }
 
+    /// Mark the request as authenticated by the SCIM bearer token.
+    pub(crate) fn set_scim_actor(&mut self) -> &mut Self {
+        self.actor = InternalActor::Scim;
+        self
+    }
+
     /// Set the roles the caller's token carries. Written by the auth middleware
     /// after the token is verified.
     pub fn set_token_roles(&mut self, roles: XXHashSet<ArcRoleIdent>) -> &mut Self {
@@ -330,7 +336,9 @@ impl RequestMetadata {
         match &self.actor {
             InternalActor::External(Actor::Principal(user_id)) => Some(user_id),
             InternalActor::External(Actor::Role { principal, .. }) => Some(principal),
-            InternalActor::External(Actor::Anonymous) | InternalActor::LakekeeperInternal => None,
+            InternalActor::External(Actor::Anonymous)
+            | InternalActor::LakekeeperInternal
+            | InternalActor::Scim => None,
         }
     }
 
@@ -605,7 +613,7 @@ impl RequestMetadata {
     pub fn actor(&self) -> &Actor {
         match &self.actor {
             InternalActor::External(actor) => actor,
-            InternalActor::LakekeeperInternal => ANONYMOUS_ACTOR,
+            InternalActor::LakekeeperInternal | InternalActor::Scim => ANONYMOUS_ACTOR,
         }
     }
 

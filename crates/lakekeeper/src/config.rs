@@ -1375,7 +1375,7 @@ impl fmt::Debug for ScimConfig {
 /// Which SCIM User field holds the subject used in the Lakekeeper user ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ScimSubjectAttribute {
+pub enum ScimSubjectAttribute {
     /// Use the SCIM `externalId`.
     #[default]
     ExternalId,
@@ -1385,7 +1385,7 @@ pub(crate) enum ScimSubjectAttribute {
 
 /// Validated SCIM settings for a running server.
 #[derive(Clone)]
-pub(crate) struct ScimRuntimeConfig {
+pub struct ScimRuntimeConfig {
     pub token: Arc<str>,
     pub idp_id: String,
     pub project_id: ArcProjectId,

@@ -74,6 +74,7 @@ async fn router(ctx: TestContext, authenticator: Option<SubjectTokenAuthenticato
         instance_admin_membership: Arc::new(ConfiguredInstanceAdmins::new(HashSet::new())),
         admission_gates: AdmissionGates::default(),
         management_api_extensions: Vec::new(),
+        scim_config: None,
     })
     .await
     .unwrap()

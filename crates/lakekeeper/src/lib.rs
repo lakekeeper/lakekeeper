@@ -30,7 +30,7 @@ pub mod server;
 pub mod service;
 pub use config::{
     AuthZBackend, CONFIG, DEFAULT_PROJECT_ID, KubernetesSubjectSource, MatchedEngines,
-    SecretBackend, TrinoEngineConfig, TrustedEngine,
+    ScimRuntimeConfig, ScimSubjectAttribute, SecretBackend, TrinoEngineConfig, TrustedEngine,
 };
 pub use service::{ProjectId, SecretId, WarehouseId};
 

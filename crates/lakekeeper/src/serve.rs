@@ -657,6 +657,9 @@ async fn serve_inner<
             instance_admin_membership: Arc::new(ConfiguredInstanceAdmins::from_config()),
             admission_gates,
             management_api_extensions,
+            scim_config: CONFIG
+                .scim
+                .resolve_runtime(crate::DEFAULT_PROJECT_ID.clone())?,
         })
         .await?;
         modify_router_fn.unwrap_or(std::convert::identity)(router)

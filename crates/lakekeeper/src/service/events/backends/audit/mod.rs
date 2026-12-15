@@ -101,6 +101,7 @@ pub enum ActorType {
     Principal,
     AssumedRole,
     LakekeeperInternal,
+    Scim,
 }
 
 /// The `record_type` value: which shape a record has. Consumers route on this field alone.

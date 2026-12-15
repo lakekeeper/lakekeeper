@@ -58,6 +58,7 @@ pub enum Actor {
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::From, strum_macros::Display)]
 pub(crate) enum InternalActor {
     LakekeeperInternal,
+    Scim,
     External(Actor),
 }
 
@@ -1371,7 +1372,7 @@ impl InternalActor {
     #[inline]
     pub(crate) fn is_authenticated(&self) -> bool {
         match self {
-            InternalActor::LakekeeperInternal => true,
+            InternalActor::LakekeeperInternal | InternalActor::Scim => true,
             InternalActor::External(actor) => actor.is_authenticated(),
         }
     }

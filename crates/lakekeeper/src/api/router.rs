@@ -146,6 +146,9 @@ pub struct RouterArgs<C: CatalogStore, A: Authorizer + Clone, S: SecretStore, N:
     pub admission_gates: AdmissionGates,
     /// Routes added to the management API, behind the same layers as its own routes.
     pub management_api_extensions: Vec<ArcManagementApiExtension<A, C, S>>,
+    /// SCIM API settings. When set, the SCIM API is mounted at `/scim/v2`
+    /// with its own bearer-token authentication.
+    pub scim_config: Option<crate::config::ScimRuntimeConfig>,
 }
 
 impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore, N: Authenticator + Debug> Debug
@@ -169,6 +172,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore, N: Authenticator + 
             .field("instance_admin_membership", &self.instance_admin_membership)
             .field("admission_gates", &self.admission_gates)
             .field("management_api_extensions", &self.management_api_extensions)
+            .field("scim_config", &self.scim_config)
             .finish()
     }
 }
@@ -197,6 +201,7 @@ pub async fn new_full_router<
         instance_admin_membership,
         admission_gates,
         management_api_extensions,
+        scim_config,
     }: RouterArgs<C, A, S, N>,
 ) -> anyhow::Result<Router> {
     let authentication = ServerAuthentication::of(authenticator.as_ref());
@@ -244,10 +249,19 @@ pub async fn new_full_router<
         option_layer(None)
     };
 
-    let router = Router::new()
+    let authenticated_api = Router::new()
         .nest("/catalog/v1", v1_routes)
         .nest("/management/v1", management_routes)
-        .nest("/lakekeeper/v1", generic_table_routes);
+        .nest("/lakekeeper/v1", generic_table_routes)
+        .layer(axum::middleware::from_fn_with_state(
+            endpoint_statistics_tracker_tx,
+            crate::service::endpoint_statistics::endpoint_statistics_middleware_fn,
+        ))
+        .layer(maybe_auth_layer);
+    let mut router = Router::new().merge(authenticated_api);
+    if let Some(scim_config) = scim_config {
+        router = router.nest("/scim/v2", crate::api::scim::router(scim_config));
+    }
     // Applied before `/health` is added so liveness/readiness probes are unaffected.
     let mut router = with_maintenance_gate(router, authorizer.read_only_post_paths())
         .layer(DefaultBodyLimit::max(CONFIG.max_request_body_size));
@@ -257,18 +271,11 @@ pub async fn new_full_router<
         router = router.layer(axum::middleware::from_fn(print_request_body));
     }
 
-    // Wraps the authentication layer, so that a request rejected there carries
+    // Wraps the authentication layers, so that a request rejected there carries
     // the cache directives too. `/health` is mounted below, outside the wrap.
-    let router = set_cache_directives(
-        router
-            .layer(axum::middleware::from_fn_with_state(
-                endpoint_statistics_tracker_tx,
-                crate::service::endpoint_statistics::endpoint_statistics_middleware_fn,
-            ))
-            .layer(maybe_auth_layer),
-    )
-    // Add health later so that it is not authenticated
-    .route("/health", health_route(service_health_provider));
+    let router = set_cache_directives(router)
+        // Add health later so that it is not authenticated
+        .route("/health", health_route(service_health_provider));
 
     let router = maybe_merge_swagger_router(
         router,
