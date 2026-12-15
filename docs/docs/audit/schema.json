@@ -656,7 +656,8 @@
         "anonymous",
         "assumed_role",
         "lakekeeper_internal",
-        "principal"
+        "principal",
+        "scim"
       ],
       "x-audit-kind": "enum",
       "x-audit-field": "actor_type"
@@ -1938,6 +1939,24 @@
         "excluded": "Only grants held below the addressed resource are in range.",
         "included": "The request's range extends to the addressed resource itself. The kinds it\nactually reaches are in `resource_types`; a kind filter can still exclude the\nroot's own kind."
       }
+    },
+    "ScimAction": {
+      "type": "string",
+      "description": "Values of `action_name`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "create_group",
+        "create_user",
+        "delete_group",
+        "delete_user",
+        "get_group",
+        "get_user",
+        "list_groups",
+        "list_users",
+        "update_group",
+        "update_user"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "action_name"
     },
     "SubjectRecord": {
       "anyOf": [
