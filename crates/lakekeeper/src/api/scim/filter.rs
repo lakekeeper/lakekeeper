@@ -134,11 +134,15 @@ mod tests {
             RoleSourceId::try_new("x").unwrap(),
         );
         assert_eq!(
-            parse_user_filter(r#"active eq "true""#).unwrap_err().scim_type,
+            parse_user_filter(r#"active eq "true""#)
+                .unwrap_err()
+                .scim_type,
             Some("invalidFilter")
         );
         assert_eq!(
-            parse_user_filter(r#"id eq "not-a-uuid""#).unwrap_err().scim_type,
+            parse_user_filter(r#"id eq "not-a-uuid""#)
+                .unwrap_err()
+                .scim_type,
             Some("invalidValue")
         );
     }

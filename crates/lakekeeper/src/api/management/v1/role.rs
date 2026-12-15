@@ -528,7 +528,11 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 )
                 .await?;
             if let Some(provider_id) = &request.provider_id {
-                reject_role_provider_target(&authorizer, provider_id, context.v1_state.scim_config.as_ref())?;
+                reject_role_provider_target(
+                    &authorizer,
+                    provider_id,
+                    context.v1_state.scim_config.as_ref(),
+                )?;
             }
             Ok(())
         }

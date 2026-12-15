@@ -1411,7 +1411,7 @@ impl ScimConfig {
     ///
     /// # Errors
     /// Returns an error if SCIM is enabled without exactly one non-empty token
-    /// source, uses a reserved provider namespace, has an invalid IdP ID, or
+    /// source, uses a reserved provider namespace, has an invalid `IdP` ID, or
     /// has no target project.
     pub(crate) fn resolve_runtime(
         &self,
@@ -2201,7 +2201,9 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "exactly one of LAKEKEEPER__SCIM__TOKEN or LAKEKEEPER__SCIM__TOKEN_FILE")]
+    #[should_panic(
+        expected = "exactly one of LAKEKEEPER__SCIM__TOKEN or LAKEKEEPER__SCIM__TOKEN_FILE"
+    )]
     fn scim_config_rejects_both_token_sources() {
         figment::Jail::expect_with(|jail| {
             jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
@@ -2243,10 +2245,8 @@ mod test {
             std::fs::write("scim-token.txt", "  file-secret  \n").unwrap();
             jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
             jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN_FILE", "scim-token.txt");
-            let project = ProjectId::try_new(
-                "019fc668-050d-7491-8743-55b537c7c4af".to_string(),
-            )
-            .unwrap();
+            let project =
+                ProjectId::try_new("019fc668-050d-7491-8743-55b537c7c4af".to_string()).unwrap();
             let config = get_config();
             let runtime = config
                 .scim
@@ -2257,10 +2257,7 @@ mod test {
             assert_eq!(runtime.project_id, Arc::new(project));
             assert_eq!(runtime.idp_id, "oidc");
             assert_eq!(runtime.provider_id.as_str(), "scim");
-            assert_eq!(
-                runtime.subject_attribute,
-                ScimSubjectAttribute::ExternalId
-            );
+            assert_eq!(runtime.subject_attribute, ScimSubjectAttribute::ExternalId);
             Ok(())
         });
     }

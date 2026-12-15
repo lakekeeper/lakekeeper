@@ -6,11 +6,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use http::header;
-use crate::config::ScimRuntimeConfig;
-
-use crate::request_metadata::RequestMetadata;
 
 use super::error::ScimError;
+use crate::{config::ScimRuntimeConfig, request_metadata::RequestMetadata};
 
 pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     let mut diff = left.len() ^ right.len();

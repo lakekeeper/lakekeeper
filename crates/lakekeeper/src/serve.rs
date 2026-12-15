@@ -929,12 +929,8 @@ fn validate_scim_startup_config(
         return Ok(());
     };
     if let Some(ids) = registered_idp_ids {
-        let idp_id = RoleProviderId::try_new(runtime.idp_id.clone()).map_err(|e| {
-            anyhow!(
-                "Invalid LAKEKEEPER__SCIM__IDP_ID '{}': {e}",
-                runtime.idp_id
-            )
-        })?;
+        let idp_id = RoleProviderId::try_new(runtime.idp_id.clone())
+            .map_err(|e| anyhow!("Invalid LAKEKEEPER__SCIM__IDP_ID '{}': {e}", runtime.idp_id))?;
         if !ids.contains(&idp_id) {
             anyhow::bail!(
                 "Invalid LAKEKEEPER__SCIM__IDP_ID '{}': not a configured identity provider ID",

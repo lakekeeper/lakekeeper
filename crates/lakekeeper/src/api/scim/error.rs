@@ -1,5 +1,7 @@
-use axum::Json;
-use axum::response::{IntoResponse, Response};
+use axum::{
+    Json,
+    response::{IntoResponse, Response},
+};
 use http::{StatusCode, header};
 use serde::Serialize;
 
@@ -24,11 +26,7 @@ struct ScimErrorBody {
 }
 
 impl ScimError {
-    fn new(
-        status: StatusCode,
-        scim_type: Option<&'static str>,
-        detail: impl Into<String>,
-    ) -> Self {
+    fn new(status: StatusCode, scim_type: Option<&'static str>, detail: impl Into<String>) -> Self {
         Self {
             status,
             scim_type,
@@ -82,7 +80,9 @@ impl crate::service::events::AuthorizationFailureSource for ScimError {
         use crate::service::events::AuthorizationFailureReason;
         match self.status {
             StatusCode::NOT_FOUND => AuthorizationFailureReason::ResourceNotFound,
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => AuthorizationFailureReason::ActionForbidden,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                AuthorizationFailureReason::ActionForbidden
+            }
             _ => AuthorizationFailureReason::InvalidRequestData,
         }
     }

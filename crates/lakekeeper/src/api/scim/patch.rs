@@ -56,7 +56,9 @@ pub(crate) struct ParsedPatchOperation {
     pub(crate) value: Option<serde_json::Value>,
 }
 
-pub(crate) fn parse_patch_request(request: &ScimPatchRequest) -> ScimResult<Vec<ParsedPatchOperation>> {
+pub(crate) fn parse_patch_request(
+    request: &ScimPatchRequest,
+) -> ScimResult<Vec<ParsedPatchOperation>> {
     if !request
         .schemas
         .iter()

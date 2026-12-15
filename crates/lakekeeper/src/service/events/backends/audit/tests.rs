@@ -38,9 +38,8 @@ use crate::{
                 APIEventActions as _, APIEventContext, EntityDescriptor, EntityType, EventEntities,
                 FIELD_NAME_NAMESPACE, FIELD_NAME_NAMESPACE_ID, FIELD_NAME_PROJECT_ID,
                 FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_USER_ID, FIELD_NAME_WAREHOUSE_ID,
-                HandlerContextKey, ScimAction,
-                UserProvidedEntity as _, UserProvidedNamespace, UserProvidedTable,
-                UserProvidedView, synthesise_authorizations,
+                HandlerContextKey, ScimAction, UserProvidedEntity as _, UserProvidedNamespace,
+                UserProvidedTable, UserProvidedView, synthesise_authorizations,
             },
         },
         idempotency::IdempotencyKey,
@@ -936,8 +935,7 @@ fn fixture_authz_succeeded_scim_create_user() {
         LISTENER.authorization_succeeded(fixture_succeeded_event(
             metadata,
             EventEntities::one(
-                EntityDescriptor::new(EntityType::User)
-                    .field(FIELD_NAME_USER_ID, &"oidc~alice"),
+                EntityDescriptor::new(EntityType::User).field(FIELD_NAME_USER_ID, &"oidc~alice"),
             ),
             vec![ScimAction::CreateUser.action_descriptor()],
             fixture_context(&[]),

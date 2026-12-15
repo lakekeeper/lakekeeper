@@ -5,8 +5,8 @@ use uuid::Uuid;
 use crate::{
     ProjectId,
     service::{
-        ArcProjectId, CatalogBackendError, CatalogStore, RoleProviderId, RoleSourceId,
-        UserId, WriteTransaction,
+        ArcProjectId, CatalogBackendError, CatalogStore, RoleProviderId, RoleSourceId, UserId,
+        WriteTransaction,
     },
 };
 
@@ -15,7 +15,7 @@ use crate::{
 pub struct ScimUser {
     /// Server-generated SCIM resource id.
     pub id: Uuid,
-    /// Lakekeeper user id derived from the configured IdP id and subject attribute.
+    /// Lakekeeper user id derived from the configured `IdP` id and subject attribute.
     pub user_id: UserId,
     /// Unique SCIM `userName`.
     pub user_name: String,
@@ -148,12 +148,7 @@ where
         new: &NewScimUser<'_>,
         transaction: &mut WriteTransaction<Self>,
     ) -> Result<ScimUser, ScimStoreError> {
-        Self::scim_create_user_impl(
-            Uuid::now_v7(),
-            new,
-            transaction.transaction(),
-        )
-        .await
+        Self::scim_create_user_impl(Uuid::now_v7(), new, transaction.transaction()).await
     }
 
     async fn scim_update_user(
@@ -179,15 +174,7 @@ where
         limit: i64,
         state: Self::State,
     ) -> Result<(Vec<ScimGroup>, i64), CatalogBackendError> {
-        Self::scim_list_groups_impl(
-            project_id,
-            provider_id,
-            filter,
-            offset,
-            limit,
-            state,
-        )
-        .await
+        Self::scim_list_groups_impl(project_id, provider_id, filter, offset, limit, state).await
     }
 
     async fn scim_get_group(
@@ -219,13 +206,7 @@ where
         external_id: Option<&str>,
         transaction: &mut WriteTransaction<Self>,
     ) -> Result<Option<ScimGroup>, ScimStoreError> {
-        Self::scim_update_group_impl(
-            id,
-            display_name,
-            external_id,
-            transaction.transaction(),
-        )
-        .await
+        Self::scim_update_group_impl(id, display_name, external_id, transaction.transaction()).await
     }
 
     async fn scim_delete_group(

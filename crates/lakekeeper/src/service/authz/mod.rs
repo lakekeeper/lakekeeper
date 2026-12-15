@@ -4681,6 +4681,8 @@ pub mod tests {
         /// Report an empty grant store of its own from [`Authorizer::grants`], as
         /// OpenFGA does. `false` keeps grants in the catalog.
         own_grant_store: bool,
+        /// Report itself as the role-assignment store, as OpenFGA does.
+        own_role_assignments: bool,
         /// Answer [`Authorizer::list_projects_impl`] with `Unsupported`, as Cedar does,
         /// so the listing asks about each project.
         unsupported_project_listing: bool,
@@ -4754,6 +4756,40 @@ pub mod tests {
         }
     }
 
+    #[async_trait::async_trait]
+    impl ManagesRoleAssignments for HidingAuthorizer {
+        async fn add_role_assignments(
+            &self,
+            _metadata: &RequestMetadata,
+            _project_id: ArcProjectId,
+            _assignments: &[(UserOrRoleId, RoleId)],
+        ) -> std::result::Result<(), AddRoleAssignmentsError> {
+            Ok(())
+        }
+
+        async fn remove_role_assignments(
+            &self,
+            _metadata: &RequestMetadata,
+            _project_id: ArcProjectId,
+            _assignments: &[(UserOrRoleId, RoleId)],
+        ) -> std::result::Result<(), AuthorizationBackendUnavailable> {
+            Ok(())
+        }
+
+        async fn list_role_assignments(
+            &self,
+            _metadata: &RequestMetadata,
+            _project_id: ArcProjectId,
+            _filter: RoleAssignmentFilter,
+            _pagination: PaginationQuery,
+        ) -> std::result::Result<ListRoleAssignmentsResultPage, ListRoleAssignmentsError> {
+            Ok(ListRoleAssignmentsResultPage {
+                assignments: Vec::new(),
+                next_page_token: None,
+            })
+        }
+    }
+
     impl Default for HidingAuthorizer {
         fn default() -> Self {
             Self::new()
@@ -4778,6 +4814,7 @@ pub mod tests {
                 api_role_providers: ApiRoleProviders::AnyUnmanaged,
                 create_role_rejection: None,
                 own_grant_store: false,
+                own_role_assignments: false,
                 unsupported_project_listing: false,
                 check_hook: None,
                 assume_role_checks: Arc::default(),
@@ -4890,6 +4927,13 @@ pub mod tests {
         #[must_use]
         pub fn with_own_grant_store(mut self) -> Self {
             self.own_grant_store = true;
+            self
+        }
+
+        /// Act as the source of truth for role assignments, with a store that holds none.
+        #[must_use]
+        pub fn with_own_role_assignments(mut self) -> Self {
+            self.own_role_assignments = true;
             self
         }
 
@@ -5164,6 +5208,11 @@ pub mod tests {
 
         fn grants(&self) -> Option<&dyn ManagesGrants> {
             self.own_grant_store.then_some(self as &dyn ManagesGrants)
+        }
+
+        fn role_assignments(&self) -> Option<&dyn ManagesRoleAssignments> {
+            self.own_role_assignments
+                .then_some(self as &dyn ManagesRoleAssignments)
         }
 
         fn bootstrap_grants(&self, resource_type: ResourceType) -> &[&str] {

@@ -232,13 +232,11 @@ fn managed_role_providers_sorted<A: Authorizer>(
     authorizer: &A,
     scim_config: Option<&crate::config::ScimRuntimeConfig>,
 ) -> Vec<String> {
-    let mut ids: Vec<String> = crate::service::scim::effective_managed_provider_ids(
-        authorizer,
-        scim_config,
-    )
-    .iter()
-    .map(ToString::to_string)
-    .collect();
+    let mut ids: Vec<String> =
+        crate::service::scim::effective_managed_provider_ids(authorizer, scim_config)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
     ids.sort_unstable();
     ids
 }

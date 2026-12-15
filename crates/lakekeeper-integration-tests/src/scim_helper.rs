@@ -66,10 +66,18 @@ pub async fn setup_scim_harness(
     pool: PgPool,
     subject_attribute: ScimSubjectAttribute,
 ) -> ScimTestHarness<AllowAllAuthorizer> {
+    setup_scim_harness_with_authorizer(pool, subject_attribute, AllowAllAuthorizer::default()).await
+}
+
+pub async fn setup_scim_harness_with_authorizer<A: Authorizer + Clone>(
+    pool: PgPool,
+    subject_attribute: ScimSubjectAttribute,
+    authorizer: A,
+) -> ScimTestHarness<A> {
     let (ctx, _warehouse) = SetupTestCatalog::builder()
         .pool(pool)
         .storage_profile(memory_io_profile())
-        .authorizer(AllowAllAuthorizer::default())
+        .authorizer(authorizer)
         .number_of_warehouses(1)
         .build()
         .setup()
@@ -160,13 +168,13 @@ pub async fn scim_request_with_headers(
     }
     if let Some(body) = body {
         builder = builder.header(header::CONTENT_TYPE, "application/scim+json");
-        let request = builder
-            .body(Body::from(body.to_string()))
-            .unwrap();
+        let request = builder.body(Body::from(body.to_string())).unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = lakekeeper::axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = lakekeeper::axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         return (status, headers, body);
     }
@@ -174,7 +182,9 @@ pub async fn scim_request_with_headers(
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
-    let bytes = lakekeeper::axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let bytes = lakekeeper::axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, headers, body)
 }

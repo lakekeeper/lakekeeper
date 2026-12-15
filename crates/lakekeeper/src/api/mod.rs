@@ -3,11 +3,11 @@ pub mod iceberg;
 pub mod management;
 
 pub mod endpoints;
-pub(crate) mod scim;
 #[cfg(feature = "router")]
 pub mod maintenance;
 #[cfg(feature = "router")]
 pub mod router;
+pub(crate) mod scim;
 #[cfg(feature = "router")]
 pub(crate) mod task_queue_demand;
 pub use iceberg_ext::catalog::rest::*;

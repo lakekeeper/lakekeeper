@@ -1,4 +1,8 @@
-use axum::{Extension, extract::Path, response::{IntoResponse, Response}};
+use axum::{
+    Extension,
+    extract::Path,
+    response::{IntoResponse, Response},
+};
 use lakekeeper::request_metadata::RequestMetadata;
 use serde_json::json;
 
@@ -6,9 +10,8 @@ use super::{
     error::ScimError,
     json_response,
     types::{
-        URN_SCIM_GROUP, URN_SCIM_LIST_RESPONSE, URN_SCIM_PATCH_OP,
-        URN_SCIM_RESOURCE_TYPES, URN_SCIM_SCHEMAS, URN_SCIM_SERVICE_PROVIDER_CONFIG,
-        URN_SCIM_USER,
+        URN_SCIM_GROUP, URN_SCIM_RESOURCE_TYPES, URN_SCIM_SCHEMAS,
+        URN_SCIM_SERVICE_PROVIDER_CONFIG, URN_SCIM_USER,
     },
 };
 
@@ -38,7 +41,12 @@ pub(crate) async fn service_provider_config(
     }))
 }
 
-fn resource_type_value(base: &str, id: &'static str, endpoint: &'static str, schema: &'static str) -> serde_json::Value {
+fn resource_type_value(
+    base: &str,
+    id: &'static str,
+    endpoint: &'static str,
+    schema: &'static str,
+) -> serde_json::Value {
     json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
         "id": id,
@@ -72,7 +80,12 @@ pub(crate) async fn resource_type(
     let base = metadata.base_url();
     match id.as_str() {
         "User" => json_response(resource_type_value(base, "User", "/Users", URN_SCIM_USER)),
-        "Group" => json_response(resource_type_value(base, "Group", "/Groups", URN_SCIM_GROUP)),
+        "Group" => json_response(resource_type_value(
+            base,
+            "Group",
+            "/Groups",
+            URN_SCIM_GROUP,
+        )),
         _ => ScimError::not_found(format!("Resource type `{id}` not found.")).into_response(),
     }
 }
@@ -115,8 +128,3 @@ pub(crate) async fn schema(
         _ => ScimError::not_found(format!("Schema `{id}` not found.")).into_response(),
     }
 }
-
-#[allow(dead_code)]
-const _LIST_RESPONSE: &str = URN_SCIM_LIST_RESPONSE;
-#[allow(dead_code)]
-const _PATCH_OP: &str = URN_SCIM_PATCH_OP;

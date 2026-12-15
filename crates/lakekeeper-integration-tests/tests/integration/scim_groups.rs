@@ -1,8 +1,8 @@
 use http::{Method, StatusCode};
-use lakekeeper::ScimSubjectAttribute;
+use lakekeeper::{ScimSubjectAttribute, service::authz::tests::HidingAuthorizer};
 use lakekeeper_integration_tests::{
     OIDC_TOKEN, SCIM_TOKEN, ScimTestHarness, scim_request, scim_request_with_headers,
-    setup_scim_harness,
+    setup_scim_harness, setup_scim_harness_with_authorizer,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -98,8 +98,14 @@ async fn create_scim_group_creates_provider_role_and_members(pool: PgPool) {
         vec!["oidc~subject-1".to_string(), "oidc~subject-2".to_string()]
     );
 
-    let (status, _, listed) =
-        scim_request(&h.router, Method::GET, "/scim/v2/Groups", Some(SCIM_TOKEN), None).await;
+    let (status, _, listed) = scim_request(
+        &h.router,
+        Method::GET,
+        "/scim/v2/Groups",
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["totalResults"], 1);
     assert_eq!(listed["Resources"][0]["id"], group_id);
@@ -298,7 +304,11 @@ async fn put_and_patch_group_membership(pool: PgPool) {
         Method::PUT,
         &format!("/scim/v2/Groups/{id}"),
         Some(SCIM_TOKEN),
-        Some(group_body("Should Not Apply", Some("group-1"), &[&bob, &unknown])),
+        Some(group_body(
+            "Should Not Apply",
+            Some("group-1"),
+            &[&bob, &unknown],
+        )),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -487,8 +497,36 @@ async fn management_api_cannot_mutate_scim_roles(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(
-        info["managed-role-providers"],
-        json!(["scim"])
-    );
+    assert_eq!(info["managed-role-providers"], json!(["scim"]));
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn group_endpoints_reject_authorizer_managed_assignments(pool: PgPool) {
+    let h = setup_scim_harness_with_authorizer(
+        pool,
+        ScimSubjectAttribute::ExternalId,
+        HidingAuthorizer::new().with_own_role_assignments(),
+    )
+    .await;
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(SCIM_TOKEN),
+        Some(group_body("Data Eng", Some("group-1"), &[])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["scimType"], "unsupported");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::GET,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalResults"], 0);
 }

@@ -105,7 +105,11 @@ async fn request(
     (status, headers, body)
 }
 
-fn assert_scim_unauthorized(status: StatusCode, headers: &header::HeaderMap, body: &serde_json::Value) {
+fn assert_scim_unauthorized(
+    status: StatusCode,
+    headers: &header::HeaderMap,
+    body: &serde_json::Value,
+) {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         headers.get(header::CONTENT_TYPE).unwrap(),
@@ -127,8 +131,7 @@ async fn scim_missing_and_wrong_token_are_rejected(pool: PgPool) {
     assert_scim_unauthorized(status, &headers, &body);
 
     for wrong in ["x", "a-longer-wrong-token"] {
-        let (status, headers, body) =
-            request(&router, Method::GET, uri, Some(wrong)).await;
+        let (status, headers, body) = request(&router, Method::GET, uri, Some(wrong)).await;
         assert_scim_unauthorized(status, &headers, &body);
     }
 }
@@ -208,13 +211,8 @@ async fn resource_types_and_schemas_lists_contain_user_and_group(pool: PgPool) {
         .collect();
     assert_eq!(ids, vec!["User", "Group"]);
 
-    let (status, _, body) = request(
-        &router,
-        Method::GET,
-        "/scim/v2/Schemas",
-        Some(SCIM_TOKEN),
-    )
-    .await;
+    let (status, _, body) =
+        request(&router, Method::GET, "/scim/v2/Schemas", Some(SCIM_TOKEN)).await;
     assert_eq!(status, StatusCode::OK);
     let ids: Vec<&str> = body["Resources"]
         .as_array()

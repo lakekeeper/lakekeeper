@@ -102,11 +102,7 @@ pub(crate) struct ScimName {
 
 impl ScimName {
     pub(crate) fn formatted_name(&self) -> Option<String> {
-        if let Some(formatted) = self
-            .formatted
-            .as_deref()
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(formatted) = self.formatted.as_deref().filter(|value| !value.is_empty()) {
             return Some(formatted.to_string());
         }
         let given = self.given_name.as_deref().unwrap_or("").trim();
@@ -129,8 +125,8 @@ pub(crate) struct ScimEmail {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ScimUserRequest {
-    #[serde(default)]
-    pub(crate) schemas: Vec<String>,
+    #[serde(default, rename = "schemas")]
+    pub(crate) _schemas: Vec<String>,
     #[serde(default)]
     pub(crate) id: Option<String>,
     #[serde(default)]
@@ -161,11 +157,7 @@ impl ScimUserRequest {
         self.display_name
             .clone()
             .filter(|value| !value.is_empty())
-            .or_else(|| {
-                self.name
-                    .as_ref()
-                    .and_then(ScimName::formatted_name)
-            })
+            .or_else(|| self.name.as_ref().and_then(ScimName::formatted_name))
             .or_else(|| self.user_name.clone())
     }
 }
@@ -173,8 +165,8 @@ impl ScimUserRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ScimGroupRequest {
-    #[serde(default)]
-    pub(crate) schemas: Vec<String>,
+    #[serde(default, rename = "schemas")]
+    pub(crate) _schemas: Vec<String>,
     #[serde(default)]
     pub(crate) id: Option<String>,
     #[serde(default)]
@@ -189,10 +181,10 @@ pub(crate) struct ScimGroupRequest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ScimGroupMemberRequest {
     pub(crate) value: String,
-    #[serde(default)]
-    pub(crate) display: Option<String>,
+    #[serde(default, rename = "display")]
+    pub(crate) _display: Option<String>,
     #[serde(default, rename = "$ref")]
-    pub(crate) reference: Option<String>,
+    pub(crate) _reference: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -268,12 +260,7 @@ impl ScimUserResponse {
             display_name: Some(user.display_name.clone()),
             emails,
             active: user.active,
-            meta: ScimMeta::new(
-                "User",
-                user.created_at,
-                user.updated_at,
-                location.into(),
-            ),
+            meta: ScimMeta::new("User", user.created_at, user.updated_at, location.into()),
         }
     }
 }
@@ -321,12 +308,7 @@ impl ScimGroupResponse {
             external_id: group.external_id.clone(),
             display_name: group.display_name.clone(),
             members,
-            meta: ScimMeta::new(
-                "Group",
-                group.created_at,
-                group.updated_at,
-                location.into(),
-            ),
+            meta: ScimMeta::new("Group", group.created_at, group.updated_at, location.into()),
         }
     }
 }
@@ -386,10 +368,7 @@ mod tests {
                 count: 0
             }
         );
-        assert_eq!(
-            ScimPagination::parse(None, Some("999")).unwrap().count,
-            200
-        );
+        assert_eq!(ScimPagination::parse(None, Some("999")).unwrap().count, 200);
         assert_eq!(
             ScimPagination::parse(Some("abc"), None)
                 .unwrap_err()

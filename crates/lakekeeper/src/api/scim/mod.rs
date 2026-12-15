@@ -10,15 +10,17 @@ use lakekeeper::{
     service::{CatalogStore, SecretStore, State, authz::Authorizer},
 };
 use serde::Serialize;
+
 use crate::{
-    api::scim::error::{ScimError, ScimResult},
+    api::{
+        ApiContext,
+        scim::error::{ScimError, ScimResult},
+    },
     service::events::{
         APIEventContext,
         context::{APIEventActions, ResolutionState, UserProvidedEntity},
     },
 };
-
-use crate::api::ApiContext;
 
 pub(crate) mod auth;
 pub(crate) mod discovery;
@@ -32,7 +34,10 @@ pub(crate) mod users;
 pub(crate) fn finish_scim_authorization<P, R, A, T>(
     event_ctx: APIEventContext<P, R, A, crate::service::events::context::AuthzUnchecked>,
     result: ScimResult<T>,
-) -> ScimResult<(APIEventContext<P, R, A, crate::service::events::context::AuthzChecked>, T)>
+) -> ScimResult<(
+    APIEventContext<P, R, A, crate::service::events::context::AuthzChecked>,
+    T,
+)>
 where
     P: UserProvidedEntity,
     R: ResolutionState,
@@ -69,15 +74,15 @@ where
 {
     let config = Arc::new(config);
     Router::new()
-        .route("/ServiceProviderConfig", get(discovery::service_provider_config))
+        .route(
+            "/ServiceProviderConfig",
+            get(discovery::service_provider_config),
+        )
         .route("/ResourceTypes", get(discovery::resource_types))
         .route("/ResourceTypes/{id}", get(discovery::resource_type))
         .route("/Schemas", get(discovery::schemas))
         .route("/Schemas/{id}", get(discovery::schema))
-        .route(
-            "/Users",
-            get(users::list_users).post(users::create_user),
-        )
+        .route("/Users", get(users::list_users).post(users::create_user))
         .route(
             "/Users/{id}",
             get(users::get_user)
@@ -97,5 +102,8 @@ where
                 .delete(groups::delete_group),
         )
         .layer(axum::Extension(Arc::clone(&config)))
-        .layer(middleware::from_fn_with_state(config, auth::scim_auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            config,
+            auth::scim_auth_middleware,
+        ))
 }

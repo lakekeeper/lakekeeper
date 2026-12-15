@@ -1,11 +1,21 @@
 use http::{Method, StatusCode, header};
 use lakekeeper::ScimSubjectAttribute;
-use lakekeeper_integration_tests::{
-    SCIM_TOKEN, build_router, scim_request, setup_scim_harness,
-};
+use lakekeeper_integration_tests::{SCIM_TOKEN, build_router, scim_request, setup_scim_harness};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+type PersistedScimUserRow = (
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+);
 
 fn user_body(user_name: &str, external_id: &str) -> serde_json::Value {
     json!({
@@ -53,21 +63,18 @@ async fn create_scim_user_provisions_lakekeeper_user(pool: PgPool) {
     );
 
     let (user_id, name, email, last_updated): (String, String, Option<String>, String) =
-        sqlx::query_as(
-            "SELECT id, name, email, last_updated_with::text FROM users WHERE id = $1",
-        )
-        .bind("oidc~subject-1")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        sqlx::query_as("SELECT id, name, email, last_updated_with::text FROM users WHERE id = $1")
+            .bind("oidc~subject-1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(user_id, "oidc~subject-1");
     assert_eq!(name, "Alice");
     assert_eq!(email.as_deref(), Some("alice@example.com"));
     assert_eq!(last_updated, "role-provider");
 
-    let (mapped_id, mapped_user_id, user_name, external_id, display_name, given_name, family_name, email, active): (
-        Uuid, String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, bool,
-    ) = sqlx::query_as(
+    let (mapped_id, mapped_user_id, user_name, external_id, display_name, given_name, family_name, email, active):
+        PersistedScimUserRow = sqlx::query_as(
         "SELECT id, user_id, user_name, external_id, display_name, given_name, family_name, email, active \
          FROM scim_user WHERE id = $1",
     )
@@ -423,7 +430,10 @@ async fn deactivate_and_delete_user_remove_assignments_and_grants(pool: PgPool) 
 #[lakekeeper_storage_postgres::db_test]
 async fn list_users_supports_filters_and_pagination(pool: PgPool) {
     let h = setup_scim_harness(pool, ScimSubjectAttribute::ExternalId).await;
-    for (user_name, external_id) in [("alice@example.com", "subject-1"), ("bob@example.com", "subject-2")] {
+    for (user_name, external_id) in [
+        ("alice@example.com", "subject-1"),
+        ("bob@example.com", "subject-2"),
+    ] {
         let (status, _, body) = scim_request(
             &h.router,
             Method::POST,

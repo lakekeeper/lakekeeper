@@ -4,9 +4,9 @@ use chrono::{DateTime, Utc};
 use lakekeeper::{
     ProjectId,
     service::{
-        CatalogBackendError, DatabaseIntegrityError, NewScimGroup, NewScimUser,
-        RoleProviderId, RoleSourceId, ScimGroup, ScimGroupFilter, ScimStoreError, ScimUser,
-        ScimUserFilter, ScimUserUpdate, UserId,
+        CatalogBackendError, DatabaseIntegrityError, NewScimGroup, NewScimUser, RoleProviderId,
+        RoleSourceId, ScimGroup, ScimGroupFilter, ScimStoreError, ScimUser, ScimUserFilter,
+        ScimUserUpdate, UserId,
     },
 };
 use sqlx::{AssertSqlSafe, Postgres};
@@ -64,8 +64,8 @@ struct ScimGroupRow {
 
 impl ScimGroupRow {
     fn try_into_scim(self) -> Result<ScimGroup, CatalogBackendError> {
-        let provider_id =
-            RoleProviderId::try_new(self.provider_id).map_err(CatalogBackendError::new_unexpected)?;
+        let provider_id = RoleProviderId::try_new(self.provider_id)
+            .map_err(CatalogBackendError::new_unexpected)?;
         let source_id =
             RoleSourceId::try_new(self.source_id).map_err(CatalogBackendError::new_unexpected)?;
         Ok(ScimGroup {
@@ -182,16 +182,14 @@ pub(crate) async fn scim_update_user(
         .map_err(|error| {
             map_scim_error(error, |field| match field {
                 "user_name" => update.user_name.unwrap_or_default().to_string(),
-                "external_id" => update
-                    .external_id
-                    .flatten()
-                    .unwrap_or_default()
-                    .to_string(),
+                "external_id" => update.external_id.flatten().unwrap_or_default().to_string(),
                 "user_id" => String::new(),
                 _ => String::new(),
             })
         })?;
-    row.map(ScimUserRow::try_into_scim).transpose().map_err(Into::into)
+    row.map(ScimUserRow::try_into_scim)
+        .transpose()
+        .map_err(Into::into)
 }
 
 pub(crate) async fn scim_delete_user(
@@ -242,9 +240,7 @@ pub(crate) async fn scim_list_users(
         None => ("TRUE", None),
         Some(ScimUserFilter::Id(id)) => ("id::text = $1", Some(id.to_string())),
         Some(ScimUserFilter::UserName(user_name)) => ("user_name = $1", Some(user_name)),
-        Some(ScimUserFilter::ExternalId(external_id)) => {
-            ("external_id = $1", Some(external_id))
-        }
+        Some(ScimUserFilter::ExternalId(external_id)) => ("external_id = $1", Some(external_id)),
     };
     let pool = state.read_pool();
     let count_sql = format!("SELECT COUNT(*) FROM scim_user WHERE {predicate}");
@@ -256,7 +252,11 @@ pub(crate) async fn scim_list_users(
     }
     .map_err(backend)?;
 
-    let (limit_index, offset_index) = if filter_value.is_some() { (2, 3) } else { (1, 2) };
+    let (limit_index, offset_index) = if filter_value.is_some() {
+        (2, 3)
+    } else {
+        (1, 2)
+    };
     let rows_sql = format!(
         "SELECT {SCIM_USER_COLUMNS} FROM scim_user WHERE {predicate} \
          ORDER BY created_at ASC, id ASC LIMIT ${limit_index} OFFSET ${offset_index}"
@@ -330,7 +330,9 @@ pub(crate) async fn scim_update_group(
                 _ => display_name.to_string(),
             })
         })?;
-    row.map(ScimGroupRow::try_into_scim).transpose().map_err(Into::into)
+    row.map(ScimGroupRow::try_into_scim)
+        .transpose()
+        .map_err(Into::into)
 }
 
 pub(crate) async fn scim_delete_group(
@@ -417,7 +419,11 @@ pub(crate) async fn scim_list_groups(
     }
     .map_err(backend)?;
 
-    let (limit_index, offset_index) = if filter_value.is_some() { (4, 5) } else { (3, 4) };
+    let (limit_index, offset_index) = if filter_value.is_some() {
+        (4, 5)
+    } else {
+        (3, 4)
+    };
     let rows_sql = format!(
         "SELECT {SCIM_GROUP_COLUMNS} FROM scim_group \
          WHERE project_id = $1 AND provider_id = $2{predicate} \
@@ -454,7 +460,7 @@ pub(crate) async fn scim_group_members(
     group: &ScimGroup,
     state: CatalogState,
 ) -> Result<Vec<ScimUser>, CatalogBackendError> {
-    let sql = format!(
+    let rows = sqlx::query_as::<_, ScimUserRow>(AssertSqlSafe(
         "SELECT u.id, u.user_id, u.user_name, u.external_id, u.display_name, u.given_name, \
          u.family_name, u.email, u.active, u.created_at, u.updated_at \
          FROM scim_user u \
@@ -462,17 +468,15 @@ pub(crate) async fn scim_group_members(
          JOIN \"role\" r ON r.id = ra.role_id \
          WHERE r.project_id = $1 AND r.provider_id = $2 AND r.source_id = $3 \
          ORDER BY u.user_name ASC, u.id ASC"
-    );
-    let rows = sqlx::query_as::<_, ScimUserRow>(AssertSqlSafe(sql))
-        .bind(group.project_id.as_str())
-        .bind(group.provider_id.as_str())
-        .bind(group.source_id.as_str())
-        .fetch_all(&state.read_pool())
-        .await
-        .map_err(backend)?;
-    rows.into_iter()
-        .map(ScimUserRow::try_into_scim)
-        .collect()
+            .to_string(),
+    ))
+    .bind(group.project_id.as_str())
+    .bind(group.provider_id.as_str())
+    .bind(group.source_id.as_str())
+    .fetch_all(&state.read_pool())
+    .await
+    .map_err(backend)?;
+    rows.into_iter().map(ScimUserRow::try_into_scim).collect()
 }
 
 #[cfg(test)]
@@ -481,8 +485,7 @@ mod tests {
         ProjectId,
         service::{
             CatalogScimOps, CatalogStore, RoleProviderId, RoleSourceId, UserUpsertMode,
-            WriteTransaction,
-            authn::UserId as ServiceUserId,
+            WriteTransaction, authn::UserId as ServiceUserId,
         },
     };
     use uuid::Uuid;
@@ -709,9 +712,11 @@ mod tests {
         let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
             .await
             .unwrap();
-        assert!(PostgresBackend::scim_delete_user(created.id, &mut t)
-            .await
-            .unwrap());
+        assert!(
+            PostgresBackend::scim_delete_user(created.id, &mut t)
+                .await
+                .unwrap()
+        );
         t.commit().await.unwrap();
         assert!(
             PostgresBackend::scim_get_user(created.id, state)
@@ -838,16 +843,10 @@ mod tests {
         t.commit().await.unwrap();
         assert_eq!(other_created.project_id, other_project_arc);
 
-        let (groups, total) = PostgresBackend::scim_list_groups(
-            &project_id,
-            &provider,
-            None,
-            0,
-            10,
-            state.clone(),
-        )
-        .await
-        .unwrap();
+        let (groups, total) =
+            PostgresBackend::scim_list_groups(&project_id, &provider, None, 0, 10, state.clone())
+                .await
+                .unwrap();
         assert_eq!(total, 1);
         assert_eq!(groups, vec![created.clone()]);
         let (groups, total) = PostgresBackend::scim_list_groups(
@@ -882,9 +881,11 @@ mod tests {
         let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
             .await
             .unwrap();
-        assert!(PostgresBackend::scim_delete_group(group_id, &mut t)
-            .await
-            .unwrap());
+        assert!(
+            PostgresBackend::scim_delete_group(group_id, &mut t)
+                .await
+                .unwrap()
+        );
         t.commit().await.unwrap();
         assert!(
             PostgresBackend::scim_get_group(group_id, state)

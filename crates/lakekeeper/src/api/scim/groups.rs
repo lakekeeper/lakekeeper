@@ -23,9 +23,7 @@ use crate::{
             error::{ScimError, ScimResult},
             finish_scim_authorization,
             patch::{ScimPatchRequest, parse_patch_request},
-            types::{
-                ScimGroupRequest, ScimGroupResponse, ScimListQuery, ScimListResponse,
-            },
+            types::{ScimGroupRequest, ScimGroupResponse, ScimListQuery, ScimListResponse},
         },
     },
     service::{
@@ -49,10 +47,7 @@ fn group_location(base_url: &str, view: &ScimGroupView) -> String {
     format!("{base_url}/scim/v2/Groups/{}", view.group.id)
 }
 
-fn group_response(
-    base_url: &str,
-    view: &ScimGroupView,
-) -> ScimGroupResponse {
+fn group_response(base_url: &str, view: &ScimGroupView) -> ScimGroupResponse {
     let location = group_location(base_url, view);
     let user_base = format!("{base_url}/scim/v2/Users");
     ScimGroupResponse::from_group(&view.group, &view.members, location, &user_base)
@@ -80,12 +75,7 @@ where
     );
     let result = async {
         service::scim::ensure_catalog_role_assignments(&context.v1_state.authz)?;
-        service::scim::list_groups::<C>(
-            context.v1_state.catalog.clone(),
-            &config,
-            query,
-        )
-        .await
+        service::scim::list_groups::<C>(context.v1_state.catalog.clone(), &config, query).await
     }
     .await;
     let (_ctx, (groups, total, pagination)) = finish_scim_authorization(event_ctx, result)?;
@@ -121,12 +111,7 @@ where
     );
     let result = async {
         service::scim::ensure_catalog_role_assignments(&context.v1_state.authz)?;
-        service::scim::get_group::<C>(
-            context.v1_state.catalog.clone(),
-            &config,
-            scim_id,
-        )
-        .await
+        service::scim::get_group::<C>(context.v1_state.catalog.clone(), &config, scim_id).await
     }
     .await;
     let (_ctx, view) = finish_scim_authorization(event_ctx, result)?;
@@ -157,13 +142,7 @@ where
     );
     let result = {
         let metadata = Arc::new(metadata);
-        service::scim::create_group(
-            &context,
-            &config,
-            Arc::clone(&metadata),
-            request,
-        )
-        .await
+        service::scim::create_group(&context, &config, Arc::clone(&metadata), request).await
     };
     let (_ctx, view) = finish_scim_authorization(event_ctx, result)?;
     let location = group_location(&base, &view);
@@ -276,8 +255,7 @@ where
         ScimAction::DeleteGroup,
         context.v1_state.authz.server_id(),
     );
-    let result =
-        service::scim::delete_group(&context, &config, Arc::new(metadata), scim_id).await;
+    let result = service::scim::delete_group(&context, &config, Arc::new(metadata), scim_id).await;
     finish_scim_authorization(event_ctx, result)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

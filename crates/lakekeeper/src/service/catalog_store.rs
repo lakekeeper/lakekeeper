@@ -1703,7 +1703,6 @@ where
         state: Self::State,
     ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError>;
 
-
     // ---------------- Endpoint Statistics ----------------
     /// Get endpoint statistics for the project
     ///
