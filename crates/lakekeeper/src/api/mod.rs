@@ -3,6 +3,7 @@ pub mod iceberg;
 pub mod management;
 
 pub mod endpoints;
+pub(crate) mod scim;
 #[cfg(feature = "router")]
 pub mod maintenance;
 #[cfg(feature = "router")]
