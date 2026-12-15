@@ -4,9 +4,9 @@ use chrono::{DateTime, Utc};
 use lakekeeper::{
     ProjectId,
     service::{
-        CatalogBackendError, DatabaseIntegrityError, NewScimGroup, NewScimUser, RoleProviderId,
-        RoleSourceId, ScimGroup, ScimGroupFilter, ScimStoreError, ScimUser, ScimUserFilter,
-        ScimUserUpdate, UserId,
+        CatalogBackendError, DatabaseIntegrityError, NewScimGroup, NewScimUser,
+        PendingScimUserCleanup, RoleProviderId, RoleSourceId, ScimGroup, ScimGroupFilter,
+        ScimStoreError, ScimUser, ScimUserFilter, ScimUserUpdate, UserId,
     },
 };
 use sqlx::{AssertSqlSafe, Postgres};
@@ -46,6 +46,24 @@ impl ScimUserRow {
             active: self.active,
             created_at: self.created_at,
             updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow, serde::Deserialize, Debug, PartialEq, Eq)]
+struct ScimUserCleanupRow {
+    user_id: String,
+    scim_id: Uuid,
+}
+
+impl ScimUserCleanupRow {
+    fn try_into_pending(self) -> Result<PendingScimUserCleanup, CatalogBackendError> {
+        let user_id = UserId::try_from(self.user_id).map_err(|e| {
+            CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(e.message))
+        })?;
+        Ok(PendingScimUserCleanup {
+            user_id,
+            scim_id: self.scim_id,
         })
     }
 }
@@ -506,6 +524,77 @@ pub(crate) async fn scim_group_members_in_transaction(
     transaction: &mut sqlx::Transaction<'static, Postgres>,
 ) -> Result<Vec<ScimUser>, CatalogBackendError> {
     query_scim_group_members(group, &mut **transaction).await
+}
+
+pub(crate) async fn scim_record_user_cleanup(
+    user_id: &UserId,
+    scim_id: Uuid,
+    transaction: &mut sqlx::Transaction<'static, Postgres>,
+) -> Result<(), CatalogBackendError> {
+    sqlx::query(
+        "INSERT INTO scim_user_cleanup (user_id, scim_id) VALUES ($1, $2) \
+         ON CONFLICT (user_id) DO UPDATE SET scim_id = EXCLUDED.scim_id, updated_at = now()",
+    )
+    .bind(user_id.to_string())
+    .bind(scim_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
+pub(crate) async fn scim_get_pending_user_cleanup_by_user_id(
+    user_id: &UserId,
+    state: CatalogState,
+) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+    let row = sqlx::query_as::<_, ScimUserCleanupRow>(
+        "SELECT user_id, scim_id FROM scim_user_cleanup WHERE user_id = $1",
+    )
+    .bind(user_id.to_string())
+    .fetch_optional(&state.write_pool())
+    .await
+    .map_err(backend)?;
+    row.map(ScimUserCleanupRow::try_into_pending).transpose()
+}
+
+pub(crate) async fn scim_get_pending_user_cleanup_by_user_id_in_transaction(
+    user_id: &UserId,
+    transaction: &mut sqlx::Transaction<'static, Postgres>,
+) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+    let row = sqlx::query_as::<_, ScimUserCleanupRow>(
+        "SELECT user_id, scim_id FROM scim_user_cleanup WHERE user_id = $1",
+    )
+    .bind(user_id.to_string())
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(backend)?;
+    row.map(ScimUserCleanupRow::try_into_pending).transpose()
+}
+
+pub(crate) async fn scim_get_pending_user_cleanup_by_scim_id(
+    scim_id: Uuid,
+    state: CatalogState,
+) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+    let row = sqlx::query_as::<_, ScimUserCleanupRow>(
+        "SELECT user_id, scim_id FROM scim_user_cleanup WHERE scim_id = $1",
+    )
+    .bind(scim_id)
+    .fetch_optional(&state.write_pool())
+    .await
+    .map_err(backend)?;
+    row.map(ScimUserCleanupRow::try_into_pending).transpose()
+}
+
+pub(crate) async fn scim_delete_pending_user_cleanup(
+    user_id: &UserId,
+    transaction: &mut sqlx::Transaction<'static, Postgres>,
+) -> Result<bool, CatalogBackendError> {
+    let result = sqlx::query("DELETE FROM scim_user_cleanup WHERE user_id = $1")
+        .bind(user_id.to_string())
+        .execute(&mut **transaction)
+        .await
+        .map_err(backend)?;
+    Ok(result.rows_affected() > 0)
 }
 
 #[cfg(test)]

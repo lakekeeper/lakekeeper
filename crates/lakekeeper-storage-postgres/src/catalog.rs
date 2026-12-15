@@ -46,14 +46,14 @@ use lakekeeper::{
         ListTagDefinitionsResponse, ListUserRoleAssignmentsResult, LoadGenericTableError,
         LoadTableError, LoadTableResponse, LoadViewError, ManagedBy, MarkTabularAsDeletedError,
         MovedNamespace, NamespaceDropInfo, NamespaceId, NamespaceWithParent, NewScimGroup,
-        NewScimUser, ProjectId, ReboundRole, RemoveRoleMembersError, RemoveRoleMembersResult,
-        RemoveTagError, RemoveUserRoleAssignmentsError, RemoveUserRoleAssignmentsResult,
-        RenameTabularError, RenamedWarehouse, ResolveTasksError, ResolvedTask, ResolvedWarehouse,
-        Result, RevokeSubtreeGrantsStoreError, Role, RoleId, RoleIdent, RoleMemberKind,
-        RoleMembershipDirection, RoleMembershipEntry, RoleProviderId, RoleSourceId, ScimGroup,
-        ScimGroupFilter, ScimStoreError, ScimUser, ScimUserFilter, ScimUserUpdate,
-        SearchRoleResponse, SearchRolesError, SearchTabularError, ServerId, ServerInfo,
-        SetTabularProtectionError, SetWarehouseDeletionProfileError,
+        NewScimUser, PendingScimUserCleanup, ProjectId, ReboundRole, RemoveRoleMembersError,
+        RemoveRoleMembersResult, RemoveTagError, RemoveUserRoleAssignmentsError,
+        RemoveUserRoleAssignmentsResult, RenameTabularError, RenamedWarehouse, ResolveTasksError,
+        ResolvedTask, ResolvedWarehouse, Result, RevokeSubtreeGrantsStoreError, Role, RoleId,
+        RoleIdent, RoleMemberKind, RoleMembershipDirection, RoleMembershipEntry, RoleProviderId,
+        RoleSourceId, ScimGroup, ScimGroupFilter, ScimStoreError, ScimUser, ScimUserFilter,
+        ScimUserUpdate, SearchRoleResponse, SearchRolesError, SearchTabularError, ServerId,
+        ServerInfo, SetTabularProtectionError, SetWarehouseDeletionProfileError,
         SetWarehouseFormatVersionPolicyError, SetWarehouseManagedByError,
         SetWarehouseProtectedError, SetWarehouseStatusError, StagedTableId, SyncFor,
         SyncRoleMembersError, SyncRoleMembersResult, SyncUserRoleAssignmentsError,
@@ -1213,6 +1213,43 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError> {
         super::scim::scim_group_members_in_transaction(group, transaction).await
+    }
+
+    async fn scim_record_user_cleanup_impl<'a>(
+        user_id: &UserId,
+        scim_id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<(), CatalogBackendError> {
+        super::scim::scim_record_user_cleanup(user_id, scim_id, transaction).await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_user_id_impl(
+        user_id: &UserId,
+        state: Self::State,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        super::scim::scim_get_pending_user_cleanup_by_user_id(user_id, state).await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_user_id_in_transaction_impl<'a>(
+        user_id: &UserId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        super::scim::scim_get_pending_user_cleanup_by_user_id_in_transaction(user_id, transaction)
+            .await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_scim_id_impl(
+        scim_id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        super::scim::scim_get_pending_user_cleanup_by_scim_id(scim_id, state).await
+    }
+
+    async fn scim_delete_pending_user_cleanup_impl<'a>(
+        user_id: &UserId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError> {
+        super::scim::scim_delete_pending_user_cleanup(user_id, transaction).await
     }
 
     async fn create_warehouse_impl<'a>(

@@ -3,6 +3,9 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+#[cfg(any(test, feature = "test-utils"))]
+use std::time::Duration;
+
 use axum::Router;
 pub use iceberg_ext::catalog::TableUpdateKind;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -4707,6 +4710,8 @@ pub mod tests {
         deleted_users: Arc<std::sync::Mutex<Vec<UserId>>>,
         /// Remaining [`Authorizer::delete_user`] calls that fail before recording.
         delete_user_failures: Arc<std::sync::atomic::AtomicUsize>,
+        /// Delay before a successful [`Authorizer::delete_user`] records the call.
+        delete_user_delay: Duration,
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4828,6 +4833,7 @@ pub mod tests {
                 deny_when_tag: Arc::default(),
                 deleted_users: Arc::default(),
                 delete_user_failures: Arc::default(),
+                delete_user_delay: Duration::ZERO,
             }
         }
 
@@ -4851,6 +4857,13 @@ pub mod tests {
         #[must_use]
         pub fn with_delete_user_failures(mut self, failures: usize) -> Self {
             self.delete_user_failures = Arc::new(std::sync::atomic::AtomicUsize::new(failures));
+            self
+        }
+
+        /// Wait `delay` inside a successful [`Authorizer::delete_user`] before recording it.
+        #[must_use]
+        pub fn with_delete_user_delay(mut self, delay: Duration) -> Self {
+            self.delete_user_delay = delay;
             self
         }
 
@@ -5739,6 +5752,9 @@ pub mod tests {
                     )
                     .into());
                 }
+            }
+            if !self.delete_user_delay.is_zero() {
+                tokio::time::sleep(self.delete_user_delay).await;
             }
             self.deleted_users.lock().unwrap().push(user_id);
             Ok(())

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::{
     Extension,
     extract::Path,
@@ -13,6 +15,7 @@ use super::{
         URN_SCIM_GROUP, URN_SCIM_LIST_RESPONSE, URN_SCIM_SERVICE_PROVIDER_CONFIG, URN_SCIM_USER,
     },
 };
+use crate::config::{ScimRuntimeConfig, ScimSubjectAttribute};
 
 pub(crate) async fn service_provider_config(
     Extension(metadata): Extension<RequestMetadata>,
@@ -147,14 +150,21 @@ fn boolean_schema_attribute(name: &str, description: &str, mutability: &str) -> 
     })
 }
 
-fn user_schema_attributes() -> serde_json::Value {
+fn user_schema_attributes(config: &ScimRuntimeConfig) -> serde_json::Value {
+    let external_id_is_subject =
+        matches!(config.subject_attribute, ScimSubjectAttribute::ExternalId);
+    let user_name_is_subject = matches!(config.subject_attribute, ScimSubjectAttribute::UserName);
     json!([
         string_schema_attribute(
             "externalId",
             "Identifier assigned by the provisioning client.",
-            false,
+            external_id_is_subject,
             true,
-            "readWrite",
+            if external_id_is_subject {
+                "immutable"
+            } else {
+                "readWrite"
+            },
             "server"
         ),
         string_schema_attribute(
@@ -162,7 +172,11 @@ fn user_schema_attributes() -> serde_json::Value {
             "Unique user name used by the provisioning client.",
             true,
             false,
-            "readWrite",
+            if user_name_is_subject {
+                "immutable"
+            } else {
+                "readWrite"
+            },
             "server"
         ),
         complex_schema_attribute(
@@ -212,31 +226,28 @@ fn user_schema_attributes() -> serde_json::Value {
             true,
             false,
             "readWrite",
-            &json!([
-                string_schema_attribute(
-                    "value",
-                    "Email address.",
-                    false,
-                    false,
-                    "readWrite",
-                    "none"
-                ),
-                string_schema_attribute(
-                    "type",
-                    "Email address type such as work or home.",
-                    false,
-                    false,
-                    "readWrite",
-                    "none"
-                ),
-                boolean_schema_attribute(
-                    "primary",
-                    "Whether this is the primary email address.",
-                    "readWrite"
-                )
-            ])
+            &email_schema_attributes()
         ),
         boolean_schema_attribute("active", "Whether the user account is active.", "readWrite")
+    ])
+}
+
+fn email_schema_attributes() -> serde_json::Value {
+    json!([
+        string_schema_attribute("value", "Email address.", true, false, "readWrite", "none"),
+        string_schema_attribute(
+            "type",
+            "Email address type such as work or home.",
+            false,
+            false,
+            "readWrite",
+            "none"
+        ),
+        boolean_schema_attribute(
+            "primary",
+            "Whether this is the primary email address.",
+            "readWrite"
+        )
     ])
 }
 
@@ -320,7 +331,10 @@ fn schema_value(
     })
 }
 
-pub(crate) async fn schemas(Extension(metadata): Extension<RequestMetadata>) -> Response {
+pub(crate) async fn schemas(
+    Extension(metadata): Extension<RequestMetadata>,
+    Extension(config): Extension<Arc<ScimRuntimeConfig>>,
+) -> Response {
     let base = metadata.base_url();
     let resources = vec![
         schema_value(
@@ -328,7 +342,7 @@ pub(crate) async fn schemas(Extension(metadata): Extension<RequestMetadata>) -> 
             URN_SCIM_USER,
             "User",
             "SCIM User resource supported by Lakekeeper provisioning.",
-            &user_schema_attributes(),
+            &user_schema_attributes(&config),
         ),
         schema_value(
             base,
@@ -351,6 +365,7 @@ pub(crate) async fn schemas(Extension(metadata): Extension<RequestMetadata>) -> 
 pub(crate) async fn schema(
     Path(id): Path<String>,
     Extension(metadata): Extension<RequestMetadata>,
+    Extension(config): Extension<Arc<ScimRuntimeConfig>>,
 ) -> Response {
     let base = metadata.base_url();
     match id.as_str() {
@@ -359,7 +374,7 @@ pub(crate) async fn schema(
             URN_SCIM_USER,
             "User",
             "SCIM User resource supported by Lakekeeper provisioning.",
-            &user_schema_attributes(),
+            &user_schema_attributes(&config),
         )),
         URN_SCIM_GROUP => json_response(schema_value(
             base,

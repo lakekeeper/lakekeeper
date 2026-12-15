@@ -1,8 +1,12 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
 
 use iceberg_ext::catalog::rest::ErrorModel;
 use limes::Subject;
 use serde_json::Value;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::{
@@ -32,6 +36,7 @@ use crate::{
             DeleteRoleEvent, EventDispatcher, GrantsChangedEvent, RoleMembersSyncedEvent,
             UserDeletedEvent,
         },
+        run_to_completion,
     },
 };
 
@@ -301,6 +306,7 @@ fn apply_user_object(
             "PATCH root value must be an object.",
         ));
     };
+    let mut display_name_from_user_name = false;
     for (key, value) in map {
         if key.eq_ignore_ascii_case("userName") {
             let user_name = match value {
@@ -329,15 +335,18 @@ fn apply_user_object(
                 }
             };
         } else if key.eq_ignore_ascii_case("displayName") {
-            fields.display_name = match value {
-                Value::Null => fields.user_name.clone(),
-                Value::String(value) if !value.is_empty() => value.clone(),
+            match value {
+                Value::Null => display_name_from_user_name = true,
+                Value::String(value) if !value.is_empty() => {
+                    display_name_from_user_name = false;
+                    fields.display_name.clone_from(value);
+                }
                 _ => {
                     return Err(ScimError::invalid_value(
                         "displayName must be a non-empty string.",
                     ));
                 }
-            };
+            }
         } else if key.eq_ignore_ascii_case("name") {
             apply_name_value(fields, Some(value))?;
         } else if key.eq_ignore_ascii_case("emails") {
@@ -345,6 +354,9 @@ fn apply_user_object(
         } else if key.eq_ignore_ascii_case("active") {
             fields.active = parse_bool_value(Some(value))?;
         }
+    }
+    if display_name_from_user_name {
+        fields.display_name = fields.user_name.clone();
     }
     Ok(())
 }
@@ -354,6 +366,33 @@ fn email_type_matches(fields: &UserFields, r#type: Option<&str>) -> bool {
         None => true,
         Some(selector) => fields.email.is_some() && selector.eq_ignore_ascii_case("work"),
     }
+}
+
+fn email_type_matches_for_add(r#type: Option<&str>) -> bool {
+    match r#type {
+        // An `add` may populate the empty work-email slot; any other selector does not
+        // address the single work email this server stores.
+        None => true,
+        Some(selector) => selector.eq_ignore_ascii_case("work"),
+    }
+}
+
+fn apply_email_value_patch(
+    fields: &mut UserFields,
+    op: PatchOpKind,
+    r#type: Option<&str>,
+    value: Option<&Value>,
+) -> ScimResult<()> {
+    let matched = if matches!(op, PatchOpKind::Add) {
+        email_type_matches_for_add(r#type)
+    } else {
+        email_type_matches(fields, r#type)
+    };
+    if !matched {
+        return Err(ScimError::no_target("No email matched the PATCH path."));
+    }
+    fields.email = Some(parse_string_value(value, "email")?).filter(|value| !value.is_empty());
+    Ok(())
 }
 
 fn apply_user_patch(
@@ -446,13 +485,12 @@ fn apply_user_patch(
                         parse_optional_string_value(operation.value.as_ref(), "name.familyName")?;
                 }
                 PatchPath::Emails => apply_emails_value(&mut fields, operation.value.as_ref())?,
-                PatchPath::EmailValue { r#type } => {
-                    if !email_type_matches(&fields, r#type.as_deref()) {
-                        return Err(ScimError::no_target("No email matched the PATCH path."));
-                    }
-                    fields.email = Some(parse_string_value(operation.value.as_ref(), "email")?)
-                        .filter(|value| !value.is_empty());
-                }
+                PatchPath::EmailValue { r#type } => apply_email_value_patch(
+                    &mut fields,
+                    operation.op,
+                    r#type.as_deref(),
+                    operation.value.as_ref(),
+                )?,
                 PatchPath::Members | PatchPath::MembersByValue(_) => {
                     return Err(ScimError::invalid_path("members is not a user attribute."));
                 }
@@ -461,6 +499,36 @@ fn apply_user_patch(
     }
     fields.validate_subject(config, &existing.user_id)?;
     Ok(fields)
+}
+
+type UserLifecycleLocks = Mutex<HashMap<String, Weak<AsyncMutex<()>>>>;
+
+static USER_LIFECYCLE_LOCKS: LazyLock<UserLifecycleLocks> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Serialize SCIM lifecycle changes and authorizer cleanup for one Lakekeeper user.
+///
+/// This is a process-local lock held across the catalog transaction commit and the remote
+/// authorizer delete. Within one replica a reactivation waits for an older cleanup, and
+/// a retried cleanup rechecks the pending row before deleting in the authorizer, so new
+/// grants cannot be deleted by an older deactivation. Across replicas the persisted
+/// cleanup outbox still retries after commit, but an in-flight remote delete on another
+/// replica is not serialized with a concurrent reactivation.
+async fn lock_user_lifecycle(user_id: &ServiceUserId) -> OwnedMutexGuard<()> {
+    let mutex = {
+        let mut locks = USER_LIFECYCLE_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let key = user_id.to_string();
+        let mutex = locks
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| Arc::new(AsyncMutex::new(())));
+        locks.insert(key, Arc::downgrade(&mutex));
+        mutex
+    };
+    mutex.lock_owned().await
 }
 
 async fn cleanup_user_db<C: CatalogStore>(
@@ -530,36 +598,123 @@ async fn announce_user_delete(
     }
 }
 
-async fn finish_user_write<C, A, S>(
+/// Run the persisted authorizer cleanup for `user_id`, if one is pending.
+///
+/// The caller must hold the user's lifecycle lock. A successful remote delete removes
+/// the pending row; a failed one leaves it for the next retry.
+async fn cleanup_pending_user_authorizer<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
-    metadata: ArcRequestMetadata,
-    user_id: ServiceUserId,
-    transaction: WriteTransaction<C>,
-    user_write: Option<UserWrite>,
-    cleanup: Option<(DeletedUser, Vec<GrantSpec>)>,
-    cleanup_authorizer: bool,
+    metadata: &ArcRequestMetadata,
+    user_id: &ServiceUserId,
 ) -> ScimResult<()>
 where
     C: CatalogStore,
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    // Commit before touching the external authorizer so a failed commit leaves the
-    // authorizer and the catalog unchanged. The cleanup below is retried; if every
-    // attempt fails, the caller still receives an error after the catalog commit.
-    transaction.commit().await.map_err(map_api_error)?;
-    let cleanup_result = if cleanup_authorizer {
-        cleanup_user_authorizer::<A>(&context.v1_state.authz, &metadata, &user_id).await
-    } else {
-        Ok(())
-    };
-    let events = &context.v1_state.events;
-    if let Some(write) = user_write {
-        events.users_written_async(Some(write), Some(&metadata));
-    } else {
-        announce_user_delete(events, metadata, cleanup).await;
+    let pending =
+        C::scim_get_pending_user_cleanup_by_user_id(user_id, context.v1_state.catalog.clone())
+            .await
+            .map_err(|error| map_catalog_error(&error))?;
+    if pending.is_none() {
+        return Ok(());
     }
-    cleanup_result
+    cleanup_user_authorizer::<A>(&context.v1_state.authz, metadata, user_id).await?;
+    let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
+        .await
+        .map_err(map_api_error)?;
+    C::scim_delete_pending_user_cleanup(user_id, &mut transaction)
+        .await
+        .map_err(|error| map_catalog_error(&error))?;
+    transaction.commit().await.map_err(map_api_error)
+}
+
+/// Look up the Lakekeeper user id of a pending SCIM cleanup by the deleted SCIM id.
+pub(crate) async fn pending_user_cleanup_user_id<C: CatalogStore>(
+    catalog: C::State,
+    scim_id: Uuid,
+) -> ScimResult<Option<ServiceUserId>> {
+    Ok(
+        C::scim_get_pending_user_cleanup_by_scim_id(scim_id, catalog)
+            .await
+            .map_err(|error| map_catalog_error(&error))?
+            .map(|pending| pending.user_id),
+    )
+}
+
+/// Resume a pending authorizer cleanup for a user id, independent of the SCIM mapping.
+pub(crate) async fn resume_pending_user_cleanup<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: ArcRequestMetadata,
+    user_id: ServiceUserId,
+) -> ScimResult<()>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let lifecycle_guard = lock_user_lifecycle(&user_id).await;
+    let context = context.clone();
+    run_to_completion(async move {
+        let _lifecycle_guard = lifecycle_guard;
+        cleanup_pending_user_authorizer::<C, A, S>(&context, &metadata, &user_id).await
+    })
+    .await
+}
+
+#[derive(typed_builder::TypedBuilder)]
+struct FinishUserWrite<C: CatalogStore> {
+    metadata: ArcRequestMetadata,
+    user_id: ServiceUserId,
+    transaction: WriteTransaction<C>,
+    #[builder(default)]
+    user_write: Option<UserWrite>,
+    #[builder(default)]
+    cleanup: Option<(DeletedUser, Vec<GrantSpec>)>,
+    cleanup_authorizer: bool,
+    lifecycle_guard: OwnedMutexGuard<()>,
+}
+
+async fn finish_user_write<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    finish: FinishUserWrite<C>,
+) -> ScimResult<()>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let context = context.clone();
+    let FinishUserWrite {
+        metadata,
+        user_id,
+        transaction,
+        user_write,
+        cleanup,
+        cleanup_authorizer,
+        lifecycle_guard,
+    } = finish;
+    // Commit before touching the external authorizer so a failed commit leaves the
+    // authorizer and the catalog unchanged. The commit, cleanup and events run on their
+    // own task, so a request future dropped after the commit cannot skip either. The
+    // lifecycle lock stays held until cleanup finishes, serializing it with reactivation.
+    run_to_completion(async move {
+        let _lifecycle_guard = lifecycle_guard;
+        transaction.commit().await.map_err(map_api_error)?;
+        let cleanup_result = if cleanup_authorizer {
+            cleanup_pending_user_authorizer::<C, A, S>(&context, &metadata, &user_id).await
+        } else {
+            Ok(())
+        };
+        let events = &context.v1_state.events;
+        if let Some(write) = user_write {
+            events.users_written_async(Some(write), Some(&metadata));
+        } else {
+            announce_user_delete(events, metadata, cleanup).await;
+        }
+        cleanup_result
+    })
+    .await
 }
 
 pub(crate) async fn list_users<C: CatalogStore>(
@@ -602,6 +757,10 @@ where
 {
     let user_id = derive_user_id(config, &request)?;
     let fields = UserFields::from_request(config, &request)?;
+    let lifecycle_guard = lock_user_lifecycle(&user_id).await;
+    // A retried POST after a failed post-commit cleanup must resume that cleanup even
+    // when the existing SCIM mapping makes the create itself conflict.
+    cleanup_pending_user_authorizer::<C, A, S>(context, &metadata, &user_id).await?;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
@@ -638,15 +797,23 @@ where
     )
     .await
     .map_err(map_store_error)?;
-    let cleanup_authorizer = cleanup.is_some();
+    let cleanup_authorizer = !fields.active;
+    if cleanup_authorizer {
+        C::scim_record_user_cleanup(&user_id, scim_user.id, &mut transaction)
+            .await
+            .map_err(|error| map_catalog_error(&error))?;
+    }
     finish_user_write::<C, A, S>(
         context,
-        metadata,
-        user_id,
-        transaction,
-        user_write,
-        cleanup,
-        cleanup_authorizer,
+        FinishUserWrite::builder()
+            .metadata(metadata)
+            .user_id(user_id)
+            .transaction(transaction)
+            .user_write(user_write)
+            .cleanup(cleanup)
+            .cleanup_authorizer(cleanup_authorizer)
+            .lifecycle_guard(lifecycle_guard)
+            .build(),
     )
     .await?;
     Ok(scim_user)
@@ -676,6 +843,17 @@ where
         ));
     }
     let fields = UserFields::from_request(config, &request)?;
+    let existing_hint = C::scim_get_user(scim_id, context.v1_state.catalog.clone())
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
+    let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
+    if fields.active {
+        // Reactivation waits for any older deactivation cleanup to finish before the
+        // user becomes active again, so old grants cannot be deleted after new ones.
+        cleanup_pending_user_authorizer::<C, A, S>(context, &metadata, &existing_hint.user_id)
+            .await?;
+    }
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
@@ -688,12 +866,15 @@ where
         apply_user_fields_update::<C>(&existing, &fields, &mut transaction).await?;
     finish_user_write::<C, A, S>(
         context,
-        metadata,
-        user_id,
-        transaction,
-        outcome.user_write,
-        outcome.cleanup,
-        outcome.cleanup_authorizer,
+        FinishUserWrite::builder()
+            .metadata(metadata)
+            .user_id(user_id)
+            .transaction(transaction)
+            .user_write(outcome.user_write)
+            .cleanup(outcome.cleanup)
+            .cleanup_authorizer(outcome.cleanup_authorizer)
+            .lifecycle_guard(lifecycle_guard)
+            .build(),
     )
     .await?;
     Ok(outcome.updated)
@@ -711,27 +892,56 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
-        .await
-        .map_err(map_api_error)?;
-    let existing = C::scim_lock_user(scim_id, &mut transaction)
+    let existing_hint = C::scim_get_user(scim_id, context.v1_state.catalog.clone())
         .await
         .map_err(|error| map_catalog_error(&error))?
         .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
-    let fields = apply_user_patch(config, &existing, operations)?;
-    let (outcome, user_id) =
-        apply_user_fields_update::<C>(&existing, &fields, &mut transaction).await?;
-    finish_user_write::<C, A, S>(
-        context,
-        metadata,
-        user_id,
-        transaction,
-        outcome.user_write,
-        outcome.cleanup,
-        outcome.cleanup_authorizer,
-    )
-    .await?;
-    Ok(outcome.updated)
+    let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
+    let mut cleaned_pending = false;
+    loop {
+        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
+            .await
+            .map_err(map_api_error)?;
+        let existing = C::scim_lock_user(scim_id, &mut transaction)
+            .await
+            .map_err(|error| map_catalog_error(&error))?
+            .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
+        let fields = apply_user_patch(config, &existing, operations)?;
+        if fields.active && !cleaned_pending {
+            let pending = C::scim_get_pending_user_cleanup_by_user_id_in_transaction(
+                &existing.user_id,
+                &mut transaction,
+            )
+            .await
+            .map_err(|error| map_catalog_error(&error))?;
+            if pending.is_some() {
+                let user_id = existing.user_id.clone();
+                transaction.rollback().await.map_err(map_api_error)?;
+                // Reactivation waits for any older deactivation cleanup to finish before
+                // the user becomes active again, so old grants cannot be deleted after
+                // new ones.
+                cleanup_pending_user_authorizer::<C, A, S>(context, &metadata, &user_id).await?;
+                cleaned_pending = true;
+                continue;
+            }
+        }
+        let (outcome, user_id) =
+            apply_user_fields_update::<C>(&existing, &fields, &mut transaction).await?;
+        finish_user_write::<C, A, S>(
+            context,
+            FinishUserWrite::builder()
+                .metadata(metadata)
+                .user_id(user_id)
+                .transaction(transaction)
+                .user_write(outcome.user_write)
+                .cleanup(outcome.cleanup)
+                .cleanup_authorizer(outcome.cleanup_authorizer)
+                .lifecycle_guard(lifecycle_guard)
+                .build(),
+        )
+        .await?;
+        return Ok(outcome.updated);
+    }
 }
 
 struct UserUpdateOutcome {
@@ -781,6 +991,11 @@ async fn apply_user_fields_update<C: CatalogStore>(
     .await
     .map_err(map_store_error)?
     .ok_or_else(|| ScimError::not_found(format!("User `{}` not found.", existing.id)))?;
+    if cleanup_authorizer {
+        C::scim_record_user_cleanup(&existing.user_id, existing.id, transaction)
+            .await
+            .map_err(|error| map_catalog_error(&error))?;
+    }
     Ok((
         UserUpdateOutcome {
             updated,
@@ -802,6 +1017,11 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
+    let existing_hint = C::scim_get_user(scim_id, context.v1_state.catalog.clone())
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
+    let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
@@ -809,22 +1029,37 @@ where
         .await
         .map_err(|error| map_catalog_error(&error))?
         .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
-    let cleanup = if existing.active {
-        cleanup_user_db::<C>(&existing.user_id, &mut transaction).await?
+    // The management API can reactivate a soft-deleted catalog user without updating
+    // scim_user.active, so DELETE always runs the idempotent catalog cleanup and uses
+    // its actual result to decide whether a user_deleted event is emitted.
+    let cleanup = cleanup_user_db::<C>(&existing.user_id, &mut transaction).await?;
+    let cleanup_authorizer = if cleanup.is_some() {
+        C::scim_record_user_cleanup(&existing.user_id, existing.id, &mut transaction)
+            .await
+            .map_err(|error| map_catalog_error(&error))?;
+        true
     } else {
-        None
+        C::scim_get_pending_user_cleanup_by_user_id_in_transaction(
+            &existing.user_id,
+            &mut transaction,
+        )
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .is_some()
     };
     C::scim_delete_user(scim_id, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
     finish_user_write::<C, A, S>(
         context,
-        metadata,
-        existing.user_id,
-        transaction,
-        None,
-        cleanup,
-        true,
+        FinishUserWrite::builder()
+            .metadata(metadata)
+            .user_id(existing.user_id)
+            .transaction(transaction)
+            .cleanup(cleanup)
+            .cleanup_authorizer(cleanup_authorizer)
+            .lifecycle_guard(lifecycle_guard)
+            .build(),
     )
     .await
 }
@@ -1160,8 +1395,13 @@ where
     .await
     .map_err(map_store_error)?;
     let members = synced_members(users, &outcome.sync);
-    transaction.commit().await.map_err(map_api_error)?;
-    announce_group_sync(&context.v1_state.events, &metadata, &project_id, outcome).await;
+    let context = context.clone();
+    run_to_completion(async move {
+        transaction.commit().await.map_err(map_api_error)?;
+        announce_group_sync(&context.v1_state.events, &metadata, &project_id, outcome).await;
+        Ok::<(), ScimError>(())
+    })
+    .await?;
     Ok(ScimGroupView { group, members })
 }
 
@@ -1220,7 +1460,7 @@ where
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ScimError::invalid_value("displayName is required and must not be empty."))?
         .to_string();
-    let external_id = request
+    let requested_external_id = request
         .external_id
         .as_deref()
         .filter(|value| !value.is_empty())
@@ -1236,7 +1476,15 @@ where
     if existing.project_id != config.project_id || existing.provider_id != config.provider_id {
         return Err(ScimError::not_found(format!("Group `{id}` not found.")));
     }
-    ensure_group_external_id_unchanged(&existing, external_id.as_deref())?;
+    // PUT omitting externalId leaves the stored value in place; an explicit value
+    // still has to match because the role source identity derives from it.
+    let external_id = match requested_external_id {
+        Some(external_id) => {
+            ensure_group_external_id_unchanged(&existing, Some(external_id.as_str()))?;
+            Some(external_id)
+        }
+        None => existing.external_id.clone(),
+    };
     let users =
         resolve_group_members_in_transaction::<C>(&mut transaction, &request.members).await?;
     let (updated, outcome, members) = apply_group_update::<C>(
@@ -1247,14 +1495,14 @@ where
         &mut transaction,
     )
     .await?;
-    transaction.commit().await.map_err(map_api_error)?;
-    announce_group_sync(
-        &context.v1_state.events,
-        &metadata,
-        &existing.project_id,
-        outcome,
-    )
-    .await;
+    let project_id = existing.project_id;
+    let context = context.clone();
+    run_to_completion(async move {
+        transaction.commit().await.map_err(map_api_error)?;
+        announce_group_sync(&context.v1_state.events, &metadata, &project_id, outcome).await;
+        Ok::<(), ScimError>(())
+    })
+    .await?;
     Ok(ScimGroupView {
         group: updated,
         members,
@@ -1454,14 +1702,14 @@ where
         &mut transaction,
     )
     .await?;
-    transaction.commit().await.map_err(map_api_error)?;
-    announce_group_sync(
-        &context.v1_state.events,
-        &metadata,
-        &existing.project_id,
-        outcome,
-    )
-    .await;
+    let project_id = existing.project_id;
+    let context = context.clone();
+    run_to_completion(async move {
+        transaction.commit().await.map_err(map_api_error)?;
+        announce_group_sync(&context.v1_state.events, &metadata, &project_id, outcome).await;
+        Ok::<(), ScimError>(())
+    })
+    .await?;
     Ok(ScimGroupView {
         group: updated,
         members,
@@ -1527,26 +1775,30 @@ where
     C::scim_delete_group(id, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
-    transaction.commit().await.map_err(map_api_error)?;
-    if let Some(role) = role {
-        if let Err(error) = context
-            .v1_state
-            .authz
-            .delete_role(metadata.as_ref(), role.id)
-            .await
-        {
-            tracing::error!(error = %error.error, "Failed to clean up SCIM group role in authorizer");
+    let context = context.clone();
+    run_to_completion(async move {
+        transaction.commit().await.map_err(map_api_error)?;
+        if let Some(role) = role {
+            if let Err(error) = context
+                .v1_state
+                .authz
+                .delete_role(metadata.as_ref(), role.id)
+                .await
+            {
+                tracing::error!(error = %error.error, "Failed to clean up SCIM group role in authorizer");
+            }
+            context
+                .v1_state
+                .events
+                .role_deleted(DeleteRoleEvent {
+                    role,
+                    request_metadata: metadata,
+                })
+                .await;
         }
-        context
-            .v1_state
-            .events
-            .role_deleted(DeleteRoleEvent {
-                role,
-                request_metadata: metadata,
-            })
-            .await;
-    }
-    Ok(())
+        Ok::<(), ScimError>(())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1636,6 +1888,134 @@ mod tests {
         }));
         let fields = apply_user_patch(&config, &existing, &remove_work).unwrap();
         assert_eq!(fields.email, None);
+    }
+
+    #[test]
+    fn user_patch_root_null_display_name_uses_final_user_name_in_any_key_order() {
+        let config = test_config(ScimSubjectAttribute::ExternalId);
+        let existing = test_user();
+        for value in [
+            json!({"userName": "renamed@example.com", "displayName": null}),
+            json!({"displayName": null, "userName": "renamed@example.com"}),
+        ] {
+            let ops = patch_ops(json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [{"op": "replace", "value": value}]
+            }));
+            let fields = apply_user_patch(&config, &existing, &ops).unwrap();
+            assert_eq!(fields.user_name, "renamed@example.com");
+            assert_eq!(fields.display_name, "renamed@example.com");
+        }
+
+        let ops = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [
+                {"op": "replace", "path": "userName", "value": "first@example.com"},
+                {"op": "replace", "value": {"displayName": null}}
+            ]
+        }));
+        let fields = apply_user_patch(&config, &existing, &ops).unwrap();
+        assert_eq!(fields.user_name, "first@example.com");
+        assert_eq!(fields.display_name, "first@example.com");
+
+        let ops = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [
+                {"op": "replace", "value": {"displayName": null}},
+                {"op": "replace", "path": "userName", "value": "second@example.com"}
+            ]
+        }));
+        let fields = apply_user_patch(&config, &existing, &ops).unwrap();
+        assert_eq!(fields.user_name, "second@example.com");
+        assert_eq!(fields.display_name, "alice@example.com");
+    }
+
+    #[test]
+    fn user_patch_add_work_email_populates_empty_slot_and_home_does_not_match() {
+        let config = test_config(ScimSubjectAttribute::ExternalId);
+        let existing = test_user();
+
+        let add_home_existing = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "path": r#"emails[type eq "home"].value"#,
+                "value": "home@example.com"
+            }]
+        }));
+        let error = apply_user_patch(&config, &existing, &add_home_existing).unwrap_err();
+        assert_eq!(error.status, http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.scim_type, Some("noTarget"));
+
+        let clear = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "remove", "path": "emails"}]
+        }));
+        let existing = {
+            let fields = apply_user_patch(&config, &existing, &clear).unwrap();
+            ScimUser {
+                email: fields.email,
+                ..test_user()
+            }
+        };
+        assert_eq!(existing.email, None);
+
+        let replace_empty = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "replace",
+                "path": r#"emails[type eq "work"].value"#,
+                "value": "work@example.com"
+            }]
+        }));
+        let error = apply_user_patch(&config, &existing, &replace_empty).unwrap_err();
+        assert_eq!(error.status, http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.scim_type, Some("noTarget"));
+
+        let add_home_empty = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "path": r#"emails[type eq "home"].value"#,
+                "value": "home@example.com"
+            }]
+        }));
+        let error = apply_user_patch(&config, &existing, &add_home_empty).unwrap_err();
+        assert_eq!(error.status, http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.scim_type, Some("noTarget"));
+
+        let add_work_empty = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "path": r#"emails[type eq "work"].value"#,
+                "value": "work@example.com"
+            }]
+        }));
+        let fields = apply_user_patch(&config, &existing, &add_work_empty).unwrap();
+        assert_eq!(fields.email.as_deref(), Some("work@example.com"));
+
+        let add_work_existing = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "path": r#"emails[type eq "work"].value"#,
+                "value": "work2@example.com"
+            }]
+        }));
+        let fields = apply_user_patch(&config, &existing, &add_work_existing).unwrap();
+        assert_eq!(fields.email.as_deref(), Some("work2@example.com"));
+
+        let replace_work_existing = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "replace",
+                "path": r#"emails[type eq "work"].value"#,
+                "value": "work3@example.com"
+            }]
+        }));
+        let fields = apply_user_patch(&config, &test_user(), &replace_work_existing).unwrap();
+        assert_eq!(fields.email.as_deref(), Some("work3@example.com"));
     }
 
     #[test]

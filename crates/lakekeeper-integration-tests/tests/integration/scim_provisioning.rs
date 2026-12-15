@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use http::{Method, StatusCode, header};
 use lakekeeper::{ScimSubjectAttribute, service::authz::tests::HidingAuthorizer};
 use lakekeeper_integration_tests::{
@@ -955,4 +957,650 @@ async fn case_insensitive_attributes_and_email_type_selector(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["emails"][0]["value"], "work@example.com");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn user_patch_root_display_name_null_uses_final_user_name(pool: PgPool) {
+    let h = setup_scim_harness(pool, ScimSubjectAttribute::ExternalId).await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/scim/v2/Users/{id}");
+
+    for (user_name, value) in [
+        (
+            "first@example.com",
+            json!({"userName": "first@example.com", "displayName": null}),
+        ),
+        (
+            "second@example.com",
+            json!({"displayName": null, "userName": "second@example.com"}),
+        ),
+    ] {
+        let (status, _, body) = scim_request(
+            &h.router,
+            Method::PATCH,
+            &uri,
+            Some(SCIM_TOKEN),
+            Some(json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [{"op": "replace", "value": value}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["userName"], user_name);
+        assert_eq!(body["displayName"], user_name);
+    }
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn user_patch_add_work_email_populates_empty_slot(pool: PgPool) {
+    let h = setup_scim_harness(pool, ScimSubjectAttribute::ExternalId).await;
+    let mut body = user_body("alice@example.com", "subject-1");
+    body.as_object_mut().unwrap().remove("emails");
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/scim/v2/Users/{id}");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "replace",
+                "path": r#"emails[type eq "work"].value"#,
+                "value": "work@example.com"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "noTarget");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "path": r#"emails[type eq "home"].value"#,
+                "value": "home@example.com"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "noTarget");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "path": r#"emails[type eq "work"].value"#,
+                "value": "work@example.com"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["emails"][0]["value"], "work@example.com");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "path": r#"emails[type eq "home"].value"#,
+                "value": "home@example.com"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "noTarget");
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "replace",
+                "path": r#"emails[type eq "work"].value"#,
+                "value": "work2@example.com"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["emails"][0]["value"], "work2@example.com");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn scim_delete_cleans_reactivated_catalog_user_when_mapping_is_inactive(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": false}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::POST,
+        "/management/v1/user",
+        Some(OIDC_TOKEN),
+        Some(json!({
+            "id": "oidc~subject-1",
+            "name": "Alice Management",
+            "email": "mgmt@example.com",
+            "user-type": "human",
+            "update-if-exists": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (deleted, active): (bool, bool) = sqlx::query_as(
+        "SELECT (SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'), \
+                (SELECT active FROM scim_user WHERE id = $1)",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((deleted, active), (false, false));
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (deleted, mapping_count): (bool, i64) = sqlx::query_as(
+        "SELECT (SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'), \
+                (SELECT COUNT(*) FROM scim_user WHERE id = $1)",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((deleted, mapping_count), (true, 0));
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn inactive_post_authorizer_cleanup_is_resumed_on_retry(pool: PgPool) {
+    let authorizer = HidingAuthorizer::new().with_delete_user_failures(3);
+    let h = setup_scim_harness_with_authorizer(
+        pool.clone(),
+        ScimSubjectAttribute::ExternalId,
+        authorizer.clone(),
+    )
+    .await;
+    let mut body = user_body("alice@example.com", "subject-1");
+    body["active"] = json!(false);
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+    let (mapping_count, pending_count): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM scim_user WHERE user_id = 'oidc~subject-1'), \
+                (SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((mapping_count, pending_count), (1, 1));
+    assert!(authorizer.deleted_users().is_empty());
+
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["scimType"], "uniqueness");
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, 0);
+    assert_eq!(
+        authorizer.deleted_users(),
+        vec![lakekeeper::service::UserId::new_unchecked(
+            "oidc",
+            "subject-1"
+        )]
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn delete_authorizer_cleanup_is_resumed_after_mapping_removal(pool: PgPool) {
+    let authorizer = HidingAuthorizer::new().with_delete_user_failures(3);
+    let h = setup_scim_harness_with_authorizer(
+        pool.clone(),
+        ScimSubjectAttribute::ExternalId,
+        authorizer.clone(),
+    )
+    .await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+    let (mapping_count, pending_count): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM scim_user WHERE id = $1), \
+                (SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1')",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((mapping_count, pending_count), (0, 1));
+    assert!(authorizer.deleted_users().is_empty());
+
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, 0);
+    assert_eq!(
+        authorizer.deleted_users(),
+        vec![lakekeeper::service::UserId::new_unchecked(
+            "oidc",
+            "subject-1"
+        )]
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn repeated_inactive_patch_retries_authorizer_cleanup(pool: PgPool) {
+    let authorizer = HidingAuthorizer::new().with_delete_user_failures(3);
+    let h = setup_scim_harness_with_authorizer(
+        pool.clone(),
+        ScimSubjectAttribute::ExternalId,
+        authorizer.clone(),
+    )
+    .await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/scim/v2/Users/{id}");
+    let deactivate = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{"op": "replace", "path": "active", "value": false}]
+    });
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(deactivate.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(deactivate),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], false);
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, 0);
+    assert_eq!(
+        authorizer.deleted_users(),
+        vec![lakekeeper::service::UserId::new_unchecked(
+            "oidc",
+            "subject-1"
+        )]
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn reactivation_completes_pending_cleanup_before_making_user_active(pool: PgPool) {
+    let authorizer = HidingAuthorizer::new().with_delete_user_failures(6);
+    let h = setup_scim_harness_with_authorizer(
+        pool.clone(),
+        ScimSubjectAttribute::ExternalId,
+        authorizer.clone(),
+    )
+    .await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/scim/v2/Users/{id}");
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": false}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+
+    let reactivate = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{"op": "replace", "path": "active", "value": true}]
+    });
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(reactivate.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+    let (deleted, active, pending_count): (bool, bool, i64) = sqlx::query_as(
+        "SELECT (SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'), \
+                (SELECT active FROM scim_user WHERE id = $1), \
+                (SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1')",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((deleted, active, pending_count), (true, false, 1));
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(reactivate),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (deleted, active, pending_count): (bool, bool, i64) = sqlx::query_as(
+        "SELECT (SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'), \
+                (SELECT active FROM scim_user WHERE id = $1), \
+                (SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1')",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((deleted, active, pending_count), (false, true, 0));
+    assert_eq!(
+        authorizer.deleted_users(),
+        vec![lakekeeper::service::UserId::new_unchecked(
+            "oidc",
+            "subject-1"
+        )]
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn concurrent_reactivation_waits_for_cleanup_remote_delete(pool: PgPool) {
+    let authorizer = HidingAuthorizer::new().with_delete_user_delay(Duration::from_millis(300));
+    let h = setup_scim_harness_with_authorizer(
+        pool.clone(),
+        ScimSubjectAttribute::ExternalId,
+        authorizer.clone(),
+    )
+    .await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/scim/v2/Users/{id}");
+    let deactivate = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{"op": "replace", "path": "active", "value": false}]
+    });
+    let reactivate = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{"op": "replace", "path": "active", "value": true}]
+    });
+    let deactivation = {
+        let router = h.router.clone();
+        let uri = uri.clone();
+        tokio::spawn(async move {
+            scim_request(
+                &router,
+                Method::PATCH,
+                &uri,
+                Some(SCIM_TOKEN),
+                Some(deactivate),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if pending_count == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("deactivation commits its pending cleanup");
+    let activation = {
+        let router = h.router.clone();
+        let uri = uri.clone();
+        tokio::spawn(async move {
+            scim_request(
+                &router,
+                Method::PATCH,
+                &uri,
+                Some(SCIM_TOKEN),
+                Some(reactivate),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!activation.is_finished());
+    let active: bool = sqlx::query_scalar("SELECT active FROM scim_user WHERE id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!active);
+
+    let (status, _, body) = deactivation.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = activation.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], true);
+    assert_eq!(authorizer.deleted_users().len(), 1);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn post_commit_cleanup_survives_dropped_request_future(pool: PgPool) {
+    let authorizer = HidingAuthorizer::new().with_delete_user_delay(Duration::from_millis(300));
+    let h = setup_scim_harness_with_authorizer(
+        pool.clone(),
+        ScimSubjectAttribute::ExternalId,
+        authorizer.clone(),
+    )
+    .await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let request = {
+        let router = h.router.clone();
+        let uri = format!("/scim/v2/Users/{id}");
+        tokio::spawn(async move {
+            scim_request(&router, Method::DELETE, &uri, Some(SCIM_TOKEN), None).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (mapping_count, pending_count): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM scim_user WHERE id = $1), \
+                        (SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1')",
+            )
+            .bind(Uuid::parse_str(&id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if mapping_count == 0 && pending_count == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("delete commit is visible");
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if pending_count == 0 && !authorizer.deleted_users().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cleanup finishes after the request future is dropped");
+    assert_eq!(
+        authorizer.deleted_users(),
+        vec![lakekeeper::service::UserId::new_unchecked(
+            "oidc",
+            "subject-1"
+        )]
+    );
 }

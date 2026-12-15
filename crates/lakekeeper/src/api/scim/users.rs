@@ -334,7 +334,54 @@ where
         audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::DeleteUser, error)
     })?;
     let existing =
-        load_user_or_audit::<C, A, S>(&context, &metadata, scim_id, ScimAction::DeleteUser).await?;
+        match service::scim::get_user::<C>(context.v1_state.catalog.clone(), scim_id).await {
+            Ok(user) => user,
+            Err(error) => {
+                // A previous DELETE can have committed the mapping removal while its
+                // post-commit authorizer cleanup failed. Resume that cleanup by SCIM id even
+                // though the mapping no longer exists.
+                let pending_user = if error.status == StatusCode::NOT_FOUND {
+                    service::scim::pending_user_cleanup_user_id::<C>(
+                        context.v1_state.catalog.clone(),
+                        scim_id,
+                    )
+                    .await
+                    .map_err(|lookup_error| {
+                        audit_user_failure::<C, A, S>(
+                            &context,
+                            &metadata,
+                            ScimAction::DeleteUser,
+                            lookup_error,
+                        )
+                    })?
+                } else {
+                    None
+                };
+                let Some(user_id) = pending_user else {
+                    return Err(audit_user_failure::<C, A, S>(
+                        &context,
+                        &metadata,
+                        ScimAction::DeleteUser,
+                        error,
+                    ));
+                };
+                let event_ctx = APIEventContext::for_user(
+                    Arc::new(metadata.clone()),
+                    context.v1_state.events.clone(),
+                    Arc::new(user_id.clone()),
+                    ScimAction::DeleteUser,
+                );
+                let event_ctx = start_scim_authorization(event_ctx)?;
+                service::scim::resume_pending_user_cleanup::<C, A, S>(
+                    &context,
+                    Arc::new(metadata),
+                    user_id,
+                )
+                .await
+                .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+        };
     let event_ctx = APIEventContext::for_user(
         Arc::new(metadata.clone()),
         context.v1_state.events.clone(),

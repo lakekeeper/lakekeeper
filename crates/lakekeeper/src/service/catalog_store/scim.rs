@@ -88,6 +88,13 @@ pub struct NewScimGroup<'a> {
     pub external_id: Option<&'a str>,
 }
 
+/// A pending post-commit authorizer cleanup for a SCIM-managed user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingScimUserCleanup {
+    pub user_id: UserId,
+    pub scim_id: Uuid,
+}
+
 /// Filter for listing SCIM users.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScimUserFilter {
@@ -249,6 +256,46 @@ where
         transaction: &mut WriteTransaction<Self>,
     ) -> Result<Vec<ScimUser>, CatalogBackendError> {
         Self::scim_group_members_in_transaction_impl(group, transaction.transaction()).await
+    }
+
+    async fn scim_record_user_cleanup(
+        user_id: &UserId,
+        scim_id: Uuid,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<(), CatalogBackendError> {
+        Self::scim_record_user_cleanup_impl(user_id, scim_id, transaction.transaction()).await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_user_id(
+        user_id: &UserId,
+        state: Self::State,
+    ) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        Self::scim_get_pending_user_cleanup_by_user_id_impl(user_id, state).await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_user_id_in_transaction(
+        user_id: &UserId,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        Self::scim_get_pending_user_cleanup_by_user_id_in_transaction_impl(
+            user_id,
+            transaction.transaction(),
+        )
+        .await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_scim_id(
+        scim_id: Uuid,
+        state: Self::State,
+    ) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        Self::scim_get_pending_user_cleanup_by_scim_id_impl(scim_id, state).await
+    }
+
+    async fn scim_delete_pending_user_cleanup(
+        user_id: &UserId,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<bool, CatalogBackendError> {
+        Self::scim_delete_pending_user_cleanup_impl(user_id, transaction.transaction()).await
     }
 }
 

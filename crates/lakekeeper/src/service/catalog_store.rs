@@ -1730,6 +1730,32 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError>;
 
+    async fn scim_record_user_cleanup_impl<'a>(
+        user_id: &UserId,
+        scim_id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<(), CatalogBackendError>;
+
+    async fn scim_get_pending_user_cleanup_by_user_id_impl(
+        user_id: &UserId,
+        state: Self::State,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError>;
+
+    async fn scim_get_pending_user_cleanup_by_user_id_in_transaction_impl<'a>(
+        user_id: &UserId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError>;
+
+    async fn scim_get_pending_user_cleanup_by_scim_id_impl(
+        scim_id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError>;
+
+    async fn scim_delete_pending_user_cleanup_impl<'a>(
+        user_id: &UserId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError>;
+
     // ---------------- Endpoint Statistics ----------------
     /// Get endpoint statistics for the project
     ///
