@@ -113,13 +113,7 @@ impl Fixture {
         Api::create_user(
             self.ctx.clone(),
             admin(),
-            CreateUserRequest {
-                update_if_exists,
-                name: Some(name.to_string()),
-                email: email.map(ToString::to_string),
-                user_type: Some(UserType::Human),
-                id: Some(id.clone()),
-            },
+            create_request(id, name, email, update_if_exists),
         )
         .await
         .unwrap();
@@ -159,6 +153,21 @@ impl Fixture {
 
 fn admin() -> RequestMetadata {
     RequestMetadata::test_user(UserId::new_unchecked("oidc", "admin"))
+}
+
+fn create_request(
+    id: &UserId,
+    name: &str,
+    email: Option<&str>,
+    update_if_exists: bool,
+) -> CreateUserRequest {
+    CreateUserRequest {
+        update_if_exists,
+        name: Some(name.to_string()),
+        email: email.map(ToString::to_string),
+        user_type: Some(UserType::Human),
+        id: Some(id.clone()),
+    }
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -243,13 +252,7 @@ async fn recreating_a_deleted_user_is_a_creation(pool: PgPool) {
     let created = Api::create_user(
         f.ctx.clone(),
         admin(),
-        CreateUserRequest {
-            update_if_exists: false,
-            name: Some("Bob".to_string()),
-            email: Some("bob@example.com".to_string()),
-            user_type: Some(UserType::Human),
-            id: Some(bob.clone()),
-        },
+        create_request(&bob, "Bob", Some("bob@example.com"), false),
     )
     .await
     .unwrap();
@@ -268,13 +271,7 @@ async fn recreating_a_deleted_user_is_a_creation(pool: PgPool) {
     let recreated = Api::create_user(
         f.ctx.clone(),
         admin(),
-        CreateUserRequest {
-            update_if_exists: false,
-            name: Some("Bob".to_string()),
-            email: Some("bob@example.com".to_string()),
-            user_type: Some(UserType::Human),
-            id: Some(bob.clone()),
-        },
+        create_request(&bob, "Bob", Some("bob@example.com"), false),
     )
     .await
     .unwrap();
