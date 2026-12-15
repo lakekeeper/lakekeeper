@@ -168,9 +168,11 @@ impl UserFields {
         config: &ScimRuntimeConfig,
         user_id: &ServiceUserId,
     ) -> ScimResult<()> {
-        let subject = self.subject(config).ok_or_else(|| {
-            ScimError::invalid_value("The configured subject attribute must not be empty.")
-        })?;
+        let Some(subject) = self.subject(config) else {
+            return Err(ScimError::mutability(
+                "The configured subject attribute must not change for an existing user.",
+            ));
+        };
         if subject != user_id.subject_in_idp() {
             return Err(ScimError::mutability(
                 "The configured subject attribute must not change for an existing user.",
@@ -418,9 +420,7 @@ fn apply_user_patch(
     Ok(fields)
 }
 
-async fn cleanup_user<C: CatalogStore, A: Authorizer>(
-    authorizer: &A,
-    metadata: &ArcRequestMetadata,
+async fn cleanup_user_db<C: CatalogStore>(
     user_id: &ServiceUserId,
     transaction: &mut WriteTransaction<C>,
 ) -> ScimResult<Option<(DeletedUser, Vec<GrantSpec>)>> {
@@ -436,14 +436,21 @@ async fn cleanup_user<C: CatalogStore, A: Authorizer>(
             tracing::error!(error = %error, "Failed to revoke user grants during SCIM delete");
             ScimError::internal("The provisioning operation failed.")
         })?;
+    Ok(Some((deleted, revoked_grants)))
+}
+
+async fn cleanup_user_authorizer<A: Authorizer>(
+    authorizer: &A,
+    metadata: &ArcRequestMetadata,
+    user_id: &ServiceUserId,
+) -> ScimResult<()> {
     authorizer
         .delete_user(metadata, user_id.clone())
         .await
         .map_err(|error| {
             tracing::error!(error = %error.error, "Failed to clean up user in authorizer during SCIM delete");
             ScimError::internal("The provisioning operation failed.")
-        })?;
-    Ok(Some((deleted, revoked_grants)))
+        })
 }
 
 async fn announce_user_delete(
@@ -509,25 +516,29 @@ where
 {
     let user_id = derive_user_id(config, &request)?;
     let fields = UserFields::from_request(config, &request)?;
+    let events = context.v1_state.events.clone();
+    let authorizer = &context.v1_state.authz;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
-    let user_write = if fields.active {
-        let write = C::create_or_update_user(
-            &user_id,
-            &fields.display_name,
-            fields.email.as_deref(),
-            UserLastUpdatedWith::RoleProvider,
-            UserType::Human,
-            UserUpsertMode::Overwrite,
-            transaction.transaction(),
-        )
-        .await
-        .map_err(map_api_error)?;
-        write.write()
+    let write = C::create_or_update_user(
+        &user_id,
+        &fields.display_name,
+        fields.email.as_deref(),
+        UserLastUpdatedWith::RoleProvider,
+        UserType::Human,
+        UserUpsertMode::Overwrite,
+        transaction.transaction(),
+    )
+    .await
+    .map_err(map_api_error)?;
+    let mut user_write = None;
+    let mut cleanup = None;
+    if fields.active {
+        user_write = write.write();
     } else {
-        None
-    };
+        cleanup = cleanup_user_db::<C>(&user_id, &mut transaction).await?;
+    }
     let scim_user = C::scim_create_user(
         &crate::service::NewScimUser {
             user_id: &user_id,
@@ -543,12 +554,14 @@ where
     )
     .await
     .map_err(map_store_error)?;
+    if cleanup.is_some() {
+        cleanup_user_authorizer::<A>(authorizer, &metadata, &user_id).await?;
+    }
     transaction.commit().await.map_err(map_api_error)?;
     if let Some(write) = user_write {
-        context
-            .v1_state
-            .events
-            .users_written_async(Some(write), Some(&metadata));
+        events.users_written_async(Some(write), Some(&metadata));
+    } else {
+        announce_user_delete(&events, metadata, cleanup).await;
     }
     Ok(scim_user)
 }
@@ -566,6 +579,13 @@ where
     S: SecretStore,
 {
     let existing = get_user::<C>(context.v1_state.catalog.clone(), scim_id).await?;
+    if matches!(config.subject_attribute, ScimSubjectAttribute::ExternalId)
+        && request.external_id.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(ScimError::mutability(
+            "The configured subject attribute must not change for an existing user.",
+        ));
+    }
     let fields = UserFields::from_request(config, &request)?;
     fields.validate_subject(config, &existing.user_id)?;
     update_user_fields::<C, A, S>(context, metadata, existing, fields).await
@@ -608,8 +628,7 @@ where
     let mut user_write = None;
     let mut cleanup = None;
     if deactivating {
-        cleanup = cleanup_user::<C, A>(authorizer, &metadata, &existing.user_id, &mut transaction)
-            .await?;
+        cleanup = cleanup_user_db::<C>(&existing.user_id, &mut transaction).await?;
     } else if fields.active {
         let write = C::create_or_update_user(
             &existing.user_id,
@@ -640,6 +659,9 @@ where
     .await
     .map_err(map_store_error)?
     .ok_or_else(|| ScimError::not_found(format!("User `{}` not found.", existing.id)))?;
+    if cleanup.is_some() {
+        cleanup_user_authorizer::<A>(authorizer, &metadata, &existing.user_id).await?;
+    }
     transaction.commit().await.map_err(map_api_error)?;
     if let Some(write) = user_write {
         events.users_written_async(Some(write), Some(&metadata));
@@ -665,13 +687,16 @@ where
         .await
         .map_err(map_api_error)?;
     let cleanup = if existing.active {
-        cleanup_user::<C, A>(authorizer, &metadata, &existing.user_id, &mut transaction).await?
+        cleanup_user_db::<C>(&existing.user_id, &mut transaction).await?
     } else {
         None
     };
     C::scim_delete_user(scim_id, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
+    if cleanup.is_some() {
+        cleanup_user_authorizer::<A>(authorizer, &metadata, &existing.user_id).await?;
+    }
     transaction.commit().await.map_err(map_api_error)?;
     announce_user_delete(&events, metadata, cleanup).await;
     Ok(())
@@ -690,17 +715,6 @@ pub(crate) fn ensure_catalog_role_assignments<A: Authorizer>(authorizer: &A) -> 
         ));
     }
     Ok(())
-}
-
-pub(crate) fn effective_managed_provider_ids<A: Authorizer>(
-    authorizer: &A,
-    scim_config: Option<&ScimRuntimeConfig>,
-) -> HashSet<RoleProviderId> {
-    let mut managed = authorizer.managed_role_provider_ids().clone();
-    if let Some(scim_config) = scim_config {
-        managed.insert(scim_config.provider_id.clone());
-    }
-    managed
 }
 
 async fn resolve_group_members<C: CatalogStore>(
@@ -722,6 +736,36 @@ async fn resolve_group_members<C: CatalogStore>(
             .ok_or_else(|| {
                 ScimError::invalid_value(format!("Unknown group member `{}`.", member.value))
             })?;
+        if !user.active {
+            continue;
+        }
+        users.push(user);
+    }
+    Ok(users)
+}
+
+async fn resolve_group_members_in_transaction<C: CatalogStore>(
+    transaction: &mut WriteTransaction<C>,
+    members: &[ScimGroupMemberRequest],
+) -> ScimResult<Vec<ScimUser>> {
+    let mut seen = HashSet::new();
+    let mut users = Vec::new();
+    for member in members {
+        let id = Uuid::parse_str(&member.value).map_err(|_| {
+            ScimError::invalid_value(format!("Invalid group member id `{}`.", member.value))
+        })?;
+        if !seen.insert(id) {
+            continue;
+        }
+        let user = C::scim_get_user_in_transaction(id, transaction)
+            .await
+            .map_err(|error| map_catalog_error(&error))?
+            .ok_or_else(|| {
+                ScimError::invalid_value(format!("Unknown group member `{}`.", member.value))
+            })?;
+        if !user.active {
+            continue;
+        }
         users.push(user);
     }
     Ok(users)
@@ -895,6 +939,27 @@ pub(crate) async fn get_group<C: CatalogStore>(
     group_view::<C>(group, catalog).await
 }
 
+fn synced_members(
+    users: Vec<ScimUser>,
+    sync: &crate::service::SyncRoleMembersResult,
+) -> Vec<ScimUser> {
+    let skipped: HashSet<ServiceUserId> = sync
+        .skipped_deleted
+        .iter()
+        .map(|member| (*member.user_id).clone())
+        .collect();
+    let mut users: Vec<ScimUser> = users
+        .into_iter()
+        .filter(|user| !skipped.contains(&user.user_id))
+        .collect();
+    users.sort_by(|left, right| {
+        left.user_name
+            .cmp(&right.user_name)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    users
+}
+
 pub(crate) async fn create_group<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
     config: &ScimRuntimeConfig,
@@ -950,9 +1015,34 @@ where
     )
     .await
     .map_err(map_store_error)?;
+    let members = synced_members(users, &outcome.sync);
     transaction.commit().await.map_err(map_api_error)?;
     announce_group_sync(&context.v1_state.events, &metadata, &project_id, outcome).await;
-    group_view::<C>(group, catalog).await
+    Ok(ScimGroupView { group, members })
+}
+
+async fn apply_group_update<C: CatalogStore>(
+    existing: &ScimGroup,
+    display_name: &str,
+    external_id: Option<&str>,
+    users: Vec<ScimUser>,
+    transaction: &mut WriteTransaction<C>,
+) -> ScimResult<(ScimGroup, GroupSyncOutcome, Vec<ScimUser>)> {
+    let outcome = sync_group_role::<C>(
+        &existing.project_id,
+        &existing.provider_id,
+        &existing.source_id,
+        display_name,
+        &users,
+        transaction,
+    )
+    .await?;
+    let members = synced_members(users, &outcome.sync);
+    let updated = C::scim_update_group(existing.id, display_name, external_id, transaction)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| ScimError::not_found(format!("Group `{}` not found.", existing.id)))?;
+    Ok((updated, outcome, members))
 }
 
 async fn update_group_with_members<C, A, S>(
@@ -968,28 +1058,17 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let catalog = context.v1_state.catalog.clone();
-    let mut transaction = WriteTransaction::<C>::begin(catalog.clone())
+    let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
-    let outcome = sync_group_role::<C>(
-        &existing.project_id,
-        &existing.provider_id,
-        &existing.source_id,
+    let (updated, outcome, members) = apply_group_update::<C>(
+        &existing,
         &display_name,
-        &users,
+        external_id.as_deref(),
+        users,
         &mut transaction,
     )
     .await?;
-    let updated = C::scim_update_group(
-        existing.id,
-        &display_name,
-        external_id.as_deref(),
-        &mut transaction,
-    )
-    .await
-    .map_err(map_store_error)?
-    .ok_or_else(|| ScimError::not_found(format!("Group `{}` not found.", existing.id)))?;
     transaction.commit().await.map_err(map_api_error)?;
     announce_group_sync(
         &context.v1_state.events,
@@ -998,7 +1077,10 @@ where
         outcome,
     )
     .await;
-    group_view::<C>(updated, catalog).await
+    Ok(ScimGroupView {
+        group: updated,
+        members,
+    })
 }
 
 pub(crate) async fn replace_group<C, A, S>(
@@ -1119,7 +1201,18 @@ fn apply_group_patch(
             PatchOpKind::Remove => match &operation.path {
                 PatchPath::ExternalId => external_id = None,
                 PatchPath::Members => member_values.clear(),
-                PatchPath::MembersByValue(value) => member_values.retain(|item| item != value),
+                PatchPath::MembersByValue(value) => {
+                    let member_id = Uuid::parse_str(value).map_err(|_| {
+                        ScimError::invalid_value(format!("Invalid group member id `{value}`."))
+                    })?;
+                    let canonical = member_id.to_string();
+                    if !member_values.iter().any(|item| item == &canonical) {
+                        return Err(ScimError::invalid_value(format!(
+                            "Unknown group member `{value}`."
+                        )));
+                    }
+                    member_values.retain(|item| item != &canonical);
+                }
                 PatchPath::DisplayName => {
                     return Err(ScimError::invalid_value("displayName cannot be removed."));
                 }
@@ -1181,7 +1274,10 @@ where
     ensure_catalog_role_assignments(&context.v1_state.authz)?;
     let catalog = context.v1_state.catalog.clone();
     let existing = load_group_in_scope::<C>(catalog.clone(), config, id).await?;
-    let existing_members = C::scim_group_members(&existing, catalog.clone())
+    let mut transaction = WriteTransaction::<C>::begin(catalog)
+        .await
+        .map_err(map_api_error)?;
+    let existing_members = C::scim_group_members_in_transaction(&existing, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
     let (display_name, external_id, member_values) =
@@ -1194,16 +1290,28 @@ where
             _reference: None,
         })
         .collect();
-    let users = resolve_group_members::<C>(catalog, &member_requests).await?;
-    update_group_with_members::<C, A, S>(
-        context,
-        metadata,
-        existing,
-        display_name,
-        external_id,
+    let users =
+        resolve_group_members_in_transaction::<C>(&mut transaction, &member_requests).await?;
+    let (updated, outcome, members) = apply_group_update::<C>(
+        &existing,
+        &display_name,
+        external_id.as_deref(),
         users,
+        &mut transaction,
     )
-    .await
+    .await?;
+    transaction.commit().await.map_err(map_api_error)?;
+    announce_group_sync(
+        &context.v1_state.events,
+        &metadata,
+        &existing.project_id,
+        outcome,
+    )
+    .await;
+    Ok(ScimGroupView {
+        group: updated,
+        members,
+    })
 }
 
 pub(crate) async fn delete_group<C, A, S>(
@@ -1237,12 +1345,27 @@ where
         .await
         .map_err(map_api_error)?;
     if let Some(role) = &role {
-        C::delete_role(&existing.project_id, role.id, &mut transaction)
-            .await
-            .map_err(|error| {
-                tracing::error!(error = %error, "Failed to delete SCIM group role");
-                ScimError::internal("The provisioning operation failed.")
-            })?;
+        crate::service::role_delete::lock_role_and_count_grants::<C>(
+            &existing.project_id,
+            role.id,
+            &mut transaction,
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "Failed to lock SCIM group role for delete");
+            ScimError::internal("The provisioning operation failed.")
+        })?;
+        crate::service::role_delete::delete_role_rows::<C>(
+            &existing.project_id,
+            role.ident.provider_id(),
+            role.id,
+            &mut transaction,
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "Failed to delete SCIM group role");
+            ScimError::internal("The provisioning operation failed.")
+        })?;
     }
     C::scim_delete_group(id, &mut transaction)
         .await

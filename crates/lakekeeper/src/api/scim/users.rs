@@ -47,6 +47,32 @@ fn user_location(base_url: &str, user: &crate::service::ScimUser) -> String {
     format!("{base_url}/scim/v2/Users/{}", user.id)
 }
 
+async fn load_user_or_audit<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: &RequestMetadata,
+    scim_id: Uuid,
+    action: ScimAction,
+) -> ScimResult<crate::service::ScimUser>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    match service::scim::get_user::<C>(context.v1_state.catalog.clone(), scim_id).await {
+        Ok(user) => Ok(user),
+        Err(error) => {
+            let event_ctx = APIEventContext::for_server(
+                Arc::new(metadata.clone()),
+                context.v1_state.events.clone(),
+                action,
+                context.v1_state.authz.server_id(),
+            );
+            event_ctx.record_early_authorization_failure(error.clone());
+            Err(error)
+        }
+    }
+}
+
 pub(crate) async fn list_users<C, A, S>(
     AxumState(context): AxumState<ApiContext<State<A, C, S>>>,
     axum::Extension(metadata): axum::Extension<RequestMetadata>,
@@ -97,14 +123,15 @@ where
     S: SecretStore,
 {
     let scim_id = parse_id(&id)?;
-    let event_ctx = APIEventContext::for_server(
+    let user =
+        load_user_or_audit::<C, A, S>(&context, &metadata, scim_id, ScimAction::GetUser).await?;
+    let event_ctx = APIEventContext::for_user(
         Arc::new(metadata.clone()),
         context.v1_state.events.clone(),
+        Arc::new(user.user_id.clone()),
         ScimAction::GetUser,
-        context.v1_state.authz.server_id(),
     );
-    let result = service::scim::get_user::<C>(context.v1_state.catalog.clone(), scim_id).await;
-    let (_ctx, user) = finish_scim_authorization(event_ctx, result)?;
+    let (_ctx, user) = finish_scim_authorization(event_ctx, Ok(user))?;
     let location = user_location(metadata.base_url(), &user);
     Ok(crate::api::scim::json_response(
         ScimUserResponse::from_user(&user, location),
@@ -178,11 +205,13 @@ where
             "Resource id must match the request path.",
         ));
     }
-    let event_ctx = APIEventContext::for_server(
+    let existing =
+        load_user_or_audit::<C, A, S>(&context, &metadata, scim_id, ScimAction::UpdateUser).await?;
+    let event_ctx = APIEventContext::for_user(
         Arc::new(metadata.clone()),
         context.v1_state.events.clone(),
+        Arc::new(existing.user_id),
         ScimAction::UpdateUser,
-        context.v1_state.authz.server_id(),
     );
     let result = service::scim::replace_user(
         &context,
@@ -213,11 +242,13 @@ where
 {
     let scim_id = parse_id(&id)?;
     let request = parse_json(payload)?;
-    let event_ctx = APIEventContext::for_server(
+    let existing =
+        load_user_or_audit::<C, A, S>(&context, &metadata, scim_id, ScimAction::UpdateUser).await?;
+    let event_ctx = APIEventContext::for_user(
         Arc::new(metadata.clone()),
         context.v1_state.events.clone(),
+        Arc::new(existing.user_id),
         ScimAction::UpdateUser,
-        context.v1_state.authz.server_id(),
     );
     let result = async {
         let operations = parse_patch_request(&request)?;
@@ -250,11 +281,13 @@ where
     S: SecretStore,
 {
     let scim_id = parse_id(&id)?;
-    let event_ctx = APIEventContext::for_server(
+    let existing =
+        load_user_or_audit::<C, A, S>(&context, &metadata, scim_id, ScimAction::DeleteUser).await?;
+    let event_ctx = APIEventContext::for_user(
         Arc::new(metadata.clone()),
         context.v1_state.events.clone(),
+        Arc::new(existing.user_id),
         ScimAction::DeleteUser,
-        context.v1_state.authz.server_id(),
     );
     let result = service::scim::delete_user::<C, A, S>(&context, Arc::new(metadata), scim_id).await;
     finish_scim_authorization(event_ctx, result)?;

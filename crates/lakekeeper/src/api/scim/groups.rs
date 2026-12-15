@@ -27,8 +27,11 @@ use crate::{
         },
     },
     service::{
-        self,
-        events::{APIEventContext, context::ScimAction},
+        self, RoleIdent,
+        events::{
+            APIEventContext,
+            context::{ScimAction, UserProvidedRole},
+        },
         scim::ScimGroupView,
     },
 };
@@ -41,6 +44,77 @@ fn parse_json<T: DeserializeOwned>(payload: Result<Json<T>, JsonRejection>) -> S
 
 fn parse_id(id: &str) -> ScimResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| ScimError::not_found(format!("Group `{id}` not found.")))
+}
+
+fn group_event_context<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: &RequestMetadata,
+    view: &ScimGroupView,
+    action: ScimAction,
+) -> APIEventContext<UserProvidedRole, crate::service::events::context::Unresolved, ScimAction>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let ident = Arc::new(RoleIdent::new(
+        Arc::new(view.group.provider_id.clone()),
+        view.group.source_id.clone(),
+    ));
+    APIEventContext::new(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        UserProvidedRole::Ident {
+            project_id: (*view.group.project_id).clone(),
+            ident,
+        },
+        action,
+    )
+}
+
+fn project_event_context<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: &RequestMetadata,
+    config: &ScimRuntimeConfig,
+    action: ScimAction,
+) -> APIEventContext<
+    crate::service::ProjectId,
+    crate::service::events::context::Unresolved,
+    ScimAction,
+>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    APIEventContext::for_project(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        (*config.project_id).clone(),
+        action,
+    )
+}
+
+async fn load_group_or_audit<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: &RequestMetadata,
+    config: &ScimRuntimeConfig,
+    scim_id: Uuid,
+    action: ScimAction,
+) -> ScimResult<ScimGroupView>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    match service::scim::get_group::<C>(context.v1_state.catalog.clone(), config, scim_id).await {
+        Ok(view) => Ok(view),
+        Err(error) => {
+            let event_ctx = project_event_context(context, metadata, config, action);
+            event_ctx.record_early_authorization_failure(error.clone());
+            Err(error)
+        }
+    }
 }
 
 fn group_location(base_url: &str, view: &ScimGroupView) -> String {
@@ -67,12 +141,8 @@ where
     let query = query
         .map(|Query(query)| query)
         .map_err(|rejection| ScimError::invalid_value(rejection.body_text()))?;
-    let event_ctx = APIEventContext::for_server(
-        Arc::new(metadata.clone()),
-        context.v1_state.events.clone(),
-        ScimAction::ListGroups,
-        context.v1_state.authz.server_id(),
-    );
+    let event_ctx =
+        project_event_context::<C, A, S>(&context, &metadata, &config, ScimAction::ListGroups);
     let result = async {
         service::scim::ensure_catalog_role_assignments(&context.v1_state.authz)?;
         service::scim::list_groups::<C>(context.v1_state.catalog.clone(), &config, query).await
@@ -103,18 +173,12 @@ where
     S: SecretStore,
 {
     let scim_id = parse_id(&id)?;
-    let event_ctx = APIEventContext::for_server(
-        Arc::new(metadata.clone()),
-        context.v1_state.events.clone(),
-        ScimAction::GetGroup,
-        context.v1_state.authz.server_id(),
-    );
-    let result = async {
-        service::scim::ensure_catalog_role_assignments(&context.v1_state.authz)?;
-        service::scim::get_group::<C>(context.v1_state.catalog.clone(), &config, scim_id).await
-    }
-    .await;
-    let (_ctx, view) = finish_scim_authorization(event_ctx, result)?;
+    let view =
+        load_group_or_audit::<C, A, S>(&context, &metadata, &config, scim_id, ScimAction::GetGroup)
+            .await?;
+    let event_ctx =
+        group_event_context::<C, A, S>(&context, &metadata, &view, ScimAction::GetGroup);
+    let (_ctx, view) = finish_scim_authorization(event_ctx, Ok(view))?;
     Ok(crate::api::scim::json_response(group_response(
         metadata.base_url(),
         &view,
@@ -134,17 +198,27 @@ where
 {
     let request = parse_json(payload)?;
     let base = metadata.base_url().to_string();
-    let event_ctx = APIEventContext::for_server(
-        Arc::new(metadata.clone()),
-        context.v1_state.events.clone(),
-        ScimAction::CreateGroup,
-        context.v1_state.authz.server_id(),
-    );
     let result = {
-        let metadata = Arc::new(metadata);
+        let metadata = Arc::new(metadata.clone());
         service::scim::create_group(&context, &config, Arc::clone(&metadata), request).await
     };
-    let (_ctx, view) = finish_scim_authorization(event_ctx, result)?;
+    let view = match result {
+        Ok(view) => {
+            let event_ctx =
+                group_event_context::<C, A, S>(&context, &metadata, &view, ScimAction::CreateGroup);
+            finish_scim_authorization(event_ctx, Ok(view))?.1
+        }
+        Err(error) => {
+            let event_ctx = project_event_context::<C, A, S>(
+                &context,
+                &metadata,
+                &config,
+                ScimAction::CreateGroup,
+            );
+            let _ = finish_scim_authorization(event_ctx, Err::<ScimGroupView, _>(error.clone()));
+            return Err(error);
+        }
+    };
     let location = group_location(&base, &view);
     let mut response = crate::api::scim::json_response(group_response(&base, &view));
     *response.status_mut() = StatusCode::CREATED;
@@ -177,12 +251,16 @@ where
             "Resource id must match the request path.",
         ));
     }
-    let event_ctx = APIEventContext::for_server(
-        Arc::new(metadata.clone()),
-        context.v1_state.events.clone(),
+    let existing = load_group_or_audit::<C, A, S>(
+        &context,
+        &metadata,
+        &config,
+        scim_id,
         ScimAction::UpdateGroup,
-        context.v1_state.authz.server_id(),
-    );
+    )
+    .await?;
+    let event_ctx =
+        group_event_context::<C, A, S>(&context, &metadata, &existing, ScimAction::UpdateGroup);
     let result = service::scim::replace_group(
         &context,
         &config,
@@ -212,12 +290,16 @@ where
 {
     let scim_id = parse_id(&id)?;
     let request = parse_json(payload)?;
-    let event_ctx = APIEventContext::for_server(
-        Arc::new(metadata.clone()),
-        context.v1_state.events.clone(),
+    let existing = load_group_or_audit::<C, A, S>(
+        &context,
+        &metadata,
+        &config,
+        scim_id,
         ScimAction::UpdateGroup,
-        context.v1_state.authz.server_id(),
-    );
+    )
+    .await?;
+    let event_ctx =
+        group_event_context::<C, A, S>(&context, &metadata, &existing, ScimAction::UpdateGroup);
     let result = async {
         let operations = parse_patch_request(&request)?;
         service::scim::patch_group(
@@ -249,12 +331,16 @@ where
     S: SecretStore,
 {
     let scim_id = parse_id(&id)?;
-    let event_ctx = APIEventContext::for_server(
-        Arc::new(metadata.clone()),
-        context.v1_state.events.clone(),
+    let existing = load_group_or_audit::<C, A, S>(
+        &context,
+        &metadata,
+        &config,
+        scim_id,
         ScimAction::DeleteGroup,
-        context.v1_state.authz.server_id(),
-    );
+    )
+    .await?;
+    let event_ctx =
+        group_event_context::<C, A, S>(&context, &metadata, &existing, ScimAction::DeleteGroup);
     let result = service::scim::delete_group(&context, &config, Arc::new(metadata), scim_id).await;
     finish_scim_authorization(event_ctx, result)?;
     Ok(StatusCode::NO_CONTENT.into_response())

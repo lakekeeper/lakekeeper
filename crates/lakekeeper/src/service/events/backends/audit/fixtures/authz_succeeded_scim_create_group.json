@@ -1,0 +1,44 @@
+{
+  "event_source": "audit",
+  "audit_format": "1.2",
+  "record_type": "authorization",
+  "emitters": {
+    "lakekeeper": "1.2"
+  },
+  "event_id": "019b76da-a800-7000-8000-000000000000",
+  "request_id": "019684ff-0000-7000-8000-000000000005",
+  "time": "2026-01-01T00:00:00.000000Z",
+  "actions": [
+    {
+      "action_name": "create_group"
+    }
+  ],
+  "entities": [
+    {
+      "entity_type": "role",
+      "project_id": "00000000-0000-0000-0000-000000000000",
+      "role_provider_id": "scim",
+      "role_source_id": "group-1"
+    }
+  ],
+  "actor": {
+    "actor_type": "scim"
+  },
+  "privilege_source": "authorizer",
+  "authorizations": [
+    {
+      "action": {
+        "action_name": "create_group"
+      },
+      "entity": {
+        "entity_type": "role",
+        "project_id": "00000000-0000-0000-0000-000000000000",
+        "role_provider_id": "scim",
+        "role_source_id": "group-1"
+      },
+      "allowed": true,
+      "determined_by": []
+    }
+  ],
+  "decision": "allowed"
+}

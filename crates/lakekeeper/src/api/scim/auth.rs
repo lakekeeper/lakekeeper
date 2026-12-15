@@ -33,14 +33,16 @@ pub(crate) async fn scim_auth_middleware(
     else {
         return ScimError::unauthorized("Missing or invalid Authorization header.").into_response();
     };
-    let Some(token) = header_value
-        .strip_prefix("Bearer ")
-        .or_else(|| header_value.strip_prefix("bearer "))
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-    else {
+    let Some((scheme, credentials)) = header_value.split_once(' ') else {
         return ScimError::unauthorized("Missing or invalid Authorization header.").into_response();
     };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return ScimError::unauthorized("Missing or invalid Authorization header.").into_response();
+    }
+    let token = credentials.trim();
+    if token.is_empty() {
+        return ScimError::unauthorized("Missing or invalid Authorization header.").into_response();
+    }
     if !constant_time_eq(token.as_bytes(), config.token.as_bytes()) {
         return ScimError::unauthorized("Invalid bearer token.").into_response();
     }

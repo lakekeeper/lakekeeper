@@ -1087,6 +1087,13 @@ impl CatalogStore for super::PostgresBackend {
         super::scim::scim_get_user(id, state).await
     }
 
+    async fn scim_get_user_in_transaction_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError> {
+        super::scim::scim_get_user_in_transaction(id, transaction).await
+    }
+
     async fn scim_get_user_by_user_id_impl(
         user_id: &UserId,
         state: Self::State,
@@ -1172,6 +1179,13 @@ impl CatalogStore for super::PostgresBackend {
         state: Self::State,
     ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError> {
         super::scim::scim_group_members(group, state).await
+    }
+
+    async fn scim_group_members_in_transaction_impl<'a>(
+        group: &ScimGroup,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError> {
+        super::scim::scim_group_members_in_transaction(group, transaction).await
     }
 
     async fn create_warehouse_impl<'a>(

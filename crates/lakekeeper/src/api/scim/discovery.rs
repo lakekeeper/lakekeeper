@@ -10,8 +10,7 @@ use super::{
     error::ScimError,
     json_response,
     types::{
-        URN_SCIM_GROUP, URN_SCIM_RESOURCE_TYPES, URN_SCIM_SCHEMAS,
-        URN_SCIM_SERVICE_PROVIDER_CONFIG, URN_SCIM_USER,
+        URN_SCIM_GROUP, URN_SCIM_LIST_RESPONSE, URN_SCIM_SERVICE_PROVIDER_CONFIG, URN_SCIM_USER,
     },
 };
 
@@ -66,9 +65,12 @@ pub(crate) async fn resource_types(Extension(metadata): Extension<RequestMetadat
         resource_type_value(base, "User", "/Users", URN_SCIM_USER),
         resource_type_value(base, "Group", "/Groups", URN_SCIM_GROUP),
     ];
+    let items_per_page = resources.len();
     json_response(json!({
-        "schemas": [URN_SCIM_RESOURCE_TYPES],
-        "totalResults": resources.len(),
+        "schemas": [URN_SCIM_LIST_RESPONSE],
+        "totalResults": items_per_page,
+        "startIndex": 1,
+        "itemsPerPage": items_per_page,
         "Resources": resources
     }))
 }
@@ -92,7 +94,7 @@ pub(crate) async fn resource_type(
 
 fn schema_value(base: &str, id: &'static str, name: &'static str) -> serde_json::Value {
     json!({
-        "schemas": ["urn:ietf:params:scim:meta:2.0:Resource"],
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Schema"],
         "id": id,
         "name": name,
         "description": format!("SCIM {name} schema"),
@@ -110,9 +112,12 @@ pub(crate) async fn schemas(Extension(metadata): Extension<RequestMetadata>) -> 
         schema_value(base, URN_SCIM_USER, "User"),
         schema_value(base, URN_SCIM_GROUP, "Group"),
     ];
+    let items_per_page = resources.len();
     json_response(json!({
-        "schemas": [URN_SCIM_SCHEMAS],
-        "totalResults": resources.len(),
+        "schemas": [URN_SCIM_LIST_RESPONSE],
+        "totalResults": items_per_page,
+        "startIndex": 1,
+        "itemsPerPage": items_per_page,
         "Resources": resources
     }))
 }

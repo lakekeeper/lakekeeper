@@ -322,6 +322,24 @@ async fn put_and_patch_group_membership(pool: PgPool) {
     .unwrap();
     assert_eq!(name, "Renamed");
     assert_eq!(member_count, 2);
+
+    let unknown_patch = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{
+            "op": "remove",
+            "path": format!("members[value eq \"{unknown}\"]")
+        }]
+    });
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Groups/{id}"),
+        Some(SCIM_TOKEN),
+        Some(unknown_patch),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "invalidValue");
 }
 
 #[lakekeeper_storage_postgres::db_test]

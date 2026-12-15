@@ -216,6 +216,9 @@ pub struct AuditEventListener {
     /// The sinks its records go to: the log while the log sink is active, unless replaced
     /// with [`Self::with_dispatch`].
     dispatch: AuditDispatch,
+    /// Test-only listener built with [`Self::with_test_sink`], bypassing the audit gates.
+    #[cfg(any(test, feature = "test-utils"))]
+    force_emit: bool,
 }
 
 impl AuditEventListener {
@@ -226,6 +229,8 @@ impl AuditEventListener {
         Self {
             catalog: None,
             dispatch: sink::default_dispatch(),
+            #[cfg(any(test, feature = "test-utils"))]
+            force_emit: false,
         }
     }
 
@@ -236,7 +241,35 @@ impl AuditEventListener {
         Self {
             catalog: Some(catalog),
             dispatch: sink::default_dispatch(),
+            #[cfg(any(test, feature = "test-utils"))]
+            force_emit: false,
         }
+    }
+
+    /// A listener that hands every record to `sink` without consulting the audit gates.
+    ///
+    /// Integration tests use this to capture records without installing a process-wide
+    /// tracing subscriber.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn with_test_sink(sink: Arc<dyn sink::AuditSink>) -> Self {
+        Self {
+            catalog: None,
+            dispatch: AuditDispatch::new(vec![sink]),
+            force_emit: true,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "test-utils")),
+        allow(clippy::unused_self) // Reads the test-only bypass flag when test support is built.
+    )]
+    fn should_emit(&self) -> bool {
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.force_emit {
+            return true;
+        }
+        enabled()
     }
 
     /// This listener, handing its records to `dispatch`.
@@ -316,7 +349,7 @@ fn emit_grant_records(
 #[async_trait::async_trait]
 impl EventListener for AuditEventListener {
     async fn authorization_failed(&self, event: AuthorizationFailedEvent) -> anyhow::Result<()> {
-        if !enabled() {
+        if !self.should_emit() {
             return Ok(());
         }
         let named = assemble::NamedPrincipals::of(&event.actions, &event.authorizations);
@@ -339,7 +372,7 @@ impl EventListener for AuditEventListener {
     /// the grants. The records of a deleted user's grants carry no
     /// email for that user: the delete cleared it before they are written.
     async fn grants_changed(&self, event: GrantsChangedEvent) -> anyhow::Result<()> {
-        if !enabled() {
+        if !self.should_emit() {
             return Ok(());
         }
         let names_a_role = event
@@ -377,7 +410,7 @@ impl EventListener for AuditEventListener {
         &self,
         event: AuthorizationSucceededEvent,
     ) -> anyhow::Result<()> {
-        if !enabled() {
+        if !self.should_emit() {
             return Ok(());
         }
         let named = assemble::NamedPrincipals::of(&event.actions, &event.authorizations);
@@ -394,7 +427,7 @@ impl EventListener for AuditEventListener {
     /// query finds the original request and every replay of it. No `decision`: no
     /// authorization ran, the mutation had already happened.
     async fn idempotent_replay_served(&self, event: IdempotentReplayEvent) -> anyhow::Result<()> {
-        if !enabled() {
+        if !self.should_emit() {
             return Ok(());
         }
         let named = assemble::NamedPrincipals::of(&event.actions, &[]);
@@ -407,7 +440,7 @@ impl EventListener for AuditEventListener {
 
     /// An operation record, written as it was built: it needs no enrichment.
     async fn operation_recorded(&self, event: OperationRecordedEvent) -> anyhow::Result<()> {
-        if !enabled() {
+        if !self.should_emit() {
             return Ok(());
         }
         let (record, message) = shapes::OperationWire::from_event(event);

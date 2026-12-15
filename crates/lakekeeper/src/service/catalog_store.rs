@@ -1638,6 +1638,11 @@ where
         state: Self::State,
     ) -> std::result::Result<Option<ScimUser>, CatalogBackendError>;
 
+    async fn scim_get_user_in_transaction_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError>;
+
     async fn scim_get_user_by_user_id_impl(
         user_id: &UserId,
         state: Self::State,
@@ -1701,6 +1706,11 @@ where
     async fn scim_group_members_impl(
         group: &ScimGroup,
         state: Self::State,
+    ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError>;
+
+    async fn scim_group_members_in_transaction_impl<'a>(
+        group: &ScimGroup,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError>;
 
     // ---------------- Endpoint Statistics ----------------

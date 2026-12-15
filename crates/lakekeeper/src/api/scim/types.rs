@@ -12,9 +12,6 @@ pub(crate) const URN_SCIM_PATCH_OP: &str = "urn:ietf:params:scim:api:messages:2.
 pub(crate) const URN_SCIM_ERROR: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
 pub(crate) const URN_SCIM_SERVICE_PROVIDER_CONFIG: &str =
     "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig";
-pub(crate) const URN_SCIM_RESOURCE_TYPES: &str =
-    "urn:ietf:params:scim:schemas:core:2.0:ResourceTypes";
-pub(crate) const URN_SCIM_SCHEMAS: &str = "urn:ietf:params:scim:schemas:core:2.0:Schemas";
 
 /// SCIM pagination parameters (`startIndex` is 1-based).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

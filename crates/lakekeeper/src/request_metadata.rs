@@ -286,6 +286,7 @@ impl RequestMetadata {
     }
 
     /// Mark the request as authenticated by the SCIM bearer token.
+    #[cfg_attr(not(any(feature = "router", test)), allow(dead_code))] // Called by the router-mounted SCIM middleware and its audit fixture.
     pub(crate) fn set_scim_actor(&mut self) -> &mut Self {
         self.actor = InternalActor::Scim;
         self

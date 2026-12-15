@@ -14,11 +14,10 @@ use crate::{
     request_metadata::RequestMetadata,
     service::{
         ArcProjectId, ArcRole, ArcRoleIdent, CachePolicy, CatalogBackendError,
-        CatalogCreateRoleRequest, CatalogListRolesByIdFilter, CatalogRoleAssignmentOps,
-        CatalogRoleOps, CatalogStore, CreateRoleError, DeleteRoleError, ManagedRoleImmutable,
-        Result, RoleHasGrants, RoleId, RoleProviderId, RoleProviderIdReserved,
-        RoleProviderNotApiManaged, RoleSourceId, SecretStore, State, SystemRoleImmutable,
-        Transaction, UpdateRoleError, WriteTransaction,
+        CatalogCreateRoleRequest, CatalogListRolesByIdFilter, CatalogRoleOps, CatalogStore,
+        CreateRoleError, DeleteRoleError, ManagedRoleImmutable, Result, RoleHasGrants, RoleId,
+        RoleProviderId, RoleProviderIdReserved, RoleProviderNotApiManaged, RoleSourceId,
+        SecretStore, State, SystemRoleImmutable, Transaction, UpdateRoleError, WriteTransaction,
         authz::{
             ApiRoleProviders, AuthZError, AuthZProjectOps, AuthZRoleOps, Authorizer,
             CatalogProjectAction, CatalogRoleAction, RoleSourceSystem, SourceSystemTarget,
@@ -129,7 +128,7 @@ fn reject_role_provider_target<A: Authorizer>(
     provider_id: &RoleProviderId,
     scim_config: Option<&crate::config::ScimRuntimeConfig>,
 ) -> Result<(), AuthZError> {
-    let managed = crate::service::scim::effective_managed_provider_ids(authorizer, scim_config);
+    let managed = crate::service::effective_managed_provider_ids(authorizer, scim_config);
     match identity_owner(provider_id, &managed) {
         IdentityOwner::Catalog => Err(RoleProviderIdReserved::new().into()),
         IdentityOwner::Provider => Err(ManagedRoleImmutable::new(provider_id.to_string()).into()),
@@ -169,7 +168,7 @@ where
     E: From<ManagedRoleImmutable>,
 {
     let provider_id = role.ident.provider_id();
-    let managed = crate::service::scim::effective_managed_provider_ids(authorizer, scim_config);
+    let managed = crate::service::effective_managed_provider_ids(authorizer, scim_config);
     match identity_owner(provider_id, &managed) {
         IdentityOwner::Provider => Err(ManagedRoleImmutable::new(provider_id.to_string()).into()),
         // `Catalog` is deliberately permitted here: the lifecycle sites reject
@@ -201,7 +200,7 @@ where
     E: From<ManagedRoleImmutable>,
 {
     let provider_id = role.ident.provider_id();
-    let managed = crate::service::scim::effective_managed_provider_ids(authorizer, scim_config);
+    let managed = crate::service::effective_managed_provider_ids(authorizer, scim_config);
     match membership_owner(provider_id, &managed) {
         MembershipOwner::Provider => Err(ManagedRoleImmutable::new(provider_id.to_string()).into()),
         MembershipOwner::Provisioning | MembershipOwner::Api => Ok(()),
@@ -1017,7 +1016,8 @@ async fn apply_delete_role<A: Authorizer, C: CatalogStore>(
     // Lock first: until commit no sync can add an assignee this delete would miss
     // below, and no grant can appear after the count.
     let grant_count =
-        C::lock_role_and_count_grants_impl(project_id, role_id, t.transaction()).await?;
+        crate::service::role_delete::lock_role_and_count_grants::<C>(project_id, role_id, &mut t)
+            .await?;
     // `force` guards the grants the catalog stores. An authorizer with its own grant
     // store (`grants()` is `Some`) removes the role's grants in its `delete_role`
     // hook, and for it the rows in `grant_assignment` are leftovers that confer
@@ -1026,21 +1026,16 @@ async fn apply_delete_role<A: Authorizer, C: CatalogStore>(
         return Err(DeleteRoleError::from(RoleHasGrants::new(grant_count)).into());
     }
     // The users whose effective roles lose `role_id`: its direct assignees and the
-    // assignees of the roles nested in it.
-    let affected_users = C::delete_role(project_id, role_id, &mut t).await?;
-    // Expire the members' sync records for the role's provider with the delete, so
-    // the provider re-syncs them on their next request. A fresh record would keep
-    // serving their stored roles, now missing this one, until it ages out. It runs
-    // after the cascade: a sync writes its record after its assignments and a user
-    // delete removes it after theirs, so neither holds a record while waiting on this
-    // transaction. A provider role has no member roles, so `affected_users` are
-    // exactly its assignees.
+    // assignees of the roles nested in it. Expiring their sync records for the role's
+    // provider lets the provider re-sync them on their next request.
     let provider_id = role.ident.provider_id();
-    if !provider_id.is_lakekeeper() && !provider_id.is_system() && !affected_users.is_empty() {
-        C::expire_role_assignment_syncs(project_id, provider_id, &affected_users, &mut t)
-            .await
-            .map_err::<DeleteRoleError, _>(Into::into)?;
-    }
+    let _affected_users = crate::service::role_delete::delete_role_rows::<C>(
+        project_id,
+        provider_id,
+        role_id,
+        &mut t,
+    )
+    .await?;
     t.commit()
         .await
         .map_err::<DeleteRoleError, _>(|e| CatalogBackendError::new_unexpected(e.error).into())?;

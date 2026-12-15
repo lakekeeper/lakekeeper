@@ -58,6 +58,8 @@ pub enum Actor {
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::From, strum_macros::Display)]
 pub(crate) enum InternalActor {
     LakekeeperInternal,
+    #[cfg_attr(not(feature = "router"), allow(dead_code))]
+    // Set only by the router-mounted SCIM auth middleware.
     Scim,
     External(Actor),
 }

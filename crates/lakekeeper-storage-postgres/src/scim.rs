@@ -217,6 +217,19 @@ pub(crate) async fn scim_get_user(
     row.map(ScimUserRow::try_into_scim).transpose()
 }
 
+pub(crate) async fn scim_get_user_in_transaction(
+    id: Uuid,
+    transaction: &mut sqlx::Transaction<'static, Postgres>,
+) -> Result<Option<ScimUser>, CatalogBackendError> {
+    let sql = format!("SELECT {SCIM_USER_COLUMNS} FROM scim_user WHERE id = $1");
+    let row = sqlx::query_as::<_, ScimUserRow>(AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(backend)?;
+    row.map(ScimUserRow::try_into_scim).transpose()
+}
+
 pub(crate) async fn scim_get_user_by_user_id(
     user_id: &UserId,
     state: CatalogState,
@@ -456,27 +469,45 @@ pub(crate) async fn scim_list_groups(
     Ok((groups, total))
 }
 
+const SCIM_GROUP_MEMBERS_SQL: &str = "SELECT u.id, u.user_id, u.user_name, u.external_id, \
+    u.display_name, u.given_name, u.family_name, u.email, u.active, u.created_at, u.updated_at \
+    FROM scim_user u \
+    JOIN users usr ON usr.id = u.user_id AND usr.deleted_at IS NULL \
+    JOIN role_assignment ra ON ra.user_id = u.user_id \
+    JOIN \"role\" r ON r.id = ra.role_id \
+    WHERE r.project_id = $1 AND r.provider_id = $2 AND r.source_id = $3 \
+      AND u.active \
+    ORDER BY u.user_name ASC, u.id ASC";
+
+async fn query_scim_group_members<'e, E>(
+    group: &ScimGroup,
+    executor: E,
+) -> Result<Vec<ScimUser>, CatalogBackendError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = sqlx::query_as::<_, ScimUserRow>(AssertSqlSafe(SCIM_GROUP_MEMBERS_SQL.to_string()))
+        .bind(group.project_id.as_str())
+        .bind(group.provider_id.as_str())
+        .bind(group.source_id.as_str())
+        .fetch_all(executor)
+        .await
+        .map_err(backend)?;
+    rows.into_iter().map(ScimUserRow::try_into_scim).collect()
+}
+
 pub(crate) async fn scim_group_members(
     group: &ScimGroup,
     state: CatalogState,
 ) -> Result<Vec<ScimUser>, CatalogBackendError> {
-    let rows = sqlx::query_as::<_, ScimUserRow>(AssertSqlSafe(
-        "SELECT u.id, u.user_id, u.user_name, u.external_id, u.display_name, u.given_name, \
-         u.family_name, u.email, u.active, u.created_at, u.updated_at \
-         FROM scim_user u \
-         JOIN role_assignment ra ON ra.user_id = u.user_id \
-         JOIN \"role\" r ON r.id = ra.role_id \
-         WHERE r.project_id = $1 AND r.provider_id = $2 AND r.source_id = $3 \
-         ORDER BY u.user_name ASC, u.id ASC"
-            .to_string(),
-    ))
-    .bind(group.project_id.as_str())
-    .bind(group.provider_id.as_str())
-    .bind(group.source_id.as_str())
-    .fetch_all(&state.read_pool())
-    .await
-    .map_err(backend)?;
-    rows.into_iter().map(ScimUserRow::try_into_scim).collect()
+    query_scim_group_members(group, &state.read_pool()).await
+}
+
+pub(crate) async fn scim_group_members_in_transaction(
+    group: &ScimGroup,
+    transaction: &mut sqlx::Transaction<'static, Postgres>,
+) -> Result<Vec<ScimUser>, CatalogBackendError> {
+    query_scim_group_members(group, &mut **transaction).await
 }
 
 #[cfg(test)]
@@ -971,11 +1002,21 @@ mod tests {
         }
         t.commit().await.unwrap();
 
-        let members = PostgresBackend::scim_group_members(&group, state)
+        let members = PostgresBackend::scim_group_members(&group, state.clone())
             .await
             .unwrap();
         assert_eq!(members.len(), 2);
         assert_eq!(members[0].user_name, "alice@example.com");
         assert_eq!(members[1].user_name, "bob@example.com");
+
+        sqlx::query("UPDATE scim_user SET active = false WHERE user_id = 'oidc~bob'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let members = PostgresBackend::scim_group_members(&group, state)
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].user_name, "alice@example.com");
     }
 }

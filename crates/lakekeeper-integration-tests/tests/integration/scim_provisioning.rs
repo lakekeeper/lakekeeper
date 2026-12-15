@@ -1,6 +1,9 @@
 use http::{Method, StatusCode, header};
 use lakekeeper::ScimSubjectAttribute;
-use lakekeeper_integration_tests::{SCIM_TOKEN, build_router, scim_request, setup_scim_harness};
+use lakekeeper_integration_tests::{
+    OIDC_TOKEN, SCIM_TOKEN, build_router, scim_request, scim_request_with_headers,
+    setup_scim_harness,
+};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -488,4 +491,161 @@ async fn list_users_supports_filters_and_pagination(pool: PgPool) {
     let (status, _, body) = scim_request(&h.router, Method::GET, uri, Some(SCIM_TOKEN), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["scimType"], "invalidValue");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_scim_user_inactive_is_soft_deleted_and_reactivates(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let mut body = user_body("alice@example.com", "subject-1");
+    body["active"] = json!(false);
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["active"], false);
+    let id = created["id"].as_str().unwrap().to_string();
+    let (deleted, active): (bool, bool) = sqlx::query_as(
+        "SELECT (SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'), \
+                (SELECT active FROM scim_user WHERE id = $1)",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((deleted, active), (true, false));
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": true}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], true);
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!deleted);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_scim_user_inactive_soft_deletes_existing_lakekeeper_user(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO users (id, name, user_type, last_updated_with) \
+         VALUES ('oidc~subject-1', 'Old Name', 'human', 'create-endpoint')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let mut body = user_body("alice@example.com", "subject-1");
+    body["active"] = json!(false);
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["active"], false);
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(deleted);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn deactivation_conflict_rolls_back_user_and_mapping(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let (status, _, alice) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{alice}");
+    let alice_id = alice["id"].as_str().unwrap().to_string();
+    let (status, _, bob) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("bob@example.com", "subject-2")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bob}");
+
+    let (status, _, role_body) = scim_request_with_headers(
+        &h.router,
+        Method::POST,
+        "/management/v1/role",
+        Some(OIDC_TOKEN),
+        Some(json!({"name": "test-role"})),
+        &[("x-project-id", h.project_id.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{role_body}");
+    let role_id = role_body["id"].as_str().unwrap();
+    let (status, _, member_body) = scim_request_with_headers(
+        &h.router,
+        Method::POST,
+        &format!("/management/v1/role/{role_id}/members"),
+        Some(OIDC_TOKEN),
+        Some(json!({"members": [{"type": "user", "id": "oidc~subject-1"}]})),
+        &[("x-project-id", h.project_id.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{member_body}");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{alice_id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [
+                {"op": "replace", "path": "userName", "value": "bob@example.com"},
+                {"op": "replace", "path": "active", "value": false}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["scimType"], "uniqueness");
+    let (deleted, name, assignment_count): (bool, String, i64) = sqlx::query_as(
+        "SELECT (SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'), \
+                (SELECT name FROM users WHERE id = 'oidc~subject-1'), \
+                (SELECT COUNT(*) FROM role_assignment WHERE user_id = 'oidc~subject-1')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!deleted);
+    assert_eq!(name, "Alice");
+    assert_eq!(assignment_count, 1);
+    let active: bool = sqlx::query_scalar("SELECT active FROM scim_user WHERE id = $1")
+        .bind(Uuid::parse_str(&alice_id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(active);
 }
