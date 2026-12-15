@@ -2,8 +2,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock},
-    time::Duration,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
@@ -44,6 +47,7 @@ fn record_outcome(outcome: &'static str) {
 /// the record is dropped and counted instead of delaying the request.
 pub(crate) struct WebhookSink {
     sender: mpsc::Sender<ArcAuditFields>,
+    last_drop_warning_secs: AtomicU64,
 }
 
 impl std::fmt::Debug for WebhookSink {
@@ -64,6 +68,10 @@ impl WebhookSink {
     }
 
     fn with_concurrency(config: &AuditWebhookConfig, concurrency: usize) -> anyhow::Result<Self> {
+        match config.url.scheme() {
+            "http" | "https" => {}
+            scheme => bail!("Audit webhook URL must use http or https, got `{scheme}`"),
+        }
         if config.queue_size == 0 {
             bail!("Audit webhook queue_size must be greater than 0");
         }
@@ -97,7 +105,26 @@ impl WebhookSink {
                 run_worker(receiver, state).await;
             });
         }
-        Ok(Self { sender })
+        Ok(Self {
+            sender,
+            last_drop_warning_secs: AtomicU64::new(0),
+        })
+    }
+
+    fn warn_dropped(&self, message: &'static str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let last = self.last_drop_warning_secs.load(Ordering::Relaxed);
+        if now != last
+            && self
+                .last_drop_warning_secs
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!("{message}");
+        }
     }
 }
 
@@ -111,10 +138,10 @@ impl AuditSink for WebhookSink {
             record_outcome("dropped");
             match error {
                 mpsc::error::TrySendError::Full(_) => {
-                    tracing::warn!("Audit webhook queue is full; dropping record");
+                    self.warn_dropped("Audit webhook queue is full; dropping record");
                 }
                 mpsc::error::TrySendError::Closed(_) => {
-                    tracing::warn!("Audit webhook worker is not running; dropping record");
+                    self.warn_dropped("Audit webhook worker is not running; dropping record");
                 }
             }
         }
@@ -227,7 +254,7 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
@@ -267,6 +294,28 @@ mod tests {
             timeout: Duration::from_secs(2),
             max_retries: 0,
             queue_size: 16,
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
         }
     }
 
@@ -419,37 +468,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn does_not_retry_client_errors() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
-        let app = Router::new().route(
-            "/audit",
-            post(move || {
-                let tx = tx.clone();
-                async move {
-                    let _ = tx.send(());
-                    StatusCode::BAD_REQUEST
-                }
-            }),
-        );
-        let (url, handle) = spawn_app(app).await;
-        let mut cfg = config(url);
-        cfg.max_retries = 2;
+    async fn retries_transient_status_codes() {
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            #[derive(Clone)]
+            struct RetryCase {
+                attempts: Arc<AtomicUsize>,
+                status: StatusCode,
+                tx: mpsc::UnboundedSender<usize>,
+            }
+            let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+            let case = RetryCase {
+                attempts: Arc::new(AtomicUsize::new(0)),
+                status,
+                tx,
+            };
+            let app = Router::new()
+                .route(
+                    "/audit",
+                    post(|State(case): State<RetryCase>| async move {
+                        let attempt = case.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = case.tx.send(attempt);
+                        if attempt == 1 {
+                            case.status
+                        } else {
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                )
+                .with_state(case);
+            let (url, handle) = spawn_app(app).await;
+            let mut cfg = config(url);
+            cfg.max_retries = 1;
 
-        let sink = WebhookSink::new(&cfg).expect("construct sink");
-        let dispatch = AuditDispatch::new(vec![Arc::new(sink)]);
-        dispatch.deliver(fixture_fields("client-error"), "Replay");
+            let sink = WebhookSink::new(&cfg).expect("construct sink");
+            let dispatch = AuditDispatch::new(vec![Arc::new(sink)]);
+            dispatch.deliver(fixture_fields("transient"), "Replay");
 
-        timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("request before timeout")
-            .expect("request");
-        assert!(
-            timeout(Duration::from_millis(250), rx.recv())
-                .await
-                .is_err(),
-            "4xx response must not be retried"
-        );
-        handle.abort();
+            assert_eq!(
+                timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("first request before timeout")
+                    .expect("first attempt"),
+                1
+            );
+            assert_eq!(
+                timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("second request before timeout")
+                    .expect("second attempt"),
+                2,
+                "status {status} must be retried"
+            );
+            handle.abort();
+        }
     }
 
     #[tokio::test]
@@ -488,7 +563,22 @@ mod tests {
             "first"
         );
         dispatch.deliver(fixture_fields("second"), "Replay");
-        dispatch.deliver(fixture_fields("third"), "Replay");
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            dispatch.deliver(fixture_fields("third"), "Replay");
+            dispatch.deliver(fixture_fields("fourth"), "Replay");
+        });
+        let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
+        assert_eq!(
+            text.matches("Audit webhook queue is full; dropping record")
+                .count(),
+            1,
+            "queue-drop warnings are rate-limited to one per second"
+        );
         release.notify_one();
         assert_eq!(
             timeout(Duration::from_secs(5), arrived_rx.recv())
@@ -502,7 +592,41 @@ mod tests {
             timeout(Duration::from_millis(250), arrived_rx.recv())
                 .await
                 .is_err(),
-            "the dropped record must not be sent"
+            "the dropped records must not be sent"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_client_errors() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        let app = Router::new().route(
+            "/audit",
+            post(move || {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(());
+                    StatusCode::BAD_REQUEST
+                }
+            }),
+        );
+        let (url, handle) = spawn_app(app).await;
+        let mut cfg = config(url);
+        cfg.max_retries = 2;
+
+        let sink = WebhookSink::new(&cfg).expect("construct sink");
+        let dispatch = AuditDispatch::new(vec![Arc::new(sink)]);
+        dispatch.deliver(fixture_fields("client-error"), "Replay");
+
+        timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("request before timeout")
+            .expect("request");
+        assert!(
+            timeout(Duration::from_millis(250), rx.recv())
+                .await
+                .is_err(),
+            "4xx response must not be retried"
         );
         handle.abort();
     }
@@ -552,6 +676,23 @@ mod tests {
         cfg.queue_size = 0;
         assert!(WebhookSink::new(&cfg).is_err());
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_zero_timeout() {
+        let (url, handle) = spawn_app(Router::new()).await;
+        let mut cfg = config(url);
+        cfg.timeout = Duration::ZERO;
+        assert!(WebhookSink::new(&cfg).is_err());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_unsupported_url_scheme() {
+        let mut cfg = config(Url::parse("ftp://audit.example.test/hook").expect("url"));
+        assert!(WebhookSink::new(&cfg).is_err());
+        cfg.url = Url::parse("http://audit.example.test/hook").expect("url");
+        assert!(WebhookSink::new(&cfg).is_ok());
     }
 
     #[tokio::test]
