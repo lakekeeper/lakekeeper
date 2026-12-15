@@ -206,6 +206,7 @@ pub async fn new_full_router<
 ) -> anyhow::Result<Router> {
     let authentication = ServerAuthentication::of(authenticator.as_ref());
     set_authentication(&mut state.v1_state, authentication);
+    state.v1_state.scim_config = scim_config.clone();
     warn_about_trusted_engines_without_authentication(authentication);
 
     let v1_routes = new_v1_full_router::<crate::server::CatalogServer<C, A, S>, State<A, C, S>>();

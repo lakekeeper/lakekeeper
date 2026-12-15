@@ -612,6 +612,7 @@ async fn serve_inner<
             license_status,
             build_info,
             authentication: ServerAuthentication::of(authenticator.as_ref()),
+            scim_config: None,
         },
     };
 

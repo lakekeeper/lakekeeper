@@ -10,7 +10,7 @@ use lakekeeper::{
     axum::{Router, body::Body},
     limes,
     service::{
-        AdmissionGates, EndpointStatisticsTrackerTx, RoleProviderId, SecretStore,
+        AdmissionGates, CatalogStore, EndpointStatisticsTrackerTx, RoleProviderId, SecretStore,
         authz::{AllowAllAuthorizer, Authorizer, ConfiguredInstanceAdmins},
         health::ServiceHealthProvider,
     },
@@ -66,7 +66,7 @@ pub async fn setup_scim_harness(
     pool: PgPool,
     subject_attribute: ScimSubjectAttribute,
 ) -> ScimTestHarness<AllowAllAuthorizer> {
-    let (ctx, warehouse) = SetupTestCatalog::builder()
+    let (ctx, _warehouse) = SetupTestCatalog::builder()
         .pool(pool)
         .storage_profile(memory_io_profile())
         .authorizer(AllowAllAuthorizer::default())
@@ -74,7 +74,20 @@ pub async fn setup_scim_harness(
         .build()
         .setup()
         .await;
-    let project_id = warehouse.project_id.clone();
+    let project_id = Arc::new(lakekeeper::ProjectId::new_random());
+    let mut transaction = lakekeeper::service::WriteTransaction::<PostgresBackend>::begin(
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    PostgresBackend::create_project(
+        &project_id,
+        format!("scim-{project_id}"),
+        transaction.transaction(),
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
     let config = ScimRuntimeConfig {
         token: Arc::from(SCIM_TOKEN),
         idp_id: "oidc".to_string(),
@@ -124,10 +137,24 @@ pub async fn scim_request(
     token: Option<&str>,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, HeaderMap, serde_json::Value) {
+    scim_request_with_headers(router, method, uri, token, body, &[]).await
+}
+
+pub async fn scim_request_with_headers(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, serde_json::Value) {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::HOST, "localhost");
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, *value);
+    }
     if let Some(token) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }

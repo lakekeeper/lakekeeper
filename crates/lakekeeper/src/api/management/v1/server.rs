@@ -228,12 +228,17 @@ pub struct ServerInfo {
 /// Sorted because the source is a `HashSet` with no inherent order: without this
 /// the same server would emit different orderings across restarts and replicas,
 /// which reads as a configuration change to any client diffing the response.
-fn managed_role_providers_sorted<A: Authorizer>(authorizer: &A) -> Vec<String> {
-    let mut ids: Vec<String> = authorizer
-        .managed_role_provider_ids()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+fn managed_role_providers_sorted<A: Authorizer>(
+    authorizer: &A,
+    scim_config: Option<&crate::config::ScimRuntimeConfig>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = crate::service::scim::effective_managed_provider_ids(
+        authorizer,
+        scim_config,
+    )
+    .iter()
+    .map(ToString::to_string)
+    .collect();
     ids.sort_unstable();
     ids
 }
@@ -549,7 +554,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 names.sort_unstable();
                 names.into_iter().map(ToString::to_string).collect()
             },
-            managed_role_providers: managed_role_providers_sorted(&state.v1_state.authz),
+            managed_role_providers: managed_role_providers_sorted(
+                &state.v1_state.authz,
+                state.v1_state.scim_config.as_ref(),
+            ),
             license_status: state.v1_state.license_status.clone(),
         })
     }
@@ -659,7 +667,7 @@ mod tests {
         let pid = |s: &str| RoleProviderId::try_new(s).expect("valid provider id");
 
         // No role providers — the shape every OSS authorizer produces.
-        assert!(managed_role_providers_sorted(&HidingAuthorizer::new()).is_empty());
+        assert!(managed_role_providers_sorted(&HidingAuthorizer::new(), None).is_empty());
 
         // Non-empty: inserted out of order, reported in order.
         let authorizer = HidingAuthorizer::new().with_managed_role_providers([
@@ -668,7 +676,7 @@ mod tests {
             pid("entra"),
         ]);
         assert_eq!(
-            managed_role_providers_sorted(&authorizer),
+            managed_role_providers_sorted(&authorizer, None),
             vec![
                 "corporate-ldap".to_string(),
                 "entra".to_string(),

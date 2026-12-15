@@ -24,6 +24,7 @@ pub(crate) mod auth;
 pub(crate) mod discovery;
 pub(crate) mod error;
 pub(crate) mod filter;
+pub(crate) mod groups;
 pub(crate) mod patch;
 pub(crate) mod types;
 pub(crate) mod users;
@@ -83,6 +84,17 @@ where
                 .put(users::replace_user)
                 .patch(users::patch_user)
                 .delete(users::delete_user),
+        )
+        .route(
+            "/Groups",
+            get(groups::list_groups).post(groups::create_group),
+        )
+        .route(
+            "/Groups/{id}",
+            get(groups::get_group)
+                .put(groups::replace_group)
+                .patch(groups::patch_group)
+                .delete(groups::delete_group),
         )
         .layer(axum::Extension(Arc::clone(&config)))
         .layer(middleware::from_fn_with_state(config, auth::scim_auth_middleware))

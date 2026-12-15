@@ -41,6 +41,7 @@ mod referenced_by;
 mod referenced_by_generic_table;
 mod role_membership_ops;
 mod role_ops;
+mod scim_groups;
 mod scim_protocol;
 mod scim_provisioning;
 mod server_bootstrap;

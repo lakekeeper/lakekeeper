@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use iceberg_ext::catalog::rest::ErrorModel;
 use limes::Subject;
@@ -11,22 +11,28 @@ use crate::{
         management::v1::user::{UserLastUpdatedWith, UserType},
         scim::{
             error::{ScimError, ScimResult},
-            filter::parse_user_filter,
+            filter::{parse_group_filter, parse_user_filter},
             patch::{ParsedPatchOperation, PatchOpKind, PatchPath},
             types::{
-                ScimEmail, ScimListQuery, ScimPagination, ScimUserRequest,
+                ScimEmail, ScimListQuery, ScimPagination, ScimGroupRequest,
+                ScimGroupMemberRequest, ScimUserRequest,
             },
         },
     },
     config::{ScimRuntimeConfig, ScimSubjectAttribute},
     service::{
-        CatalogBackendError, CatalogScimOps, CatalogStore, CatalogUserOps, DeletedUser,
-        ScimStoreError, ScimUser, ScimUserUpdate, SecretStore, State,
+        ArcProjectId, ArcRoleIdent, AssignedUser, CatalogBackendError, CatalogRoleAssignmentOps,
+        CatalogRoleForAssignment, CatalogRoleOps, CatalogScimOps, CatalogStore,
+        CatalogUserRoleAssignmentUser, CatalogUserOps, DeletedUser, GetRoleByIdentError,
+        ListRoleMembersResult, NewScimGroup, RoleIdent, RoleProviderId, RoleSourceId,
+        ScimGroup, ScimStoreError, ScimUser, ScimUserUpdate,
+        SecretStore, State,
         UserUpsertMode, WriteTransaction,
-        authn::UserId as ServiceUserId,
+        authn::{ArcUserId, UserId as ServiceUserId},
         authz::{Authorizer, GrantSpec},
         events::{
-            EventDispatcher, GrantsChangedEvent, UserDeletedEvent,
+            DeleteRoleEvent, EventDispatcher, GrantsChangedEvent, RoleMembersSyncedEvent,
+            UserDeletedEvent,
         },
     },
 };
@@ -677,5 +683,599 @@ where
         .map_err(map_catalog_error)?;
     transaction.commit().await.map_err(map_api_error)?;
     announce_user_delete(&events, metadata, cleanup).await;
+    Ok(())
+}
+
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScimGroupView {
+    pub(crate) group: ScimGroup,
+    pub(crate) members: Vec<ScimUser>,
+}
+
+pub(crate) fn ensure_catalog_role_assignments<A: Authorizer>(authorizer: &A) -> ScimResult<()> {
+    if authorizer.role_assignments().is_some() {
+        return Err(ScimError::unsupported(
+            "SCIM group provisioning requires role assignments stored in the catalog.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn effective_managed_provider_ids<A: Authorizer>(
+    authorizer: &A,
+    scim_config: Option<&ScimRuntimeConfig>,
+) -> HashSet<RoleProviderId> {
+    let mut managed = authorizer.managed_role_provider_ids().clone();
+    if let Some(scim_config) = scim_config {
+        managed.insert(scim_config.provider_id.clone());
+    }
+    managed
+}
+
+async fn resolve_group_members<C: CatalogStore>(
+    catalog: C::State,
+    members: &[ScimGroupMemberRequest],
+) -> ScimResult<Vec<ScimUser>> {
+    let mut seen = HashSet::new();
+    let mut users = Vec::new();
+    for member in members {
+        let id = Uuid::parse_str(&member.value).map_err(|_| {
+            ScimError::invalid_value(format!("Invalid group member id `{}`.", member.value))
+        })?;
+        if !seen.insert(id) {
+            continue;
+        }
+        let user = C::scim_get_user(id, catalog.clone())
+            .await
+            .map_err(map_catalog_error)?
+            .ok_or_else(|| {
+                ScimError::invalid_value(format!("Unknown group member `{}`.", member.value))
+            })?;
+        users.push(user);
+    }
+    Ok(users)
+}
+
+struct GroupSyncOutcome {
+    sync: crate::service::SyncRoleMembersResult,
+    ident: ArcRoleIdent,
+    member_user_ids: Vec<ArcUserId>,
+}
+
+async fn sync_group_role<C: CatalogStore>(
+    project_id: &ArcProjectId,
+    provider_id: &RoleProviderId,
+    source_id: &RoleSourceId,
+    display_name: &str,
+    users: &[ScimUser],
+    transaction: &mut WriteTransaction<C>,
+) -> ScimResult<GroupSyncOutcome> {
+    let ident = Arc::new(RoleIdent::new(
+        Arc::new(provider_id.clone()),
+        source_id.clone(),
+    ));
+    let member_user_ids: Vec<ArcUserId> = users
+        .iter()
+        .map(|user| Arc::new(user.user_id.clone()))
+        .collect();
+    let inputs: Vec<CatalogUserRoleAssignmentUser<'_>> = users
+        .iter()
+        .zip(&member_user_ids)
+        .map(|(user, user_id)| CatalogUserRoleAssignmentUser {
+            user_id,
+            name: Some(user.display_name.as_str()),
+            email: user.email.as_deref(),
+            user_type: Some(UserType::Human),
+            updated_with: UserLastUpdatedWith::RoleProvider,
+        })
+        .collect();
+    let role = CatalogRoleForAssignment {
+        ident: &ident,
+        name: Some(display_name),
+        description: None,
+    };
+    let sync = C::sync_role_members_by_ident(project_id, &role, &inputs, transaction)
+        .await
+        .map_err(|error| {
+            let model = ErrorModel::from(error);
+            if model.code == 409 {
+                ScimError::conflict_unique(model.message)
+            } else {
+                tracing::error!(error = %model, "SCIM group role sync failed");
+                ScimError::internal("The provisioning operation failed.")
+            }
+        })?;
+    Ok(GroupSyncOutcome {
+        sync,
+        ident,
+        member_user_ids,
+    })
+}
+
+async fn announce_group_sync(
+    events: &EventDispatcher,
+    metadata: &ArcRequestMetadata,
+    project_id: &ArcProjectId,
+    outcome: GroupSyncOutcome,
+) {
+    let GroupSyncOutcome {
+        sync,
+        ident,
+        member_user_ids,
+    } = outcome;
+    events.users_written_async(sync.user_writes, Some(metadata));
+    let skipped: HashSet<ArcUserId> = sync
+        .skipped_deleted
+        .iter()
+        .map(|member| Arc::clone(&member.user_id))
+        .collect();
+    let members = member_user_ids
+        .into_iter()
+        .filter(|user_id| !skipped.contains(user_id))
+        .map(|user_id| AssignedUser { user_id })
+        .collect();
+    let list_result = Arc::new(ListRoleMembersResult {
+        role_id: sync.role_id,
+        project_id: project_id.clone(),
+        role_ident: ident,
+        members,
+        last_synced_at: Some(sync.synced_at),
+    });
+    let event = RoleMembersSyncedEvent {
+        added: sync.added.into_iter().map(|member| member.user_id).collect(),
+        removed: sync
+            .removed
+            .into_iter()
+            .map(|member| member.user_id)
+            .collect(),
+        synced_at: sync.synced_at,
+        result: list_result,
+    };
+    events.role_members_synced(event).await;
+}
+
+async fn group_view<C: CatalogStore>(
+    group: ScimGroup,
+    catalog: C::State,
+) -> ScimResult<ScimGroupView> {
+    let members = C::scim_group_members(&group, catalog)
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(ScimGroupView { group, members })
+}
+
+async fn load_group_in_scope<C: CatalogStore>(
+    catalog: C::State,
+    config: &ScimRuntimeConfig,
+    id: Uuid,
+) -> ScimResult<ScimGroup> {
+    let group = C::scim_get_group(id, catalog)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or_else(|| ScimError::not_found(format!("Group `{id}` not found.")))?;
+    if group.project_id != config.project_id || group.provider_id != config.provider_id {
+        return Err(ScimError::not_found(format!("Group `{id}` not found.")));
+    }
+    Ok(group)
+}
+
+pub(crate) async fn list_groups<C: CatalogStore>(
+    catalog: C::State,
+    config: &ScimRuntimeConfig,
+    query: ScimListQuery,
+) -> ScimResult<(Vec<ScimGroupView>, usize, ScimPagination)> {
+    let filter = query
+        .filter
+        .as_deref()
+        .map(parse_group_filter)
+        .transpose()?;
+    let pagination = query.pagination()?;
+    let (groups, total) = C::scim_list_groups(
+        &config.project_id,
+        &config.provider_id,
+        filter,
+        pagination.offset(),
+        pagination.limit(),
+        catalog.clone(),
+    )
+    .await
+    .map_err(map_catalog_error)?;
+    let mut views = Vec::with_capacity(groups.len());
+    for group in groups {
+        views.push(group_view::<C>(group, catalog.clone()).await?);
+    }
+    Ok((views, total as usize, pagination))
+}
+
+pub(crate) async fn get_group<C: CatalogStore>(
+    catalog: C::State,
+    config: &ScimRuntimeConfig,
+    id: Uuid,
+) -> ScimResult<ScimGroupView> {
+    let group = load_group_in_scope::<C>(catalog.clone(), config, id).await?;
+    group_view::<C>(group, catalog).await
+}
+
+pub(crate) async fn create_group<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    config: &ScimRuntimeConfig,
+    metadata: ArcRequestMetadata,
+    request: ScimGroupRequest,
+) -> ScimResult<ScimGroupView>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    ensure_catalog_role_assignments(&context.v1_state.authz)?;
+    let display_name = request
+        .display_name
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ScimError::invalid_value("displayName is required and must not be empty."))?
+        .to_string();
+    let external_id = request
+        .external_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let id = Uuid::now_v7();
+    let source_id = RoleSourceId::try_new(external_id.clone().unwrap_or_else(|| id.to_string()))
+        .map_err(|error| ScimError::invalid_value(error.to_string()))?;
+    let catalog = context.v1_state.catalog.clone();
+    let users = resolve_group_members::<C>(catalog.clone(), &request.members).await?;
+    let project_id = config.project_id.clone();
+    let provider_id = config.provider_id.clone();
+    let mut transaction = WriteTransaction::<C>::begin(catalog.clone())
+        .await
+        .map_err(map_api_error)?;
+    let outcome = sync_group_role::<C>(
+        &project_id,
+        &provider_id,
+        &source_id,
+        &display_name,
+        &users,
+        &mut transaction,
+    )
+    .await?;
+    let group = C::scim_create_group(
+        &NewScimGroup {
+            id,
+            project_id: &project_id,
+            provider_id: &provider_id,
+            source_id: &source_id,
+            display_name: &display_name,
+            external_id: external_id.as_deref(),
+        },
+        &mut transaction,
+    )
+    .await
+    .map_err(map_store_error)?;
+    transaction.commit().await.map_err(map_api_error)?;
+    announce_group_sync(
+        &context.v1_state.events,
+        &metadata,
+        &project_id,
+        outcome,
+    )
+    .await;
+    group_view::<C>(group, catalog).await
+}
+
+async fn update_group_with_members<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: ArcRequestMetadata,
+    existing: ScimGroup,
+    display_name: String,
+    external_id: Option<String>,
+    users: Vec<ScimUser>,
+) -> ScimResult<ScimGroupView>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let catalog = context.v1_state.catalog.clone();
+    let mut transaction = WriteTransaction::<C>::begin(catalog.clone())
+        .await
+        .map_err(map_api_error)?;
+    let outcome = sync_group_role::<C>(
+        &existing.project_id,
+        &existing.provider_id,
+        &existing.source_id,
+        &display_name,
+        &users,
+        &mut transaction,
+    )
+    .await?;
+    let updated = C::scim_update_group(
+        existing.id,
+        &display_name,
+        external_id.as_deref(),
+        &mut transaction,
+    )
+    .await
+    .map_err(map_store_error)?
+    .ok_or_else(|| ScimError::not_found(format!("Group `{}` not found.", existing.id)))?;
+    transaction.commit().await.map_err(map_api_error)?;
+    announce_group_sync(
+        &context.v1_state.events,
+        &metadata,
+        &existing.project_id,
+        outcome,
+    )
+    .await;
+    group_view::<C>(updated, catalog).await
+}
+
+pub(crate) async fn replace_group<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    config: &ScimRuntimeConfig,
+    metadata: ArcRequestMetadata,
+    id: Uuid,
+    request: ScimGroupRequest,
+) -> ScimResult<ScimGroupView>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    ensure_catalog_role_assignments(&context.v1_state.authz)?;
+    let existing = load_group_in_scope::<C>(context.v1_state.catalog.clone(), config, id).await?;
+    let display_name = request
+        .display_name
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ScimError::invalid_value("displayName is required and must not be empty."))?
+        .to_string();
+    let external_id = request
+        .external_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let users = resolve_group_members::<C>(context.v1_state.catalog.clone(), &request.members).await?;
+    update_group_with_members::<C, A, S>(
+        context,
+        metadata,
+        existing,
+        display_name,
+        external_id,
+        users,
+    )
+    .await
+}
+
+fn parse_group_member_values(value: Option<&Value>) -> ScimResult<Vec<String>> {
+    let Some(Value::Array(items)) = value else {
+        return Err(ScimError::invalid_value(
+            "Group members must be an array of member objects.",
+        ));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.get("value")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ScimError::invalid_value("Each group member must have a non-empty value.")
+                })
+        })
+        .collect()
+}
+
+fn apply_group_object(
+    display_name: &mut String,
+    external_id: &mut Option<String>,
+    member_values: &mut Vec<String>,
+    value: Option<&Value>,
+) -> ScimResult<()> {
+    let Some(Value::Object(map)) = value else {
+        return Err(ScimError::invalid_value(
+            "PATCH root value must be an object.",
+        ));
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "schemas" | "id" => {}
+            "displayName" => {
+                *display_name = match value {
+                    Value::String(value) if !value.is_empty() => value.clone(),
+                    _ => {
+                        return Err(ScimError::invalid_value(
+                            "displayName must be a non-empty string.",
+                        ));
+                    }
+                };
+            }
+            "externalId" => {
+                *external_id = match value {
+                    Value::Null => None,
+                    Value::String(value) if value.is_empty() => None,
+                    Value::String(value) => Some(value.clone()),
+                    _ => {
+                        return Err(ScimError::invalid_value(
+                            "externalId must be a string or null.",
+                        ));
+                    }
+                };
+            }
+            "members" => {
+                *member_values = parse_group_member_values(Some(value))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_group_patch(
+    existing: &ScimGroup,
+    existing_members: &[ScimUser],
+    operations: &[ParsedPatchOperation],
+) -> ScimResult<(String, Option<String>, Vec<String>)> {
+    let mut display_name = existing.display_name.clone();
+    let mut external_id = existing.external_id.clone();
+    let mut member_values: Vec<String> = existing_members
+        .iter()
+        .map(|user| user.id.to_string())
+        .collect();
+    for operation in operations {
+        match operation.op {
+            PatchOpKind::Remove => match &operation.path {
+                PatchPath::ExternalId => external_id = None,
+                PatchPath::Members => member_values.clear(),
+                PatchPath::MembersByValue(value) => member_values.retain(|item| item != value),
+                PatchPath::DisplayName => {
+                    return Err(ScimError::invalid_value(
+                        "displayName cannot be removed.",
+                    ));
+                }
+                _ => {
+                    return Err(ScimError::invalid_path(
+                        "Unsupported PATCH path for a group.",
+                    ));
+                }
+            },
+            PatchOpKind::Add | PatchOpKind::Replace => match &operation.path {
+                PatchPath::Root => apply_group_object(
+                    &mut display_name,
+                    &mut external_id,
+                    &mut member_values,
+                    operation.value.as_ref(),
+                )?,
+                PatchPath::DisplayName => {
+                    let value = parse_string_value(operation.value.as_ref(), "displayName")?;
+                    if value.is_empty() {
+                        return Err(ScimError::invalid_value(
+                            "displayName must not be empty.",
+                        ));
+                    }
+                    display_name = value;
+                }
+                PatchPath::ExternalId => {
+                    external_id =
+                        parse_optional_string_value(operation.value.as_ref(), "externalId")?;
+                }
+                PatchPath::Members => {
+                    let values = parse_group_member_values(operation.value.as_ref())?;
+                    if matches!(operation.op, PatchOpKind::Add) {
+                        member_values.extend(values);
+                    } else {
+                        member_values = values;
+                    }
+                }
+                _ => {
+                    return Err(ScimError::invalid_path(
+                        "Unsupported PATCH path for a group.",
+                    ));
+                }
+            },
+        }
+    }
+    Ok((display_name, external_id, member_values))
+}
+
+pub(crate) async fn patch_group<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    config: &ScimRuntimeConfig,
+    metadata: ArcRequestMetadata,
+    id: Uuid,
+    operations: &[ParsedPatchOperation],
+) -> ScimResult<ScimGroupView>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    ensure_catalog_role_assignments(&context.v1_state.authz)?;
+    let catalog = context.v1_state.catalog.clone();
+    let existing = load_group_in_scope::<C>(catalog.clone(), config, id).await?;
+    let existing_members = C::scim_group_members(&existing, catalog.clone())
+        .await
+        .map_err(map_catalog_error)?;
+    let (display_name, external_id, member_values) =
+        apply_group_patch(&existing, &existing_members, operations)?;
+    let member_requests: Vec<ScimGroupMemberRequest> = member_values
+        .into_iter()
+        .map(|value| ScimGroupMemberRequest {
+            value,
+            display: None,
+            reference: None,
+        })
+        .collect();
+    let users = resolve_group_members::<C>(catalog, &member_requests).await?;
+    update_group_with_members::<C, A, S>(
+        context,
+        metadata,
+        existing,
+        display_name,
+        external_id,
+        users,
+    )
+    .await
+}
+
+pub(crate) async fn delete_group<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    config: &ScimRuntimeConfig,
+    metadata: ArcRequestMetadata,
+    id: Uuid,
+) -> ScimResult<()>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    ensure_catalog_role_assignments(&context.v1_state.authz)?;
+    let catalog = context.v1_state.catalog.clone();
+    let existing = load_group_in_scope::<C>(catalog.clone(), config, id).await?;
+    let ident = Arc::new(RoleIdent::new(
+        Arc::new(existing.provider_id.clone()),
+        existing.source_id.clone(),
+    ));
+    let role = match C::get_role_by_ident(existing.project_id.clone(), ident, catalog.clone()).await {
+        Ok(role) => Some(role),
+        Err(GetRoleByIdentError::RoleIdentNotFoundInProject(_)) => None,
+        Err(error) => {
+            tracing::error!(error = %error, "Failed to resolve SCIM group role for delete");
+            return Err(ScimError::internal("The provisioning operation failed."));
+        }
+    };
+    let mut transaction = WriteTransaction::<C>::begin(catalog.clone())
+        .await
+        .map_err(map_api_error)?;
+    if let Some(role) = &role {
+        C::delete_role(&existing.project_id, role.id, &mut transaction)
+            .await
+            .map_err(|error| {
+                tracing::error!(error = %error, "Failed to delete SCIM group role");
+                ScimError::internal("The provisioning operation failed.")
+            })?;
+    }
+    C::scim_delete_group(id, &mut transaction)
+        .await
+        .map_err(map_catalog_error)?;
+    transaction.commit().await.map_err(map_api_error)?;
+    if let Some(role) = role {
+        if let Err(error) = context
+            .v1_state
+            .authz
+            .delete_role(metadata.as_ref(), role.id)
+            .await
+        {
+            tracing::error!(error = %error.error, "Failed to clean up SCIM group role in authorizer");
+        }
+        context
+            .v1_state
+            .events
+            .role_deleted(DeleteRoleEvent {
+                role,
+                request_metadata: metadata,
+            })
+            .await;
+    }
     Ok(())
 }

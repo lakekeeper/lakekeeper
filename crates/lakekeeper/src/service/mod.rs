@@ -63,6 +63,8 @@ pub struct State<A: Authorizer + Clone, C: CatalogStore, S: SecretStore> {
     /// [`RouterArgs::authenticator`](crate::api::router::RouterArgs::authenticator); code that
     /// calls handlers with this state directly reads the value it set.
     pub authentication: ServerAuthentication,
+    /// Active SCIM provisioning settings, set by the router from its SCIM configuration.
+    pub scim_config: Option<crate::config::ScimRuntimeConfig>,
 }
 
 /// Whether a server authenticates requests.
