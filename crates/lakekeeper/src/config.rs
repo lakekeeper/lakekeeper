@@ -3613,7 +3613,10 @@ mod test {
                 AuditWebhookConfig {
                     url: Url::parse("https://audit.example.test/hook").unwrap(),
                     headers: HashMap::from([
-                        ("Authorization".to_string(), "Bearer secret-token".to_string()),
+                        (
+                            "Authorization".to_string(),
+                            "Bearer secret-token".to_string()
+                        ),
                         ("X-Api-Key".to_string(), "key-value".to_string()),
                     ]),
                     timeout: Duration::from_secs(2),

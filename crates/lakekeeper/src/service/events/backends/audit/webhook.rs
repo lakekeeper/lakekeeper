@@ -1,10 +1,6 @@
 //! An HTTP webhook audit sink.
 
-use std::{
-    collections::HashMap,
-    sync::LazyLock,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, bail};
 use axum_prometheus::metrics;
@@ -16,12 +12,11 @@ use reqwest::{
 use tokio::sync::mpsc;
 use url::Url;
 
-use crate::config::AuditWebhookConfig;
-
 use super::{
     ArcAuditFields,
     sink::{AuditDelivery, AuditSink},
 };
+use crate::config::AuditWebhookConfig;
 
 const NAME: &str = "webhook";
 const METRIC_RECORDS_TOTAL: &str = "lakekeeper_audit_webhook_records_total";
@@ -230,16 +225,13 @@ mod tests {
     use crate::{
         config::AuditWebhookConfig,
         service::events::backends::audit::{
-            AuditJson, AuditFields, AUDIT_FORMAT, RecordType,
+            AUDIT_FORMAT, AuditFields, AuditJson, RecordType,
             sink::{AuditDispatch, AuditSink},
         },
     };
 
     fn fixture_fields(id: &str) -> AuditFields {
-        AuditFields::new(
-            RecordType::Replay,
-            vec![("id", AuditJson::from(json!(id)))],
-        )
+        AuditFields::new(RecordType::Replay, vec![("id", AuditJson::from(json!(id)))])
     }
 
     fn config(url: Url) -> AuditWebhookConfig {
@@ -260,7 +252,10 @@ mod tests {
         let handle = tokio::spawn(async move {
             axum::serve(listener, router).await.expect("serve test app");
         });
-        (Url::parse(&format!("http://{addr}/audit")).expect("url"), handle)
+        (
+            Url::parse(&format!("http://{addr}/audit")).expect("url"),
+            handle,
+        )
     }
 
     #[tokio::test]
@@ -279,7 +274,10 @@ mod tests {
         let (url, handle) = spawn_app(app).await;
         let mut cfg = config(url);
         cfg.headers = HashMap::from([
-            ("Authorization".to_string(), "Bearer secret-token".to_string()),
+            (
+                "Authorization".to_string(),
+                "Bearer secret-token".to_string(),
+            ),
             ("X-Api-Key".to_string(), "key-value".to_string()),
         ]);
 
@@ -317,17 +315,15 @@ mod tests {
         let app = Router::new()
             .route(
                 "/audit",
-                post(
-                    |State(attempts): State<Attempts>, body: Bytes| async move {
-                        let attempt = attempts.0.fetch_add(1, Ordering::SeqCst) + 1;
-                        let _ = tx.send((attempt, body));
-                        if attempt == 1 {
-                            StatusCode::INTERNAL_SERVER_ERROR
-                        } else {
-                            StatusCode::NO_CONTENT
-                        }
-                    },
-                ),
+                post(|State(attempts): State<Attempts>, body: Bytes| async move {
+                    let attempt = attempts.0.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = tx.send((attempt, body));
+                    if attempt == 1 {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::NO_CONTENT
+                    }
+                }),
             )
             .with_state(attempts);
         let (url, handle) = spawn_app(app).await;
@@ -378,7 +374,9 @@ mod tests {
             .expect("request before timeout")
             .expect("request");
         assert!(
-            timeout(Duration::from_millis(250), rx.recv()).await.is_err(),
+            timeout(Duration::from_millis(250), rx.recv())
+                .await
+                .is_err(),
             "4xx response must not be retried"
         );
         handle.abort();
