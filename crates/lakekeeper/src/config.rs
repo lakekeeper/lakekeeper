@@ -5,14 +5,16 @@ use core::result::Result::Ok;
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
+    fmt,
     net::{IpAddr, Ipv4Addr},
     ops::{Deref, DerefMut},
+    path::PathBuf,
     str::FromStr,
     sync::{Arc, LazyLock},
     time::Duration,
 };
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use figment::value::Uncased;
 use http::HeaderValue;
 use itertools::Itertools;
@@ -22,7 +24,7 @@ use url::Url;
 use crate::{
     WarehouseId,
     service::{
-        ArcProjectId, ProjectId, UserId,
+        ArcProjectId, ProjectId, RoleProviderId, UserId,
         authn::{
             ClaimRuleConfig, K8S_IDP_ID, OIDC_IDP_ID, OidcProviderConfig,
             oidc_provider_configs_from_config,
@@ -136,6 +138,12 @@ pub(crate) fn get_config() -> DynAppConfig {
     validate_cache_invalidation(&mut config.cache.invalidation);
     validate_authentication_cache(&mut config.cache.authentication);
     warn_deprecated_cache_options(&config);
+    if let Err(e) = config
+        .scim
+        .resolve_runtime(resolve_default_project_id(&config))
+    {
+        panic!("{e:#}");
+    }
 
     config
 }
@@ -955,6 +963,10 @@ pub struct DynAppConfig {
     #[serde(default)]
     pub role: RoleConfig,
 
+    // ------------- SCIM -------------
+    #[serde(default)]
+    pub(crate) scim: ScimConfig,
+
     // ------------- Referenced-By Chains -------------
     #[serde(default)]
     pub referenced_by: ReferencedByConfig,
@@ -1306,6 +1318,173 @@ pub struct RoleConfig {
     /// is not bounded here — it relies on its own resolution limits, the same
     /// asymmetry as cycle prevention. Default: 10.
     pub max_nesting_depth: usize,
+}
+
+/// Configuration of the inbound SCIM 2.0 provisioning API.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct ScimConfig {
+    /// Serve the SCIM API. Default: false.
+    pub enabled: bool,
+    /// Static bearer token that authenticates SCIM requests. Set either this or
+    /// `token_file`, never both.
+    pub token: Option<String>,
+    /// Path to a file holding the static bearer token.
+    pub token_file: Option<PathBuf>,
+    /// Identity provider prefix for Lakekeeper user IDs created by SCIM.
+    /// Default: `oidc`.
+    pub idp_id: String,
+    /// Project that receives roles created from SCIM groups. Defaults to the
+    /// configured default project.
+    pub project_id: Option<ProjectId>,
+    /// Role provider namespace for roles created from SCIM groups.
+    /// Default: `scim`.
+    pub provider_id: RoleProviderId,
+    /// SCIM User attribute that becomes the subject of the Lakekeeper user ID.
+    pub subject_attribute: ScimSubjectAttribute,
+}
+
+impl Default for ScimConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token: None,
+            token_file: None,
+            idp_id: OIDC_IDP_ID.to_string(),
+            project_id: None,
+            provider_id: RoleProviderId::new_unchecked("scim"),
+            subject_attribute: ScimSubjectAttribute::ExternalId,
+        }
+    }
+}
+
+impl fmt::Debug for ScimConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScimConfig")
+            .field("enabled", &self.enabled)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token_file", &self.token_file)
+            .field("idp_id", &self.idp_id)
+            .field("project_id", &self.project_id)
+            .field("provider_id", &self.provider_id)
+            .field("subject_attribute", &self.subject_attribute)
+            .finish()
+    }
+}
+
+/// Which SCIM User field holds the subject used in the Lakekeeper user ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScimSubjectAttribute {
+    /// Use the SCIM `externalId`.
+    #[default]
+    ExternalId,
+    /// Use the SCIM `userName`.
+    UserName,
+}
+
+/// Validated SCIM settings for a running server.
+#[derive(Clone)]
+pub(crate) struct ScimRuntimeConfig {
+    pub token: Arc<str>,
+    pub idp_id: String,
+    pub project_id: ArcProjectId,
+    pub provider_id: RoleProviderId,
+    pub subject_attribute: ScimSubjectAttribute,
+}
+
+impl fmt::Debug for ScimRuntimeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScimRuntimeConfig")
+            .field("token", &"<redacted>")
+            .field("idp_id", &self.idp_id)
+            .field("project_id", &self.project_id)
+            .field("provider_id", &self.provider_id)
+            .field("subject_attribute", &self.subject_attribute)
+            .finish()
+    }
+}
+
+impl ScimConfig {
+    /// Validate this configuration and return the runtime settings, or `None`
+    /// when SCIM is disabled.
+    ///
+    /// # Errors
+    /// Returns an error if SCIM is enabled without exactly one non-empty token
+    /// source, uses a reserved provider namespace, has an invalid IdP ID, or
+    /// has no target project.
+    pub(crate) fn resolve_runtime(
+        &self,
+        default_project: Option<ArcProjectId>,
+    ) -> anyhow::Result<Option<ScimRuntimeConfig>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let raw_token = match (&self.token, &self.token_file) {
+            (Some(token), None) => token.clone(),
+            (None, Some(path)) => std::fs::read_to_string(path).with_context(|| {
+                format!(
+                    "Failed to read LAKEKEEPER__SCIM__TOKEN_FILE `{}`",
+                    path.display()
+                )
+            })?,
+            (Some(_), Some(_)) => {
+                anyhow::bail!(
+                    "Invalid SCIM configuration: set exactly one of \
+                     LAKEKEEPER__SCIM__TOKEN or LAKEKEEPER__SCIM__TOKEN_FILE, not both"
+                );
+            }
+            (None, None) => {
+                anyhow::bail!(
+                    "Invalid SCIM configuration: LAKEKEEPER__SCIM__ENABLED is true, but neither \
+                     LAKEKEEPER__SCIM__TOKEN nor LAKEKEEPER__SCIM__TOKEN_FILE is set"
+                );
+            }
+        };
+        let token = raw_token.trim();
+        if token.is_empty() {
+            anyhow::bail!(
+                "Invalid SCIM configuration: LAKEKEEPER__SCIM__TOKEN or \
+                 LAKEKEEPER__SCIM__TOKEN_FILE must not be empty"
+            );
+        }
+        if self.provider_id.is_lakekeeper() {
+            anyhow::bail!(
+                "Invalid SCIM configuration: LAKEKEEPER__SCIM__PROVIDER_ID must not be the \
+                 reserved `lakekeeper` namespace"
+            );
+        }
+        if self.provider_id.is_system() {
+            anyhow::bail!(
+                "Invalid SCIM configuration: LAKEKEEPER__SCIM__PROVIDER_ID must not be the \
+                 reserved `system` namespace"
+            );
+        }
+        RoleProviderId::try_new(self.idp_id.clone()).map_err(|e| {
+            anyhow!(
+                "Invalid SCIM configuration: LAKEKEEPER__SCIM__IDP_ID '{}': {e}",
+                self.idp_id
+            )
+        })?;
+        let project_id = self
+            .project_id
+            .clone()
+            .map(Arc::new)
+            .or(default_project)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Invalid SCIM configuration: no target project is available for SCIM groups; \
+                     set LAKEKEEPER__SCIM__PROJECT_ID or enable the default project"
+                )
+            })?;
+        Ok(Some(ScimRuntimeConfig {
+            token: Arc::from(token),
+            idp_id: self.idp_id.clone(),
+            project_id,
+            provider_id: self.provider_id.clone(),
+            subject_attribute: self.subject_attribute,
+        }))
+    }
 }
 
 impl Default for RoleConfig {
@@ -1762,6 +1941,7 @@ impl Default for DynAppConfig {
             idempotency: IdempotencyConfig::default(),
             debug: DebugConfig::default(),
             role: RoleConfig::default(),
+            scim: ScimConfig::default(),
             referenced_by: ReferencedByConfig::default(),
             cache: Cache::default(),
             max_request_body_size: 32 * 1024 * 1024, // 32 MB
@@ -1969,6 +2149,144 @@ mod test {
             ..Default::default()
         };
         assert_eq!(resolve_default_project_id(&config), None);
+    }
+
+    #[test]
+    fn scim_config_defaults() {
+        figment::Jail::expect_with(|_jail| {
+            let config = get_config();
+            assert!(!config.scim.enabled);
+            assert_eq!(config.scim.idp_id, "oidc");
+            assert_eq!(config.scim.provider_id.as_str(), "scim");
+            assert_eq!(
+                config.scim.subject_attribute,
+                ScimSubjectAttribute::ExternalId
+            );
+            assert_eq!(config.scim.token, None);
+            assert_eq!(config.scim.token_file, None);
+            assert_eq!(config.scim.project_id, None);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn scim_config_maps_env_vars() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN", "secret");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__IDP_ID", "okta");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__PROVIDER_ID", "okta-scim");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__SUBJECT_ATTRIBUTE", "user_name");
+            let config = get_config();
+            assert!(config.scim.enabled);
+            assert_eq!(config.scim.token.as_deref(), Some("secret"));
+            assert_eq!(config.scim.idp_id, "okta");
+            assert_eq!(config.scim.provider_id.as_str(), "okta-scim");
+            assert_eq!(
+                config.scim.subject_attribute,
+                ScimSubjectAttribute::UserName
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "LAKEKEEPER__SCIM__TOKEN")]
+    fn scim_config_requires_a_token_when_enabled() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            let _config = get_config();
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "exactly one of LAKEKEEPER__SCIM__TOKEN or LAKEKEEPER__SCIM__TOKEN_FILE")]
+    fn scim_config_rejects_both_token_sources() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN", "secret");
+            std::fs::write("token.txt", "file-secret").unwrap();
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN_FILE", "token.txt");
+            let _config = get_config();
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "must not be the reserved `lakekeeper`")]
+    fn scim_config_rejects_lakekeeper_provider_id() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN", "secret");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__PROVIDER_ID", "lakekeeper");
+            let _config = get_config();
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "must not be the reserved `system`")]
+    fn scim_config_rejects_system_provider_id() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN", "secret");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__PROVIDER_ID", "system");
+            let _config = get_config();
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn scim_config_reads_trimmed_token_file() {
+        figment::Jail::expect_with(|jail| {
+            std::fs::write("scim-token.txt", "  file-secret  \n").unwrap();
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN_FILE", "scim-token.txt");
+            let project = ProjectId::try_new(
+                "019fc668-050d-7491-8743-55b537c7c4af".to_string(),
+            )
+            .unwrap();
+            let config = get_config();
+            let runtime = config
+                .scim
+                .resolve_runtime(Some(Arc::new(project.clone())))
+                .unwrap()
+                .unwrap();
+            assert_eq!(runtime.token.as_ref(), "file-secret");
+            assert_eq!(runtime.project_id, Arc::new(project));
+            assert_eq!(runtime.idp_id, "oidc");
+            assert_eq!(runtime.provider_id.as_str(), "scim");
+            assert_eq!(
+                runtime.subject_attribute,
+                ScimSubjectAttribute::ExternalId
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "no target project is available for SCIM groups")]
+    fn scim_config_requires_a_project_when_default_project_disabled() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN", "secret");
+            jail.set_env("LAKEKEEPER_TEST__ENABLE_DEFAULT_PROJECT", "false");
+            let _config = get_config();
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn scim_config_debug_redacts_token() {
+        let config = ScimConfig {
+            enabled: true,
+            token: Some("super-secret".to_string()),
+            ..ScimConfig::default()
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("super-secret"));
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]
