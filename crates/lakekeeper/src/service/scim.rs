@@ -307,6 +307,8 @@ fn apply_user_object(
         ));
     };
     let mut display_name_from_user_name = false;
+    let mut explicit_display_name: Option<String> = None;
+    let mut formatted_name: Option<String> = None;
     for (key, value) in map {
         if key.eq_ignore_ascii_case("userName") {
             let user_name = match value {
@@ -339,7 +341,7 @@ fn apply_user_object(
                 Value::Null => display_name_from_user_name = true,
                 Value::String(value) if !value.is_empty() => {
                     display_name_from_user_name = false;
-                    fields.display_name.clone_from(value);
+                    explicit_display_name = Some(value.clone());
                 }
                 _ => {
                     return Err(ScimError::invalid_value(
@@ -348,6 +350,12 @@ fn apply_user_object(
                 }
             }
         } else if key.eq_ignore_ascii_case("name") {
+            if let Some(Value::Object(name)) = Some(value)
+                && let Some(Value::String(formatted)) = object_field(name, "formatted")
+                && !formatted.is_empty()
+            {
+                formatted_name = Some(formatted.clone());
+            }
             apply_name_value(fields, Some(value))?;
         } else if key.eq_ignore_ascii_case("emails") {
             apply_emails_value(fields, Some(value))?;
@@ -355,8 +363,10 @@ fn apply_user_object(
             fields.active = parse_bool_value(Some(value))?;
         }
     }
-    if display_name_from_user_name {
-        fields.display_name = fields.user_name.clone();
+    if let Some(explicit) = explicit_display_name {
+        fields.display_name = explicit;
+    } else if display_name_from_user_name {
+        fields.display_name = formatted_name.unwrap_or_else(|| fields.user_name.clone());
     }
     Ok(())
 }
@@ -847,6 +857,7 @@ where
         .await
         .map_err(|error| map_catalog_error(&error))?
         .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
+    fields.validate_subject(config, &existing_hint.user_id)?;
     let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
     if fields.active {
         // Reactivation waits for any older deactivation cleanup to finish before the
@@ -1460,11 +1471,7 @@ where
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ScimError::invalid_value("displayName is required and must not be empty."))?
         .to_string();
-    let requested_external_id = request
-        .external_id
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let requested_external_id = request.external_id.as_deref().map(str::to_string);
     let catalog = context.v1_state.catalog.clone();
     let mut transaction = WriteTransaction::<C>::begin(catalog)
         .await
@@ -1905,6 +1912,18 @@ mod tests {
             let fields = apply_user_patch(&config, &existing, &ops).unwrap();
             assert_eq!(fields.user_name, "renamed@example.com");
             assert_eq!(fields.display_name, "renamed@example.com");
+        }
+
+        for value in [
+            json!({"displayName": null, "name": {"formatted": "Alice Smith"}}),
+            json!({"name": {"formatted": "Alice Smith"}, "displayName": null}),
+        ] {
+            let ops = patch_ops(json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [{"op": "replace", "value": value}]
+            }));
+            let fields = apply_user_patch(&config, &existing, &ops).unwrap();
+            assert_eq!(fields.display_name, "Alice Smith");
         }
 
         let ops = patch_ops(json!({

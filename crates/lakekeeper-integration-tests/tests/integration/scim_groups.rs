@@ -686,6 +686,17 @@ async fn group_external_id_is_immutable(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["displayName"], "Data Eng Renamed");
     assert_eq!(body["externalId"], "group-1");
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PUT,
+        &format!("/scim/v2/Groups/{id}"),
+        Some(SCIM_TOKEN),
+        Some(group_body("Data Eng", Some(""), &[])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "mutability");
+
     let (mapping_external, role_source): (Option<String>, String) = sqlx::query_as(
         "SELECT g.external_id, r.source_id FROM scim_group g \
          JOIN \"role\" r ON r.project_id = g.project_id AND r.provider_id = g.provider_id \

@@ -1,10 +1,9 @@
+#[cfg(any(test, feature = "test-utils"))]
+use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, LazyLock},
 };
-
-#[cfg(any(test, feature = "test-utils"))]
-use std::time::Duration;
 
 use axum::Router;
 pub use iceberg_ext::catalog::TableUpdateKind;
