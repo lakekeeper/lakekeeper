@@ -1348,6 +1348,69 @@ pub struct DebugConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct AuditConfig {
     pub tracing: AuditTracingConfig,
+    #[serde(default)]
+    pub webhook: Option<AuditWebhookConfig>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, veil::Redact)]
+pub(crate) struct AuditWebhookConfig {
+    pub url: Url,
+    /// Static headers sent with every request, as a JSON object string in the environment.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_webhook_headers",
+        serialize_with = "serialize_webhook_headers"
+    )]
+    #[redact]
+    pub headers: HashMap<String, String>,
+    #[serde(
+        default = "audit_webhook_timeout_default",
+        deserialize_with = "seconds_to_std_duration",
+        serialize_with = "serialize_std_duration_as_ms"
+    )]
+    pub timeout: Duration,
+    #[serde(default = "audit_webhook_max_retries_default")]
+    pub max_retries: u32,
+    #[serde(default = "audit_webhook_queue_size_default")]
+    pub queue_size: usize,
+}
+
+fn audit_webhook_timeout_default() -> Duration {
+    Duration::from_secs(5)
+}
+
+fn audit_webhook_max_retries_default() -> u32 {
+    2
+}
+
+fn audit_webhook_queue_size_default() -> usize {
+    1024
+}
+
+fn deserialize_webhook_headers<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(HashMap::new()),
+        Some(serde_json::Value::String(raw)) => {
+            serde_json::from_str(&raw).map_err(serde::de::Error::custom)
+        }
+        Some(other) => serde_json::from_value(other).map_err(serde::de::Error::custom),
+    }
+}
+
+fn serialize_webhook_headers<S>(
+    headers: &HashMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serde_json::to_string(headers)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1772,6 +1835,7 @@ impl Default for DynAppConfig {
                     include_user_email: false,
                     include_role_source_id: true,
                 },
+                webhook: None,
             },
             maintenance_mode: MaintenanceMode::Off,
         }
@@ -3499,6 +3563,67 @@ mod test {
             jail.set_env("LAKEKEEPER_TEST__AUDIT__TRACING__ENABLED", "true");
             let config = get_config();
             assert!(config.audit.tracing.enabled);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_audit_webhook_config() {
+        figment::Jail::expect_with(|_jail| {
+            let config = get_config();
+            assert_eq!(config.audit.webhook, None);
+            Ok(())
+        });
+
+        figment::Jail::expect_with(|jail| {
+            jail.set_env(
+                "LAKEKEEPER_TEST__AUDIT__WEBHOOK__URL",
+                "https://audit.example.test/hook",
+            );
+            let config = get_config();
+            assert_eq!(
+                config.audit.webhook,
+                Some(AuditWebhookConfig {
+                    url: Url::parse("https://audit.example.test/hook").unwrap(),
+                    headers: HashMap::new(),
+                    timeout: Duration::from_secs(5),
+                    max_retries: 2,
+                    queue_size: 1024,
+                })
+            );
+            Ok(())
+        });
+
+        figment::Jail::expect_with(|jail| {
+            jail.set_env(
+                "LAKEKEEPER_TEST__AUDIT__WEBHOOK__URL",
+                "https://audit.example.test/hook",
+            );
+            jail.set_env(
+                "LAKEKEEPER_TEST__AUDIT__WEBHOOK__HEADERS",
+                r#"{"Authorization":"Bearer secret-token","X-Api-Key":"key-value"}"#,
+            );
+            jail.set_env("LAKEKEEPER_TEST__AUDIT__WEBHOOK__TIMEOUT", "2s");
+            jail.set_env("LAKEKEEPER_TEST__AUDIT__WEBHOOK__MAX_RETRIES", "4");
+            jail.set_env("LAKEKEEPER_TEST__AUDIT__WEBHOOK__QUEUE_SIZE", "64");
+            let config = get_config();
+            let webhook = config.audit.webhook.expect("webhook configured");
+            assert_eq!(
+                webhook,
+                AuditWebhookConfig {
+                    url: Url::parse("https://audit.example.test/hook").unwrap(),
+                    headers: HashMap::from([
+                        ("Authorization".to_string(), "Bearer secret-token".to_string()),
+                        ("X-Api-Key".to_string(), "key-value".to_string()),
+                    ]),
+                    timeout: Duration::from_secs(2),
+                    max_retries: 4,
+                    queue_size: 64,
+                }
+            );
+            let debug = format!("{webhook:?}");
+            assert!(!debug.contains("secret-token"));
+            assert!(!debug.contains("key-value"));
             Ok(())
         });
     }
