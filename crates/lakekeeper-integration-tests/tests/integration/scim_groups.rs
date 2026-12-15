@@ -540,6 +540,17 @@ async fn group_endpoints_reject_authorizer_managed_assignments(pool: PgPool) {
     let (status, _, body) = scim_request(
         &h.router,
         Method::GET,
+        &format!("/scim/v2/Groups/{}", Uuid::now_v7()),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["scimType"], "unsupported");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::GET,
         "/scim/v2/Users",
         Some(SCIM_TOKEN),
         None,

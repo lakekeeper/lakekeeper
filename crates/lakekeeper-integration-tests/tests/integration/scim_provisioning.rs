@@ -295,6 +295,51 @@ async fn put_and_patch_update_user_fields(pool: PgPool) {
 }
 
 #[lakekeeper_storage_postgres::db_test]
+async fn username_subject_removal_returns_mutability(pool: PgPool) {
+    let h = setup_scim_harness(pool, ScimSubjectAttribute::UserName).await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "remove", "path": "userName"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "mutability");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PUT,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "externalId": "subject-1",
+            "displayName": "Alice",
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "mutability");
+}
+
+#[lakekeeper_storage_postgres::db_test]
 async fn deactivate_and_delete_user_remove_assignments_and_grants(pool: PgPool) {
     let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
     let (status, _, created) = scim_request(

@@ -124,7 +124,12 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    match service::scim::get_group::<C>(context.v1_state.catalog.clone(), config, scim_id).await {
+    let result = async {
+        service::scim::ensure_catalog_role_assignments(&context.v1_state.authz)?;
+        service::scim::get_group::<C>(context.v1_state.catalog.clone(), config, scim_id).await
+    }
+    .await;
+    match result {
         Ok(view) => Ok(view),
         Err(error) => {
             let event_ctx = project_event_context(context, metadata, config, action);

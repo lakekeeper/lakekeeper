@@ -284,7 +284,11 @@ fn apply_name_value(fields: &mut UserFields, value: Option<&Value>) -> ScimResul
     }
 }
 
-fn apply_user_object(fields: &mut UserFields, value: Option<&Value>) -> ScimResult<()> {
+fn apply_user_object(
+    fields: &mut UserFields,
+    value: Option<&Value>,
+    config: &ScimRuntimeConfig,
+) -> ScimResult<()> {
     let Some(Value::Object(map)) = value else {
         return Err(ScimError::invalid_value(
             "PATCH root value must be an object.",
@@ -295,6 +299,11 @@ fn apply_user_object(fields: &mut UserFields, value: Option<&Value>) -> ScimResu
             "userName" => {
                 let user_name = match value {
                     Value::String(value) if !value.is_empty() => value.clone(),
+                    _ if matches!(config.subject_attribute, ScimSubjectAttribute::UserName) => {
+                        return Err(ScimError::mutability(
+                            "The configured subject attribute must not change for an existing user.",
+                        ));
+                    }
                     _ => {
                         return Err(ScimError::invalid_value(
                             "userName must be a non-empty string.",
@@ -358,6 +367,13 @@ fn apply_user_patch(
                 PatchPath::NameGivenName => fields.given_name = None,
                 PatchPath::NameFamilyName => fields.family_name = None,
                 PatchPath::Emails | PatchPath::EmailValue { .. } => fields.email = None,
+                PatchPath::UserName
+                    if matches!(config.subject_attribute, ScimSubjectAttribute::UserName) =>
+                {
+                    return Err(ScimError::mutability(
+                        "The configured subject attribute must not change for an existing user.",
+                    ));
+                }
                 PatchPath::Active | PatchPath::UserName | PatchPath::DisplayName => {
                     return Err(ScimError::invalid_value(
                         "Required user attributes cannot be removed.",
@@ -368,13 +384,20 @@ fn apply_user_patch(
                 }
             },
             PatchOpKind::Add | PatchOpKind::Replace => match &operation.path {
-                PatchPath::Root => apply_user_object(&mut fields, operation.value.as_ref())?,
+                PatchPath::Root => {
+                    apply_user_object(&mut fields, operation.value.as_ref(), config)?;
+                }
                 PatchPath::Active => {
                     fields.active = parse_bool_value(operation.value.as_ref())?;
                 }
                 PatchPath::UserName => {
                     let value = parse_string_value(operation.value.as_ref(), "userName")?;
                     if value.is_empty() {
+                        if matches!(config.subject_attribute, ScimSubjectAttribute::UserName) {
+                            return Err(ScimError::mutability(
+                                "The configured subject attribute must not change for an existing user.",
+                            ));
+                        }
                         return Err(ScimError::invalid_value("userName must not be empty."));
                     }
                     fields.user_name = value;
@@ -579,9 +602,13 @@ where
     S: SecretStore,
 {
     let existing = get_user::<C>(context.v1_state.catalog.clone(), scim_id).await?;
-    if matches!(config.subject_attribute, ScimSubjectAttribute::ExternalId)
-        && request.external_id.as_deref().is_none_or(str::is_empty)
-    {
+    let missing_subject = match config.subject_attribute {
+        ScimSubjectAttribute::ExternalId => {
+            request.external_id.as_deref().is_none_or(str::is_empty)
+        }
+        ScimSubjectAttribute::UserName => request.user_name.as_deref().is_none_or(str::is_empty),
+    };
+    if missing_subject {
         return Err(ScimError::mutability(
             "The configured subject attribute must not change for an existing user.",
         ));
