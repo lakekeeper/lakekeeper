@@ -227,4 +227,37 @@ async fn resource_types_and_schemas_lists_contain_user_and_group(pool: PgPool) {
             "urn:ietf:params:scim:schemas:core:2.0:Group",
         ]
     );
+    let user_attributes = body["Resources"][0]["attributes"].as_array().unwrap();
+    let user_names: Vec<&str> = user_attributes
+        .iter()
+        .map(|attribute| attribute["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        user_names,
+        vec![
+            "externalId",
+            "userName",
+            "name",
+            "displayName",
+            "emails",
+            "active"
+        ]
+    );
+    let user_name = &user_attributes[1];
+    assert_eq!(user_name["type"], "string");
+    assert_eq!(user_name["required"], true);
+    assert_eq!(user_name["mutability"], "readWrite");
+    assert_eq!(user_name["returned"], "default");
+    assert_eq!(user_name["uniqueness"], "server");
+
+    let group_attributes = body["Resources"][1]["attributes"].as_array().unwrap();
+    let group_names: Vec<&str> = group_attributes
+        .iter()
+        .map(|attribute| attribute["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(group_names, vec!["externalId", "displayName", "members"]);
+    assert_eq!(group_attributes[1]["required"], true);
+    assert_eq!(group_attributes[2]["type"], "complex");
+    assert_eq!(group_attributes[2]["multiValued"], true);
+    assert_eq!(group_attributes[2]["subAttributes"][0]["name"], "value");
 }

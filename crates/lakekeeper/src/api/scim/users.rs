@@ -23,6 +23,7 @@ use crate::{
             error::{ScimError, ScimResult},
             finish_scim_authorization,
             patch::{ScimPatchRequest, parse_patch_request},
+            record_late_scim_failure, start_scim_authorization,
             types::{ScimListQuery, ScimListResponse, ScimUserRequest, ScimUserResponse},
         },
     },
@@ -204,8 +205,10 @@ where
         Arc::new(user_id),
         ScimAction::CreateUser,
     );
-    let result = service::scim::create_user(&context, &config, Arc::new(metadata), request).await;
-    let (_ctx, user) = finish_scim_authorization(event_ctx, result)?;
+    let event_ctx = start_scim_authorization(event_ctx)?;
+    let user = service::scim::create_user(&context, &config, Arc::new(metadata), request)
+        .await
+        .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
     let location = user_location(&base, &user);
     let body = ScimUserResponse::from_user(&user, location.clone());
     let mut response = crate::api::scim::json_response(body);
@@ -254,15 +257,16 @@ where
         Arc::new(existing.user_id),
         ScimAction::UpdateUser,
     );
-    let result = service::scim::replace_user(
+    let event_ctx = start_scim_authorization(event_ctx)?;
+    let user = service::scim::replace_user(
         &context,
         &config,
         Arc::new(metadata.clone()),
         scim_id,
         request,
     )
-    .await;
-    let (_ctx, user) = finish_scim_authorization(event_ctx, result)?;
+    .await
+    .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
     let location = user_location(metadata.base_url(), &user);
     Ok(crate::api::scim::json_response(
         ScimUserResponse::from_user(&user, location),
@@ -295,7 +299,8 @@ where
         Arc::new(existing.user_id),
         ScimAction::UpdateUser,
     );
-    let result = async {
+    let event_ctx = start_scim_authorization(event_ctx)?;
+    let user = async {
         let operations = parse_patch_request(&request)?;
         service::scim::patch_user(
             &context,
@@ -306,8 +311,8 @@ where
         )
         .await
     }
-    .await;
-    let (_ctx, user) = finish_scim_authorization(event_ctx, result)?;
+    .await
+    .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
     let location = user_location(metadata.base_url(), &user);
     Ok(crate::api::scim::json_response(
         ScimUserResponse::from_user(&user, location),
@@ -336,7 +341,9 @@ where
         Arc::new(existing.user_id),
         ScimAction::DeleteUser,
     );
-    let result = service::scim::delete_user::<C, A, S>(&context, Arc::new(metadata), scim_id).await;
-    finish_scim_authorization(event_ctx, result)?;
+    let event_ctx = start_scim_authorization(event_ctx)?;
+    service::scim::delete_user::<C, A, S>(&context, Arc::new(metadata), scim_id)
+        .await
+        .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

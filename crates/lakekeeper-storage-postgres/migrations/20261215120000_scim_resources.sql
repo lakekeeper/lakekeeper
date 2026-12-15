@@ -1,8 +1,10 @@
 CREATE TABLE scim_user (
     id UUID PRIMARY KEY,
     user_id TEXT NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
-    user_name TEXT NOT NULL UNIQUE,
+    user_name TEXT NOT NULL,
+    user_name_key TEXT GENERATED ALWAYS AS (lower(user_name)) STORED,
     external_id TEXT UNIQUE,
+    CONSTRAINT scim_user_user_name_key UNIQUE (user_name_key),
     display_name TEXT NOT NULL,
     given_name TEXT,
     family_name TEXT,
@@ -25,6 +27,4 @@ CREATE TABLE scim_group (
     CONSTRAINT scim_group_project_fkey FOREIGN KEY (project_id) REFERENCES project (project_id) ON DELETE CASCADE
 );
 
-CREATE INDEX scim_user_user_name_idx ON scim_user (user_name);
-CREATE INDEX scim_user_external_id_idx ON scim_user (external_id);
 CREATE INDEX scim_group_project_provider_idx ON scim_group (project_id, provider_id);

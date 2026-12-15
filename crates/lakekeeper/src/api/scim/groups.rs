@@ -23,6 +23,7 @@ use crate::{
             error::{ScimError, ScimResult},
             finish_scim_authorization,
             patch::{ScimPatchRequest, parse_patch_request},
+            record_late_scim_failure, start_scim_authorization,
             types::{ScimGroupRequest, ScimGroupResponse, ScimListQuery, ScimListResponse},
         },
     },
@@ -46,6 +47,31 @@ fn parse_id(id: &str) -> ScimResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| ScimError::not_found(format!("Group `{id}` not found.")))
 }
 
+fn group_role_event_context<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: &RequestMetadata,
+    project_id: crate::service::ProjectId,
+    provider_id: &crate::service::RoleProviderId,
+    source_id: &crate::service::RoleSourceId,
+    action: ScimAction,
+) -> APIEventContext<UserProvidedRole, crate::service::events::context::Unresolved, ScimAction>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let ident = Arc::new(RoleIdent::new(
+        Arc::new(provider_id.clone()),
+        source_id.clone(),
+    ));
+    APIEventContext::new(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        UserProvidedRole::Ident { project_id, ident },
+        action,
+    )
+}
+
 fn group_event_context<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
     metadata: &RequestMetadata,
@@ -57,17 +83,12 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let ident = Arc::new(RoleIdent::new(
-        Arc::new(view.group.provider_id.clone()),
-        view.group.source_id.clone(),
-    ));
-    APIEventContext::new(
-        Arc::new(metadata.clone()),
-        context.v1_state.events.clone(),
-        UserProvidedRole::Ident {
-            project_id: (*view.group.project_id).clone(),
-            ident,
-        },
+    group_role_event_context::<C, A, S>(
+        context,
+        metadata,
+        (*view.group.project_id).clone(),
+        &view.group.provider_id,
+        &view.group.source_id,
         action,
     )
 }
@@ -232,28 +253,28 @@ where
     let request = parse_json(payload).map_err(|error| {
         audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::CreateGroup, error)
     })?;
+    let creation = service::scim::plan_group_creation(&request).map_err(|error| {
+        audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::CreateGroup, error)
+    })?;
     let base = metadata.base_url().to_string();
-    let result = {
-        let metadata = Arc::new(metadata.clone());
-        service::scim::create_group(&context, &config, Arc::clone(&metadata), request).await
-    };
-    let view = match result {
-        Ok(view) => {
-            let event_ctx =
-                group_event_context::<C, A, S>(&context, &metadata, &view, ScimAction::CreateGroup);
-            finish_scim_authorization(event_ctx, Ok(view))?.1
-        }
-        Err(error) => {
-            let event_ctx = project_event_context::<C, A, S>(
-                &context,
-                &metadata,
-                &config,
-                ScimAction::CreateGroup,
-            );
-            let _ = finish_scim_authorization(event_ctx, Err::<ScimGroupView, _>(error.clone()));
-            return Err(error);
-        }
-    };
+    let event_ctx = group_role_event_context::<C, A, S>(
+        &context,
+        &metadata,
+        (*config.project_id).clone(),
+        &config.provider_id,
+        &creation.source_id,
+        ScimAction::CreateGroup,
+    );
+    let event_ctx = start_scim_authorization(event_ctx)?;
+    let view = service::scim::create_group(
+        &context,
+        &config,
+        Arc::new(metadata.clone()),
+        request,
+        creation,
+    )
+    .await
+    .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
     let location = group_location(&base, &view);
     let mut response = crate::api::scim::json_response(group_response(&base, &view));
     *response.status_mut() = StatusCode::CREATED;
@@ -304,15 +325,16 @@ where
     .await?;
     let event_ctx =
         group_event_context::<C, A, S>(&context, &metadata, &existing, ScimAction::UpdateGroup);
-    let result = service::scim::replace_group(
+    let event_ctx = start_scim_authorization(event_ctx)?;
+    let view = service::scim::replace_group(
         &context,
         &config,
         Arc::new(metadata.clone()),
         scim_id,
         request,
     )
-    .await;
-    let (_ctx, view) = finish_scim_authorization(event_ctx, result)?;
+    .await
+    .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
     Ok(crate::api::scim::json_response(group_response(
         metadata.base_url(),
         &view,
@@ -347,7 +369,8 @@ where
     .await?;
     let event_ctx =
         group_event_context::<C, A, S>(&context, &metadata, &existing, ScimAction::UpdateGroup);
-    let result = async {
+    let event_ctx = start_scim_authorization(event_ctx)?;
+    let view = async {
         let operations = parse_patch_request(&request)?;
         service::scim::patch_group(
             &context,
@@ -358,8 +381,8 @@ where
         )
         .await
     }
-    .await;
-    let (_ctx, view) = finish_scim_authorization(event_ctx, result)?;
+    .await
+    .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
     Ok(crate::api::scim::json_response(group_response(
         metadata.base_url(),
         &view,
@@ -390,7 +413,9 @@ where
     .await?;
     let event_ctx =
         group_event_context::<C, A, S>(&context, &metadata, &existing, ScimAction::DeleteGroup);
-    let result = service::scim::delete_group(&context, &config, Arc::new(metadata), scim_id).await;
-    finish_scim_authorization(event_ctx, result)?;
+    let event_ctx = start_scim_authorization(event_ctx)?;
+    service::scim::delete_group(&context, &config, Arc::new(metadata), scim_id)
+        .await
+        .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

@@ -4703,6 +4703,10 @@ pub mod tests {
         /// The tag that denies every check on an object it reaches. See
         /// [`Self::deny_when_tag`].
         deny_when_tag: Arc<RwLock<Option<String>>>,
+        /// User ids passed to [`Authorizer::delete_user`].
+        deleted_users: Arc<std::sync::Mutex<Vec<UserId>>>,
+        /// Remaining [`Authorizer::delete_user`] calls that fail before recording.
+        delete_user_failures: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4822,6 +4826,8 @@ pub mod tests {
                 failing_tabular_subjects: Arc::default(),
                 failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
+                deleted_users: Arc::default(),
+                delete_user_failures: Arc::default(),
             }
         }
 
@@ -4830,6 +4836,22 @@ pub mod tests {
         pub fn fail_table_checks(&self) {
             self.failing_table_checks
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// User ids passed to [`Authorizer::delete_user`], in call order.
+        ///
+        /// # Panics
+        /// Panics if the internal `Mutex` is poisoned.
+        #[must_use]
+        pub fn deleted_users(&self) -> Vec<UserId> {
+            self.deleted_users.lock().unwrap().clone()
+        }
+
+        /// Fail the next `failures` calls to [`Authorizer::delete_user`] before recording.
+        #[must_use]
+        pub fn with_delete_user_failures(mut self, failures: usize) -> Self {
+            self.delete_user_failures = Arc::new(std::sync::atomic::AtomicUsize::new(failures));
+            self
         }
 
         /// One entry per table, view or generic-table batch, in call order.
@@ -5692,7 +5714,33 @@ pub mod tests {
             Ok(Self::unless_denied(results, denied))
         }
 
-        async fn delete_user(&self, _metadata: &RequestMetadata, _user_id: UserId) -> Result<()> {
+        async fn delete_user(&self, _metadata: &RequestMetadata, user_id: UserId) -> Result<()> {
+            loop {
+                let remaining = self
+                    .delete_user_failures
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if remaining == 0 {
+                    break;
+                }
+                if self
+                    .delete_user_failures
+                    .compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    return Err(iceberg_ext::catalog::rest::ErrorModel::internal(
+                        "Injected delete_user failure",
+                        "TestAuthorizer",
+                        None,
+                    )
+                    .into());
+                }
+            }
+            self.deleted_users.lock().unwrap().push(user_id);
             Ok(())
         }
 

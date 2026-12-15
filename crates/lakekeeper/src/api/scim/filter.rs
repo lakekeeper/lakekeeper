@@ -27,7 +27,7 @@ pub(crate) fn parse_filter(input: &str) -> ScimResult<ParsedFilter> {
         .find(char::is_whitespace)
         .ok_or_else(|| ScimError::invalid_filter("Filter must be `attribute eq \"value\"`."))?;
     let operator = &rest[..op_end];
-    if operator != "eq" {
+    if !operator.eq_ignore_ascii_case("eq") {
         return Err(ScimError::invalid_filter(
             "Only the `eq` filter operator is supported.",
         ));
@@ -43,29 +43,35 @@ pub(crate) fn parse_filter(input: &str) -> ScimResult<ParsedFilter> {
 
 pub(crate) fn parse_user_filter(input: &str) -> ScimResult<ScimUserFilter> {
     let ParsedFilter::Eq { attribute, value } = parse_filter(input)?;
-    match attribute.as_str() {
-        "userName" => Ok(ScimUserFilter::UserName(value)),
-        "externalId" => Ok(ScimUserFilter::ExternalId(value)),
-        "id" => Uuid::parse_str(&value)
+    if attribute.eq_ignore_ascii_case("userName") {
+        Ok(ScimUserFilter::UserName(value))
+    } else if attribute.eq_ignore_ascii_case("externalId") {
+        Ok(ScimUserFilter::ExternalId(value))
+    } else if attribute.eq_ignore_ascii_case("id") {
+        Uuid::parse_str(&value)
             .map(ScimUserFilter::Id)
-            .map_err(|_| ScimError::invalid_value("Filter `id` must be a UUID.")),
-        _ => Err(ScimError::invalid_filter(format!(
+            .map_err(|_| ScimError::invalid_value("Filter `id` must be a UUID."))
+    } else {
+        Err(ScimError::invalid_filter(format!(
             "Unsupported user filter attribute `{attribute}`."
-        ))),
+        )))
     }
 }
 
 pub(crate) fn parse_group_filter(input: &str) -> ScimResult<ScimGroupFilter> {
     let ParsedFilter::Eq { attribute, value } = parse_filter(input)?;
-    match attribute.as_str() {
-        "displayName" => Ok(ScimGroupFilter::DisplayName(value)),
-        "externalId" => Ok(ScimGroupFilter::ExternalId(value)),
-        "id" => Uuid::parse_str(&value)
+    if attribute.eq_ignore_ascii_case("displayName") {
+        Ok(ScimGroupFilter::DisplayName(value))
+    } else if attribute.eq_ignore_ascii_case("externalId") {
+        Ok(ScimGroupFilter::ExternalId(value))
+    } else if attribute.eq_ignore_ascii_case("id") {
+        Uuid::parse_str(&value)
             .map(ScimGroupFilter::Id)
-            .map_err(|_| ScimError::invalid_value("Filter `id` must be a UUID.")),
-        _ => Err(ScimError::invalid_filter(format!(
+            .map_err(|_| ScimError::invalid_value("Filter `id` must be a UUID."))
+    } else {
+        Err(ScimError::invalid_filter(format!(
             "Unsupported group filter attribute `{attribute}`."
-        ))),
+        )))
     }
 }
 
@@ -85,6 +91,18 @@ mod tests {
                 attribute: "userName".to_string(),
                 value: "alice\"b".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn filter_attributes_and_operator_are_case_insensitive() {
+        assert_eq!(
+            parse_user_filter(r#"USERNAME EQ "Alice@Example.CoM""#).unwrap(),
+            ScimUserFilter::UserName("Alice@Example.CoM".to_string())
+        );
+        assert_eq!(
+            parse_group_filter(r#"DisplayName eQ "Data Eng""#).unwrap(),
+            ScimGroupFilter::DisplayName("Data Eng".to_string())
         );
     }
 

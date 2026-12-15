@@ -1,28 +1,69 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use super::{
     error::{ScimError, ScimResult},
     filter::{ParsedFilter, parse_filter},
+    types::{deserialize_normalized, normalize_object_keys, normalize_scim_object_value},
 };
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub(crate) struct ScimPatchRequest {
-    #[serde(default)]
     pub(crate) schemas: Vec<String>,
-    #[serde(rename = "Operations", alias = "operations")]
     pub(crate) operations: Vec<ScimPatchOperation>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize)]
+struct ScimPatchRequestWire {
+    #[serde(default, rename = "schemas")]
+    schemas: Vec<String>,
+    #[serde(rename = "Operations")]
+    operations: Vec<ScimPatchOperation>,
+}
+
+impl<'de> Deserialize<'de> for ScimPatchRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = deserialize_normalized::<_, ScimPatchRequestWire, _>(deserializer, |value| {
+            normalize_object_keys(value, &["schemas", "Operations"], |_, _| {});
+        })?;
+        Ok(Self {
+            schemas: wire.schemas,
+            operations: wire.operations,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ScimPatchOperation {
-    #[serde(rename = "op")]
     pub(crate) op: String,
-    #[serde(default)]
     pub(crate) path: Option<String>,
-    #[serde(default)]
     pub(crate) value: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ScimPatchOperationWire {
+    #[serde(rename = "op")]
+    op: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    value: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for ScimPatchOperation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = deserialize_normalized::<_, ScimPatchOperationWire, _>(deserializer, |value| {
+            normalize_object_keys(value, &["op", "path", "value"], |key, child| {
+                if key == "value" {
+                    normalize_scim_object_value(child);
+                }
+            });
+        })?;
+        Ok(Self {
+            op: wire.op,
+            path: wire.path,
+            value: wire.value,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,42 +154,56 @@ fn parse_patch_path(path: &str) -> ScimResult<PatchPath> {
     if path.is_empty() {
         return Ok(PatchPath::Root);
     }
-    match path {
+    match path.to_ascii_lowercase().as_str() {
         "active" => Ok(PatchPath::Active),
-        "userName" => Ok(PatchPath::UserName),
-        "externalId" => Ok(PatchPath::ExternalId),
-        "displayName" => Ok(PatchPath::DisplayName),
+        "username" => Ok(PatchPath::UserName),
+        "externalid" => Ok(PatchPath::ExternalId),
+        "displayname" => Ok(PatchPath::DisplayName),
         "name" => Ok(PatchPath::Name),
         "name.formatted" => Ok(PatchPath::NameFormatted),
-        "name.givenName" => Ok(PatchPath::NameGivenName),
-        "name.familyName" => Ok(PatchPath::NameFamilyName),
+        "name.givenname" => Ok(PatchPath::NameGivenName),
+        "name.familyname" => Ok(PatchPath::NameFamilyName),
         "emails" => Ok(PatchPath::Emails),
+        "emails.value" => Ok(PatchPath::EmailValue { r#type: None }),
         "members" => Ok(PatchPath::Members),
         _ => parse_filtered_path(path),
     }
 }
 
+fn strip_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
+}
+
+fn strip_suffix_ascii_ci<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = value.len().checked_sub(suffix.len())?;
+    value
+        .get(split..)
+        .filter(|tail| tail.eq_ignore_ascii_case(suffix))
+        .map(|_| &value[..split])
+}
+
 fn parse_filtered_path(path: &str) -> ScimResult<PatchPath> {
-    if let Some(inner) = path
-        .strip_prefix("members[")
-        .and_then(|rest| rest.strip_suffix(']'))
+    if let Some(inner) =
+        strip_prefix_ascii_ci(path, "members[").and_then(|rest| strip_suffix_ascii_ci(rest, "]"))
     {
         let ParsedFilter::Eq { attribute, value } = parse_filter(inner)
             .map_err(|_| ScimError::invalid_path(format!("Unsupported PATCH path `{path}`.")))?;
-        if attribute == "value" {
+        if attribute.eq_ignore_ascii_case("value") {
             return Ok(PatchPath::MembersByValue(value));
         }
         return Err(ScimError::invalid_path(format!(
             "Unsupported PATCH path `{path}`."
         )));
     }
-    if let Some(inner) = path
-        .strip_prefix("emails[")
-        .and_then(|rest| rest.strip_suffix("].value"))
+    if let Some(inner) = strip_prefix_ascii_ci(path, "emails[")
+        .and_then(|rest| strip_suffix_ascii_ci(rest, "].value"))
     {
         let ParsedFilter::Eq { attribute, value } = parse_filter(inner)
             .map_err(|_| ScimError::invalid_path(format!("Unsupported PATCH path `{path}`.")))?;
-        if attribute == "type" {
+        if attribute.eq_ignore_ascii_case("type") {
             return Ok(PatchPath::EmailValue {
                 r#type: Some(value),
             });
@@ -207,6 +262,30 @@ mod tests {
     }
 
     #[test]
+    fn patch_paths_are_case_insensitive_and_accept_emails_value() {
+        let request: ScimPatchRequest = serde_json::from_value(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [
+                {"op": "replace", "path": "ACTIVE", "value": true},
+                {"op": "replace", "path": "Emails.Value", "value": "a@b.c"},
+                {"op": "replace", "path": r#"EMAILS[TYPE EQ "Work"].VALUE"#, "value": "w@b.c"},
+                {"op": "remove", "path": r#"MEMBERS[VALUE eq "AB"]"#}
+            ]
+        }))
+        .unwrap();
+        let ops = parse_patch_request(&request).unwrap();
+        assert_eq!(ops[0].path, PatchPath::Active);
+        assert_eq!(ops[1].path, PatchPath::EmailValue { r#type: None });
+        assert_eq!(
+            ops[2].path,
+            PatchPath::EmailValue {
+                r#type: Some("Work".to_string())
+            }
+        );
+        assert_eq!(ops[3].path, PatchPath::MembersByValue("AB".to_string()));
+    }
+
+    #[test]
     fn patch_parses_root_replace_and_email_path() {
         let request: ScimPatchRequest = serde_json::from_value(json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
@@ -225,5 +304,38 @@ mod tests {
                 r#type: Some("work".to_string())
             }
         );
+    }
+
+    #[test]
+    fn patch_envelope_operations_and_root_values_are_case_insensitive() {
+        let request: ScimPatchRequest = serde_json::from_value(json!({
+            "SCHEMAS": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "OPERATIONS": [
+                {"OP": "Replace", "PATH": "DisplayName", "VALUE": "Thing"},
+                {
+                    "op": "replace",
+                    "value": {
+                        "USERNAME": "Alice@Example.COM",
+                        "NAME": {"GIVENNAME": "Alice", "FAMILYNAME": "Example", "FORMATTED": "Alice Example"},
+                        "EMAILS": [{"VALUE": "alice@example.com", "TYPE": "work", "PRIMARY": true}],
+                        "ACTIVE": false
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let ops = parse_patch_request(&request).unwrap();
+        assert_eq!(ops[0].op, PatchOpKind::Replace);
+        assert_eq!(ops[0].path, PatchPath::DisplayName);
+        assert_eq!(ops[1].path, PatchPath::Root);
+        let value = ops[1].value.as_ref().unwrap();
+        assert_eq!(value["userName"], "Alice@Example.COM");
+        assert_eq!(value["name"]["givenName"], "Alice");
+        assert_eq!(value["name"]["familyName"], "Example");
+        assert_eq!(value["name"]["formatted"], "Alice Example");
+        assert_eq!(value["emails"][0]["value"], "alice@example.com");
+        assert_eq!(value["emails"][0]["type"], "work");
+        assert_eq!(value["emails"][0]["primary"], true);
+        assert_eq!(value["active"], false);
     }
 }

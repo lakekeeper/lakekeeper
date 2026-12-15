@@ -1100,7 +1100,7 @@ impl CapturedAuditSink {
 /// produce denied records through the same handler path.
 #[lakekeeper_storage_postgres::db_test]
 async fn scim_authorization_records_satisfy_the_contract(pool: PgPool) {
-    const EXPECTED_SCIM_RECORDS: usize = 6;
+    const EXPECTED_SCIM_RECORDS: usize = 8;
 
     let sink = CapturedAuditSink::default();
     let harness = setup_scim_harness(pool, lakekeeper::ScimSubjectAttribute::ExternalId).await;
@@ -1294,11 +1294,14 @@ async fn scim_authorization_records_satisfy_the_contract(pool: PgPool) {
             record["decision"] == "denied" && record["actions"][0]["action_name"] == "create_group"
         })
         .expect("denied SCIM create_group record");
+    assert_eq!(denied_group["entities"][0]["entity_type"], "role");
     assert_eq!(
-        denied_group["entities"][0],
-        serde_json::json!({
-            "entity_type": "project",
-            "project_id": harness.project_id.as_str()
-        })
+        denied_group["entities"][0]["project_id"],
+        harness.project_id.as_str()
     );
+    assert_eq!(denied_group["entities"][0]["role_provider_id"], "scim");
+    let denied_source = denied_group["entities"][0]["role_source_id"]
+        .as_str()
+        .expect("role source id");
+    uuid::Uuid::parse_str(denied_source).expect("generated group id is a UUID source id");
 }

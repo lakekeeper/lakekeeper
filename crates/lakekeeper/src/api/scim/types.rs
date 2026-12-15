@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use lakekeeper::service::{ScimGroup, ScimUser};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use super::error::{ScimError, ScimResult};
 
@@ -12,6 +13,122 @@ pub(crate) const URN_SCIM_PATCH_OP: &str = "urn:ietf:params:scim:api:messages:2.
 pub(crate) const URN_SCIM_ERROR: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
 pub(crate) const URN_SCIM_SERVICE_PROVIDER_CONFIG: &str =
     "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig";
+
+pub(crate) fn normalize_object_keys(
+    value: &mut Value,
+    known: &[&'static str],
+    mut recurse: impl FnMut(&str, &mut Value),
+) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    let original = std::mem::take(map);
+    for (key, mut child) in original {
+        let canonical = known
+            .iter()
+            .find(|candidate| candidate.eq_ignore_ascii_case(&key))
+            .map_or(key.clone(), |candidate| (*candidate).to_string());
+        recurse(&canonical, &mut child);
+        map.insert(canonical, child);
+    }
+}
+
+pub(crate) fn normalize_array_items(value: &mut Value, mut normalize: impl FnMut(&mut Value)) {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            normalize(item);
+        }
+    }
+}
+
+pub(crate) fn deserialize_normalized<'de, D, T, F>(
+    deserializer: D,
+    normalize: F,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+    F: FnOnce(&mut Value),
+{
+    let mut value = Value::deserialize(deserializer)?;
+    normalize(&mut value);
+    T::deserialize(value).map_err(serde::de::Error::custom)
+}
+
+fn normalize_name_value(value: &mut Value) {
+    normalize_object_keys(value, &["formatted", "givenName", "familyName"], |_, _| {});
+}
+
+fn normalize_email_value(value: &mut Value) {
+    normalize_object_keys(value, &["value", "type", "primary"], |_, _| {});
+}
+
+fn normalize_member_value(value: &mut Value) {
+    normalize_object_keys(value, &["value", "display", "$ref"], |_, _| {});
+}
+
+fn normalize_user_request_value(value: &mut Value) {
+    normalize_object_keys(
+        value,
+        &[
+            "schemas",
+            "id",
+            "externalId",
+            "userName",
+            "name",
+            "displayName",
+            "emails",
+            "active",
+        ],
+        |key, child| match key {
+            "name" => normalize_name_value(child),
+            "emails" => normalize_array_items(child, normalize_email_value),
+            _ => {}
+        },
+    );
+}
+
+fn normalize_group_request_value(value: &mut Value) {
+    normalize_object_keys(
+        value,
+        &["schemas", "id", "externalId", "displayName", "members"],
+        |key, child| {
+            if key == "members" {
+                normalize_array_items(child, normalize_member_value);
+            }
+        },
+    );
+}
+
+pub(crate) fn normalize_scim_object_value(value: &mut Value) {
+    normalize_object_keys(
+        value,
+        &[
+            "schemas",
+            "id",
+            "externalId",
+            "userName",
+            "name",
+            "displayName",
+            "emails",
+            "active",
+            "members",
+            "Operations",
+            "op",
+            "path",
+            "value",
+            "formatted",
+            "givenName",
+            "familyName",
+            "type",
+            "primary",
+            "display",
+            "$ref",
+        ],
+        |_, child| normalize_scim_object_value(child),
+    );
+    normalize_array_items(value, normalize_scim_object_value);
+}
 
 /// SCIM pagination parameters (`startIndex` is 1-based).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,26 +154,22 @@ impl ScimPagination {
         let start_index = match start_index {
             Some(value) => value
                 .trim()
-                .parse::<usize>()
-                .map_err(|_| ScimError::invalid_value("startIndex must be a positive integer."))?,
+                .parse::<i64>()
+                .map_err(|_| ScimError::invalid_value("startIndex must be an integer."))?,
             None => 1,
         };
-        if start_index == 0 {
-            return Err(ScimError::invalid_value(
-                "startIndex must be greater than or equal to 1.",
-            ));
-        }
+        let start_index = usize::try_from(start_index.max(1)).unwrap_or(usize::MAX);
         let count = match count {
             Some(value) => value
                 .trim()
-                .parse::<usize>()
-                .map_err(|_| ScimError::invalid_value("count must be a non-negative integer."))?,
-            None => Self::default().count,
+                .parse::<i64>()
+                .map_err(|_| ScimError::invalid_value("count must be an integer."))?,
+            None => i64::try_from(Self::default().count).unwrap_or(i64::MAX),
         };
-        Ok(Self {
-            start_index,
-            count: count.min(Self::MAX_COUNT),
-        })
+        let count = usize::try_from(count.max(0))
+            .unwrap_or(usize::MAX)
+            .min(Self::MAX_COUNT);
+        Ok(Self { start_index, count })
     }
 
     pub(crate) fn offset(&self) -> i64 {
@@ -86,7 +199,7 @@ impl ScimListQuery {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ScimName {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,7 +222,30 @@ impl ScimName {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScimNameWire {
+    #[serde(default)]
+    formatted: Option<String>,
+    #[serde(default)]
+    given_name: Option<String>,
+    #[serde(default)]
+    family_name: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ScimName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire =
+            deserialize_normalized::<_, ScimNameWire, _>(deserializer, normalize_name_value)?;
+        Ok(Self {
+            formatted: wire.formatted,
+            given_name: wire.given_name,
+            family_name: wire.family_name,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ScimEmail {
     pub(crate) value: String,
@@ -119,25 +255,91 @@ pub(crate) struct ScimEmail {
     pub(crate) primary: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ScimEmailWire {
+    value: String,
+    #[serde(default, rename = "type")]
+    r#type: Option<String>,
+    #[serde(default)]
+    primary: bool,
+}
+
+impl<'de> Deserialize<'de> for ScimEmail {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire =
+            deserialize_normalized::<_, ScimEmailWire, _>(deserializer, normalize_email_value)?;
+        Ok(Self {
+            value: wire.value,
+            r#type: wire.r#type,
+            primary: wire.primary,
+        })
+    }
+}
+
+/// SCIM User request body.
+#[derive(Debug, Clone)]
 pub(crate) struct ScimUserRequest {
-    #[serde(default, rename = "schemas")]
     pub(crate) _schemas: Vec<String>,
-    #[serde(default)]
     pub(crate) id: Option<String>,
-    #[serde(default)]
     pub(crate) external_id: Option<String>,
-    #[serde(default)]
     pub(crate) user_name: Option<String>,
-    #[serde(default)]
     pub(crate) name: Option<ScimName>,
-    #[serde(default)]
     pub(crate) display_name: Option<String>,
-    #[serde(default)]
     pub(crate) emails: Vec<ScimEmail>,
-    #[serde(default)]
     pub(crate) active: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScimUserRequestWire {
+    #[serde(default, rename = "schemas")]
+    schemas: Vec<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    external_id: Option<String>,
+    #[serde(default)]
+    user_name: Option<String>,
+    #[serde(default)]
+    name: Option<ScimNameWire>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    emails: Vec<ScimEmailWire>,
+    #[serde(default)]
+    active: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for ScimUserRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = deserialize_normalized::<_, ScimUserRequestWire, _>(
+            deserializer,
+            normalize_user_request_value,
+        )?;
+        Ok(Self {
+            _schemas: wire.schemas,
+            id: wire.id,
+            external_id: wire.external_id,
+            user_name: wire.user_name,
+            name: wire.name.map(|name| ScimName {
+                formatted: name.formatted,
+                given_name: name.given_name,
+                family_name: name.family_name,
+            }),
+            display_name: wire.display_name,
+            emails: wire
+                .emails
+                .into_iter()
+                .map(|email| ScimEmail {
+                    value: email.value,
+                    r#type: email.r#type,
+                    primary: email.primary,
+                })
+                .collect(),
+            active: wire.active,
+        })
+    }
 }
 
 impl ScimUserRequest {
@@ -159,29 +361,83 @@ impl ScimUserRequest {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub(crate) struct ScimGroupRequest {
-    #[serde(default, rename = "schemas")]
     pub(crate) _schemas: Vec<String>,
-    #[serde(default)]
     pub(crate) id: Option<String>,
-    #[serde(default)]
     pub(crate) external_id: Option<String>,
-    #[serde(default)]
     pub(crate) display_name: Option<String>,
-    #[serde(default)]
     pub(crate) members: Vec<ScimGroupMemberRequest>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ScimGroupRequestWire {
+    #[serde(default, rename = "schemas")]
+    schemas: Vec<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    external_id: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    members: Vec<ScimGroupMemberRequestWire>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ScimGroupMemberRequest {
     pub(crate) value: String,
-    #[serde(default, rename = "display")]
     pub(crate) _display: Option<String>,
-    #[serde(default, rename = "$ref")]
     pub(crate) _reference: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScimGroupMemberRequestWire {
+    value: String,
+    #[serde(default, rename = "display")]
+    display: Option<String>,
+    #[serde(default, rename = "$ref")]
+    reference: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ScimGroupRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = deserialize_normalized::<_, ScimGroupRequestWire, _>(
+            deserializer,
+            normalize_group_request_value,
+        )?;
+        Ok(Self {
+            _schemas: wire.schemas,
+            id: wire.id,
+            external_id: wire.external_id,
+            display_name: wire.display_name,
+            members: wire
+                .members
+                .into_iter()
+                .map(|member| ScimGroupMemberRequest {
+                    value: member.value,
+                    _display: member.display,
+                    _reference: member.reference,
+                })
+                .collect(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ScimGroupMemberRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = deserialize_normalized::<_, ScimGroupMemberRequestWire, _>(
+            deserializer,
+            normalize_member_value,
+        )?;
+        Ok(Self {
+            value: wire.value,
+            _display: wire.display,
+            _reference: wire.reference,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -347,10 +603,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pagination_rejects_zero_start_index() {
-        let err = ScimPagination::parse(Some("0"), None).unwrap_err();
-        assert_eq!(err.status.as_u16(), 400);
-        assert_eq!(err.scim_type, Some("invalidValue"));
+    fn pagination_normalizes_signed_values_and_rejects_malformed_numbers() {
+        assert_eq!(
+            ScimPagination::parse(Some("0"), None).unwrap(),
+            ScimPagination {
+                start_index: 1,
+                count: 100
+            }
+        );
+        assert_eq!(
+            ScimPagination::parse(Some("-5"), Some("-1")).unwrap(),
+            ScimPagination {
+                start_index: 1,
+                count: 0
+            }
+        );
         assert_eq!(
             ScimPagination::parse(None, None).unwrap(),
             ScimPagination {
@@ -380,6 +647,38 @@ mod tests {
                 .as_u16(),
             400
         );
+    }
+
+    #[test]
+    fn request_deserialization_accepts_case_insensitive_attribute_names() {
+        let request: ScimUserRequest = serde_json::from_value(serde_json::json!({
+            "USERNAME": "Alice@Example.COM",
+            "EXTERNALID": "sub-1",
+            "NAME": {"GIVENNAME": "Alice", "FAMILYNAME": "Example"},
+            "EMAILS": [{"VALUE": "alice@example.com", "TYPE": "work", "PRIMARY": true}],
+            "ACTIVE": true
+        }))
+        .unwrap();
+        assert_eq!(request.user_name.as_deref(), Some("Alice@Example.COM"));
+        assert_eq!(request.external_id.as_deref(), Some("sub-1"));
+        assert_eq!(
+            request
+                .name
+                .as_ref()
+                .and_then(|name| name.given_name.as_deref()),
+            Some("Alice")
+        );
+        assert_eq!(request.emails[0].value, "alice@example.com");
+        assert_eq!(request.emails[0].r#type.as_deref(), Some("work"));
+
+        let group: ScimGroupRequest = serde_json::from_value(serde_json::json!({
+            "DISPLAYNAME": "Data Eng",
+            "EXTERNALID": "group-1",
+            "MEMBERS": [{"VALUE": "member-1", "DISPLAY": "Alice"}]
+        }))
+        .unwrap();
+        assert_eq!(group.display_name.as_deref(), Some("Data Eng"));
+        assert_eq!(group.members[0].value, "member-1");
     }
 
     #[test]

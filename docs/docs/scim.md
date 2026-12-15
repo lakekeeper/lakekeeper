@@ -12,7 +12,7 @@ Configure SCIM with `LAKEKEEPER__SCIM__*` environment variables or the matching 
 |---|---|---|
 | `LAKEKEEPER__SCIM__ENABLED` | `false` | Serve the SCIM API. |
 | `LAKEKEEPER__SCIM__TOKEN` | — | Static bearer token that authenticates SCIM requests. Set either this or `TOKEN_FILE` when SCIM is enabled. |
-| `LAKEKEEPER__SCIM__TOKEN_FILE` | — | File containing the static bearer token. The file is read at startup; the token is trimmed. |
+| `LAKEKEEPER__SCIM__TOKEN_FILE` | — | Regular file containing the static bearer token, at most 16 KiB. The file is read at startup; the token is trimmed. |
 | `LAKEKEEPER__SCIM__IDP_ID` | `oidc` | Identity provider prefix for user IDs created by SCIM. When authentication is enabled, this must name a configured identity provider. |
 | `LAKEKEEPER__SCIM__PROJECT_ID` | default project | Project that receives roles created from SCIM groups. If no default project is configured, set this explicitly. |
 | `LAKEKEEPER__SCIM__PROVIDER_ID` | `scim` | Role provider namespace for SCIM-managed roles. Startup refuses `lakekeeper`, `system`, and a namespace already managed by another role provider. |
@@ -30,7 +30,7 @@ Setting `active` to `false` or deleting the user soft-deletes the Lakekeeper use
 
 ## Groups
 
-A SCIM group is a role in the configured project and role provider namespace. `displayName` is required and becomes the role name. The role's source ID is the group's `externalId` when present and otherwise the generated SCIM group ID. Creating a group adopts an existing role with the same project, provider, and source ID, keeping its grants.
+A SCIM group is a role in the configured project and role provider namespace. `displayName` is required and becomes the role name. The role's source ID is the group's `externalId` when present and otherwise the generated SCIM group ID. Creating a group adopts an existing role with the same project, provider, and source ID, keeping its grants. The `externalId` of an existing group cannot change.
 
 Group `members` must reference SCIM user IDs that already exist. The member list is authoritative: creating or replacing a group converges the role's assignments to the listed members, removing users that were dropped. A request with an unknown member fails without changing the role or its members.
 

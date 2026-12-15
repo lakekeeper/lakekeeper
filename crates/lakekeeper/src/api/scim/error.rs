@@ -66,6 +66,10 @@ impl ScimError {
         Self::new(StatusCode::BAD_REQUEST, Some("mutability"), detail)
     }
 
+    pub(crate) fn no_target(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, Some("noTarget"), detail)
+    }
+
     pub(crate) fn unsupported(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_IMPLEMENTED, Some("unsupported"), detail)
     }
@@ -149,5 +153,12 @@ mod tests {
         let err = ScimError::conflict_unique("duplicate");
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert_eq!(err.scim_type, Some("uniqueness"));
+    }
+
+    #[test]
+    fn no_target_is_400() {
+        let err = ScimError::no_target("missing");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.scim_type, Some("noTarget"));
     }
 }

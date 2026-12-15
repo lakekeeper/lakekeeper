@@ -18,7 +18,7 @@ use crate::{
     },
     service::events::{
         APIEventContext,
-        context::{APIEventActions, ResolutionState, UserProvidedEntity},
+        context::{APIEventActions, AuthzChecked, ResolutionState, UserProvidedEntity},
     },
 };
 
@@ -30,6 +30,38 @@ pub(crate) mod groups;
 pub(crate) mod patch;
 pub(crate) mod types;
 pub(crate) mod users;
+
+/// Record the bearer-token authorization decision before a mutation runs.
+pub(crate) fn start_scim_authorization<P, R, A>(
+    event_ctx: APIEventContext<P, R, A, crate::service::events::context::AuthzUnchecked>,
+) -> ScimResult<APIEventContext<P, R, A, AuthzChecked>>
+where
+    P: UserProvidedEntity,
+    R: ResolutionState,
+    A: APIEventActions,
+{
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result::<(), ScimError>(Ok(()))
+        .map_err(|error| {
+            tracing::error!(error = %error, "SCIM authorization record failed");
+            ScimError::internal("The provisioning operation failed.")
+        })?;
+    Ok(event_ctx)
+}
+
+/// Record a failure after the authorization decision and preserve the SCIM error.
+pub(crate) fn record_late_scim_failure<P, R, A>(
+    event_ctx: &APIEventContext<P, R, A, AuthzChecked>,
+    error: ScimError,
+) -> ScimError
+where
+    P: UserProvidedEntity,
+    R: ResolutionState,
+    A: APIEventActions,
+{
+    let _ = event_ctx.record_late_authorization_failure(error.clone());
+    error
+}
 
 pub(crate) fn finish_scim_authorization<P, R, A, T>(
     event_ctx: APIEventContext<P, R, A, crate::service::events::context::AuthzUnchecked>,

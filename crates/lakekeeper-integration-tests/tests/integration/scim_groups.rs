@@ -559,3 +559,207 @@ async fn group_endpoints_reject_authorizer_managed_assignments(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["totalResults"], 0);
 }
+
+#[lakekeeper_storage_postgres::db_test]
+async fn group_patch_root_add_preserves_existing_members(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let alice = create_user(&h, "alice@example.com", "subject-1").await;
+    let bob = create_user(&h, "bob@example.com", "subject-2").await;
+    let carol = create_user(&h, "carol@example.com", "subject-3").await;
+    let (status, _, group) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(SCIM_TOKEN),
+        Some(group_body("Data Eng", Some("group-1"), &[&alice, &bob])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let id = group["id"].as_str().unwrap().to_string();
+
+    let patch = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{
+            "op": "add",
+            "value": {"members": [{"value": carol}]}
+        }]
+    });
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Groups/{id}"),
+        Some(SCIM_TOKEN),
+        Some(patch),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let members: Vec<&str> = body["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, vec![alice.as_str(), bob.as_str(), carol.as_str()]);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn concurrent_group_member_additions_are_preserved(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let alice = create_user(&h, "alice@example.com", "subject-1").await;
+    let bob = create_user(&h, "bob@example.com", "subject-2").await;
+    let carol = create_user(&h, "carol@example.com", "subject-3").await;
+    let (status, _, group) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(SCIM_TOKEN),
+        Some(group_body("Data Eng", Some("group-1"), &[&alice])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let id = group["id"].as_str().unwrap().to_string();
+
+    let add_member = |member: &str| {
+        json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "path": "members",
+                "value": [{"value": member}]
+            }]
+        })
+    };
+    let uri = format!("/scim/v2/Groups/{id}");
+    let (first, second) = tokio::join!(
+        scim_request(
+            &h.router,
+            Method::PATCH,
+            &uri,
+            Some(SCIM_TOKEN),
+            Some(add_member(&bob)),
+        ),
+        scim_request(
+            &h.router,
+            Method::PATCH,
+            &uri,
+            Some(SCIM_TOKEN),
+            Some(add_member(&carol)),
+        ),
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", first.2);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.2);
+
+    let (status, _, final_group) =
+        scim_request(&h.router, Method::GET, &uri, Some(SCIM_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{final_group}");
+    let members: Vec<&str> = final_group["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, vec![alice.as_str(), bob.as_str(), carol.as_str()]);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn group_external_id_is_immutable(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let (status, _, group) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(SCIM_TOKEN),
+        Some(group_body("Data Eng", Some("group-1"), &[])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    let id = group["id"].as_str().unwrap().to_string();
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PUT,
+        &format!("/scim/v2/Groups/{id}"),
+        Some(SCIM_TOKEN),
+        Some(group_body("Data Eng", Some("group-2"), &[])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "mutability");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Groups/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "externalId", "value": "group-2"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "mutability");
+    let (mapping_external, role_source): (Option<String>, String) = sqlx::query_as(
+        "SELECT g.external_id, r.source_id FROM scim_group g \
+         JOIN \"role\" r ON r.project_id = g.project_id AND r.provider_id = g.provider_id \
+             AND r.source_id = g.source_id WHERE g.id = $1",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(mapping_external.as_deref(), Some("group-1"));
+    assert_eq!(role_source, "group-1");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn group_requests_and_patch_match_case_insensitive_attributes(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let alice = create_user(&h, "alice@example.com", "subject-1").await;
+    let bob = create_user(&h, "bob@example.com", "subject-2").await;
+    let (status, _, group) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "SCHEMAS": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+            "DISPLAYNAME": "Data Eng",
+            "EXTERNALID": "group-1",
+            "MEMBERS": [{"VALUE": alice}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    assert_eq!(group["displayName"], "Data Eng");
+    assert_eq!(group["externalId"], "group-1");
+    assert_eq!(group["members"][0]["value"], alice);
+    let id = group["id"].as_str().unwrap().to_string();
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Groups/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "SCHEMAS": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "OPERATIONS": [{
+                "OP": "add",
+                "VALUE": {
+                    "DISPLAYNAME": "Data Engineering",
+                    "MEMBERS": [{"VALUE": bob}]
+                }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["displayName"], "Data Engineering");
+    let members: Vec<&str> = body["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, vec![alice.as_str(), bob.as_str()]);
+}

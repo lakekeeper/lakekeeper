@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{CatalogState, dbutils::DBErrorHandler};
 
-#[derive(sqlx::FromRow, Debug, PartialEq, Eq)]
+#[derive(sqlx::FromRow, serde::Deserialize, Debug, PartialEq, Eq)]
 struct ScimUserRow {
     id: Uuid,
     user_id: String,
@@ -50,7 +50,7 @@ impl ScimUserRow {
     }
 }
 
-#[derive(sqlx::FromRow, Debug, PartialEq, Eq)]
+#[derive(sqlx::FromRow, serde::Deserialize, Debug, PartialEq, Eq)]
 struct ScimGroupRow {
     id: Uuid,
     project_id: String,
@@ -230,6 +230,19 @@ pub(crate) async fn scim_get_user_in_transaction(
     row.map(ScimUserRow::try_into_scim).transpose()
 }
 
+pub(crate) async fn scim_lock_user(
+    id: Uuid,
+    transaction: &mut sqlx::Transaction<'static, Postgres>,
+) -> Result<Option<ScimUser>, CatalogBackendError> {
+    let sql = format!("SELECT {SCIM_USER_COLUMNS} FROM scim_user WHERE id = $1 FOR UPDATE");
+    let row = sqlx::query_as::<_, ScimUserRow>(AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(backend)?;
+    row.map(ScimUserRow::try_into_scim).transpose()
+}
+
 pub(crate) async fn scim_get_user_by_user_id(
     user_id: &UserId,
     state: CatalogState,
@@ -252,45 +265,40 @@ pub(crate) async fn scim_list_users(
     let (predicate, filter_value): (&str, Option<String>) = match filter {
         None => ("TRUE", None),
         Some(ScimUserFilter::Id(id)) => ("id::text = $1", Some(id.to_string())),
-        Some(ScimUserFilter::UserName(user_name)) => ("user_name = $1", Some(user_name)),
+        Some(ScimUserFilter::UserName(user_name)) => ("user_name_key = lower($1)", Some(user_name)),
         Some(ScimUserFilter::ExternalId(external_id)) => ("external_id = $1", Some(external_id)),
     };
-    let pool = state.read_pool();
-    let count_sql = format!("SELECT COUNT(*) FROM scim_user WHERE {predicate}");
-    let count_query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
-    let total = if let Some(value) = &filter_value {
-        count_query.bind(value).fetch_one(&pool).await
-    } else {
-        count_query.fetch_one(&pool).await
-    }
-    .map_err(backend)?;
-
     let (limit_index, offset_index) = if filter_value.is_some() {
         (2, 3)
     } else {
         (1, 2)
     };
-    let rows_sql = format!(
-        "SELECT {SCIM_USER_COLUMNS} FROM scim_user WHERE {predicate} \
-         ORDER BY created_at ASC, id ASC LIMIT ${limit_index} OFFSET ${offset_index}"
+    let sql = format!(
+        "WITH filtered AS (              SELECT {SCIM_USER_COLUMNS} FROM scim_user WHERE {predicate}          )          SELECT              (SELECT COUNT(*)::BIGINT FROM filtered) AS total,              COALESCE(                  (SELECT jsonb_agg(to_jsonb(page)) FROM (                      SELECT * FROM filtered ORDER BY created_at ASC, id ASC                      LIMIT ${limit_index} OFFSET ${offset_index}                  ) page),                  '[]'::jsonb              ) AS rows"
     );
-    let rows_query = sqlx::query_as::<_, ScimUserRow>(AssertSqlSafe(rows_sql));
-    let rows = if let Some(value) = filter_value {
-        rows_query
+    let query = sqlx::query_as::<_, (i64, sqlx::types::Json<Vec<ScimUserRow>>)>(AssertSqlSafe(sql));
+    let row = if let Some(value) = filter_value {
+        query
             .bind(value)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&pool)
+            .fetch_one(&state.read_pool())
             .await
     } else {
-        rows_query.bind(limit).bind(offset).fetch_all(&pool).await
+        query
+            .bind(limit)
+            .bind(offset)
+            .fetch_one(&state.read_pool())
+            .await
     }
     .map_err(backend)?;
-    let users = rows
+    let users = row
+        .1
+        .0
         .into_iter()
         .map(ScimUserRow::try_into_scim)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((users, total))
+    Ok((users, row.0))
 }
 
 pub(crate) async fn scim_create_group(
@@ -373,6 +381,19 @@ pub(crate) async fn scim_get_group(
     row.map(ScimGroupRow::try_into_scim).transpose()
 }
 
+pub(crate) async fn scim_lock_group(
+    id: Uuid,
+    transaction: &mut sqlx::Transaction<'static, Postgres>,
+) -> Result<Option<ScimGroup>, CatalogBackendError> {
+    let sql = format!("SELECT {SCIM_GROUP_COLUMNS} FROM scim_group WHERE id = $1 FOR UPDATE");
+    let row = sqlx::query_as::<_, ScimGroupRow>(AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(backend)?;
+    row.map(ScimGroupRow::try_into_scim).transpose()
+}
+
 pub(crate) async fn scim_get_group_by_ident(
     project_id: &ProjectId,
     provider_id: &RoleProviderId,
@@ -401,72 +422,49 @@ pub(crate) async fn scim_list_groups(
     limit: i64,
     state: CatalogState,
 ) -> Result<(Vec<ScimGroup>, i64), CatalogBackendError> {
-    let pool = state.read_pool();
     let (predicate, filter_value) = match filter {
-        None => ("".to_string(), None),
-        Some(ScimGroupFilter::Id(id)) => (" AND id::text = $3".to_string(), Some(id.to_string())),
+        None => ("", None),
+        Some(ScimGroupFilter::Id(id)) => (" AND id::text = $3", Some(id.to_string())),
         Some(ScimGroupFilter::DisplayName(name)) => {
-            (" AND display_name = $3".to_string(), Some(name))
+            (" AND lower(display_name) = lower($3)", Some(name))
         }
         Some(ScimGroupFilter::ExternalId(external_id)) => {
-            (" AND external_id = $3".to_string(), Some(external_id))
+            (" AND external_id = $3", Some(external_id))
         }
     };
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM scim_group WHERE project_id = $1 AND provider_id = $2{predicate}"
-    );
-    let count_query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
-    let total = if let Some(value) = &filter_value {
-        count_query
-            .bind(project_id.as_str())
-            .bind(provider_id.as_str())
-            .bind(value)
-            .fetch_one(&pool)
-            .await
-    } else {
-        count_query
-            .bind(project_id.as_str())
-            .bind(provider_id.as_str())
-            .fetch_one(&pool)
-            .await
-    }
-    .map_err(backend)?;
-
     let (limit_index, offset_index) = if filter_value.is_some() {
         (4, 5)
     } else {
         (3, 4)
     };
-    let rows_sql = format!(
-        "SELECT {SCIM_GROUP_COLUMNS} FROM scim_group \
-         WHERE project_id = $1 AND provider_id = $2{predicate} \
-         ORDER BY created_at ASC, id ASC LIMIT ${limit_index} OFFSET ${offset_index}"
+    let sql = format!(
+        "WITH filtered AS (              SELECT {SCIM_GROUP_COLUMNS} FROM scim_group              WHERE project_id = $1 AND provider_id = $2{predicate}          )          SELECT              (SELECT COUNT(*)::BIGINT FROM filtered) AS total,              COALESCE(                  (SELECT jsonb_agg(to_jsonb(page)) FROM (                      SELECT * FROM filtered ORDER BY created_at ASC, id ASC                      LIMIT ${limit_index} OFFSET ${offset_index}                  ) page),                  '[]'::jsonb              ) AS rows"
     );
-    let rows_query = sqlx::query_as::<_, ScimGroupRow>(AssertSqlSafe(rows_sql));
-    let rows = if let Some(value) = filter_value {
-        rows_query
-            .bind(project_id.as_str())
-            .bind(provider_id.as_str())
+    let query =
+        sqlx::query_as::<_, (i64, sqlx::types::Json<Vec<ScimGroupRow>>)>(AssertSqlSafe(sql));
+    let query = query.bind(project_id.as_str()).bind(provider_id.as_str());
+    let row = if let Some(value) = filter_value {
+        query
             .bind(value)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&pool)
+            .fetch_one(&state.read_pool())
             .await
     } else {
-        rows_query
-            .bind(project_id.as_str())
-            .bind(provider_id.as_str())
+        query
             .bind(limit)
             .bind(offset)
-            .fetch_all(&pool)
+            .fetch_one(&state.read_pool())
             .await
     }
     .map_err(backend)?;
-    let groups = rows
+    let groups = row
+        .1
+        .0
         .into_iter()
         .map(ScimGroupRow::try_into_scim)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((groups, total))
+    Ok((groups, row.0))
 }
 
 const SCIM_GROUP_MEMBERS_SQL: &str = "SELECT u.id, u.user_id, u.user_name, u.external_id, \
@@ -758,6 +756,173 @@ mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
+    async fn scim_user_case_insensitive_uniqueness_and_filters(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let alice_id = ServiceUserId::new_unchecked("oidc", "case-alice");
+        let bob_id = ServiceUserId::new_unchecked("oidc", "case-bob");
+        create_user(&state, &alice_id).await;
+        create_user(&state, &bob_id).await;
+
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let alice = PostgresBackend::scim_create_user(
+            &NewScimUser {
+                user_id: &alice_id,
+                user_name: "Alice@Example.COM",
+                external_id: Some("Ext-Alice"),
+                display_name: "Alice",
+                given_name: None,
+                family_name: None,
+                email: None,
+                active: true,
+            },
+            &mut t,
+        )
+        .await
+        .unwrap();
+        t.commit().await.unwrap();
+        // The submitted spelling is preserved.
+        assert_eq!(alice.user_name, "Alice@Example.COM");
+
+        // Duplicate user_name differing only in case conflicts on user_name.
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let err = PostgresBackend::scim_create_user(
+            &NewScimUser {
+                user_id: &bob_id,
+                user_name: "ALICE@EXAMPLE.COM",
+                external_id: Some("Ext-Bob"),
+                display_name: "Bob",
+                given_name: None,
+                family_name: None,
+                email: None,
+                active: true,
+            },
+            &mut t,
+        )
+        .await
+        .unwrap_err();
+        t.rollback().await.unwrap();
+        assert!(matches!(
+            err,
+            ScimStoreError::Conflict {
+                field: "user_name",
+                ref value
+            } if value == "ALICE@EXAMPLE.COM"
+        ));
+
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let bob = PostgresBackend::scim_create_user(
+            &NewScimUser {
+                user_id: &bob_id,
+                user_name: "bob@example.com",
+                external_id: Some("Ext-Bob"),
+                display_name: "Bob",
+                given_name: None,
+                family_name: None,
+                email: None,
+                active: true,
+            },
+            &mut t,
+        )
+        .await
+        .unwrap();
+        t.commit().await.unwrap();
+
+        // Updating user_name to a spelling that differs only in case conflicts on user_name.
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let err = PostgresBackend::scim_update_user(
+            bob.id,
+            &ScimUserUpdate {
+                user_name: Some("alice@example.com"),
+                external_id: None,
+                display_name: None,
+                given_name: None,
+                family_name: None,
+                email: None,
+                active: None,
+            },
+            &mut t,
+        )
+        .await
+        .unwrap_err();
+        t.rollback().await.unwrap();
+        assert!(matches!(
+            err,
+            ScimStoreError::Conflict {
+                field: "user_name",
+                ref value
+            } if value == "alice@example.com"
+        ));
+
+        // userName filter is case-insensitive and returns the stored spelling.
+        for filter_value in ["alice@example.com", "ALICE@EXAMPLE.COM"] {
+            let (users, total) = PostgresBackend::scim_list_users(
+                Some(ScimUserFilter::UserName(filter_value.to_string())),
+                0,
+                10,
+                state.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(users, vec![alice.clone()]);
+        }
+
+        // externalId filter stays case-sensitive.
+        let (users, total) = PostgresBackend::scim_list_users(
+            Some(ScimUserFilter::ExternalId("Ext-Alice".to_string())),
+            0,
+            10,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(users, vec![alice.clone()]);
+        for filter_value in ["ext-alice", "EXT-ALICE"] {
+            let (users, total) = PostgresBackend::scim_list_users(
+                Some(ScimUserFilter::ExternalId(filter_value.to_string())),
+                0,
+                10,
+                state.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(total, 0);
+            assert!(users.is_empty());
+        }
+
+        // Total count is preserved when no rows are returned.
+        let (users, total) = PostgresBackend::scim_list_users(None, 0, 0, state.clone())
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        assert!(users.is_empty());
+        let (users, total) = PostgresBackend::scim_list_users(
+            Some(ScimUserFilter::UserName("alice@example.com".to_string())),
+            0,
+            0,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 1);
+        assert!(users.is_empty());
+        let (users, total) = PostgresBackend::scim_list_users(None, 10, 10, state)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        assert!(users.is_empty());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
     async fn scim_group_crud_conflicts_and_listing(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let project_id = create_project(&state).await;
@@ -924,6 +1089,110 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn scim_group_case_insensitive_filters_and_totals(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let project_id = create_project(&state).await;
+        let project_arc = std::sync::Arc::new(project_id.clone());
+        let provider = RoleProviderId::new_unchecked("scim");
+
+        let mut created = Vec::new();
+        for (source, display_name, external_id) in [
+            ("group-1", "Data Eng", "Grp-1"),
+            ("group-2", "Other", "Grp-2"),
+        ] {
+            let source_id = RoleSourceId::try_new(source).unwrap();
+            let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+                .await
+                .unwrap();
+            let group = PostgresBackend::scim_create_group(
+                &NewScimGroup {
+                    id: Uuid::now_v7(),
+                    project_id: &project_arc,
+                    provider_id: &provider,
+                    source_id: &source_id,
+                    display_name,
+                    external_id: Some(external_id),
+                },
+                &mut t,
+            )
+            .await
+            .unwrap();
+            t.commit().await.unwrap();
+            created.push(group);
+        }
+
+        // displayName filter is case-insensitive and returns the stored spelling.
+        for filter_value in ["data eng", "DATA ENG", "Data Eng"] {
+            let (groups, total) = PostgresBackend::scim_list_groups(
+                &project_id,
+                &provider,
+                Some(ScimGroupFilter::DisplayName(filter_value.to_string())),
+                0,
+                10,
+                state.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(groups, vec![created[0].clone()]);
+        }
+
+        // externalId filter stays case-sensitive.
+        let (groups, total) = PostgresBackend::scim_list_groups(
+            &project_id,
+            &provider,
+            Some(ScimGroupFilter::ExternalId("Grp-1".to_string())),
+            0,
+            10,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(groups, vec![created[0].clone()]);
+        for filter_value in ["grp-1", "GRP-1"] {
+            let (groups, total) = PostgresBackend::scim_list_groups(
+                &project_id,
+                &provider,
+                Some(ScimGroupFilter::ExternalId(filter_value.to_string())),
+                0,
+                10,
+                state.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(total, 0);
+            assert!(groups.is_empty());
+        }
+
+        // Total count is preserved when no rows are returned.
+        let (groups, total) =
+            PostgresBackend::scim_list_groups(&project_id, &provider, None, 0, 0, state.clone())
+                .await
+                .unwrap();
+        assert_eq!(total, 2);
+        assert!(groups.is_empty());
+        let (groups, total) = PostgresBackend::scim_list_groups(
+            &project_id,
+            &provider,
+            Some(ScimGroupFilter::DisplayName("data eng".to_string())),
+            0,
+            0,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 1);
+        assert!(groups.is_empty());
+        let (groups, total) =
+            PostgresBackend::scim_list_groups(&project_id, &provider, None, 10, 10, state)
+                .await
+                .unwrap();
+        assert_eq!(total, 2);
+        assert!(groups.is_empty());
     }
 
     #[lakekeeper_storage_postgres::db_test]

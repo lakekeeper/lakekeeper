@@ -491,6 +491,19 @@ impl CatalogStore for super::PostgresBackend {
         list_roles_by_idents_in_projects(project_ids, idents, &catalog_state.read_pool()).await
     }
 
+    async fn get_role_by_ident_in_transaction_impl<'a>(
+        project_id: &ProjectId,
+        ident: &RoleIdent,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Option<Role>, CatalogBackendError> {
+        Ok(
+            list_roles_by_idents_in_projects(&[project_id], &[ident], &mut **transaction)
+                .await?
+                .into_iter()
+                .next(),
+        )
+    }
+
     // ---------------- Grants ----------------
     async fn apply_grants_impl<'a>(
         writes: &[GrantSpec],
@@ -1094,6 +1107,13 @@ impl CatalogStore for super::PostgresBackend {
         super::scim::scim_get_user_in_transaction(id, transaction).await
     }
 
+    async fn scim_lock_user_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError> {
+        super::scim::scim_lock_user(id, transaction).await
+    }
+
     async fn scim_get_user_by_user_id_impl(
         user_id: &UserId,
         state: Self::State,
@@ -1140,6 +1160,13 @@ impl CatalogStore for super::PostgresBackend {
         state: Self::State,
     ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError> {
         super::scim::scim_get_group(id, state).await
+    }
+
+    async fn scim_lock_group_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError> {
+        super::scim::scim_lock_group(id, transaction).await
     }
 
     async fn scim_get_group_by_ident_impl(

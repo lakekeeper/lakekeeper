@@ -1405,6 +1405,48 @@ impl fmt::Debug for ScimRuntimeConfig {
     }
 }
 
+/// Largest SCIM token file accepted at startup.
+const MAX_SCIM_TOKEN_FILE_BYTES: u64 = 16 * 1024;
+
+fn read_scim_token_file(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read as _;
+
+    let metadata = std::fs::metadata(path).with_context(|| {
+        format!(
+            "Failed to read LAKEKEEPER__SCIM__TOKEN_FILE `{}`",
+            path.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        anyhow::bail!(
+            "Invalid SCIM configuration: LAKEKEEPER__SCIM__TOKEN_FILE `{}` must be a regular file",
+            path.display()
+        );
+    }
+    let file = std::fs::File::open(path).with_context(|| {
+        format!(
+            "Failed to read LAKEKEEPER__SCIM__TOKEN_FILE `{}`",
+            path.display()
+        )
+    })?;
+    let mut contents = String::new();
+    file.take(MAX_SCIM_TOKEN_FILE_BYTES + 1)
+        .read_to_string(&mut contents)
+        .with_context(|| {
+            format!(
+                "Failed to read LAKEKEEPER__SCIM__TOKEN_FILE `{}`",
+                path.display()
+            )
+        })?;
+    if u64::try_from(contents.len()).unwrap_or(u64::MAX) > MAX_SCIM_TOKEN_FILE_BYTES {
+        anyhow::bail!(
+            "Invalid SCIM configuration: LAKEKEEPER__SCIM__TOKEN_FILE `{}` exceeds the maximum size of {MAX_SCIM_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
+    Ok(contents)
+}
+
 impl ScimConfig {
     /// Validate this configuration and return the runtime settings, or `None`
     /// when SCIM is disabled.
@@ -1422,12 +1464,7 @@ impl ScimConfig {
         }
         let raw_token = match (&self.token, &self.token_file) {
             (Some(token), None) => token.clone(),
-            (None, Some(path)) => std::fs::read_to_string(path).with_context(|| {
-                format!(
-                    "Failed to read LAKEKEEPER__SCIM__TOKEN_FILE `{}`",
-                    path.display()
-                )
-            })?,
+            (None, Some(path)) => read_scim_token_file(path)?,
             (Some(_), Some(_)) => {
                 anyhow::bail!(
                     "Invalid SCIM configuration: set exactly one of \
@@ -2258,6 +2295,31 @@ mod test {
             assert_eq!(runtime.idp_id, "oidc");
             assert_eq!(runtime.provider_id.as_str(), "scim");
             assert_eq!(runtime.subject_attribute, ScimSubjectAttribute::ExternalId);
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "must be a regular file")]
+    fn scim_config_rejects_non_regular_token_file() {
+        figment::Jail::expect_with(|jail| {
+            std::fs::create_dir("scim-token-dir").unwrap();
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN_FILE", "scim-token-dir");
+            let _config = get_config();
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the maximum size")]
+    fn scim_config_rejects_oversized_token_file() {
+        figment::Jail::expect_with(|jail| {
+            let oversized = "a".repeat(usize::try_from(MAX_SCIM_TOKEN_FILE_BYTES).unwrap() + 1);
+            std::fs::write("scim-token-large.txt", oversized).unwrap();
+            jail.set_env("LAKEKEEPER_TEST__SCIM__ENABLED", "true");
+            jail.set_env("LAKEKEEPER_TEST__SCIM__TOKEN_FILE", "scim-token-large.txt");
+            let _config = get_config();
             Ok(())
         });
     }

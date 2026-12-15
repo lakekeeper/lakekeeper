@@ -144,6 +144,13 @@ where
         Self::scim_get_user_in_transaction_impl(id, transaction.transaction()).await
     }
 
+    async fn scim_lock_user(
+        id: Uuid,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<Option<ScimUser>, CatalogBackendError> {
+        Self::scim_lock_user_impl(id, transaction.transaction()).await
+    }
+
     async fn scim_get_user_by_user_id(
         user_id: &UserId,
         state: Self::State,
@@ -189,6 +196,13 @@ where
         state: Self::State,
     ) -> Result<Option<ScimGroup>, CatalogBackendError> {
         Self::scim_get_group_impl(id, state).await
+    }
+
+    async fn scim_lock_group(
+        id: Uuid,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<Option<ScimGroup>, CatalogBackendError> {
+        Self::scim_lock_group_impl(id, transaction.transaction()).await
     }
 
     async fn scim_get_group_by_ident(

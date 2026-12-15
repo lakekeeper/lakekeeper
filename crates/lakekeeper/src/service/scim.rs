@@ -23,9 +23,9 @@ use crate::{
     service::{
         ArcProjectId, ArcRoleIdent, AssignedUser, CatalogBackendError, CatalogRoleAssignmentOps,
         CatalogRoleForAssignment, CatalogRoleOps, CatalogScimOps, CatalogStore, CatalogUserOps,
-        CatalogUserRoleAssignmentUser, DeletedUser, GetRoleByIdentError, ListRoleMembersResult,
-        NewScimGroup, RoleIdent, RoleProviderId, RoleSourceId, ScimGroup, ScimStoreError, ScimUser,
-        ScimUserUpdate, SecretStore, State, UserUpsertMode, WriteTransaction,
+        CatalogUserRoleAssignmentUser, DeletedUser, ListRoleMembersResult, NewScimGroup, RoleIdent,
+        RoleProviderId, RoleSourceId, ScimGroup, ScimStoreError, ScimUser, ScimUserUpdate,
+        SecretStore, State, UserUpsertMode, UserWrite, WriteTransaction,
         authn::{ArcUserId, UserId as ServiceUserId},
         authz::{Authorizer, GrantSpec},
         events::{
@@ -92,6 +92,7 @@ pub(crate) fn derive_user_id(
     .map_err(map_error_model)
 }
 
+#[derive(Debug)]
 struct UserFields {
     user_name: String,
     external_id: Option<String>,
@@ -238,6 +239,12 @@ fn apply_emails_value(fields: &mut UserFields, value: Option<&Value>) -> ScimRes
     }
 }
 
+fn object_field<'a>(map: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a Value> {
+    map.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
 fn apply_name_value(fields: &mut UserFields, value: Option<&Value>) -> ScimResult<()> {
     match value {
         Some(Value::Null) => {
@@ -246,7 +253,7 @@ fn apply_name_value(fields: &mut UserFields, value: Option<&Value>) -> ScimResul
             Ok(())
         }
         Some(Value::Object(map)) => {
-            if let Some(formatted) = map.get("formatted") {
+            if let Some(formatted) = object_field(map, "formatted") {
                 match formatted {
                     Value::Null => {}
                     Value::String(value) if value.is_empty() => {}
@@ -256,7 +263,7 @@ fn apply_name_value(fields: &mut UserFields, value: Option<&Value>) -> ScimResul
                     }
                 }
             }
-            if let Some(given) = map.get("givenName") {
+            if let Some(given) = object_field(map, "givenName") {
                 fields.given_name = match given {
                     Value::Null => None,
                     Value::String(value) if value.is_empty() => None,
@@ -266,7 +273,7 @@ fn apply_name_value(fields: &mut UserFields, value: Option<&Value>) -> ScimResul
                     }
                 };
             }
-            if let Some(family) = map.get("familyName") {
+            if let Some(family) = object_field(map, "familyName") {
                 fields.family_name = match family {
                     Value::Null => None,
                     Value::String(value) if value.is_empty() => None,
@@ -295,53 +302,58 @@ fn apply_user_object(
         ));
     };
     for (key, value) in map {
-        match key.as_str() {
-            "userName" => {
-                let user_name = match value {
-                    Value::String(value) if !value.is_empty() => value.clone(),
-                    _ if matches!(config.subject_attribute, ScimSubjectAttribute::UserName) => {
-                        return Err(ScimError::mutability(
-                            "The configured subject attribute must not change for an existing user.",
-                        ));
-                    }
-                    _ => {
-                        return Err(ScimError::invalid_value(
-                            "userName must be a non-empty string.",
-                        ));
-                    }
-                };
-                fields.user_name = user_name;
-            }
-            "externalId" => {
-                fields.external_id = match value {
-                    Value::Null => None,
-                    Value::String(value) if value.is_empty() => None,
-                    Value::String(value) => Some(value.clone()),
-                    _ => {
-                        return Err(ScimError::invalid_value(
-                            "externalId must be a string or null.",
-                        ));
-                    }
-                };
-            }
-            "displayName" => {
-                fields.display_name = match value {
-                    Value::Null => fields.user_name.clone(),
-                    Value::String(value) if !value.is_empty() => value.clone(),
-                    _ => {
-                        return Err(ScimError::invalid_value(
-                            "displayName must be a non-empty string.",
-                        ));
-                    }
-                };
-            }
-            "name" => apply_name_value(fields, Some(value))?,
-            "emails" => apply_emails_value(fields, Some(value))?,
-            "active" => fields.active = parse_bool_value(Some(value))?,
-            _ => {}
+        if key.eq_ignore_ascii_case("userName") {
+            let user_name = match value {
+                Value::String(value) if !value.is_empty() => value.clone(),
+                _ if matches!(config.subject_attribute, ScimSubjectAttribute::UserName) => {
+                    return Err(ScimError::mutability(
+                        "The configured subject attribute must not change for an existing user.",
+                    ));
+                }
+                _ => {
+                    return Err(ScimError::invalid_value(
+                        "userName must be a non-empty string.",
+                    ));
+                }
+            };
+            fields.user_name = user_name;
+        } else if key.eq_ignore_ascii_case("externalId") {
+            fields.external_id = match value {
+                Value::Null => None,
+                Value::String(value) if value.is_empty() => None,
+                Value::String(value) => Some(value.clone()),
+                _ => {
+                    return Err(ScimError::invalid_value(
+                        "externalId must be a string or null.",
+                    ));
+                }
+            };
+        } else if key.eq_ignore_ascii_case("displayName") {
+            fields.display_name = match value {
+                Value::Null => fields.user_name.clone(),
+                Value::String(value) if !value.is_empty() => value.clone(),
+                _ => {
+                    return Err(ScimError::invalid_value(
+                        "displayName must be a non-empty string.",
+                    ));
+                }
+            };
+        } else if key.eq_ignore_ascii_case("name") {
+            apply_name_value(fields, Some(value))?;
+        } else if key.eq_ignore_ascii_case("emails") {
+            apply_emails_value(fields, Some(value))?;
+        } else if key.eq_ignore_ascii_case("active") {
+            fields.active = parse_bool_value(Some(value))?;
         }
     }
     Ok(())
+}
+
+fn email_type_matches(fields: &UserFields, r#type: Option<&str>) -> bool {
+    match r#type {
+        None => true,
+        Some(selector) => fields.email.is_some() && selector.eq_ignore_ascii_case("work"),
+    }
 }
 
 fn apply_user_patch(
@@ -366,7 +378,12 @@ fn apply_user_patch(
                 PatchPath::NameFormatted => {}
                 PatchPath::NameGivenName => fields.given_name = None,
                 PatchPath::NameFamilyName => fields.family_name = None,
-                PatchPath::Emails | PatchPath::EmailValue { .. } => fields.email = None,
+                PatchPath::Emails => fields.email = None,
+                PatchPath::EmailValue { r#type } => {
+                    if email_type_matches(&fields, r#type.as_deref()) {
+                        fields.email = None;
+                    }
+                }
                 PatchPath::UserName
                     if matches!(config.subject_attribute, ScimSubjectAttribute::UserName) =>
                 {
@@ -429,7 +446,10 @@ fn apply_user_patch(
                         parse_optional_string_value(operation.value.as_ref(), "name.familyName")?;
                 }
                 PatchPath::Emails => apply_emails_value(&mut fields, operation.value.as_ref())?,
-                PatchPath::EmailValue { .. } => {
+                PatchPath::EmailValue { r#type } => {
+                    if !email_type_matches(&fields, r#type.as_deref()) {
+                        return Err(ScimError::no_target("No email matched the PATCH path."));
+                    }
                     fields.email = Some(parse_string_value(operation.value.as_ref(), "email")?)
                         .filter(|value| !value.is_empty());
                 }
@@ -467,13 +487,24 @@ async fn cleanup_user_authorizer<A: Authorizer>(
     metadata: &ArcRequestMetadata,
     user_id: &ServiceUserId,
 ) -> ScimResult<()> {
-    authorizer
-        .delete_user(metadata, user_id.clone())
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error.error, "Failed to clean up user in authorizer during SCIM delete");
-            ScimError::internal("The provisioning operation failed.")
-        })
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut last_error = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match authorizer.delete_user(metadata, user_id.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error.error);
+                if attempt < MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)))
+                        .await;
+                }
+            }
+        }
+    }
+    if let Some(error) = last_error {
+        tracing::error!(error = %error, "Failed to clean up user in authorizer during SCIM delete");
+    }
+    Err(ScimError::internal("The provisioning operation failed."))
 }
 
 async fn announce_user_delete(
@@ -497,6 +528,38 @@ async fn announce_user_delete(
             ))
             .await;
     }
+}
+
+async fn finish_user_write<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: ArcRequestMetadata,
+    user_id: ServiceUserId,
+    transaction: WriteTransaction<C>,
+    user_write: Option<UserWrite>,
+    cleanup: Option<(DeletedUser, Vec<GrantSpec>)>,
+    cleanup_authorizer: bool,
+) -> ScimResult<()>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    // Commit before touching the external authorizer so a failed commit leaves the
+    // authorizer and the catalog unchanged. The cleanup below is retried; if every
+    // attempt fails, the caller still receives an error after the catalog commit.
+    transaction.commit().await.map_err(map_api_error)?;
+    let cleanup_result = if cleanup_authorizer {
+        cleanup_user_authorizer::<A>(&context.v1_state.authz, &metadata, &user_id).await
+    } else {
+        Ok(())
+    };
+    let events = &context.v1_state.events;
+    if let Some(write) = user_write {
+        events.users_written_async(Some(write), Some(&metadata));
+    } else {
+        announce_user_delete(events, metadata, cleanup).await;
+    }
+    cleanup_result
 }
 
 pub(crate) async fn list_users<C: CatalogStore>(
@@ -539,8 +602,6 @@ where
 {
     let user_id = derive_user_id(config, &request)?;
     let fields = UserFields::from_request(config, &request)?;
-    let events = context.v1_state.events.clone();
-    let authorizer = &context.v1_state.authz;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
@@ -577,15 +638,17 @@ where
     )
     .await
     .map_err(map_store_error)?;
-    if cleanup.is_some() {
-        cleanup_user_authorizer::<A>(authorizer, &metadata, &user_id).await?;
-    }
-    transaction.commit().await.map_err(map_api_error)?;
-    if let Some(write) = user_write {
-        events.users_written_async(Some(write), Some(&metadata));
-    } else {
-        announce_user_delete(&events, metadata, cleanup).await;
-    }
+    let cleanup_authorizer = cleanup.is_some();
+    finish_user_write::<C, A, S>(
+        context,
+        metadata,
+        user_id,
+        transaction,
+        user_write,
+        cleanup,
+        cleanup_authorizer,
+    )
+    .await?;
     Ok(scim_user)
 }
 
@@ -601,7 +664,6 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let existing = get_user::<C>(context.v1_state.catalog.clone(), scim_id).await?;
     let missing_subject = match config.subject_attribute {
         ScimSubjectAttribute::ExternalId => {
             request.external_id.as_deref().is_none_or(str::is_empty)
@@ -614,8 +676,27 @@ where
         ));
     }
     let fields = UserFields::from_request(config, &request)?;
+    let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
+        .await
+        .map_err(map_api_error)?;
+    let existing = C::scim_lock_user(scim_id, &mut transaction)
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
     fields.validate_subject(config, &existing.user_id)?;
-    update_user_fields::<C, A, S>(context, metadata, existing, fields).await
+    let (outcome, user_id) =
+        apply_user_fields_update::<C>(&existing, &fields, &mut transaction).await?;
+    finish_user_write::<C, A, S>(
+        context,
+        metadata,
+        user_id,
+        transaction,
+        outcome.user_write,
+        outcome.cleanup,
+        outcome.cleanup_authorizer,
+    )
+    .await?;
+    Ok(outcome.updated)
 }
 
 pub(crate) async fn patch_user<C, A, S>(
@@ -630,32 +711,46 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let existing = get_user::<C>(context.v1_state.catalog.clone(), scim_id).await?;
-    let fields = apply_user_patch(config, &existing, operations)?;
-    update_user_fields::<C, A, S>(context, metadata, existing, fields).await
-}
-
-async fn update_user_fields<C, A, S>(
-    context: &ApiContext<State<A, C, S>>,
-    metadata: ArcRequestMetadata,
-    existing: ScimUser,
-    fields: UserFields,
-) -> ScimResult<ScimUser>
-where
-    C: CatalogStore,
-    A: Authorizer + Clone,
-    S: SecretStore,
-{
-    let events = context.v1_state.events.clone();
-    let authorizer = &context.v1_state.authz;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
-    let deactivating = existing.active && !fields.active;
+    let existing = C::scim_lock_user(scim_id, &mut transaction)
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
+    let fields = apply_user_patch(config, &existing, operations)?;
+    let (outcome, user_id) =
+        apply_user_fields_update::<C>(&existing, &fields, &mut transaction).await?;
+    finish_user_write::<C, A, S>(
+        context,
+        metadata,
+        user_id,
+        transaction,
+        outcome.user_write,
+        outcome.cleanup,
+        outcome.cleanup_authorizer,
+    )
+    .await?;
+    Ok(outcome.updated)
+}
+
+struct UserUpdateOutcome {
+    updated: ScimUser,
+    user_write: Option<UserWrite>,
+    cleanup: Option<(DeletedUser, Vec<GrantSpec>)>,
+    cleanup_authorizer: bool,
+}
+
+async fn apply_user_fields_update<C: CatalogStore>(
+    existing: &ScimUser,
+    fields: &UserFields,
+    transaction: &mut WriteTransaction<C>,
+) -> ScimResult<(UserUpdateOutcome, ServiceUserId)> {
+    let cleanup_authorizer = !fields.active;
     let mut user_write = None;
     let mut cleanup = None;
-    if deactivating {
-        cleanup = cleanup_user_db::<C>(&existing.user_id, &mut transaction).await?;
+    if cleanup_authorizer {
+        cleanup = cleanup_user_db::<C>(&existing.user_id, transaction).await?;
     } else if fields.active {
         let write = C::create_or_update_user(
             &existing.user_id,
@@ -681,20 +776,20 @@ where
             email: Some(fields.email.as_deref()),
             active: Some(fields.active),
         },
-        &mut transaction,
+        transaction,
     )
     .await
     .map_err(map_store_error)?
     .ok_or_else(|| ScimError::not_found(format!("User `{}` not found.", existing.id)))?;
-    if cleanup.is_some() {
-        cleanup_user_authorizer::<A>(authorizer, &metadata, &existing.user_id).await?;
-    }
-    transaction.commit().await.map_err(map_api_error)?;
-    if let Some(write) = user_write {
-        events.users_written_async(Some(write), Some(&metadata));
-    }
-    announce_user_delete(&events, metadata, cleanup).await;
-    Ok(updated)
+    Ok((
+        UserUpdateOutcome {
+            updated,
+            user_write,
+            cleanup,
+            cleanup_authorizer,
+        },
+        existing.user_id.clone(),
+    ))
 }
 
 pub(crate) async fn delete_user<C, A, S>(
@@ -707,12 +802,13 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let existing = get_user::<C>(context.v1_state.catalog.clone(), scim_id).await?;
-    let events = context.v1_state.events.clone();
-    let authorizer = &context.v1_state.authz;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
+    let existing = C::scim_lock_user(scim_id, &mut transaction)
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
     let cleanup = if existing.active {
         cleanup_user_db::<C>(&existing.user_id, &mut transaction).await?
     } else {
@@ -721,12 +817,16 @@ where
     C::scim_delete_user(scim_id, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
-    if cleanup.is_some() {
-        cleanup_user_authorizer::<A>(authorizer, &metadata, &existing.user_id).await?;
-    }
-    transaction.commit().await.map_err(map_api_error)?;
-    announce_user_delete(&events, metadata, cleanup).await;
-    Ok(())
+    finish_user_write::<C, A, S>(
+        context,
+        metadata,
+        existing.user_id,
+        transaction,
+        None,
+        cleanup,
+        true,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -987,11 +1087,30 @@ fn synced_members(
     users
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ScimGroupCreation {
+    pub(crate) id: Uuid,
+    pub(crate) source_id: RoleSourceId,
+}
+
+pub(crate) fn plan_group_creation(request: &ScimGroupRequest) -> ScimResult<ScimGroupCreation> {
+    let external_id = request
+        .external_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let id = Uuid::now_v7();
+    let source_id = RoleSourceId::try_new(external_id.unwrap_or_else(|| id.to_string()))
+        .map_err(|error| ScimError::invalid_value(error.to_string()))?;
+    Ok(ScimGroupCreation { id, source_id })
+}
+
 pub(crate) async fn create_group<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
     config: &ScimRuntimeConfig,
     metadata: ArcRequestMetadata,
     request: ScimGroupRequest,
+    creation: ScimGroupCreation,
 ) -> ScimResult<ScimGroupView>
 where
     C: CatalogStore,
@@ -1010,9 +1129,7 @@ where
         .as_deref()
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let id = Uuid::now_v7();
-    let source_id = RoleSourceId::try_new(external_id.clone().unwrap_or_else(|| id.to_string()))
-        .map_err(|error| ScimError::invalid_value(error.to_string()))?;
+    let ScimGroupCreation { id, source_id } = creation;
     let catalog = context.v1_state.catalog.clone();
     let users = resolve_group_members::<C>(catalog.clone(), &request.members).await?;
     let project_id = config.project_id.clone();
@@ -1072,22 +1189,56 @@ async fn apply_group_update<C: CatalogStore>(
     Ok((updated, outcome, members))
 }
 
-async fn update_group_with_members<C, A, S>(
+fn ensure_group_external_id_unchanged(
+    existing: &ScimGroup,
+    external_id: Option<&str>,
+) -> ScimResult<()> {
+    if existing.external_id.as_deref() != external_id {
+        return Err(ScimError::mutability(
+            "externalId cannot be changed for an existing group.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn replace_group<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
+    config: &ScimRuntimeConfig,
     metadata: ArcRequestMetadata,
-    existing: ScimGroup,
-    display_name: String,
-    external_id: Option<String>,
-    users: Vec<ScimUser>,
+    id: Uuid,
+    request: ScimGroupRequest,
 ) -> ScimResult<ScimGroupView>
 where
     C: CatalogStore,
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
+    ensure_catalog_role_assignments(&context.v1_state.authz)?;
+    let display_name = request
+        .display_name
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ScimError::invalid_value("displayName is required and must not be empty."))?
+        .to_string();
+    let external_id = request
+        .external_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let catalog = context.v1_state.catalog.clone();
+    let mut transaction = WriteTransaction::<C>::begin(catalog)
         .await
         .map_err(map_api_error)?;
+    let existing = C::scim_lock_group(id, &mut transaction)
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .ok_or_else(|| ScimError::not_found(format!("Group `{id}` not found.")))?;
+    if existing.project_id != config.project_id || existing.provider_id != config.provider_id {
+        return Err(ScimError::not_found(format!("Group `{id}` not found.")));
+    }
+    ensure_group_external_id_unchanged(&existing, external_id.as_deref())?;
+    let users =
+        resolve_group_members_in_transaction::<C>(&mut transaction, &request.members).await?;
     let (updated, outcome, members) = apply_group_update::<C>(
         &existing,
         &display_name,
@@ -1110,44 +1261,6 @@ where
     })
 }
 
-pub(crate) async fn replace_group<C, A, S>(
-    context: &ApiContext<State<A, C, S>>,
-    config: &ScimRuntimeConfig,
-    metadata: ArcRequestMetadata,
-    id: Uuid,
-    request: ScimGroupRequest,
-) -> ScimResult<ScimGroupView>
-where
-    C: CatalogStore,
-    A: Authorizer + Clone,
-    S: SecretStore,
-{
-    ensure_catalog_role_assignments(&context.v1_state.authz)?;
-    let existing = load_group_in_scope::<C>(context.v1_state.catalog.clone(), config, id).await?;
-    let display_name = request
-        .display_name
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ScimError::invalid_value("displayName is required and must not be empty."))?
-        .to_string();
-    let external_id = request
-        .external_id
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let users =
-        resolve_group_members::<C>(context.v1_state.catalog.clone(), &request.members).await?;
-    update_group_with_members::<C, A, S>(
-        context,
-        metadata,
-        existing,
-        display_name,
-        external_id,
-        users,
-    )
-    .await
-}
-
 fn parse_group_member_values(value: Option<&Value>) -> ScimResult<Vec<String>> {
     let Some(Value::Array(items)) = value else {
         return Err(ScimError::invalid_value(
@@ -1157,13 +1270,18 @@ fn parse_group_member_values(value: Option<&Value>) -> ScimResult<Vec<String>> {
     items
         .iter()
         .map(|item| {
-            item.get("value")
+            let value = item
+                .as_object()
+                .and_then(|map| object_field(map, "value"))
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
-                .map(str::to_string)
                 .ok_or_else(|| {
                     ScimError::invalid_value("Each group member must have a non-empty value.")
-                })
+                })?;
+            let member_id = Uuid::parse_str(value).map_err(|_| {
+                ScimError::invalid_value(format!("Invalid group member id `{value}`."))
+            })?;
+            Ok(member_id.to_string())
         })
         .collect()
 }
@@ -1173,6 +1291,7 @@ fn apply_group_object(
     external_id: &mut Option<String>,
     member_values: &mut Vec<String>,
     value: Option<&Value>,
+    add_members: bool,
 ) -> ScimResult<()> {
     let Some(Value::Object(map)) = value else {
         return Err(ScimError::invalid_value(
@@ -1180,33 +1299,33 @@ fn apply_group_object(
         ));
     };
     for (key, value) in map {
-        match key.as_str() {
-            "displayName" => {
-                *display_name = match value {
-                    Value::String(value) if !value.is_empty() => value.clone(),
-                    _ => {
-                        return Err(ScimError::invalid_value(
-                            "displayName must be a non-empty string.",
-                        ));
-                    }
-                };
+        if key.eq_ignore_ascii_case("displayName") {
+            *display_name = match value {
+                Value::String(value) if !value.is_empty() => value.clone(),
+                _ => {
+                    return Err(ScimError::invalid_value(
+                        "displayName must be a non-empty string.",
+                    ));
+                }
+            };
+        } else if key.eq_ignore_ascii_case("externalId") {
+            *external_id = match value {
+                Value::Null => None,
+                Value::String(value) if value.is_empty() => None,
+                Value::String(value) => Some(value.clone()),
+                _ => {
+                    return Err(ScimError::invalid_value(
+                        "externalId must be a string or null.",
+                    ));
+                }
+            };
+        } else if key.eq_ignore_ascii_case("members") {
+            let values = parse_group_member_values(Some(value))?;
+            if add_members {
+                member_values.extend(values);
+            } else {
+                *member_values = values;
             }
-            "externalId" => {
-                *external_id = match value {
-                    Value::Null => None,
-                    Value::String(value) if value.is_empty() => None,
-                    Value::String(value) => Some(value.clone()),
-                    _ => {
-                        return Err(ScimError::invalid_value(
-                            "externalId must be a string or null.",
-                        ));
-                    }
-                };
-            }
-            "members" => {
-                *member_values = parse_group_member_values(Some(value))?;
-            }
-            _ => {}
         }
     }
     Ok(())
@@ -1255,6 +1374,7 @@ fn apply_group_patch(
                     &mut external_id,
                     &mut member_values,
                     operation.value.as_ref(),
+                    matches!(operation.op, PatchOpKind::Add),
                 )?,
                 PatchPath::DisplayName => {
                     let value = parse_string_value(operation.value.as_ref(), "displayName")?;
@@ -1300,15 +1420,22 @@ where
 {
     ensure_catalog_role_assignments(&context.v1_state.authz)?;
     let catalog = context.v1_state.catalog.clone();
-    let existing = load_group_in_scope::<C>(catalog.clone(), config, id).await?;
     let mut transaction = WriteTransaction::<C>::begin(catalog)
         .await
         .map_err(map_api_error)?;
+    let existing = C::scim_lock_group(id, &mut transaction)
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .ok_or_else(|| ScimError::not_found(format!("Group `{id}` not found.")))?;
+    if existing.project_id != config.project_id || existing.provider_id != config.provider_id {
+        return Err(ScimError::not_found(format!("Group `{id}` not found.")));
+    }
     let existing_members = C::scim_group_members_in_transaction(&existing, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
     let (display_name, external_id, member_values) =
         apply_group_patch(&existing, &existing_members, operations)?;
+    ensure_group_external_id_unchanged(&existing, external_id.as_deref())?;
     let member_requests: Vec<ScimGroupMemberRequest> = member_values
         .into_iter()
         .map(|value| ScimGroupMemberRequest {
@@ -1354,23 +1481,26 @@ where
 {
     ensure_catalog_role_assignments(&context.v1_state.authz)?;
     let catalog = context.v1_state.catalog.clone();
-    let existing = load_group_in_scope::<C>(catalog.clone(), config, id).await?;
-    let ident = Arc::new(RoleIdent::new(
-        Arc::new(existing.provider_id.clone()),
-        existing.source_id.clone(),
-    ));
-    let role = match C::get_role_by_ident(existing.project_id.clone(), ident, catalog.clone()).await
-    {
-        Ok(role) => Some(role),
-        Err(GetRoleByIdentError::RoleIdentNotFoundInProject(_)) => None,
-        Err(error) => {
-            tracing::error!(error = %error, "Failed to resolve SCIM group role for delete");
-            return Err(ScimError::internal("The provisioning operation failed."));
-        }
-    };
-    let mut transaction = WriteTransaction::<C>::begin(catalog.clone())
+    let mut transaction = WriteTransaction::<C>::begin(catalog)
         .await
         .map_err(map_api_error)?;
+    let existing = C::scim_lock_group(id, &mut transaction)
+        .await
+        .map_err(|error| map_catalog_error(&error))?
+        .ok_or_else(|| ScimError::not_found(format!("Group `{id}` not found.")))?;
+    if existing.project_id != config.project_id || existing.provider_id != config.provider_id {
+        return Err(ScimError::not_found(format!("Group `{id}` not found.")));
+    }
+    let ident = RoleIdent::new(
+        Arc::new(existing.provider_id.clone()),
+        existing.source_id.clone(),
+    );
+    let role = C::get_role_by_ident_in_transaction(&existing.project_id, &ident, &mut transaction)
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "Failed to resolve SCIM group role for delete");
+            ScimError::internal("The provisioning operation failed.")
+        })?;
     if let Some(role) = &role {
         crate::service::role_delete::lock_role_and_count_grants::<C>(
             &existing.project_id,
@@ -1417,4 +1547,166 @@ where
             .await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::scim::patch::{ScimPatchRequest, parse_patch_request};
+
+    fn test_config(subject_attribute: ScimSubjectAttribute) -> ScimRuntimeConfig {
+        ScimRuntimeConfig {
+            token: Arc::from("token"),
+            idp_id: "oidc".to_string(),
+            project_id: Arc::new(crate::service::ProjectId::new_random()),
+            provider_id: RoleProviderId::new_unchecked("scim"),
+            subject_attribute,
+        }
+    }
+
+    fn test_user() -> ScimUser {
+        let now = Utc::now();
+        ScimUser {
+            id: Uuid::now_v7(),
+            user_id: ServiceUserId::new_unchecked("oidc", "subject-1"),
+            user_name: "alice@example.com".to_string(),
+            external_id: Some("subject-1".to_string()),
+            display_name: "Alice".to_string(),
+            given_name: Some("Alice".to_string()),
+            family_name: Some("Example".to_string()),
+            email: Some("alice@example.com".to_string()),
+            active: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn patch_ops(value: Value) -> Vec<ParsedPatchOperation> {
+        let request: ScimPatchRequest = serde_json::from_value(value).unwrap();
+        parse_patch_request(&request).unwrap()
+    }
+
+    #[test]
+    fn user_patch_matches_email_type_selector() {
+        let config = test_config(ScimSubjectAttribute::ExternalId);
+        let existing = test_user();
+
+        let replace_home = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "replace",
+                "path": r#"emails[type eq "home"].value"#,
+                "value": "home@example.com"
+            }]
+        }));
+        let error = apply_user_patch(&config, &existing, &replace_home).unwrap_err();
+        assert_eq!(error.status, http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.scim_type, Some("noTarget"));
+
+        let replace_work = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "replace",
+                "path": r#"emails[type eq "work"].value"#,
+                "value": "new@example.com"
+            }]
+        }));
+        let fields = apply_user_patch(&config, &existing, &replace_work).unwrap();
+        assert_eq!(fields.email.as_deref(), Some("new@example.com"));
+
+        let remove_home = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "remove",
+                "path": r#"emails[type eq "home"].value"#
+            }]
+        }));
+        let fields = apply_user_patch(&config, &existing, &remove_home).unwrap();
+        assert_eq!(fields.email.as_deref(), Some("alice@example.com"));
+
+        let remove_work = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "remove",
+                "path": r#"emails[type eq "work"].value"#
+            }]
+        }));
+        let fields = apply_user_patch(&config, &existing, &remove_work).unwrap();
+        assert_eq!(fields.email, None);
+    }
+
+    #[test]
+    fn user_patch_root_and_name_keys_are_case_insensitive() {
+        let config = test_config(ScimSubjectAttribute::ExternalId);
+        let existing = test_user();
+        let ops = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [
+                {
+                    "op": "replace",
+                    "value": {
+                        "USERNAME": "alice2@example.com",
+                        "DISPLAYNAME": "Alice Root",
+                        "NAME": {"GIVENNAME": "Alicia", "FAMILYNAME": "Example"},
+                        "EMAILS": [{"VALUE": "new@example.com", "TYPE": "work", "PRIMARY": true}],
+                        "ACTIVE": false
+                    }
+                },
+                {
+                    "op": "replace",
+                    "path": "NAME.FORMATTED",
+                    "value": "Alicia Formatted"
+                }
+            ]
+        }));
+        let fields = apply_user_patch(&config, &existing, &ops).unwrap();
+        assert_eq!(fields.user_name, "alice2@example.com");
+        assert_eq!(fields.display_name, "Alicia Formatted");
+        assert_eq!(fields.given_name.as_deref(), Some("Alicia"));
+        assert_eq!(fields.family_name.as_deref(), Some("Example"));
+        assert_eq!(fields.email.as_deref(), Some("new@example.com"));
+        assert!(!fields.active);
+    }
+
+    #[test]
+    fn group_patch_root_keys_and_add_members_are_case_insensitive() {
+        let now = Utc::now();
+        let existing_group = ScimGroup {
+            id: Uuid::now_v7(),
+            project_id: Arc::new(crate::service::ProjectId::new_random()),
+            provider_id: RoleProviderId::new_unchecked("scim"),
+            source_id: RoleSourceId::try_new("group-1").unwrap(),
+            external_id: Some("group-1".to_string()),
+            display_name: "Data Eng".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        let existing_member = test_user();
+        let added_member = Uuid::now_v7();
+        let ops = patch_ops(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "add",
+                "value": {
+                    "DISPLAYNAME": "Data Eng 2",
+                    "MEMBERS": [{"VALUE": added_member.to_string()}]
+                }
+            }]
+        }));
+        let (display_name, external_id, members) = apply_group_patch(
+            &existing_group,
+            std::slice::from_ref(&existing_member),
+            &ops,
+        )
+        .unwrap();
+        assert_eq!(display_name, "Data Eng 2");
+        assert_eq!(external_id.as_deref(), Some("group-1"));
+        assert_eq!(
+            members,
+            vec![existing_member.id.to_string(), added_member.to_string()]
+        );
+    }
 }
