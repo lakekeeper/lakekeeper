@@ -24,7 +24,7 @@ Some Lakekeeper endpoints return links pointing at Lakekeeper itself. By default
 | `LAKEKEEPER__METRICS__PORT` | `9000` | `9000` | Port where the Prometheus metrics endpoint is reachable. |
 | `LAKEKEEPER__LISTEN_PORT` | `8181` | `8181` | Port Lakekeeper listens on. |
 | `LAKEKEEPER__BIND_IP` | `0.0.0.0`, `::1`, `::` | `0.0.0.0` (listen to all incoming IPv4 packages) | IP Address Lakekeeper binds to. |
-| `LAKEKEEPER__SERVE_HTTP_API` | `true` | `true` | If `true`, Lakekeeper serves the catalog & management HTTP API. Set to `false` to run a headless worker that only executes background [task-queue workers](#task-queues): metrics, health checks and task workers still run, and `/health` is served on `LAKEKEEPER__LISTEN_PORT` for probes, but the catalog API is not exposed. See [Task Queues](#task-queues). |
+| `LAKEKEEPER__SERVE_HTTP_API` | `true` | `true` | If `true`, Lakekeeper serves the catalog & management HTTP API. Set to `false` to run a headless worker that only executes background [task-queue workers](#task-queues): metrics, health checks and task workers still run, and `/health`, `/health/live` and `/health/ready` are served on `LAKEKEEPER__LISTEN_PORT` for probes, but the catalog API is not exposed. See [Task Queues](#task-queues). |
 | `LAKEKEEPER__SECRET_BACKEND` | `postgres` | `postgres` | The secret backend to use. If `kv2` (Hashicorp KV Version 2) is chosen, you need to provide [additional parameters](#vault-kv-version-2) Default: `postgres`, one-of: [`postgres`, `kv2`] |
 | `LAKEKEEPER__SERVE_SWAGGER_UI` | `true` | `true` | If `true`, Lakekeeper serves a swagger UI for management & catalog openAPI specs under `/swagger-ui` |
 | `LAKEKEEPER__ALLOW_ORIGIN` | `*` | `None` | A comma separated list of allowed origins for CORS. |

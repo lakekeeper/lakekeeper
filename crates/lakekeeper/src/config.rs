@@ -694,9 +694,10 @@ pub struct DynAppConfig {
     pub bind_ip: IpAddr,
     /// Serve the main HTTP API (default: true). When false, the process runs
     /// headless: metrics, health checks, background services and task-queue
-    /// workers still run, and the listener serves only `/health` for probes;
-    /// the catalog and management API is not exposed. Enables headless worker
-    /// deployments that execute task-queue work without serving the API.
+    /// workers still run, and the listener serves only `/health`, `/health/live`
+    /// and `/health/ready` for probes; the catalog and management API is not
+    /// exposed. Enables headless worker deployments that execute task-queue work
+    /// without serving the API.
     pub serve_http_api: bool,
     /// If x-forwarded-x headers should be respected.
     /// Defaults to true
@@ -1555,7 +1556,7 @@ impl std::default::Default for NamespaceCache {
 pub(crate) struct SecretsCache {
     pub(crate) enabled: bool,
     pub(crate) capacity: u64,
-    /// Time-to-live for cache entries in seconds. Defaults to 60 seconds.
+    /// Time-to-live for cache entries in seconds. Defaults to 600 seconds.
     pub(crate) time_to_live_secs: u64,
 }
 

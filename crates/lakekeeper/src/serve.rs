@@ -30,7 +30,7 @@ use crate::{
             CloudEventsPublisherBackgroundTask, EventDispatcher,
             backends::audit::{AuditEventListener, sink::activate_sinks},
         },
-        health::ServiceHealthProvider,
+        health::{Readiness, ServiceHealthProvider},
         tasks::{
             TaskQueueRegistry,
             task_drain::{
@@ -46,6 +46,10 @@ struct StopService {
     id: tokio::task::Id,
     task_control: ArcTaskRunnerControl,
 }
+
+/// How long a stopping process keeps serving after `/health/ready` turned 503, so Kubernetes
+/// removes it from the Service endpoints before the listener closes.
+const READINESS_PROPAGATION_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Type alias for a function that registers additional background services.
 ///
@@ -225,7 +229,6 @@ pub async fn serve<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authentica
         let _ = rejected;
     }
 
-    let drain_settings = DrainSettings::from_config();
     let cancellation_token = CancellationToken::new();
 
     // Validate Authenticators and propagate their IDP IDs to the authorizer
@@ -240,14 +243,6 @@ pub async fn serve<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authentica
     // Strings are name of the service, used for logging
     let mut service_futures = JoinSet::<Result<(), anyhow::Error>>::new();
     let mut service_ids = HashMap::new();
-
-    // Sigint / Sigterm handler, idle exit and max lifetime:
-    let stop_service = spawn_stop_service(
-        &mut service_futures,
-        drain_settings,
-        cancellation_token.clone(),
-    );
-    service_ids.insert(stop_service.id, "Shutdown Handler".to_string());
 
     // Endpoint statistics TX
     let (endpoint_statistics_tx, endpoint_statistics_rx) = tokio::sync::mpsc::channel(1000);
@@ -266,7 +261,6 @@ pub async fn serve<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authentica
         cloud_events_rx,
         endpoint_statistics_tracker_tx.clone(),
         endpoint_statistics_rx,
-        stop_service,
     )
     .await;
 
@@ -366,18 +360,30 @@ fn spawn_stop_service(
     service_futures: &mut JoinSet<Result<(), anyhow::Error>>,
     drain_settings: DrainSettings,
     cancellation_token: CancellationToken,
-) -> StopService {
+) -> (StopService, Readiness) {
+    let readiness = Readiness::new();
     let task_control = ArcTaskRunnerControl::default();
     let control = Arc::clone(&task_control);
     let mut signals = stop_signals();
+    let readiness_for_stop = readiness.clone();
     let handle = service_futures.spawn(async move {
-        wait_for_stop_and_drain(&control, drain_settings, &mut signals, &cancellation_token).await;
+        wait_for_stop_and_drain(
+            &control,
+            drain_settings,
+            &mut signals,
+            &cancellation_token,
+            &readiness_for_stop,
+        )
+        .await;
         Ok(())
     });
-    StopService {
-        id: handle.id(),
-        task_control,
-    }
+    (
+        StopService {
+            id: handle.id(),
+            task_control,
+        },
+        readiness,
+    )
 }
 
 /// The background services that only some processes start.
@@ -473,8 +479,15 @@ async fn serve_inner<
     cloud_events_rx: tokio::sync::mpsc::Receiver<CloudEventsMessage>,
     endpoint_statistics_tracker_tx: EndpointStatisticsTrackerTx,
     endpoint_statistics_rx: tokio::sync::mpsc::Receiver<EndpointStatisticsMessage>,
-    stop_service: StopService,
 ) -> anyhow::Result<()> {
+    // Sigint / Sigterm handler, idle exit and max lifetime. It owns the readiness
+    // state because readiness turns not-ready as soon as a stop begins.
+    let (stop_service, readiness) = spawn_stop_service(
+        service_futures,
+        DrainSettings::from_config(),
+        cancellation_token.clone(),
+    );
+    service_ids.insert(stop_service.id, "Shutdown Handler".to_string());
     let ServeConfiguration {
         bind_addr,
         secrets_state,
@@ -503,8 +516,8 @@ async fn serve_inner<
     let build_info = build_info.unwrap_or(&DEFAULT_BUILD_INFO);
 
     // The listener always binds: in headless worker mode
-    // (`LAKEKEEPER__SERVE_HTTP_API=false`) it serves only `/health` (see the
-    // router selection below) so liveness/readiness probes still have an
+    // (`LAKEKEEPER__SERVE_HTTP_API=false`) it serves only the health endpoints
+    // (see the router selection below) so liveness/readiness probes still have an
     // endpoint.
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -522,7 +535,8 @@ async fn serve_inner<
             ("auth", Arc::new(authorizer.clone())),
         ],
         CONFIG.health_check_frequency_seconds,
-    );
+    )
+    .with_readiness(readiness.clone());
 
     // Cloud events publisher setup
     let has_cloud_event_sinks = !cloud_event_sinks.is_empty();
@@ -633,7 +647,7 @@ async fn serve_inner<
     }
 
     // Router: the full catalog API when serving it, otherwise a minimal
-    // `/health`-only router for headless worker deployments. Building the full
+    // health-only router for headless worker deployments. Building the full
     // router generates the OpenAPI document and installs CORS/auth layers, so a
     // worker skips it entirely; the per-request metrics `layer` is dropped with
     // it (a worker serves no API requests to record). The metrics server itself
@@ -654,7 +668,7 @@ async fn serve_inner<
         modify_router_fn.unwrap_or(std::convert::identity)(router)
     } else {
         // Headless: the host announces the mode at startup (see the binary's
-        // `serve`). Serve only `/health` for probes.
+        // `serve`). Serve only the health endpoints for probes.
         drop(layer);
         new_health_router(health_provider.clone())
     };
@@ -745,8 +759,8 @@ async fn serve_inner<
         service_ids.insert(task_abort_handle.id(), "Task Worker Monitor".to_string());
     }
 
-    // HTTP Server / Axum. Serves the full API, or just `/health` in headless
-    // worker mode.
+    // HTTP Server / Axum. Serves the full API, or just the health endpoints in
+    // headless worker mode.
     let cancellation_token_clone = cancellation_token.clone();
     let axum_abort_handle = service_futures.spawn(async move {
         service_serve(listener, router, cancellation_token_clone)
@@ -760,7 +774,14 @@ async fn serve_inner<
         let msg = log_service_completion(&result, service_ids, false);
         match result {
             Ok((id, res)) => {
-                if id == stop_service.id || cancellation_token.is_cancelled() {
+                if id == stop_service.id {
+                    // Keep serving while readiness answers 503, so Kubernetes removes this
+                    // replica from the Service before the listener closes.
+                    readiness
+                        .wait_for_propagation(READINESS_PROPAGATION_DELAY)
+                        .await;
+                    Ok(())
+                } else if cancellation_token.is_cancelled() {
                     Ok(())
                 } else {
                     match res {
