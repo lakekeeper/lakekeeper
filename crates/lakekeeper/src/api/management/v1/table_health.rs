@@ -96,7 +96,7 @@ pub enum TableHealthNotMeasurableReason {
     TimeLimit,
     /// A data or delete file in the current snapshot has no file size.
     MissingFileSize {
-        /// The file without a size
+        /// The metadata file without a size, or the manifest that lists the file without one
         path: String,
     },
     /// A manifest list or manifest cannot be read.

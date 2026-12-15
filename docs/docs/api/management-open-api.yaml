@@ -17401,7 +17401,7 @@ components:
       properties:
         path:
           type: string
-          description: The file without a size
+          description: The metadata file without a size, or the manifest that lists the file without one
         reason:
           type: string
           enum:

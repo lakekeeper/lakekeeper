@@ -166,6 +166,9 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
     let mut manifest_bytes = 0_u64;
     let mut length_mismatches = Vec::new();
     let mut small_manifests = Vec::new();
+    // The manifest, not the file: a data file's path usually holds partition values, which are
+    // table data, and health needs only `describe`.
+    let mut missing_file_size = None;
     let mut reads = std::pin::pin!(reader.visit_manifests(
         manifests,
         tracker.clone(),
@@ -179,6 +182,9 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
             manifest.length,
             read.actual_length,
         ));
+        if read.value.missing_file_size && missing_file_size.is_none() {
+            missing_file_size = Some(manifest.path.clone());
+        }
         if rewritable.remove(&manifest.path)
             && is_small(to_i64(read.actual_length), target_manifest_bytes)
         {
@@ -187,7 +193,7 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         totals.merge(read.value);
     }
 
-    if let Some(path) = totals.missing_file_size {
+    if let Some(path) = missing_file_size {
         return Ok(MeasureOutcome::NotMeasurable(
             NotMeasurableReason::MissingFileSize { path },
         ));
@@ -237,7 +243,6 @@ fn scan_findings(
             FileSizes::of(target_file_bytes(metadata)),
         ))
         .chain(files_to_compact(
-            metadata,
             &totals.files_to_compact,
             FileSizes::of(target_file_bytes(metadata)),
         ))
@@ -371,8 +376,8 @@ struct ManifestTotals {
     /// Puffin files that hold deletion vectors, with their sizes. Several vectors share one file,
     /// which counts once.
     deletion_vector_files: HashMap<String, i64>,
-    /// The first alive entry without a valid file size.
-    missing_file_size: Option<String>,
+    /// Whether an alive entry has no valid file size.
+    missing_file_size: bool,
     /// The snapshot summary's totals as the alive entries give them.
     summary: ScannedTotals,
     equality_deletes: EqualityDeleteFiles,
@@ -393,8 +398,7 @@ impl ManifestTotals {
             return;
         }
         let Some(size) = entry.file_size_in_bytes.filter(|size| *size >= 0) else {
-            self.missing_file_size
-                .get_or_insert_with(|| entry.file_path.to_string());
+            self.missing_file_size = true;
             return;
         };
         self.summary.add(entry, size);
@@ -412,9 +416,9 @@ impl ManifestTotals {
                     }
                     // Compaction re-partitions a file of the current spec without a partition
                     // value too.
-                    (Grouping::ByPartition, None) | (Grouping::Repartition, _) => self
-                        .files_to_repartition
-                        .add(entry.file_path, size, spec_id),
+                    (Grouping::ByPartition, None) | (Grouping::Repartition, _) => {
+                        self.files_to_repartition.add(size, spec_id);
+                    }
                 }
             }
             DataContentType::PositionDeletes if entry.content_offset.is_some() => {
@@ -438,9 +442,7 @@ impl ManifestTotals {
             .saturating_add(other.delete_file_bytes);
         self.deletion_vector_files
             .extend(other.deletion_vector_files);
-        if self.missing_file_size.is_none() {
-            self.missing_file_size = other.missing_file_size;
-        }
+        self.missing_file_size |= other.missing_file_size;
         self.summary.merge(other.summary);
         self.equality_deletes.merge(other.equality_deletes);
         self.files_to_repartition.merge(other.files_to_repartition);
@@ -777,7 +779,6 @@ mod tests {
                         "records": 10,
                         "bytes": 200,
                         "delete-commits": 1,
-                        "examples": [{"path": "memory://t/data/e.parquet", "bytes": 200}],
                     }),
                     thresholds: serde_json::json!({"delete-file-threshold": 3}),
                 }],
@@ -1014,7 +1015,7 @@ mod tests {
                 "groups": 1,
                 "files": 5,
                 "bytes": 5000,
-                "examples": [{"partition": {}, "files": 5, "bytes": 5000}],
+                "examples": [{"files": 5, "bytes": 5000}],
             }),
             thresholds: serde_json::json!({
                 "target-file-size-bytes": 512 * 1024 * 1024,
@@ -1138,10 +1139,6 @@ mod tests {
                     "count": 2,
                     "bytes": 1324 * MIB,
                     "spec-ids": [0],
-                    "examples": [
-                        {"path": "memory://t/data/0.parquet", "bytes": 300 * MIB, "spec-id": 0},
-                        {"path": "memory://t/data/2.parquet", "bytes": 1024 * MIB, "spec-id": 0},
-                    ],
                 }),
                 thresholds: serde_json::json!({
                     "target-file-size-bytes": 512 * MIB,
@@ -1228,9 +1225,9 @@ mod tests {
                     "files": 8,
                     "bytes": 1624 * MIB + 5000,
                     "examples": [
-                        {"partition": {"id": 4}, "files": 1, "bytes": 1024 * MIB},
-                        {"partition": {"id": 3}, "files": 2, "bytes": 600 * MIB},
-                        {"partition": {"id": 1}, "files": 5, "bytes": 5000},
+                        {"files": 1, "bytes": 1024 * MIB},
+                        {"files": 2, "bytes": 600 * MIB},
+                        {"files": 5, "bytes": 5000},
                     ],
                 }),
                 thresholds: serde_json::json!({
@@ -1286,7 +1283,7 @@ mod tests {
             FileSizes::of(128),
             None,
         );
-        assert_eq!(totals.missing_file_size, None);
+        assert!(!totals.missing_file_size);
 
         totals.add(
             &entry(
@@ -1309,7 +1306,7 @@ mod tests {
             None,
         );
 
-        assert_eq!(totals.missing_file_size.as_deref(), Some("negative"));
+        assert!(totals.missing_file_size);
         assert_eq!(totals.data_bytes, 0);
     }
 
