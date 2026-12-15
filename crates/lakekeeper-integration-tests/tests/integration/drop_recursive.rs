@@ -574,6 +574,382 @@ mod test {
             .unwrap_err();
         assert_eq!(e.error.code, 404);
     }
+
+    #[derive(Debug, Default)]
+    struct DropContractVerifier {
+        deny_ids: std::sync::Mutex<std::collections::HashSet<lakekeeper::service::TabularId>>,
+        use_batch_override: bool,
+        single_calls: std::sync::Mutex<Vec<lakekeeper::service::TabularId>>,
+        batch_calls: std::sync::Mutex<Vec<Vec<lakekeeper::service::TabularId>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl lakekeeper::service::contract_verification::ContractVerification for DropContractVerifier {
+        fn name(&self) -> &'static str {
+            "DropContractVerifier"
+        }
+
+        async fn check_table_updates(
+            &self,
+            _: &[iceberg::TableUpdate],
+            _: &iceberg::spec::TableMetadata,
+        ) -> std::result::Result<
+            lakekeeper::service::contract_verification::ContractVerificationOutcome,
+            iceberg_ext::catalog::rest::ErrorModel,
+        > {
+            Ok(lakekeeper::service::contract_verification::ContractVerificationOutcome::Clear {})
+        }
+
+        async fn check_view_updates(
+            &self,
+            _: &[iceberg_ext::catalog::rest::ViewUpdate],
+            _: &iceberg::spec::ViewMetadata,
+        ) -> std::result::Result<
+            lakekeeper::service::contract_verification::ContractVerificationOutcome,
+            iceberg_ext::catalog::rest::ErrorModel,
+        > {
+            Ok(lakekeeper::service::contract_verification::ContractVerificationOutcome::Clear {})
+        }
+
+        async fn check_drop(
+            &self,
+            tabular_id: lakekeeper::service::TabularId,
+        ) -> std::result::Result<
+            lakekeeper::service::contract_verification::ContractVerificationOutcome,
+            iceberg_ext::catalog::rest::ErrorModel,
+        > {
+            self.single_calls.lock().unwrap().push(tabular_id);
+            if self.deny_ids.lock().unwrap().contains(&tabular_id) {
+                Ok(
+                    lakekeeper::service::contract_verification::ContractVerificationOutcome::Violation {
+                        error_model: iceberg_ext::catalog::rest::ErrorModel::conflict(
+                            "Table or view is protected by a contract",
+                            "ContractViolation",
+                            None,
+                        ),
+                    },
+                )
+            } else {
+                Ok(lakekeeper::service::contract_verification::ContractVerificationOutcome::Clear {})
+            }
+        }
+
+        async fn check_drop_batch(
+            &self,
+            tabular_ids: &[lakekeeper::service::TabularId],
+        ) -> std::result::Result<
+            lakekeeper::service::contract_verification::ContractVerificationOutcome,
+            iceberg_ext::catalog::rest::ErrorModel,
+        > {
+            if !self.use_batch_override {
+                for &tabular_id in tabular_ids {
+                    let outcome = self.check_drop(tabular_id).await?;
+                    if matches!(
+                        outcome,
+                        lakekeeper::service::contract_verification::ContractVerificationOutcome::Violation { .. }
+                    ) {
+                        return Ok(outcome);
+                    }
+                }
+                return Ok(
+                    lakekeeper::service::contract_verification::ContractVerificationOutcome::Clear {},
+                );
+            }
+            self.batch_calls.lock().unwrap().push(tabular_ids.to_vec());
+            let denied = self.deny_ids.lock().unwrap();
+            if tabular_ids.iter().any(|id| denied.contains(id)) {
+                Ok(
+                    lakekeeper::service::contract_verification::ContractVerificationOutcome::Violation {
+                        error_model: iceberg_ext::catalog::rest::ErrorModel::conflict(
+                            "Table or view is protected by a contract",
+                            "ContractViolation",
+                            None,
+                        ),
+                    },
+                )
+            } else {
+                Ok(lakekeeper::service::contract_verification::ContractVerificationOutcome::Clear {})
+            }
+        }
+
+        async fn check_rename(
+            &self,
+            _: lakekeeper::service::TabularId,
+            _: &iceberg::TableIdent,
+        ) -> std::result::Result<
+            lakekeeper::service::contract_verification::ContractVerificationOutcome,
+            iceberg_ext::catalog::rest::ErrorModel,
+        > {
+            Ok(lakekeeper::service::contract_verification::ContractVerificationOutcome::Clear {})
+        }
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_recursive_drop_checks_contract_verifiers_for_tables_and_views(pool: PgPool) {
+        use std::{collections::HashSet, sync::Arc};
+
+        use lakekeeper::{
+            api::iceberg::v1::DataAccess,
+            service::{TabularId, contract_verification::ContractVerifiers},
+        };
+        use lakekeeper_integration_tests::{
+            create_generic_table, create_table_request, create_view_request,
+        };
+
+        let setup = setup_drop_test(pool, 1, 1, 1, TabularDeleteProfile::Hard {}).await;
+        let mut ctx = setup.ctx;
+        let warehouse = setup.warehouse;
+        let prefix = warehouse.warehouse_id.to_string();
+
+        let sub_ns_ident =
+            NamespaceIdent::from_vec(vec!["ns0".to_string(), "sub".to_string()]).unwrap();
+        CatalogServer::create_namespace(
+            Some(Prefix(prefix.clone())),
+            CreateNamespaceRequest {
+                namespace: sub_ns_ident.clone(),
+                properties: None,
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+
+        let sub_ns_params = NamespaceParameters {
+            prefix: Some(Prefix(prefix.clone())),
+            namespace: sub_ns_ident.clone(),
+        };
+        let sub_tab = CatalogServer::create_table(
+            sub_ns_params.clone(),
+            create_table_request(Some("sub_tab".to_string()), Some(false)),
+            DataAccess::not_specified(),
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        let sub_view_resp = CatalogServer::create_view(
+            sub_ns_params,
+            create_view_request(Some("sub_view"), None),
+            ctx.clone(),
+            DataAccess::not_specified(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        create_generic_table(ctx.clone(), &prefix, "ns0", "gt0")
+            .await
+            .unwrap();
+
+        let ns0_params = NamespaceParameters {
+            prefix: Some(Prefix(prefix.clone())),
+            namespace: NamespaceIdent::new("ns0".to_string()),
+        };
+        let root_tables = CatalogServer::list_tables(
+            ns0_params.clone(),
+            ListTablesQuery {
+                page_token: PageToken::NotSpecified,
+                page_size: None,
+                return_uuids: true,
+                return_protection_status: false,
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        let root_views = CatalogServer::list_views(
+            ns0_params.clone(),
+            ListTablesQuery {
+                page_token: PageToken::NotSpecified,
+                page_size: None,
+                return_uuids: true,
+                return_protection_status: false,
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+
+        let root_tab_id = TabularId::Table(TableId::from(
+            *root_tables.table_uuids.as_deref().unwrap().first().unwrap(),
+        ));
+        let root_view_id = TabularId::View(lakekeeper::service::ViewId::from(
+            *root_views.table_uuids.as_deref().unwrap().first().unwrap(),
+        ));
+        let sub_tab_id = TabularId::Table(sub_tab.metadata.uuid().into());
+        let sub_view_id = TabularId::View(sub_view_resp.metadata.uuid().into());
+
+        // 1. Verifier implementing only check_drop blocks recursive drop when nested view has contract.
+        let single_verifier = Arc::new(DropContractVerifier {
+            deny_ids: std::sync::Mutex::new(HashSet::from([sub_view_id])),
+            use_batch_override: false,
+            ..Default::default()
+        });
+        ctx.v1_state.contract_verifiers = ContractVerifiers::new(vec![single_verifier.clone()]);
+
+        let err = drop_namespace(
+            ctx.clone(),
+            NamespaceDropFlags {
+                force: false,
+                purge: true,
+                recursive: true,
+            },
+            ns0_params.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (409, "ContractViolation")
+        );
+
+        // Everything remains intact after rollback.
+        CatalogServer::namespace_exists(ns0_params.clone(), ctx.clone(), random_request_metadata())
+            .await
+            .unwrap();
+        CatalogServer::namespace_exists(
+            NamespaceParameters {
+                prefix: Some(Prefix(prefix.clone())),
+                namespace: sub_ns_ident.clone(),
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        let remaining_tables = CatalogServer::list_tables(
+            ns0_params.clone(),
+            ListTablesQuery {
+                page_token: PageToken::NotSpecified,
+                page_size: None,
+                return_uuids: false,
+                return_protection_status: false,
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(remaining_tables.identifiers.len(), 1);
+
+        // 2. Batch verifier receives all tables and views (excluding generic table) in one call.
+        let batch_verifier = Arc::new(DropContractVerifier {
+            deny_ids: std::sync::Mutex::new(HashSet::from([root_tab_id])),
+            use_batch_override: true,
+            ..Default::default()
+        });
+        ctx.v1_state.contract_verifiers = ContractVerifiers::new(vec![batch_verifier.clone()]);
+
+        let err = drop_namespace(
+            ctx.clone(),
+            NamespaceDropFlags {
+                force: false,
+                purge: true,
+                recursive: true,
+            },
+            ns0_params.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (409, "ContractViolation")
+        );
+        let batches = batch_verifier.batch_calls.lock().unwrap().clone();
+        assert_eq!(batches.len(), 1);
+        let checked_set: HashSet<_> = batches[0].iter().copied().collect();
+        assert_eq!(
+            checked_set,
+            HashSet::from([root_tab_id, root_view_id, sub_tab_id, sub_view_id])
+        );
+
+        // Clearing the contract lets recursive drop succeed.
+        batch_verifier.deny_ids.lock().unwrap().clear();
+        drop_namespace(
+            ctx.clone(),
+            NamespaceDropFlags {
+                force: false,
+                purge: true,
+                recursive: true,
+            },
+            ns0_params.clone(),
+        )
+        .await
+        .unwrap();
+
+        let err = CatalogServer::namespace_exists(ns0_params, ctx, random_request_metadata())
+            .await
+            .unwrap_err();
+        assert_eq!(err.error.code, 404);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_recursive_force_drop_under_soft_delete_checks_contract_verifiers(pool: PgPool) {
+        use std::{collections::HashSet, sync::Arc};
+
+        use lakekeeper::service::{TabularId, contract_verification::ContractVerifiers};
+
+        let setup = setup_drop_test(
+            pool,
+            1,
+            0,
+            1,
+            TabularDeleteProfile::Soft {
+                expiration_seconds: chrono::TimeDelta::seconds(3600),
+            },
+        )
+        .await;
+        let mut ctx = setup.ctx;
+        let warehouse = setup.warehouse;
+        let prefix = warehouse.warehouse_id.to_string();
+        let ns0_params = NamespaceParameters {
+            prefix: Some(Prefix(prefix)),
+            namespace: NamespaceIdent::new("ns0".to_string()),
+        };
+        let tables = CatalogServer::list_tables(
+            ns0_params.clone(),
+            ListTablesQuery {
+                page_token: PageToken::NotSpecified,
+                page_size: None,
+                return_uuids: true,
+                return_protection_status: false,
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        let tab_id = TabularId::Table(TableId::from(
+            *tables.table_uuids.as_deref().unwrap().first().unwrap(),
+        ));
+        let verifier = Arc::new(DropContractVerifier {
+            deny_ids: std::sync::Mutex::new(HashSet::from([tab_id])),
+            use_batch_override: false,
+            ..Default::default()
+        });
+        ctx.v1_state.contract_verifiers = ContractVerifiers::new(vec![verifier]);
+
+        let err = drop_namespace(
+            ctx.clone(),
+            NamespaceDropFlags {
+                force: true,
+                purge: true,
+                recursive: true,
+            },
+            ns0_params.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (409, "ContractViolation")
+        );
+        CatalogServer::namespace_exists(ns0_params, ctx, random_request_metadata())
+            .await
+            .unwrap();
+    }
 }
 
 struct DropSetup {

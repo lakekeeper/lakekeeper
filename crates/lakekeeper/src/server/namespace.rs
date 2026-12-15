@@ -35,6 +35,7 @@ use crate::{
             CatalogWarehouseAction, GrantResource, NamespaceParent, emit_bootstrap_grants_async,
             write_bootstrap_grants,
         },
+        contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
             APIEventContext, EventDispatcher, NamespaceOrWarehouseAPIContext,
             context::{ResolvedNamespace, Unresolved, authz_to_error_no_audit},
@@ -558,12 +559,11 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
         let (event_ctx, namespace) = event_ctx.record_authorization_result(authz_result)?;
-        let authorizer = state.v1_state.authz;
         // Namespaces have no soft-deleted state, so a recursive delete hard-deletes every
         // tabular below, dropped ones included.
         if flags.recursive && namespace.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
-                &authorizer,
+                &state.v1_state.authz,
                 event_ctx.request_metadata_arc(),
                 event_ctx.dispatcher().clone(),
                 &namespace.to_warehouse_scope(),
@@ -579,12 +579,12 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         //  ------------------- BUSINESS LOGIC -------------------
         let namespace_id = namespace.namespace_id();
-        let t = WriteTransaction::<C>::begin(state.v1_state.catalog).await?;
+        let t = WriteTransaction::<C>::begin(state.v1_state.catalog.clone()).await?;
         let namespace_locations = if flags.recursive {
             // recursive drop commits its own transaction
-            try_recursive_drop::<_, C>(
+            try_recursive_drop::<_, C, _>(
                 flags,
-                authorizer,
+                &state.v1_state,
                 &warehouse,
                 t,
                 namespace_id,
@@ -595,7 +595,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         } else {
             drop_empty_namespace::<_, C>(
                 flags,
-                &authorizer,
+                &state.v1_state.authz,
                 warehouse_id,
                 t,
                 namespace_id,
@@ -810,9 +810,9 @@ async fn drop_empty_namespace<A: Authorizer, C: CatalogStore>(
     Ok(drop_info.namespace_locations)
 }
 
-async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
+async fn try_recursive_drop<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     flags: NamespaceDropFlags,
-    authorizer: A,
+    state: &State<A, C, S>,
     warehouse: &ResolvedWarehouse,
     mut t: WriteTransaction<C>,
     namespace_id: NamespaceId,
@@ -830,6 +830,28 @@ async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
     {
         let drop_info =
             C::drop_namespace(warehouse.warehouse_id, namespace_id, flags, &mut t).await?;
+
+        let tabular_ids: Vec<TabularId> = drop_info
+            .child_tables
+            .iter()
+            .filter(|child| matches!(child.tabular_id, TabularId::Table(_) | TabularId::View(_)))
+            .map(|child| child.tabular_id)
+            .collect();
+        if !tabular_ids.is_empty()
+            && let Err(error) = state
+                .contract_verifiers
+                .check_drop_batch(&tabular_ids)
+                .await
+                .and_then(ContractVerificationOutcome::into_result)
+        {
+            t.rollback()
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!("Rollback failed after contract verification failure: {e}");
+                })
+                .ok();
+            return Err(error.into());
+        }
 
         C::cancel_scheduled_tasks(
             None,
@@ -872,7 +894,8 @@ async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
 
         // namespace is gone from catalog, we should not return an error to the client if we fail to
         // delete it from the authorizer.
-        authorizer
+        state
+            .authz
             .delete_namespace(request_metadata, namespace_id)
             .await
             .inspect_err(|err| {
@@ -881,7 +904,7 @@ async fn try_recursive_drop<A: Authorizer, C: CatalogStore>(
             .ok();
 
         delete_children_from_authorizer(
-            &authorizer,
+            &state.authz,
             request_metadata,
             warehouse.warehouse_id,
             drop_info.child_tables,
