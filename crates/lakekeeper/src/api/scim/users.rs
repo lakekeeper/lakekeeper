@@ -1,0 +1,267 @@
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{
+        Path, Query, State as AxumState,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use lakekeeper::{
+    config::ScimRuntimeConfig,
+    service::{CatalogStore, SecretStore, State, authz::Authorizer},
+};
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use crate::{
+    api::{
+        ApiContext,
+        RequestMetadata,
+        scim::{
+            error::{ScimError, ScimResult},
+            finish_scim_authorization,
+            patch::{ScimPatchRequest, parse_patch_request},
+            types::{
+                ScimListQuery, ScimListResponse, ScimUserRequest, ScimUserResponse,
+            },
+        },
+    },
+    service::{self, scim::derive_user_id},
+    service::events::{APIEventContext, context::ScimAction},
+};
+
+fn parse_json<T: DeserializeOwned>(payload: Result<Json<T>, JsonRejection>) -> ScimResult<T> {
+    payload
+        .map(|Json(value)| value)
+        .map_err(|rejection| ScimError::invalid_syntax(rejection.body_text()))
+}
+
+fn parse_id(id: &str) -> ScimResult<Uuid> {
+    Uuid::parse_str(id).map_err(|_| ScimError::not_found(format!("User `{id}` not found.")))
+}
+
+fn user_location(base_url: &str, user: &crate::service::ScimUser) -> String {
+    format!("{base_url}/scim/v2/Users/{}", user.id)
+}
+
+pub(crate) async fn list_users<C, A, S>(
+    AxumState(context): AxumState<ApiContext<State<A, C, S>>>,
+    axum::Extension(metadata): axum::Extension<RequestMetadata>,
+    axum::Extension(config): axum::Extension<Arc<ScimRuntimeConfig>>,
+    query: Result<Query<ScimListQuery>, QueryRejection>,
+) -> ScimResult<Response>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let _ = &config;
+    let query = query
+        .map(|Query(query)| query)
+        .map_err(|rejection| ScimError::invalid_value(rejection.body_text()))?;
+    let event_ctx = APIEventContext::for_server(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        ScimAction::ListUsers,
+        context.v1_state.authz.server_id(),
+    );
+    let result =
+        service::scim::list_users::<C>(context.v1_state.catalog.clone(), query).await;
+    let (_ctx, (users, total, pagination)) = finish_scim_authorization(event_ctx, result)?;
+    let base = metadata.base_url();
+    let responses = users
+        .into_iter()
+        .map(|user| {
+            let location = user_location(base, &user);
+            ScimUserResponse::from_user(&user, location)
+        })
+        .collect();
+    Ok(crate::api::scim::json_response(ScimListResponse::new(
+        responses,
+        total,
+        &pagination,
+    )))
+}
+
+pub(crate) async fn get_user<C, A, S>(
+    AxumState(context): AxumState<ApiContext<State<A, C, S>>>,
+    axum::Extension(metadata): axum::Extension<RequestMetadata>,
+    axum::Extension(_config): axum::Extension<Arc<ScimRuntimeConfig>>,
+    Path(id): Path<String>,
+) -> ScimResult<Response>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let scim_id = parse_id(&id)?;
+    let event_ctx = APIEventContext::for_server(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        ScimAction::GetUser,
+        context.v1_state.authz.server_id(),
+    );
+    let result = service::scim::get_user::<C>(context.v1_state.catalog.clone(), scim_id).await;
+    let (_ctx, user) = finish_scim_authorization(event_ctx, result)?;
+    let location = user_location(metadata.base_url(), &user);
+    Ok(crate::api::scim::json_response(ScimUserResponse::from_user(
+        &user, location,
+    )))
+}
+
+pub(crate) async fn create_user<C, A, S>(
+    AxumState(context): AxumState<ApiContext<State<A, C, S>>>,
+    axum::Extension(metadata): axum::Extension<RequestMetadata>,
+    axum::Extension(config): axum::Extension<Arc<ScimRuntimeConfig>>,
+    payload: Result<Json<ScimUserRequest>, JsonRejection>,
+) -> ScimResult<Response>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let request = parse_json(payload)?;
+    let base = metadata.base_url().to_string();
+    let user_id = match derive_user_id(&config, &request) {
+        Ok(user_id) => user_id,
+        Err(error) => {
+            let event_ctx = APIEventContext::for_server(
+                Arc::new(metadata),
+                context.v1_state.events.clone(),
+                ScimAction::CreateUser,
+                context.v1_state.authz.server_id(),
+            );
+            event_ctx.record_early_authorization_failure(error.clone());
+            return Err(error);
+        }
+    };
+    let event_ctx = APIEventContext::for_user(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        Arc::new(user_id),
+        ScimAction::CreateUser,
+    );
+    let result =
+        service::scim::create_user(&context, &config, Arc::new(metadata), request).await;
+    let (_ctx, user) = finish_scim_authorization(event_ctx, result)?;
+    let location = user_location(&base, &user);
+    let body = ScimUserResponse::from_user(&user, location.clone());
+    let mut response = crate::api::scim::json_response(body);
+    *response.status_mut() = StatusCode::CREATED;
+    response.headers_mut().insert(
+        header::LOCATION,
+        HeaderValue::from_str(&location)
+            .map_err(|_| ScimError::internal("Could not build the resource location."))?,
+    );
+    Ok(response)
+}
+
+pub(crate) async fn replace_user<C, A, S>(
+    AxumState(context): AxumState<ApiContext<State<A, C, S>>>,
+    axum::Extension(metadata): axum::Extension<RequestMetadata>,
+    axum::Extension(config): axum::Extension<Arc<ScimRuntimeConfig>>,
+    Path(id): Path<String>,
+    payload: Result<Json<ScimUserRequest>, JsonRejection>,
+) -> ScimResult<Response>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let scim_id = parse_id(&id)?;
+    let request = parse_json(payload)?;
+    if let Some(body_id) = request.id.as_deref()
+        && body_id != id
+    {
+        return Err(ScimError::invalid_value("Resource id must match the request path."));
+    }
+    let event_ctx = APIEventContext::for_server(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        ScimAction::UpdateUser,
+        context.v1_state.authz.server_id(),
+    );
+    let result = service::scim::replace_user(
+        &context,
+        &config,
+        Arc::new(metadata.clone()),
+        scim_id,
+        request,
+    )
+    .await;
+    let (_ctx, user) = finish_scim_authorization(event_ctx, result)?;
+    let location = user_location(metadata.base_url(), &user);
+    Ok(crate::api::scim::json_response(ScimUserResponse::from_user(
+        &user, location,
+    )))
+}
+
+pub(crate) async fn patch_user<C, A, S>(
+    AxumState(context): AxumState<ApiContext<State<A, C, S>>>,
+    axum::Extension(metadata): axum::Extension<RequestMetadata>,
+    axum::Extension(config): axum::Extension<Arc<ScimRuntimeConfig>>,
+    Path(id): Path<String>,
+    payload: Result<Json<ScimPatchRequest>, JsonRejection>,
+) -> ScimResult<Response>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let scim_id = parse_id(&id)?;
+    let request = parse_json(payload)?;
+    let event_ctx = APIEventContext::for_server(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        ScimAction::UpdateUser,
+        context.v1_state.authz.server_id(),
+    );
+    let result = async {
+        let operations = parse_patch_request(&request)?;
+        service::scim::patch_user(
+            &context,
+            &config,
+            Arc::new(metadata.clone()),
+            scim_id,
+            &operations,
+        )
+        .await
+    }
+    .await;
+    let (_ctx, user) = finish_scim_authorization(event_ctx, result)?;
+    let location = user_location(metadata.base_url(), &user);
+    Ok(crate::api::scim::json_response(ScimUserResponse::from_user(
+        &user, location,
+    )))
+}
+
+pub(crate) async fn delete_user<C, A, S>(
+    AxumState(context): AxumState<ApiContext<State<A, C, S>>>,
+    axum::Extension(metadata): axum::Extension<RequestMetadata>,
+    axum::Extension(_config): axum::Extension<Arc<ScimRuntimeConfig>>,
+    Path(id): Path<String>,
+) -> ScimResult<Response>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let scim_id = parse_id(&id)?;
+    let event_ctx = APIEventContext::for_server(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        ScimAction::DeleteUser,
+        context.v1_state.authz.server_id(),
+    );
+    let result = service::scim::delete_user::<C, A, S>(
+        &context,
+        Arc::new(metadata),
+        scim_id,
+    )
+    .await;
+    finish_scim_authorization(event_ctx, result)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}

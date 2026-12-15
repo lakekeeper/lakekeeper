@@ -10,6 +10,13 @@ use lakekeeper::{
     service::{CatalogStore, SecretStore, State, authz::Authorizer},
 };
 use serde::Serialize;
+use crate::{
+    api::scim::error::{ScimError, ScimResult},
+    service::events::{
+        APIEventContext,
+        context::{APIEventActions, ResolutionState, UserProvidedEntity},
+    },
+};
 
 use crate::api::ApiContext;
 
@@ -19,6 +26,30 @@ pub(crate) mod error;
 pub(crate) mod filter;
 pub(crate) mod patch;
 pub(crate) mod types;
+pub(crate) mod users;
+
+pub(crate) fn finish_scim_authorization<P, R, A, T>(
+    event_ctx: APIEventContext<P, R, A, crate::service::events::context::AuthzUnchecked>,
+    result: ScimResult<T>,
+) -> ScimResult<(APIEventContext<P, R, A, crate::service::events::context::AuthzChecked>, T)>
+where
+    P: UserProvidedEntity,
+    R: ResolutionState,
+    A: APIEventActions,
+{
+    match result {
+        Ok(value) => event_ctx
+            .record_authorization_result::<_, ScimError>(Ok(value))
+            .map_err(|error| {
+                tracing::error!(error = %error, "SCIM authorization record failed");
+                ScimError::internal("The provisioning operation failed.")
+            }),
+        Err(error) => {
+            event_ctx.record_early_authorization_failure(error.clone());
+            Err(error)
+        }
+    }
+}
 
 pub(crate) fn json_response<T: Serialize>(value: T) -> Response {
     let mut response = axum::Json(value).into_response();
@@ -35,14 +66,24 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
+    let config = Arc::new(config);
     Router::new()
         .route("/ServiceProviderConfig", get(discovery::service_provider_config))
         .route("/ResourceTypes", get(discovery::resource_types))
         .route("/ResourceTypes/{id}", get(discovery::resource_type))
         .route("/Schemas", get(discovery::schemas))
         .route("/Schemas/{id}", get(discovery::schema))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(config),
-            auth::scim_auth_middleware,
-        ))
+        .route(
+            "/Users",
+            get(users::list_users).post(users::create_user),
+        )
+        .route(
+            "/Users/{id}",
+            get(users::get_user)
+                .put(users::replace_user)
+                .patch(users::patch_user)
+                .delete(users::delete_user),
+        )
+        .layer(axum::Extension(Arc::clone(&config)))
+        .layer(middleware::from_fn_with_state(config, auth::scim_auth_middleware))
 }

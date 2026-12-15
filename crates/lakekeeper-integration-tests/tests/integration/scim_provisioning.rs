@@ -1,0 +1,481 @@
+use http::{Method, StatusCode, header};
+use lakekeeper::ScimSubjectAttribute;
+use lakekeeper_integration_tests::{
+    SCIM_TOKEN, build_router, scim_request, setup_scim_harness,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+fn user_body(user_name: &str, external_id: &str) -> serde_json::Value {
+    json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": user_name,
+        "externalId": external_id,
+        "displayName": "Alice",
+        "name": {"givenName": "Alice", "familyName": "Example"},
+        "emails": [{"value": "alice@example.com", "type": "work", "primary": true}],
+        "active": true
+    })
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_scim_user_provisions_lakekeeper_user(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let (status, headers, body) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    Uuid::parse_str(&id).unwrap();
+    assert_eq!(
+        body["schemas"],
+        json!(["urn:ietf:params:scim:schemas:core:2.0:User"])
+    );
+    assert_eq!(body["userName"], "alice@example.com");
+    assert_eq!(body["externalId"], "subject-1");
+    assert_eq!(body["displayName"], "Alice");
+    assert_eq!(body["name"]["givenName"], "Alice");
+    assert_eq!(body["name"]["familyName"], "Example");
+    assert_eq!(body["emails"][0]["value"], "alice@example.com");
+    assert_eq!(body["active"], true);
+    assert_eq!(body["meta"]["resourceType"], "User");
+    let expected_location = format!("http://localhost/scim/v2/Users/{id}");
+    assert_eq!(body["meta"]["location"], expected_location);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap().to_str().unwrap(),
+        expected_location
+    );
+
+    let (user_id, name, email, last_updated): (String, String, Option<String>, String) =
+        sqlx::query_as(
+            "SELECT id, name, email, last_updated_with::text FROM users WHERE id = $1",
+        )
+        .bind("oidc~subject-1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(user_id, "oidc~subject-1");
+    assert_eq!(name, "Alice");
+    assert_eq!(email.as_deref(), Some("alice@example.com"));
+    assert_eq!(last_updated, "role-provider");
+
+    let (mapped_id, mapped_user_id, user_name, external_id, display_name, given_name, family_name, email, active): (
+        Uuid, String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, bool,
+    ) = sqlx::query_as(
+        "SELECT id, user_id, user_name, external_id, display_name, given_name, family_name, email, active \
+         FROM scim_user WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(mapped_id.to_string(), id);
+    assert_eq!(mapped_user_id, "oidc~subject-1");
+    assert_eq!(user_name, "alice@example.com");
+    assert_eq!(external_id.as_deref(), Some("subject-1"));
+    assert_eq!(display_name, "Alice");
+    assert_eq!(given_name.as_deref(), Some("Alice"));
+    assert_eq!(family_name.as_deref(), Some("Example"));
+    assert_eq!(email.as_deref(), Some("alice@example.com"));
+    assert!(active);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_scim_user_rejects_duplicate_user_name_and_external_id(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-2")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["scimType"], "uniqueness");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = 'oidc~subject-2'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("bob@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["scimType"], "uniqueness");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = 'oidc~subject-1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_scim_user_requires_configured_subject_attribute(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let mut body = user_body("alice@example.com", "subject-1");
+    body.as_object_mut().unwrap().remove("externalId");
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(response["scimType"], "invalidValue");
+
+    let mut config = h.config.clone();
+    config.subject_attribute = ScimSubjectAttribute::UserName;
+    let router = build_router(h.ctx.clone(), config).await;
+    let mut body = user_body("alice@example.com", "ignored");
+    body.as_object_mut().unwrap().remove("externalId");
+    let (status, _, response) = scim_request(
+        &router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    let (id, name): (String, String) =
+        sqlx::query_as("SELECT id, name FROM users WHERE id = 'oidc~alice@example.com'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(id, "oidc~alice@example.com");
+    assert_eq!(name, "Alice");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_scim_user_adopts_existing_lakekeeper_user(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO users (id, name, user_type, last_updated_with) \
+         VALUES ('oidc~subject-1', 'Old Name', 'human', 'create-endpoint')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["displayName"], "Alice");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = 'oidc~subject-1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = 'oidc~subject-1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "Alice");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn put_and_patch_update_user_fields(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let put_body = json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "id": id,
+        "userName": "alice2@example.com",
+        "externalId": "subject-1",
+        "displayName": "Alice Two",
+        "name": {"givenName": "Alice", "familyName": "Two"},
+        "emails": [{"value": "alice2@example.com", "primary": true}],
+        "active": true
+    });
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PUT,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(put_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["userName"], "alice2@example.com");
+    assert_eq!(body["displayName"], "Alice Two");
+    assert_eq!(body["name"]["familyName"], "Two");
+    assert_eq!(body["emails"][0]["value"], "alice2@example.com");
+
+    let patch_body = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [
+            {"op": "replace", "path": "displayName", "value": "Alice Three"},
+            {"op": "replace", "path": "name.givenName", "value": "Alicia"},
+            {"op": "remove", "path": "name.familyName"},
+            {"op": "replace", "path": "emails[type eq \"work\"].value", "value": "alicia@example.com"},
+            {"op": "replace", "path": "active", "value": "False"}
+        ]
+    });
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(patch_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["displayName"], "Alice Three");
+    assert_eq!(body["name"]["givenName"], "Alicia");
+    assert!(body["name"].get("familyName").is_none());
+    assert_eq!(body["emails"][0]["value"], "alicia@example.com");
+    assert_eq!(body["active"], false);
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [
+                {"op": "replace", "path": "active", "value": true},
+                {"op": "replace", "path": "externalId", "value": "other-subject"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "mutability");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn deactivate_and_delete_user_remove_assignments_and_grants(pool: PgPool) {
+    let h = setup_scim_harness(pool.clone(), ScimSubjectAttribute::ExternalId).await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let (status, _, role_body) = scim_request(
+        &h.router,
+        Method::POST,
+        "/management/v1/role",
+        Some(lakekeeper_integration_tests::OIDC_TOKEN),
+        Some(json!({"name": "test-role"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{role_body}");
+    let role_id = role_body["id"].as_str().unwrap().to_string();
+    let (status, _, member_body) = scim_request(
+        &h.router,
+        Method::POST,
+        &format!("/management/v1/role/{role_id}/members"),
+        Some(lakekeeper_integration_tests::OIDC_TOKEN),
+        Some(json!({"members": [{"type": "user", "id": "oidc~subject-1"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{member_body}");
+    sqlx::query(
+        "INSERT INTO grant_assignment (principal_type, user_id, privilege, resource_type) \
+         VALUES ('user', 'oidc~subject-1', 'list_users', 'server')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": false}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], false);
+    let (assignments, grants): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM role_assignment WHERE user_id = 'oidc~subject-1'), \
+                (SELECT COUNT(*) FROM grant_assignment WHERE user_id = 'oidc~subject-1')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((assignments, grants), (0, 0));
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(deleted);
+    let mapping_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scim_user WHERE id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mapping_count, 1);
+
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": true}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], true);
+    let (deleted, assignments, grants): (bool, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT deleted_at IS NOT NULL FROM users WHERE id = 'oidc~subject-1'), \
+                (SELECT COUNT(*) FROM role_assignment WHERE user_id = 'oidc~subject-1'), \
+                (SELECT COUNT(*) FROM grant_assignment WHERE user_id = 'oidc~subject-1')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((deleted, assignments, grants), (false, 0, 0));
+
+    let (status, _, _) = scim_request(
+        &h.router,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::GET,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let mapping_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scim_user WHERE id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mapping_count, 0);
+
+    let (status, _, recreated) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{recreated}");
+    let new_id = recreated["id"].as_str().unwrap();
+    assert_ne!(new_id, id);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn list_users_supports_filters_and_pagination(pool: PgPool) {
+    let h = setup_scim_harness(pool, ScimSubjectAttribute::ExternalId).await;
+    for (user_name, external_id) in [("alice@example.com", "subject-1"), ("bob@example.com", "subject-2")] {
+        let (status, _, body) = scim_request(
+            &h.router,
+            Method::POST,
+            "/scim/v2/Users",
+            Some(SCIM_TOKEN),
+            Some(user_body(user_name, external_id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let uri = "/scim/v2/Users?filter=userName%20eq%20%22alice%40example.com%22";
+    let (status, _, body) = scim_request(&h.router, Method::GET, uri, Some(SCIM_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalResults"], 1);
+    assert_eq!(body["itemsPerPage"], 1);
+    assert_eq!(body["Resources"][0]["userName"], "alice@example.com");
+
+    let uri = "/scim/v2/Users?filter=externalId%20eq%20%22subject-2%22";
+    let (status, _, body) = scim_request(&h.router, Method::GET, uri, Some(SCIM_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalResults"], 1);
+    assert_eq!(body["Resources"][0]["externalId"], "subject-2");
+
+    let uri = "/scim/v2/Users?startIndex=1&count=1";
+    let (status, _, body) = scim_request(&h.router, Method::GET, uri, Some(SCIM_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalResults"], 2);
+    assert_eq!(body["startIndex"], 1);
+    assert_eq!(body["itemsPerPage"], 1);
+    assert_eq!(body["Resources"].as_array().unwrap().len(), 1);
+
+    let uri = "/scim/v2/Users?startIndex=2&count=1";
+    let (status, _, body) = scim_request(&h.router, Method::GET, uri, Some(SCIM_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["startIndex"], 2);
+    assert_eq!(body["itemsPerPage"], 1);
+
+    let uri = "/scim/v2/Users?count=0";
+    let (status, _, body) = scim_request(&h.router, Method::GET, uri, Some(SCIM_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["totalResults"], 2);
+    assert_eq!(body["itemsPerPage"], 0);
+    assert!(body["Resources"].as_array().unwrap().is_empty());
+
+    let uri = "/scim/v2/Users?filter=userName%20co%20%22a%22";
+    let (status, _, body) = scim_request(&h.router, Method::GET, uri, Some(SCIM_TOKEN), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "invalidFilter");
+
+    let uri = "/scim/v2/Users?startIndex=0";
+    let (status, _, body) = scim_request(&h.router, Method::GET, uri, Some(SCIM_TOKEN), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scimType"], "invalidValue");
+}

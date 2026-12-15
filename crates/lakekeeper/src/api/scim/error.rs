@@ -77,6 +77,25 @@ impl ScimError {
     }
 }
 
+impl crate::service::events::AuthorizationFailureSource for ScimError {
+    fn to_failure_reason(&self) -> crate::service::events::AuthorizationFailureReason {
+        use crate::service::events::AuthorizationFailureReason;
+        match self.status {
+            StatusCode::NOT_FOUND => AuthorizationFailureReason::ResourceNotFound,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => AuthorizationFailureReason::ActionForbidden,
+            _ => AuthorizationFailureReason::InvalidRequestData,
+        }
+    }
+
+    fn into_error_model(self) -> iceberg_ext::catalog::rest::ErrorModel {
+        iceberg_ext::catalog::rest::ErrorModel::builder()
+            .code(self.status.as_u16())
+            .r#type("ScimError".to_string())
+            .message(self.detail)
+            .build()
+    }
+}
+
 impl IntoResponse for ScimError {
     fn into_response(self) -> Response {
         let body = ScimErrorBody {

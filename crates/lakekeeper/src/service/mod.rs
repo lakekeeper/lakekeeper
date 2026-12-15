@@ -15,6 +15,7 @@ pub mod maintenance_mode;
 pub(crate) mod request_project;
 pub mod requested_objects;
 pub mod secrets;
+pub(crate) mod scim;
 pub mod storage;
 pub mod task_configs;
 pub mod tasks;
