@@ -665,6 +665,9 @@ pub enum TaskFilter {
         project_id: ArcProjectId,
         include_sub_tasks: bool,
     },
+    /// Every task of the server, in all projects and warehouses. Only code sets this filter:
+    /// no API route lists the tasks of the whole server.
+    Server,
 }
 
 #[derive(Debug, Clone, PartialEq)]
