@@ -1305,6 +1305,22 @@ LAKEKEEPER__ROLE_PROVIDER_FILE=/etc/lakekeeper/role-providers.toml
 > LAKEKEEPER__ROLE_PROVIDER__CORPORATE__BIND_PASSWORD=s3cr3t
 > ```
 
+### SCIM Provisioning
+
+Lakekeeper can serve an inbound SCIM 2.0 API under `/scim/v2` so a SCIM-capable identity provider can provision users and map its groups to project roles. See [SCIM Provisioning](./scim.md) for the identity-provider setup and the user and group behavior.
+
+All settings use the `LAKEKEEPER__SCIM__` prefix. SCIM is disabled by default. When enabled, set exactly one of `TOKEN` and `TOKEN_FILE`; the token is redacted from configuration logs.
+
+| Variable | Default | Description |
+|---|---|---|
+| `LAKEKEEPER__SCIM__ENABLED` | `false` | Serve the SCIM API at `/scim/v2`. |
+| `LAKEKEEPER__SCIM__TOKEN` | — | Static bearer token that authenticates SCIM requests. |
+| `LAKEKEEPER__SCIM__TOKEN_FILE` | — | Path to a file holding the static bearer token. The file is read at startup and the token is trimmed. |
+| `LAKEKEEPER__SCIM__IDP_ID` | `oidc` | Identity provider prefix for user IDs created by SCIM. When authentication is enabled, it must match a configured identity provider. |
+| `LAKEKEEPER__SCIM__PROJECT_ID` | default project | Project that contains roles created from SCIM groups. When no default project is configured, this must be set. |
+| `LAKEKEEPER__SCIM__PROVIDER_ID` | `scim` | Role provider namespace for SCIM-managed roles. `lakekeeper`, `system`, and namespaces already managed by another role provider are rejected. |
+| `LAKEKEEPER__SCIM__SUBJECT_ATTRIBUTE` | `external_id` | SCIM User attribute used as the subject in the Lakekeeper user ID: `external_id` or `user_name`. |
+
 ### Tokio Runtime Metrics
 
 Lakekeeper emits [Tokio Runtime Metrics](https://github.com/tokio-rs/tokio-metrics?tab=readme-ov-file#runtime-metrics) with a default report interval of 30 seconds. If necessary, this interval can be fine-tuned.

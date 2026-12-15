@@ -33,6 +33,7 @@ nav:
                 - Storage Layout: storage-layout.md
                 - Validation: storage-validation.md
           - authentication.md
+          - SCIM Provisioning: scim.md
           - Authorization:
                 - Overview: authorization.md
                 - OpenFGA: authorization-openfga.md
