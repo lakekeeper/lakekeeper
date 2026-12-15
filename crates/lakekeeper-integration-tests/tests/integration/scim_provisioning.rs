@@ -1300,6 +1300,216 @@ async fn delete_authorizer_cleanup_is_resumed_after_mapping_removal(pool: PgPool
 }
 
 #[lakekeeper_storage_postgres::db_test]
+async fn delete_resumes_pending_cleanup_when_read_replica_still_returns_mapping(pool: PgPool) {
+    let authorizer = HidingAuthorizer::new().with_delete_user_failures(3);
+    let h = setup_scim_harness_with_authorizer(
+        pool.clone(),
+        ScimSubjectAttribute::ExternalId,
+        authorizer.clone(),
+    )
+    .await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Capture the mapping as a lagging read replica would still see it.
+    sqlx::query("CREATE SCHEMA stale_scim")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE stale_scim.scim_user (LIKE public.scim_user)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO stale_scim.scim_user SELECT * FROM public.scim_user")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (status, _, response) = scim_request(
+        &h.router,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+    let (mapping_count, pending_count): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM scim_user WHERE id = $1), \
+                (SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1')",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((mapping_count, pending_count), (0, 1));
+
+    let stale_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path', 'stale_scim, public', false)")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let mut lagging_ctx = h.ctx.clone();
+    lagging_ctx.v1_state.catalog =
+        lakekeeper_storage_postgres::CatalogState::from_pools(stale_pool.clone(), pool.clone());
+    let lagging_router = build_router(lagging_ctx, h.config.clone()).await;
+
+    // The retry sees the stale mapping on read, but the authoritative write lookup
+    // confirms it is gone and resumes the pending cleanup.
+    let (status, _, response) = scim_request(
+        &lagging_router,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, 0);
+    assert_eq!(
+        authorizer.deleted_users(),
+        vec![lakekeeper::service::UserId::new_unchecked(
+            "oidc",
+            "subject-1"
+        )]
+    );
+
+    // Once neither the mapping nor a pending cleanup exists, the stale read still
+    // produces 404.
+    let (status, _, response) = scim_request(
+        &lagging_router,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{id}"),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    drop(lagging_router);
+    stale_pool.close().await;
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn cleanup_acknowledgement_preserves_newer_generation_marker(pool: PgPool) {
+    let (authorizer, mut cleanup_barrier) = HidingAuthorizer::new().with_delete_user_barrier();
+    let h = setup_scim_harness_with_authorizer(
+        pool.clone(),
+        ScimSubjectAttribute::ExternalId,
+        authorizer.clone(),
+    )
+    .await;
+    let (status, _, created) = scim_request(
+        &h.router,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(user_body("alice@example.com", "subject-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/scim/v2/Users/{id}");
+    let deactivate = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{"op": "replace", "path": "active", "value": false}]
+    });
+    let deactivation = {
+        let router = h.router.clone();
+        let uri = uri.clone();
+        let deactivate = deactivate.clone();
+        tokio::spawn(async move {
+            scim_request(
+                &router,
+                Method::PATCH,
+                &uri,
+                Some(SCIM_TOKEN),
+                Some(deactivate),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), cleanup_barrier.wait_started(1))
+        .await
+        .expect("deactivation starts authorizer cleanup");
+    let first_generation: i64 = sqlx::query_scalar(
+        "SELECT generation FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(first_generation, 1);
+
+    // Another replica records a newer cleanup marker while this cleanup is in flight.
+    let replacement_scim_id = Uuid::now_v7();
+    let next_generation: i64 = sqlx::query_scalar(
+        "UPDATE scim_user_cleanup SET scim_id = $1, \
+                generation = nextval('scim_user_cleanup_generation_seq'), updated_at = now() \
+         WHERE user_id = 'oidc~subject-1' RETURNING generation",
+    )
+    .bind(replacement_scim_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(next_generation, 2);
+    cleanup_barrier.release();
+
+    let (status, _, body) = deactivation.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (pending_scim_id, pending_generation): (Uuid, i64) = sqlx::query_as(
+        "SELECT scim_id, generation FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (pending_scim_id, pending_generation),
+        (replacement_scim_id, 2)
+    );
+
+    // The next retry cleans the newer marker and removes it.
+    cleanup_barrier.release();
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &uri,
+        Some(SCIM_TOKEN),
+        Some(deactivate),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, 0);
+    assert_eq!(authorizer.deleted_users().len(), 2);
+}
+
+#[lakekeeper_storage_postgres::db_test]
 async fn repeated_inactive_patch_retries_authorizer_cleanup(pool: PgPool) {
     let authorizer = HidingAuthorizer::new().with_delete_user_failures(3);
     let h = setup_scim_harness_with_authorizer(
@@ -1446,7 +1656,7 @@ async fn reactivation_completes_pending_cleanup_before_making_user_active(pool: 
 
 #[lakekeeper_storage_postgres::db_test]
 async fn concurrent_reactivation_waits_for_cleanup_remote_delete(pool: PgPool) {
-    let authorizer = HidingAuthorizer::new().with_delete_user_delay(Duration::from_millis(300));
+    let (authorizer, mut cleanup_barrier) = HidingAuthorizer::new().with_delete_user_barrier();
     let h = setup_scim_harness_with_authorizer(
         pool.clone(),
         ScimSubjectAttribute::ExternalId,
@@ -1486,23 +1696,10 @@ async fn concurrent_reactivation_waits_for_cleanup_remote_delete(pool: PgPool) {
             .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let pending_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            if pending_count == 1 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("deactivation commits its pending cleanup");
-    let activation = {
+    tokio::time::timeout(Duration::from_secs(5), cleanup_barrier.wait_started(1))
+        .await
+        .expect("deactivation starts authorizer cleanup");
+    let mut activation = {
         let router = h.router.clone();
         let uri = uri.clone();
         tokio::spawn(async move {
@@ -1516,7 +1713,14 @@ async fn concurrent_reactivation_waits_for_cleanup_remote_delete(pool: PgPool) {
             .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Hold the deactivation cleanup in delete_user until reactivation is observed
+    // to be waiting and the mapping is still inactive.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut activation)
+            .await
+            .is_err(),
+        "reactivation must wait for cleanup"
+    );
     assert!(!activation.is_finished());
     let active: bool = sqlx::query_scalar("SELECT active FROM scim_user WHERE id = $1")
         .bind(Uuid::parse_str(&id).unwrap())
@@ -1524,6 +1728,7 @@ async fn concurrent_reactivation_waits_for_cleanup_remote_delete(pool: PgPool) {
         .await
         .unwrap();
     assert!(!active);
+    cleanup_barrier.release();
 
     let (status, _, body) = deactivation.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1535,7 +1740,7 @@ async fn concurrent_reactivation_waits_for_cleanup_remote_delete(pool: PgPool) {
 
 #[lakekeeper_storage_postgres::db_test]
 async fn post_commit_cleanup_survives_dropped_request_future(pool: PgPool) {
-    let authorizer = HidingAuthorizer::new().with_delete_user_delay(Duration::from_millis(300));
+    let (authorizer, mut cleanup_barrier) = HidingAuthorizer::new().with_delete_user_barrier();
     let h = setup_scim_harness_with_authorizer(
         pool.clone(),
         ScimSubjectAttribute::ExternalId,
@@ -1559,26 +1764,29 @@ async fn post_commit_cleanup_survives_dropped_request_future(pool: PgPool) {
             scim_request(&router, Method::DELETE, &uri, Some(SCIM_TOKEN), None).await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (mapping_count, pending_count): (i64, i64) = sqlx::query_as(
-                "SELECT (SELECT COUNT(*) FROM scim_user WHERE id = $1), \
-                        (SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1')",
-            )
-            .bind(Uuid::parse_str(&id).unwrap())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            if mapping_count == 0 && pending_count == 1 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(Duration::from_secs(5), cleanup_barrier.wait_started(1))
+        .await
+        .expect("delete starts authorizer cleanup");
+    let (mapping_count, pending_count): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM scim_user WHERE id = $1), \
+                (SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1')",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_one(&pool)
     .await
-    .expect("delete commit is visible");
+    .unwrap();
+    assert_eq!((mapping_count, pending_count), (0, 1));
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM scim_user_cleanup WHERE user_id = 'oidc~subject-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, 1);
+    assert!(authorizer.deleted_users().is_empty());
+    cleanup_barrier.release();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

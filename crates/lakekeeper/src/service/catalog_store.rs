@@ -1753,6 +1753,7 @@ where
 
     async fn scim_delete_pending_user_cleanup_impl<'a>(
         user_id: &UserId,
+        generation: i64,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<bool, CatalogBackendError>;
 

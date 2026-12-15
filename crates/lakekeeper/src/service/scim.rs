@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex, Weak},
+    time::Duration,
 };
 
 use iceberg_ext::catalog::rest::ErrorModel;
@@ -560,23 +561,49 @@ async fn cleanup_user_db<C: CatalogStore>(
     Ok(Some((deleted, revoked_grants)))
 }
 
+const DELETE_USER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const DELETE_USER_MAX_ATTEMPTS: u32 = 3;
+
 async fn cleanup_user_authorizer<A: Authorizer>(
     authorizer: &A,
     metadata: &ArcRequestMetadata,
     user_id: &ServiceUserId,
 ) -> ScimResult<()> {
-    const MAX_ATTEMPTS: u32 = 3;
+    cleanup_user_authorizer_with_timeout(authorizer, metadata, user_id, DELETE_USER_ATTEMPT_TIMEOUT)
+        .await
+}
+
+async fn cleanup_user_authorizer_with_timeout<A: Authorizer>(
+    authorizer: &A,
+    metadata: &ArcRequestMetadata,
+    user_id: &ServiceUserId,
+    attempt_timeout: Duration,
+) -> ScimResult<()> {
     let mut last_error = None;
-    for attempt in 1..=MAX_ATTEMPTS {
-        match authorizer.delete_user(metadata, user_id.clone()).await {
-            Ok(()) => return Ok(()),
-            Err(error) => {
+    for attempt in 1..=DELETE_USER_MAX_ATTEMPTS {
+        match tokio::time::timeout(
+            attempt_timeout,
+            authorizer.delete_user(metadata, user_id.clone()),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => {
                 last_error = Some(error.error);
-                if attempt < MAX_ATTEMPTS {
-                    tokio::time::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)))
-                        .await;
-                }
             }
+            Err(_) => {
+                last_error = Some(ErrorModel::internal(
+                    format!(
+                        "Authorizer delete_user timed out after {}ms",
+                        attempt_timeout.as_millis()
+                    ),
+                    "SCIM",
+                    None,
+                ));
+            }
+        }
+        if attempt < DELETE_USER_MAX_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
         }
     }
     if let Some(error) = last_error {
@@ -622,18 +649,21 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let pending =
+    let Some(pending) =
         C::scim_get_pending_user_cleanup_by_user_id(user_id, context.v1_state.catalog.clone())
             .await
-            .map_err(|error| map_catalog_error(&error))?;
-    if pending.is_none() {
+            .map_err(|error| map_catalog_error(&error))?
+    else {
         return Ok(());
-    }
+    };
     cleanup_user_authorizer::<A>(&context.v1_state.authz, metadata, user_id).await?;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
-    C::scim_delete_pending_user_cleanup(user_id, &mut transaction)
+    // A zero-row acknowledgement means another replica already acknowledged this
+    // generation or recorded a newer one. Either way this generation's remote cleanup
+    // succeeded; leave a newer marker in place for its own cleanup.
+    C::scim_delete_pending_user_cleanup(user_id, pending.generation, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
     transaction.commit().await.map_err(map_api_error)
@@ -1036,10 +1066,19 @@ where
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
-    let existing = C::scim_lock_user(scim_id, &mut transaction)
+    let Some(existing) = C::scim_lock_user(scim_id, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?
-        .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
+    else {
+        transaction.rollback().await.map_err(map_api_error)?;
+        drop(lifecycle_guard);
+        let Some(user_id) =
+            pending_user_cleanup_user_id::<C>(context.v1_state.catalog.clone(), scim_id).await?
+        else {
+            return Err(ScimError::not_found(format!("User `{scim_id}` not found.")));
+        };
+        return resume_pending_user_cleanup::<C, A, S>(context, metadata, user_id).await;
+    };
     // The management API can reactivate a soft-deleted catalog user without updating
     // scim_user.active, so DELETE always runs the idempotent catalog cleanup and uses
     // its actual result to decide whether a user_deleted event is emitted.
@@ -1846,6 +1885,26 @@ mod tests {
     fn patch_ops(value: Value) -> Vec<ParsedPatchOperation> {
         let request: ScimPatchRequest = serde_json::from_value(value).unwrap();
         parse_patch_request(&request).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cleanup_user_authorizer_times_out_each_attempt() {
+        let (authorizer, barrier) =
+            crate::service::authz::tests::HidingAuthorizer::new().with_delete_user_barrier();
+        let metadata = Arc::new(crate::api::RequestMetadata::new_unauthenticated());
+        let user_id = ServiceUserId::new_unchecked("oidc", "subject-1");
+        let error = cleanup_user_authorizer_with_timeout(
+            &authorizer,
+            &metadata,
+            &user_id,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.detail, "The provisioning operation failed.");
+        assert_eq!(barrier.started(), 3);
+        assert!(authorizer.deleted_users().is_empty());
     }
 
     #[test]

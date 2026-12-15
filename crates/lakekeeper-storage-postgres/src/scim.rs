@@ -54,6 +54,7 @@ impl ScimUserRow {
 struct ScimUserCleanupRow {
     user_id: String,
     scim_id: Uuid,
+    generation: i64,
 }
 
 impl ScimUserCleanupRow {
@@ -64,6 +65,7 @@ impl ScimUserCleanupRow {
         Ok(PendingScimUserCleanup {
             user_id,
             scim_id: self.scim_id,
+            generation: self.generation,
         })
     }
 }
@@ -533,7 +535,8 @@ pub(crate) async fn scim_record_user_cleanup(
 ) -> Result<(), CatalogBackendError> {
     sqlx::query(
         "INSERT INTO scim_user_cleanup (user_id, scim_id) VALUES ($1, $2) \
-         ON CONFLICT (user_id) DO UPDATE SET scim_id = EXCLUDED.scim_id, updated_at = now()",
+         ON CONFLICT (user_id) DO UPDATE SET scim_id = EXCLUDED.scim_id, \
+         generation = nextval('scim_user_cleanup_generation_seq'), updated_at = now()",
     )
     .bind(user_id.to_string())
     .bind(scim_id)
@@ -548,7 +551,7 @@ pub(crate) async fn scim_get_pending_user_cleanup_by_user_id(
     state: CatalogState,
 ) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
     let row = sqlx::query_as::<_, ScimUserCleanupRow>(
-        "SELECT user_id, scim_id FROM scim_user_cleanup WHERE user_id = $1",
+        "SELECT user_id, scim_id, generation FROM scim_user_cleanup WHERE user_id = $1",
     )
     .bind(user_id.to_string())
     .fetch_optional(&state.write_pool())
@@ -562,7 +565,7 @@ pub(crate) async fn scim_get_pending_user_cleanup_by_user_id_in_transaction(
     transaction: &mut sqlx::Transaction<'static, Postgres>,
 ) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
     let row = sqlx::query_as::<_, ScimUserCleanupRow>(
-        "SELECT user_id, scim_id FROM scim_user_cleanup WHERE user_id = $1",
+        "SELECT user_id, scim_id, generation FROM scim_user_cleanup WHERE user_id = $1",
     )
     .bind(user_id.to_string())
     .fetch_optional(&mut **transaction)
@@ -576,7 +579,7 @@ pub(crate) async fn scim_get_pending_user_cleanup_by_scim_id(
     state: CatalogState,
 ) -> Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
     let row = sqlx::query_as::<_, ScimUserCleanupRow>(
-        "SELECT user_id, scim_id FROM scim_user_cleanup WHERE scim_id = $1",
+        "SELECT user_id, scim_id, generation FROM scim_user_cleanup WHERE scim_id = $1",
     )
     .bind(scim_id)
     .fetch_optional(&state.write_pool())
@@ -587,13 +590,16 @@ pub(crate) async fn scim_get_pending_user_cleanup_by_scim_id(
 
 pub(crate) async fn scim_delete_pending_user_cleanup(
     user_id: &UserId,
+    generation: i64,
     transaction: &mut sqlx::Transaction<'static, Postgres>,
 ) -> Result<bool, CatalogBackendError> {
-    let result = sqlx::query("DELETE FROM scim_user_cleanup WHERE user_id = $1")
-        .bind(user_id.to_string())
-        .execute(&mut **transaction)
-        .await
-        .map_err(backend)?;
+    let result =
+        sqlx::query("DELETE FROM scim_user_cleanup WHERE user_id = $1 AND generation = $2")
+            .bind(user_id.to_string())
+            .bind(generation)
+            .execute(&mut **transaction)
+            .await
+            .map_err(backend)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -602,8 +608,8 @@ mod tests {
     use lakekeeper::{
         ProjectId,
         service::{
-            CatalogScimOps, CatalogStore, RoleProviderId, RoleSourceId, UserUpsertMode,
-            WriteTransaction, authn::UserId as ServiceUserId,
+            CatalogScimOps, CatalogStore, PendingScimUserCleanup, RoleProviderId, RoleSourceId,
+            UserUpsertMode, WriteTransaction, authn::UserId as ServiceUserId,
         },
     };
     use uuid::Uuid;
@@ -1009,6 +1015,149 @@ mod tests {
             .unwrap();
         assert_eq!(total, 2);
         assert!(users.is_empty());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn scim_cleanup_generation_rollover_and_stale_acknowledgement(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let user_id = ServiceUserId::new_unchecked("oidc", "cleanup-user");
+        let first_scim_id = Uuid::now_v7();
+        let second_scim_id = Uuid::now_v7();
+        let third_scim_id = Uuid::now_v7();
+
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::scim_record_user_cleanup(&user_id, first_scim_id, &mut t)
+            .await
+            .unwrap();
+        t.commit().await.unwrap();
+
+        let first =
+            PostgresBackend::scim_get_pending_user_cleanup_by_user_id(&user_id, state.clone())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            first,
+            PendingScimUserCleanup {
+                user_id: user_id.clone(),
+                scim_id: first_scim_id,
+                generation: 1,
+            }
+        );
+        assert_eq!(
+            PostgresBackend::scim_get_pending_user_cleanup_by_scim_id(first_scim_id, state.clone())
+                .await
+                .unwrap(),
+            Some(first.clone())
+        );
+
+        // Recording another cleanup replaces the marker with a new generation.
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::scim_record_user_cleanup(&user_id, second_scim_id, &mut t)
+            .await
+            .unwrap();
+        t.commit().await.unwrap();
+        let second =
+            PostgresBackend::scim_get_pending_user_cleanup_by_user_id(&user_id, state.clone())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            second,
+            PendingScimUserCleanup {
+                user_id: user_id.clone(),
+                scim_id: second_scim_id,
+                generation: 3,
+            }
+        );
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            PostgresBackend::scim_get_pending_user_cleanup_by_user_id_in_transaction(
+                &user_id, &mut t
+            )
+            .await
+            .unwrap(),
+            Some(second.clone())
+        );
+        t.rollback().await.unwrap();
+
+        // A stale acknowledgement for generation 1 leaves the newer marker intact.
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        assert!(
+            !PostgresBackend::scim_delete_pending_user_cleanup(&user_id, 1, &mut t)
+                .await
+                .unwrap()
+        );
+        t.commit().await.unwrap();
+        assert_eq!(
+            PostgresBackend::scim_get_pending_user_cleanup_by_user_id(&user_id, state.clone())
+                .await
+                .unwrap(),
+            Some(second.clone())
+        );
+
+        // The matching acknowledgement removes the marker.
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        assert!(
+            PostgresBackend::scim_delete_pending_user_cleanup(&user_id, 3, &mut t)
+                .await
+                .unwrap()
+        );
+        t.commit().await.unwrap();
+        assert!(
+            PostgresBackend::scim_get_pending_user_cleanup_by_user_id(&user_id, state.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A new cleanup after removal gets a fresh generation, so an older
+        // acknowledgement cannot delete it either.
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::scim_record_user_cleanup(&user_id, third_scim_id, &mut t)
+            .await
+            .unwrap();
+        t.commit().await.unwrap();
+        let third =
+            PostgresBackend::scim_get_pending_user_cleanup_by_user_id(&user_id, state.clone())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            third,
+            PendingScimUserCleanup {
+                user_id: user_id.clone(),
+                scim_id: third_scim_id,
+                generation: 4,
+            }
+        );
+        let mut t = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        assert!(
+            !PostgresBackend::scim_delete_pending_user_cleanup(&user_id, 3, &mut t)
+                .await
+                .unwrap()
+        );
+        t.commit().await.unwrap();
+        assert_eq!(
+            PostgresBackend::scim_get_pending_user_cleanup_by_user_id(&user_id, state)
+                .await
+                .unwrap(),
+            Some(third)
+        );
     }
 
     #[lakekeeper_storage_postgres::db_test]

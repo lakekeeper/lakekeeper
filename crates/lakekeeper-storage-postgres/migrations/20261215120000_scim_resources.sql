@@ -33,9 +33,12 @@ CREATE INDEX scim_group_project_provider_idx ON scim_group (project_id, provider
 -- The row is written in the same transaction as the catalog change and removed
 -- only after `Authorizer::delete_user` succeeds. It intentionally has no foreign
 -- key: the SCIM mapping and catalog user may be gone by the time a retry runs.
+CREATE SEQUENCE scim_user_cleanup_generation_seq AS BIGINT;
+
 CREATE TABLE scim_user_cleanup (
     user_id TEXT PRIMARY KEY,
     scim_id UUID NOT NULL,
+    generation BIGINT NOT NULL DEFAULT nextval('scim_user_cleanup_generation_seq'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

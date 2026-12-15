@@ -1247,9 +1247,10 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn scim_delete_pending_user_cleanup_impl<'a>(
         user_id: &UserId,
+        generation: i64,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<bool, CatalogBackendError> {
-        super::scim::scim_delete_pending_user_cleanup(user_id, transaction).await
+        super::scim::scim_delete_pending_user_cleanup(user_id, generation, transaction).await
     }
 
     async fn create_warehouse_impl<'a>(

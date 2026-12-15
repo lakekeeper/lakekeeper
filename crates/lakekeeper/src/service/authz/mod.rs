@@ -1,5 +1,3 @@
-#[cfg(any(test, feature = "test-utils"))]
-use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, LazyLock},
@@ -4709,8 +4707,57 @@ pub mod tests {
         deleted_users: Arc<std::sync::Mutex<Vec<UserId>>>,
         /// Remaining [`Authorizer::delete_user`] calls that fail before recording.
         delete_user_failures: Arc<std::sync::atomic::AtomicUsize>,
-        /// Delay before a successful [`Authorizer::delete_user`] records the call.
-        delete_user_delay: Duration,
+        /// Test-controlled barrier that signals and holds successful
+        /// [`Authorizer::delete_user`] calls.
+        delete_user_barrier: Option<Arc<DeleteUserBarrierGate>>,
+    }
+
+    /// Control handle for holding [`Authorizer::delete_user`] calls in a test.
+    pub struct DeleteUserBarrier {
+        started: tokio::sync::watch::Receiver<usize>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl std::fmt::Debug for DeleteUserBarrier {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("DeleteUserBarrier")
+                .field("started", &self.started())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl DeleteUserBarrier {
+        /// Wait until at least `count` successful [`Authorizer::delete_user`] calls have
+        /// started.
+        ///
+        /// # Panics
+        /// Panics if the authorizer is dropped before the calls start.
+        pub async fn wait_started(&mut self, count: usize) {
+            self.started
+                .wait_for(|started| *started >= count)
+                .await
+                .expect("authorizer dropped before delete_user started");
+        }
+
+        /// Number of successful [`Authorizer::delete_user`] calls that have started.
+        ///
+        /// # Panics
+        /// Panics if the internal `watch` lock is poisoned.
+        #[must_use]
+        pub fn started(&self) -> usize {
+            *self.started.borrow()
+        }
+
+        /// Let one blocked [`Authorizer::delete_user`] call finish and record the user.
+        pub fn release(&self) {
+            self.release.add_permits(1);
+        }
+    }
+
+    #[derive(Debug)]
+    struct DeleteUserBarrierGate {
+        started: tokio::sync::watch::Sender<usize>,
+        release: Arc<tokio::sync::Semaphore>,
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4832,7 +4879,7 @@ pub mod tests {
                 deny_when_tag: Arc::default(),
                 deleted_users: Arc::default(),
                 delete_user_failures: Arc::default(),
-                delete_user_delay: Duration::ZERO,
+                delete_user_barrier: None,
             }
         }
 
@@ -4859,11 +4906,23 @@ pub mod tests {
             self
         }
 
-        /// Wait `delay` inside a successful [`Authorizer::delete_user`] before recording it.
+        /// Hold successful [`Authorizer::delete_user`] calls until the returned handle
+        /// releases them. Each call signals when it starts before blocking.
         #[must_use]
-        pub fn with_delete_user_delay(mut self, delay: Duration) -> Self {
-            self.delete_user_delay = delay;
-            self
+        pub fn with_delete_user_barrier(mut self) -> (Self, DeleteUserBarrier) {
+            let (started_tx, started_rx) = tokio::sync::watch::channel(0);
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            self.delete_user_barrier = Some(Arc::new(DeleteUserBarrierGate {
+                started: started_tx,
+                release: Arc::clone(&release),
+            }));
+            (
+                self,
+                DeleteUserBarrier {
+                    started: started_rx,
+                    release,
+                },
+            )
         }
 
         /// One entry per table, view or generic-table batch, in call order.
@@ -5752,8 +5811,14 @@ pub mod tests {
                     .into());
                 }
             }
-            if !self.delete_user_delay.is_zero() {
-                tokio::time::sleep(self.delete_user_delay).await;
+            if let Some(barrier) = &self.delete_user_barrier {
+                barrier.started.send_modify(|started| *started += 1);
+                let permit = barrier
+                    .release
+                    .acquire()
+                    .await
+                    .expect("delete_user barrier closed");
+                permit.forget();
             }
             self.deleted_users.lock().unwrap().push(user_id);
             Ok(())

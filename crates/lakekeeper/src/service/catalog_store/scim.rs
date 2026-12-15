@@ -93,6 +93,9 @@ pub struct NewScimGroup<'a> {
 pub struct PendingScimUserCleanup {
     pub user_id: UserId,
     pub scim_id: Uuid,
+    /// Monotonic generation of the marker; acknowledging an older generation must not
+    /// remove a newer pending cleanup recorded by another replica.
+    pub generation: i64,
 }
 
 /// Filter for listing SCIM users.
@@ -293,9 +296,11 @@ where
 
     async fn scim_delete_pending_user_cleanup(
         user_id: &UserId,
+        generation: i64,
         transaction: &mut WriteTransaction<Self>,
     ) -> Result<bool, CatalogBackendError> {
-        Self::scim_delete_pending_user_cleanup_impl(user_id, transaction.transaction()).await
+        Self::scim_delete_pending_user_cleanup_impl(user_id, generation, transaction.transaction())
+            .await
     }
 }
 
