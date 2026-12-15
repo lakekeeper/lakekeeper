@@ -86,6 +86,8 @@ mod role;
 pub use role::*;
 mod role_assignment;
 pub use role_assignment::*;
+mod scim;
+pub use scim::*;
 mod idempotency;
 pub(crate) mod role_assignments_cache;
 pub mod user_cache;
@@ -1622,6 +1624,85 @@ where
         user_id: UserId,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<DeletedUser>>;
+
+    // ---------------- SCIM ----------------
+    async fn scim_list_users_impl(
+        filter: Option<ScimUserFilter>,
+        offset: i64,
+        limit: i64,
+        state: Self::State,
+    ) -> std::result::Result<(Vec<ScimUser>, i64), CatalogBackendError>;
+
+    async fn scim_get_user_impl(
+        id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError>;
+
+    async fn scim_get_user_by_user_id_impl(
+        user_id: &UserId,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError>;
+
+    async fn scim_create_user_impl<'a>(
+        id: uuid::Uuid,
+        new: &NewScimUser<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<ScimUser, ScimStoreError>;
+
+    async fn scim_update_user_impl<'a>(
+        id: uuid::Uuid,
+        update: &ScimUserUpdate<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, ScimStoreError>;
+
+    async fn scim_delete_user_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError>;
+
+    async fn scim_list_groups_impl(
+        project_id: &ProjectId,
+        provider_id: &RoleProviderId,
+        filter: Option<ScimGroupFilter>,
+        offset: i64,
+        limit: i64,
+        state: Self::State,
+    ) -> std::result::Result<(Vec<ScimGroup>, i64), CatalogBackendError>;
+
+    async fn scim_get_group_impl(
+        id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError>;
+
+    async fn scim_get_group_by_ident_impl(
+        project_id: &ProjectId,
+        provider_id: &RoleProviderId,
+        source_id: &RoleSourceId,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError>;
+
+    async fn scim_create_group_impl<'a>(
+        group: &NewScimGroup<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<ScimGroup, ScimStoreError>;
+
+    async fn scim_update_group_impl<'a>(
+        id: uuid::Uuid,
+        display_name: &str,
+        external_id: Option<&str>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimGroup>, ScimStoreError>;
+
+    async fn scim_delete_group_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError>;
+
+    async fn scim_group_members_impl(
+        group: &ScimGroup,
+        state: Self::State,
+    ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError>;
+
 
     // ---------------- Endpoint Statistics ----------------
     /// Get endpoint statistics for the project
