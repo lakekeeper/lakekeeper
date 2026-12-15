@@ -426,27 +426,20 @@ struct RankingRow {
 
 /// The ranking's sort expressions are the same as in the index
 /// `health_iceberg_table_rank_severity`, so that a page reads only its rows from the index.
-pub(crate) async fn list_table_health(
+fn rank_by_severity(
     warehouse_id: WarehouseId,
-    order_by: TableHealthOrderBy,
     include_soft_deleted: bool,
-    PaginationQuery {
-        page_size,
-        page_token,
-    }: PaginationQuery,
-    connection: &mut sqlx::PgConnection,
-) -> Result<PaginatedMapping<TableId, TableHealthSummary>> {
-    let page_size = lakekeeper::CONFIG.page_size_or_pagination_default(page_size);
-    let token = page_token
-        .as_option()
-        .map(|token| RankToken::decode(token, order_by))
-        .transpose()?;
-
-    let rows = match order_by {
-        TableHealthOrderBy::Severity => {
-            sqlx::query_as!(
-                RankingRow,
-                r#"
+    token: Option<RankToken>,
+    page_size: i64,
+) -> sqlx::query::Map<
+    'static,
+    sqlx::Postgres,
+    impl FnMut(sqlx::postgres::PgRow) -> Result<RankingRow, sqlx::Error> + Send,
+    sqlx::postgres::PgArguments,
+> {
+    sqlx::query_as!(
+        RankingRow,
+        r#"
                 SELECT h.table_id,
                        t.tabular_namespace_name AS namespace,
                        t.name,
@@ -474,15 +467,36 @@ pub(crate) async fn list_table_health(
                          h.table_id DESC
                 LIMIT $6
                 "#,
-                *warehouse_id,
-                include_soft_deleted,
-                token.map(|token| token.max_severity),
-                token.map(|token| token.live_data_bytes),
-                token.map(|token| token.table_id),
-                page_size,
-            )
-            .fetch_all(connection)
-            .await
+        *warehouse_id,
+        include_soft_deleted,
+        token.map(|token| token.max_severity),
+        token.map(|token| token.live_data_bytes),
+        token.map(|token| token.table_id),
+        page_size,
+    )
+}
+
+pub(crate) async fn list_table_health(
+    warehouse_id: WarehouseId,
+    order_by: TableHealthOrderBy,
+    include_soft_deleted: bool,
+    PaginationQuery {
+        page_size,
+        page_token,
+    }: PaginationQuery,
+    connection: &mut sqlx::PgConnection,
+) -> Result<PaginatedMapping<TableId, TableHealthSummary>> {
+    let page_size = lakekeeper::CONFIG.page_size_or_pagination_default(page_size);
+    let token = page_token
+        .as_option()
+        .map(|token| RankToken::decode(token, order_by))
+        .transpose()?;
+
+    let rows = match order_by {
+        TableHealthOrderBy::Severity => {
+            rank_by_severity(warehouse_id, include_soft_deleted, token, page_size)
+                .fetch_all(connection)
+                .await
         }
     }
     .map_err(|e| e.into_error_model("Error listing table health".to_string()))?;
@@ -685,7 +699,10 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use super::{StoredResult, get_table_health, list_table_health, write_table_health};
+    use super::{
+        RankToken, StoredResult, get_table_health, list_table_health, rank_by_severity,
+        write_table_health,
+    };
     use crate::{
         CatalogState,
         tabular::{
@@ -1377,10 +1394,15 @@ mod tests {
         }
     }
 
-    /// Plan of `sql`, with sequential and bitmap scans and sorts off. The test tables are empty,
-    /// so the planner would read them whole and sort; this way it reads an index in order if
-    /// one gives the order.
-    async fn plan(pool: &sqlx::PgPool, sql: &str) -> String {
+    /// Plan of `query` with its arguments, with sequential and bitmap scans and sorts off. The
+    /// test tables are empty, so the planner would read them whole and sort; this way it reads an
+    /// index in order if one gives the order.
+    async fn plan(
+        pool: &sqlx::PgPool,
+        mut query: impl sqlx::Execute<'_, sqlx::Postgres>,
+    ) -> String {
+        let arguments = query.take_arguments().unwrap().unwrap();
+        let sql = query.sql();
         let mut transaction = pool.begin().await.unwrap();
         for setting in [
             "SET LOCAL enable_seqscan = off",
@@ -1392,37 +1414,30 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // `sql` is a literal of the test below.
-        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
-            .fetch_all(&mut *transaction)
-            .await
-            .unwrap();
+        // `sql` is the SQL of a query in this module.
+        let rows: Vec<String> = sqlx::query_scalar_with(
+            sqlx::AssertSqlSafe(format!("EXPLAIN {}", sql.as_str())),
+            arguments,
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .unwrap();
         transaction.rollback().await.unwrap();
         rows.join("\n")
     }
 
     /// The ranking query can read its index in order, on the first page and after a token: the
-    /// sort expressions match the index. The SQL is that of `list_table_health`, with values for
-    /// the parameters.
+    /// sort expressions match the index.
     #[lakekeeper_storage_postgres::db_test]
     async fn the_ranking_query_reads_its_index(pool: sqlx::PgPool) {
-        let severity = |token: &str| {
-            format!(
-                "SELECT h.table_id FROM health_iceberg_table h \
-                 JOIN tabular t ON t.warehouse_id = h.warehouse_id AND t.tabular_id = h.table_id \
-                 WHERE h.warehouse_id = '00000000-0000-0000-0000-000000000001' \
-                 AND t.typ = 'table' AND (false OR t.deleted_at IS NULL) \
-                 AND ({token}::smallint IS NULL \
-                      OR (h.max_severity, coalesce(h.live_data_bytes, -1), h.table_id) \
-                         < ({token}, 10, '00000000-0000-0000-0000-000000000002')) \
-                 ORDER BY h.max_severity DESC, \
-                          coalesce(h.live_data_bytes, -1) DESC, \
-                          h.table_id DESC \
-                 LIMIT 100"
-            )
+        let token = RankToken {
+            max_severity: 2,
+            live_data_bytes: 10,
+            table_id: Uuid::from_u128(2),
         };
-        for sql in [severity("NULL"), severity("2")] {
-            let plan = plan(&pool, &sql).await;
+        for token in [None, Some(token)] {
+            let query = rank_by_severity(WarehouseId::from(Uuid::from_u128(1)), false, token, 100);
+            let plan = plan(&pool, query).await;
             assert!(
                 plan.contains("Index Scan using health_iceberg_table_rank_severity"),
                 "{plan}"
