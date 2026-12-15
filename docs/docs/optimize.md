@@ -11,7 +11,7 @@ An optimize run has two steps:
 - **Compaction** rewrites small data files into files of the target size (512 MiB by default) and applies delete files to the data. If the table has a sort order, compaction writes the rows in that order, unless the table sets `lakekeeper.compaction.strategy=binpack`.
 - **Manifest rewrite** merges small manifests, so that query engines read fewer files when they plan a query.
 
-Optimize is off by default. The server must offer it (`LAKEKEEPER__OPTIMIZE__AVAILABLE=true`), and it needs optimize workers, which no Lakekeeper process runs by default. The Helm chart sets up both when you set `optimizeWorkers.enabled: true`. See [Optimize Workers](./optimize-workers.md).
+Optimize is off by default, and the operator can [turn it on for all warehouses](./configuration.md#table-maintenance-defaults). The server must offer it (`LAKEKEEPER__OPTIMIZE__AVAILABLE=true`), and it needs optimize workers, which no Lakekeeper process runs by default. The Helm chart sets up both when you set `optimizeWorkers.enabled: true`. See [Optimize Workers](./optimize-workers.md).
 
 ## When It Runs
 
@@ -30,13 +30,15 @@ Turn optimize on for a warehouse with the management API:
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `enable-optimize` | boolean | `false` | Optimize every table of the warehouse. |
+| `enable-optimize` | boolean | unset | Optimize every table of the warehouse. If it is unset, the [server setting](./configuration.md#table-maintenance-defaults) decides, which is off by default. |
 | `enable-compaction` | boolean | unset | Turn compaction on or off for the warehouse. If it is unset, `enable-optimize` decides. |
 | `enable-rewrite-manifests` | boolean | unset | Turn manifest rewrite on or off for the warehouse. If it is unset, `enable-optimize` decides. |
 | `target-file-size-bytes` | integer | `536870912` (512 MiB) | Size of the files that compaction writes, for tables that do not set `write.target-file-size-bytes`. Allowed values: 32 MiB to 2 GiB. |
 | `target-manifest-size-bytes` | integer | `8388608` (8 MiB) | Size of the manifests that manifest rewrite writes, for tables that do not set `commit.manifest.target-size-bytes`. Allowed values: 1 MiB to 256 MiB. |
 
 For example, send `{"queue-config": {"enable-optimize": true}}` to the POST endpoint. The POST replaces the whole configuration, so always send every field you want to keep.
+
+The GET response shows the saved settings under `queue-config` and the settings in force under `effective-config`. To change a value, edit `queue-config`; saving `effective-config` would stop the warehouse from following the server. To follow the server again, save without `enable-optimize`.
 
 Lakekeeper checks each table at its next commit. To optimize a table that gets no writes, see [Run It Now](#run-it-now).
 
@@ -102,4 +104,4 @@ A task that fails is tried again, up to three attempts in total. The task log sa
 
 ## Turn Optimize Off for a Server
 
-To remove optimize from a deployment, remove `LAKEKEEPER__OPTIMIZE__AVAILABLE` or set it to `false`. See [Turning Optimize On and Off](./configuration.md#turning-optimize-on-and-off).
+To remove optimize from a deployment, remove `LAKEKEEPER__OPTIMIZE__AVAILABLE` or set it to `false`, and do the same for `LAKEKEEPER__MAINTENANCE__OPTIMIZE__ENABLED`. See [Turning Optimize On and Off](./configuration.md#turning-optimize-on-and-off).

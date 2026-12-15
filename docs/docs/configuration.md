@@ -188,9 +188,21 @@ A variable that starts with `LAKEKEEPER__OPTIMIZE__` and that Lakekeeper does no
 
 #### Turning Optimize On and Off
 
-Optimize is off until `LAKEKEEPER__OPTIMIZE__AVAILABLE` is `true` on the API pods and on every optimize worker. To remove optimize from a deployment, remove the setting or set it to `false`. The server then runs no optimize task, and no warehouse setting or table property can turn it on. The management API answers that the `optimize` queue does not exist. Expire snapshots and remove orphan files keep working. A process with `LAKEKEEPER__TASK_OPTIMIZE_WORKERS` above 0 does not start unless `LAKEKEEPER__OPTIMIZE__AVAILABLE` is `true`.
+Optimize is off until `LAKEKEEPER__OPTIMIZE__AVAILABLE` is `true` on the API pods and on every optimize worker. To remove optimize from a deployment, remove the setting or set it to `false`, and do the same for [`LAKEKEEPER__MAINTENANCE__OPTIMIZE__ENABLED`](#table-maintenance-defaults). The server then runs no optimize task, and no warehouse setting or table property can turn it on. The management API answers that the `optimize` queue does not exist. Expire snapshots and remove orphan files keep working. A process with `LAKEKEEPER__TASK_OPTIMIZE_WORKERS` above 0 does not start unless `LAKEKEEPER__OPTIMIZE__AVAILABLE` is `true`.
 
 Optimize tasks that were scheduled before stay in the queue, and a warehouse with such tasks cannot be deleted. Cancel them with the task endpoints of the management API. When you set `LAKEKEEPER__OPTIMIZE__AVAILABLE` to `true` again, the optimize settings of each warehouse apply again.
+
+### Table Maintenance Defaults { #table-maintenance-defaults .lkp }
+
+Set to `true`, these settings turn table maintenance on for every warehouse that does not set the switch named in the row. These warehouses follow later changes of the setting. A warehouse that sets the switch keeps its choice, and table properties override both. Lakekeeper checks each table at its next commit.
+
+| Variable | Example | Default | Description |
+|---|---|---|---|
+| `LAKEKEEPER__MAINTENANCE__EXPIRE_SNAPSHOTS__ENABLED` | `true` | `false` | Turns [expire snapshots](./table-maintenance.md#expire-snapshots) on for warehouses that do not set `enable-expire-snapshots`. |
+| `LAKEKEEPER__MAINTENANCE__REMOVE_ORPHAN_FILES__ENABLED` | `true` | `false` | Turns [remove orphan files](./table-maintenance.md#remove-orphan-files) on for warehouses that do not set `enable-remove-orphan-files`. |
+| `LAKEKEEPER__MAINTENANCE__OPTIMIZE__ENABLED` | `true` | `false` | Turns [optimize](./optimize.md) on for warehouses that do not set `enable-optimize`. Needs `LAKEKEEPER__OPTIMIZE__AVAILABLE=true`, or the API pods do not start. |
+
+Set the same values on the API pods and on every worker. An unknown `LAKEKEEPER__MAINTENANCE__` variable stops the process at startup.
 
 ### NATS
 
