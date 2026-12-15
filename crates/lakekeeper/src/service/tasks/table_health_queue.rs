@@ -191,6 +191,9 @@ pub enum HealthRunReason {
     /// The warehouse's tables were enumerated, after health was turned on or the measurement
     /// version changed.
     Enumeration,
+    /// A reason this server version doesn't know, from a task a newer server wrote.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The payload of a measurement of a table. Unknown fields are ignored, so a server reads the
@@ -903,6 +906,14 @@ mod tests {
 
         let stored: HealthQueuePayload = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(stored.reason, HealthRunReason::Manual);
+    }
+
+    /// A worker reads a task a newer server wrote with a reason this version doesn't know.
+    #[test]
+    fn a_payload_with_an_unknown_reason_reads() {
+        let stored: HealthQueuePayload =
+            serde_json::from_value(serde_json::json!({"reason": "future-reason"})).unwrap();
+        assert_eq!(stored.reason, HealthRunReason::Unknown);
     }
 
     /// The next run waits 360 times the scan time, from an hour to a day, and a day after the

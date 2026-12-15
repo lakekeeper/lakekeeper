@@ -78,7 +78,8 @@ pub struct EnumeratePayload {
 
 impl TaskData for EnumeratePayload {}
 
-/// A pass of an enumeration.
+/// A pass of an enumeration. Closed on purpose: a server that doesn't know a pass fails the
+/// attempt, and a newer server retries it.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum EnumeratePass {

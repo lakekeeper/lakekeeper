@@ -1334,7 +1334,9 @@ mod tests {
                     namespace: other.namespace.clone().inner(),
                     name: other.table_ident.name.clone(),
                     status: TableHealthStatus::NotMeasurable,
-                    not_measurable_reason: Some(ApiReason::Encrypted),
+                    not_measurable_reason: Some(
+                        serde_json::from_value(json!({"reason": "encrypted"})).unwrap()
+                    ),
                     max_severity: Some(TableHealthFindingSeverity::Warning),
                     finding_count: 0,
                     live_data_bytes: None,
@@ -1479,8 +1481,8 @@ mod tests {
         );
     }
 
-    /// A row written by a newer version, with a finding kind and a result key this version
-    /// doesn't know, still loads.
+    /// A row written by a newer version, with a finding kind, a severity and a result key this
+    /// version doesn't know, still loads.
     #[lakekeeper_storage_postgres::db_test]
     async fn a_row_with_unknown_names_loads(pool: sqlx::PgPool) {
         let (_, warehouse_id, table) = setup(&pool).await;
@@ -1499,6 +1501,11 @@ mod tests {
                         "severity": "critical",
                         "evidence": {"x": 1},
                         "thresholds": {"y": 2}
+                    }, {
+                        "kind": "future-finding",
+                        "severity": "future-severity",
+                        "evidence": {},
+                        "thresholds": {}
                     }],
                     "future-key": true
                 }),
@@ -1520,16 +1527,77 @@ mod tests {
             ),
             (
                 Some(7),
-                vec![TableHealthFinding {
-                    kind: "future-finding".to_string(),
-                    severity: TableHealthFindingSeverity::Critical,
-                    evidence: json!({"x": 1}),
-                    thresholds: json!({"y": 2}),
-                }],
+                vec![
+                    TableHealthFinding {
+                        kind: "future-finding".to_string(),
+                        severity: TableHealthFindingSeverity::Critical,
+                        evidence: json!({"x": 1}),
+                        thresholds: json!({"y": 2}),
+                    },
+                    TableHealthFinding {
+                        kind: "future-finding".to_string(),
+                        severity: TableHealthFindingSeverity::Unknown,
+                        evidence: json!({}),
+                        thresholds: json!({}),
+                    }
+                ],
                 Some(TableHealthFindingSeverity::Critical),
                 None
             )
         );
+    }
+
+    /// A reason a newer version wrote reads back as it is stored, with all its keys, in the ranking
+    /// and the detail.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn an_unknown_reason_loads(pool: sqlx::PgPool) {
+        let (_, warehouse_id, table) = setup(&pool).await;
+        insert(
+            &pool,
+            warehouse_id,
+            *table.table_id,
+            Row {
+                result: json!({
+                    "not-measurable": {"reason": "future-reason", "path": "s3://b/f", "x": 1},
+                    "findings": []
+                }),
+                ..not_measurable()
+            },
+        )
+        .await
+        .unwrap();
+        let expected = Some(ApiReason {
+            reason: "future-reason".to_string(),
+            details: json!({"path": "s3://b/f", "x": 1})
+                .as_object()
+                .unwrap()
+                .clone(),
+        });
+
+        let mut connection = pool.acquire().await.unwrap();
+        let page = list_table_health(
+            warehouse_id,
+            TableHealthOrderBy::Severity,
+            false,
+            PaginationQuery {
+                page_size: Some(10),
+                page_token: PageToken::NotSpecified,
+            },
+            &mut connection,
+        )
+        .await
+        .unwrap();
+        let reasons = page
+            .into_iter()
+            .map(|(_, row)| row.not_measurable_reason)
+            .collect::<Vec<_>>();
+        assert_eq!(reasons, vec![expected.clone()]);
+
+        let detail = get_table_health(warehouse_id, table.table_id, &pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.not_measurable_reason, expected);
     }
 
     /// Rows outlive the code that wrote them: every past layout of `result` is still read. Add a
@@ -1583,9 +1651,12 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<StoredResult>(not_measurable).unwrap(),
             StoredResult {
-                not_measurable: Some(ApiReason::MissingFileSize {
-                    path: "s3://b/f.parquet".to_string(),
-                }),
+                not_measurable: Some(
+                    serde_json::from_value(
+                        json!({"reason": "missing-file-size", "path": "s3://b/f.parquet"}),
+                    )
+                    .unwrap(),
+                ),
                 findings: vec![],
                 metadata_location: Some("s3://b/00002.metadata.json".to_string()),
                 snapshot_id: None,

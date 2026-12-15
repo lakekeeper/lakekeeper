@@ -85,40 +85,32 @@ pub enum TableHealthStatus {
     NotMeasured,
 }
 
-/// Why a table cannot be measured.
+/// Why a table cannot be measured. An open object: new reasons and their keys are added without a
+/// schema change, so clients must accept a `reason` and keys they don't know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
-#[serde(rename_all = "kebab-case", tag = "reason")]
-pub enum TableHealthNotMeasurableReason {
-    /// The table is encrypted.
-    Encrypted,
-    /// The scan ran over the run time limit.
-    TimeLimit,
-    /// A data or delete file in the current snapshot has no file size.
-    MissingFileSize {
-        /// The metadata file without a size, or the manifest that lists the file without one
-        path: String,
-    },
-    /// A manifest list or manifest cannot be read.
-    MetadataUnreadable {
-        /// The file that cannot be read
-        path: String,
-    },
-    /// The metadata file, the manifest list or a manifest does not exist.
-    MetadataMissing {
-        /// The missing file
-        path: String,
-    },
+#[serde(rename_all = "kebab-case")]
+pub struct TableHealthNotMeasurableReason {
+    /// `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable` or
+    /// `metadata-missing`
+    pub reason: String,
+    /// The other keys of the reason. `missing-file-size`, `metadata-unreadable` and
+    /// `metadata-missing` have `path`, the file the reason is about.
+    #[serde(flatten)]
+    pub details: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Severity of a finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum TableHealthFindingSeverity {
     Info,
     Warning,
     Critical,
+    /// A severity this server version doesn't know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One table in the health ranking of a warehouse.
@@ -547,4 +539,66 @@ async fn authorize_get_table_health<C: CatalogStore, A: Authorizer>(
             .await?
             .into_inner();
     Ok((warehouse, table, can_see_tasks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::table_health::{NotMeasurableReason, Severity};
+
+    /// Every reason a run stores reads back with its name and path. A renamed reason fails here.
+    #[test]
+    fn every_reason_keeps_its_wire_name() {
+        let path = || "s3://b/f".to_string();
+        for (reason, expected) in [
+            (
+                NotMeasurableReason::Encrypted,
+                serde_json::json!({"reason": "encrypted"}),
+            ),
+            (
+                NotMeasurableReason::TimeLimit,
+                serde_json::json!({"reason": "time-limit"}),
+            ),
+            (
+                NotMeasurableReason::MissingFileSize { path: path() },
+                serde_json::json!({"reason": "missing-file-size", "path": "s3://b/f"}),
+            ),
+            (
+                NotMeasurableReason::MetadataUnreadable { path: path() },
+                serde_json::json!({"reason": "metadata-unreadable", "path": "s3://b/f"}),
+            ),
+            (
+                NotMeasurableReason::MetadataMissing { path: path() },
+                serde_json::json!({"reason": "metadata-missing", "path": "s3://b/f"}),
+            ),
+        ] {
+            let read: TableHealthNotMeasurableReason =
+                serde_json::from_value(serde_json::to_value(&reason).unwrap()).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), expected);
+        }
+    }
+
+    /// Every severity a run stores reads back with its name. A renamed severity fails here, instead
+    /// of reading as `unknown`.
+    #[test]
+    fn every_severity_keeps_its_wire_name() {
+        for (severity, name, expected) in [
+            (Severity::Info, "info", TableHealthFindingSeverity::Info),
+            (
+                Severity::Warning,
+                "warning",
+                TableHealthFindingSeverity::Warning,
+            ),
+            (
+                Severity::Critical,
+                "critical",
+                TableHealthFindingSeverity::Critical,
+            ),
+        ] {
+            let stored = serde_json::to_value(severity).unwrap();
+            assert_eq!(stored, serde_json::json!(name));
+            let read: TableHealthFindingSeverity = serde_json::from_value(stored).unwrap();
+            assert_eq!(read, expected);
+        }
+    }
 }

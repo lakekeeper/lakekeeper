@@ -17326,6 +17326,7 @@ components:
         - info
         - warning
         - critical
+        - unknown
     TableHealthMeasurementVersionCount:
       type: object
       required:
@@ -17339,83 +17340,22 @@ components:
           type: integer
           format: int32
     TableHealthNotMeasurableReason:
-      oneOf:
-        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonEncrypted'
-        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonTimeLimit'
-        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonMissingFileSize'
-        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonMetadataUnreadable'
-        - $ref: '#/components/schemas/TableHealthNotMeasurableReasonMetadataMissing'
-      description: Why a table cannot be measured.
-      discriminator:
-        propertyName: reason
-        mapping:
-          encrypted: '#/components/schemas/TableHealthNotMeasurableReasonEncrypted'
-          metadata-missing: '#/components/schemas/TableHealthNotMeasurableReasonMetadataMissing'
-          metadata-unreadable: '#/components/schemas/TableHealthNotMeasurableReasonMetadataUnreadable'
-          missing-file-size: '#/components/schemas/TableHealthNotMeasurableReasonMissingFileSize'
-          time-limit: '#/components/schemas/TableHealthNotMeasurableReasonTimeLimit'
-    TableHealthNotMeasurableReasonEncrypted:
       type: object
-      description: The table is encrypted.
+      description: |-
+        Why a table cannot be measured. An open object: new reasons and their keys are added without a
+        schema change, so clients must accept a `reason` and keys they don't know.
       required:
         - reason
       properties:
         reason:
           type: string
-          enum:
-            - encrypted
-    TableHealthNotMeasurableReasonMetadataMissing:
-      type: object
-      description: The metadata file, the manifest list or a manifest does not exist.
-      required:
-        - path
-        - reason
-      properties:
-        path:
-          type: string
-          description: The missing file
-        reason:
-          type: string
-          enum:
-            - metadata-missing
-    TableHealthNotMeasurableReasonMetadataUnreadable:
-      type: object
-      description: A manifest list or manifest cannot be read.
-      required:
-        - path
-        - reason
-      properties:
-        path:
-          type: string
-          description: The file that cannot be read
-        reason:
-          type: string
-          enum:
-            - metadata-unreadable
-    TableHealthNotMeasurableReasonMissingFileSize:
-      type: object
-      description: A data or delete file in the current snapshot has no file size.
-      required:
-        - path
-        - reason
-      properties:
-        path:
-          type: string
-          description: The metadata file without a size, or the manifest that lists the file without one
-        reason:
-          type: string
-          enum:
-            - missing-file-size
-    TableHealthNotMeasurableReasonTimeLimit:
-      type: object
-      description: The scan ran over the run time limit.
-      required:
-        - reason
-      properties:
-        reason:
-          type: string
-          enum:
-            - time-limit
+          description: |-
+            `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable` or
+            `metadata-missing`
+      additionalProperties:
+        description: |-
+          The other keys of the reason. `missing-file-size`, `metadata-unreadable` and
+          `metadata-missing` have `path`, the file the reason is about.
     TableHealthOrderBy:
       type: string
       description: Sort order of the table health ranking.

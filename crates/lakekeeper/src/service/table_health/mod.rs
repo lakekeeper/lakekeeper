@@ -124,7 +124,8 @@ pub struct Finding {
     pub thresholds: serde_json::Value,
 }
 
-/// Why a table can't be measured.
+/// Why a table can't be measured. The API returns every field to callers with only `describe`,
+/// so a field must not hold table data, such as a data file path with partition values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "reason")]
 pub enum NotMeasurableReason {
