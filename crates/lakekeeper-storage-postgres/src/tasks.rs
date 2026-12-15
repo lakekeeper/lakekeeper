@@ -3308,6 +3308,7 @@ mod test {
                         warehouse_id,
                         project_id,
                     },
+                    &serde_json::Map::new(),
                     &lakekeeper::api::management::v1::tasks::ListTasksRequest::builder()
                         .queue_name(Some(vec![q]))
                         .build(),
@@ -5578,7 +5579,9 @@ mod test {
         assert_eq!(task_and_log_rows(&pool, task_id).await, expected_rows);
     }
 
-    async fn setup_project(state: CatalogState) -> lakekeeper::api::Result<ArcProjectId> {
+    pub(crate) async fn setup_project(
+        state: CatalogState,
+    ) -> lakekeeper::api::Result<ArcProjectId> {
         let project_id = Arc::new(ProjectId::new_random());
         let mut transaction = PostgresTransaction::begin_write(state).await?;
         PostgresBackend::create_project(

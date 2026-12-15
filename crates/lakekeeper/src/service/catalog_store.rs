@@ -1681,9 +1681,10 @@ where
         state: Self::State,
     ) -> Result<Option<TaskDetails>, GetTaskDetailsError>;
 
-    /// List tasks
+    /// List tasks. See [`CatalogTaskOps::list_tasks`] for `payload_fields`.
     async fn list_tasks_impl(
         filter: &TaskFilter,
+        payload_fields: &serde_json::Map<String, serde_json::Value>,
         query: &ListTasksRequest,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> Result<TaskList>;

@@ -665,8 +665,9 @@ pub enum TaskFilter {
         project_id: ArcProjectId,
         include_sub_tasks: bool,
     },
-    /// Every task of the server, in all projects and warehouses. Only code sets this filter:
-    /// no API route lists the tasks of the whole server.
+    /// Every task of the server, in all projects and warehouses. No API route uses it.
+    /// Without a warehouse, only a parent-task filter can use an index on the task log. A listing
+    /// without one should ask only for intermediate statuses; otherwise it reads the whole task log.
     Server,
 }
 

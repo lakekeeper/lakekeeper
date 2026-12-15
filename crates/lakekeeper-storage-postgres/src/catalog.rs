@@ -1423,10 +1423,11 @@ impl CatalogStore for super::PostgresBackend {
     /// List tasks
     async fn list_tasks_impl(
         filter: &TaskFilter,
+        payload_fields: &serde_json::Map<String, serde_json::Value>,
         query: &ListTasksRequest,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> Result<TaskList> {
-        list_tasks(filter, query, &mut *transaction).await
+        list_tasks(filter, payload_fields, query, &mut *transaction).await
     }
 
     async fn enqueue_tasks_impl(

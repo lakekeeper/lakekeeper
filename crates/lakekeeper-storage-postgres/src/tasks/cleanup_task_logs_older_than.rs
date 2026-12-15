@@ -109,6 +109,7 @@ mod test {
         for filter in filters {
             let tasks: Vec<Uuid> = PostgresBackend::list_tasks(
                 &filter,
+                &serde_json::Map::new(),
                 &ListTasksRequest {
                     queue_name: Some(vec![QUEUE_NAME.clone()]),
                     ..Default::default()

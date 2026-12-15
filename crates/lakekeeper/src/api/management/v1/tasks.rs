@@ -573,15 +573,6 @@ pub struct ListTasksRequest {
     #[builder(default)]
     #[cfg_attr(feature = "open-api", schema(value_type = Option<uuid::Uuid>))]
     pub parent_task_id: Option<TaskId>,
-    /// Only list the tasks whose payload has each of these top-level keys with an equal value.
-    /// For an object or array, the payload's value may hold more than the given one.
-    /// No index covers it: it is checked on each task the other filters select, so pair it with
-    /// a queue filter.
-    /// Only code sets this filter: the REST API does not read it, as a payload's format belongs
-    /// to its queue and is no public contract.
-    #[serde(skip)]
-    #[builder(default)]
-    pub payload_fields: serde_json::Map<String, serde_json::Value>,
     /// Next page token, re-use the same request as for the original request,
     /// but set this to the `next_page_token` from the previous response.
     /// Stop iterating when no more items are returned in a page.
@@ -603,7 +594,6 @@ impl From<ListProjectTasksRequest> for ListTasksRequest {
             created_after: value.created_after,
             created_before: value.created_before,
             parent_task_id: value.parent_task_id,
-            payload_fields: serde_json::Map::new(),
             page_token: value.page_token,
             page_size: value.page_size,
         }
@@ -769,7 +759,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             project_id,
         };
         let mut t = C::Transaction::begin_read(context.v1_state.catalog).await?;
-        let tasks = C::list_tasks(&filter, event_ctx.action(), t.transaction()).await?;
+        let tasks = C::list_tasks(
+            &filter,
+            &serde_json::Map::new(),
+            event_ctx.action(),
+            t.transaction(),
+        )
+        .await?;
         t.commit().await?;
         Ok(ListTasksResponse::try_from(tasks)?)
     }
@@ -1036,7 +1032,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             include_sub_tasks: false, // Not yet implemented, so hardcoded here
         };
         let mut t = C::Transaction::begin_read(context.v1_state.catalog).await?;
-        let tasks = C::list_tasks(&filter, &query, t.transaction()).await?;
+        let tasks =
+            C::list_tasks(&filter, &serde_json::Map::new(), &query, t.transaction()).await?;
         t.commit().await?;
         Ok(ListProjectTasksResponse::try_from(tasks)?)
     }
@@ -1702,16 +1699,6 @@ mod test {
         let deserialized: ControlTasksRequest =
             serde_json::from_value(request_json).expect("Failed to deserialize");
         assert_eq!(deserialized, request);
-    }
-
-    #[test]
-    fn test_list_tasks_request_does_not_read_payload_fields() {
-        let request: ListTasksRequest = serde_json::from_value(serde_json::json!({
-            "payload-fields": {"selection-id": "a"},
-            "payload_fields": {"selection-id": "a"},
-        }))
-        .unwrap();
-        assert_eq!(request.payload_fields, serde_json::Map::new());
     }
 
     mod schedule_static_validation {

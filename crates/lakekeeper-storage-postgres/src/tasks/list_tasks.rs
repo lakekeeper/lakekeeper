@@ -122,6 +122,7 @@ fn entity_filter_arrays(
 #[allow(clippy::too_many_lines)] // The SQL literal alone is over the limit.
 pub(crate) async fn list_tasks(
     filter: &TaskFilter,
+    payload_fields: &serde_json::Map<String, serde_json::Value>,
     query: &ListTasksRequest,
     transaction: &mut PgConnection,
 ) -> Result<TaskList, IcebergErrorResponse> {
@@ -132,7 +133,6 @@ pub(crate) async fn list_tasks(
         created_after,
         created_before,
         parent_task_id,
-        payload_fields,
         page_token,
         page_size,
     } = (*query).clone();
@@ -153,6 +153,15 @@ pub(crate) async fn list_tasks(
             None,
         ))?,
     };
+    // Without a warehouse, an entity id can match a table of another warehouse, or an earlier
+    // table that held the same id.
+    if entities.is_some() && warehouse_id.is_none() {
+        Err(ErrorModel::internal(
+            "Entity filters of list_tasks need a warehouse scope.",
+            "InternalError",
+            None,
+        ))?;
+    }
 
     let page_size = CONFIG.page_size_or_pagination_default(page_size);
     let previous_page_token = page_token.clone();
@@ -180,7 +189,7 @@ pub(crate) async fn list_tasks(
     let (entity_ids, entity_types) = entity_filter_arrays(entities.unwrap_or_default());
 
     let payload_filter_is_none = payload_fields.is_empty();
-    let payload_fields = serde_json::Value::Object(payload_fields);
+    let payload_fields = serde_json::Value::Object(payload_fields.clone());
 
     let tasks = sqlx::query_as!(
         TaskRow,
@@ -225,7 +234,8 @@ pub(crate) async fn list_tasks(
                 AND (created_at <= $3 OR $3 IS NULL)
                 AND ($6 OR queue_name = ANY($5))
                 AND ($9 OR status = ANY($7::task_intermediate_status[]))
-                -- Uses parameters only, so Postgres skips the scan when the status filter names no active status.
+                -- Uses parameters only, so the scan never runs when the status filter names no intermediate status.
+                -- Postgres 17 and later also drop it from a custom plan, which a (SELECT ...) gate prevents.
                 AND ($9 OR cardinality($7::task_intermediate_status[]) > 0)
                 AND (created_at >= $13 OR $13 IS NULL)
                 AND (created_at <= $14 OR $14 IS NULL)
@@ -282,14 +292,15 @@ pub(crate) async fn list_tasks(
                 AND (task_created_at <= $3 OR $3 IS NULL)
                 AND ($6 OR queue_name = ANY($5))
                 AND ($9 OR status = ANY($8::task_final_status[]))
-                -- Uses parameters only, so Postgres skips the scan when the status filter names no final status.
+                -- Uses parameters only, so the scan never runs when the status filter names no final status.
+                -- Postgres 17 and later also drop it from a custom plan, which a (SELECT ...) gate prevents.
                 AND ($9 OR cardinality($8::task_final_status[]) > 0)
                 AND (task_created_at >= $13 OR $13 IS NULL)
                 AND (task_created_at <= $14 OR $14 IS NULL)
                 AND ($19::uuid IS NULL OR parent_task_id = $19)
                 AND ($20 OR task_data @> $21::jsonb)
         ),
-        -- Same branches as active_tasks; DISTINCT ON keeps the newest attempt of each task.
+        -- Same branches as active_tasks; DISTINCT ON keeps the newest attempt of each task that matches the filters.
         log_tasks AS (
             (SELECT DISTINCT ON (task_created_at, task_id) * FROM log_rows WHERE (SELECT $12::bool)
             ORDER BY task_created_at DESC, task_id DESC, attempt DESC LIMIT $2)
@@ -410,9 +421,11 @@ mod tests {
 
     use super::*;
     use crate::{
+        CatalogState,
         tasks::{
             pick_task, queue_task_batch, record_failure_without_backoff, record_success,
-            test::setup_warehouse, trigger_task_schedule, upsert_task_schedule,
+            test::{setup_project, setup_warehouse},
+            trigger_task_schedule, upsert_task_schedule,
         },
         tests::get_api_context,
     };
@@ -559,6 +572,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             request,
             conn,
         )
@@ -597,6 +611,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -637,6 +652,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -705,6 +721,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -769,6 +786,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -784,79 +802,143 @@ mod tests {
     async fn test_list_tasks_filter_by_status(pool: PgPool) {
         let mut conn = pool.acquire().await.unwrap();
         let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
-        let entity_id1 = WarehouseTaskEntityId::Table {
-            table_id: Uuid::now_v7().into(),
-        };
-        let entity_id2 = WarehouseTaskEntityId::Table {
-            table_id: Uuid::now_v7().into(),
-        };
         let tq_name = generate_tq_name();
 
-        // Queue two tasks
-        queue_task_helper(
+        // One finished, one running and one scheduled task.
+        let done = queue_task_helper(
             &mut conn,
             &tq_name,
-            entity_id1,
+            random_table(),
             project_id.clone(),
             warehouse_id,
             None,
         )
         .await
         .unwrap();
-        queue_task_helper(
+        complete_next_task(&pool, &mut conn, &tq_name, done).await;
+        let running = queue_task_helper(
             &mut conn,
             &tq_name,
-            entity_id2,
+            random_table(),
             project_id.clone(),
             warehouse_id,
             None,
         )
         .await
         .unwrap();
-
-        // Pick up one task to make it running
-        let _picked_task = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+        let picked = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
             .await
             .unwrap()
             .unwrap();
-
-        // Filter by running status only
-        let request = ListTasksRequest {
-            status: Some(vec![TaskStatus::Running]),
-            ..Default::default()
-        };
-        let result = list_tasks(
-            &TaskFilter::WarehouseId {
-                warehouse_id,
-                project_id: project_id.clone(),
-            },
-            &request,
+        assert_eq!(picked.task_id(), running);
+        let scheduled = queue_task_helper(
             &mut conn,
+            &tq_name,
+            random_table(),
+            project_id.clone(),
+            warehouse_id,
+            None,
         )
         .await
         .unwrap();
 
-        assert_eq!(result.tasks.len(), 1);
-        assert!(matches!(result.tasks[0].status, TaskStatus::Running));
-
-        // Filter by scheduled status only
-        let request = ListTasksRequest {
-            status: Some(vec![TaskStatus::Scheduled]),
-            ..Default::default()
+        let mut listed = async |status: Vec<TaskStatus>| {
+            let request = ListTasksRequest {
+                status: Some(status),
+                ..Default::default()
+            };
+            listed_attempts(
+                &list_warehouse_tasks(&mut conn, warehouse_id, &project_id, &request).await,
+            )
         };
-        let result = list_tasks(
-            &TaskFilter::WarehouseId {
-                warehouse_id,
-                project_id,
-            },
-            &request,
+        assert_eq!(
+            listed(vec![TaskStatus::Running]).await,
+            vec![(running, 1, TaskStatus::Running)]
+        );
+        assert_eq!(
+            listed(vec![TaskStatus::Scheduled]).await,
+            vec![(scheduled, 0, TaskStatus::Scheduled)]
+        );
+        assert_eq!(
+            listed(vec![TaskStatus::Success]).await,
+            vec![(done, 1, TaskStatus::Success)]
+        );
+        assert_eq!(
+            listed(vec![TaskStatus::Running, TaskStatus::Success]).await,
+            vec![
+                (running, 1, TaskStatus::Running),
+                (done, 1, TaskStatus::Success),
+            ]
+        );
+        assert_eq!(listed(vec![]).await, vec![]);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_list_tasks_status_filter_does_not_scan_the_other_table(pool: PgPool) {
+        async fn scans(conn: &mut sqlx::PgConnection, table: &str) -> i64 {
+            sqlx::query_scalar(
+                "SELECT seq_scan + idx_scan FROM pg_stat_xact_user_tables WHERE relname = $1",
+            )
+            .bind(table)
+            .fetch_one(conn)
+            .await
+            .unwrap()
+        }
+
+        let mut conn = pool.acquire().await.unwrap();
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let tq_name = generate_tq_name();
+        let done = queue_task_helper(
             &mut conn,
+            &tq_name,
+            random_table(),
+            project_id.clone(),
+            warehouse_id,
+            None,
+        )
+        .await
+        .unwrap();
+        complete_next_task(&pool, &mut conn, &tq_name, done).await;
+        let scheduled = queue_task_helper(
+            &mut conn,
+            &tq_name,
+            random_table(),
+            project_id.clone(),
+            warehouse_id,
+            None,
         )
         .await
         .unwrap();
 
-        assert_eq!(result.tasks.len(), 1);
-        assert!(matches!(result.tasks[0].status, TaskStatus::Scheduled));
+        // A generic plan keeps every branch, so only the status gates of the query can skip a table.
+        // Postgres sends these counts on at most once a second, and only while the connection is
+        // idle outside a transaction. So they can still hold scans of an earlier transaction, and
+        // the difference within one transaction counts only the listing's scans.
+        let listed = async |status: TaskStatus, skipped_table: &str| {
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            let request = ListTasksRequest {
+                status: Some(vec![status]),
+                ..Default::default()
+            };
+            let before = scans(&mut transaction, skipped_table).await;
+            let list =
+                list_warehouse_tasks(&mut transaction, warehouse_id, &project_id, &request).await;
+            let after = scans(&mut transaction, skipped_table).await;
+            transaction.rollback().await.unwrap();
+            (listed_attempts(&list), after - before)
+        };
+        assert_eq!(
+            listed(TaskStatus::Scheduled, "task_log").await,
+            (vec![(scheduled, 0, TaskStatus::Scheduled)], 0)
+        );
+        assert_eq!(
+            listed(TaskStatus::Success, "task").await,
+            (vec![(done, 1, TaskStatus::Success)], 0)
+        );
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -905,6 +987,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -979,6 +1062,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1039,6 +1123,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1091,6 +1176,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1109,6 +1195,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1127,6 +1214,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1144,6 +1232,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1188,6 +1277,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1214,6 +1304,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1240,6 +1331,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1266,6 +1358,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1292,6 +1385,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1389,6 +1483,7 @@ mod tests {
                     warehouse_id,
                     project_id: project_id.clone(),
                 },
+                &serde_json::Map::new(),
                 &request,
                 &mut conn,
             )
@@ -1503,6 +1598,7 @@ mod tests {
                     warehouse_id,
                     project_id: project_id.clone(),
                 },
+                &serde_json::Map::new(),
                 &request,
                 &mut conn,
             )
@@ -1640,6 +1736,7 @@ mod tests {
                     warehouse_id,
                     project_id: project_id.clone(),
                 },
+                &serde_json::Map::new(),
                 &request,
                 &mut conn,
             )
@@ -1775,6 +1872,7 @@ mod tests {
                     warehouse_id,
                     project_id: project_id.clone(),
                 },
+                &serde_json::Map::new(),
                 &request,
                 &mut conn,
             )
@@ -1853,6 +1951,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -1937,6 +2036,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -2012,6 +2112,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -2054,6 +2155,7 @@ mod tests {
                 warehouse_id: wrong_warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -2123,6 +2225,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -2196,6 +2299,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -2282,6 +2386,7 @@ mod tests {
                 project_id,
                 include_sub_tasks: false,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -2375,6 +2480,7 @@ mod tests {
                 project_id: project_id.clone(),
                 include_sub_tasks: true,
             },
+            &serde_json::Map::new(),
             &request,
             &mut conn,
         )
@@ -2752,7 +2858,7 @@ mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
-    async fn test_list_tasks_filter_by_payload_lists_active_and_finished(pool: PgPool) {
+    async fn test_list_tasks_filter_by_payload(pool: PgPool) {
         let mut conn = pool.acquire().await.unwrap();
         let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
         let tq_name = generate_tq_name();
@@ -2769,49 +2875,45 @@ mod tests {
             .unwrap()
         };
 
-        let done_a = queue(
-            &mut conn,
-            serde_json::json!({"selection-id": "a", "part": 1}),
-        )
-        .await;
+        let done_a = queue(&mut conn, serde_json::json!({"group-id": "a", "part": 1})).await;
         complete_next_task(&pool, &mut conn, &tq_name, done_a).await;
-        let done_b = queue(&mut conn, serde_json::json!({"selection-id": "b"})).await;
+        let done_b = queue(&mut conn, serde_json::json!({"group-id": "b"})).await;
         complete_next_task(&pool, &mut conn, &tq_name, done_b).await;
-        let active_a = queue(
-            &mut conn,
-            serde_json::json!({"selection-id": "a", "part": 2}),
-        )
-        .await;
-        queue(&mut conn, serde_json::json!({"selection-id": "b"})).await;
+        let active_a = queue(&mut conn, serde_json::json!({"group-id": "a", "part": 2})).await;
+        queue(&mut conn, serde_json::json!({"group-id": "b"})).await;
         let nested_a = queue(
             &mut conn,
-            serde_json::json!({"selection": {"selection-id": "a", "part": 3}}),
+            serde_json::json!({"group": {"group-id": "a", "part": 3}}),
         )
         .await;
-        queue(&mut conn, serde_json::Value::Null).await;
 
         let mut listed = async |payload_fields: serde_json::Value| {
-            let request = ListTasksRequest {
-                payload_fields: object_fields(payload_fields),
-                ..Default::default()
-            };
-            listed_attempts(
-                &list_warehouse_tasks(&mut conn, warehouse_id, &project_id, &request).await,
+            let list = list_tasks(
+                &TaskFilter::WarehouseId {
+                    warehouse_id,
+                    project_id: project_id.clone(),
+                },
+                &object_fields(payload_fields),
+                &ListTasksRequest::default(),
+                &mut conn,
             )
+            .await
+            .unwrap();
+            listed_attempts(&list)
         };
         assert_eq!(
-            listed(serde_json::json!({"selection-id": "a"})).await,
+            listed(serde_json::json!({"group-id": "a"})).await,
             vec![
                 (active_a, 0, TaskStatus::Scheduled),
                 (done_a, 1, TaskStatus::Success),
             ]
         );
         assert_eq!(
-            listed(serde_json::json!({"selection-id": "a", "part": 1})).await,
+            listed(serde_json::json!({"group-id": "a", "part": 1})).await,
             vec![(done_a, 1, TaskStatus::Success)]
         );
         assert_eq!(
-            listed(serde_json::json!({"selection": {"selection-id": "a"}})).await,
+            listed(serde_json::json!({"group": {"group-id": "a"}})).await,
             vec![(nested_a, 0, TaskStatus::Scheduled)]
         );
     }
@@ -2827,14 +2929,14 @@ mod tests {
         let queue = async |conn: &mut sqlx::PgConnection,
                            queue_name: &TaskQueueName,
                            entity_id: WarehouseTaskEntityId,
-                           selection_id: &str| {
+                           group_id: &str| {
             queue_task_helper(
                 conn,
                 queue_name,
                 entity_id,
                 project_id.clone(),
                 warehouse_id,
-                Some(serde_json::json!({"selection-id": selection_id})),
+                Some(serde_json::json!({"group-id": group_id})),
             )
             .await
             .unwrap()
@@ -2850,18 +2952,26 @@ mod tests {
         queue(&mut conn, &queue_1, other_table, "b").await;
         let table_active_queue_2 = queue(&mut conn, &queue_2, table, "a").await;
 
-        let selection_a = object_fields(serde_json::json!({"selection-id": "a"}));
+        let group_a = object_fields(serde_json::json!({"group-id": "a"}));
         let table_filter = vec![WarehouseTaskEntityFilter::Table {
             table_id: table.as_uuid().into(),
         }];
         let mut listed = async |request: ListTasksRequest| {
-            listed_attempts(
-                &list_warehouse_tasks(&mut conn, warehouse_id, &project_id, &request).await,
+            let list = list_tasks(
+                &TaskFilter::WarehouseId {
+                    warehouse_id,
+                    project_id: project_id.clone(),
+                },
+                &group_a,
+                &request,
+                &mut conn,
             )
+            .await
+            .unwrap();
+            listed_attempts(&list)
         };
         assert_eq!(
             listed(ListTasksRequest {
-                payload_fields: selection_a.clone(),
                 queue_name: Some(vec![queue_1.clone()]),
                 ..Default::default()
             })
@@ -2874,7 +2984,6 @@ mod tests {
         );
         assert_eq!(
             listed(ListTasksRequest {
-                payload_fields: selection_a.clone(),
                 status: Some(vec![TaskStatus::Scheduled]),
                 ..Default::default()
             })
@@ -2886,7 +2995,6 @@ mod tests {
         );
         assert_eq!(
             listed(ListTasksRequest {
-                payload_fields: selection_a.clone(),
                 status: Some(vec![TaskStatus::Success]),
                 ..Default::default()
             })
@@ -2898,7 +3006,6 @@ mod tests {
         );
         assert_eq!(
             listed(ListTasksRequest {
-                payload_fields: selection_a.clone(),
                 entities: Some(table_filter.clone()),
                 ..Default::default()
             })
@@ -2911,7 +3018,6 @@ mod tests {
         );
         assert_eq!(
             listed(ListTasksRequest {
-                payload_fields: selection_a,
                 queue_name: Some(vec![queue_1.clone()]),
                 status: Some(vec![TaskStatus::Success]),
                 entities: Some(table_filter),
@@ -2923,137 +3029,105 @@ mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
-    async fn test_list_tasks_filter_by_status_lists_active_and_finished(pool: PgPool) {
-        let mut conn = pool.acquire().await.unwrap();
-        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
-        let tq_name = generate_tq_name();
-        let queue = async |conn: &mut sqlx::PgConnection| {
-            queue_task_helper(
-                conn,
-                &tq_name,
-                random_table(),
-                project_id.clone(),
-                warehouse_id,
-                None,
-            )
-            .await
-            .unwrap()
-        };
-
-        let done = queue(&mut conn).await;
-        complete_next_task(&pool, &mut conn, &tq_name, done).await;
-        let running = queue(&mut conn).await;
-        let picked = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(picked.task_id(), running);
-        let scheduled = queue(&mut conn).await;
-
-        let mut listed = async |status: Vec<TaskStatus>| {
-            let request = ListTasksRequest {
-                status: Some(status),
-                ..Default::default()
-            };
-            listed_attempts(
-                &list_warehouse_tasks(&mut conn, warehouse_id, &project_id, &request).await,
-            )
-        };
-        assert_eq!(
-            listed(vec![TaskStatus::Scheduled]).await,
-            vec![(scheduled, 0, TaskStatus::Scheduled)]
-        );
-        assert_eq!(
-            listed(vec![TaskStatus::Success]).await,
-            vec![(done, 1, TaskStatus::Success)]
-        );
-        assert_eq!(
-            listed(vec![TaskStatus::Running, TaskStatus::Success]).await,
-            vec![
-                (running, 1, TaskStatus::Running),
-                (done, 1, TaskStatus::Success),
-            ]
-        );
-        assert_eq!(listed(vec![]).await, vec![]);
-    }
-
-    #[lakekeeper_storage_postgres::db_test]
     async fn test_list_tasks_server_filter_lists_tasks_of_every_project(pool: PgPool) {
         let mut conn = pool.acquire().await.unwrap();
         let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
-        let other_project_id = ApiServer::create_project(
-            CreateProjectRequest {
-                project_id: Some(ProjectId::new_random()),
-                project_name: "Other Project".to_string(),
-            },
-            get_api_context(&pool, AllowAllAuthorizer::default()).await,
-            RequestMetadata::new_unauthenticated(),
-        )
-        .await
-        .unwrap()
-        .project_id;
+        let other_project_id = setup_project(CatalogState::from_pools(pool.clone(), pool.clone()))
+            .await
+            .unwrap();
         let tq_name = generate_tq_name();
         let other_queue = generate_tq_name();
-        let queue = async |conn: &mut sqlx::PgConnection,
-                           queue_name: &TaskQueueName,
-                           project_id: &ArcProjectId,
-                           entity: TaskEntity,
-                           kind: &str| {
-            queue_task_batch(
-                conn,
-                queue_name,
-                vec![TaskInput {
-                    task_metadata: ScheduleTaskMetadata {
-                        resource_demand: None,
-                        project_id: project_id.clone(),
-                        parent_task_id: None,
-                        entity,
-                        scheduled_for: None,
-                    },
-                    payload: serde_json::json!({"kind": kind}),
-                }],
-            )
-            .await
-            .unwrap()
-            .pop()
-            .unwrap()
-            .task_id
-        };
-        let table = || TaskEntity::EntityInWarehouse {
-            warehouse_id,
-            entity_id: random_table(),
-            entity_name: vec!["ns".to_string(), "table".to_string()],
-        };
+        let cleanup = || Some(serde_json::json!({"kind": "cleanup"}));
 
-        let done = queue(&mut conn, &tq_name, &project_id, table(), "cleanup").await;
+        let done = queue_task_helper(
+            &mut conn,
+            &tq_name,
+            random_table(),
+            project_id.clone(),
+            warehouse_id,
+            cleanup(),
+        )
+        .await
+        .unwrap();
         complete_next_task(&pool, &mut conn, &tq_name, done).await;
-        let running = queue(&mut conn, &tq_name, &project_id, table(), "cleanup").await;
+        let running = queue_task_helper(
+            &mut conn,
+            &tq_name,
+            random_table(),
+            project_id.clone(),
+            warehouse_id,
+            cleanup(),
+        )
+        .await
+        .unwrap();
         let picked = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(picked.task_id(), running);
-        let scheduled = queue(&mut conn, &tq_name, &project_id, table(), "cleanup").await;
-        queue(&mut conn, &tq_name, &project_id, table(), "copy").await;
-        queue(&mut conn, &other_queue, &project_id, table(), "cleanup").await;
-        let other_project_task = queue(
+        let scheduled = queue_task_helper(
             &mut conn,
             &tq_name,
-            &other_project_id,
-            TaskEntity::Project,
-            "cleanup",
+            random_table(),
+            project_id.clone(),
+            warehouse_id,
+            cleanup(),
         )
-        .await;
+        .await
+        .unwrap();
+        queue_task_helper(
+            &mut conn,
+            &tq_name,
+            random_table(),
+            project_id.clone(),
+            warehouse_id,
+            Some(serde_json::json!({"kind": "compaction"})),
+        )
+        .await
+        .unwrap();
+        queue_task_helper(
+            &mut conn,
+            &other_queue,
+            random_table(),
+            project_id.clone(),
+            warehouse_id,
+            cleanup(),
+        )
+        .await
+        .unwrap();
+        let other_project_task = queue_task_batch(
+            &mut conn,
+            &tq_name,
+            vec![TaskInput {
+                task_metadata: ScheduleTaskMetadata {
+                    resource_demand: None,
+                    project_id: other_project_id.clone(),
+                    parent_task_id: None,
+                    entity: TaskEntity::Project,
+                    scheduled_for: None,
+                },
+                payload: serde_json::json!({"kind": "cleanup"}),
+            }],
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .task_id;
 
         let request = ListTasksRequest {
             queue_name: Some(vec![tq_name.clone()]),
             status: Some(vec![TaskStatus::Scheduled, TaskStatus::Running]),
-            payload_fields: object_fields(serde_json::json!({"kind": "cleanup"})),
             ..Default::default()
         };
-        let result = list_tasks(&TaskFilter::Server, &request, &mut conn)
-            .await
-            .unwrap();
+        let result = list_tasks(
+            &TaskFilter::Server,
+            &object_fields(serde_json::json!({"kind": "cleanup"})),
+            &request,
+            &mut conn,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             result
                 .tasks

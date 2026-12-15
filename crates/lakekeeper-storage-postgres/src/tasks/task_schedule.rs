@@ -809,6 +809,7 @@ mod tests {
                 warehouse_id,
                 project_id,
             },
+            &serde_json::Map::new(),
             &lakekeeper::api::management::v1::tasks::ListTasksRequest::builder()
                 .entities(Some(vec![
                     lakekeeper::api::management::v1::tasks::WarehouseTaskEntityFilter::Warehouse,
@@ -2212,6 +2213,7 @@ mod tests {
                 warehouse_id,
                 project_id: project_id.clone(),
             },
+            &serde_json::Map::new(),
             &lakekeeper::api::management::v1::tasks::ListTasksRequest::builder()
                 .parent_task_id(Some(parent))
                 .build(),
