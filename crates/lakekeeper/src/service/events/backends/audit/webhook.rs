@@ -1,6 +1,10 @@
 //! An HTTP webhook audit sink.
 
-use std::{collections::HashMap, sync::LazyLock, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use axum_prometheus::metrics;
@@ -9,7 +13,7 @@ use reqwest::{
     header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
     redirect::Policy,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use url::Url;
 
 use super::{
@@ -19,6 +23,7 @@ use super::{
 use crate::config::AuditWebhookConfig;
 
 const NAME: &str = "webhook";
+const DEFAULT_CONCURRENCY: usize = 16;
 const METRIC_RECORDS_TOTAL: &str = "lakekeeper_audit_webhook_records_total";
 
 static METRICS_INITIALIZED: LazyLock<()> = LazyLock::new(|| {
@@ -55,11 +60,18 @@ impl WebhookSink {
     /// Returns an error when the queue size or timeout is zero, a header is not valid HTTP, the
     /// HTTP client cannot be built, or there is no Tokio runtime to host the worker.
     pub(crate) fn new(config: &AuditWebhookConfig) -> anyhow::Result<Self> {
+        Self::with_concurrency(config, DEFAULT_CONCURRENCY)
+    }
+
+    fn with_concurrency(config: &AuditWebhookConfig, concurrency: usize) -> anyhow::Result<Self> {
         if config.queue_size == 0 {
             bail!("Audit webhook queue_size must be greater than 0");
         }
         if config.timeout.is_zero() {
             bail!("Audit webhook timeout must be greater than 0");
+        }
+        if concurrency == 0 {
+            bail!("Audit webhook concurrency must be greater than 0");
         }
         let headers = header_map(&config.headers)?;
         let client = reqwest::Client::builder()
@@ -71,13 +83,20 @@ impl WebhookSink {
         let runtime = tokio::runtime::Handle::try_current()
             .context("Audit webhook sink requires a Tokio runtime")?;
         let (sender, receiver) = mpsc::channel(config.queue_size);
+        let receiver = Arc::new(Mutex::new(receiver));
         let state = WebhookState {
             client,
             url: config.url.clone(),
             headers,
             max_retries: config.max_retries,
         };
-        runtime.spawn(run_worker(receiver, state));
+        for _ in 0..concurrency {
+            let receiver = receiver.clone();
+            let state = state.clone();
+            runtime.spawn(async move {
+                run_worker(receiver, state).await;
+            });
+        }
         Ok(Self { sender })
     }
 }
@@ -125,8 +144,15 @@ struct WebhookState {
     max_retries: u32,
 }
 
-async fn run_worker(mut receiver: mpsc::Receiver<ArcAuditFields>, state: WebhookState) {
-    while let Some(fields) = receiver.recv().await {
+async fn run_worker(receiver: Arc<Mutex<mpsc::Receiver<ArcAuditFields>>>, state: WebhookState) {
+    loop {
+        let fields = {
+            let mut receiver = receiver.lock().await;
+            receiver.recv().await
+        };
+        let Some(fields) = fields else {
+            break;
+        };
         send_record(&state, &fields).await;
     }
 }
@@ -349,6 +375,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delivers_records_concurrently() {
+        let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<String>();
+        let release_first = Arc::new(Notify::new());
+        let app = Router::new()
+            .route(
+                "/audit",
+                post(
+                    |State(release_first): State<Arc<Notify>>, body: Bytes| async move {
+                        let id = serde_json::from_slice::<serde_json::Value>(&body)
+                            .expect("json body")["id"]
+                            .as_str()
+                            .expect("id")
+                            .to_string();
+                        let _ = arrived_tx.send(id.clone());
+                        if id == "first" {
+                            release_first.notified().await;
+                        }
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .with_state(release_first.clone());
+        let (url, handle) = spawn_app(app).await;
+
+        let sink = WebhookSink::new(&config(url)).expect("construct sink");
+        let dispatch = AuditDispatch::new(vec![Arc::new(sink)]);
+        dispatch.deliver(fixture_fields("first"), "Replay");
+        dispatch.deliver(fixture_fields("second"), "Replay");
+
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            let id = timeout(Duration::from_secs(2), arrived_rx.recv())
+                .await
+                .expect("second record must arrive while the first is in flight")
+                .expect("id");
+            seen.push(id);
+        }
+        seen.sort();
+        assert_eq!(seen, ["first", "second"]);
+        release_first.notify_one();
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn does_not_retry_client_errors() {
         let (tx, mut rx) = mpsc::unbounded_channel::<()>();
         let app = Router::new().route(
@@ -407,7 +477,7 @@ mod tests {
         let mut cfg = config(url);
         cfg.queue_size = 1;
 
-        let sink = WebhookSink::new(&cfg).expect("construct sink");
+        let sink = WebhookSink::with_concurrency(&cfg, 1).expect("construct sink");
         let dispatch = AuditDispatch::new(vec![Arc::new(sink)]);
         dispatch.deliver(fixture_fields("first"), "Replay");
         assert_eq!(
