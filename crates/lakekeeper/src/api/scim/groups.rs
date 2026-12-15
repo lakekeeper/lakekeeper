@@ -95,6 +95,23 @@ where
     )
 }
 
+fn audit_group_failure<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: &RequestMetadata,
+    config: &ScimRuntimeConfig,
+    action: ScimAction,
+    error: ScimError,
+) -> ScimError
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let event_ctx = project_event_context::<C, A, S>(context, metadata, config, action);
+    event_ctx.record_early_authorization_failure(error.clone());
+    error
+}
+
 async fn load_group_or_audit<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
     metadata: &RequestMetadata,
@@ -140,7 +157,16 @@ where
 {
     let query = query
         .map(|Query(query)| query)
-        .map_err(|rejection| ScimError::invalid_value(rejection.body_text()))?;
+        .map_err(|rejection| ScimError::invalid_value(rejection.body_text()))
+        .map_err(|error| {
+            audit_group_failure::<C, A, S>(
+                &context,
+                &metadata,
+                &config,
+                ScimAction::ListGroups,
+                error,
+            )
+        })?;
     let event_ctx =
         project_event_context::<C, A, S>(&context, &metadata, &config, ScimAction::ListGroups);
     let result = async {
@@ -172,7 +198,9 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let scim_id = parse_id(&id)?;
+    let scim_id = parse_id(&id).map_err(|error| {
+        audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::GetGroup, error)
+    })?;
     let view =
         load_group_or_audit::<C, A, S>(&context, &metadata, &config, scim_id, ScimAction::GetGroup)
             .await?;
@@ -196,7 +224,9 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let request = parse_json(payload)?;
+    let request = parse_json(payload).map_err(|error| {
+        audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::CreateGroup, error)
+    })?;
     let base = metadata.base_url().to_string();
     let result = {
         let metadata = Arc::new(metadata.clone());
@@ -242,13 +272,21 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let scim_id = parse_id(&id)?;
-    let request = parse_json(payload)?;
+    let scim_id = parse_id(&id).map_err(|error| {
+        audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::UpdateGroup, error)
+    })?;
+    let request = parse_json(payload).map_err(|error| {
+        audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::UpdateGroup, error)
+    })?;
     if let Some(body_id) = request.id.as_deref()
         && body_id != id
     {
-        return Err(ScimError::invalid_value(
-            "Resource id must match the request path.",
+        return Err(audit_group_failure::<C, A, S>(
+            &context,
+            &metadata,
+            &config,
+            ScimAction::UpdateGroup,
+            ScimError::invalid_value("Resource id must match the request path."),
         ));
     }
     let existing = load_group_or_audit::<C, A, S>(
@@ -288,8 +326,12 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let scim_id = parse_id(&id)?;
-    let request = parse_json(payload)?;
+    let scim_id = parse_id(&id).map_err(|error| {
+        audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::UpdateGroup, error)
+    })?;
+    let request = parse_json(payload).map_err(|error| {
+        audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::UpdateGroup, error)
+    })?;
     let existing = load_group_or_audit::<C, A, S>(
         &context,
         &metadata,
@@ -330,7 +372,9 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let scim_id = parse_id(&id)?;
+    let scim_id = parse_id(&id).map_err(|error| {
+        audit_group_failure::<C, A, S>(&context, &metadata, &config, ScimAction::DeleteGroup, error)
+    })?;
     let existing = load_group_or_audit::<C, A, S>(
         &context,
         &metadata,

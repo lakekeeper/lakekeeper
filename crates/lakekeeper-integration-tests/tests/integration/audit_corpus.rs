@@ -1100,7 +1100,7 @@ impl CapturedAuditSink {
 /// produce denied records through the same handler path.
 #[lakekeeper_storage_postgres::db_test]
 async fn scim_authorization_records_satisfy_the_contract(pool: PgPool) {
-    const EXPECTED_SCIM_RECORDS: usize = 5;
+    const EXPECTED_SCIM_RECORDS: usize = 6;
 
     let sink = CapturedAuditSink::default();
     let harness = setup_scim_harness(pool, lakekeeper::ScimSubjectAttribute::ExternalId).await;
@@ -1140,6 +1140,19 @@ async fn scim_authorization_records_satisfy_the_contract(pool: PgPool) {
     )
     .await;
     assert_eq!(status, http::StatusCode::CONFLICT, "{conflict}");
+
+    let (status, _, invalid_user) = scim_request(
+        &harness.router,
+        http::Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(serde_json::json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": 42
+        })),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::BAD_REQUEST, "{invalid_user}");
 
     let group = serde_json::json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
@@ -1233,10 +1246,23 @@ async fn scim_authorization_records_satisfy_the_contract(pool: PgPool) {
         .find(|record| {
             record["decision"] == "denied"
                 && record["actions"][0]["action_name"] == "create_user"
-                && record["error"]["type"] == "ScimError"
+                && record["entities"][0].get("user_id").is_some()
         })
-        .expect("denied SCIM create_user record");
+        .expect("denied duplicate SCIM create_user record");
     assert_eq!(denied_unique["failure_reason"], "invalid_request_data");
+
+    let invalid_user = records
+        .iter()
+        .find(|record| {
+            record["decision"] == "denied"
+                && record["actions"][0]["action_name"] == "create_user"
+                && record["entities"][0].get("user_id").is_none()
+        })
+        .expect("denied malformed SCIM create_user record");
+    assert_eq!(
+        invalid_user["entities"][0],
+        serde_json::json!({"entity_type": "user"})
+    );
 
     let create_group = records
         .iter()

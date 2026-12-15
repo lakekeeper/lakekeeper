@@ -28,7 +28,12 @@ use crate::{
     },
     service::{
         self,
-        events::{APIEventContext, context::ScimAction},
+        events::{
+            APIEventContext,
+            context::{
+                EntityDescriptor, EntityType, EventEntities, ScimAction, UserProvidedEntity,
+            },
+        },
         scim::derive_user_id,
     },
 };
@@ -47,6 +52,37 @@ fn user_location(base_url: &str, user: &crate::service::ScimUser) -> String {
     format!("{base_url}/scim/v2/Users/{}", user.id)
 }
 
+/// A user target without a resolved Lakekeeper user id, for failures before lookup.
+#[derive(Debug)]
+struct ScimUserTarget;
+
+impl UserProvidedEntity for ScimUserTarget {
+    fn event_entities(&self) -> EventEntities {
+        EventEntities::one(EntityDescriptor::new(EntityType::User))
+    }
+}
+
+fn audit_user_failure<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: &RequestMetadata,
+    action: ScimAction,
+    error: ScimError,
+) -> ScimError
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let event_ctx = APIEventContext::new(
+        Arc::new(metadata.clone()),
+        context.v1_state.events.clone(),
+        ScimUserTarget,
+        action,
+    );
+    event_ctx.record_early_authorization_failure(error.clone());
+    error
+}
+
 async fn load_user_or_audit<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
     metadata: &RequestMetadata,
@@ -60,16 +96,9 @@ where
 {
     match service::scim::get_user::<C>(context.v1_state.catalog.clone(), scim_id).await {
         Ok(user) => Ok(user),
-        Err(error) => {
-            let event_ctx = APIEventContext::for_server(
-                Arc::new(metadata.clone()),
-                context.v1_state.events.clone(),
-                action,
-                context.v1_state.authz.server_id(),
-            );
-            event_ctx.record_early_authorization_failure(error.clone());
-            Err(error)
-        }
+        Err(error) => Err(audit_user_failure::<C, A, S>(
+            context, metadata, action, error,
+        )),
     }
 }
 
@@ -87,7 +116,10 @@ where
     let _ = &config;
     let query = query
         .map(|Query(query)| query)
-        .map_err(|rejection| ScimError::invalid_value(rejection.body_text()))?;
+        .map_err(|rejection| ScimError::invalid_value(rejection.body_text()))
+        .map_err(|error| {
+            audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::ListUsers, error)
+        })?;
     let event_ctx = APIEventContext::for_server(
         Arc::new(metadata.clone()),
         context.v1_state.events.clone(),
@@ -122,7 +154,9 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let scim_id = parse_id(&id)?;
+    let scim_id = parse_id(&id).map_err(|error| {
+        audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::GetUser, error)
+    })?;
     let user =
         load_user_or_audit::<C, A, S>(&context, &metadata, scim_id, ScimAction::GetUser).await?;
     let event_ctx = APIEventContext::for_user(
@@ -149,19 +183,19 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let request = parse_json(payload)?;
+    let request = parse_json(payload).map_err(|error| {
+        audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::CreateUser, error)
+    })?;
     let base = metadata.base_url().to_string();
     let user_id = match derive_user_id(&config, &request) {
         Ok(user_id) => user_id,
         Err(error) => {
-            let event_ctx = APIEventContext::for_server(
-                Arc::new(metadata),
-                context.v1_state.events.clone(),
+            return Err(audit_user_failure::<C, A, S>(
+                &context,
+                &metadata,
                 ScimAction::CreateUser,
-                context.v1_state.authz.server_id(),
-            );
-            event_ctx.record_early_authorization_failure(error.clone());
-            return Err(error);
+                error,
+            ));
         }
     };
     let event_ctx = APIEventContext::for_user(
@@ -196,13 +230,20 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let scim_id = parse_id(&id)?;
-    let request = parse_json(payload)?;
+    let scim_id = parse_id(&id).map_err(|error| {
+        audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::UpdateUser, error)
+    })?;
+    let request = parse_json(payload).map_err(|error| {
+        audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::UpdateUser, error)
+    })?;
     if let Some(body_id) = request.id.as_deref()
         && body_id != id
     {
-        return Err(ScimError::invalid_value(
-            "Resource id must match the request path.",
+        return Err(audit_user_failure::<C, A, S>(
+            &context,
+            &metadata,
+            ScimAction::UpdateUser,
+            ScimError::invalid_value("Resource id must match the request path."),
         ));
     }
     let existing =
@@ -240,8 +281,12 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let scim_id = parse_id(&id)?;
-    let request = parse_json(payload)?;
+    let scim_id = parse_id(&id).map_err(|error| {
+        audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::UpdateUser, error)
+    })?;
+    let request = parse_json(payload).map_err(|error| {
+        audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::UpdateUser, error)
+    })?;
     let existing =
         load_user_or_audit::<C, A, S>(&context, &metadata, scim_id, ScimAction::UpdateUser).await?;
     let event_ctx = APIEventContext::for_user(
@@ -280,7 +325,9 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let scim_id = parse_id(&id)?;
+    let scim_id = parse_id(&id).map_err(|error| {
+        audit_user_failure::<C, A, S>(&context, &metadata, ScimAction::DeleteUser, error)
+    })?;
     let existing =
         load_user_or_audit::<C, A, S>(&context, &metadata, scim_id, ScimAction::DeleteUser).await?;
     let event_ctx = APIEventContext::for_user(
