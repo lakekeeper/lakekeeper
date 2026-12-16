@@ -325,10 +325,17 @@ async fn put_and_patch_group_membership(pool: PgPool) {
 
     let unknown_patch = json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
-        "Operations": [{
-            "op": "remove",
-            "path": format!("members[value eq \"{unknown}\"]")
-        }]
+        "Operations": [
+            {
+                "op": "remove",
+                "path": format!("members[value eq \"{unknown}\"]")
+            },
+            {
+                "op": "replace",
+                "path": "displayName",
+                "value": "Still Applied"
+            }
+        ]
     });
     let (status, _, body) = scim_request(
         &h.router,
@@ -336,6 +343,24 @@ async fn put_and_patch_group_membership(pool: PgPool) {
         &format!("/scim/v2/Groups/{id}"),
         Some(SCIM_TOKEN),
         Some(unknown_patch),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["displayName"], "Still Applied");
+
+    let malformed_patch = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{
+            "op": "remove",
+            "path": "members[value eq \"not-a-uuid\"]"
+        }]
+    });
+    let (status, _, body) = scim_request(
+        &h.router,
+        Method::PATCH,
+        &format!("/scim/v2/Groups/{id}"),
+        Some(SCIM_TOKEN),
+        Some(malformed_patch),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");

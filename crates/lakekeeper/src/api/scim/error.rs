@@ -5,6 +5,8 @@ use axum::{
 use http::{StatusCode, header};
 use serde::Serialize;
 
+use crate::service::events::AuthorizationFailureReason;
+
 pub(crate) type ScimResult<T> = Result<T, ScimError>;
 
 /// A SCIM protocol error rendered with the SCIM error schema.
@@ -13,6 +15,7 @@ pub(crate) struct ScimError {
     pub(crate) status: StatusCode,
     pub(crate) scim_type: Option<&'static str>,
     pub(crate) detail: String,
+    failure_reason: AuthorizationFailureReason,
 }
 
 #[derive(Debug, Serialize)]
@@ -26,69 +29,144 @@ struct ScimErrorBody {
 }
 
 impl ScimError {
-    fn new(status: StatusCode, scim_type: Option<&'static str>, detail: impl Into<String>) -> Self {
+    fn new(
+        status: StatusCode,
+        scim_type: Option<&'static str>,
+        detail: impl Into<String>,
+        failure_reason: AuthorizationFailureReason,
+    ) -> Self {
         Self {
             status,
             scim_type,
             detail: detail.into(),
+            failure_reason,
         }
     }
 
     pub(crate) fn unauthorized(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, None, detail)
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            None,
+            detail,
+            AuthorizationFailureReason::ActionForbidden,
+        )
     }
 
     pub(crate) fn not_found(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_FOUND, None, detail)
+        Self::new(
+            StatusCode::NOT_FOUND,
+            None,
+            detail,
+            AuthorizationFailureReason::ResourceNotFound,
+        )
     }
 
     pub(crate) fn conflict_unique(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::CONFLICT, Some("uniqueness"), detail)
+        Self::new(
+            StatusCode::CONFLICT,
+            Some("uniqueness"),
+            detail,
+            AuthorizationFailureReason::InvalidRequestData,
+        )
     }
 
     pub(crate) fn invalid_value(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, Some("invalidValue"), detail)
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            Some("invalidValue"),
+            detail,
+            AuthorizationFailureReason::InvalidRequestData,
+        )
     }
 
     pub(crate) fn invalid_filter(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, Some("invalidFilter"), detail)
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            Some("invalidFilter"),
+            detail,
+            AuthorizationFailureReason::InvalidRequestData,
+        )
     }
 
     pub(crate) fn invalid_path(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, Some("invalidPath"), detail)
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            Some("invalidPath"),
+            detail,
+            AuthorizationFailureReason::InvalidRequestData,
+        )
     }
 
     pub(crate) fn invalid_syntax(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, Some("invalidSyntax"), detail)
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            Some("invalidSyntax"),
+            detail,
+            AuthorizationFailureReason::InvalidRequestData,
+        )
     }
 
     pub(crate) fn mutability(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, Some("mutability"), detail)
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            Some("mutability"),
+            detail,
+            AuthorizationFailureReason::InvalidRequestData,
+        )
     }
 
     pub(crate) fn no_target(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, Some("noTarget"), detail)
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            Some("noTarget"),
+            detail,
+            AuthorizationFailureReason::InvalidRequestData,
+        )
     }
 
     pub(crate) fn unsupported(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_IMPLEMENTED, Some("unsupported"), detail)
+        Self::new(
+            StatusCode::NOT_IMPLEMENTED,
+            Some("unsupported"),
+            detail,
+            AuthorizationFailureReason::InvalidRequestData,
+        )
     }
 
     pub(crate) fn internal(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, None, detail)
+        Self::internal_with_reason(
+            detail,
+            AuthorizationFailureReason::InternalAuthorizationError,
+        )
+    }
+
+    pub(crate) fn internal_with_reason(
+        detail: impl Into<String>,
+        failure_reason: AuthorizationFailureReason,
+    ) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            detail,
+            failure_reason,
+        )
+    }
+
+    pub(crate) fn authorizer_failure_from_model(
+        error: &iceberg_ext::catalog::rest::ErrorModel,
+    ) -> AuthorizationFailureReason {
+        match error.code {
+            401 | 403 => AuthorizationFailureReason::ActionForbidden,
+            404 => AuthorizationFailureReason::ResourceNotFound,
+            500.. => AuthorizationFailureReason::InternalAuthorizationError,
+            _ => AuthorizationFailureReason::InvalidRequestData,
+        }
     }
 }
 
 impl crate::service::events::AuthorizationFailureSource for ScimError {
     fn to_failure_reason(&self) -> crate::service::events::AuthorizationFailureReason {
-        use crate::service::events::AuthorizationFailureReason;
-        match self.status {
-            StatusCode::NOT_FOUND => AuthorizationFailureReason::ResourceNotFound,
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                AuthorizationFailureReason::ActionForbidden
-            }
-            _ => AuthorizationFailureReason::InvalidRequestData,
-        }
+        self.failure_reason.clone()
     }
 
     fn into_error_model(self) -> iceberg_ext::catalog::rest::ErrorModel {
@@ -160,5 +238,45 @@ mod tests {
         let err = ScimError::no_target("missing");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.scim_type, Some("noTarget"));
+    }
+}
+
+#[cfg(test)]
+mod failure_reason_tests {
+    use super::*;
+    use crate::service::events::{AuthorizationFailureReason, AuthorizationFailureSource as _};
+
+    #[test]
+    fn failure_reasons_are_explicit_for_audit_classification() {
+        assert_eq!(
+            ScimError::invalid_value("bad").to_failure_reason(),
+            AuthorizationFailureReason::InvalidRequestData
+        );
+        assert_eq!(
+            ScimError::not_found("missing").to_failure_reason(),
+            AuthorizationFailureReason::ResourceNotFound
+        );
+        assert_eq!(
+            ScimError::internal("failed").to_failure_reason(),
+            AuthorizationFailureReason::InternalAuthorizationError
+        );
+        assert_eq!(
+            ScimError::internal_with_reason(
+                "catalog failed",
+                AuthorizationFailureReason::InternalCatalogError
+            )
+            .to_failure_reason(),
+            AuthorizationFailureReason::InternalCatalogError
+        );
+        let forbidden = iceberg_ext::catalog::rest::ErrorModel::forbidden("denied", "Denied", None);
+        assert_eq!(
+            ScimError::authorizer_failure_from_model(&forbidden),
+            AuthorizationFailureReason::ActionForbidden
+        );
+        let unavailable = iceberg_ext::catalog::rest::ErrorModel::internal("down", "Down", None);
+        assert_eq!(
+            ScimError::authorizer_failure_from_model(&unavailable),
+            AuthorizationFailureReason::InternalAuthorizationError
+        );
     }
 }

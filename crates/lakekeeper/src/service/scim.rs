@@ -43,7 +43,10 @@ use crate::{
 
 pub(crate) fn map_catalog_error(error: &CatalogBackendError) -> ScimError {
     tracing::error!(error = %error, "SCIM catalog operation failed");
-    ScimError::internal("The provisioning operation failed.")
+    ScimError::internal_with_reason(
+        "The provisioning operation failed.",
+        crate::service::events::AuthorizationFailureReason::InternalCatalogError,
+    )
 }
 
 pub(crate) fn map_store_error(error: ScimStoreError) -> ScimError {
@@ -563,6 +566,7 @@ async fn cleanup_user_db<C: CatalogStore>(
 
 const DELETE_USER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_USER_MAX_ATTEMPTS: u32 = 3;
+const MAX_PENDING_CLEANUP_ROUNDS: usize = 3;
 
 async fn cleanup_user_authorizer<A: Authorizer>(
     authorizer: &A,
@@ -580,6 +584,8 @@ async fn cleanup_user_authorizer_with_timeout<A: Authorizer>(
     attempt_timeout: Duration,
 ) -> ScimResult<()> {
     let mut last_error = None;
+    let mut last_reason =
+        crate::service::events::AuthorizationFailureReason::InternalAuthorizationError;
     for attempt in 1..=DELETE_USER_MAX_ATTEMPTS {
         match tokio::time::timeout(
             attempt_timeout,
@@ -589,9 +595,12 @@ async fn cleanup_user_authorizer_with_timeout<A: Authorizer>(
         {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
+                last_reason = ScimError::authorizer_failure_from_model(&error.error);
                 last_error = Some(error.error);
             }
             Err(_) => {
+                last_reason =
+                    crate::service::events::AuthorizationFailureReason::InternalAuthorizationError;
                 last_error = Some(ErrorModel::internal(
                     format!(
                         "Authorizer delete_user timed out after {}ms",
@@ -609,7 +618,82 @@ async fn cleanup_user_authorizer_with_timeout<A: Authorizer>(
     if let Some(error) = last_error {
         tracing::error!(error = %error, "Failed to clean up user in authorizer during SCIM delete");
     }
-    Err(ScimError::internal("The provisioning operation failed."))
+    Err(ScimError::internal_with_reason(
+        "The provisioning operation failed.",
+        last_reason,
+    ))
+}
+
+async fn cleanup_user_authorizer_with_budget<A: Authorizer>(
+    authorizer: &A,
+    metadata: &ArcRequestMetadata,
+    user_id: &ServiceUserId,
+    total_budget: Duration,
+) -> ScimResult<()> {
+    let deadline = tokio::time::Instant::now() + total_budget;
+    let mut last_error = None;
+    let mut last_reason =
+        crate::service::events::AuthorizationFailureReason::InternalAuthorizationError;
+    for attempt in 1..=DELETE_USER_MAX_ATTEMPTS {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining_attempts = DELETE_USER_MAX_ATTEMPTS - attempt + 1;
+        let attempt_timeout = deadline
+            .saturating_duration_since(now)
+            .checked_div(remaining_attempts)
+            .unwrap_or_default()
+            .min(DELETE_USER_ATTEMPT_TIMEOUT);
+        let attempt_timeout = if attempt_timeout.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            attempt_timeout
+        };
+        match tokio::time::timeout_at(
+            deadline.min(now + attempt_timeout),
+            authorizer.delete_user(metadata, user_id.clone()),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => {
+                last_reason = ScimError::authorizer_failure_from_model(&error.error);
+                last_error = Some(error.error);
+            }
+            Err(_) => {
+                last_reason =
+                    crate::service::events::AuthorizationFailureReason::InternalAuthorizationError;
+                last_error = Some(ErrorModel::internal(
+                    format!(
+                        "Authorizer delete_user timed out after {}ms",
+                        attempt_timeout.as_millis()
+                    ),
+                    "SCIM",
+                    None,
+                ));
+            }
+        }
+        if attempt < DELETE_USER_MAX_ATTEMPTS {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let backoff = Duration::from_millis(10 * u64::from(attempt)).min(deadline - now);
+            tokio::time::sleep(backoff).await;
+        }
+    }
+    if let Some(error) = last_error {
+        tracing::error!(error = %error, "Failed to clean up user in authorizer during SCIM delete");
+    }
+    Err(ScimError::internal_with_reason(
+        "The provisioning operation failed.",
+        last_reason,
+    ))
+}
+
+fn request_cleanup_budget() -> Duration {
+    (crate::CONFIG.max_request_time / 3).max(Duration::from_millis(1))
 }
 
 async fn announce_user_delete(
@@ -663,6 +747,35 @@ where
     // A zero-row acknowledgement means another replica already acknowledged this
     // generation or recorded a newer one. Either way this generation's remote cleanup
     // succeeded; leave a newer marker in place for its own cleanup.
+    C::scim_delete_pending_user_cleanup(user_id, pending.generation, &mut transaction)
+        .await
+        .map_err(|error| map_catalog_error(&error))?;
+    transaction.commit().await.map_err(map_api_error)
+}
+
+async fn cleanup_pending_user_authorizer_within_budget<C, A, S>(
+    context: &ApiContext<State<A, C, S>>,
+    metadata: &ArcRequestMetadata,
+    user_id: &ServiceUserId,
+    budget: Duration,
+) -> ScimResult<()>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    let Some(pending) =
+        C::scim_get_pending_user_cleanup_by_user_id(user_id, context.v1_state.catalog.clone())
+            .await
+            .map_err(|error| map_catalog_error(&error))?
+    else {
+        return Ok(());
+    };
+    cleanup_user_authorizer_with_budget::<A>(&context.v1_state.authz, metadata, user_id, budget)
+        .await?;
+    let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
+        .await
+        .map_err(map_api_error)?;
     C::scim_delete_pending_user_cleanup(user_id, pending.generation, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
@@ -800,7 +913,13 @@ where
     let lifecycle_guard = lock_user_lifecycle(&user_id).await;
     // A retried POST after a failed post-commit cleanup must resume that cleanup even
     // when the existing SCIM mapping makes the create itself conflict.
-    cleanup_pending_user_authorizer::<C, A, S>(context, &metadata, &user_id).await?;
+    cleanup_pending_user_authorizer_within_budget::<C, A, S>(
+        context,
+        &metadata,
+        &user_id,
+        request_cleanup_budget(),
+    )
+    .await?;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
         .map_err(map_api_error)?;
@@ -889,36 +1008,59 @@ where
         .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
     fields.validate_subject(config, &existing_hint.user_id)?;
     let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
-    if fields.active {
-        // Reactivation waits for any older deactivation cleanup to finish before the
-        // user becomes active again, so old grants cannot be deleted after new ones.
-        cleanup_pending_user_authorizer::<C, A, S>(context, &metadata, &existing_hint.user_id)
-            .await?;
+    let mut cleanup_rounds = 0usize;
+    loop {
+        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
+            .await
+            .map_err(map_api_error)?;
+        let existing = C::scim_lock_user(scim_id, &mut transaction)
+            .await
+            .map_err(|error| map_catalog_error(&error))?
+            .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
+        fields.validate_subject(config, &existing.user_id)?;
+        if fields.active {
+            let pending = C::scim_get_pending_user_cleanup_by_user_id_in_transaction(
+                &existing.user_id,
+                &mut transaction,
+            )
+            .await
+            .map_err(|error| map_catalog_error(&error))?;
+            if pending.is_some() {
+                cleanup_rounds += 1;
+                if cleanup_rounds > MAX_PENDING_CLEANUP_ROUNDS {
+                    return Err(ScimError::internal(
+                        "Pending authorizer cleanup did not clear; retry the request.",
+                    ));
+                }
+                let user_id = existing.user_id.clone();
+                transaction.rollback().await.map_err(map_api_error)?;
+                cleanup_pending_user_authorizer_within_budget::<C, A, S>(
+                    context,
+                    &metadata,
+                    &user_id,
+                    request_cleanup_budget(),
+                )
+                .await?;
+                continue;
+            }
+        }
+        let (outcome, user_id) =
+            apply_user_fields_update::<C>(&existing, &fields, &mut transaction).await?;
+        finish_user_write::<C, A, S>(
+            context,
+            FinishUserWrite::builder()
+                .metadata(metadata)
+                .user_id(user_id)
+                .transaction(transaction)
+                .user_write(outcome.user_write)
+                .cleanup(outcome.cleanup)
+                .cleanup_authorizer(outcome.cleanup_authorizer)
+                .lifecycle_guard(lifecycle_guard)
+                .build(),
+        )
+        .await?;
+        return Ok(outcome.updated);
     }
-    let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
-        .await
-        .map_err(map_api_error)?;
-    let existing = C::scim_lock_user(scim_id, &mut transaction)
-        .await
-        .map_err(|error| map_catalog_error(&error))?
-        .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
-    fields.validate_subject(config, &existing.user_id)?;
-    let (outcome, user_id) =
-        apply_user_fields_update::<C>(&existing, &fields, &mut transaction).await?;
-    finish_user_write::<C, A, S>(
-        context,
-        FinishUserWrite::builder()
-            .metadata(metadata)
-            .user_id(user_id)
-            .transaction(transaction)
-            .user_write(outcome.user_write)
-            .cleanup(outcome.cleanup)
-            .cleanup_authorizer(outcome.cleanup_authorizer)
-            .lifecycle_guard(lifecycle_guard)
-            .build(),
-    )
-    .await?;
-    Ok(outcome.updated)
 }
 
 pub(crate) async fn patch_user<C, A, S>(
@@ -938,7 +1080,7 @@ where
         .map_err(|error| map_catalog_error(&error))?
         .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
     let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
-    let mut cleaned_pending = false;
+    let mut cleanup_rounds = 0usize;
     loop {
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
             .await
@@ -948,7 +1090,7 @@ where
             .map_err(|error| map_catalog_error(&error))?
             .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
         let fields = apply_user_patch(config, &existing, operations)?;
-        if fields.active && !cleaned_pending {
+        if fields.active {
             let pending = C::scim_get_pending_user_cleanup_by_user_id_in_transaction(
                 &existing.user_id,
                 &mut transaction,
@@ -956,13 +1098,21 @@ where
             .await
             .map_err(|error| map_catalog_error(&error))?;
             if pending.is_some() {
+                cleanup_rounds += 1;
+                if cleanup_rounds > MAX_PENDING_CLEANUP_ROUNDS {
+                    return Err(ScimError::internal(
+                        "Pending authorizer cleanup did not clear; retry the request.",
+                    ));
+                }
                 let user_id = existing.user_id.clone();
                 transaction.rollback().await.map_err(map_api_error)?;
-                // Reactivation waits for any older deactivation cleanup to finish before
-                // the user becomes active again, so old grants cannot be deleted after
-                // new ones.
-                cleanup_pending_user_authorizer::<C, A, S>(context, &metadata, &user_id).await?;
-                cleaned_pending = true;
+                cleanup_pending_user_authorizer_within_budget::<C, A, S>(
+                    context,
+                    &metadata,
+                    &user_id,
+                    request_cleanup_budget(),
+                )
+                .await?;
                 continue;
             }
         }
@@ -1058,10 +1208,17 @@ where
     A: Authorizer + Clone,
     S: SecretStore,
 {
-    let existing_hint = C::scim_get_user(scim_id, context.v1_state.catalog.clone())
+    let Some(existing_hint) = C::scim_get_user(scim_id, context.v1_state.catalog.clone())
         .await
         .map_err(|error| map_catalog_error(&error))?
-        .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
+    else {
+        let Some(user_id) =
+            pending_user_cleanup_user_id::<C>(context.v1_state.catalog.clone(), scim_id).await?
+        else {
+            return Err(ScimError::not_found(format!("User `{scim_id}` not found.")));
+        };
+        return resume_pending_user_cleanup::<C, A, S>(context, metadata, user_id).await;
+    };
     let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
@@ -1646,11 +1803,6 @@ fn apply_group_patch(
                         ScimError::invalid_value(format!("Invalid group member id `{value}`."))
                     })?;
                     let canonical = member_id.to_string();
-                    if !member_values.iter().any(|item| item == &canonical) {
-                        return Err(ScimError::invalid_value(format!(
-                            "Unknown group member `{value}`."
-                        )));
-                    }
                     member_values.retain(|item| item != &canonical);
                 }
                 PatchPath::DisplayName => {
