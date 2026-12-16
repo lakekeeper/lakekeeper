@@ -243,13 +243,14 @@ pub(crate) async fn list_tables_needing_measurement(
           AND t.typ = 'table'
           AND t.metadata_location IS NOT NULL
           AND (h.table_id IS NULL OR h.measurement_version < $2)
-          AND ($3::uuid IS NULL OR t.tabular_id > $3)
+          AND t.tabular_id > $3
         ORDER BY t.tabular_id
         LIMIT $5
         "#,
         *warehouse_id,
         version,
-        after.map(|id| *id),
+        // The nil UUID sorts before every table id, so the first page needs no `IS NULL` branch.
+        after.map_or(Uuid::nil(), |id| *id),
         table_health::PROPERTY_HEALTH_ENABLED,
         limit,
     )
@@ -437,6 +438,12 @@ fn rank_by_severity(
     impl FnMut(sqlx::postgres::PgRow) -> Result<RankingRow, sqlx::Error> + Send,
     sqlx::postgres::PgArguments,
 > {
+    // The first page starts after a key above every row, so the query has no `IS NULL` branch.
+    let token = token.unwrap_or(RankToken {
+        max_severity: i16::MAX,
+        live_data_bytes: i64::MAX,
+        table_id: Uuid::max(),
+    });
     sqlx::query_as!(
         RankingRow,
         r#"
@@ -459,9 +466,8 @@ fn rank_by_severity(
                 WHERE h.warehouse_id = $1
                   AND t.typ = 'table'
                   AND ($2 OR t.deleted_at IS NULL)
-                  AND ($3::smallint IS NULL
-                       OR (h.max_severity, coalesce(h.live_data_bytes, -1), h.table_id)
-                          < ($3, $4, $5))
+                  AND (h.max_severity, coalesce(h.live_data_bytes, -1), h.table_id)
+                      < ($3, $4, $5)
                 ORDER BY h.max_severity DESC,
                          coalesce(h.live_data_bytes, -1) DESC,
                          h.table_id DESC
@@ -469,9 +475,9 @@ fn rank_by_severity(
                 "#,
         *warehouse_id,
         include_soft_deleted,
-        token.map(|token| token.max_severity),
-        token.map(|token| token.live_data_bytes),
-        token.map(|token| token.table_id),
+        token.max_severity,
+        token.live_data_bytes,
+        token.table_id,
         page_size,
     )
 }
