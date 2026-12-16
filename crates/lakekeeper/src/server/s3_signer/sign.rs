@@ -425,35 +425,59 @@ fn validate_endpoint(
     s3_profile: &S3Profile,
     parsed_request: &s3_utils::ParsedSignRequest,
 ) -> Result<()> {
+    let bucket_hosts = |style| {
+        s3_profile
+            .bucket_urls(style)
+            .iter()
+            .filter_map(|url| signed_host(url).ok())
+            .collect::<Vec<_>>()
+    };
     let request_host = signed_host(parsed_request.uri.received())?;
-    let bucket_hosts = s3_profile
-        .bucket_urls(parsed_request.style)
-        .iter()
-        .filter_map(|url| signed_host(url).ok())
-        .collect::<Vec<_>>();
-    if !bucket_hosts.contains(&request_host) {
-        let style = match parsed_request.style {
-            S3UrlStyle::Path => "path",
-            S3UrlStyle::VirtualHost => "virtual-host",
-        };
-        let bucket_hosts = if bucket_hosts.is_empty() {
-            "none".to_string()
-        } else {
-            bucket_hosts.join(", ")
-        };
-        return Err(ErrorModel::bad_request(
-            format!(
-                "Host `{request_host}` does not serve the warehouse bucket in {style} style. \
-                 Hosts that do: {bucket_hosts}."
-            ),
-            "UriEndpointMismatch",
-            None,
-        )
-        .append_detail(format!("Request URI: {}", parsed_request.uri.received()))
-        .into());
+    let style = parsed_request.style;
+    let hosts = bucket_hosts(style);
+    if hosts.contains(&request_host) {
+        return Ok(());
     }
 
-    Ok(())
+    let other_style = match style {
+        S3UrlStyle::Path => S3UrlStyle::VirtualHost,
+        S3UrlStyle::VirtualHost => S3UrlStyle::Path,
+    };
+    let hint = if bucket_hosts(other_style).contains(&request_host) {
+        let (other_name, setting) = style_names(other_style);
+        format!(
+            " As a {other_name} request, its host would be accepted: set \
+             `remote-signing-url-style` to `{setting}`."
+        )
+    } else {
+        String::new()
+    };
+    let (style_name, _) = style_names(style);
+    let message = if hosts.is_empty() {
+        format!(
+            "Lakekeeper signs no {style_name} requests for this warehouse. This request goes to \
+             `{request_host}`.{hint}"
+        )
+    } else {
+        format!(
+            "Lakekeeper signs {style_name} requests for this warehouse only to these hosts: {}. \
+             This request goes to `{request_host}`.{hint}",
+            hosts.join(", ")
+        )
+    };
+    Err(
+        ErrorModel::bad_request(message, "UriEndpointMismatch", None)
+            .append_detail(format!("Request URI: {}", parsed_request.uri.received()))
+            .into(),
+    )
+}
+
+/// How errors name a URL style, and the `remote-signing-url-style` value that selects it.
+fn style_names(style: S3UrlStyle) -> (&'static str, &'static str) {
+    match style {
+        S3UrlStyle::Path => ("path-style", "path"),
+        S3UrlStyle::VirtualHost => ("virtual-host-style", "virtual_host"),
+    }
 }
 
 async fn sign(
@@ -2816,6 +2840,11 @@ mod test {
             (MINIO, Auto, "http://minio.example.com:9001/wh-bucket/t/x"),
             (MINIO, Auto, "https://minio.example.com/wh-bucket/t/x"),
             (
+                Some("http://10.1.2.3:9000"),
+                Auto,
+                "http://10.1.2.3:9001/wh-bucket/t/x",
+            ),
+            (
                 MINIO,
                 VirtualHost,
                 "http://wh-bucket.minio.example.com:9001/t/x",
@@ -2868,6 +2897,50 @@ mod test {
         aws.path_style_access = Some(true);
         check_uri(&aws, "https://wh-bucket.s3.us-west-2.amazonaws.com/t/x")
             .expect("a virtual-host request to AWS must be signable");
+    }
+
+    /// The error names the hosts Lakekeeper signs for, and the setting to change when the host
+    /// fits the other URL style.
+    #[test]
+    fn test_endpoint_error_names_the_accepted_hosts() {
+        use S3UrlStyleDetectionMode::{Auto, Path};
+        let message = |endpoint, mode, uri| {
+            check_uri(&warehouse_profile("auto", endpoint, mode), uri)
+                .expect_err("the request must not be signable")
+                .error
+                .message
+        };
+        assert_eq!(
+            message(
+                R2,
+                Auto,
+                "https://acc123.r2.cloudflarestorage.com/wh-bucket/t/x"
+            ),
+            "Lakekeeper signs virtual-host-style requests for this warehouse only to these \
+             hosts: wh-bucket.acc123.r2.cloudflarestorage.com. This request goes to \
+             `acc123.r2.cloudflarestorage.com`. As a path-style request, its host would be \
+             accepted: set `remote-signing-url-style` to `path`."
+        );
+        assert_eq!(
+            message(
+                MINIO,
+                Path,
+                "http://other.minio.example.com:9000/wh-bucket/t/x"
+            ),
+            "Lakekeeper signs path-style requests for this warehouse only to these hosts: \
+             minio.example.com:9000. This request goes to `other.minio.example.com:9000`."
+        );
+
+        let mut store = warehouse_profile("local", Some("http://s3.example.com:9000"), Auto);
+        store.path_style_access = Some(true);
+        assert_eq!(
+            check_uri(&store, "http://wh-bucket.s3.example.com:9000/t/x")
+                .expect_err("the request must not be signable")
+                .error
+                .message,
+            "Lakekeeper signs no virtual-host-style requests for this warehouse. This request \
+             goes to `wh-bucket.s3.example.com:9000`."
+        );
     }
 
     /// The AWS hosts at which clients reach the warehouse bucket stay signable.

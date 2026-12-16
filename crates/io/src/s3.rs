@@ -263,7 +263,7 @@ impl S3Settings {
         resolve_endpoint(params)?.host().map(|host| host.to_owned())
     }
 
-    /// The URLs at which S3 serves `bucket` in `style`. Besides the default endpoint, they
+    /// The URLs the SDK builds for `bucket` in `style`. Besides the default endpoint, they
     /// include the endpoints a client can turn on: the global endpoint in us-east-1, and the
     /// dual-stack, FIPS and transfer acceleration endpoints. A custom endpoint has none of these.
     /// There are no virtual-host URLs if the bucket cannot be part of a host name, as with a
