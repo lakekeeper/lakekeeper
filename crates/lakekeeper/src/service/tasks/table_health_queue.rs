@@ -92,7 +92,7 @@ pub struct TableHealthQueueConfig {
     /// Measure the tables of this warehouse. A table overrides it with the table property
     /// `lakekeeper.health.enabled`. New warehouses start with `true`.
     #[serde(default)]
-    #[cfg_attr(feature = "open-api", schema(value_type = Option<bool>, default = "false"))]
+    #[cfg_attr(feature = "open-api", schema(default = false))]
     pub enable_table_health: bool,
     /// How long one measurement may run, in seconds. A table whose scan takes longer is reported
     /// as not measurable. Default: 900

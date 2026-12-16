@@ -17366,13 +17366,11 @@ components:
       type: object
       properties:
         enable-table-health:
-          type:
-            - boolean
-            - 'null'
+          type: boolean
           description: |-
             Measure the tables of this warehouse. A table overrides it with the table property
             `lakekeeper.health.enabled`. New warehouses start with `true`.
-          default: 'false'
+          default: false
         max-run-seconds:
           type:
             - integer
