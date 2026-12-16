@@ -347,6 +347,13 @@ async fn put_and_patch_group_membership(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["displayName"], "Still Applied");
+    let members: Vec<&str> = body["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, vec![alice.as_str(), bob.as_str()]);
 
     let malformed_patch = json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],

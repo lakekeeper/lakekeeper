@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
@@ -61,7 +61,10 @@ pub(crate) fn map_store_error(error: ScimStoreError) -> ScimError {
 fn map_error_model(error: ErrorModel) -> ScimError {
     if error.code >= 500 {
         tracing::error!(error = %error, "SCIM operation failed");
-        ScimError::internal("The provisioning operation failed.")
+        ScimError::internal_with_reason(
+            "The provisioning operation failed.",
+            crate::service::events::AuthorizationFailureReason::InternalCatalogError,
+        )
     } else {
         ScimError::invalid_value(error.message)
     }
@@ -69,6 +72,14 @@ fn map_error_model(error: ErrorModel) -> ScimError {
 
 fn map_api_error(error: iceberg_ext::catalog::rest::IcebergErrorResponse) -> ScimError {
     map_error_model(error.error)
+}
+
+fn map_transaction_error(error: &iceberg_ext::catalog::rest::IcebergErrorResponse) -> ScimError {
+    tracing::error!(error = %error, "SCIM catalog transaction failed");
+    ScimError::internal_with_reason(
+        "The provisioning operation failed.",
+        crate::service::events::AuthorizationFailureReason::InternalCatalogError,
+    )
 }
 
 pub(crate) fn derive_user_id(
@@ -584,8 +595,6 @@ async fn cleanup_user_authorizer_with_timeout<A: Authorizer>(
     attempt_timeout: Duration,
 ) -> ScimResult<()> {
     let mut last_error = None;
-    let mut last_reason =
-        crate::service::events::AuthorizationFailureReason::InternalAuthorizationError;
     for attempt in 1..=DELETE_USER_MAX_ATTEMPTS {
         match tokio::time::timeout(
             attempt_timeout,
@@ -595,12 +604,9 @@ async fn cleanup_user_authorizer_with_timeout<A: Authorizer>(
         {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
-                last_reason = ScimError::authorizer_failure_from_model(&error.error);
                 last_error = Some(error.error);
             }
             Err(_) => {
-                last_reason =
-                    crate::service::events::AuthorizationFailureReason::InternalAuthorizationError;
                 last_error = Some(ErrorModel::internal(
                     format!(
                         "Authorizer delete_user timed out after {}ms",
@@ -620,50 +626,36 @@ async fn cleanup_user_authorizer_with_timeout<A: Authorizer>(
     }
     Err(ScimError::internal_with_reason(
         "The provisioning operation failed.",
-        last_reason,
+        crate::service::events::AuthorizationFailureReason::InternalAuthorizationError,
     ))
 }
 
-async fn cleanup_user_authorizer_with_budget<A: Authorizer>(
+async fn cleanup_user_authorizer_until<A: Authorizer>(
     authorizer: &A,
     metadata: &ArcRequestMetadata,
     user_id: &ServiceUserId,
-    total_budget: Duration,
+    deadline: tokio::time::Instant,
 ) -> ScimResult<()> {
-    let deadline = tokio::time::Instant::now() + total_budget;
     let mut last_error = None;
-    let mut last_reason =
-        crate::service::events::AuthorizationFailureReason::InternalAuthorizationError;
     for attempt in 1..=DELETE_USER_MAX_ATTEMPTS {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             break;
         }
-        let remaining_attempts = DELETE_USER_MAX_ATTEMPTS - attempt + 1;
-        let attempt_timeout = deadline
-            .saturating_duration_since(now)
-            .checked_div(remaining_attempts)
-            .unwrap_or_default()
-            .min(DELETE_USER_ATTEMPT_TIMEOUT);
-        let attempt_timeout = if attempt_timeout.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            attempt_timeout
-        };
+        let remaining = deadline.saturating_duration_since(now);
+        let attempt_timeout = remaining.min(DELETE_USER_ATTEMPT_TIMEOUT);
+        let attempt_deadline = deadline.min(now + attempt_timeout);
         match tokio::time::timeout_at(
-            deadline.min(now + attempt_timeout),
+            attempt_deadline,
             authorizer.delete_user(metadata, user_id.clone()),
         )
         .await
         {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
-                last_reason = ScimError::authorizer_failure_from_model(&error.error);
                 last_error = Some(error.error);
             }
             Err(_) => {
-                last_reason =
-                    crate::service::events::AuthorizationFailureReason::InternalAuthorizationError;
                 last_error = Some(ErrorModel::internal(
                     format!(
                         "Authorizer delete_user timed out after {}ms",
@@ -688,12 +680,13 @@ async fn cleanup_user_authorizer_with_budget<A: Authorizer>(
     }
     Err(ScimError::internal_with_reason(
         "The provisioning operation failed.",
-        last_reason,
+        crate::service::events::AuthorizationFailureReason::InternalAuthorizationError,
     ))
 }
 
-fn request_cleanup_budget() -> Duration {
-    (crate::CONFIG.max_request_time / 3).max(Duration::from_millis(1))
+fn request_cleanup_deadline() -> tokio::time::Instant {
+    let budget = (crate::CONFIG.max_request_time / 3).max(Duration::from_millis(1));
+    tokio::time::Instant::now() + budget
 }
 
 async fn announce_user_delete(
@@ -743,21 +736,21 @@ where
     cleanup_user_authorizer::<A>(&context.v1_state.authz, metadata, user_id).await?;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
-        .map_err(map_api_error)?;
-    // A zero-row acknowledgement means another replica already acknowledged this
-    // generation or recorded a newer one. Either way this generation's remote cleanup
-    // succeeded; leave a newer marker in place for its own cleanup.
+        .map_err(|error| map_transaction_error(&error))?;
     C::scim_delete_pending_user_cleanup(user_id, pending.generation, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
-    transaction.commit().await.map_err(map_api_error)
+    transaction
+        .commit()
+        .await
+        .map_err(|error| map_transaction_error(&error))
 }
 
-async fn cleanup_pending_user_authorizer_within_budget<C, A, S>(
+async fn cleanup_pending_user_authorizer_until<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
     metadata: &ArcRequestMetadata,
     user_id: &ServiceUserId,
-    budget: Duration,
+    deadline: tokio::time::Instant,
 ) -> ScimResult<()>
 where
     C: CatalogStore,
@@ -771,15 +764,18 @@ where
     else {
         return Ok(());
     };
-    cleanup_user_authorizer_with_budget::<A>(&context.v1_state.authz, metadata, user_id, budget)
+    cleanup_user_authorizer_until::<A>(&context.v1_state.authz, metadata, user_id, deadline)
         .await?;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
-        .map_err(map_api_error)?;
+        .map_err(|error| map_transaction_error(&error))?;
     C::scim_delete_pending_user_cleanup(user_id, pending.generation, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?;
-    transaction.commit().await.map_err(map_api_error)
+    transaction
+        .commit()
+        .await
+        .map_err(|error| map_transaction_error(&error))
 }
 
 /// Look up the Lakekeeper user id of a pending SCIM cleanup by the deleted SCIM id.
@@ -795,11 +791,12 @@ pub(crate) async fn pending_user_cleanup_user_id<C: CatalogStore>(
     )
 }
 
-/// Resume a pending authorizer cleanup for a user id, independent of the SCIM mapping.
+/// Resume a pending authorizer cleanup for a SCIM user id, independent of the SCIM mapping.
 pub(crate) async fn resume_pending_user_cleanup<C, A, S>(
     context: &ApiContext<State<A, C, S>>,
     metadata: ArcRequestMetadata,
     user_id: ServiceUserId,
+    scim_id: Uuid,
 ) -> ScimResult<()>
 where
     C: CatalogStore,
@@ -810,6 +807,16 @@ where
     let context = context.clone();
     run_to_completion(async move {
         let _lifecycle_guard = lifecycle_guard;
+        let pending =
+            C::scim_get_pending_user_cleanup_by_scim_id(scim_id, context.v1_state.catalog.clone())
+                .await
+                .map_err(|error| map_catalog_error(&error))?;
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        if pending.user_id != user_id {
+            return Ok(());
+        }
         cleanup_pending_user_authorizer::<C, A, S>(&context, &metadata, &user_id).await
     })
     .await
@@ -853,7 +860,10 @@ where
     // lifecycle lock stays held until cleanup finishes, serializing it with reactivation.
     run_to_completion(async move {
         let _lifecycle_guard = lifecycle_guard;
-        transaction.commit().await.map_err(map_api_error)?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| map_transaction_error(&error))?;
         let cleanup_result = if cleanup_authorizer {
             cleanup_pending_user_authorizer::<C, A, S>(&context, &metadata, &user_id).await
         } else {
@@ -911,71 +921,103 @@ where
     let user_id = derive_user_id(config, &request)?;
     let fields = UserFields::from_request(config, &request)?;
     let lifecycle_guard = lock_user_lifecycle(&user_id).await;
+    let cleanup_deadline = request_cleanup_deadline();
     // A retried POST after a failed post-commit cleanup must resume that cleanup even
     // when the existing SCIM mapping makes the create itself conflict.
-    cleanup_pending_user_authorizer_within_budget::<C, A, S>(
+    cleanup_pending_user_authorizer_until::<C, A, S>(
         context,
         &metadata,
         &user_id,
-        request_cleanup_budget(),
+        cleanup_deadline,
     )
     .await?;
-    let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
+    let mut cleanup_rounds = 0usize;
+    loop {
+        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
+            .await
+            .map_err(|error| map_transaction_error(&error))?;
+        let write = C::create_or_update_user(
+            &user_id,
+            &fields.display_name,
+            fields.email.as_deref(),
+            UserLastUpdatedWith::RoleProvider,
+            UserType::Human,
+            UserUpsertMode::Overwrite,
+            transaction.transaction(),
+        )
         .await
         .map_err(map_api_error)?;
-    let write = C::create_or_update_user(
-        &user_id,
-        &fields.display_name,
-        fields.email.as_deref(),
-        UserLastUpdatedWith::RoleProvider,
-        UserType::Human,
-        UserUpsertMode::Overwrite,
-        transaction.transaction(),
-    )
-    .await
-    .map_err(map_api_error)?;
-    let mut user_write = None;
-    let mut cleanup = None;
-    if fields.active {
-        user_write = write.write();
-    } else {
-        cleanup = cleanup_user_db::<C>(&user_id, &mut transaction).await?;
-    }
-    let scim_user = C::scim_create_user(
-        &crate::service::NewScimUser {
-            user_id: &user_id,
-            user_name: &fields.user_name,
-            external_id: fields.external_id.as_deref(),
-            display_name: &fields.display_name,
-            given_name: fields.given_name.as_deref(),
-            family_name: fields.family_name.as_deref(),
-            email: fields.email.as_deref(),
-            active: fields.active,
-        },
-        &mut transaction,
-    )
-    .await
-    .map_err(map_store_error)?;
-    let cleanup_authorizer = !fields.active;
-    if cleanup_authorizer {
-        C::scim_record_user_cleanup(&user_id, scim_user.id, &mut transaction)
+        if fields.active {
+            let pending = C::scim_get_pending_user_cleanup_by_user_id_in_transaction(
+                &user_id,
+                &mut transaction,
+            )
             .await
             .map_err(|error| map_catalog_error(&error))?;
+            if pending.is_some() {
+                cleanup_rounds += 1;
+                if cleanup_rounds > MAX_PENDING_CLEANUP_ROUNDS {
+                    return Err(ScimError::internal(
+                        "Pending authorizer cleanup did not clear; retry the request.",
+                    ));
+                }
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|error| map_transaction_error(&error))?;
+                cleanup_pending_user_authorizer_until::<C, A, S>(
+                    context,
+                    &metadata,
+                    &user_id,
+                    cleanup_deadline,
+                )
+                .await?;
+                continue;
+            }
+        }
+        let mut user_write = None;
+        let mut cleanup = None;
+        if fields.active {
+            user_write = write.write();
+        } else {
+            cleanup = cleanup_user_db::<C>(&user_id, &mut transaction).await?;
+        }
+        let scim_user = C::scim_create_user(
+            &crate::service::NewScimUser {
+                user_id: &user_id,
+                user_name: &fields.user_name,
+                external_id: fields.external_id.as_deref(),
+                display_name: &fields.display_name,
+                given_name: fields.given_name.as_deref(),
+                family_name: fields.family_name.as_deref(),
+                email: fields.email.as_deref(),
+                active: fields.active,
+            },
+            &mut transaction,
+        )
+        .await
+        .map_err(map_store_error)?;
+        let cleanup_authorizer = !fields.active;
+        if cleanup_authorizer {
+            C::scim_record_user_cleanup(&user_id, scim_user.id, &mut transaction)
+                .await
+                .map_err(|error| map_catalog_error(&error))?;
+        }
+        finish_user_write::<C, A, S>(
+            context,
+            FinishUserWrite::builder()
+                .metadata(metadata)
+                .user_id(user_id)
+                .transaction(transaction)
+                .user_write(user_write)
+                .cleanup(cleanup)
+                .cleanup_authorizer(cleanup_authorizer)
+                .lifecycle_guard(lifecycle_guard)
+                .build(),
+        )
+        .await?;
+        return Ok(scim_user);
     }
-    finish_user_write::<C, A, S>(
-        context,
-        FinishUserWrite::builder()
-            .metadata(metadata)
-            .user_id(user_id)
-            .transaction(transaction)
-            .user_write(user_write)
-            .cleanup(cleanup)
-            .cleanup_authorizer(cleanup_authorizer)
-            .lifecycle_guard(lifecycle_guard)
-            .build(),
-    )
-    .await?;
-    Ok(scim_user)
 }
 
 pub(crate) async fn replace_user<C, A, S>(
@@ -1008,11 +1050,12 @@ where
         .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
     fields.validate_subject(config, &existing_hint.user_id)?;
     let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
+    let cleanup_deadline = request_cleanup_deadline();
     let mut cleanup_rounds = 0usize;
     loop {
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
             .await
-            .map_err(map_api_error)?;
+            .map_err(|error| map_transaction_error(&error))?;
         let existing = C::scim_lock_user(scim_id, &mut transaction)
             .await
             .map_err(|error| map_catalog_error(&error))?
@@ -1033,12 +1076,15 @@ where
                     ));
                 }
                 let user_id = existing.user_id.clone();
-                transaction.rollback().await.map_err(map_api_error)?;
-                cleanup_pending_user_authorizer_within_budget::<C, A, S>(
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|error| map_transaction_error(&error))?;
+                cleanup_pending_user_authorizer_until::<C, A, S>(
                     context,
                     &metadata,
                     &user_id,
-                    request_cleanup_budget(),
+                    cleanup_deadline,
                 )
                 .await?;
                 continue;
@@ -1080,11 +1126,12 @@ where
         .map_err(|error| map_catalog_error(&error))?
         .ok_or_else(|| ScimError::not_found(format!("User `{scim_id}` not found.")))?;
     let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
+    let cleanup_deadline = request_cleanup_deadline();
     let mut cleanup_rounds = 0usize;
     loop {
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
             .await
-            .map_err(map_api_error)?;
+            .map_err(|error| map_transaction_error(&error))?;
         let existing = C::scim_lock_user(scim_id, &mut transaction)
             .await
             .map_err(|error| map_catalog_error(&error))?
@@ -1105,12 +1152,15 @@ where
                     ));
                 }
                 let user_id = existing.user_id.clone();
-                transaction.rollback().await.map_err(map_api_error)?;
-                cleanup_pending_user_authorizer_within_budget::<C, A, S>(
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|error| map_transaction_error(&error))?;
+                cleanup_pending_user_authorizer_until::<C, A, S>(
                     context,
                     &metadata,
                     &user_id,
-                    request_cleanup_budget(),
+                    cleanup_deadline,
                 )
                 .await?;
                 continue;
@@ -1217,24 +1267,27 @@ where
         else {
             return Err(ScimError::not_found(format!("User `{scim_id}` not found.")));
         };
-        return resume_pending_user_cleanup::<C, A, S>(context, metadata, user_id).await;
+        return resume_pending_user_cleanup::<C, A, S>(context, metadata, user_id, scim_id).await;
     };
     let lifecycle_guard = lock_user_lifecycle(&existing_hint.user_id).await;
     let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog.clone())
         .await
-        .map_err(map_api_error)?;
+        .map_err(|error| map_transaction_error(&error))?;
     let Some(existing) = C::scim_lock_user(scim_id, &mut transaction)
         .await
         .map_err(|error| map_catalog_error(&error))?
     else {
-        transaction.rollback().await.map_err(map_api_error)?;
+        transaction
+            .rollback()
+            .await
+            .map_err(|error| map_transaction_error(&error))?;
         drop(lifecycle_guard);
         let Some(user_id) =
             pending_user_cleanup_user_id::<C>(context.v1_state.catalog.clone(), scim_id).await?
         else {
             return Err(ScimError::not_found(format!("User `{scim_id}` not found.")));
         };
-        return resume_pending_user_cleanup::<C, A, S>(context, metadata, user_id).await;
+        return resume_pending_user_cleanup::<C, A, S>(context, metadata, user_id, scim_id).await;
     };
     // The management API can reactivate a soft-deleted catalog user without updating
     // scim_user.active, so DELETE always runs the idempotent catalog cleanup and uses
@@ -1712,7 +1765,7 @@ where
     })
 }
 
-fn parse_group_member_values(value: Option<&Value>) -> ScimResult<Vec<String>> {
+fn parse_group_member_values(value: Option<&Value>) -> ScimResult<Vec<Uuid>> {
     let Some(Value::Array(items)) = value else {
         return Err(ScimError::invalid_value(
             "Group members must be an array of member objects.",
@@ -1729,10 +1782,9 @@ fn parse_group_member_values(value: Option<&Value>) -> ScimResult<Vec<String>> {
                 .ok_or_else(|| {
                     ScimError::invalid_value("Each group member must have a non-empty value.")
                 })?;
-            let member_id = Uuid::parse_str(value).map_err(|_| {
+            Uuid::parse_str(value).map_err(|_| {
                 ScimError::invalid_value(format!("Invalid group member id `{value}`."))
-            })?;
-            Ok(member_id.to_string())
+            })
         })
         .collect()
 }
@@ -1740,7 +1792,7 @@ fn parse_group_member_values(value: Option<&Value>) -> ScimResult<Vec<String>> {
 fn apply_group_object(
     display_name: &mut String,
     external_id: &mut Option<String>,
-    member_values: &mut Vec<String>,
+    member_values: &mut BTreeSet<Uuid>,
     value: Option<&Value>,
     add_members: bool,
 ) -> ScimResult<()> {
@@ -1775,7 +1827,8 @@ fn apply_group_object(
             if add_members {
                 member_values.extend(values);
             } else {
-                *member_values = values;
+                member_values.clear();
+                member_values.extend(values);
             }
         }
     }
@@ -1789,10 +1842,7 @@ fn apply_group_patch(
 ) -> ScimResult<(String, Option<String>, Vec<String>)> {
     let mut display_name = existing.display_name.clone();
     let mut external_id = existing.external_id.clone();
-    let mut member_values: Vec<String> = existing_members
-        .iter()
-        .map(|user| user.id.to_string())
-        .collect();
+    let mut member_values: BTreeSet<Uuid> = existing_members.iter().map(|user| user.id).collect();
     for operation in operations {
         match operation.op {
             PatchOpKind::Remove => match &operation.path {
@@ -1802,8 +1852,7 @@ fn apply_group_patch(
                     let member_id = Uuid::parse_str(value).map_err(|_| {
                         ScimError::invalid_value(format!("Invalid group member id `{value}`."))
                     })?;
-                    let canonical = member_id.to_string();
-                    member_values.retain(|item| item != &canonical);
+                    member_values.remove(&member_id);
                 }
                 PatchPath::DisplayName => {
                     return Err(ScimError::invalid_value("displayName cannot be removed."));
@@ -1838,7 +1887,8 @@ fn apply_group_patch(
                     if matches!(operation.op, PatchOpKind::Add) {
                         member_values.extend(values);
                     } else {
-                        member_values = values;
+                        member_values.clear();
+                        member_values.extend(values);
                     }
                 }
                 _ => {
@@ -1849,7 +1899,11 @@ fn apply_group_patch(
             },
         }
     }
-    Ok((display_name, external_id, member_values))
+    Ok((
+        display_name,
+        external_id,
+        member_values.into_iter().map(|id| id.to_string()).collect(),
+    ))
 }
 
 pub(crate) async fn patch_group<C, A, S>(

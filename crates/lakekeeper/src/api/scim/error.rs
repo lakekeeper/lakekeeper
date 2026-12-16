@@ -151,17 +151,6 @@ impl ScimError {
             failure_reason,
         )
     }
-
-    pub(crate) fn authorizer_failure_from_model(
-        error: &iceberg_ext::catalog::rest::ErrorModel,
-    ) -> AuthorizationFailureReason {
-        match error.code {
-            401 | 403 => AuthorizationFailureReason::ActionForbidden,
-            404 => AuthorizationFailureReason::ResourceNotFound,
-            500.. => AuthorizationFailureReason::InternalAuthorizationError,
-            _ => AuthorizationFailureReason::InvalidRequestData,
-        }
-    }
 }
 
 impl crate::service::events::AuthorizationFailureSource for ScimError {
@@ -267,16 +256,6 @@ mod failure_reason_tests {
             )
             .to_failure_reason(),
             AuthorizationFailureReason::InternalCatalogError
-        );
-        let forbidden = iceberg_ext::catalog::rest::ErrorModel::forbidden("denied", "Denied", None);
-        assert_eq!(
-            ScimError::authorizer_failure_from_model(&forbidden),
-            AuthorizationFailureReason::ActionForbidden
-        );
-        let unavailable = iceberg_ext::catalog::rest::ErrorModel::internal("down", "Down", None);
-        assert_eq!(
-            ScimError::authorizer_failure_from_model(&unavailable),
-            AuthorizationFailureReason::InternalAuthorizationError
         );
     }
 }

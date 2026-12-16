@@ -376,6 +376,7 @@ where
                     &context,
                     Arc::new(metadata),
                     user_id,
+                    scim_id,
                 )
                 .await
                 .map_err(|error| record_late_scim_failure(&event_ctx, error))?;
