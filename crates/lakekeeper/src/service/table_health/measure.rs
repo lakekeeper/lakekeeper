@@ -19,7 +19,7 @@ use lakekeeper_manifest::{
         ManifestEntryStats, ManifestListEntryFull, visit_manifest_list_full, visit_manifest_stats,
     },
     manifest_reader::{
-        LakekeeperIoProvider, ManifestReader, ManifestReaderError, ManifestRef,
+        LakekeeperIoProvider, ManifestReader, ManifestReaderError, ManifestRef, Read,
         with_storage_retries,
     },
     progress_tracker::ProgressTracker,
@@ -34,6 +34,7 @@ use super::{
         snapshots_past_retention, table_properties_not_understood,
     },
 };
+use crate::server::commit_tables::check_file_below_table_location;
 
 /// Error that ends a measurement without an outcome.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +68,10 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
         return Ok(MeasureOutcome::NotMeasurable(
             NotMeasurableReason::Encrypted,
         ));
+    }
+    let manifest_list = metadata.current_snapshot().map(|s| s.manifest_list());
+    if let Some(outcome) = outside_table_location(metadata, manifest_list) {
+        return Ok(outcome);
     }
     match scan(metadata, metadata_location, reader, tracker).await {
         Ok(MeasureOutcome::Measured(mut measurement)) => {
@@ -140,22 +145,11 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
     };
     let snapshot_id = snapshot.snapshot_id();
 
-    let lists: Vec<_> = reader
-        .visit_manifest_lists(
-            vec![snapshot.clone()],
-            tracker.clone(),
-            manifest_list_entries,
-        )
-        .try_collect()
-        .await?;
-    let Some((_, list)) = lists.into_iter().next() else {
-        return Err(ReadError::from(InternalError::new(
-            format!("The manifest list of snapshot {snapshot_id} was not read"),
-            RetryableErrorKind::Permanent,
-        ))
-        .into());
-    };
+    let list = read_manifest_list(snapshot, reader, tracker).await?;
     let (manifests, mut rewritable, groupings) = manifest_refs(list.value, metadata);
+    if let Some(outcome) = outside_table_location(metadata, manifests.iter().map(|m| &*m.path)) {
+        return Ok(outcome);
+    }
     let groupings = std::sync::Arc::new(groupings);
     let manifests_read = u64::try_from(manifests.len()).unwrap_or(u64::MAX);
     let target_manifest_bytes = table_target_size_bytes(metadata.properties())
@@ -228,6 +222,51 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
         snapshot_id: Some(snapshot_id),
         manifests_read,
     }))
+}
+
+async fn read_manifest_list<P: LakekeeperIoProvider + Clone + 'static>(
+    snapshot: &SnapshotRef,
+    reader: &ManifestReader<P>,
+    tracker: &ProgressTracker,
+) -> Result<Read<Vec<ManifestListEntryFull>>, ManifestReaderError> {
+    let lists: Vec<_> = reader
+        .visit_manifest_lists(
+            vec![snapshot.clone()],
+            tracker.clone(),
+            manifest_list_entries,
+        )
+        .try_collect()
+        .await?;
+    let Some((_, list)) = lists.into_iter().next() else {
+        return Err(ReadError::from(InternalError::new(
+            format!(
+                "The manifest list of snapshot {} was not read",
+                snapshot.snapshot_id()
+            ),
+            RetryableErrorKind::Permanent,
+        ))
+        .into());
+    };
+    Ok(list)
+}
+
+/// Not measurable if one of `paths` isn't below the table location. The scan reads files with the
+/// warehouse's storage credentials, so a file of another table must not be read.
+fn outside_table_location<'a>(
+    metadata: &TableMetadata,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Option<MeasureOutcome> {
+    let table_location = metadata.location().parse::<Location>().ok();
+    let path = paths.into_iter().find(|path| {
+        table_location.as_ref().is_none_or(|location| {
+            check_file_below_table_location("manifest", path, location).is_err()
+        })
+    })?;
+    Some(MeasureOutcome::NotMeasurable(
+        NotMeasurableReason::MetadataUnreadable {
+            path: path.to_string(),
+        },
+    ))
 }
 
 /// The findings of a scan of the current snapshot.
@@ -826,6 +865,47 @@ mod tests {
                 findings: Vec::new(),
                 snapshot_id: None,
                 manifests_read: 0,
+            })
+        );
+    }
+
+    /// A manifest of another table is not read, even though the warehouse's storage could read it.
+    #[tokio::test]
+    async fn a_manifest_outside_the_table_location_is_not_read() {
+        const OTHER_MANIFEST_PATH: &str = "memory://other/metadata/data-m0.avro";
+        let file_io = FileIO::new_with_memory();
+        let storage = storage().await;
+        let mut writer = ManifestWriterBuilder::new(
+            file_io.new_output(OTHER_MANIFEST_PATH).unwrap(),
+            Some(SNAPSHOT_ID),
+            Arc::new(schema()),
+            spec(),
+        )
+        .build_v2_data();
+        writer
+            .add_file(
+                file(DataContentType::Data, "memory://other/data/a.parquet", 1000)
+                    .build()
+                    .unwrap(),
+                1,
+            )
+            .unwrap();
+        manifest_list(&file_io, vec![writer.write_manifest_file().await.unwrap()]).await;
+        copy(&file_io, &storage, OTHER_MANIFEST_PATH).await;
+        copy(&file_io, &storage, LIST_PATH).await;
+
+        let outcome = measured(
+            &metadata(HashMap::new(), true),
+            storage,
+            &ProgressTracker::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataUnreadable {
+                path: OTHER_MANIFEST_PATH.to_string(),
             })
         );
     }

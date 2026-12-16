@@ -107,7 +107,20 @@ fn check_file_in_table_location(update: &TableUpdate, table_location: &Location)
         ),
         _ => return Ok(()),
     };
+    check_file_below_table_location(kind, path, table_location)
+}
 
+/// Checks that the file at `path` is below `table_location`, with no ambiguous path segment.
+///
+/// # Errors
+///
+/// Returns an error for a malformed `path`, a path outside or equal to the table location, or an
+/// ambiguous path segment below it.
+pub(crate) fn check_file_below_table_location(
+    kind: &'static str,
+    path: &str,
+    table_location: &Location,
+) -> Result<()> {
     let file_location = Location::from_str(path).map_err(|err| FileLocationError::Parse {
         kind,
         path: path.to_string(),

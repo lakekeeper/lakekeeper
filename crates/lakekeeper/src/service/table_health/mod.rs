@@ -137,7 +137,7 @@ pub enum NotMeasurableReason {
     /// metadata.json if it has none, the statistics file if its size is negative, else the
     /// manifest of the entry.
     MissingFileSize { path: String },
-    /// A manifest list or manifest can't be parsed.
+    /// A manifest list or manifest can't be parsed, or isn't below the table location.
     MetadataUnreadable { path: String },
     /// metadata.json, the manifest list or a manifest doesn't exist.
     MetadataMissing { path: String },
