@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM schema_field f\n           WHERE f.warehouse_id = $1 AND f.tabular_id = $2 AND f.schema_id = ANY($3::INT[])\n             AND NOT EXISTS (\n               SELECT 1 FROM UNNEST($4::INT[], $5::INT[]) AS u(schema_id, field_id)\n               WHERE u.schema_id = f.schema_id AND u.field_id = f.field_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4Array",
+        "Int4Array",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "023fcd0e17d4bbaf91b9abfa2507ff32e632eb91fe8ac2cf8292854ad74d8927"
+}

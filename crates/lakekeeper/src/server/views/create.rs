@@ -13,7 +13,9 @@ use crate::{
     server::{
         compression_codec::CompressionCodec,
         io::{delete_on_failure, write_file},
-        maybe_get_secret, require_warehouse_id,
+        maybe_get_secret,
+        namespace::require_namespace_by_name,
+        require_warehouse_id,
         tables::{require_active_warehouse, validate_table_or_view_ident_creation},
         tabular::{determine_tabular_location, file_io_if_empty},
         views::{owner_property, validate_view_properties},
@@ -22,14 +24,12 @@ use crate::{
         COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogStore, CatalogViewOps, Result,
         SecretStore, State, TabularId, Transaction, ViewId, WarehouseId,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, GrantResource, GrantSpec,
+            Authorizer, CatalogNamespaceAction, GrantResource, GrantSpec,
             emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
-        events::{
-            APIEventContext,
-            context::{ResolvedNamespace, UserProvidedNamespace},
-        },
+        events::{APIEventContext, context::ResolvedNamespace},
+        requested_objects::NamespaceDecisionScope,
     },
 };
 
@@ -70,7 +70,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_namespace(
         Arc::clone(&request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         provided_ns.clone(),
         action.clone(),
@@ -83,21 +83,23 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         owner_property::protected_properties(state.v1_state.authentication),
         request_metadata.engines(),
     )
-    .map_err(|e| event_ctx.emit_early_authz_failure(e))?;
+    .map_err(|e| event_ctx.record_early_authorization_failure(e))?;
 
     // ------------------- AUTHZ -------------------
     let authorizer = &state.v1_state.authz;
-    let authz_result = authorizer
-        .load_and_authorize_namespace_action::<C>(
-            &request_metadata,
-            UserProvidedNamespace::new(warehouse_id, provided_ns.clone()),
-            action.clone(),
-            CachePolicy::Use,
-            state.v1_state.catalog.clone(),
-        )
-        .await;
+    let authz_result = require_namespace_by_name(
+        &state.v1_state,
+        &request_metadata,
+        CachePolicy::Use,
+        warehouse_id,
+        provided_ns,
+        action.clone(),
+    )
+    .await
+    .map(NamespaceDecisionScope::into_parts);
 
-    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (warehouse, ns_hierarchy)) =
+        event_ctx.record_authorization_result(authz_result)?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),

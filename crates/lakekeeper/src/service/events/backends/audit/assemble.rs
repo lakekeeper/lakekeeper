@@ -20,7 +20,9 @@ use crate::{
         events::{
             Authorization, AuthorizationError, AuthorizationFailedEvent,
             AuthorizationFailureReason, AuthorizationSucceededEvent, IdempotentReplayEvent,
-            context::{ActionContextKey, ContextEntry, EntityDescriptor, EventEntities},
+            context::{
+                ActionContextKey, ContextEntry, EntityDescriptor, EntityType, EventEntities,
+            },
         },
         idempotency::IdempotencyKey,
     },
@@ -55,7 +57,11 @@ pub(crate) fn authorization_failed<'a>(
         &event.extra_context,
         &event.authorizations,
         Decision::Denied,
-        Some((&event.failure_reason, &event.error)),
+        Some((
+            &event.failure_reason,
+            event.failure_entity_type,
+            &event.error,
+        )),
         enrichment,
     )
 }
@@ -69,7 +75,11 @@ fn authorization<'a>(
     extra_context: &'a BTreeMap<&'static str, ContextEntry>,
     authorizations: &'a [Authorization],
     decision: Decision,
-    failure: Option<(&AuthorizationFailureReason, &'a AuthorizationError)>,
+    failure: Option<(
+        &AuthorizationFailureReason,
+        Option<EntityType>,
+        &'a AuthorizationError,
+    )>,
     enrichment: &Enrichment<'_>,
 ) -> AuthorizationRecord<'a> {
     let time = RecordTime::from(occurred_at);
@@ -91,8 +101,11 @@ fn authorization<'a>(
         authorizations: decisions(authorizations, enrichment),
         idempotency_key: idempotency_key(request_metadata),
         decision: decision.as_wire(),
-        failure_reason: failure.map(|(reason, _)| reason.as_wire()),
-        error: failure.map(|(_, error)| ErrorRecord::from(error)),
+        failure_reason: failure.map(|(reason, _, _)| reason.as_wire()),
+        failure_entity_type: failure
+            .and_then(|(_, entity_type, _)| entity_type)
+            .map(|entity_type| entity_type.as_wire()),
+        error: failure.map(|(_, _, error)| ErrorRecord::from(error)),
     }
 }
 

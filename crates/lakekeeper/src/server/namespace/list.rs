@@ -1,91 +1,73 @@
 use iceberg::NamespaceIdent;
 
+use super::require_namespace_by_name;
 use crate::{
     WarehouseId,
     api::RequestMetadata,
     service::{
-        ArcResolvedWarehouse, CatalogNamespaceOps, CatalogStore, CatalogWarehouseOps,
-        NamespaceHierarchy,
+        CachePolicy, CatalogStore, SecretStore, State, WarehouseStatus,
         authz::{
-            AuthZCannotUseWarehouseId, AuthZError, AuthZWarehouseActionForbidden, Authorizer,
-            AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction, CatalogWarehouseAction,
-            RequireWarehouseActionError,
+            AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
+            CatalogWarehouseAction, ObjectBelowWarehouse,
         },
+        requested_objects::{WarehouseDecisionScope, resolve_warehouse_by_id},
     },
 };
 
-pub(super) async fn authorize_namespace_list<C: CatalogStore, A: Authorizer>(
-    authorizer: A,
+pub(super) async fn authorize_namespace_list<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     parent: Option<&NamespaceIdent>,
-    catalog_state: C::State,
-) -> Result<(bool, ArcResolvedWarehouse, Option<NamespaceHierarchy>), AuthZError> {
-    let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()).await;
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let [can_use_warehouse, can_list_namespaces, can_list_everything] = authorizer
-        .are_allowed_warehouse_actions_arr(
+) -> Result<(bool, WarehouseDecisionScope), AuthZError> {
+    let authorizer = &state.authz;
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        WarehouseStatus::active(),
+        warehouse_id,
+    )
+    .await?;
+    // With a parent, the parent is the deepest object the request names.
+    let below = parent.map(|parent| ObjectBelowWarehouse::Namespace(parent.into()));
+    let (warehouse, [can_list_everything]) = authorizer
+        .require_warehouse_actions_and_decide(
             request_metadata,
-            None,
-            &[
-                (&warehouse, CatalogWarehouseAction::Use),
-                (&warehouse, CatalogWarehouseAction::ListNamespaces),
-                (&warehouse, CatalogWarehouseAction::ListEverything),
-            ],
+            warehouse,
+            below,
+            &[CatalogWarehouseAction::ListNamespaces],
+            [CatalogWarehouseAction::ListEverything],
         )
-        .await?
-        .into_inner();
+        .await?;
 
-    if !can_use_warehouse {
-        return Err(RequireWarehouseActionError::from(
-            AuthZCannotUseWarehouseId::new_access_denied(warehouse_id),
-        )
-        .into());
-    }
-    if !can_list_namespaces {
-        return Err(
-            RequireWarehouseActionError::from(AuthZWarehouseActionForbidden::new(
-                warehouse_id,
-                &CatalogWarehouseAction::ListNamespaces,
-            ))
-            .into(),
-        );
-    }
-
-    let mut can_list_everything = can_list_everything;
-    let (warehouse, parent_namespace) = if let Some(parent_ident) = parent {
-        let parent_namespace =
-            C::get_namespace(warehouse_id, parent_ident.clone(), catalog_state.clone()).await;
-
-        let parent_namespace = authorizer
-            .require_namespace_action(
-                request_metadata,
-                &warehouse,
-                parent_ident,
-                parent_namespace,
-                CatalogNamespaceAction::ListNamespaces,
-            )
-            .await?;
-        // Rely on short-circuit of `||` to query `namespace:can_list_everything` only if not
-        // `warehouse:can_list_everything`.
-        can_list_everything = can_list_everything
-            || authorizer
-                .is_allowed_namespace_action(
-                    request_metadata,
-                    None,
-                    &warehouse,
-                    &parent_namespace.parents,
-                    &parent_namespace.namespace,
-                    CatalogNamespaceAction::ListEverything,
-                )
-                .await?
-                .into_inner();
-
-        (warehouse, Some(parent_namespace))
-    } else {
-        (warehouse, None)
+    let Some(parent_ident) = parent else {
+        return Ok((can_list_everything, warehouse));
     };
-
-    Ok((can_list_everything, warehouse, parent_namespace))
+    let parent_namespace = require_namespace_by_name(
+        state,
+        request_metadata,
+        CachePolicy::Use,
+        warehouse_id,
+        parent_ident,
+        CatalogNamespaceAction::ListNamespaces,
+    )
+    .await?;
+    // `namespace:can_list_everything` is asked only without `warehouse:can_list_everything`.
+    let can_list_everything = can_list_everything || {
+        let [allowed] = authorizer
+            .are_allowed_namespace_actions_arr(
+                request_metadata,
+                None,
+                &parent_namespace,
+                [CatalogNamespaceAction::ListEverything],
+            )
+            .await?
+            .into_inner();
+        allowed
+    };
+    Ok((can_list_everything, parent_namespace.to_warehouse_scope()))
 }

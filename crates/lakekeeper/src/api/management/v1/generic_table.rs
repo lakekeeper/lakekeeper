@@ -5,10 +5,11 @@ use crate::{
     WarehouseId,
     api::{ApiContext, RequestMetadata, Result},
     service::{
-        CatalogStore, CatalogTabularOps, GenericTableId, SecretStore, State, TabularId,
-        TabularListFlags, Transaction,
-        authz::{AuthZGenericTableOps, Authorizer, CatalogGenericTableAction},
-        events::{APIEventContext, context::UserProvidedGenericTable},
+        CachePolicy, CatalogStore, CatalogTabularOps, GenericTableId, GenericTabularInfo,
+        SecretStore, State, TabularId, TabularListFlags, Transaction,
+        authz::{AuthZError, AuthZGenericTableOps, Authorizer, CatalogGenericTableAction},
+        events::APIEventContext,
+        requested_objects::resolve_generic_table_by_id,
     },
 };
 
@@ -30,9 +31,6 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<ProtectionResponse> {
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-        let state_catalog = state.v1_state.catalog.clone();
-
         let event_ctx = APIEventContext::for_generic_table(
             Arc::new(request_metadata),
             state.v1_state.events.clone(),
@@ -41,19 +39,18 @@ where
             CatalogGenericTableAction::SetProtection,
         );
 
-        let authz_result = authorize_set_or_get::<C, A>(
-            &authorizer,
+        let authz_result = authorize_set_or_get(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             generic_table_id,
             event_ctx.action().clone(),
-            state_catalog.clone(),
         )
         .await;
-        let (_event_ctx, _info) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, _info) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
-        let mut t = C::Transaction::begin_write(state_catalog).await?;
+        let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
         let status = C::set_tabular_protected(
             warehouse_id,
             TabularId::GenericTable(generic_table_id),
@@ -75,8 +72,6 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<ProtectionResponse> {
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-
         let event_ctx = APIEventContext::for_generic_table(
             Arc::new(request_metadata),
             state.v1_state.events.clone(),
@@ -85,16 +80,15 @@ where
             CatalogGenericTableAction::GetMetadata,
         );
 
-        let authz_result = authorize_set_or_get::<C, A>(
-            &authorizer,
+        let authz_result = authorize_set_or_get(
+            &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
             generic_table_id,
             event_ctx.action().clone(),
-            state.v1_state.catalog,
         )
         .await;
-        let (_event_ctx, info) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, info) = event_ctx.record_authorization_result(authz_result)?;
 
         Ok(ProtectionResponse {
             protected: info.protected,
@@ -103,27 +97,30 @@ where
     }
 }
 
-async fn authorize_set_or_get<C, A>(
-    authorizer: &A,
+async fn authorize_set_or_get<A, C, S>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
     warehouse_id: WarehouseId,
     generic_table_id: GenericTableId,
     action: CatalogGenericTableAction,
-    catalog_state: C::State,
-) -> std::result::Result<crate::service::GenericTabularInfo, crate::service::authz::AuthZError>
+) -> std::result::Result<GenericTabularInfo, AuthZError>
 where
-    C: CatalogStore,
     A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
 {
-    let (_warehouse, _namespace, info) = authorizer
-        .load_and_authorize_generic_table_operation::<C>(
-            request_metadata,
-            &UserProvidedGenericTable::new(warehouse_id, generic_table_id),
-            TabularListFlags::all(),
-            action,
-            catalog_state,
-        )
-        .await?;
-
+    let generic_table = resolve_generic_table_by_id(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        generic_table_id,
+        TabularListFlags::all(),
+    )
+    .await?;
+    let (_warehouse, _namespace, info) = state
+        .authz
+        .require_generic_table_action(request_metadata, generic_table, action)
+        .await?
+        .into_parts();
     Ok(info)
 }

@@ -5,10 +5,11 @@ use crate::{
     WarehouseId,
     api::{ApiContext, RequestMetadata, Result},
     service::{
-        CatalogStore, CatalogTabularOps, SecretStore, State, TabularId, TabularListFlags,
-        Transaction, ViewId,
-        authz::{AuthZViewOps, Authorizer, CatalogViewAction},
+        CachePolicy, CatalogStore, CatalogTabularOps, SecretStore, State, TabularId,
+        TabularListFlags, Transaction, ViewId,
+        authz::{AuthZError, AuthZViewOps, Authorizer, CatalogViewAction},
         events::APIEventContext,
+        requested_objects::resolve_view_by_id,
     },
 };
 
@@ -30,9 +31,6 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<ProtectionResponse> {
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-        let state_catalog = state.v1_state.catalog;
-
         let event_ctx = APIEventContext::for_view(
             Arc::new(request_metadata),
             state.v1_state.events.clone(),
@@ -41,19 +39,31 @@ where
             CatalogViewAction::SetProtection,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_view_operation::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity(),
+        let authz_result = async {
+            let view = resolve_view_by_id(
+                &state.v1_state,
+                CachePolicy::Use,
+                warehouse_id,
+                view_id,
                 TabularListFlags::all(),
-                event_ctx.action().clone(),
-                state_catalog.clone(),
             )
-            .await;
-        let (_event_ctx, _view) = event_ctx.emit_authz(authz_result)?;
+            .await?;
+            state
+                .v1_state
+                .authz
+                .require_view_action(
+                    event_ctx.request_metadata(),
+                    view,
+                    event_ctx.action().clone(),
+                )
+                .await
+                .map_err(AuthZError::from)
+        }
+        .await;
+        let (_event_ctx, _view) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- BUSINESS LOGIC -------------------
-        let mut t = C::Transaction::begin_write(state_catalog).await?;
+        let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
         let status = C::set_tabular_protected(
             warehouse_id,
             TabularId::View(view_id),
@@ -75,9 +85,6 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<ProtectionResponse> {
         // ------------------- AUTHZ -------------------
-        let authorizer = state.v1_state.authz;
-        let state_catalog = state.v1_state.catalog;
-
         let event_ctx = APIEventContext::for_view(
             Arc::new(request_metadata),
             state.v1_state.events.clone(),
@@ -86,16 +93,29 @@ where
             CatalogViewAction::GetMetadata,
         );
 
-        let authz_result = authorizer
-            .load_and_authorize_view_operation::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity(),
+        let authz_result = async {
+            let view = resolve_view_by_id(
+                &state.v1_state,
+                CachePolicy::Use,
+                warehouse_id,
+                view_id,
                 TabularListFlags::all(),
-                event_ctx.action().clone(),
-                state_catalog.clone(),
             )
-            .await;
-        let (_event_ctx, (_warehouse, _namespace, view)) = event_ctx.emit_authz(authz_result)?;
+            .await?;
+            state
+                .v1_state
+                .authz
+                .require_view_action(
+                    event_ctx.request_metadata(),
+                    view,
+                    event_ctx.action().clone(),
+                )
+                .await
+                .map_err(AuthZError::from)
+        }
+        .await;
+        let (_event_ctx, view) = event_ctx.record_authorization_result(authz_result)?;
+        let (_, _, view) = view.into_parts();
 
         Ok(ProtectionResponse {
             protected: view.protected,

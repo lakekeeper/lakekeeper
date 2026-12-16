@@ -957,3 +957,83 @@ async fn test_generic_table_credentials_below_invoker_view_in_definer_chain_is_c
         ]
     );
 }
+
+/// A chain is decided in order up to its first missing entry. Behind an allowed view, a
+/// missing generic table answers "generic table not found"; behind a view the caller may not
+/// see, the view answers, whether the generic table exists or not.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_chain_answers_for_its_first_refused_view_or_missing_entry(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, wh) = SetupTestCatalog::builder()
+        .pool(pool)
+        .authorizer(authz.clone())
+        .build()
+        .setup()
+        .await;
+    setup_ns_and_generic_table(&ctx, &wh).await;
+    create_invoker_view(&ctx, &wh, "my_view").await;
+    let view_key = view_object_key(&ctx, wh.warehouse_id, &table_ident("ns", "my_view")).await;
+    let load_missing = || {
+        load_credentials(
+            &ctx,
+            &wh,
+            "missing_gt",
+            Some(vec![table_ident("ns", "my_view")]),
+            request_with_engine(),
+        )
+    };
+
+    let since = authz.tabular_checks().len();
+    let err = load_missing().await.unwrap_err();
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND.as_u16(), "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchGenericTableException", "{err:?}");
+    assert_eq!(
+        authz.tabular_checks()[since..].to_vec(),
+        vec![checks(&view_key, &["GetMetadata", "Select"], None)]
+    );
+
+    authz.hide(&view_key);
+    let since = authz.tabular_checks().len();
+    let err = load_missing().await.unwrap_err();
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND.as_u16(), "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchViewException", "{err:?}");
+    assert_eq!(
+        authz.tabular_checks()[since..].to_vec(),
+        vec![checks(&view_key, &["GetMetadata", "Select"], None)]
+    );
+}
+
+/// With several missing entries, the first of the chain answers, the views outermost first.
+#[lakekeeper_storage_postgres::db_test]
+async fn the_first_missing_entry_of_a_chain_answers(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, wh) = SetupTestCatalog::builder()
+        .pool(pool)
+        .authorizer(authz.clone())
+        .build()
+        .setup()
+        .await;
+    setup_ns_and_generic_table(&ctx, &wh).await;
+    create_invoker_view(&ctx, &wh, "my_view").await;
+
+    let since = authz.tabular_checks().len();
+    let err = load_credentials(
+        &ctx,
+        &wh,
+        "missing_gt",
+        Some(vec![
+            table_ident("ns", "missing_view"),
+            table_ident("ns", "my_view"),
+        ]),
+        request_with_engine(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND.as_u16(), "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchViewException", "{err:?}");
+    assert_eq!(
+        authz.tabular_checks()[since..].to_vec(),
+        Vec::<Vec<_>>::new()
+    );
+}

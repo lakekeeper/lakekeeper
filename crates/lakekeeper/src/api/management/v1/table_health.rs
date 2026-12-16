@@ -18,14 +18,14 @@ use crate::{
     },
     server::UnfilteredPage,
     service::{
-        ArcResolvedWarehouse, CatalogStore, CatalogTableHealthOps, CatalogTaskOps,
-        CatalogWarehouseOps, NamespaceHierarchy, SecretStore, State, TableId, TableInfo,
-        TabularListFlags, Transaction, WarehouseStatus,
+        ArcResolvedWarehouse, CachePolicy, CatalogStore, CatalogTableHealthOps, CatalogTaskOps,
+        SecretStore, State, TableId, TableInfo, TabularListFlags, Transaction, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogTableAction,
             CatalogWarehouseAction,
         },
         events::APIEventContext,
+        requested_objects::{resolve_table_by_id, resolve_warehouse_by_id},
         tasks::{TaskFilter, TaskId, TaskInfo, table_health_queue::QUEUE_NAME},
     },
 };
@@ -338,26 +338,21 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<ListTableHealthResponse> {
         // ------------------- AuthZ -------------------
-        let catalog = context.v1_state.catalog;
-        let authorizer = context.v1_state.authz;
-
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
             warehouse_id,
             CatalogWarehouseAction::ListTableHealth,
         );
-        let warehouse = C::get_active_warehouse_by_id(warehouse_id, catalog.clone()).await;
         // The ranking shows every table's health without a per-table check.
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
-                warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
-            )
-            .await;
-        let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
+        let authz_result = authorize_warehouse_health_action(
+            &context.v1_state,
+            &event_ctx,
+            WarehouseStatus::active(),
+        )
+        .await;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let catalog = context.v1_state.catalog;
 
         // ------------------- Business Logic -------------------
         let ListTableHealthQuery {
@@ -420,9 +415,6 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<GetTableHealthResponse> {
         // ------------------- AuthZ -------------------
-        let catalog = context.v1_state.catalog;
-        let authorizer = context.v1_state.authz;
-
         let event_ctx = APIEventContext::for_table(
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
@@ -431,8 +423,10 @@ where
             CatalogTableAction::GetHealth,
         );
         let authz_result =
-            authorize_get_table_health::<C, A>(&authorizer, &event_ctx, catalog.clone()).await;
-        let (_event_ctx, (warehouse, table, can_see_tasks)) = event_ctx.emit_authz(authz_result)?;
+            authorize_get_table_health(&context.v1_state, &event_ctx, warehouse_id, table_id).await;
+        let (_event_ctx, (warehouse, table, can_see_tasks)) =
+            event_ctx.record_authorization_result(authz_result)?;
+        let catalog = context.v1_state.catalog;
 
         // ------------------- Business Logic -------------------
         let health = C::get_table_health(warehouse_id, table_id, catalog.clone()).await?;
@@ -464,80 +458,101 @@ where
         request_metadata: RequestMetadata,
     ) -> Result<GetTableHealthTotalsResponse> {
         // ------------------- AuthZ -------------------
-        let catalog = context.v1_state.catalog;
-        let authorizer = context.v1_state.authz;
-
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
             warehouse_id,
             CatalogWarehouseAction::GetTableHealthTotals,
         );
-        let warehouse = C::get_warehouse_by_id(
-            warehouse_id,
+        // The totals sum every table's sizes without a per-table check.
+        let authz_result = authorize_warehouse_health_action(
+            &context.v1_state,
+            &event_ctx,
             WarehouseStatus::active_and_inactive(),
-            catalog.clone(),
         )
         .await;
-        // The totals sum every table's sizes without a per-table check.
-        let authz_result = authorizer
-            .require_warehouse_action(
-                event_ctx.request_metadata(),
-                warehouse_id,
-                warehouse,
-                event_ctx.action().clone(),
-            )
-            .await;
-        let (_event_ctx, _warehouse) = event_ctx.emit_authz(authz_result)?;
+        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
-        C::get_warehouse_health_totals(warehouse_id, catalog).await
+        C::get_warehouse_health_totals(warehouse_id, context.v1_state.catalog).await
     }
+}
+
+/// Requires the event's warehouse action on the warehouse, in one of `status`.
+async fn authorize_warehouse_health_action<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
+    event_ctx: &APIEventContext<
+        WarehouseId,
+        crate::service::events::context::Unresolved,
+        CatalogWarehouseAction,
+    >,
+    status: &[WarehouseStatus],
+) -> std::result::Result<(), AuthZError> {
+    let warehouse = resolve_warehouse_by_id(
+        state,
+        CachePolicy::Use,
+        status,
+        *event_ctx.user_provided_entity(),
+    )
+    .await?;
+    state
+        .authz
+        .require_warehouse_action(
+            event_ctx.request_metadata(),
+            warehouse,
+            event_ctx.action().clone(),
+        )
+        .await?;
+    Ok(())
 }
 
 /// Requires `GetHealth` on the table, and says whether the caller may also see its tasks:
 /// `GetTasks` on the table or `GetAllTasks` on the warehouse, as for the task details.
-async fn authorize_get_table_health<C: CatalogStore, A: Authorizer>(
-    authorizer: &A,
+async fn authorize_get_table_health<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     event_ctx: &APIEventContext<
         crate::service::events::context::UserProvidedTable,
         crate::service::events::context::Unresolved,
         CatalogTableAction,
     >,
-    catalog: C::State,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
 ) -> std::result::Result<(ArcResolvedWarehouse, TableInfo, bool), AuthZError> {
-    let (warehouse, namespace, table): (ArcResolvedWarehouse, NamespaceHierarchy, TableInfo) =
-        authorizer
-            .load_and_authorize_table_operation::<C>(
-                event_ctx.request_metadata(),
-                event_ctx.user_provided_entity(),
-                TabularListFlags::all(),
-                event_ctx.action().clone(),
-                catalog,
-            )
-            .await?;
+    let authorizer = &state.authz;
+    let metadata = event_ctx.request_metadata();
+    let table = resolve_table_by_id(
+        state,
+        CachePolicy::Use,
+        warehouse_id,
+        table_id,
+        TabularListFlags::all(),
+    )
+    .await?;
+    let table = authorizer
+        .require_table_action(metadata, table, event_ctx.action().clone())
+        .await?;
 
-    let can_get_all_tasks = authorizer
-        .is_allowed_warehouse_action(
-            event_ctx.request_metadata(),
+    let [can_get_all_tasks] = authorizer
+        .are_allowed_warehouse_actions_arr(
+            metadata,
             None,
-            &warehouse,
-            CatalogWarehouseAction::GetAllTasks,
+            &table.to_warehouse_scope(),
+            [CatalogWarehouseAction::GetAllTasks],
         )
         .await?
         .into_inner();
-    let can_see_tasks = can_get_all_tasks
-        || authorizer
-            .is_allowed_table_action(
-                event_ctx.request_metadata(),
-                None,
-                &warehouse,
-                &namespace,
-                &table,
-                CatalogTableAction::GetTasks,
-            )
+    let can_see_tasks = can_get_all_tasks || {
+        let [can_get_tasks] = authorizer
+            .are_allowed_table_actions_arr(metadata, None, &table, [CatalogTableAction::GetTasks])
             .await?
             .into_inner();
+        can_get_tasks
+    };
+    let (warehouse, _namespace, table) = table.into_parts();
     Ok((warehouse, table, can_see_tasks))
 }
 

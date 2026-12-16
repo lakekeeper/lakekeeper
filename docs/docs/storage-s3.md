@@ -32,6 +32,7 @@ Not every client supports remote signing, so we recommend setting up vended cred
 | `sts-session-tags`            | Object  | No       | `{}`                       | An optional JSON object containing key-value pairs of session tags to apply when assuming roles via STS. These tags are attached to the temporary credentials and can be used for access control, auditing, or cost allocation. Each key and value must be a string. Example: `{"Environment": "production", "Team": "data-engineering"}`. See [STS session tags](#sts-session-tags). |
 | `sts-session-policy-principal` | Boolean | No | `false` | Add `"Principal": "*"` to every statement of the STS session policy. Enable this only for S3-compatible STS implementations that require a principal, such as Yandex Object Storage. AWS and MinIO reject session policies that contain one. Lakekeeper rejects this option for the `aws` flavor and for Cloudflare R2 and Alibaba Cloud OSS credentials. |
 | `allow-alternative-protocols` | Boolean | No       | `false`                    | Whether to allow `s3a://` and `s3n://` in locations. This is disabled by default and should only be enabled for migrating legacy Hadoop-based tables via the register endpoint. Tables with `s3a` paths are not accessible outside the Java ecosystem. |
+| `allow-object-tagging` | Boolean | No | `false` | Let clients that can write to a table also read and set the tags of its files, with vended credentials and with remote signing. Cloudflare R2 does not support object tags. See [Object Tags](#object-tags). |
 | `remote-signing-url-style`    | String  | No       | `auto`                     | S3 URL style detection mode for remote signing. Options: `auto`, `path`, or `virtual_host`. See [Remote signing](#remote-signing). |
 | `push-s3-delete-disabled`     | Boolean | No       | `true`                     | Controls whether the `s3.delete-enabled=false` flag is sent to clients. Only has an effect if "soft-deletion" is enabled for this Warehouse. The flag discourages clients like Spark from directly deleting files during operations like `DROP TABLE xxx PURGE`, so that soft-deletion works; it does not enforce this, and a client that overrides it deletes the files and bypasses soft-deletion. However, it also affects operations like `expire_snapshots` that require file deletion. For more information, please check the [Soft Deletion Documentation](./concepts.md#soft-deletion). |
 | `aws-kms-key-arn`             | String  | No       | None                       | ARN of the AWS KMS Key that is used to encrypt the bucket. Vended Credentials is granted `kms:Decrypt` and `kms:GenerateDataKey` on the key. |
@@ -51,7 +52,7 @@ The `storage-credential` of an S3 Warehouse has `"type": "s3"` and one of these 
 
 ## Remote Signing
 
-With remote signing, clients get no storage credentials. Before each S3 request, the client asks Lakekeeper to sign it. Lakekeeper checks that the user may access the table and that the request stays inside the table's location, then signs the request with the Warehouse's credentials. The client sends the signed request to S3 itself, so data does not pass through Lakekeeper. Remote signing does not need STS, so it also works when the storage has no STS or `sts-enabled` is `false`. It is part of the [Iceberg REST specification](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) and works for Iceberg tables and [Generic Tables](./generic-tables.md#remote-signing-s3-without-sts).
+With remote signing, clients get no storage credentials. Before each S3 request, the client asks Lakekeeper to sign it. Lakekeeper checks that the user may access the table and that the request stays inside the table's location, then signs the request with the Warehouse's credentials. Lakekeeper refuses to sign requests that copy an object. The client sends the signed request to S3 itself, so data does not pass through Lakekeeper. Remote signing does not need STS, so it also works when the storage has no STS or `sts-enabled` is `false`. It is part of the [Iceberg REST specification](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) and works for Iceberg tables and [Generic Tables](./generic-tables.md#remote-signing-s3-without-sts).
 
 Lakekeeper also signs requests that list the files in a table location, for example for Spark's `remove_orphan_files` with `prefix_listing => true` (`iceberg-spark-runtime` 1.10 or newer). To list the whole table location, the prefix must end with `/`; otherwise it would also match other tables whose names start the same way. Iceberg adds the `/` itself.
 
@@ -60,6 +61,16 @@ To check a request, Lakekeeper reads the bucket and key from its URL. Older clie
 - `path` always uses the first path segment as the bucket name.
 - `virtual_host` always uses the first part of the host name as the bucket name.
 - `auto`, the default, uses the part of the host name before `.s3.` or `.s3-` (or the first part for Cloudflare R2), and otherwise the first path segment.
+
+## Object Tags
+
+Some engines add tags to the files of a table. Iceberg adds the tags set in `s3.write.tags.*` when it writes a file, and the tags set in `s3.delete.tags.*` when it deletes one. By default, Lakekeeper lets clients neither read nor set tags, so Iceberg writes with `s3.write.tags.*` fail with an access error. Set `allow-object-tagging` to `true` to let clients that can write to a table also read and set the tags of its files. This applies to vended credentials and to remote signing. Remote signing enforces it only on stores that check every part of a signed request (see [How Clients Access Data](./storage.md#how-clients-access-data)).
+
+The identities that Lakekeeper uses must also allow `s3:GetObjectTagging` and `s3:PutObjectTagging`, or `oss:GetObjectTagging` and `oss:PutObjectTagging` for Alibaba Cloud OSS. For vended credentials, this is the role in `sts-role-arn`, or in `assume-role-arn` if `sts-role-arn` is not set. On stores without roles, such as MinIO, it is the user of the storage credential. For remote signing, it is the role in `assume-role-arn`, or the storage credential if no role is set.
+
+Writers can then change the tags of every file of the table, including files that already exist. Before you enable this option, check the lifecycle rules and bucket policies that act on tags.
+
+With [soft deletion](./concepts.md#soft-deletion), Lakekeeper tells engines not to delete files (see `push-s3-delete-disabled`). Iceberg then only adds the `s3.delete.tags.*` tags. Spark also does this for all files of a table it drops with `PURGE`, unless it leaves purging to Lakekeeper (see [Spark and `DROP TABLE … PURGE`](./concepts.md#spark-and-drop-table-purge)). Do not combine soft deletion with a lifecycle rule that deletes files with these tags. S3 counts the days of a lifecycle rule from when a file was written, not from when it was tagged, and restoring a table keeps the tags on its files. Such a rule therefore deletes files of dropped tables that you can still restore, and later the files of restored tables.
 
 ## AWS
 
@@ -475,7 +486,7 @@ OSS supports only [virtual-hosted-style addressing](https://www.alibabacloud.com
 
 ## CORS
 
-[LoQE](engines.md#loqe) needs a [CORS policy](storage.md#cors) on the bucket. We recommend:
+The [SQL page](engines.md#sql) needs a [CORS policy](storage.md#cors) on the bucket. We recommend:
 
 ```json
 [

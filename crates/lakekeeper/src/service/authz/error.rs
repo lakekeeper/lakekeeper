@@ -9,10 +9,11 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use crate::{
     request_metadata::ProjectIdMissing,
     service::{
-        ApplyTagError, ColumnNotFound, CreateRoleError, CreateTagDefinitionError, DeleteRoleError,
-        DeleteTagDefinitionError, GetRoleAcrossProjectsError, GetRoleInProjectError,
-        GetTaskDetailsError, InternalErrorMessage, ListRolesError, ListTagAttachmentsError,
-        ListTagDefinitionsError, ManagedRoleImmutable, NoWarehouseTaskError, RemoveTagError,
+        ApplyTagError, ColumnNotFound, CreateRoleError, CreateTagDefinitionError,
+        DefaultProjectDeletionDisabled, DeleteRoleError, DeleteTagDefinitionError,
+        GetRoleAcrossProjectsError, GetRoleInProjectError, GetTaskDetailsError,
+        InternalErrorMessage, ListRolesError, ListTagAttachmentsError, ListTagDefinitionsError,
+        ManagedRoleImmutable, NoWarehouseTaskError, ProjectCreationDisabled, RemoveTagError,
         ResolveTasksError, RoleMembershipCycle, RoleProviderIdReserved, RoleProviderNotApiManaged,
         SearchRolesError, SystemRoleImmutable, SystemRoleMemberRolesNotSupported,
         SystemRoleMembershipRequiresInstanceAdmin, TagDefinitionReserved, TagNameNotFound,
@@ -23,15 +24,16 @@ use crate::{
             AuthZCannotUseWarehouseId, AuthZTableActionForbidden, AuthZUserActionForbidden,
             AuthZWarehouseActionForbidden, RequireGenericTableActionError,
             RequireNamespaceActionError, RequireProjectActionError, RequireRoleActionError,
-            RequireServerActionError, RequireTableActionError, RequireTabularActionsError,
-            RequireTagActionError, RequireViewActionError, RequireWarehouseActionError,
+            RequireServerActionError, RequireTableActionError, RequireTagActionError,
+            RequireViewActionError, RequireWarehouseActionError,
         },
         error_chain_fmt,
         events::{
-            AuthorizationFailureReason, AuthorizationFailureSource,
+            AuthorizationFailureReason, AuthorizationFailureSource, context::EntityType,
             delegate_authorization_failure_source,
         },
         impl_error_stack_methods,
+        tasks::TaskId,
     },
 };
 
@@ -375,6 +377,153 @@ impl AuthorizationFailureSource for AuthorizationInternalError {
     }
 }
 
+/// A refusal that answers like another missing object: a task, for a refusal on its warehouse
+/// or tabular, or the object itself, so that the refusal tells nothing about what the object
+/// holds. The caller gets the answer; the record gets the reason and the type of the entity
+/// that failed.
+#[derive(Debug)]
+pub struct RefusalAnsweredAsNotFound {
+    answer: Box<AuthZError>,
+    reason: AuthorizationFailureReason,
+    failure_entity_type: Option<EntityType>,
+}
+
+impl RefusalAnsweredAsNotFound {
+    /// A refusal for `reason` on an entity of type `failure_entity_type`, or on the entity
+    /// `answer` names if `None`, answered with what `answer` answers.
+    pub(crate) fn new(
+        answer: impl Into<AuthZError>,
+        reason: AuthorizationFailureReason,
+        failure_entity_type: Option<EntityType>,
+    ) -> Self {
+        Self {
+            answer: Box::new(answer.into()),
+            reason,
+            failure_entity_type,
+        }
+    }
+
+    /// "Task not found" for the task `task_id`, refused for `reason` on an entity of type
+    /// `failure_entity_type` that decides on the task: the task itself, its warehouse or its
+    /// tabular.
+    pub(crate) fn task_not_found(
+        task_id: TaskId,
+        reason: AuthorizationFailureReason,
+        failure_entity_type: EntityType,
+    ) -> Self {
+        let answer = TaskNotFoundError {
+            task_id,
+            stack: Vec::new(),
+        };
+        Self::new(answer, reason, Some(failure_entity_type))
+    }
+}
+
+impl AuthorizationFailureSource for RefusalAnsweredAsNotFound {
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        self.reason.clone()
+    }
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        self.failure_entity_type
+    }
+    fn into_error_model(self) -> ErrorModel {
+        self.answer.into_error_model()
+    }
+}
+
+/// A refusal on an entity of type `entity_type` that the record of another entity carries,
+/// such as a refusal on the destination namespace of a rename on the record of the renamed
+/// table: the answer stays, and the record names `entity_type` as the entity that failed. A
+/// refusal that names the entity that failed already, or that is no refusal, stays as it is.
+pub(crate) fn refusal_on(entity_type: EntityType, refusal: AuthZError) -> AuthZError {
+    let reason = refusal.to_failure_reason();
+    if !reason.is_definitive() || refusal.failure_entity_type().is_some() {
+        return refusal;
+    }
+    RefusalAnsweredAsNotFound::new(refusal, reason, Some(entity_type)).into()
+}
+
+/// The answer of a refusal on the tabular, of type `tabular`, of the task `task_id`: a tabular
+/// that is missing or hidden answers "task not found", recorded with what happened; any other
+/// refusal answers as it is.
+pub(crate) fn answer_for_task(
+    task_id: TaskId,
+    refusal: AuthZError,
+    tabular: EntityType,
+) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let failure_entity_type = refusal.failure_entity_type().unwrap_or(tabular);
+            RefusalAnsweredAsNotFound::task_not_found(task_id, reason, failure_entity_type).into()
+        }
+        _ => refusal,
+    }
+}
+
+/// The answer of a refusal on the tabular, of type `tabular`, of the soft-deletion task
+/// `task_id` that a request cancels: a tabular that is missing or hidden answers that the
+/// cancel is forbidden, recorded with what happened; any other refusal answers as it is.
+pub(crate) fn answer_for_cancelled_task(
+    task_id: TaskId,
+    refusal: AuthZError,
+    tabular: EntityType,
+) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let failure_entity_type = refusal.failure_entity_type().unwrap_or(tabular);
+            AuthZCannotCancelTask::new(task_id, reason, failure_entity_type).into()
+        }
+        _ => refusal,
+    }
+}
+
+/// A cancel of a soft-deletion task, refused because it restores a table, view or generic
+/// table that is missing or that the caller may not see. The caller may see the task, so the
+/// answer names the task and says what the cancel needs; it does not name the object. The
+/// record gets the reason and the type of the entity that failed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthZCannotCancelTask {
+    task_id: TaskId,
+    reason: AuthorizationFailureReason,
+    failure_entity_type: EntityType,
+}
+
+impl AuthZCannotCancelTask {
+    #[must_use]
+    pub(crate) fn new(
+        task_id: TaskId,
+        reason: AuthorizationFailureReason,
+        failure_entity_type: EntityType,
+    ) -> Self {
+        Self {
+            task_id,
+            reason,
+            failure_entity_type,
+        }
+    }
+}
+
+impl AuthorizationFailureSource for AuthZCannotCancelTask {
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        self.reason.clone()
+    }
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        Some(self.failure_entity_type)
+    }
+    fn into_error_model(self) -> ErrorModel {
+        let task_id = self.task_id;
+        ErrorModel::forbidden(
+            format!(
+                "Not authorized to cancel task {task_id}: cancelling it restores the object the task would delete, and that needs `undrop` on the object."
+            ),
+            "TaskCancelForbidden",
+            None,
+        )
+    }
+}
+
 #[derive(Debug, derive_more::From)]
 pub enum AuthZError {
     RequireWarehouseActionError(RequireWarehouseActionError),
@@ -391,6 +540,8 @@ pub enum AuthZError {
     NoWarehouseTaskError(NoWarehouseTaskError),
     RequireProjectActionError(RequireProjectActionError),
     RequireServerActionError(RequireServerActionError),
+    ProjectCreationDisabled(ProjectCreationDisabled),
+    DefaultProjectDeletionDisabled(DefaultProjectDeletionDisabled),
     RequireRoleActionError(RequireRoleActionError),
     SystemRoleImmutable(SystemRoleImmutable),
     SystemRoleMembershipRequiresInstanceAdmin(SystemRoleMembershipRequiresInstanceAdmin),
@@ -424,6 +575,9 @@ pub enum AuthZError {
     GrantActionForbidden(super::grant::AuthZGrantActionForbidden),
     ApplyGrantsStoreError(crate::service::ApplyGrantsStoreError),
     ListGrantsStoreError(crate::service::ListGrantsStoreError),
+    ResolveRequestedObjectsError(crate::service::requested_objects::ResolveRequestedObjectsError),
+    RefusalAnsweredAsNotFound(RefusalAnsweredAsNotFound),
+    AuthZCannotCancelTask(AuthZCannotCancelTask),
 }
 impl From<ResolveTasksError> for AuthZError {
     fn from(err: ResolveTasksError) -> Self {
@@ -471,36 +625,6 @@ impl From<AuthZTableActionForbidden> for AuthZError {
         RequireTableActionError::AuthZTableActionForbidden(err).into()
     }
 }
-impl From<RequireTabularActionsError> for AuthZError {
-    fn from(err: RequireTabularActionsError) -> Self {
-        match err {
-            RequireTabularActionsError::AuthorizationBackendUnavailable(e) => {
-                RequireWarehouseActionError::AuthorizationBackendUnavailable(e).into()
-            }
-            RequireTabularActionsError::AuthZViewActionForbidden(e) => {
-                RequireViewActionError::from(e).into()
-            }
-            RequireTabularActionsError::AuthZTableActionForbidden(e) => {
-                RequireTableActionError::from(e).into()
-            }
-            RequireTabularActionsError::AuthorizationCountMismatch(e) => {
-                RequireWarehouseActionError::AuthorizationCountMismatch(e).into()
-            }
-            RequireTabularActionsError::AuthorizationInternalError(e) => {
-                RequireWarehouseActionError::AuthorizationInternalError(e).into()
-            }
-            RequireTabularActionsError::CannotInspectPermissions(e) => {
-                RequireWarehouseActionError::CannotInspectPermissions(e).into()
-            }
-            RequireTabularActionsError::AuthorizerValidationFailed(e) => {
-                RequireTableActionError::AuthorizerValidationFailed(e).into()
-            }
-            RequireTabularActionsError::AuthZGenericTableActionForbidden(e) => {
-                RequireGenericTableActionError::from(e).into()
-            }
-        }
-    }
-}
 impl From<AuthZCannotSeeNamespace> for AuthZError {
     fn from(err: AuthZCannotSeeNamespace) -> Self {
         Self::RequireNamespaceActionError(err.into())
@@ -526,6 +650,8 @@ delegate_authorization_failure_source!(AuthZError => {
     NoWarehouseTaskError,
     RequireProjectActionError,
     RequireServerActionError,
+    ProjectCreationDisabled,
+    DefaultProjectDeletionDisabled,
     RequireRoleActionError,
     SystemRoleImmutable,
     SystemRoleMembershipRequiresInstanceAdmin,
@@ -558,7 +684,10 @@ delegate_authorization_failure_source!(AuthZError => {
     BadRequest,
     IsAllowedActionError,
     ApplyGrantsStoreError,
-    ListGrantsStoreError
+    ListGrantsStoreError,
+    ResolveRequestedObjectsError,
+    RefusalAnsweredAsNotFound,
+    AuthZCannotCancelTask
 });
 
 #[cfg(test)]
@@ -608,9 +737,6 @@ mod tests {
             AuthZError::from(AuthzBackendErrorOrBadRequest::from(internal_error())),
             AuthZError::from(IsAllowedActionError::from(internal_error())),
             AuthZError::from(RequireWarehouseActionError::from(
-                IsAllowedActionError::from(internal_error()),
-            )),
-            AuthZError::from(RequireTabularActionsError::from(
                 IsAllowedActionError::from(internal_error()),
             )),
         ];

@@ -1034,7 +1034,7 @@ async fn admit_then_check_actor<A: super::authz::Authorizer>(
         );
 
         event_ctx
-            .emit_authz(authorizer.check_actor(actor, request_metadata).await)
+            .record_authorization_result(authorizer.check_actor(actor, request_metadata).await)
             .map(|_| ())
     } else {
         authorizer

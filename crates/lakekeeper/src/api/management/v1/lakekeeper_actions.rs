@@ -9,33 +9,30 @@ use crate::{
     WarehouseId,
     api::{ApiContext, RequestMetadata},
     service::{
-        ArcProjectId, CachePolicy, CatalogNamespaceOps, CatalogRoleOps, CatalogStore,
-        CatalogTagOps, CatalogWarehouseOps, GenericTableId, NamespaceId, ProjectId, Result, RoleId,
-        SecretStore, State, TableId, TabularListFlags, TagDefinitionId, UserId, ViewId,
-        WarehouseStatus,
+        ArcProjectId, CachePolicy, CatalogRoleOps, CatalogStore, CatalogTagOps, GenericTableId,
+        NamespaceId, ProjectId, Result, RoleId, SecretStore, State, TableId, TabularListFlags,
+        TagDefinitionId, UserId, ViewId, WarehouseStatus,
         authn::ArcUserId,
         authz::{
-            ActionOnGenericTable, ActionOnTable, ActionOnView, AuthZCannotSeeGenericTable,
-            AuthZCannotSeeNamespace, AuthZCannotSeeRole, AuthZCannotSeeTable, AuthZCannotSeeTag,
-            AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, AuthZGenericTableOps,
-            AuthZProjectActionForbidden, AuthZProjectOps, AuthZRoleOps, AuthZServerOps,
-            AuthZTableOps, AuthZTagOps, AuthZUserActionForbidden, AuthZUserOps, AuthZViewOps,
-            Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogGenericTableAction,
-            CatalogNamespaceAction, CatalogNamespaceActionKind, CatalogProjectAction,
-            CatalogProjectActionKind, CatalogRoleAction, CatalogRoleActionKind,
-            CatalogServerAction, CatalogServerActionKind, CatalogTableAction,
-            CatalogTableActionKind, CatalogTagAction, CatalogUserAction, CatalogViewAction,
-            CatalogViewActionKind, CatalogWarehouseAction, CatalogWarehouseActionKind,
-            RequireProjectActionError, RequireRoleActionError, RequireTagActionError, RoleAssignee,
-            UserOrRole, UserOrRoleId, fetch_warehouse_namespace_generic_table_by_id,
-            fetch_warehouse_namespace_table_by_id, fetch_warehouse_namespace_view_by_id,
-            refresh_warehouse_and_namespace_if_needed,
+            AuthZCannotSeeRole, AuthZCannotSeeTag, AuthZError, AuthZProjectActionForbidden,
+            AuthZProjectOps, AuthZRoleOps, AuthZServerOps, AuthZTagOps, AuthZUserActionForbidden,
+            AuthZUserOps, Authorizer, CatalogGenericTableAction, CatalogNamespaceAction,
+            CatalogNamespaceActionKind, CatalogProjectAction, CatalogProjectActionKind,
+            CatalogRoleAction, CatalogRoleActionKind, CatalogServerAction, CatalogServerActionKind,
+            CatalogTableAction, CatalogTableActionKind, CatalogTagAction, CatalogUserAction,
+            CatalogViewAction, CatalogViewActionKind, CatalogWarehouseAction,
+            CatalogWarehouseActionKind, RequireProjectActionError, RequireRoleActionError,
+            RequireTagActionError, RoleAssignee, UserOrRole, UserOrRoleId, allowed_actions,
         },
         events::{
             APIEventContext,
             context::{
                 APIEventActions, IntrospectPermissions, ResolutionState, UserProvidedEntity,
             },
+        },
+        requested_objects::{
+            resolve_generic_table_by_id, resolve_namespace_by_id, resolve_table_by_id,
+            resolve_view_by_id, resolve_warehouse_by_id,
         },
     },
 };
@@ -174,7 +171,7 @@ pub(super) async fn get_allowed_tag_actions<A: Authorizer, C: CatalogStore, S: S
         context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions)
 }
@@ -290,7 +287,7 @@ pub(super) async fn get_allowed_server_actions<C: CatalogStore, A: Authorizer, S
             .into_allowed())
     }
     .await;
-    let (_event_ctx, results) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, results) = event_ctx.record_authorization_result(authz_result)?;
 
     let allowed_actions = results
         .iter()
@@ -332,7 +329,7 @@ pub(super) async fn get_allowed_user_actions<C: CatalogStore, A: Authorizer, S: 
     )
     .await;
 
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(allowed_actions)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(allowed_actions)?;
 
     Ok(allowed_actions)
 }
@@ -410,7 +407,7 @@ pub(super) async fn get_allowed_role_actions<A: Authorizer, C: CatalogStore, S: 
         context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
@@ -503,7 +500,7 @@ pub(super) async fn get_allowed_project_actions<C: CatalogStore, A: Authorizer, 
         state.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
@@ -579,92 +576,39 @@ pub(super) async fn get_allowed_warehouse_actions<
 
     let mut event_ctx = APIEventContext::for_warehouse(
         Arc::new(request_metadata),
-        context.v1_state.events,
+        context.v1_state.events.clone(),
         object,
         IntrospectPermissions {},
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result = authorize_get_warehouse_actions::<C>(
+    let authz_result = authorize_get_warehouse_actions(
+        &context.v1_state,
         event_ctx.request_metadata(),
-        context.v1_state.authz,
         for_user_api,
         object,
-        context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
-async fn authorize_get_warehouse_actions<C: CatalogStore>(
+async fn authorize_get_warehouse_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
-    object: WarehouseId,
-    catalog_state: C::State,
+    warehouse_id: WarehouseId,
 ) -> Result<Vec<CatalogWarehouseAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
-    // The subtree actions gate routes that answer 501 where the authorizer owns its
-    // grants, so reporting them allowed there would promise an operation that refuses.
-    let subtree_answers = authorizer.grants().is_none();
-    let actions: Vec<CatalogWarehouseAction> = CatalogWarehouseAction::variants()
-        .iter()
-        .filter(|action| {
-            subtree_answers
-                || !matches!(
-                    action,
-                    CatalogWarehouseAction::ReadSubtreeGrants { .. }
-                        | CatalogWarehouseAction::RevokeSubtreeGrants { .. }
-                )
-        })
-        .cloned()
-        .collect();
-    let can_see_permission = CatalogWarehouseAction::IncludeInList;
-
-    let warehouse = C::get_warehouse_by_id_cache_aware(
-        object,
-        WarehouseStatus::active_and_inactive(),
+    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let warehouse = resolve_warehouse_by_id(
+        state,
         CachePolicy::Skip,
-        catalog_state,
+        WarehouseStatus::active_and_inactive(),
+        warehouse_id,
     )
-    .await;
-    let warehouse = authorizer.require_warehouse_presence(object, warehouse)?;
-
-    let results = authorizer
-        .are_allowed_warehouse_actions_vec(
-            request_metadata,
-            for_user.as_ref(),
-            &actions
-                .iter()
-                .map(|action| (&*warehouse, action.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(&actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if !can_see {
-        return Err(AuthZCannotUseWarehouseId::new_access_denied(object).into());
-    }
-
-    Ok(allowed_actions)
+    .await?;
+    allowed_actions(&state.authz, request_metadata, warehouse, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_namespace_actions<
@@ -682,106 +626,37 @@ pub(super) async fn get_allowed_namespace_actions<
 
     let mut event_ctx = APIEventContext::for_namespace(
         Arc::new(request_metadata),
-        context.v1_state.events,
+        context.v1_state.events.clone(),
         warehouse_id,
         provided_namespace_id,
         IntrospectPermissions {},
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result = authorize_get_namespace_actions::<C>(
+    let authz_result = authorize_get_namespace_actions(
+        &context.v1_state,
         event_ctx.request_metadata(),
-        context.v1_state.authz,
         for_user_api,
         warehouse_id,
         provided_namespace_id,
-        context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
-async fn authorize_get_namespace_actions<C: CatalogStore>(
+async fn authorize_get_namespace_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
-    provided_namespace_id: NamespaceId,
-    catalog_state: C::State,
+    namespace_id: NamespaceId,
 ) -> Result<Vec<CatalogNamespaceAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
-    // See the warehouse twin: subtree actions gate routes that refuse there.
-    let subtree_answers = authorizer.grants().is_none();
-    let actions: Vec<CatalogNamespaceAction> = CatalogNamespaceAction::variants()
-        .iter()
-        .filter(|action| {
-            subtree_answers
-                || !matches!(
-                    action,
-                    CatalogNamespaceAction::ReadSubtreeGrants { .. }
-                        | CatalogNamespaceAction::RevokeSubtreeGrants { .. }
-                )
-        })
-        .cloned()
-        .collect();
-    let can_see_permission = CatalogNamespaceAction::IncludeInList;
-
-    let (warehouse, namespace) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-        C::get_namespace_cache_aware(
-            warehouse_id,
-            provided_namespace_id,
-            CachePolicy::Skip,
-            catalog_state
-        )
-    );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
+    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
     let namespace =
-        authorizer.require_namespace_presence(warehouse_id, provided_namespace_id, namespace)?;
-
-    let results = authorizer
-        .are_allowed_namespace_actions_vec(
-            request_metadata,
-            for_user.as_ref(),
-            &warehouse,
-            &namespace
-                .parents
-                .into_iter()
-                .map(|ns| (ns.namespace_id(), ns))
-                .collect(),
-            &actions
-                .iter()
-                .map(|action| (&namespace.namespace, action.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(&actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if !can_see {
-        return Err(
-            AuthZCannotSeeNamespace::new_forbidden(warehouse_id, provided_namespace_id).into(),
-        );
-    }
-
-    Ok(allowed_actions)
+        resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id).await?;
+    allowed_actions(&state.authz, request_metadata, namespace, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_table_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
@@ -795,109 +670,43 @@ pub(super) async fn get_allowed_table_actions<A: Authorizer, C: CatalogStore, S:
 
     let mut event_ctx = APIEventContext::for_table(
         Arc::new(request_metadata),
-        context.v1_state.events,
+        context.v1_state.events.clone(),
         warehouse_id,
         table_id,
         IntrospectPermissions {},
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result = authorize_get_table_actions::<C>(
+    let authz_result = authorize_get_table_actions(
+        &context.v1_state,
         event_ctx.request_metadata(),
-        context.v1_state.authz,
         for_user_api,
         warehouse_id,
         table_id,
-        context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
-async fn authorize_get_table_actions<C: CatalogStore>(
+async fn authorize_get_table_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
     table_id: TableId,
-    catalog_state: C::State,
 ) -> Result<Vec<CatalogTableAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
-    let actions = CatalogTableAction::variants();
-    let can_see_permission = CatalogTableAction::IncludeInList;
-
-    let (warehouse, namespace, table_info) = fetch_warehouse_namespace_table_by_id::<C, _>(
-        &authorizer,
+    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let table = resolve_table_by_id(
+        state,
+        CachePolicy::Use,
         warehouse_id,
         table_id,
         TabularListFlags::all(),
-        catalog_state.clone(),
     )
     .await?;
-
-    // Validate warehouse and namespace ID and version consistency (with TOCTOU protection)
-    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        namespace,
-        &table_info,
-        AuthZCannotSeeTable::new_forbidden(warehouse_id, table_id),
-        &authorizer,
-        catalog_state,
-    )
-    .await?;
-
-    let parents_map = namespace
-        .parents
-        .into_iter()
-        .map(|ns| (ns.namespace_id(), ns))
-        .collect();
-
-    let results = authorizer
-        .are_allowed_table_actions_vec(
-            request_metadata,
-            &warehouse,
-            &parents_map,
-            &actions
-                .iter()
-                .map(|action| {
-                    (
-                        &namespace.namespace,
-                        ActionOnTable {
-                            info: &table_info,
-                            action: action.clone(),
-                            user: for_user.as_ref(),
-                            is_delegated_execution: false,
-                        },
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if !can_see {
-        return Err(AuthZCannotSeeTable::new_forbidden(warehouse_id, table_id).into());
-    }
-
-    Ok(allowed_actions)
+    allowed_actions(&state.authz, request_metadata, table, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_view_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
@@ -911,109 +720,43 @@ pub(super) async fn get_allowed_view_actions<A: Authorizer, C: CatalogStore, S: 
 
     let mut event_ctx = APIEventContext::for_view(
         Arc::new(request_metadata),
-        context.v1_state.events,
+        context.v1_state.events.clone(),
         warehouse_id,
         view_id,
         IntrospectPermissions {},
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result = authorize_get_view_actions::<C>(
+    let authz_result = authorize_get_view_actions(
+        &context.v1_state,
         event_ctx.request_metadata(),
-        context.v1_state.authz,
         for_user_api,
         warehouse_id,
         view_id,
-        context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
-async fn authorize_get_view_actions<C: CatalogStore>(
+async fn authorize_get_view_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
     view_id: ViewId,
-    catalog_state: C::State,
 ) -> Result<Vec<CatalogViewAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
-    let actions = CatalogViewAction::variants();
-    let can_see_permission = CatalogViewAction::IncludeInList;
-
-    let (warehouse, namespace, view_info) = fetch_warehouse_namespace_view_by_id::<C, _>(
-        &authorizer,
+    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let view = resolve_view_by_id(
+        state,
+        CachePolicy::Use,
         warehouse_id,
         view_id,
         TabularListFlags::all(),
-        catalog_state.clone(),
     )
     .await?;
-
-    // Validate warehouse and namespace ID and version consistency (with TOCTOU protection)
-    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        namespace,
-        &view_info,
-        AuthZCannotSeeView::new_forbidden(warehouse_id, view_id),
-        &authorizer,
-        catalog_state,
-    )
-    .await?;
-
-    let parents_map = namespace
-        .parents
-        .into_iter()
-        .map(|ns| (ns.namespace_id(), ns))
-        .collect();
-
-    let results = authorizer
-        .are_allowed_view_actions_vec(
-            request_metadata,
-            &warehouse,
-            &parents_map,
-            &actions
-                .iter()
-                .map(|action| {
-                    (
-                        &namespace.namespace,
-                        ActionOnView {
-                            info: &view_info,
-                            action: action.clone(),
-                            user: for_user.as_ref(),
-                            is_delegated_execution: false,
-                        },
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if !can_see {
-        return Err(AuthZCannotSeeView::new_forbidden(warehouse_id, view_id).into());
-    }
-
-    Ok(allowed_actions)
+    allowed_actions(&state.authz, request_metadata, view, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_generic_table_actions<
@@ -1031,108 +774,47 @@ pub(super) async fn get_allowed_generic_table_actions<
 
     let mut event_ctx = APIEventContext::for_generic_table(
         Arc::new(request_metadata),
-        context.v1_state.events,
+        context.v1_state.events.clone(),
         warehouse_id,
         generic_table_id,
         IntrospectPermissions {},
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result = authorize_get_generic_table_actions::<C>(
+    let authz_result = authorize_get_generic_table_actions(
+        &context.v1_state,
         event_ctx.request_metadata(),
-        context.v1_state.authz,
         for_user_api,
         warehouse_id,
         generic_table_id,
-        context.v1_state.catalog,
     )
     .await;
-    let (_event_ctx, allowed_actions) = event_ctx.emit_authz(authz_result)?;
+    let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
 
     Ok(allowed_actions)
 }
 
-async fn authorize_get_generic_table_actions<C: CatalogStore>(
+async fn authorize_get_generic_table_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
     generic_table_id: GenericTableId,
-    catalog_state: C::State,
 ) -> Result<Vec<CatalogGenericTableAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
-    let actions = CatalogGenericTableAction::variants();
-    let can_see_permission = CatalogGenericTableAction::IncludeInList;
-
-    let (warehouse, namespace, info) = fetch_warehouse_namespace_generic_table_by_id::<C, _>(
-        &authorizer,
+    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let generic_table = resolve_generic_table_by_id(
+        state,
+        CachePolicy::Use,
         warehouse_id,
         generic_table_id,
         TabularListFlags::all(),
-        catalog_state.clone(),
     )
     .await?;
-
-    let (warehouse, namespace) = refresh_warehouse_and_namespace_if_needed::<C, _, _>(
-        &warehouse,
-        namespace,
-        &info,
-        AuthZCannotSeeGenericTable::new_forbidden(warehouse_id, generic_table_id),
-        &authorizer,
-        catalog_state,
+    allowed_actions(
+        &state.authz,
+        request_metadata,
+        generic_table,
+        for_user.as_ref(),
     )
-    .await?;
-
-    let parents_map = namespace
-        .parents
-        .into_iter()
-        .map(|ns| (ns.namespace_id(), ns))
-        .collect();
-
-    let results = authorizer
-        .are_allowed_generic_table_actions_vec(
-            request_metadata,
-            &warehouse,
-            &parents_map,
-            &actions
-                .iter()
-                .map(|action| {
-                    (
-                        &namespace.namespace,
-                        ActionOnGenericTable {
-                            info: &info,
-                            action: action.clone(),
-                            user: for_user.as_ref(),
-                            is_delegated_execution: false,
-                        },
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if !can_see {
-        return Err(
-            AuthZCannotSeeGenericTable::new_forbidden(warehouse_id, generic_table_id).into(),
-        );
-    }
-
-    Ok(allowed_actions)
+    .await
 }

@@ -1680,10 +1680,10 @@ async fn test_delete_definition_in_use_by_table(pool: PgPool) {
 
 // ==================== Cross-project rejection ====================
 
-/// A tag definition in project A cannot be applied to a target (warehouse) in
-/// project B: with the request scoped to project A, the target resolves in a
-/// different project and the attachment is rejected as `TagTargetNotFound`
-/// (404) before the definition is even resolved.
+/// A tag definition in project A cannot be applied to a target (warehouse) in project B:
+/// with the request scoped to project A, the warehouse of project B answers like a missing
+/// one before the definition is even resolved. The audit record says the caller cannot see
+/// the target.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_cross_project_target_rejected(pool: PgPool) {
     let (ctx, wh) = setup_catalog(pool).await;
@@ -1732,6 +1732,12 @@ async fn test_cross_project_target_rejected(pool: PgPool) {
     .await
     .unwrap();
 
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
     // Request scoped to project A, target warehouse in project B -> 404.
     let err = Server::set_warehouse_tag(
         warehouse_b_id,
@@ -1744,8 +1750,13 @@ async fn test_cross_project_target_rejected(pool: PgPool) {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.error.r#type, "TagTargetNotFound");
+    assert_eq!(err.error.r#type, "NoSuchWarehouseException");
     assert_eq!(err.error.code, StatusCode::NOT_FOUND.as_u16());
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::CannotSeeResource]
+    );
 }
 
 // ==================== Reverse lookup (attachments) ====================

@@ -18,7 +18,7 @@ Link to [Expire Snapshots](#expire-snapshots)
 
 Lakekeeper automatically expires old table snapshots based on configurable age and retention policies. This helps manage storage costs and performance by removing outdated snapshot metadata and associated data files.
 
-Expire snapshots can be configured per warehouse and optionally overridden at the table level using Iceberg table properties.
+Expire snapshots is off by default. It can be turned on [for all warehouses](./configuration.md#table-maintenance-defaults) or per warehouse, and overridden per table with Iceberg table properties.
 
 ### Configuration
 
@@ -29,12 +29,14 @@ Configuration can be set via the Management UI or REST API endpoints:
 
 | Parameter                 | Type    | Default                          | Description |
 |---------------------------|---------|----------------------------------|-----|
-| `enable-expire-snapshots` | boolean | `false`                          | Enable automatic snapshot expiration for all tables in the warehouse. Can be overridden per table with `lakekeeper.history.expire.enabled` |
+| `enable-expire-snapshots` | boolean | unset                            | Enable automatic snapshot expiration for all tables in the warehouse. If it is unset, the [server setting](./configuration.md#table-maintenance-defaults) decides, which is off by default. Can be overridden per table with `lakekeeper.history.expire.enabled` |
 | `max-snapshot-age-ms`     | integer | `432000000` (5 days)             | Maximum age of snapshots in milliseconds before expiration. Must be at least 24 hours, unless `disable-min-age-check` is `true` (see below). Override per table with `history.expire.max-snapshot-age-ms` |
 | `min-snapshots-to-keep`   | integer | `1`                              | Minimum snapshots to retain on each table branch. Override per table with `history.expire.min-snapshots-to-keep` |
 | `min-snapshots-to-expire` | integer | `20`                             | Minimum snapshots required before expiration job is scheduled (prevents expensive jobs for few snapshots). Override per table with `lakekeeper.history.expire.min-snapshots-to-expire` |
 | `max-ref-age-ms`          | integer | `9223372036854775807` (no limit) | Maximum age for snapshot references (except main branch). Main branch references never expire. Must be at least 24 hours, unless `disable-min-age-check` is `true`. Override per table with `history.expire.max-ref-age-ms` |
 | `disable-min-age-check`   | boolean | `false`                          | Allow a `max-snapshot-age-ms` or `max-ref-age-ms` below 24 hours. We recommend it only for development and test setups. It does not apply to values that a table sets in its properties or on its branches and tags. For those, see `lakekeeper.history.expire.disable-min-age-check` |
+
+The GET response shows the saved settings under `queue-config` and the settings in force under `effective-config`. To change a value, send back all of `queue-config` with your edit; saving `effective-config` would stop the warehouse from following the server. To follow the server again, save without `enable-expire-snapshots`.
 
 ### Table-Level Overrides
 
@@ -73,17 +75,17 @@ For production workloads, we recommend running expire snapshots workers in dedic
 
 ### Task Scheduling
 
-Expire snapshots tasks are intelligently scheduled immediately after table commits when needed, eliminating the overhead of cron-based polling. This ensures timely cleanup while maintaining optimal performance.
+After a commit that leaves at least `min-snapshots-to-expire` snapshots to expire, Lakekeeper schedules a run one hour later. Tables without commits are not checked.
 
 ## Optimize { #optimize .lkp }
 
-Optimize keeps tables fast to read. After writes, it compacts small data files into larger ones, applies delete files and merges small manifests. It is off by default and can be turned on per warehouse or per table. See [Optimize](./optimize.md), and [Optimize Workers](./optimize-workers.md) for the workers that run it.
+Optimize keeps tables fast to read. After writes, it compacts small data files into larger ones, applies delete files and merges small manifests. It is off by default and can be turned on for all warehouses, per warehouse or per table. See [Optimize](./optimize.md), and [Optimize Workers](./optimize-workers.md) for the workers that run it.
 
 ## Remove Orphan Files { #remove-orphan-files .lkp }
 
 Lakekeeper can detect and remove orphan files — files in a table's storage location that are no longer referenced by any snapshot, manifest, statistics file, or metadata log entry. Orphans typically come from failed writes (optimistic-concurrency conflicts) or incomplete maintenance jobs.
 
-The queue is **opt-in per warehouse** and disabled by default. Once enabled, tables are scheduled adaptively: the next run is timed to the observed rate at which orphans accumulate, with a 1-day floor and a configurable ceiling. Idle tables get a periodic safety check at the ceiling; busy tables get reclaimed more often. No cron-based polling is involved.
+It is off by default and can be turned on [for all warehouses](./configuration.md#table-maintenance-defaults), per warehouse or per table. Once it is on, a table's first run comes one day after its next commit. After that, runs are scheduled adaptively: the next run is timed to the observed rate at which orphans accumulate, with a 1-day floor and a configurable ceiling. Idle tables get a periodic safety check at the ceiling; busy tables get reclaimed more often. No cron-based polling is involved.
 
 ### How It Works
 
@@ -103,13 +105,15 @@ Configuration can be set via the Management UI or REST API endpoints:
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enable-remove-orphan-files` | boolean | `false` | Master switch for the warehouse. When `false`, no tables are scheduled unless they set `lakekeeper.remove-orphan-files.enabled=true`. |
+| `enable-remove-orphan-files` | boolean | unset | Master switch for the warehouse. If it is unset, the [server setting](./configuration.md#table-maintenance-defaults) decides, which is off by default. When it is off, no tables are scheduled unless they set `lakekeeper.remove-orphan-files.enabled=true`. |
 | `default-older-than-ms` | integer | `604800000` (7 days) | Minimum file age before deletion. Must be at least 24 hours, unless `disable-min-older-than-check` is `true` (see below). Override per table with `lakekeeper.remove-orphan-files.older-than-ms`. |
 | `target-reclaim-bytes` | integer | `1073741824` (1 GiB) | Adaptive scheduler target: the next run is timed to reclaim roughly this many bytes based on the last run's observed rate. Clamped to [1 day, `maximum-interval-seconds`]. |
 | `maximum-interval-seconds` | integer | `7776000` (90 days) | Upper bound on the adaptive next-run interval. Idle tables get a safety check at this cadence. Must be ≥ 86400 (1 day). |
 | `max-run-time-seconds` | integer | `3600` (1 hour) | Wall-clock timeout for a single task attempt. Must be ≥ 60. |
 | `dry-run` | boolean | `false` | Identify orphans but do not delete. Useful for previewing what a run would remove. |
 | `disable-min-older-than-check` | boolean | `false` | Allow a `default-older-than-ms` below 24 hours. We recommend it only for development and test setups. It does not apply to the table property `lakekeeper.remove-orphan-files.older-than-ms`. |
+
+The GET response shows the saved settings under `queue-config` and the settings in force under `effective-config`. To change a value, send back all of `queue-config` with your edit; saving `effective-config` would stop the warehouse from following the server. To follow the server again, save without `enable-remove-orphan-files`.
 
 ### Table-Level Overrides
 

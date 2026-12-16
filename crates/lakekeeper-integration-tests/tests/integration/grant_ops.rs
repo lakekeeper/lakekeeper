@@ -36,14 +36,16 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        CatalogGrantOps as _, CatalogNamespaceOps as _, CatalogStore, RoleId, State, TagScope,
-        TagValueKind, Transaction, UserId, UserUpsertMode,
+        CatalogGrantOps as _, CatalogNamespaceOps as _, CatalogStore, CatalogWarehouseOps as _,
+        RoleId, State, TagScope, TagValueKind, Transaction, UserId, UserUpsertMode,
+        WarehouseStatus, WriteTransaction,
         authn::Actor,
         authz::{
             AllowAllAuthorizer, GrantFilter, GrantResource, GrantSpec, ResourceType, UserOrRoleId,
             tests::HidingAuthorizer,
         },
         events::{EventListener, GrantsChangedEvent},
+        warehouse_cache::WAREHOUSE_CACHE,
     },
 };
 use lakekeeper_integration_tests::{
@@ -1245,34 +1247,156 @@ async fn granting_to_an_unprovisioned_user_is_refused(pool: PgPool) {
 }
 
 /// A warehouse id from another project must read as absent — never as a denial that
-/// would confirm the warehouse exists.
+/// would confirm the warehouse exists. The records say the caller cannot see it.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_warehouse_in_another_project_is_not_found(pool: PgPool) {
     let f = setup(pool).await;
     let other_project = RequestMetadataTestBuilder::builder()
         .project_id(Some(std::sync::Arc::new(ProjectId::new_random())))
         .build();
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
 
-    let err = Server::list_warehouse_grants(
+    let listed = Server::list_warehouse_grants(
         f.warehouse_id,
         f.ctx.clone(),
         other_project.clone(),
         ListGrantsQuery::default(),
         no_pagination(),
     )
-    .await
-    .unwrap_err();
-    assert_eq!(err.error.code, 404);
-
-    let err = Server::apply_warehouse_grants(
+    .await;
+    let applied = Server::apply_warehouse_grants(
         f.warehouse_id,
         f.ctx.clone(),
         other_project,
         writes(vec![entry("get_metadata", &f.alice)]),
     )
-    .await
-    .unwrap_err();
-    assert_eq!(err.error.code, 404);
+    .await;
+    for err in [listed.unwrap_err(), applied.unwrap_err()] {
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (404, "NoSuchWarehouseException")
+        );
+    }
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::CannotSeeResource; 2]
+    );
+}
+
+/// A namespace in a warehouse that does not exist answers like a missing namespace, on the
+/// apply and on the grantable privileges, and the records say it was not found.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_namespace_in_a_missing_warehouse_is_not_found(pool: PgPool) {
+    let f = setup(pool).await;
+    let missing_warehouse = lakekeeper::WarehouseId::new_random();
+    let namespace_id = lakekeeper::service::NamespaceId::new_random();
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let applied = Server::apply_namespace_grants(
+        missing_warehouse,
+        namespace_id,
+        f.ctx.clone(),
+        f.metadata.clone(),
+        writes(vec![entry("get_metadata", &f.alice)]),
+    )
+    .await;
+    let grantable = Server::get_namespace_grantable_privileges(
+        missing_warehouse,
+        namespace_id,
+        f.ctx.clone(),
+        f.metadata.clone(),
+        no_principal(),
+    )
+    .await;
+    for err in [applied.unwrap_err(), grantable.unwrap_err()] {
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (404, "NoSuchNamespaceException")
+        );
+    }
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::ResourceNotFound; 2]
+    );
+}
+
+/// In another project, a table reads as absent the same way whether it exists or not: the
+/// warehouse is checked against the project before the table is looked up, and a warehouse
+/// in another project answers like a missing table, on the listing, the apply and the
+/// grantable privileges. The allow-all authorizer would grant, so it is never asked. The
+/// records say the caller cannot see the table.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_table_in_another_project_reads_like_a_missing_one(pool: PgPool) {
+    let f = setup(pool).await;
+    let other_project = RequestMetadataTestBuilder::builder()
+        .project_id(Some(std::sync::Arc::new(ProjectId::new_random())))
+        .build();
+    let existing = create_table_returning_id(&f.ctx, f.warehouse_id, "other_ns", "other_tbl").await;
+    let missing = lakekeeper::service::TableId::new_random();
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    for table_id in [existing, missing] {
+        let listed = Server::list_table_grants(
+            f.warehouse_id,
+            table_id,
+            f.ctx.clone(),
+            other_project.clone(),
+            ListGrantsQuery::default(),
+            no_pagination(),
+        )
+        .await;
+        let applied = Server::apply_table_grants(
+            f.warehouse_id,
+            table_id,
+            f.ctx.clone(),
+            other_project.clone(),
+            writes(vec![entry("get_metadata", &f.alice)]),
+        )
+        .await;
+        let grantable = Server::get_table_grantable_privileges(
+            f.warehouse_id,
+            table_id,
+            f.ctx.clone(),
+            other_project.clone(),
+            no_principal(),
+        )
+        .await;
+        for err in [
+            listed.unwrap_err(),
+            applied.unwrap_err(),
+            grantable.unwrap_err(),
+        ] {
+            assert_eq!(
+                (err.error.code, err.error.r#type.as_str()),
+                (404, "NoSuchTableException")
+            );
+        }
+    }
+    assert_eq!(listener.settled_counts(0, 6).await, (0, 6));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::CannotSeeResource; 6]
+    );
 }
 
 /// A per-resource listing narrowed to one principal returns that principal's grants and
@@ -2022,7 +2146,8 @@ async fn deactivating_a_warehouse_hides_child_grants_but_not_its_own(pool: PgPoo
     .await
     .unwrap_err();
     assert_eq!(err.error.code, 404);
-    assert_eq!(err.error.r#type, "NoSuchWarehouseException");
+    assert_eq!(err.error.r#type, "NoSuchTableException");
+    assert_eq!(err.error.message, "Error getting tabular from catalog");
 
     // The roll-up still reports the table grant, which is how an administrator can
     // see that it survives the deactivation.
@@ -2318,6 +2443,28 @@ async fn grantable_privileges_hide_a_resource_from_another_project(pool: PgPool)
     .await
     .unwrap_err();
     assert_eq!(err.error.code, 404);
+}
+
+/// A role that does not exist answers before a target that does not exist: the role is
+/// resolved before the target is opened.
+#[lakekeeper_storage_postgres::db_test]
+async fn grantable_privileges_answer_for_an_unknown_role_before_a_missing_target(pool: PgPool) {
+    let f = setup(pool).await;
+    let err = Server::get_warehouse_grantable_privileges(
+        lakekeeper::WarehouseId::new_random(),
+        f.ctx.clone(),
+        f.metadata.clone(),
+        GetGrantAccessQuery {
+            principal_user: None,
+            principal_role: Some(RoleId::new_random()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (404, "RoleIdNotFound")
+    );
 }
 
 /// Naming both principal parameters is ambiguous here for the same reason it is on the
@@ -3199,4 +3346,58 @@ fn listed_grants(
         .into_iter()
         .map(|grant| (grant.principal, grant.privilege, grant.resource))
         .collect()
+}
+
+/// A grant route that names its table by id decides on a warehouse at least as new as the
+/// table: a cached warehouse that is older than the table needs is loaded again.
+#[lakekeeper_storage_postgres::db_test]
+async fn grant_by_id_refreshes_the_warehouse(pool: PgPool) {
+    let f = setup(pool).await;
+    let table_id = create_table_returning_id(&f.ctx, f.warehouse_id, "ns", "tbl").await;
+    let cached = PostgresBackend::get_warehouse_by_id(
+        f.warehouse_id,
+        WarehouseStatus::active(),
+        f.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Another instance renames the warehouse; this instance keeps its cached entry.
+    let mut transaction =
+        WriteTransaction::<PostgresBackend>::begin(f.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    let renamed = PostgresBackend::rename_warehouse(f.warehouse_id, "renamed", &mut transaction)
+        .await
+        .unwrap();
+    transaction.commit_as_another_instance().await.unwrap();
+    assert_eq!(*renamed.version, *cached.version + 1);
+    assert_eq!(
+        WAREHOUSE_CACHE
+            .get(&f.warehouse_id)
+            .await
+            .unwrap()
+            .warehouse
+            .version,
+        cached.version
+    );
+
+    Server::get_table_grantable_privileges(
+        f.warehouse_id,
+        table_id,
+        f.ctx.clone(),
+        f.metadata.clone(),
+        no_principal(),
+    )
+    .await
+    .unwrap();
+
+    let refreshed = WAREHOUSE_CACHE
+        .get(&f.warehouse_id)
+        .await
+        .unwrap()
+        .warehouse;
+    assert_eq!(refreshed.version, renamed.version);
+    assert_eq!(refreshed.name, "renamed");
 }

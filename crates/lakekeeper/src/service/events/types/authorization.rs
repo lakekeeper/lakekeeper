@@ -6,7 +6,7 @@ use crate::{
     api::ArcRequestMetadata,
     service::{
         authz::{ActionDescriptor, DeterminingFactor, UserOrRoleId},
-        events::context::{EntityDescriptor, EventEntities},
+        events::context::{EntityDescriptor, EntityType, EventEntities},
     },
 };
 
@@ -44,6 +44,13 @@ pub struct Authorization {
 /// Trait for extracting failure reason from authorization errors
 pub trait AuthorizationFailureSource: Send + Sized {
     fn to_failure_reason(&self) -> AuthorizationFailureReason;
+
+    /// The type of the entity this failure is about, when the answer names another one, such as
+    /// the warehouse of a requested namespace that is missing. `None` when the failure is about
+    /// the entity the answer names.
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        None
+    }
 
     fn into_error_model(self) -> ErrorModel;
 }
@@ -91,6 +98,10 @@ pub struct AuthorizationFailedEvent {
 
     /// Why the authorization failed
     pub failure_reason: AuthorizationFailureReason,
+
+    /// The type of the entity the failure is about, when the answer names another one. See
+    /// [`AuthorizationFailureSource::failure_entity_type`].
+    pub failure_entity_type: Option<EntityType>,
 
     /// Authorization Error
     pub error: Arc<AuthorizationError>,
@@ -191,6 +202,13 @@ macro_rules! delegate_authorization_failure_source {
             fn to_failure_reason(&self) -> $crate::service::events::AuthorizationFailureReason {
                 match self {
                     $(Self::$variant(e) => e.to_failure_reason(),)*
+                }
+            }
+            fn failure_entity_type(
+                &self,
+            ) -> Option<$crate::service::events::context::EntityType> {
+                match self {
+                    $(Self::$variant(e) => e.failure_entity_type(),)*
                 }
             }
         }

@@ -14,8 +14,8 @@ use lakekeeper::{
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogRoleAction, CatalogServerAction, CatalogTableAction, CatalogTagAction,
             CatalogViewAction, CatalogWarehouseAction, GenericTableAction, NamespaceAction,
-            ProjectAction, RoleAction, ServerAction, TableAction, TagAction, ViewAction,
-            WarehouseAction,
+            ProjectAction, ReadsGrants, RoleAction, ServerAction, TableAction, TagAction,
+            ViewAction, WarehouseAction,
         },
     },
 };
@@ -1053,8 +1053,10 @@ pub enum WarehouseRelation {
     CanRevokeModify,
     CanRevokeSelect,
 }
-impl WarehouseAction for WarehouseRelation {
-    fn is_grant_read(&self) -> bool {
+impl WarehouseAction for WarehouseRelation {}
+
+impl ReadsGrants for WarehouseRelation {
+    fn reads_grants(&self) -> bool {
         matches!(
             self,
             Self::CanReadAssignments | Self::CanReadSubtreeAssignments
@@ -1461,8 +1463,10 @@ pub enum NamespaceRelation {
 }
 
 impl OpenFgaRelation for NamespaceRelation {}
-impl NamespaceAction for NamespaceRelation {
-    fn is_grant_read(&self) -> bool {
+impl NamespaceAction for NamespaceRelation {}
+
+impl ReadsGrants for NamespaceRelation {
+    fn reads_grants(&self) -> bool {
         matches!(
             self,
             Self::CanReadAssignments | Self::CanReadSubtreeAssignments
@@ -1820,6 +1824,12 @@ pub enum TableRelation {
     CanRevokeSelect,
 }
 
+impl ReadsGrants for TableRelation {
+    fn reads_grants(&self) -> bool {
+        matches!(self, Self::CanReadAssignments)
+    }
+}
+
 impl TableAction for TableRelation {
     fn is_data_plane(&self) -> bool {
         matches!(self, Self::CanReadData | Self::CanWriteData)
@@ -2142,6 +2152,12 @@ pub enum ViewRelation {
     CanRevokeSelect,
 }
 
+impl ReadsGrants for ViewRelation {
+    fn reads_grants(&self) -> bool {
+        matches!(self, Self::CanReadAssignments)
+    }
+}
+
 impl ViewAction for ViewRelation {
     fn is_data_plane(&self) -> bool {
         matches!(self, Self::CanSelect)
@@ -2460,6 +2476,12 @@ pub enum GenericTableRelation {
     CanRevokeWrite,
     CanRevokeModify,
     CanRevokeSelect,
+}
+
+impl ReadsGrants for GenericTableRelation {
+    fn reads_grants(&self) -> bool {
+        matches!(self, Self::CanReadAssignments)
+    }
 }
 
 impl GenericTableAction for GenericTableRelation {

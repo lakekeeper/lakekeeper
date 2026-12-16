@@ -14,11 +14,11 @@ The gate seam itself ([`AdmissionGate`](https://github.com/lakekeeper/lakekeeper
 
 This gate is for deployments whose IdP issues **broad, non-instance-scoped tokens**, where a separate service — not the token — is authoritative for whether the caller may use *this* Lakekeeper instance. After authentication, the gate asks that service, per caller, and either lets the request through or rejects it.
 
-If your tokens already carry the entitlement of every user (claims, roles, audience), rely on [authentication](./authentication.md) with [required claims](./configuration.md#required-claims) and on [authorization](./authorization.md) alone. If they carry it for some users only, for example the members of one group, a check can [admit those users on their token](#satisfied-by-claims) and ask the service about everyone else.
+If your tokens already carry the entitlement of every user (claims, roles, audience), rely on [authentication](./authentication.md) with [required claims](./configuration.md#required-claims) and on [authorization](./authorization.md) alone. If they carry it for some users only, for example the members of one group, a check can [admit those users on their token](#satisfied-by-claims), give them the check's role, and ask the service about everyone else.
 
 ## How it works
 
-The gate evaluates one or more named **checks** against a configured enforce endpoint. **Each check carries its own complete request body** (any JSON shape), so the gate imposes no schema on the enforce API — you decide what the endpoint sees. Each check is a single `POST`; the decision is the HTTP status:
+The gate evaluates one or more named **checks** against a configured enforce endpoint. **A check carries its own complete request body** (any JSON shape), so the gate imposes no schema on the enforce API — you decide what the endpoint sees. Each check with a body is a single `POST`; the decision is the HTTP status:
 
 | Upstream status                            | `kind = "gating"`                       | `kind = "role_granting"`      |
 | ------------------------------------------ | --------------------------------------- | ----------------------------- |
@@ -28,13 +28,13 @@ The gate evaluates one or more named **checks** against a configured enforce end
 
 Only an exact `403` is read as an authoritative deny. Every other non-`2xx` status — including other `4xx` (e.g. `400`, `401`, `404`, `429`) and any `5xx` — is treated as the endpoint being unable to give a verdict, so the gate fails closed with a `503`. This is deliberate: a misconfigured or malfunctioning enforce endpoint must never silently admit. If your endpoint signals "denied" with a status other than `403`, map it to `403` on its side.
 
-On admit, each check the endpoint passes contributes its role to the request's admission roles, consumed by authorization downstream. Under [Cedar](./authorization-cedar.md#role-matching-with-project_roles), name an admission role like any group, for example `principal.project_roles.contains({provider_id: "control-plane", source_id: "instance-access"})` for the [example](#example) below.
+When the gate admits a request, each check that passed adds its role to the request's admission roles. Authorization then uses these roles. Under [Cedar](./authorization-cedar.md#role-matching-with-project_roles), name an admission role like any group, for example `principal.project_roles.contains({provider_id: "control-plane", source_id: "instance-access"})` for the [example](#example) below.
 
 - **Operator-defined body.** A check's `body` is a JSON string of arbitrary shape, parsed and validated once at startup. The only substitutions the gate makes are the user-derived placeholders `{{subject}}` (the user's subject in its identity provider) and `{{idp_id}}` inside string values; everything else is sent literally. Invalid JSON or an unknown placeholder is rejected at startup. The gate models no "actions"/"resource" concepts — those are just whatever you write in the body.
 - **IdP-scoped.** The gate only governs users of the configured `idp_id`. Users of any other identity provider pass through untouched and are reported as `skipped`, not `admitted`, so the requests the gate approved stay distinguishable from the ones it never examined. At startup the `idp_id` is checked against the providers the server authenticates. An id matching none of them would govern nobody while the gate still looked healthy, so the server refuses to start instead.
 - **Cached.** Decisions are cached in memory per `(subject, check)` for `cache_ttl_secs`. Both allow *and* deny are cached, so a denied-but-authenticated caller triggers at most one upstream call per TTL and cannot amplify load; transient `5xx`/timeout results are never cached.
-- **Satisfied by claims.** A gating check can list claim rules. A token that satisfies all of them passes the check without a call to the endpoint, and the check grants no role. See [Satisfied by claims](#satisfied-by-claims).
-- **Fail closed.** Anything other than `2xx`/`403` becomes a `503` with `Retry-After`.
+- **Satisfied by claims.** A check can list claim rules. A token that satisfies all of them passes the check without a call to the endpoint and gets the check's role. A check with claim rules and no body is decided by the token alone. See [Satisfied by claims](#satisfied-by-claims).
+- **Fail closed.** Anything other than `2xx`/`403` becomes a `503` with `Retry-After`. If a gating check rejects the request while another check fails closed, the caller gets `403`, not `503`.
 
 ## Monitoring
 
@@ -67,23 +67,24 @@ Each check is keyed by a name you choose (used in the cache key and logs). Use l
 
 | Key                | Required | Default          | Description                                                            |
 | ------------------ | -------- | ---------------- | --------------------------------------------------------------------- |
-| `kind`             | yes      | —                | `gating` (a `403` rejects the request) or `role_granting` (`403` withholds the role). |
-| `body`             | yes      | —                | This check's complete request body as a JSON string (any shape; parsed at startup). `{{subject}}`/`{{idp_id}}` are substituted; everything else is literal. |
+| `kind`             | yes      | —                | `gating` (a deny rejects the request) or `role_granting` (a deny withholds the role). |
+| `body`             | no       | —                | This check's complete request body as a JSON string (any shape; parsed at startup). `{{subject}}`/`{{idp_id}}` are substituted; everything else is literal. Required unless the check has `satisfied_by_claims`. |
 | `role_source_id`   | yes      | —                | Source id of the admission role granted when the check passes.        |
 | `role_provider_id` | no       | gate-level value | Override the role provider namespace for this check.                  |
-| `satisfied_by_claims` | no    | —                | Gating checks only. Claim rules, keyed by a rule name you choose, that pass this check without the endpoint. See [Satisfied by claims](#satisfied-by-claims). |
+| `satisfied_by_claims` | no    | —                | Claim rules, keyed by a rule name you choose, that pass this check without asking the endpoint. See [Satisfied by claims](#satisfied-by-claims). |
 
 ### Satisfied by claims { #satisfied-by-claims }
 
-A gating check passes without asking the endpoint when the request's token satisfies **all** of the check's `satisfied_by_claims` rules. The check then reads "the endpoint allows the user, **or** the token carries these claims", for example to admit the members of an identity-provider group alongside the users the control plane entitles.
+A check passes without asking the endpoint when the request's token satisfies **all** of the check's `satisfied_by_claims` rules. The check then reads "the endpoint allows the user, **or** the token carries these claims". For example, a gating check can admit the members of an identity-provider group, while the endpoint decides for everyone else. A `role_granting` check can give the members of a group an admin role.
 
 Each rule is written like a [required claim](./configuration.md#required-claims) and matches the same way: a `claim` path, exactly one of `any_of`, `all_of`, `none_of` or `exists`, and an optional `separator`.
 
-- **Admits, grants no role.** The endpoint is not asked, so a user who passes on their token gets no role from this check, even one the endpoint would have granted.
+- **Grants the check's role.** A user who passes on their token gets the check's role, as if the endpoint had allowed them.
 - **Judged per request.** The claims belong to the token, so the result is never cached, and a cached deny does not hold back a token that carries the claims. A user who loses a claim in the identity provider keeps passing until their token expires.
-- **Only its own check.** Every other check still asks the endpoint, and still fails closed when it is unreachable.
+- **Without a body, the token alone decides.** A token without the claims gets a deny: a gating check rejects the request, and a `role_granting` check withholds its role. A rejection gets the usual audit record. A withheld role gets none, because it would repeat on every request of every user without the claims. Only the [metrics](./monitoring.md#external-enforce-gate) count it.
+- **Only its own check.** Every other check with a body still asks the endpoint, and still fails closed when it is unreachable.
 
-Startup refuses rules on a `role_granting` check, an empty `satisfied_by_claims`, a malformed rule, and rules that only exclude (`none_of`, `exists = false`), which alone would admit almost every token.
+The server refuses to start if a check has neither `body` nor `satisfied_by_claims`, if `satisfied_by_claims` is empty or holds a malformed rule, or if its rules only exclude (`none_of`, `exists = false`). Rules that only exclude would pass almost every token.
 
 ## Example
 
@@ -121,6 +122,16 @@ body = '''
   "resourceType": "project",
   "actions": ["workflows.instance.update", "workflows.instance.delete"] }
 '''
+
+# Members of the `platform-admins` group get the `admin` role. The check has
+# no body: the token alone decides, and the endpoint is never asked.
+[admission_enforce.checks.admins]
+kind           = "role_granting"
+role_source_id = "admin"
+
+[admission_enforce.checks.admins.satisfied_by_claims.platform_admins]
+claim  = "groups"
+any_of = ["platform-admins"]
 ```
 
 The body shape is entirely yours — a different enforce API (e.g. OPA-style `{"input": {...}}`) is just a different `body`, with no code change:
@@ -145,6 +156,13 @@ LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__INSTANCE_ACCESS__ROLE_SOURCE_ID='instance
 LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__INSTANCE_ACCESS__BODY='{"subject":"{{subject}}","resource":"102befc3-424d-479e-b1f7-bb47c1e1a1a2","resourceType":"project","actions":["workflows.instance.read"]}'
 LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__INSTANCE_ACCESS__SATISFIED_BY_CLAIMS__DATA_TEAM__CLAIM='groups'
 LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__INSTANCE_ACCESS__SATISFIED_BY_CLAIMS__DATA_TEAM__ANY_OF='["data-team"]'
+LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__WORKFLOW_EDITOR__KIND='role_granting'
+LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__WORKFLOW_EDITOR__ROLE_SOURCE_ID='workflow-editor'
+LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__WORKFLOW_EDITOR__BODY='{"subject":"{{subject}}","resource":"102befc3-424d-479e-b1f7-bb47c1e1a1a2","resourceType":"project","actions":["workflows.instance.update","workflows.instance.delete"]}'
+LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__ADMINS__KIND='role_granting'
+LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__ADMINS__ROLE_SOURCE_ID='admin'
+LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__ADMINS__SATISFIED_BY_CLAIMS__PLATFORM_ADMINS__CLAIM='groups'
+LAKEKEEPER__ADMISSION_ENFORCE__CHECKS__ADMINS__SATISFIED_BY_CLAIMS__PLATFORM_ADMINS__ANY_OF='["platform-admins"]'
 ```
 
 !!! note "Body is one variable"

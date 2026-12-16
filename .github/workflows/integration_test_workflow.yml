@@ -24,7 +24,9 @@ jobs:
     if: ${{ !inputs.skip }}
     env:
       current_test: ${{ inputs.test_name }}
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      # Step conditions cannot read secrets, and a secret in `env` would reach every step.
+      # This flag tells the conditions whether the secret is set.
+      HAS_DOCKERHUB_LOGIN: ${{ secrets.DOCKERHUB_USERNAME != '' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -36,7 +38,7 @@ jobs:
       # timeouts (registry-1.docker.io). Skipped when the secret is absent
       # (e.g. fork PRs) so those still run with anonymous pulls.
       - name: Login to Docker Hub
-        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.HAS_DOCKERHUB_LOGIN == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}

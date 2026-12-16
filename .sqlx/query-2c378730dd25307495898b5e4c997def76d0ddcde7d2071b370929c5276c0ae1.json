@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO table_sort_order(sort_order_id, table_id, warehouse_id, sort_order)\n           SELECT sid, $2, $3, s FROM UNNEST($1::BIGINT[], $4::JSONB[]) u(sid, s)\n           ON CONFLICT (warehouse_id, table_id, sort_order_id)\n           DO UPDATE SET sort_order = EXCLUDED.sort_order",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Uuid",
+        "Uuid",
+        "JsonbArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2c378730dd25307495898b5e4c997def76d0ddcde7d2071b370929c5276c0ae1"
+}

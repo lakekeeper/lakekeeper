@@ -115,6 +115,10 @@ pub type ConfigCheckFn = Arc<
     dyn Fn(serde_json::Value) -> Result<(), iceberg_ext::catalog::rest::ErrorModel> + Send + Sync,
 >;
 
+/// Fills in the values a queue uses in a saved config, see [`TaskConfig::effective`]. `None` if
+/// the config cannot be parsed.
+type EffectiveConfigFn = fn(serde_json::Value) -> Option<serde_json::Value>;
+
 #[derive(Clone)]
 struct RegisteredQueue {
     /// API configuration for this queue
@@ -124,6 +128,8 @@ struct RegisteredQueue {
     schema_validator_fn: ValidatorFn,
     /// Check called by the config endpoint. Wraps `T::check_config` into a type-erased dispatch.
     config_check_fn: ConfigCheckFn,
+    /// Used by the config GET. Wraps `T::effective` into a type-erased dispatch.
+    effective_config_fn: EffectiveConfigFn,
     /// Pre-check called by the schedule endpoint. Wraps
     /// `T::check_schedule_eligibility` into a type-erased dispatch.
     schedule_eligibility_fn: ScheduleEligibilityFn,
@@ -152,6 +158,7 @@ impl std::fmt::Debug for RegisteredQueue {
             .field("api_config", &self.api_config)
             .field("schema_validator_fn", &"Fn(...)")
             .field("config_check_fn", &"Fn(...)")
+            .field("effective_config_fn", &"Fn(...)")
             .field("schedule_eligibility_fn", &"Fn(...)")
             .field("payload_validator_fn", &"Fn(...)")
             .field("legacy_names", &self.legacy_names)
@@ -196,6 +203,23 @@ impl RegisteredTaskQueues {
             .await
             .get(queue_name)
             .map(|q| Arc::clone(&q.config_check_fn))
+    }
+
+    /// The values the queue uses for a saved config, see [`TaskConfig::effective`]. `None` if the
+    /// queue is not registered or cannot read the config.
+    #[must_use]
+    pub async fn effective_config(
+        &self,
+        queue_name: &TaskQueueName,
+        raw_config: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let effective_config_fn = self
+            .queues
+            .read()
+            .await
+            .get(queue_name)?
+            .effective_config_fn;
+        effective_config_fn(raw_config)
     }
 
     /// Get the API configuration for all registered queues
@@ -536,6 +560,10 @@ impl TaskQueueRegistry {
         let payload_validator_fn = Arc::new(payload_validator_fn) as ValidatorFn;
         let config_check_fn: ConfigCheckFn =
             Arc::new(|raw_config| T::check_config(&parse_queue_config::<T>(raw_config)?));
+        let effective_config_fn: EffectiveConfigFn = |raw_config| {
+            let config = parse_queue_config::<T>(raw_config).ok()?;
+            serde_json::to_value(config.effective()).ok()
+        };
         let schedule_eligibility_fn: ScheduleEligibilityFn =
             Arc::new(|raw_config, entity_props, entity| {
                 let config = parse_queue_config::<T>(raw_config)?;
@@ -564,6 +592,7 @@ impl TaskQueueRegistry {
                 api_config,
                 schema_validator_fn,
                 config_check_fn,
+                effective_config_fn,
                 schedule_eligibility_fn,
                 payload_validator_fn,
                 legacy_names: T::legacy_queue_names(),

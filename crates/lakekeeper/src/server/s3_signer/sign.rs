@@ -21,16 +21,21 @@ use crate::{
     request_metadata::RequestMetadata,
     server::require_warehouse_id,
     service::{
-        AuthZTableInfo, CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
-        GenericTabularInfo, GetTabularInfoByLocationError, ResolvedWarehouse, State, TableInfo,
-        TabularListFlags, ViewOrTableInfo,
+        AuthZTableInfo, CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId,
+        GenericTabularInfo, GetTabularInfoByLocationError, State, TableIdentOrId, TableInfo,
+        TabularListFlags, ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
-            Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogGenericTableAction,
-            CatalogTableAction, CatalogWarehouseAction, RequireGenericTableActionError,
-            RequireTableActionError,
+            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
+            CatalogWarehouseAction, RefusalAnsweredAsNotFound, RequireTableActionError,
         },
-        events::{APIEventContext, context::authz_to_error_no_audit},
+        events::{
+            APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource as _,
+            context::authz_to_error_no_audit,
+        },
+        requested_objects::{
+            WarehouseDecisionScope, resolve_found_tabular_in_warehouse, resolve_warehouse_by_id,
+        },
         secrets::SecretStore,
         storage::{S3Credential, S3Profile, StorageProfile, ValidationError},
     },
@@ -153,9 +158,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let warehouse_id = require_warehouse_id(prefix.as_ref())?;
         let authorizer = state.v1_state.authz.clone();
 
-        let warehouse =
-            C::get_active_warehouse_by_id(warehouse_id, state.v1_state.catalog.clone()).await;
-
         let request_metadata = Arc::new(request_metadata);
         let warehouse_event_ctx = APIEventContext::for_warehouse(
             request_metadata.clone(),
@@ -163,18 +165,28 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             warehouse_id,
             CatalogWarehouseAction::Use,
         );
-        let warehouse = authorizer
-            .require_warehouse_action(
-                warehouse_event_ctx.request_metadata(),
+        let warehouse = async {
+            let warehouse = resolve_warehouse_by_id(
+                &state.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active(),
                 warehouse_id,
-                warehouse,
-                warehouse_event_ctx.action().clone(),
             )
-            .await
-            // Too noisy otherwise
-            .map_err(authz_to_error_no_audit)?;
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_action(
+                    warehouse_event_ctx.request_metadata(),
+                    warehouse,
+                    warehouse_event_ctx.action().clone(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse)
+        }
+        .await
+        // Too noisy otherwise
+        .map_err(authz_to_error_no_audit)?;
 
-        let StorageProfile::S3(s3_profile) = &warehouse.storage_profile else {
+        let StorageProfile::S3(s3_profile) = &warehouse.warehouse().storage_profile else {
             return Err(IcebergErrorResponse::from(ErrorModel::bad_request(
                 "Remote signing is only supported for S3 storage",
                 "UnsupportedStorageType",
@@ -271,21 +283,21 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 };
                 let event_ctx = APIEventContext::for_generic_table(
                     request_metadata,
-                    state.v1_state.events,
+                    state.v1_state.events.clone(),
                     warehouse_id,
                     gt_info.tabular_ident.clone(),
                     action,
                 );
-                let authz_result = authorize_generic_table_action_for_sign::<C, _>(
+                let authz_result = authorize_generic_table_action_for_sign(
+                    &state.v1_state,
                     &warehouse,
                     gt_info,
+                    Arc::new(first_location.clone()),
                     event_ctx.request_metadata(),
                     event_ctx.action().clone(),
-                    &authorizer,
-                    state.v1_state.catalog.clone(),
                 )
                 .await;
-                let (_event_ctx, gt_info) = event_ctx.emit_authz(authz_result)?;
+                let (_event_ctx, gt_info) = event_ctx.record_authorization_result(authz_result)?;
                 (gt_info.location, gt_info.tabular_id.to_string())
             }
             ResolvedSignable::Iceberg(table_info) => {
@@ -295,22 +307,22 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 };
                 let event_ctx = APIEventContext::for_table_location(
                     request_metadata,
-                    state.v1_state.events,
+                    state.v1_state.events.clone(),
                     warehouse_id,
                     Arc::new(first_location.clone()),
                     action,
                 );
-                let authz_result = authorize_table_action_for_sign::<C, _>(
+                let authz_result = authorize_table_action_for_sign(
+                    &state.v1_state,
                     &warehouse,
                     table_info,
                     event_ctx.user_provided_entity().table_location.clone(),
                     event_ctx.request_metadata(),
                     event_ctx.action().clone(),
-                    &authorizer,
-                    state.v1_state.catalog.clone(),
                 )
                 .await;
-                let (_event_ctx, table_info) = event_ctx.emit_authz(authz_result)?;
+                let (_event_ctx, table_info) =
+                    event_ctx.record_authorization_result(authz_result)?;
                 (table_info.location, table_info.tabular_id.to_string())
             }
         };
@@ -326,6 +338,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         };
 
         let storage_profile = warehouse
+            .warehouse()
             .storage_profile
             .clone()
             .try_into_s3()
@@ -335,25 +348,26 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         validate_uri(&parsed_url, &location).map_err(extend_err)?;
 
         // If all is good, we need the storage secret
-        let storage_secret = if let Some(storage_secret_id) = warehouse.storage_secret_id {
-            Some(
-                state
-                    .v1_state
-                    .secrets
-                    .require_storage_secret_by_id(storage_secret_id)
-                    .await?
-                    .secret,
-            )
-        } else {
-            None
-        }
-        .map(|secret| {
-            secret
-                .try_to_s3()
-                .map_err(|e| extend_err(IcebergErrorResponse::from(e)))
-                .cloned()
-        })
-        .transpose()?;
+        let storage_secret =
+            if let Some(storage_secret_id) = warehouse.warehouse().storage_secret_id {
+                Some(
+                    state
+                        .v1_state
+                        .secrets
+                        .require_storage_secret_by_id(storage_secret_id)
+                        .await?
+                        .secret,
+                )
+            } else {
+                None
+            }
+            .map(|secret| {
+                secret
+                    .try_to_s3()
+                    .map_err(|e| extend_err(IcebergErrorResponse::from(e)))
+                    .cloned()
+            })
+            .transpose()?;
 
         sign(
             &storage_profile,
@@ -385,12 +399,17 @@ fn check_request(
         request_method,
         s3_profile.aws_kms_key_arn.as_deref(),
     )?;
+    policy::require_signable_tagging(
+        request_url,
+        request_method,
+        &headers,
+        s3_profile.allows_object_tagging(),
+    )?;
     s3_utils::parse_sign_request(
         &s3_utils::SignRequestUri::new(request_url.clone())?,
         s3_profile.remote_signing_url_style,
         request_method,
         request_body,
-        &headers,
     )
 }
 
@@ -733,81 +752,70 @@ async fn resolve_signable_by_location<C: CatalogStore, A: Authorizer + Clone, S:
     .map(|opt| opt.and_then(SignableTabular::from_view_or_table))
 }
 
-async fn authorize_table_action_for_sign<C: CatalogStore, A: Authorizer + Clone>(
-    warehouse: &ResolvedWarehouse,
+async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
     table_info: Result<Option<TableInfo>, RequireTableActionError>,
     table_location: Arc<S3Location>,
     request_metadata: &RequestMetadata,
     action: CatalogTableAction,
-    authorizer: &A,
-    catalog_state: C::State,
 ) -> Result<TableInfo, AuthZError> {
-    let warehouse_id = warehouse.warehouse_id;
-    let table_info = table_info?;
-
-    let Some(table_info) = table_info else {
+    let Some(table_info) = table_info? else {
+        let warehouse_id = warehouse.warehouse().warehouse_id;
         return Err(
             AuthZCannotSeeTableLocation::new_not_found(warehouse_id, table_location).into(),
         );
     };
 
-    // First check - fail fast if requested table is not allowed.
     // We also need to check later if the path matches the table location.
-    let namespace_hierarchy = C::get_namespace(
-        warehouse_id,
-        table_info.table_ident().namespace.clone(),
-        catalog_state,
-    )
-    .await;
-    let namespace_hierarchy = authorizer.require_namespace_presence(
-        warehouse_id,
-        table_info.table_ident().namespace.clone(),
-        namespace_hierarchy,
-    )?;
-    let table_info = authorizer
-        .require_table_action(
-            request_metadata,
-            warehouse,
-            &namespace_hierarchy,
-            table_info.table_ident().clone(),
-            Ok::<_, RequireTableActionError>(Some(table_info)),
-            action,
-        )
-        .await?;
-
+    let requested = TableIdentOrId::from(table_info.table_ident().clone());
+    let table = resolve_found_tabular_in_warehouse(state, warehouse, requested, table_info).await?;
+    let table = state
+        .authz
+        .require_table_action(request_metadata, table, action)
+        .await
+        .map_err(|refusal| hidden_at_location(warehouse, table_location, refusal.into()))?;
+    let (_, _, table_info) = table.into_parts();
     Ok(table_info)
 }
 
-async fn authorize_generic_table_action_for_sign<C: CatalogStore, A: Authorizer + Clone>(
-    warehouse: &ResolvedWarehouse,
+async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
     gt_info: GenericTabularInfo,
+    location: Arc<S3Location>,
     request_metadata: &RequestMetadata,
     action: CatalogGenericTableAction,
-    authorizer: &A,
-    catalog_state: C::State,
 ) -> Result<GenericTabularInfo, AuthZError> {
-    let warehouse_id = warehouse.warehouse_id;
-    let namespace = gt_info.tabular_ident.namespace.clone();
-    let ident = gt_info.tabular_ident.clone();
-
-    // Fail fast if the namespace is not visible.
-    let namespace_hierarchy =
-        C::get_namespace(warehouse_id, namespace.clone(), catalog_state).await;
-    let namespace_hierarchy =
-        authorizer.require_namespace_presence(warehouse_id, namespace, namespace_hierarchy)?;
-
-    let gt_info = authorizer
-        .require_generic_table_action(
-            request_metadata,
-            warehouse,
-            &namespace_hierarchy,
-            ident,
-            Ok::<_, RequireGenericTableActionError>(Some(gt_info)),
-            action,
-        )
-        .await?;
-
+    let requested = GenericTableIdentOrId::from(gt_info.tabular_ident.clone());
+    let generic_table =
+        resolve_found_tabular_in_warehouse(state, warehouse, requested, gt_info).await?;
+    let generic_table = state
+        .authz
+        .require_generic_table_action(request_metadata, generic_table, action)
+        .await
+        .map_err(|refusal| hidden_at_location(warehouse, location, refusal.into()))?;
+    let (_, _, gt_info) = generic_table.into_parts();
     Ok(gt_info)
+}
+
+/// `refusal` of a tabular found at `location`, answered like no tabular at the location when
+/// the tabular is missing or hidden from the caller, so that the answer does not tell that one
+/// is there. The record keeps the reason.
+fn hidden_at_location(
+    warehouse: &WarehouseDecisionScope,
+    location: Arc<S3Location>,
+    refusal: AuthZError,
+) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let warehouse_id = warehouse.warehouse().warehouse_id;
+            let answer = AuthZCannotSeeTableLocation::new_not_found(warehouse_id, location);
+            RefusalAnsweredAsNotFound::new(answer, reason, refusal.failure_entity_type()).into()
+        }
+        _ => refusal,
+    }
 }
 
 fn validate_uri(
@@ -864,8 +872,8 @@ pub(super) mod s3_utils {
     use super::{
         ErrorModel, Operation, Result,
         policy::{
-            self, COPY_SOURCE_HEADER, DELETE_QUERY_PARAM, LIST_TYPE_QUERY_PARAM, LIST_TYPE_V2,
-            PREFIX_QUERY_PARAM, RequestHeaders, RequestKind, VERSION_ID_QUERY_PARAM,
+            self, DELETE_QUERY_PARAM, LIST_TYPE_QUERY_PARAM, LIST_TYPE_V2, PREFIX_QUERY_PARAM,
+            RequestKind, TAGGING_QUERY_PARAM,
         },
     };
     use crate::service::storage::{ValidationError, s3::S3UrlStyleDetectionMode};
@@ -948,70 +956,6 @@ pub(super) mod s3_utils {
                 .any(|(i, segment)| is_ambiguous_key_segment(segment, i + 1 == segments.len()))
     }
 
-    /// The location of the object a copy reads, taken from its `x-amz-copy-source` header:
-    /// `[/]{bucket}/{key}[?versionId={version}]`, with the key url-encoded. `None` if the
-    /// request does not copy.
-    ///
-    /// The source has to lie inside the table just like the destination, which is why it
-    /// becomes one of the request's locations. S3 decodes the key once, so it is decoded
-    /// once here, held to the rules of a key S3 takes verbatim, and encoded again the way
-    /// the destination's key is, so that both compare to the table location alike.
-    pub(super) fn copy_source_location(headers: &RequestHeaders<'_>) -> Result<Option<S3Location>> {
-        let err = |m: &str| ErrorModel::bad_request(m, "InvalidCopySource", None);
-
-        let Some(value) = headers.single(COPY_SOURCE_HEADER)? else {
-            return Ok(None);
-        };
-        let (path, query) = value.split_once('?').unwrap_or((value, ""));
-        if !query.is_empty()
-            && !query
-                .strip_prefix(VERSION_ID_QUERY_PARAM)
-                .and_then(|rest| rest.strip_prefix('='))
-                .is_some_and(|version| !version.is_empty() && !version.contains('&'))
-        {
-            return Err(err("A copy source may only carry a `versionId`").into());
-        }
-
-        let (bucket, key) = path
-            .strip_prefix('/')
-            .unwrap_or(path)
-            .split_once('/')
-            .filter(|(bucket, key)| !bucket.is_empty() && !key.is_empty())
-            .ok_or_else(|| err("A copy source must be `{bucket}/{key}`"))?;
-        // Stores differ on whether a `+` in the source is a space. Clients send `%2B`.
-        if key.contains('+') {
-            return Err(err("A copy source must encode `+` as `%2B`").into());
-        }
-        // A `%` that does not start an escape is kept by this decoder but makes others fall
-        // back to the undecoded key, so the two would name different objects.
-        let is_escape =
-            |escape: &[u8]| escape.len() == 2 && escape.iter().all(u8::is_ascii_hexdigit);
-        if key.bytes().enumerate().any(|(i, byte)| {
-            byte == b'%' && !is_escape(key.as_bytes().get(i + 1..i + 3).unwrap_or_default())
-        }) {
-            return Err(err("The key of a copy source is not valid url-encoded utf-8").into());
-        }
-        let key = urlencoding::decode(key)
-            .map_err(|_| err("The key of a copy source is not valid url-encoded utf-8"))?;
-
-        if has_ambiguous_key_segment(&key) {
-            return Err(
-                err("A copy source must not contain `.`, `..`, empty segments or `\\`").into(),
-            );
-        }
-
-        S3Location::new(bucket, &key.split('/').collect::<Vec<_>>(), None)
-            .map(Some)
-            .map_err(|e| {
-                ErrorModel::bad_request(
-                    format!("Invalid copy source: {e}"),
-                    "InvalidCopySource",
-                    Some(Box::new(e)),
-                )
-                .into()
-            })
-    }
-
     #[derive(Debug, Clone)]
     pub(super) struct ParsedSignRequest {
         pub(super) uri: SignRequestUri,
@@ -1073,25 +1017,8 @@ pub(super) mod s3_utils {
         Ok(delete_request.objects)
     }
 
-    /// Determine the locations a request touches, including the object a copy reads. The
-    /// destination comes first: it names the table.
+    /// Determine the locations a request touches.
     pub(super) fn parse_sign_request(
-        uri: &SignRequestUri,
-        s3_url_style_detection: S3UrlStyleDetectionMode,
-        method: &http::Method,
-        body: Option<&str>,
-        headers: &RequestHeaders<'_>,
-    ) -> Result<(ParsedSignRequest, Operation)> {
-        let (mut parsed_request, operation) =
-            parse_s3_url(uri, s3_url_style_detection, method, body)?;
-        if let Some(copy_source) = copy_source_location(headers)? {
-            parsed_request.locations.push(copy_source);
-        }
-        Ok((parsed_request, operation))
-    }
-
-    /// Determine the locations a request touches, apart from the object a copy reads.
-    fn parse_s3_url(
         uri: &SignRequestUri,
         s3_url_style_detection: S3UrlStyleDetectionMode,
         method: &http::Method,
@@ -1163,6 +1090,10 @@ pub(super) mod s3_utils {
         let has = |param: &str| uri.query_pairs().any(|(key, _)| key == param);
         Ok(match *method {
             http::Method::GET if is_list_objects_v2(uri) => (RequestKind::List, Operation::Read),
+            // Reading tags needs write access, as with vended credentials.
+            http::Method::GET | http::Method::HEAD if has(TAGGING_QUERY_PARAM) => {
+                (RequestKind::Object, Operation::Write)
+            }
             http::Method::GET | http::Method::HEAD => (RequestKind::Object, Operation::Read),
             http::Method::POST if has(DELETE_QUERY_PARAM) => {
                 (RequestKind::DeleteObjects, Operation::Delete)
@@ -1730,22 +1661,11 @@ mod test {
         method: &http::Method,
         body: Option<&str>,
     ) -> Result<(s3_utils::ParsedSignRequest, Operation)> {
-        parse_with_headers(uri, mode, method, body, &HashMap::new())
-    }
-
-    fn parse_with_headers(
-        uri: &url::Url,
-        mode: S3UrlStyleDetectionMode,
-        method: &http::Method,
-        body: Option<&str>,
-        headers: &HashMap<String, Vec<String>>,
-    ) -> Result<(s3_utils::ParsedSignRequest, Operation)> {
         s3_utils::parse_sign_request(
             &s3_utils::SignRequestUri::new(uri.clone())?,
             mode,
             method,
             body,
-            &policy::RequestHeaders::new(headers)?,
         )
     }
 
@@ -2386,7 +2306,6 @@ mod test {
             S3UrlStyleDetectionMode::Auto,
             &http::Method::GET,
             None,
-            &policy::RequestHeaders::new(&HashMap::new()).unwrap(),
         )
         .map(|(parsed, _)| parsed)
         .expect_err("a path that only decodes to the bucket must not be signable");
@@ -2560,40 +2479,6 @@ mod test {
         profile
     }
 
-    /// A write that copies from inside the table, encrypted with the warehouse's key, is
-    /// checked against both locations.
-    #[test]
-    fn test_check_request_allows_copy_within_the_table() {
-        let (parsed, operation) = check_request(
-            &s3_profile(Some(KMS_KEY)),
-            &url::Url::parse(OBJECT_URI).unwrap(),
-            &http::Method::PUT,
-            None,
-            &header_values(&[
-                ("X-Amz-Copy-Source", "bucket/wh/tbl/data/old.parquet"),
-                ("x-amz-metadata-directive", "COPY"),
-                ("x-amz-server-side-encryption", "aws:kms"),
-                ("x-amz-server-side-encryption-aws-kms-key-id", KMS_KEY),
-                ("X-Amzn-Trace-Id", "Root=1-abc"),
-                ("Content-Length", "0"),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(operation, Operation::Write);
-        assert_eq!(
-            parsed
-                .locations
-                .iter()
-                .map(ToString::to_string)
-                .collect_vec(),
-            vec![
-                "s3://bucket/wh/tbl/data/x.parquet",
-                "s3://bucket/wh/tbl/data/old.parquet",
-            ]
-        );
-        validate_uri(&parsed, &Location::from_str("s3://bucket/wh/tbl").unwrap()).unwrap();
-    }
-
     /// Every check that runs before the table is known refuses on its own.
     #[test]
     fn test_check_request_refuses() {
@@ -2613,16 +2498,10 @@ mod test {
                 (403, "EncryptionNotSignable"),
             ),
             (
-                http::Method::GET,
+                http::Method::PUT,
                 OBJECT_URI,
                 vec![("x-amz-copy-source", "bucket/wh/tbl/data/a.parquet")],
                 (403, "CopyNotSignable"),
-            ),
-            (
-                http::Method::PUT,
-                OBJECT_URI,
-                vec![("x-amz-copy-source", "bucket/wh/tbl/data/a+b.parquet")],
-                (400, "InvalidCopySource"),
             ),
             (
                 http::Method::PUT,
@@ -2648,6 +2527,12 @@ mod test {
                 vec![("x_amz_acl", "public-read")],
                 (400, "InvalidHeaderName"),
             ),
+            (
+                http::Method::PUT,
+                OBJECT_URI,
+                vec![("x-amz-tagging", "a=b")],
+                (403, "ObjectTaggingNotSignable"),
+            ),
         ] {
             let err = check_request(
                 &s3_profile(Some(KMS_KEY)),
@@ -2666,6 +2551,45 @@ mod test {
                 expected,
                 "Test case: {method} {uri} {headers:?}"
             );
+        }
+    }
+
+    /// With `allow-object-tagging`, reading tags needs the same permission as setting them.
+    #[test]
+    fn test_check_request_tagging_is_a_write() {
+        let mut profile = s3_profile(None);
+        profile.allow_object_tagging = Some(true);
+        let tagging = format!("{OBJECT_URI}?tagging");
+        for (method, uri, headers, expected) in [
+            (
+                http::Method::GET,
+                tagging.as_str(),
+                vec![],
+                Operation::Write,
+            ),
+            (
+                http::Method::PUT,
+                tagging.as_str(),
+                vec![],
+                Operation::Write,
+            ),
+            (
+                http::Method::PUT,
+                OBJECT_URI,
+                vec![("x-amz-tagging", "a=b")],
+                Operation::Write,
+            ),
+            (http::Method::GET, OBJECT_URI, vec![], Operation::Read),
+        ] {
+            let (_, operation) = check_request(
+                &profile,
+                &url::Url::parse(uri).unwrap(),
+                &method,
+                None,
+                &header_values(&headers),
+            )
+            .unwrap_or_else(|e| panic!("{method} {uri} with {headers:?} must be signable: {e:?}"));
+            assert_eq!(operation, expected, "Test case: {method} {uri} {headers:?}");
         }
     }
 
@@ -2907,8 +2831,8 @@ mod test {
         }
     }
 
-    /// The parameters a `FileIO` sends with its object requests keep the request signable and
-    /// inside the table.
+    /// The parameters a `FileIO` sends with its object requests pass the URI checks and keep the
+    /// request inside the table. Tag requests also need `allow-object-tagging`.
     #[test]
     fn test_parse_s3_url_object_allows_fileio_parameters() {
         let table_location = Location::from_str("s3://bucket/wh/tbl").unwrap();
@@ -2938,7 +2862,6 @@ mod test {
                 http::Method::DELETE,
                 "?uploadId=abc&x-id=AbortMultipartUpload",
             ),
-            (http::Method::DELETE, "?tagging"),
         ] {
             let uri = format!("{OBJECT_URI}{query}");
             let (parsed, _) = parse_uri(
@@ -3023,162 +2946,6 @@ mod test {
                 delete(query).unwrap_err().error.r#type,
                 expected,
                 "Test case: {query}"
-            );
-        }
-    }
-
-    fn copy_source_from(headers: &HashMap<String, Vec<String>>) -> Result<Option<S3Location>> {
-        s3_utils::copy_source_location(&policy::RequestHeaders::new(headers)?)
-    }
-
-    fn copy_source(value: &str) -> Result<Option<S3Location>> {
-        copy_source_from(&header_values(&[("X-Amz-Copy-Source", value)]))
-    }
-
-    #[test]
-    fn test_copy_source_location() {
-        assert!(
-            copy_source_from(&headers(&["content-type"]))
-                .unwrap()
-                .is_none()
-        );
-        for (value, expected) in [
-            (
-                "/bucket/wh/tbl/data/x.parquet",
-                "s3://bucket/wh/tbl/data/x.parquet",
-            ),
-            (
-                "bucket/wh/tbl/data/x.parquet",
-                "s3://bucket/wh/tbl/data/x.parquet",
-            ),
-            (
-                "/bucket/wh/tbl/data/x.parquet?versionId=v1",
-                "s3://bucket/wh/tbl/data/x.parquet",
-            ),
-            (
-                "/bucket/wh/tbl/data/name%3Da%20b/x.parquet",
-                "s3://bucket/wh/tbl/data/name=a b/x.parquet",
-            ),
-            (
-                "/bucket/wh/tbl/data/a%2Bb.parquet",
-                "s3://bucket/wh/tbl/data/a+b.parquet",
-            ),
-            // HTTP strips spaces and tabs around a header value.
-            (
-                " \t/bucket/wh/tbl/data/x.parquet\t ",
-                "s3://bucket/wh/tbl/data/x.parquet",
-            ),
-            // Decoded once, as S3 does: the key holds a literal `%2F`.
-            (
-                "/bucket/wh/tbl/data/name=a%252Fb/x.parquet",
-                "s3://bucket/wh/tbl/data/name=a%2Fb/x.parquet",
-            ),
-        ] {
-            assert_eq!(
-                copy_source(value)
-                    .unwrap_or_else(|e| panic!("{value} must be a copy source: {e:?}"))
-                    .map(|location| location.to_string()),
-                Some(expected.to_string()),
-                "Test case: {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_copy_source_location_rejects_malformed_sources() {
-        for value in [
-            "bucket",
-            "/bucket/",
-            "/bucket/wh/tbl/x.parquet?versionId=",
-            "/bucket/wh/tbl/x.parquet?uploadId=abc",
-            "/bucket/wh/tbl/x.parquet?versionId=v1&uploadId=abc",
-            // Decoded once, these are separators and dot segments S3 keeps verbatim.
-            "/bucket/wh/tbl%2F..%2Fother/x.parquet",
-            "/bucket/wh/tbl/.%2Fx.parquet",
-            "/bucket/wh//tbl/x.parquet",
-            "/bucket/wh/tbl/%FF.parquet",
-            "/bucket/wh/tbl/a+b.parquet",
-            // Some stores read `\` as a separator.
-            "/bucket/wh/tbl/x%5C..%5C..%5Cother%5Csecret",
-            "/bucket/wh/tbl/x\\y.parquet",
-            // Other decoders keep such a key undecoded.
-            "/bucket/%77h/tbl/x%zz",
-            "/bucket/wh/tbl/x%7",
-            // Only spaces and tabs are stripped, so this is part of the bucket name.
-            "\u{a0}/bucket/wh/tbl/x.parquet",
-            // Access point ARNs are not resolved to a bucket.
-            "arn:aws:s3:us-east-1:123456789012:accesspoint/ap/object/wh/tbl/x.parquet",
-        ] {
-            assert_eq!(
-                copy_source(value)
-                    .expect_err(&format!("{value} must not be a copy source"))
-                    .error
-                    .r#type,
-                "InvalidCopySource",
-                "Test case: {value}"
-            );
-        }
-
-        let two_sources = HashMap::from([(
-            "x-amz-copy-source".to_string(),
-            vec![
-                "/bucket/wh/tbl/x.parquet".to_string(),
-                "/bucket/wh/other/y.parquet".to_string(),
-            ],
-        )]);
-        let two_spellings = HashMap::from([
-            (
-                "x-amz-copy-source".to_string(),
-                vec!["/bucket/wh/tbl/x.parquet".to_string()],
-            ),
-            (
-                "X-Amz-Copy-Source".to_string(),
-                vec!["/bucket/wh/other/y.parquet".to_string()],
-            ),
-        ]);
-        // A store could read either value, or the second of two joined with `,`.
-        let joined = header_values(&[(
-            "x-amz-copy-source",
-            "/bucket/wh/tbl/x.parquet,/bucket/wh/other/y.parquet",
-        )]);
-        for headers in [two_sources, two_spellings, joined] {
-            let err = copy_source_from(&headers).unwrap_err().error;
-            assert_eq!(
-                (err.code, err.r#type.as_str()),
-                (400, "InvalidHeaderValue"),
-                "Test case: {headers:?}"
-            );
-        }
-    }
-
-    /// A copy reads its source, so the source has to lie inside the table like the destination.
-    #[test]
-    fn test_validate_uri_copy_source() {
-        let table_location = Location::from_str("s3://bucket/wh/tbl").unwrap();
-        for (source, inside) in [
-            ("/bucket/wh/tbl/data/old.parquet", true),
-            ("/bucket/wh/tbl/data/old.parquet?versionId=v1", true),
-            ("/bucket/wh/other/data/x.parquet", false),
-            ("/bucket/wh/tblX/data/x.parquet", false),
-            ("/other-bucket/wh/tbl/data/x.parquet", false),
-        ] {
-            let (parsed, _) = parse_with_headers(
-                &url::Url::parse(&format!("{OBJECT_URI}?partNumber=1&uploadId=abc")).unwrap(),
-                S3UrlStyleDetectionMode::Auto,
-                &http::Method::PUT,
-                None,
-                &header_values(&[("X-Amz-Copy-Source", source)]),
-            )
-            .unwrap_or_else(|e| panic!("{source} must be a copy source: {e:?}"));
-            assert_eq!(
-                parsed.locations.first().map(ToString::to_string).as_deref(),
-                Some("s3://bucket/wh/tbl/data/x.parquet"),
-                "The destination names the table. Test case: {source}"
-            );
-            assert_eq!(
-                validate_uri(&parsed, &table_location).is_ok(),
-                inside,
-                "Test case: {source}"
             );
         }
     }

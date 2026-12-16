@@ -1,6 +1,14 @@
 use core::panic;
-use std::{future::Future, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
+use anyhow::Context as _;
 use bytes::Bytes;
 use futures::StreamExt;
 #[cfg(feature = "storage-gcs")]
@@ -424,6 +432,11 @@ test_all_storages!(
 );
 test_all_storages!(test_read_returns_metadata, test_read_returns_metadata_impl);
 test_all_storages!(
+    test_read_window_boundaries,
+    test_read_window_boundaries_impl
+);
+test_all_storages!(test_read_during_overwrite, test_read_during_overwrite_impl);
+test_all_storages!(
     test_write_outcome_identifies_the_object,
     test_write_outcome_identifies_the_object_impl
 );
@@ -450,7 +463,53 @@ test_versioned_storages!(
 fn test_read_range_of_a_described_file_adls() -> anyhow::Result<()> {
     execute_in_common_runtime(async {
         let (storage, config) = create_adls_storage().await?;
-        test_read_range_of_a_described_file_impl(&storage, &config).await
+        // ADLS reads up to 7 MiB in one request and refuses a stale `ETag` with `412`.
+        test_read_range_of_a_described_file_impl(&storage, &config, 7, Some(412)).await
+    })
+}
+
+#[cfg(feature = "storage-gcs")]
+#[test]
+fn test_read_range_of_a_described_file_gcs() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let (storage, config) = create_gcs_storage("LAKEKEEPER_TEST__GCS_BUCKET").await?;
+        // GCS reads up to 25 MiB in one request and answers a replaced generation with
+        // `404`; the `ConditionNotMatch` built from it carries no status.
+        test_read_range_of_a_described_file_impl(&storage, &config, 25, None).await
+    })
+}
+
+/// The cleanup of a dropped writer deletes the file the writer created, also after appends, and
+/// leaves a file another write put at the path since.
+#[cfg(feature = "storage-adls")]
+#[test]
+fn test_dropped_writer_deletes_only_its_own_file_adls() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let (storage, config) = create_adls_storage().await?;
+        let own = config.test_path("dropped-writer-own.bin");
+        let replaced = config.test_path("dropped-writer-replaced.bin");
+        let replacement = Bytes::from_static(b"replacement");
+
+        {
+            let mut writer = storage.writer(&own).await?;
+            // More than one request, so the writer appends before it is dropped.
+            writer.write(generate_test_data(5)).await?;
+        }
+        {
+            let mut writer = storage.writer(&replaced).await?;
+            writer.write(generate_test_data(5)).await?;
+            storage.write(&replaced, replacement.clone()).await?;
+        }
+
+        // The cleanup a dropped writer spawns gives up after 10 seconds.
+        sleep(Duration::from_secs(11)).await;
+        assert!(
+            !storage.exists(&own).await?,
+            "file {own} exists after its writer was dropped"
+        );
+        assert_eq!(storage.read_single(&replaced).await?, replacement);
+        storage.delete(&replaced).await?;
+        Ok(())
     })
 }
 
@@ -1150,18 +1209,20 @@ async fn test_remove_all_treats_input_as_dir_impl(
     Ok(())
 }
 
+/// Whether `storage` is ADLS. The `Adls` variant only exists with `storage-adls`.
+fn is_adls(storage: &StorageBackend) -> bool {
+    match storage {
+        #[cfg(feature = "storage-adls")]
+        StorageBackend::Adls(_) => true,
+        _ => false,
+    }
+}
+
 /// Test with empty files implementation
 async fn test_empty_files_impl(
     storage: &StorageBackend,
     config: &TestConfig,
 ) -> anyhow::Result<()> {
-    // ToDo: Revisit with new Azure storage. Azure blob client currently
-    // can't delete empty files, which fails with: <Error><Code>InvalidRange</Code><Message>The range specified is invalid for the current size of the resource
-    if matches!(storage, StorageBackend::Adls(_)) {
-        println!("Skipping empty files test for ADLS due to known issue with empty file deletion");
-        return Ok(());
-    }
-
     let test_path = config.test_path("empty-file.txt");
     let empty_data = Bytes::new();
 
@@ -1169,9 +1230,13 @@ async fn test_empty_files_impl(
     storage.write(&test_path, empty_data.clone()).await?;
 
     // Read empty file back
-    let read_data = storage.read(&test_path).await?.bytes;
+    let read = storage.read(&test_path).await?;
+    let read_data = read.bytes;
     assert_eq!(read_data.len(), 0, "Empty file should have zero length");
     assert_eq!(read_data, empty_data, "Empty file content should match");
+    assert_eq!(read.info.size(), Some(0), "Empty file should report size 0");
+    let meta = storage.metadata(&test_path).await?;
+    assert_eq!(read.info.e_tag(), meta.e_tag());
 
     // Clean up
     storage.delete(&test_path).await?;
@@ -2088,16 +2153,19 @@ async fn test_read_range_large_impl(
 }
 
 /// A range read of a file described by a listing or by `metadata` returns its bytes while
-/// the file is unchanged, and fails with `412 Precondition Failed` once the file is
-/// replaced, also when the range is read in parallel chunks.
-#[cfg(feature = "storage-adls")]
+/// the file is unchanged, and fails with `ConditionNotMatch` and `stale_status` once the
+/// file is replaced, also when the range is read in parallel chunks. `request_mib` is the
+/// largest read, in MiB, the backend sends as one request.
+#[cfg(any(feature = "storage-adls", feature = "storage-gcs"))]
 async fn test_read_range_of_a_described_file_impl(
     storage: &StorageBackend,
     config: &TestConfig,
+    request_mib: usize,
+    stale_status: Option<u16>,
 ) -> anyhow::Result<()> {
     let dir = config.test_dir_path("pinned");
     let path = format!("{dir}object.bin");
-    let old_bytes = generate_test_data(8);
+    let old_bytes = generate_test_data(request_mib + 1);
     storage.write(&path, old_bytes.clone()).await?;
 
     let listed: Vec<_> = storage
@@ -2115,8 +2183,8 @@ async fn test_read_range_of_a_described_file_impl(
         ("listed", listed[0].clone()),
         ("metadata", storage.metadata(&path).await?),
     ];
-    // Larger than one request (7 MiB), so it is read in chunks.
-    let large = 1..7 * 1024 * 1024 + 2;
+    // Larger than one request, so it is read in chunks.
+    let large = 1..u64::try_from(request_mib * 1024 * 1024 + 2)?;
     for (source, info) in &described {
         assert_eq!(
             storage.read_range_of(&path, info, 1..4).await?,
@@ -2147,9 +2215,9 @@ async fn test_read_range_of_a_described_file_impl(
                 matches!(
                     &stale,
                     Err(ReadError::IOError(e))
-                        if e.kind() == ErrorKind::ConditionNotMatch && e.http_status() == Some(412)
+                        if e.kind() == ErrorKind::ConditionNotMatch && e.http_status() == stale_status
                 ),
-                "{source}: expected a 412 ConditionNotMatch for {range:?}, got {stale:?}"
+                "{source}: expected ConditionNotMatch with status {stale_status:?} for {range:?}, got {stale:?}"
             );
         }
     }
@@ -2222,6 +2290,201 @@ async fn test_read_returns_metadata_impl(
     assert_eq!(read.info.e_tag(), meta.e_tag());
 
     storage.delete(&path).await?;
+    Ok(())
+}
+
+/// `read` returns every byte and the exact size for objects at and just past
+/// the size a backend reads in its first request (7 MiB for ADLS, 25 MiB for
+/// S3 and GCS).
+async fn test_read_window_boundaries_impl(
+    storage: &StorageBackend,
+    config: &TestConfig,
+) -> anyhow::Result<()> {
+    const MIB: usize = 1024 * 1024;
+    let data = generate_test_data(26);
+    for size in [7 * MIB, 7 * MIB + 1, 25 * MIB, 25 * MIB + 1] {
+        let path = config.test_path(&format!("read-window-{size}.bin"));
+        let expected = data.slice(0..size);
+        storage.write(&path, expected.clone()).await?;
+
+        let read = storage.read(&path).await;
+        let meta = storage.metadata(&path).await;
+        // Deleted before the checks, so a failed check leaves no object behind.
+        storage.delete(&path).await?;
+        let (read, meta) = (read?, meta?);
+        assert_eq!(
+            read.bytes.len(),
+            size,
+            "read length for a {size} byte object"
+        );
+        assert!(
+            read.bytes == expected,
+            "read content for a {size} byte object"
+        );
+        assert_eq!(read.info.size(), Some(size as u64));
+        assert_eq!(read.info.e_tag(), meta.e_tag());
+        assert_eq!(read.info.last_modified(), meta.last_modified());
+    }
+    Ok(())
+}
+
+/// The error a `read` fails with when the object is overwritten between two of
+/// its requests, or `None` if the backend never fails a read that way.
+fn overwritten_during_read_kind(storage: &StorageBackend) -> Option<ErrorKind> {
+    // Every request after the first is pinned to the version the first one
+    // saw. The backend rejects it once an overwrite has replaced that version.
+    match storage {
+        #[cfg(feature = "storage-s3")]
+        StorageBackend::S3(_) => Some(ErrorKind::ConditionNotMatch),
+        #[cfg(feature = "storage-gcs")]
+        StorageBackend::Gcs(_) => Some(ErrorKind::ConditionNotMatch),
+        #[cfg(feature = "storage-adls")]
+        StorageBackend::Adls(_) => Some(ErrorKind::ConditionNotMatch),
+        _ => None,
+    }
+}
+
+/// A `read` that races with overwrites of a multi-request object returns one
+/// written version in full, or fails with the backend's overwrite error. It
+/// never mixes the bytes of two versions, and its `info` describes the bytes
+/// it returns.
+///
+/// An ADLS write creates an empty file and then appends to it, so on ADLS a
+/// read during a write can also return the empty file.
+async fn test_read_during_overwrite_impl(
+    storage: &StorageBackend,
+    config: &TestConfig,
+) -> anyhow::Result<()> {
+    const SIZE: usize = 30 * 1024 * 1024;
+    const LAST_VERSION: u8 = 11;
+    // Version `n` is `SIZE` bytes of value `n`. Every write has its own content,
+    // so each ETag belongs to exactly one content, and a zero-filled gap is no
+    // version.
+    let version = |n: u8| Bytes::from(vec![n; SIZE]);
+    let path = config.test_path("read-during-overwrite.bin");
+    // Every ETag a write created, with the version it holds.
+    let written = Arc::new(Mutex::new(HashMap::new()));
+
+    // The checks run in one block, so the object is deleted whatever their outcome.
+    let checked = async {
+        let outcome = storage.write(&path, version(1)).await?;
+        written
+            .lock()
+            .unwrap()
+            .insert(outcome.e_tag.context("the write returns its ETag")?, 1);
+        let read = storage.read(&path).await?;
+        anyhow::ensure!(read.bytes == version(1), "the first version is read");
+
+        let returns_empty_file_during_write = is_adls(storage);
+
+        // The writer writes the next versions. After each write it waits for
+        // one more read, so reads keep running during the writes even on a
+        // backend whose writes are instant.
+        let completed_reads = Arc::new(AtomicUsize::new(0));
+        let writer = {
+            let storage = storage.clone();
+            let path = path.clone();
+            let written = written.clone();
+            let completed_reads = completed_reads.clone();
+            tokio::spawn(async move {
+                for n in 2..=LAST_VERSION {
+                    let reads_before = completed_reads.load(Ordering::SeqCst);
+                    let outcome = storage.write(&path, version(n)).await?;
+                    written
+                        .lock()
+                        .unwrap()
+                        .insert(outcome.e_tag.context("the write returns its ETag")?, n);
+                    while completed_reads.load(Ordering::SeqCst) == reads_before {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                anyhow::Ok(())
+            })
+        };
+
+        let expected_error = overwritten_during_read_kind(storage);
+        let read_outcome = async {
+            let mut read_e_tags = Vec::new();
+            let mut reads = 0;
+            let mut raced_reads = 0;
+            while !writer.is_finished() {
+                // Only the overwrite error or the empty file show that a read
+                // raced a write. A clean read of any version can follow a
+                // finished write.
+                match storage.read(&path).await {
+                    Ok(read) => {
+                        anyhow::ensure!(
+                            read.info.size() == Some(read.bytes.len() as u64),
+                            "read reported size {:?} for {} bytes",
+                            read.info.size(),
+                            read.bytes.len()
+                        );
+                        if returns_empty_file_during_write && read.bytes.is_empty() {
+                            // No write returns the ETag of the empty file.
+                            raced_reads += 1;
+                        } else {
+                            let content = read.bytes.first().copied().unwrap_or_default();
+                            anyhow::ensure!(
+                                read.bytes.len() == SIZE
+                                    && read.bytes.iter().all(|&byte| byte == content),
+                                "read returned {} bytes that are not one written version",
+                                read.bytes.len()
+                            );
+                            let e_tag = read.info.e_tag().context("a read returns its ETag")?;
+                            read_e_tags.push((e_tag.to_string(), content));
+                        }
+                    }
+                    Err(ReadError::IOError(e)) if Some(e.kind()) == expected_error => {
+                        raced_reads += 1;
+                    }
+                    Err(e) => anyhow::bail!("read failed during overwrites: {e:?}"),
+                }
+                reads += 1;
+                completed_reads.store(reads, Ordering::SeqCst);
+            }
+            anyhow::Ok((reads, raced_reads, read_e_tags))
+        }
+        .await;
+        // Stop the writer if the reads failed, and wait until it has stopped.
+        writer.abort();
+        let write_outcome = writer.await;
+        let (reads, raced_reads, read_e_tags) = read_outcome?;
+        write_outcome??;
+
+        // A read can see a new version before the writer has recorded its ETag,
+        // so the ETags are checked once the writer has finished.
+        let written = written.lock().unwrap().clone();
+        for (e_tag, content) in &read_e_tags {
+            anyhow::ensure!(
+                written.get(e_tag) == Some(content),
+                "ETag {e_tag} was returned with version {content}"
+            );
+        }
+        // S3 PUTs are atomic and in-memory writes are instant, so a run can end
+        // without a race. The count is logged and not asserted.
+        println!(
+            "{reads} reads during {} overwrites, {raced_reads} of them raced a write",
+            LAST_VERSION - 1
+        );
+
+        let read = storage.read(&path).await?;
+        anyhow::ensure!(
+            read.bytes == version(LAST_VERSION),
+            "the last written version is read"
+        );
+        let meta = storage.metadata(&path).await?;
+        anyhow::ensure!(
+            read.info.e_tag() == meta.e_tag(),
+            "the final read reports the ETag of the object"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+
+    // Delete the object in every case, and return the first error.
+    let deleted = storage.delete(&path).await;
+    checked?;
+    deleted?;
     Ok(())
 }
 
@@ -3130,6 +3393,187 @@ fn test_unversioned_write_has_no_version_s3() -> anyhow::Result<()> {
     })
 }
 
+/// The multipart uploads pending under `path`.
+#[cfg(feature = "storage-s3")]
+async fn pending_uploads(
+    storage: &lakekeeper_io::s3::S3Storage,
+    path: &str,
+) -> anyhow::Result<usize> {
+    let (bucket, key) = path
+        .strip_prefix("s3://")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(|| anyhow::anyhow!("not an S3 path: {path}"))?;
+    let uploads = storage
+        .client()
+        .list_multipart_uploads()
+        .bucket(bucket)
+        .prefix(key)
+        .send()
+        .await?;
+    Ok(uploads.uploads().len())
+}
+
+/// Waits until no multipart upload is pending under `path`, and fails after 20 seconds:
+/// the abort of a dropped upload is limited to 10 seconds.
+#[cfg(feature = "storage-s3")]
+async fn assert_no_pending_upload(
+    storage: &lakekeeper_io::s3::S3Storage,
+    path: &str,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pending_uploads(storage, path).await? != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "multipart upload for {path} still pending 20s after it was dropped"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// An S3 request a [`RequestHold`] can hold.
+#[cfg(feature = "storage-s3")]
+#[derive(Debug, Clone, Copy)]
+enum S3Request {
+    CreateMultipartUpload,
+    UploadPart,
+    CompleteMultipartUpload,
+}
+
+#[cfg(feature = "storage-s3")]
+impl S3Request {
+    fn matches(self, request: &aws_smithy_runtime_api::client::orchestrator::HttpRequest) -> bool {
+        let query = request.uri().split_once('?').map_or("", |(_, query)| query);
+        let has_param = |name: &str| {
+            query
+                .split('&')
+                .any(|param| param.split('=').next() == Some(name))
+        };
+        match self {
+            Self::CreateMultipartUpload => request.method() == "POST" && has_param("uploads"),
+            Self::UploadPart => request.method() == "PUT" && has_param("partNumber"),
+            Self::CompleteMultipartUpload => request.method() == "POST" && has_param("uploadId"),
+        }
+    }
+}
+
+/// Where a [`RequestHold`] holds a request.
+#[cfg(feature = "storage-s3")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldPoint {
+    /// Before it is sent: the store has not handled it.
+    BeforeSending,
+    /// After its response arrived: the store has handled it.
+    AfterResponse,
+}
+
+/// Holds one kind of S3 request until released, so a test can drop a future while such a
+/// request is in flight.
+#[cfg(feature = "storage-s3")]
+#[derive(Debug)]
+struct RequestHold {
+    request: std::sync::Mutex<Option<(S3Request, HoldPoint)>>,
+    reached: tokio::sync::Notify,
+    released: tokio::sync::Semaphore,
+}
+
+#[cfg(feature = "storage-s3")]
+impl RequestHold {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            request: std::sync::Mutex::new(None),
+            reached: tokio::sync::Notify::new(),
+            released: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    /// Holds the requests of kind `request` at `point` from now on.
+    fn hold(&self, request: S3Request, point: HoldPoint) {
+        *self.request.lock().unwrap() = Some((request, point));
+    }
+
+    /// Where `request` is held, if it is.
+    fn point(
+        &self,
+        request: &aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    ) -> Option<HoldPoint> {
+        let held = *self.request.lock().unwrap();
+        held.filter(|(kind, _)| kind.matches(request))
+            .map(|(_, point)| point)
+    }
+
+    /// Waits until a request is held.
+    async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Holds the calling request until [`Self::release`].
+    async fn wait(&self) {
+        self.reached.notify_one();
+        // Fails once the hold is released.
+        let _ = self.released.acquire().await;
+    }
+
+    /// Lets every held and later request through.
+    fn release(&self) {
+        self.released.close();
+    }
+}
+
+/// HTTP connector whose requests a [`RequestHold`] can hold.
+#[cfg(feature = "storage-s3")]
+#[derive(Debug)]
+struct HoldingConnector {
+    inner: aws_smithy_runtime_api::client::http::SharedHttpConnector,
+    hold: std::sync::Arc<RequestHold>,
+}
+
+#[cfg(feature = "storage-s3")]
+impl aws_smithy_runtime_api::client::http::HttpConnector for HoldingConnector {
+    fn call(
+        &self,
+        request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+        let point = self.hold.point(&request);
+        let (inner, hold) = (self.inner.clone(), self.hold.clone());
+        aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
+            if point == Some(HoldPoint::BeforeSending) {
+                hold.wait().await;
+            }
+            let response = inner.call(request).await?;
+            if point == Some(HoldPoint::AfterResponse) {
+                hold.wait().await;
+            }
+            Ok(response)
+        })
+    }
+}
+
+/// S3 storage like [`create_s3_storage`] whose requests `hold` can hold.
+#[cfg(feature = "storage-s3")]
+async fn create_s3_storage_holding(
+    hold: &std::sync::Arc<RequestHold>,
+) -> anyhow::Result<(lakekeeper_io::s3::S3Storage, TestConfig)> {
+    use aws_smithy_runtime_api::client::http::{HttpClient as _, SharedHttpConnector};
+
+    let (storage, config) = create_s3_client_storage_in("LAKEKEEPER_TEST__S3_BUCKET").await?;
+    let s3_config = storage.client().config();
+    let inner = s3_config
+        .http_client()
+        .ok_or_else(|| anyhow::anyhow!("S3 client has no HTTP client"))?;
+    let hold = hold.clone();
+    let http_client =
+        aws_smithy_runtime_api::client::http::http_client_fn(move |settings, components| {
+            SharedHttpConnector::new(HoldingConnector {
+                inner: inner.http_connector(settings, components),
+                hold: hold.clone(),
+            })
+        });
+    let client =
+        aws_sdk_s3::Client::from_conf(s3_config.to_builder().http_client(http_client).build());
+    Ok((lakekeeper_io::s3::S3Storage::new(client, None), config))
+}
+
 /// A streaming multipart write dropped before `close` leaves no pending upload.
 #[cfg(feature = "storage-s3")]
 #[test]
@@ -3137,37 +3581,138 @@ fn test_dropped_writer_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
     execute_in_common_runtime(async {
         let (storage, config) = create_s3_client_storage_in("LAKEKEEPER_TEST__S3_BUCKET").await?;
         let path = config.test_path("dropped.bin");
-        let (bucket, key) = path
-            .strip_prefix("s3://")
-            .and_then(|rest| rest.split_once('/'))
-            .expect("s3 path");
-        let pending = || async {
-            let uploads = storage
-                .client()
-                .list_multipart_uploads()
-                .bucket(bucket)
-                .prefix(key)
-                .send()
-                .await?;
-            anyhow::Ok(uploads.uploads().len())
-        };
-
         {
             let mut writer = storage.writer(&path).await?;
             // More than one request, so the writer has started a multipart upload.
             writer.write(generate_test_data(30)).await?;
-            assert_eq!(pending().await?, 1);
+            assert_eq!(pending_uploads(&storage, &path).await?, 1);
         }
+        assert_no_pending_upload(&storage, &path).await
+    })
+}
 
-        // The writer gives its abort 10 seconds.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while pending().await? != 0 {
-            assert!(
-                Instant::now() < deadline,
-                "multipart upload for {path} still pending 20s after the writer was dropped"
-            );
-            sleep(Duration::from_millis(50)).await;
+/// A streaming writer dropped while it starts its multipart upload leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_writer_dropped_while_starting_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-while-starting.bin");
+        hold.hold(S3Request::CreateMultipartUpload, HoldPoint::AfterResponse);
+        {
+            let mut writer = storage.writer(&path).await?;
+            // 25 MiB: the writer starts a multipart upload.
+            let data = generate_test_data(25);
+            tokio::select! {
+                result = writer.write(data) => panic!("the write ended: {result:?}"),
+                () = hold.reached() => {}
+            }
+            // The store has started the upload; the writer has not received its id.
+            assert_eq!(pending_uploads(&storage, &path).await?, 1);
         }
+        hold.release();
+        assert_no_pending_upload(&storage, &path).await
+    })
+}
+
+/// A streaming writer dropped while `close` uploads its last part leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_writer_dropped_while_closing_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-while-closing.bin");
+        {
+            let mut writer = storage.writer(&path).await?;
+            // 25 MiB: the writer uploads one part and buffers the rest for `close`.
+            writer.write(generate_test_data(25)).await?;
+            hold.hold(S3Request::UploadPart, HoldPoint::AfterResponse);
+            tokio::select! {
+                result = writer.close() => panic!("close ended: {result:?}"),
+                () = hold.reached() => {}
+            }
+        }
+        hold.release();
+        assert_no_pending_upload(&storage, &path).await
+    })
+}
+
+/// A streaming writer dropped while `close` completes its upload leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_writer_dropped_while_completing_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-while-completing.bin");
+        {
+            let mut writer = storage.writer(&path).await?;
+            // 32 MiB: the writer uploads two parts and buffers nothing for `close`.
+            writer.write(generate_test_data(32)).await?;
+            hold.hold(S3Request::CompleteMultipartUpload, HoldPoint::BeforeSending);
+            tokio::select! {
+                result = writer.close() => panic!("close ended: {result:?}"),
+                () = hold.reached() => {}
+            }
+        }
+        hold.release();
+        assert_no_pending_upload(&storage, &path).await
+    })
+}
+
+/// A streaming writer whose `write` was dropped while a part uploads refuses to close, and
+/// dropping it leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_writer_after_a_dropped_write_refuses_to_close_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-while-uploading-a-part.bin");
+        hold.hold(S3Request::UploadPart, HoldPoint::AfterResponse);
+        {
+            let mut writer = storage.writer(&path).await?;
+            // 25 MiB: the writer starts a multipart upload and uploads one part.
+            let data = generate_test_data(25);
+            tokio::select! {
+                result = writer.write(data) => panic!("the write ended: {result:?}"),
+                () = hold.reached() => {}
+            }
+            hold.release();
+            // The part has left the writer's buffer: completing would leave it out.
+            let Err(lakekeeper_io::WriteError::IOError(error)) = writer.close().await else {
+                panic!("the writer closed after a dropped write");
+            };
+            assert_eq!(error.kind(), ErrorKind::ConditionNotMatch);
+            assert_eq!(
+                error.reason(),
+                "Cannot use a writer whose earlier write or close was cancelled"
+            );
+        }
+        assert_no_pending_upload(&storage, &path).await?;
+        assert!(!storage.exists(&path).await?);
         Ok(())
+    })
+}
+
+/// A write in one call dropped while it uploads its parts leaves no pending upload.
+#[cfg(feature = "storage-s3")]
+#[test]
+fn test_write_dropped_while_uploading_leaves_no_multipart_upload_s3() -> anyhow::Result<()> {
+    execute_in_common_runtime(async {
+        let hold = RequestHold::new();
+        let (storage, config) = create_s3_storage_holding(&hold).await?;
+        let path = config.test_path("dropped-write.bin");
+        hold.hold(S3Request::UploadPart, HoldPoint::AfterResponse);
+        // 25 MiB: the write is a multipart upload.
+        let data = generate_test_data(25);
+        tokio::select! {
+            result = storage.write(&path, data) => panic!("the write ended: {result:?}"),
+            () = hold.reached() => {}
+        }
+        hold.release();
+        assert_no_pending_upload(&storage, &path).await
     })
 }

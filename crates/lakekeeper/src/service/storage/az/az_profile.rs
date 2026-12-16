@@ -184,11 +184,18 @@ impl GenericAdlsProfile {
         self.host.as_deref().unwrap_or(DEFAULT_GENERIC_ADLS_HOST)
     }
 
+    /// The storage account's host if the profile sets a custom `host`.
+    pub(crate) fn custom_account_host(&self) -> Option<String> {
+        self.host
+            .as_ref()
+            .map(|host| format!("{}.{host}", self.account_name))
+    }
+
     fn cloud_location(&self) -> CloudLocation {
-        if let Some(host) = &self.host {
+        if let Some(account_host) = self.custom_account_host() {
             CloudLocation::Custom {
                 account: self.account_name.clone(),
-                uri: format!("https://{}.{}", self.account_name, host),
+                uri: format!("https://{account_host}"),
             }
         } else {
             CloudLocation::Public {

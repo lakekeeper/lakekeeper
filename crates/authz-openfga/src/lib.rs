@@ -44,6 +44,7 @@ mod migration;
 mod models;
 mod reconcile;
 mod relations;
+mod token_file;
 mod tuples;
 
 pub use config::CONFIG;

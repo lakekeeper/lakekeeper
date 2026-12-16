@@ -37,6 +37,7 @@ jobs:
       - msrv-check
       - unused-deps
       - check-audit-format
+      - release-check
     steps:
       - name: Check results
         env:
@@ -83,6 +84,25 @@ jobs:
         run: cargo check --workspace
         env:
           SQLX_OFFLINE: "true"
+
+  # The Release workflow builds with `--release` and denies warnings, and it runs after the
+  # merge. Code under `cfg(debug_assertions)` is missing from that build, so an import that
+  # only such code uses fails there and nowhere else.
+  release-check:
+    name: Release build check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          # The release profile shares no build output with the other jobs, and their caches
+          # use up the repository's cache budget.
+          cache: false
+      - name: cargo check --release
+        run: cargo check --all-features --release --locked
 
   unused-deps:
     name: Unused dependencies
@@ -276,8 +296,10 @@ jobs:
           - 5432:5432
     env:
       RUSTFLAGS: --cfg tracing_unstable -D warnings -C debuginfo=0
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      GCS_CREDENTIAL: ${{ secrets.GCS_CREDENTIAL }}
+      # Step conditions cannot read secrets, and a secret in `env` would reach every step.
+      # These flags tell the conditions whether a secret is set.
+      HAS_AZURE_LOGIN: ${{ secrets.AZURE_CLIENT_ID != '' }}
+      HAS_GCS_CREDENTIAL: ${{ secrets.GCS_CREDENTIAL != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -325,13 +347,13 @@ jobs:
           docker exec minio /usr/bin/mc version enable local/tests-versioned
 
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        if: ${{ env.AZURE_CLIENT_ID != '' }}
+        if: ${{ env.HAS_AZURE_LOGIN == 'true' }}
         with:
           creds: '{"clientId":"${{ secrets.AZURE_CLIENT_ID }}","clientSecret":"${{ secrets.AZURE_CLIENT_SECRET }}","tenantId":"${{ secrets.AZURE_TENANT_ID }}"}'
           allow-no-subscriptions: true
 
       - name: Write gcp credential to file
-        if: ${{ env.GCS_CREDENTIAL != '' }}
+        if: ${{ env.HAS_GCS_CREDENTIAL == 'true' }}
         run: echo '${{ secrets.GCS_CREDENTIAL }}' > /tmp/gcs.json
         shell: bash
 

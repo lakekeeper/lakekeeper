@@ -19,9 +19,9 @@ pub(super) const PREFIX_QUERY_PARAM: &str = "prefix";
 /// Identifies a `DeleteObjects` request.
 pub(super) const DELETE_QUERY_PARAM: &str = "delete";
 /// Selects one version of an object.
-pub(super) const VERSION_ID_QUERY_PARAM: &str = "versionId";
+const VERSION_ID_QUERY_PARAM: &str = "versionId";
 /// Sub-resource holding the tags of an object.
-const TAGGING_QUERY_PARAM: &str = "tagging";
+pub(super) const TAGGING_QUERY_PARAM: &str = "tagging";
 /// Telemetry parameter some clients append to name the operation. S3 ignores it.
 const X_ID_QUERY_PARAM: &str = "x-id";
 
@@ -176,14 +176,14 @@ pub(super) fn version_change_error() -> ErrorModel {
 
 // ----- Headers -----
 
-/// Header naming the object a copy reads. Its location is checked like the destination's.
-pub(super) const COPY_SOURCE_HEADER: &str = "x-amz-copy-source";
 const ACL_HEADER: &str = "x-amz-acl";
 const STORAGE_CLASS_HEADER: &str = "x-amz-storage-class";
 const SSE_HEADER: &str = "x-amz-server-side-encryption";
 const SSE_KMS_KEY_ID_HEADER: &str = "x-amz-server-side-encryption-aws-kms-key-id";
 const SSE_KMS_CONTEXT_HEADER: &str = "x-amz-server-side-encryption-context";
 const SSE_KMS_BUCKET_KEY_HEADER: &str = "x-amz-server-side-encryption-bucket-key-enabled";
+/// Header that sets the tags of the object a request writes.
+const TAGGING_HEADER: &str = "x-amz-tagging";
 const SSE_CUSTOMER_HEADERS: &[&str] = &[
     "x-amz-server-side-encryption-customer-algorithm",
     "x-amz-server-side-encryption-customer-key",
@@ -206,31 +206,20 @@ const X_HEADERS: &[&str] = &[
     "x-amz-te",
     "x-amz-trailer",
     // Conditions, which only narrow the request.
-    "x-amz-copy-source-if-match",
-    "x-amz-copy-source-if-modified-since",
-    "x-amz-copy-source-if-none-match",
-    "x-amz-copy-source-if-unmodified-since",
     "x-amz-expected-bucket-owner",
     "x-amz-if-match-initiated-time",
     "x-amz-if-match-last-modified-time",
     "x-amz-if-match-size",
-    "x-amz-source-expected-bucket-owner",
     // Properties of the signed object and how it is read or written.
-    "x-amz-copy-source-range",
-    "x-amz-copy-source-server-side-encryption-customer-algorithm",
-    "x-amz-copy-source-server-side-encryption-customer-key",
-    "x-amz-copy-source-server-side-encryption-customer-key-md5",
     "x-amz-max-parts",
-    "x-amz-metadata-directive",
     "x-amz-object-attributes",
     "x-amz-part-number-marker",
     "x-amz-request-payer",
-    "x-amz-tagging",
-    "x-amz-tagging-directive",
     "x-amz-write-offset-bytes",
+    // Checked by `require_signable_tagging`.
+    TAGGING_HEADER,
     // Checked by value.
     ACL_HEADER,
-    COPY_SOURCE_HEADER,
     SSE_HEADER,
     SSE_KMS_BUCKET_KEY_HEADER,
     SSE_KMS_CONTEXT_HEADER,
@@ -268,9 +257,16 @@ const READABLE_STORAGE_CLASSES: &[&str] = &[
     "STANDARD_IA",
 ];
 
-/// Released error types for headers clients are likely to try. Whether a header is refused
-/// is decided by [`X_HEADERS`] alone.
+/// Released error types for refused headers that clients are likely to try, by name prefix.
+/// Whether a header is refused is decided by [`require_known_header`]; this table only names
+/// the error.
 const REFUSAL_TYPES: &[(&str, &str, &str)] = &[
+    // Copies are refused because no table operation copies an object.
+    (
+        "x-amz-copy-source",
+        "Requests that copy an object cannot be signed",
+        "CopyNotSignable",
+    ),
     (
         "x-amz-grant-",
         "Requests that change access control cannot be signed",
@@ -324,7 +320,7 @@ impl<'a> RequestHeaders<'a> {
 
     /// The value of a header that takes one, without the spaces and tabs HTTP strips.
     /// Refuses a second value, also one joined with `,`, as stores differ on which they use.
-    pub(super) fn single(&self, name: &str) -> Result<Option<&'a str>> {
+    fn single(&self, name: &str) -> Result<Option<&'a str>> {
         let Some(values) = self.0.get(name) else {
             return Ok(None);
         };
@@ -340,9 +336,9 @@ impl<'a> RequestHeaders<'a> {
     }
 }
 
-/// Rejects requests with a header that is not listed, or whose value would reach beyond the
-/// keys the request is authorized for or leave objects the warehouse cannot read.
-/// `kms_key` is the key the warehouse encrypts with, if any.
+/// Rejects requests with a header that is not listed, or whose value would grant others access
+/// or leave objects the warehouse cannot read. `kms_key` is the key the warehouse encrypts
+/// with, if any.
 pub(super) fn require_signable_headers(
     headers: &RequestHeaders<'_>,
     method: &http::Method,
@@ -354,18 +350,44 @@ pub(super) fn require_signable_headers(
     require_signable_acl(headers)?;
     require_signable_storage_class(headers)?;
     require_signable_encryption(headers, method, kms_key)?;
+    Ok(())
+}
 
-    // A copy reads its source, which is checked against the table location with the
-    // destination. Only an object write copies.
-    if headers.contains(COPY_SOURCE_HEADER) && *method != http::Method::PUT {
-        return Err(ErrorModel::forbidden(
-            "Only requests that write an object may copy",
-            "CopyNotSignable",
-            None,
-        )
-        .into());
+/// Rejects requests that read or set the tags of an object unless the storage profile allows
+/// object tagging. `DeleteObjectTagging` and requests for the tags of a version are always
+/// rejected, as vended credentials lack these actions too.
+pub(super) fn require_signable_tagging(
+    uri: &url::Url,
+    method: &http::Method,
+    headers: &RequestHeaders<'_>,
+    allow_object_tagging: bool,
+) -> Result<()> {
+    let refuse =
+        |message: &str, r#type: &str| Err(ErrorModel::forbidden(message, r#type, None).into());
+    let has = |param: &str| uri.query_pairs().any(|(key, _)| key == param);
+
+    let addresses_tags = has(TAGGING_QUERY_PARAM);
+    if addresses_tags && *method == http::Method::DELETE {
+        return refuse(
+            "Requests that delete the tags of an object cannot be signed",
+            "TagDeletionNotSignable",
+        );
     }
-
+    if addresses_tags && has(VERSION_ID_QUERY_PARAM) {
+        return refuse(
+            "Requests for the tags of an object version cannot be signed",
+            "VersionTaggingNotSignable",
+        );
+    }
+    if !addresses_tags && !headers.contains(TAGGING_HEADER) {
+        return Ok(());
+    }
+    if !allow_object_tagging {
+        return refuse(
+            "Requests that read or set the tags of an object can only be signed if the storage profile sets `allow-object-tagging`",
+            "ObjectTaggingNotSignable",
+        );
+    }
     Ok(())
 }
 
@@ -747,6 +769,78 @@ mod test {
         }
     }
 
+    fn check_tagging(
+        method: &http::Method,
+        query: &str,
+        headers: &[(&str, &str)],
+        allow_object_tagging: bool,
+    ) -> std::result::Result<(), (u16, String)> {
+        let uri = url::Url::parse(&format!("{OBJECT_URI}{query}")).unwrap();
+        let headers = owned(headers);
+        RequestHeaders::new(&headers)
+            .and_then(|headers| {
+                require_signable_tagging(&uri, method, &headers, allow_object_tagging)
+            })
+            .map_err(|e| (e.error.code, e.error.r#type))
+    }
+
+    #[test]
+    fn test_object_tagging_needs_the_profile_option() {
+        for (method, query, headers) in [
+            (http::Method::GET, "?tagging", vec![]),
+            (http::Method::PUT, "?tagging", vec![]),
+            (http::Method::PUT, "", vec![("x-amz-tagging", "a=b")]),
+            (
+                http::Method::POST,
+                "?uploads",
+                vec![("X-Amz-Tagging", "a=b")],
+            ),
+        ] {
+            assert_eq!(
+                check_tagging(&method, query, &headers, false),
+                Err((403, "ObjectTaggingNotSignable".to_string())),
+                "Test case: {method} {query} {headers:?}"
+            );
+            check_tagging(&method, query, &headers, true).unwrap_or_else(|e| {
+                panic!("{method} {query} with {headers:?} must be signable: {e:?}")
+            });
+        }
+    }
+
+    /// Vended credentials cannot delete tags or read the tags of a version either.
+    #[test]
+    fn test_tag_deletion_and_version_tags_are_refused() {
+        for allow_object_tagging in [false, true] {
+            for (method, query, expected) in [
+                (http::Method::DELETE, "?tagging", "TagDeletionNotSignable"),
+                (
+                    http::Method::GET,
+                    "?tagging&versionId=v1",
+                    "VersionTaggingNotSignable",
+                ),
+            ] {
+                assert_eq!(
+                    check_tagging(&method, query, &[], allow_object_tagging),
+                    Err((403, expected.to_string())),
+                    "Test case: {method} {query} allow_object_tagging={allow_object_tagging}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_requests_without_tags_need_no_profile_option() {
+        for (method, query) in [
+            (http::Method::GET, ""),
+            (http::Method::PUT, ""),
+            (http::Method::POST, "?uploads"),
+            (http::Method::DELETE, ""),
+        ] {
+            check_tagging(&method, query, &[], false)
+                .unwrap_or_else(|e| panic!("{method} {query} must be signable: {e:?}"));
+        }
+    }
+
     #[test]
     fn test_unlisted_headers_are_refused() {
         for (header, expected) in [
@@ -978,24 +1072,20 @@ mod test {
     }
 
     #[test]
-    fn test_only_object_writes_copy() {
-        let headers = owned(&[
-            ("X-Amz-Copy-Source", "bucket/wh/tbl/data/a.parquet"),
-            ("x-amz-copy-source-range", "bytes=0-9"),
-            ("x-amz-copy-source-if-match", "etag"),
-            ("x-amz-metadata-directive", "COPY"),
-        ]);
-        check(&headers, &http::Method::PUT, None).unwrap();
-        for method in [
-            http::Method::GET,
-            http::Method::HEAD,
-            http::Method::POST,
-            http::Method::DELETE,
+    fn test_copies_are_refused() {
+        for name in [
+            "X-Amz-Copy-Source",
+            "x-amz-copy-source-range",
+            "x-amz-copy-source-if-match",
         ] {
             assert_eq!(
-                check(&headers, &method, None),
+                check(
+                    &owned(&[(name, "bucket/wh/tbl/data/a.parquet")]),
+                    &http::Method::PUT,
+                    None
+                ),
                 Err((403, "CopyNotSignable".to_string())),
-                "Test case: {method}"
+                "Test case: {name}"
             );
         }
     }

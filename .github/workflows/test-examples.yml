@@ -6,6 +6,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Step conditions cannot read secrets, and a secret in `env` would reach every step.
+  # This flag tells the conditions whether the secret is set.
+  HAS_DOCKERHUB_LOGIN: ${{ secrets.DOCKERHUB_USERNAME != '' }}
 
 permissions:
   contents: read # Needed to checkout code
@@ -13,8 +16,6 @@ permissions:
 jobs:
   test-example-minimal:
     runs-on: ubuntu-24.04
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -25,7 +26,7 @@ jobs:
       # timeouts (registry-1.docker.io). Skipped when the secret is absent
       # (e.g. fork PRs) so those still run with anonymous pulls.
       - name: Login to Docker Hub
-        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.HAS_DOCKERHUB_LOGIN == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -65,8 +66,6 @@ jobs:
 
   test-example-access-control-simple:
     runs-on: ubuntu-24.04
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -77,7 +76,7 @@ jobs:
       # timeouts (registry-1.docker.io). Skipped when the secret is absent
       # (e.g. fork PRs) so those still run with anonymous pulls.
       - name: Login to Docker Hub
-        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.HAS_DOCKERHUB_LOGIN == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -117,8 +116,6 @@ jobs:
 
   test-example-access-control-advanced:
     runs-on: ubuntu-24.04
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -129,7 +126,7 @@ jobs:
       # timeouts (registry-1.docker.io). Skipped when the secret is absent
       # (e.g. fork PRs) so those still run with anonymous pulls.
       - name: Login to Docker Hub
-        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.HAS_DOCKERHUB_LOGIN == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -154,8 +151,6 @@ jobs:
 
   test-example-kafka-connect-iceberg-sink:
     runs-on: ubuntu-24.04
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -166,7 +161,7 @@ jobs:
       # timeouts (registry-1.docker.io). Skipped when the secret is absent
       # (e.g. fork PRs) so those still run with anonymous pulls.
       - name: Login to Docker Hub
-        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.HAS_DOCKERHUB_LOGIN == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -206,8 +201,6 @@ jobs:
 
   test-docker-compose-with-keycloak:
     runs-on: ubuntu-24.04
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -218,7 +211,7 @@ jobs:
       # timeouts (registry-1.docker.io). Skipped when the secret is absent
       # (e.g. fork PRs) so those still run with anonymous pulls.
       - name: Login to Docker Hub
-        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        if: ${{ env.HAS_DOCKERHUB_LOGIN == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}

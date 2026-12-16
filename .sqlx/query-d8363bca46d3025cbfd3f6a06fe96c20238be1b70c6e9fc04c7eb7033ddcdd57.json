@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO partition_statistics(table_id, warehouse_id, snapshot_id, statistics_path, file_size_in_bytes)\n           SELECT $2, $3, u.* FROM UNNEST($1::BIGINT[], $4::TEXT[], $5::BIGINT[]) u\n           ON CONFLICT (warehouse_id, table_id, snapshot_id) DO UPDATE SET\n               statistics_path = EXCLUDED.statistics_path,\n               file_size_in_bytes = EXCLUDED.file_size_in_bytes",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d8363bca46d3025cbfd3f6a06fe96c20238be1b70c6e9fc04c7eb7033ddcdd57"
+}

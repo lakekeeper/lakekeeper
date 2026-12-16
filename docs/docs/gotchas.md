@@ -51,3 +51,11 @@ Caused by:
 ```
 
 Lakekeeper is currently compatible with Postgres >= 15 since we rely on `NULLS not distinct` which was added with PG 15.
+
+## Lakekeeper does not start because the OpenFGA token endpoint uses http
+
+If Lakekeeper authenticates to OpenFGA with client credentials, it sends the client secret to `LAKEKEEPER__OPENFGA__TOKEN_ENDPOINT` and receives an access token from it. By default, Lakekeeper sends these only over `https`. If the token endpoint uses `http` and its host is not `localhost` or a loopback address (`127.0.0.0/8`, `::1`), Lakekeeper and `lakekeeper migrate` stop at startup with an error about the `http` token URL.
+
+To fix it, serve the token endpoint of your identity provider over `https` and set `LAKEKEEPER__OPENFGA__TOKEN_ENDPOINT` to the `https` URL. If the certificate of the identity provider comes from your own certificate authority, add that certificate authority to the trusted certificates of the Lakekeeper container, or point `SSL_CERT_FILE` or `SSL_CERT_DIR` to it.
+
+If the network already encrypts and authenticates the connection to the identity provider, for example a service mesh that enforces mutual TLS between Lakekeeper and the identity provider, set `LAKEKEEPER__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT=true`. Lakekeeper then sends the client secret over `http`, without TLS. Our [examples](https://github.com/lakekeeper/lakekeeper/tree/main/examples) also set it, because they run on one machine and their identity provider serves only `http`.

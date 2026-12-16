@@ -6,9 +6,6 @@ description: "Grant, list and revoke a single privilege for one principal on one
 
 A grant gives one **principal** (a user or a role) one named **privilege** on one **resource**: *Alice may `select` on this warehouse*. You hand them out, list them, and take them back, one at a time. See [Authorization](./authorization.md#grants-privileges-and-roles) for how grants relate to your authorizer's model.
 
-!!! warning "Preview"
-    This API is in preview and may change in a backward-incompatible way in a future release.
-
 ## One API, every authorizer
 
 This is the authorizer-independent way to manage permissions: the same endpoints and the same request shape whichever [authorizer](./authorization.md#choose-an-authorizer) you run. What differs is what your authorizer does with them — and not every part of the API is supported everywhere.

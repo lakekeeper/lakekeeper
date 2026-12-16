@@ -1,12 +1,16 @@
 //! Get `OpenFGA` clients
 
 use lakekeeper::{api::management::v1::grant::MAX_GRANTS_PER_REQUEST, service::ServerId};
-use openfga_client::client::{
-    BasicOpenFgaClient, BasicOpenFgaServiceClient, ConsistencyPreference,
+use openfga_client::{
+    client::{BasicOpenFgaClient, BasicOpenFgaServiceClient, ConsistencyPreference},
+    error::Error as OpenFGAClientError,
+    middle,
 };
 
 use super::{AUTH_CONFIG, OpenFGAAuthorizer, OpenFGAError, OpenFGAResult};
-use crate::{config::OpenFGAAuth, migration::get_active_auth_model};
+use crate::{
+    config::OpenFGAAuth, migration::get_active_auth_model, token_file::token_file_authorizer,
+};
 
 pub type UnauthenticatedOpenFGAAuthorizer = OpenFGAAuthorizer;
 pub type BearerOpenFGAAuthorizer = OpenFGAAuthorizer;
@@ -25,6 +29,7 @@ pub async fn new_client_from_default_config() -> OpenFGAResult<BasicOpenFgaServi
             client_secret,
             token_endpoint,
             scope,
+            allow_http_token_endpoint,
         } => {
             let scopes = if let Some(scope) = scope {
                 scope.split(' ').collect::<Vec<_>>()
@@ -34,22 +39,81 @@ pub async fn new_client_from_default_config() -> OpenFGAResult<BasicOpenFgaServi
             tracing::info!(
                 "Building OpenFGA Client with Client Credential Authorization. Token Endpoint: {token_endpoint}, Client ID: {client_id}, Scopes: {scopes:?}"
             );
-            BasicOpenFgaServiceClient::new_with_client_credentials(
-                endpoint,
+            let authorizer = client_credentials_authorizer(
+                token_endpoint,
                 client_id,
                 client_secret,
-                token_endpoint.clone(),
                 &scopes,
+                *allow_http_token_endpoint,
             )
-            .await
+            .await?;
+            BasicOpenFgaServiceClient::new_with_authorizer(endpoint, &authorizer)
         }
         OpenFGAAuth::ApiKey(k) => {
             tracing::info!("Building OpenFGA Client with API Key Authorization.");
             BasicOpenFgaServiceClient::new_with_basic_auth(endpoint, k.as_str())
         }
+        OpenFGAAuth::TokenFile {
+            path,
+            refresh_interval,
+        } => {
+            tracing::info!(
+                "Building OpenFGA Client with a token from a file. Token File: {}, read again at the latest after {refresh_interval:?}",
+                path.display()
+            );
+            let authorizer = token_file_authorizer(path, *refresh_interval).await?;
+            BasicOpenFgaServiceClient::new_with_authorizer(endpoint, &authorizer)
+        }
     };
 
     Ok(client?)
+}
+
+/// Build the authorizer that fetches `OpenFGA` access tokens with client credentials.
+///
+/// # Errors
+/// - The token endpoint or a scope is not valid
+/// - The first token could not be fetched
+async fn client_credentials_authorizer(
+    token_endpoint: &url::Url,
+    client_id: &str,
+    client_secret: &str,
+    scopes: &[&str],
+    allow_http_token_endpoint: bool,
+) -> Result<middle::Authorizer, OpenFGAClientError> {
+    warn_if_allow_http_token_endpoint_is_unused(token_endpoint, allow_http_token_endpoint);
+    middle::Authorizer::client_credentials(
+        token_endpoint.clone(),
+        middle::ClientAuthentication::client_secret_basic(client_id, client_secret),
+    )
+    .add_scopes(scopes)
+    .danger_allow_http(allow_http_token_endpoint)
+    .build()
+    .await
+    .map_err(|e| {
+        // middle's message names its own builder option; tell the operator which setting to change.
+        if matches!(
+            e,
+            middle::Error::Config(middle::ConfigError::HttpTokenUrl(_))
+        ) {
+            tracing::error!(
+                "LAKEKEEPER__OPENFGA__TOKEN_ENDPOINT `{token_endpoint}` uses http with a host other than localhost or a loopback address. Use https, or set LAKEKEEPER__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT=true if the network already encrypts and authenticates this connection."
+            );
+        }
+        OpenFGAClientError::CredentialRefreshError(e)
+    })
+}
+
+/// An `https` token endpoint does not need the setting, and with it an `http` URL set later starts without an error.
+fn warn_if_allow_http_token_endpoint_is_unused(
+    token_endpoint: &url::Url,
+    allow_http_token_endpoint: bool,
+) {
+    if allow_http_token_endpoint && token_endpoint.scheme() == "https" {
+        tracing::warn!(
+            "LAKEKEEPER__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT is set, but LAKEKEEPER__OPENFGA__TOKEN_ENDPOINT `{token_endpoint}` uses https. Remove the setting, so that an http token endpoint is refused."
+        );
+    }
 }
 
 /// Create a new `OpenFGA` authorizer from the configuration.
@@ -137,4 +201,92 @@ pub(crate) async fn new_authorizer(
     }
 
     Ok(OpenFGAAuthorizer::new(client, server_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use lakekeeper::tokio;
+
+    use super::*;
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_http_token_endpoint_on_another_host_needs_allow_http_token_endpoint() {
+        let token_endpoint = "http://keycloak:8080/token".parse().unwrap();
+        let error = client_credentials_authorizer(
+            &token_endpoint,
+            "client_id",
+            "client_secret",
+            &[],
+            false,
+        )
+        .await
+        .expect_err("an http token endpoint on another host is refused");
+
+        assert!(matches!(
+            error,
+            OpenFGAClientError::CredentialRefreshError(middle::Error::Config(
+                middle::ConfigError::HttpTokenUrl(ref host)
+            )) if host == "keycloak"
+        ));
+        assert!(logs_contain(
+            "set LAKEKEEPER__OPENFGA__ALLOW_HTTP_TOKEN_ENDPOINT=true"
+        ));
+    }
+
+    /// Serves a token endpoint at `/token` on all addresses of this machine and returns its port.
+    /// It answers with a token only if the client authenticates with `client_id:client_secret` in a Basic header.
+    async fn serve_token_endpoint() -> u16 {
+        use lakekeeper::axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+            routing::post,
+        };
+
+        let app = Router::new().route(
+            "/token",
+            post(|headers: HeaderMap| async move {
+                // base64 of `client_id:client_secret`
+                if headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+                    != Some("Basic Y2xpZW50X2lkOmNsaWVudF9zZWNyZXQ=")
+                {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                Ok(Json(serde_json::json!({
+                    "access_token": "test-token",
+                    "token_type": "Bearer",
+                    "expires_in": 300
+                })))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { lakekeeper::axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    #[tokio::test]
+    async fn test_http_token_endpoint_on_another_host_works_with_allow_http_token_endpoint() {
+        let port = serve_token_endpoint().await;
+        // `0.0.0.0` reaches this machine, but middle does not count it as a loopback address.
+        let token_endpoint = format!("http://0.0.0.0:{port}/token").parse().unwrap();
+
+        client_credentials_authorizer(&token_endpoint, "client_id", "client_secret", &[], true)
+            .await
+            .expect("the token is fetched over http");
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_allow_http_token_endpoint_with_an_https_token_endpoint_warns() {
+        let tls_token_endpoint = "https://keycloak:8443/token".parse().unwrap();
+        let plain_token_endpoint = "http://keycloak:8080/token".parse().unwrap();
+
+        warn_if_allow_http_token_endpoint_is_unused(&tls_token_endpoint, false);
+        warn_if_allow_http_token_endpoint_is_unused(&plain_token_endpoint, true);
+        assert!(!logs_contain("Remove the setting"));
+
+        warn_if_allow_http_token_endpoint_is_unused(&tls_token_endpoint, true);
+        assert!(logs_contain("Remove the setting"));
+    }
 }

@@ -10,6 +10,7 @@ use crate::{
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogRoleAction,
             IsAllowedActionError, MustUse, UserOrRole,
+            access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
             AuthorizationFailureReason, AuthorizationFailureSource,
@@ -197,68 +198,50 @@ pub trait AuthZRoleOps: Authorizer {
         role: &Role,
         action: impl Into<Self::RoleAction> + Send + Clone + Sync,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
-        let [decision] = self
-            .are_allowed_role_actions_arr(metadata, for_user, &[(role, action)])
+        let decisions = self
+            .are_allowed_role_actions_vec(metadata, for_user, &[(role, action)])
             .await?
-            .into_inner();
+            .into_allowed();
+        let [decision] = decisions[..] else {
+            unreachable!("a batch of one action has one decision");
+        };
         Ok(decision.into())
     }
 
     async fn are_allowed_role_actions_vec<A: Into<Self::RoleAction> + Send + Clone + Sync>(
         &self,
         metadata: &RequestMetadata,
-        mut for_user: Option<&UserOrRole>,
+        for_user: Option<&UserOrRole>,
         roles_with_actions: &[(&Role, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
-        if metadata.actor().to_user_or_role().as_ref() == for_user {
-            for_user = None;
-        }
-        if metadata.bypasses_control_plane_authz(for_user) {
-            Ok(vec![
-                AuthorizationDecision::allow();
-                roles_with_actions.len()
-            ])
-        } else {
-            let converted = roles_with_actions
-                .iter()
-                .map(|(id, action)| (*id, action.clone().into()))
-                .collect::<Vec<_>>();
-            let decisions = self
-                .are_allowed_role_actions_impl(metadata, for_user, &converted)
-                .await?;
-
-            if decisions.len() != roles_with_actions.len() {
-                return Err(AuthorizationCountMismatch::new(
-                    roles_with_actions.len(),
-                    decisions.len(),
-                    "role",
+        let actions: Vec<((&Role, Self::RoleAction), _)> = roles_with_actions
+            .iter()
+            .map(|(role, action)| {
+                (
+                    (*role, action.clone().into()),
+                    AccessCheckFacts::CONTROL_PLANE,
                 )
-                .into());
-            }
-
-            Ok(decisions)
-        }
+            })
+            .collect();
+        are_allowed_actions(
+            metadata,
+            None,
+            ActingPrincipal::for_user(for_user),
+            "role",
+            actions,
+            |undecided, principal| {
+                Box::pin(async move {
+                    self.are_allowed_role_actions_impl(
+                        metadata,
+                        principal.user.as_ref(),
+                        &undecided,
+                    )
+                    .await
+                })
+            },
+        )
+        .await
         .map(MustUse::from)
-    }
-
-    async fn are_allowed_role_actions_arr<
-        const N: usize,
-        A: Into<Self::RoleAction> + Send + Clone + Sync,
-    >(
-        &self,
-        metadata: &RequestMetadata,
-        for_user: Option<&UserOrRole>,
-        roles_with_actions: &[(&Role, A); N],
-    ) -> Result<MustUse<[bool; N]>, IsAllowedActionError> {
-        let result = self
-            .are_allowed_role_actions_vec(metadata, for_user, roles_with_actions)
-            .await?
-            .into_allowed();
-        let n_returned = result.len();
-        let arr: [bool; N] = result
-            .try_into()
-            .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "role"))?;
-        Ok(MustUse::from(arr))
     }
 
     async fn require_role_action(

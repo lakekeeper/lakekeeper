@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT task_id FROM task\n        WHERE warehouse_id = $1 AND entity_id = ANY($2)\n            AND entity_type IN ('table', 'view', 'generic-table')\n            AND queue_name IN ('soft_deletion', 'tabular_expiration')\n        ORDER BY task_id\n        FOR UPDATE\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "task",
+            "name": "task_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b9a568beaa056af1ec4e2515bf9fe97c0677cc0875121621cfeb9b69c45a5606"
+}

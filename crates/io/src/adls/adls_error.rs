@@ -5,12 +5,17 @@ use crate::{ErrorKind, IOError};
 pub(crate) fn parse_error(err: azure_core::Error, location: &str) -> IOError {
     let err = Box::new(err);
     let Some(http_err) = err.as_http_error() else {
+        // A request error of the HTTP client means ADLS did not answer. An error while reading
+        // the body of an answer is not one.
+        let no_response = *err.kind() == azure_core::error::ErrorKind::Io
+            && client_error(&err).is_some_and(reqwest::Error::is_request);
         return IOError::new(
             transport_error_kind(&err),
             format!("ADLS request failed: {err}"),
             location.to_string(),
         )
-        .set_source(err);
+        .set_source(err)
+        .set_no_response(no_response);
     };
 
     let http_status = u16::from(http_err.status());
@@ -51,23 +56,27 @@ fn error_code_kind(code: Option<&str>) -> Option<ErrorKind> {
 }
 
 /// Kind of an error without an HTTP response. An I/O error of the HTTP client is a timeout or a
-/// failed connection; every other error is unexpected.
+/// broken connection; every other error is unexpected.
 fn transport_error_kind(err: &azure_core::Error) -> ErrorKind {
     if *err.kind() != azure_core::error::ErrorKind::Io {
         return ErrorKind::Unexpected;
     }
+    match client_error(err) {
+        Some(error) if error.is_timeout() => ErrorKind::RequestTimeout,
+        _ => ErrorKind::ServiceUnavailable,
+    }
+}
+
+/// The error of the HTTP client in the source chain of `err`.
+fn client_error(err: &azure_core::Error) -> Option<&reqwest::Error> {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(error) = source {
         if let Some(error) = error.downcast_ref::<reqwest::Error>() {
-            return if error.is_timeout() {
-                ErrorKind::RequestTimeout
-            } else {
-                ErrorKind::ServiceUnavailable
-            };
+            return Some(error);
         }
         source = error.source();
     }
-    ErrorKind::ServiceUnavailable
+    None
 }
 
 #[cfg(test)]
@@ -104,6 +113,7 @@ mod tests {
             );
             assert_eq!(error.kind(), ErrorKind::PermissionDenied);
             assert_eq!(error.http_status(), Some(u16::from(status)));
+            assert!(!error.no_response());
         }
     }
 
@@ -169,10 +179,9 @@ mod tests {
             .unwrap();
         let error = client.get(url).send().await.unwrap_err();
         assert!(error.is_timeout());
-        assert_eq!(
-            parse_error(transport_error(error), "location").kind(),
-            ErrorKind::RequestTimeout
-        );
+        let error = parse_error(transport_error(error), "location");
+        assert_eq!(error.kind(), ErrorKind::RequestTimeout);
+        assert!(error.no_response());
     }
 
     #[tokio::test]
@@ -182,9 +191,35 @@ mod tests {
         drop(listener);
         let error = reqwest::get(url).await.unwrap_err();
         assert!(error.is_connect());
-        assert_eq!(
-            parse_error(transport_error(error), "location").kind(),
-            ErrorKind::ServiceUnavailable
+        let error = parse_error(transport_error(error), "location");
+        assert_eq!(error.kind(), ErrorKind::ServiceUnavailable);
+        assert!(error.no_response());
+    }
+
+    #[tokio::test]
+    async fn broken_bodies_are_answers() {
+        // The server answers, then closes the connection in the middle of the body.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc")
+                .unwrap();
+        });
+        let response = reqwest::get(url).await.unwrap();
+        let error = response.bytes().await.unwrap_err();
+        // As the SDK's reqwest transport wraps errors of the response body.
+        let error = azure_core::Error::full(
+            azure_core::error::ErrorKind::Io,
+            error,
+            "error converting `reqwest` request into a byte stream",
         );
+        let error = parse_error(error, "location");
+        assert_eq!(error.kind(), ErrorKind::ServiceUnavailable);
+        assert!(!error.no_response());
     }
 }

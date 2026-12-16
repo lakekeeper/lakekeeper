@@ -7,9 +7,11 @@ docker image for the server to be specified via env-vars.
 
 Run the following commands from the crate's root folder.
 `run.sh` is a host-side wrapper: it automatically selects the correct Spark
-Docker image based on the Iceberg version suffix (Spark 4 for ≥ 1.10, Spark 3
-otherwise) and adds any required docker-compose overlay files. No manual
-`LAKEKEEPER_TEST__SPARK_IMAGE` export is needed.
+Docker image based on the Iceberg version suffix (Spark 4.1 for ≥ 1.12, Spark 4
+for ≥ 1.10, Spark 3 otherwise) and adds any required docker-compose overlay files. No manual
+`LAKEKEEPER_TEST__SPARK_IMAGE` export is needed. The geometry and geography tests
+in `test_spark.py` run only on Iceberg ≥ 1.12, because Spark 4.1 is the first Spark
+with these types.
 
 ```sh
 docker build -t localhost/lakekeeper-local:latest -f docker/full-debug.Dockerfile .

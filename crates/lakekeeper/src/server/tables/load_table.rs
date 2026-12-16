@@ -1,11 +1,11 @@
 use std::{collections::HashMap, sync::Arc};
 
 use http::StatusCode;
-use iceberg_ext::catalog::rest::{ETag, Labels};
+use iceberg_ext::catalog::rest::{ETag, ErrorModel};
 use lakekeeper_io::Location;
 
 use crate::{
-    CONFIG, WarehouseId,
+    WarehouseId,
     api::iceberg::v1::{
         ApiContext, LoadTableResult, LoadTableResultOrNotModified, Result, TableIdent,
         TableParameters,
@@ -13,25 +13,24 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     server::{
-        labels::{load_labels, retain_schema_fields},
+        labels::{build_labels_from_tags, retain_schema_fields},
         maybe_get_secret, require_warehouse_id,
         tables::{
-            authorize_load_table,
             etag::{StorageAccess, TableETag, TableResponseShape},
-            load_response_config, parse_location, validate_referenced_by,
-            validate_table_or_view_ident,
+            load_response_config, parse_location, validate_table_or_view_ident,
         },
     },
     service::{
         ArcResolvedWarehouse, AuthZTableInfo as _, BasicTabularInfo, CachePolicy, CatalogStore,
         CatalogTableOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
-        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularId, TabularListFlags,
-        TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
-        authz::{Authorizer, AuthzWarehouseOps, CatalogTableAction},
+        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularId, TabularIdentBorrowed,
+        TabularListFlags, TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
+        authz::{AuthZTableOps as _, Authorizer, AuthzWarehouseOps, CatalogTableAction},
         events::{
             APIEventContext,
             context::{ResolvedTable, authz_to_error_no_audit},
         },
+        requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
         secrets::SecretStore,
         storage::{StoragePermissions, TableConfig, credential_revalidate_after_ms, now_epoch_ms},
     },
@@ -50,7 +49,7 @@ pub async fn load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
         state,
         request_metadata,
         TabularListFlags::active(),
-        TableLabels::Read,
+        TargetTags::Read,
     )
     .await
 }
@@ -78,7 +77,7 @@ pub(crate) async fn load_table_with_flags<
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
     list_flags: TabularListFlags,
-    table_labels: TableLabels,
+    target_tags: TargetTags,
 ) -> Result<LoadTableResultOrNotModified> {
     let LoadTableRequest {
         data_access,
@@ -99,37 +98,54 @@ pub(crate) async fn load_table_with_flags<
         }
         return Err(e);
     }
-    validate_referenced_by(
+    let chain = RequestedLoadChain::new(
+        &request_metadata,
+        warehouse_id,
+        TabularIdentBorrowed::Table(&table),
         referenced_by.as_deref(),
-        &table,
-        CONFIG.referenced_by.max_nesting_depth,
     )?;
 
     // ------------------- AUTHZ -------------------
-    let authorizer = state.v1_state.authz;
-    let catalog_state = state.v1_state.catalog;
-
     let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_table(
         Arc::clone(&request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         table.clone(),
         CatalogTableAction::GetMetadata,
     );
-
-    let (event_ctx, (warehouse, table_info, storage_permissions)) = event_ctx.emit_authz(
-        authorize_load_table::<C, A>(
-            &request_metadata,
-            table,
-            warehouse_id,
-            list_flags,
-            authorizer.clone(),
-            catalog_state.clone(),
-            referenced_by.as_deref(),
+    let authz_result = async {
+        let flags = list_flags;
+        let chain = resolve_load_chain(
+            &state.v1_state,
+            CachePolicy::Use,
+            &chain,
+            flags,
+            target_tags,
         )
-        .await,
-    )?;
+        .await?;
+        state
+            .v1_state
+            .authz
+            .require_table_load(&request_metadata, chain)
+            .await
+    }
+    .await;
+    let (event_ctx, (table_scope, storage_permissions)) =
+        event_ctx.record_authorization_result(authz_result)?;
+    // Read with the decision, so the 304 check below covers them: a tag change on the table, a
+    // column or an ancestor changes the body while the metadata stays.
+    let labels = match target_tags {
+        TargetTags::Read => {
+            let table_id = TabularId::Table(table_scope.tabular().table_id());
+            build_labels_from_tags(table_scope.tags(), table_scope.namespace(), table_id)
+                .map_err(ErrorModel::from)?
+        }
+        TargetTags::Skip => None,
+    };
+    let (warehouse, _, table_info) = table_scope.into_parts();
+    let authorizer = state.v1_state.authz;
+    let catalog_state = state.v1_state.catalog;
 
     let mut event_ctx = event_ctx.resolve(ResolvedTable {
         warehouse,
@@ -149,13 +165,6 @@ pub(crate) async fn load_table_with_flags<
             .warehouse
             .storage_profile
             .vends_expiring_credentials(data_access);
-    let labels = table_labels
-        .read::<C>(
-            warehouse_id,
-            event_ctx.resolved().table.table_id(),
-            catalog_state.clone(),
-        )
-        .await?;
     // The warehouse version is a parameter rather than read from `event_ctx`,
     // because the two call sites see different versions: the 304 check below
     // runs before the table is loaded, while the response tag must name the
@@ -271,37 +280,6 @@ pub(crate) async fn load_table_with_flags<
     Ok(LoadTableResultOrNotModified::LoadTableResult(
         load_table_result,
     ))
-}
-
-/// Whether a table load reads and returns the table's labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TableLabels {
-    /// Read and return them: `loadTable`.
-    Read,
-    /// Read none and return none: an idempotent replay of `createTable` or
-    /// `registerTable`, whose responses carry no labels. Its tag then matches the
-    /// one the original response carried.
-    Omit,
-}
-
-impl TableLabels {
-    /// Read before the 304 check, which has to cover the labels: a tag change on
-    /// the table, a column or an ancestor changes the body while the metadata
-    /// stays. Read before the metadata transaction opens, so no second connection
-    /// is held alongside it.
-    async fn read<C: CatalogStore>(
-        self,
-        warehouse_id: WarehouseId,
-        table_id: TableId,
-        catalog_state: C::State,
-    ) -> Result<Option<Labels>> {
-        match self {
-            Self::Read => {
-                load_labels::<C>(warehouse_id, TabularId::Table(table_id), catalog_state).await
-            }
-            Self::Omit => Ok(None),
-        }
-    }
 }
 
 /// The storage config of a load by a caller with storage access; `None` without.
@@ -509,6 +487,8 @@ fn match_not_modified(
 #[cfg(test)]
 mod etag_tests {
     use std::collections::BTreeMap;
+
+    use iceberg_ext::catalog::rest::Labels;
 
     use super::*;
     use crate::{

@@ -12,11 +12,10 @@ use crate::{
     WarehouseId,
     api::iceberg::v1::{PaginatedMapping, namespace::NamespaceDropFlags},
     service::{
-        BasicTabularInfo, CachePolicy, CatalogBackendError, CatalogStore, CommittedReads,
-        InternalParseLocationError, InvalidPaginationToken, ListNamespacesQuery, NamespaceId,
-        SerializationError, StateOrTransaction, StateOrTransactionEnum, TableIdent, TabularId,
-        Transaction, WarehouseIdNotFound, WriteTransaction,
-        authz::AuthZCannotSeeNamespace,
+        CachePolicy, CatalogBackendError, CatalogStore, CommittedReads, InternalParseLocationError,
+        InvalidPaginationToken, ListNamespacesQuery, NamespaceId, SerializationError,
+        StateOrTransaction, StateOrTransactionEnum, TableIdent, TabularId, Transaction,
+        WarehouseIdNotFound, WriteTransaction,
         cache_invalidation::{CacheDomain, CacheKey},
         define_transparent_error, define_version_newtype,
         events::impl_authorization_failure_source,
@@ -186,6 +185,13 @@ pub struct NamespaceHierarchy {
 }
 
 impl NamespaceHierarchy {
+    /// The ids of the namespace and of each of its parents up to the root, nearest first.
+    pub fn namespace_ids(&self) -> impl Iterator<Item = NamespaceId> + '_ {
+        std::iter::once(&self.namespace)
+            .chain(&self.parents)
+            .map(NamespaceWithParent::namespace_id)
+    }
+
     /// Get the immediate parent namespace, if any.
     /// Returns None if this is a root namespace (directly in the warehouse).
     #[must_use]
@@ -214,6 +220,16 @@ impl NamespaceHierarchy {
     #[must_use]
     pub fn depth(&self) -> usize {
         self.parents.len()
+    }
+
+    /// The parents of the namespace, keyed by id, as the authorizer's `*_impl` methods take
+    /// them.
+    #[must_use]
+    pub fn parents_by_id(&self) -> HashMap<NamespaceId, NamespaceWithParent> {
+        self.parents
+            .iter()
+            .map(|parent| (parent.namespace_id(), parent.clone()))
+            .collect()
     }
 
     #[must_use]
@@ -341,11 +357,32 @@ pub struct CatalogListNamespacesResponse {
 #[derive(Debug)]
 pub struct NamespaceDropInfo {
     pub child_namespaces: Vec<NamespaceId>,
-    // table-id, location, table-ident
-    pub child_tables: Vec<(TabularId, Location, TableIdent)>,
+    /// Tables, views and generic tables dropped with the namespace, soft-deleted ones included;
+    /// staged tables are dropped but not listed.
+    pub child_tables: Vec<DroppedTabular>,
     pub open_tasks: Vec<TaskId>,
     /// Locations of the dropped namespace and its dropped children, in no particular order.
     pub namespace_locations: Vec<(NamespaceId, Location)>,
+}
+
+/// A table, view or generic table dropped with its namespace.
+#[derive(Debug)]
+pub struct DroppedTabular {
+    pub tabular_id: TabularId,
+    pub location: Location,
+    pub ident: TableIdent,
+    pub state: DroppedTabularState,
+}
+
+/// Whether a tabular dropped with its namespace was soft-deleted before.
+#[derive(Debug)]
+pub enum DroppedTabularState {
+    Active,
+    /// `task_data` is the payload of its soft-deletion task, read from the task log once the task
+    /// has ended; `None` once task-log retention removed it.
+    SoftDeleted {
+        task_data: Option<serde_json::Value>,
+    },
 }
 
 macro_rules! define_simple_namespace_err {
@@ -571,6 +608,7 @@ define_transparent_error! {
         ChildNamespaceProtected,
         ChildTabularProtected,
         NamespaceHasRunningTabularExpirations,
+        NamespaceBusy,
         InternalParseLocationError
     ]
 }
@@ -639,16 +677,35 @@ impl From<NamespaceNotEmpty> for ErrorModel {
     }
 }
 
+// A 503 as for `NamespaceBusy`: the expiration ends by itself, and clients retry a 503.
 define_simple_namespace_err!(
     NamespaceHasRunningTabularExpirations,
-    "Namespace with {namespace} has a running tabular expiration, please retry after the expiration task is done."
+    "Namespace with {namespace} contains a dropped table, view or generic table whose soft-deletion expiration is running. Retry in a few minutes."
 );
 
 impl From<NamespaceHasRunningTabularExpirations> for ErrorModel {
     fn from(err: NamespaceHasRunningTabularExpirations) -> Self {
         ErrorModel::builder()
             .r#type("NamespaceHasRunningTabularExpirations")
-            .code(StatusCode::CONFLICT.as_u16())
+            .code(StatusCode::SERVICE_UNAVAILABLE.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
+// A 503: clients read any 409 on a namespace drop as "not empty" and never retry it, but they
+// retry a 503 on a DELETE.
+define_simple_namespace_err!(
+    NamespaceBusy,
+    "Namespace with {namespace} or its content is busy with other changes. Retry the drop in a few seconds."
+);
+
+impl From<NamespaceBusy> for ErrorModel {
+    fn from(err: NamespaceBusy) -> Self {
+        ErrorModel::builder()
+            .r#type("NamespaceBusy")
+            .code(StatusCode::SERVICE_UNAVAILABLE.as_u16())
             .message(err.to_string())
             .stack(err.stack)
             .build()
@@ -798,7 +855,7 @@ async fn namespace_lookup_cached(
     namespace: &NamespaceIdentOrId,
 ) -> Option<NamespaceHierarchy> {
     let cached = match namespace {
-        NamespaceIdentOrId::Id(namespace_id) => namespace_cache_get_by_id(*namespace_id).await,
+        NamespaceIdentOrId::Id(namespace_id) => cached_by_id_in(warehouse_id, *namespace_id).await,
         NamespaceIdentOrId::Name(namespace_ident) => {
             namespace_cache_get_by_ident(namespace_ident, warehouse_id).await
         }
@@ -807,6 +864,18 @@ async fn namespace_lookup_cached(
         NamespaceIdentOrId::Name(user_ident) => cached.with_user_ident(user_ident),
         NamespaceIdentOrId::Id(_) => cached,
     })
+}
+
+/// The cached namespace `namespace_id` with its parents, if it is in the warehouse
+/// `warehouse_id`. The cache is keyed by id alone, so a namespace of another warehouse is a
+/// miss: the store's read, which is scoped to the warehouse, answers for it.
+async fn cached_by_id_in(
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+) -> Option<NamespaceHierarchy> {
+    namespace_cache_get_by_id(namespace_id)
+        .await
+        .filter(|cached| cached.warehouse_id() == warehouse_id)
 }
 
 /// Build a `NamespaceHierarchy` from a `NamespaceWithParent` and a lookup map of parent namespaces.
@@ -1016,18 +1085,6 @@ where
     Ok(final_namespaces)
 }
 
-pub(crate) fn require_namespace_for_tabular<'a>(
-    namespaces: &'a std::collections::HashMap<NamespaceId, NamespaceWithParent>,
-    tabular: &impl BasicTabularInfo,
-) -> Result<&'a NamespaceWithParent, AuthZCannotSeeNamespace> {
-    namespaces.get(&tabular.namespace_id()).ok_or_else(|| {
-        AuthZCannotSeeNamespace::new_not_found(
-            tabular.warehouse_id(),
-            tabular.tabular_ident().namespace.clone(),
-        )
-    })
-}
-
 #[async_trait::async_trait]
 pub trait CatalogNamespaceOps
 where
@@ -1144,7 +1201,7 @@ where
         get_namespaces_with_cache::<SOT, Self, _, _, _>(
             warehouse_id,
             namespaces,
-            |namespace_id| namespace_cache_get_by_id(*namespace_id),
+            |namespace_id| cached_by_id_in(warehouse_id, *namespace_id),
             |wh_id, ns_ids, state| {
                 Box::pin(
                     async move { Self::get_namespaces_by_id_impl(wh_id, &ns_ids, state).await },
@@ -1190,6 +1247,45 @@ where
         .await
     }
 
+    /// The namespaces `needed` names by id, with their parents. A cached namespace is used
+    /// only at the version `needed` gives it or newer; the others are read in one statement.
+    /// A namespace that is not found is not in the map; one the store holds at an older
+    /// version is returned as it is.
+    async fn get_namespaces_by_id_at_least<'a, SOT>(
+        warehouse_id: WarehouseId,
+        needed: &HashMap<NamespaceId, NamespaceVersion>,
+        mut state_or_transaction: SOT,
+    ) -> Result<HashMap<NamespaceId, NamespaceWithParent>, CatalogGetNamespaceError>
+    where
+        SOT: StateOrTransaction<
+                Self::State,
+                <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+            >,
+    {
+        let namespace_ids: Vec<NamespaceId> = needed.keys().copied().collect();
+        get_namespaces_with_cache::<SOT, Self, _, _, _>(
+            warehouse_id,
+            &namespace_ids,
+            |namespace_id| {
+                let (namespace_id, version) = (*namespace_id, needed[namespace_id]);
+                async move {
+                    cached_by_id_in(warehouse_id, namespace_id)
+                        .await
+                        .filter(|cached| cached.version() >= version)
+                }
+            },
+            |wh_id, ns_ids, state| {
+                Box::pin(
+                    async move { Self::get_namespaces_by_id_impl(wh_id, &ns_ids, state).await },
+                )
+            },
+            // By-id: no user-provided case; return canonical as-is.
+            |_, hierarchy| hierarchy,
+            &mut state_or_transaction,
+        )
+        .await
+    }
+
     /// Get a namespace; `cache_policy` decides how the cache is used. Fills the cache only
     /// from reads that see committed data only.
     async fn get_namespace_cache_aware<'a, SOT>(
@@ -1228,7 +1324,7 @@ where
                 // Check cache first
                 let cached = match provided_namespace {
                     NamespaceIdentOrId::Id(namespace_id) => {
-                        namespace_cache_get_by_id(namespace_id).await
+                        cached_by_id_in(warehouse_id, namespace_id).await
                     }
                     NamespaceIdentOrId::Name(ref namespace_ident) => {
                         namespace_cache_get_by_ident(namespace_ident, warehouse_id).await

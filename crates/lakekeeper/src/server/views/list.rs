@@ -11,19 +11,18 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     server::{
+        namespace::require_namespace_by_name,
         require_warehouse_id,
         tabular::{authorize_entities, fetch_entities},
     },
     service::{
-        ArcResolvedWarehouse, CatalogNamespaceOps, CatalogStore, CatalogTabularOps,
-        CatalogWarehouseOps, NamespaceHierarchy, SecretStore, State,
+        CachePolicy, CatalogStore, CatalogTabularOps, SecretStore, State,
         authz::{
-            AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
-            CatalogNamespaceAction, CatalogViewAction,
+            AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogViewAction,
         },
         events::{
             APIEventContext,
-            context::{ResolvedNamespace, UserProvidedNamespace, authz_to_error_no_audit},
+            context::{ResolvedNamespace, authz_to_error_no_audit},
         },
     },
 };
@@ -43,51 +42,60 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
     let warehouse_id = require_warehouse_id(prefix.as_ref())?;
 
     // ------------------- AUTHZ -------------------
-    let authorizer = state.v1_state.authz;
-
     let event_ctx = APIEventContext::for_namespace(
         Arc::new(request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         warehouse_id,
         provided_namespace.clone(),
         CatalogNamespaceAction::ListViews,
     );
 
-    let authz_result = authorize_list_views::<C, _>(
-        authorizer.clone(),
-        state.v1_state.catalog.clone(),
-        event_ctx.user_provided_entity(),
+    let authz_result = require_namespace_by_name(
+        &state.v1_state,
         event_ctx.request_metadata(),
+        CachePolicy::Use,
+        warehouse_id,
+        &provided_namespace,
+        CatalogNamespaceAction::ListViews,
     )
-    .await;
+    .await
+    .map(|namespace| (namespace.to_batch(), namespace));
+    let v1_state = state.v1_state.clone();
+    let authorizer = state.v1_state.authz;
 
-    let (event_ctx, (warehouse, namespace)) = event_ctx.emit_authz(authz_result)?;
+    let (event_ctx, (batch, namespace)) = event_ctx.record_authorization_result(authz_result)?;
 
     let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
-        warehouse: warehouse.clone(),
-        namespace: namespace.namespace.clone(),
+        warehouse: namespace.warehouse().clone(),
+        namespace: namespace.namespace().namespace.clone(),
     }));
 
     // ------------------- BUSINESS LOGIC -------------------
-    let can_list_everything = authorizer
-        .is_allowed_namespace_action(
+    let [can_list_everything] = authorizer
+        .are_allowed_namespace_actions_arr(
             event_ctx.request_metadata(),
             None,
-            &warehouse,
-            &namespace.parents,
-            &namespace.namespace,
-            CatalogNamespaceAction::ListEverything,
+            &namespace,
+            [CatalogNamespaceAction::ListEverything],
         )
         .await
         .map_err(authz_to_error_no_audit)?
         .into_inner();
+    let (_, namespace) = namespace.into_parts();
     let (view_infos, view_uuids, next_page_token) =
         crate::server::fetch_until_full_page::<_, _, _, C>(
             query.page_size,
             query.page_token,
             state.v1_state.catalog,
-            fetch_entities!(list_views, namespace, can_list_everything),
-            authorize_entities!(View, warehouse, authorizer, event_ctx),
+            fetch_entities!(list_views, namespace),
+            authorize_entities!(
+                View,
+                batch,
+                can_list_everything,
+                v1_state,
+                authorizer,
+                event_ctx
+            ),
         )
         .await?;
 
@@ -104,35 +112,4 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
         table_uuids: return_uuids.then_some(view_uuids.into_iter().map(|id| *id).collect()),
         protection_status: query.return_protection_status.then_some(protection_status),
     })
-}
-
-async fn authorize_list_views<C: CatalogStore, A: Authorizer>(
-    authorizer: A,
-    catalog_state: C::State,
-    user_provided_ns: &UserProvidedNamespace,
-    request_metadata: &RequestMetadata,
-) -> Result<(ArcResolvedWarehouse, NamespaceHierarchy), AuthZError> {
-    let warehouse_id = user_provided_ns.warehouse_id;
-    let provided_namespace = user_provided_ns.namespace.clone();
-    let (warehouse, namespace) = tokio::join!(
-        C::get_active_warehouse_by_id(warehouse_id, catalog_state.clone()),
-        C::get_namespace(
-            warehouse_id,
-            provided_namespace.clone(),
-            catalog_state.clone()
-        )
-    );
-    let warehouse = authorizer.require_warehouse_presence(warehouse_id, warehouse)?;
-
-    let namespace = authorizer
-        .require_namespace_action(
-            request_metadata,
-            &warehouse,
-            provided_namespace,
-            namespace,
-            CatalogNamespaceAction::ListViews,
-        )
-        .await?;
-
-    Ok((warehouse, namespace))
 }
