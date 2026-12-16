@@ -35,6 +35,7 @@ pub struct LoadCredentialsResponse {
 pub struct LoadTableResult {
     /// May be null if the table is staged as part of a transaction
     pub metadata_location: Option<String>,
+    #[serde(serialize_with = "serialize_ordered_table_metadata")]
     pub metadata: TableMetadataRef,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<std::collections::HashMap<String, String>>,
@@ -138,6 +139,7 @@ pub struct CommitTableRequest {
 #[serde(rename_all = "kebab-case")]
 pub struct CommitTableResponse {
     pub metadata_location: String,
+    #[serde(serialize_with = "serialize_ordered_table_metadata")]
     pub metadata: TableMetadataRef,
     pub config: Option<std::collections::HashMap<String, String>>,
     /// Validator for this body, emitted as the `ETag` header. See
@@ -150,6 +152,77 @@ impl CommitTableResponse {
     #[must_use]
     pub fn etag(&self) -> Option<ETag> {
         self.etag.clone()
+    }
+}
+
+/// Serializes `TableMetadata` with deterministic ordering for its `HashMap`-backed collections
+/// (`schemas`, `partition-specs`, `sort-orders`, `snapshots`, `statistics`,
+/// `partition-statistics`, `encryption-keys`, `properties`, and `refs`).
+fn serialize_ordered_table_metadata<S>(
+    metadata: &TableMetadataRef,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut value = serde_json::to_value(metadata.as_ref()).map_err(serde::ser::Error::custom)?;
+    normalize_table_metadata_order(&mut value);
+    serde::Serialize::serialize(&value, serializer)
+}
+
+fn normalize_table_metadata_order(value: &mut serde_json::Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+
+    sort_object_array_by_i64_key(obj, "schemas", "schema-id");
+    sort_object_array_by_i64_key(obj, "partition-specs", "spec-id");
+    sort_object_array_by_i64_key(obj, "sort-orders", "order-id");
+    sort_object_array_by_i64_key(obj, "statistics", "snapshot-id");
+    sort_object_array_by_i64_key(obj, "partition-statistics", "snapshot-id");
+
+    if let Some(serde_json::Value::Array(snapshots)) = obj.get_mut("snapshots") {
+        snapshots.sort_by_key(|snapshot| {
+            (
+                snapshot
+                    .get("timestamp-ms")
+                    .and_then(serde_json::Value::as_i64),
+                snapshot
+                    .get("snapshot-id")
+                    .and_then(serde_json::Value::as_i64),
+            )
+        });
+    }
+
+    if let Some(serde_json::Value::Array(keys)) = obj.get_mut("encryption-keys") {
+        keys.sort_by(|a, b| {
+            a.get("key-id")
+                .and_then(serde_json::Value::as_str)
+                .cmp(&b.get("key-id").and_then(serde_json::Value::as_str))
+        });
+    }
+
+    sort_object_map_keys(obj, "properties");
+    sort_object_map_keys(obj, "refs");
+}
+
+fn sort_object_array_by_i64_key(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    array_field: &str,
+    id_field: &str,
+) {
+    if let Some(serde_json::Value::Array(items)) = root.get_mut(array_field) {
+        items.sort_by_key(|item| item.get(id_field).and_then(serde_json::Value::as_i64));
+    }
+}
+
+fn sort_object_map_keys(root: &mut serde_json::Map<String, serde_json::Value>, map_field: &str) {
+    if let Some(serde_json::Value::Object(map)) = root.get_mut(map_field) {
+        let sorted: std::collections::BTreeMap<String, serde_json::Value> =
+            std::mem::take(map).into_iter().collect();
+        for (k, v) in sorted {
+            map.insert(k, v);
+        }
     }
 }
 
@@ -522,5 +595,209 @@ mod tests {
 
         let build_result: TableMetadata = builder.build().unwrap().into();
         build_result.into()
+    }
+
+    fn build_multi_spec_table_metadata() -> Arc<TableMetadata> {
+        use iceberg::spec::{
+            NestedField, NullOrder, PrimitiveType, SortDirection, SortField, Transform, Type,
+            UnboundPartitionField,
+        };
+
+        let make_schema = |schema_id: i32, with_note: bool| {
+            let mut fields = vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "ts",
+                    Type::Primitive(PrimitiveType::Timestamp),
+                )),
+            ];
+            if with_note {
+                fields.push(Arc::new(NestedField::optional(
+                    3,
+                    "note",
+                    Type::Primitive(PrimitiveType::String),
+                )));
+            }
+            Schema::builder()
+                .with_schema_id(schema_id)
+                .with_fields(fields)
+                .build()
+                .unwrap()
+        };
+        let make_spec = |spec_id: i32, name: &str, transform: Transform| {
+            UnboundPartitionSpec::builder()
+                .with_spec_id(spec_id)
+                .add_partition_field(
+                    UnboundPartitionField::builder()
+                        .source_ids(vec![2])
+                        .name(name)
+                        .transform(transform)
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap()
+                .build()
+        };
+
+        let schema0 = make_schema(0, false);
+        let schema1 = make_schema(1, true);
+        let spec0 = UnboundPartitionSpec::builder().with_spec_id(0).build();
+        let spec1 = make_spec(1, "ts_hour", Transform::Hour);
+        let spec2 = make_spec(2, "ts_day", Transform::Day);
+        let sort0 = SortOrder::builder()
+            .with_order_id(0)
+            .build(&schema1)
+            .unwrap();
+        let sort1 = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(
+                SortField::builder()
+                    .source_id(1)
+                    .direction(SortDirection::Ascending)
+                    .null_order(NullOrder::First)
+                    .transform(Transform::Identity)
+                    .build(),
+            )
+            .build(&schema1)
+            .unwrap();
+        let props = HashMap::from([
+            ("write.format.default".to_string(), "parquet".to_string()),
+            ("commit.retry.num-retries".to_string(), "4".to_string()),
+        ]);
+
+        let builder = TableMetadataBuilder::new(
+            schema0,
+            spec0,
+            sort0,
+            "memory://dummy".to_string(),
+            FormatVersion::V2,
+            props,
+        )
+        .unwrap()
+        .add_schema(schema1)
+        .unwrap()
+        .set_current_schema(1)
+        .unwrap()
+        .add_partition_spec(spec1)
+        .unwrap()
+        .add_partition_spec(spec2)
+        .unwrap()
+        .set_default_partition_spec(2)
+        .unwrap()
+        .add_sort_order(sort1)
+        .unwrap()
+        .set_default_sort_order(1)
+        .unwrap();
+
+        Arc::new(builder.build().unwrap().into())
+    }
+
+    #[test]
+    fn normalize_table_metadata_order_sorts_remaining_collections() {
+        let mut value = serde_json::json!({
+            "snapshots": [
+                {"snapshot-id": 3, "timestamp-ms": 200},
+                {"snapshot-id": 2, "timestamp-ms": 100},
+                {"snapshot-id": 1, "timestamp-ms": 100}
+            ],
+            "statistics": [{"snapshot-id": 3}, {"snapshot-id": 1}],
+            "partition-statistics": [{"snapshot-id": 2}, {"snapshot-id": 1}],
+            "encryption-keys": [{"key-id": "k2"}, {"key-id": "k1"}],
+            "refs": {"zeta": {"snapshot-id": 2}, "main": {"snapshot-id": 3}}
+        });
+
+        normalize_table_metadata_order(&mut value);
+
+        let snap_ids: Vec<i64> = value["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["snapshot-id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(snap_ids, vec![1, 2, 3]);
+        assert_eq!(value["statistics"][0]["snapshot-id"], 1);
+        assert_eq!(value["partition-statistics"][0]["snapshot-id"], 1);
+        assert_eq!(value["encryption-keys"][0]["key-id"], "k1");
+        let ref_keys: Vec<&str> = value["refs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(ref_keys, vec!["main", "zeta"]);
+    }
+
+    #[test]
+    fn load_table_result_serializes_metadata_deterministically() {
+        let first = serde_json::to_value(&LoadTableResult {
+            metadata_location: Some("s3://bucket/table/metadata.json".to_string()),
+            metadata: build_multi_spec_table_metadata(),
+            config: None,
+            storage_credentials: None,
+            remote_signing_config: None,
+            labels: None,
+            etag: None,
+        })
+        .unwrap();
+
+        let extract_ids = |val: &serde_json::Value, key: &str, id_key: &str| -> Vec<i64> {
+            val["metadata"][key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry[id_key].as_i64().unwrap())
+                .collect()
+        };
+
+        assert_eq!(
+            extract_ids(&first, "partition-specs", "spec-id"),
+            vec![0, 1, 2]
+        );
+        assert_eq!(extract_ids(&first, "schemas", "schema-id"), vec![0, 1]);
+        assert_eq!(extract_ids(&first, "sort-orders", "order-id"), vec![0, 1]);
+
+        let normalize_ephemeral_fields = |mut val: serde_json::Value| -> String {
+            let meta = val["metadata"].as_object_mut().unwrap();
+            meta.remove("table-uuid");
+            meta.remove("last-updated-ms");
+            serde_json::to_string(&val).unwrap()
+        };
+
+        let expected = normalize_ephemeral_fields(first);
+        for _ in 0..30 {
+            let metadata = build_multi_spec_table_metadata();
+            let next = serde_json::to_value(&LoadTableResult {
+                metadata_location: Some("s3://bucket/table/metadata.json".to_string()),
+                metadata: metadata.clone(),
+                config: None,
+                storage_credentials: None,
+                remote_signing_config: None,
+                labels: None,
+                etag: None,
+            })
+            .unwrap();
+            assert_eq!(
+                extract_ids(&next, "partition-specs", "spec-id"),
+                vec![0, 1, 2]
+            );
+            assert_eq!(normalize_ephemeral_fields(next), expected);
+
+            let commit = serde_json::to_value(&CommitTableResponse {
+                metadata_location: "s3://bucket/table/metadata.json".to_string(),
+                metadata,
+                config: None,
+                etag: None,
+            })
+            .unwrap();
+            assert_eq!(
+                extract_ids(&commit, "partition-specs", "spec-id"),
+                vec![0, 1, 2]
+            );
+        }
     }
 }
