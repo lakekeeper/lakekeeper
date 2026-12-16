@@ -21,7 +21,13 @@ pub struct OpenFgaAuthService {
 }
 
 impl OpenFgaAuthService {
-    pub(crate) fn new(inner: Channel, authorizer: Option<middle::Authorizer>) -> Self {
+    /// Creates a service that sends requests over `inner`.
+    ///
+    /// Callers can configure `inner` with their own TLS roots, client certificates and transport
+    /// timeouts. When `authorizer` is set, the service adds its `Authorization` header to requests
+    /// that do not already carry one, and invalidates the token after `OpenFGA` rejects it with
+    /// `UNAUTHENTICATED`.
+    pub fn new(inner: Channel, authorizer: Option<middle::Authorizer>) -> Self {
         Self {
             inner: AuthService::new(inner, authorizer),
         }
