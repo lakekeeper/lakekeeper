@@ -6640,7 +6640,8 @@ paths:
       description: |-
         Returns the health of the measured Iceberg tables in the warehouse: measurements, highest
         finding severity and number of findings. Tables that were never measured are not in the
-        list. Requires `list_table_health` on the warehouse.
+        list. A table that cannot be measured has no severity and ranks last among the tables with
+        `warning`. Requires `list_table_health` on the warehouse.
       operationId: list_table_health
       parameters:
         - name: warehouse_id
@@ -10454,8 +10455,8 @@ components:
             - type: 'null'
             - $ref: '#/components/schemas/TableHealthFindingSeverity'
               description: |-
-                Highest severity of the table's findings. `warning` for a table that cannot be measured.
-                Not set if the table has no findings.
+                Highest severity of the table's findings. Not set if the table has no findings, or if
+                `status` is not `measured`.
         measured-at:
           type:
             - string
@@ -17452,8 +17453,8 @@ components:
             - type: 'null'
             - $ref: '#/components/schemas/TableHealthFindingSeverity'
               description: |-
-                Highest severity of the table's findings. `warning` for a table that cannot be measured.
-                Not set if the table has no findings.
+                Highest severity of the table's findings. Not set if the table has no findings, or if
+                `status` is not `measured`.
         measured-at:
           type: string
           format: date-time

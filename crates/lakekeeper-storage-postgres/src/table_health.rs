@@ -54,9 +54,11 @@ fn db_severity(severity: Option<Severity>) -> i16 {
     }
 }
 
-/// The severity of a stored `max_severity`. The table's check allows 0 to 3 only.
-fn severity_from_db(severity: i16) -> Option<TableHealthFindingSeverity> {
+/// The severity of a stored `max_severity`. The table's check allows 0 to 3 only. A not-measurable
+/// row has no findings and so no severity: its stored `warning` only ranks it.
+fn severity_from_db(status: DbHealthStatus, severity: i16) -> Option<TableHealthFindingSeverity> {
     match severity {
+        _ if status == DbHealthStatus::NotMeasurable => None,
         1 => Some(TableHealthFindingSeverity::Info),
         2 => Some(TableHealthFindingSeverity::Warning),
         3.. => Some(TableHealthFindingSeverity::Critical),
@@ -523,7 +525,7 @@ pub(crate) async fn list_table_health(
                 name: row.name,
                 status: row.status.into(),
                 not_measurable_reason: row.not_measurable.map(|Json(reason)| reason),
-                max_severity: severity_from_db(row.max_severity),
+                max_severity: severity_from_db(row.status, row.max_severity),
                 finding_count: row.finding_count,
                 live_data_bytes: row.live_data_bytes,
                 live_delete_bytes: row.live_delete_bytes,
@@ -588,7 +590,7 @@ pub(crate) async fn get_table_health(
             name: row.name,
             status: row.status.into(),
             not_measurable_reason: result.not_measurable,
-            max_severity: severity_from_db(row.max_severity),
+            max_severity: severity_from_db(row.status, row.max_severity),
             finding_count: row.finding_count,
             live_data_bytes: row.live_data_bytes,
             live_delete_bytes: row.live_delete_bytes,
@@ -1360,7 +1362,7 @@ mod tests {
                     not_measurable_reason: Some(
                         serde_json::from_value(json!({"reason": "encrypted"})).unwrap()
                     ),
-                    max_severity: Some(TableHealthFindingSeverity::Warning),
+                    max_severity: None,
                     finding_count: 0,
                     live_data_bytes: None,
                     live_delete_bytes: None,

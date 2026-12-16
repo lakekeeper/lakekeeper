@@ -128,8 +128,8 @@ pub struct TableHealthSummary {
     pub status: TableHealthStatus,
     /// Set if `status` is `not-measurable`
     pub not_measurable_reason: Option<TableHealthNotMeasurableReason>,
-    /// Highest severity of the table's findings. `warning` for a table that cannot be measured.
-    /// Not set if the table has no findings.
+    /// Highest severity of the table's findings. Not set if the table has no findings, or if
+    /// `status` is not `measured`.
     pub max_severity: Option<TableHealthFindingSeverity>,
     pub finding_count: i32,
     /// Bytes of the data files of the current snapshot. Not set if `status` is `not-measurable`.
@@ -216,8 +216,8 @@ pub struct GetTableHealthResponse {
     pub status: TableHealthStatus,
     /// Set if `status` is `not-measurable`
     pub not_measurable_reason: Option<TableHealthNotMeasurableReason>,
-    /// Highest severity of the table's findings. `warning` for a table that cannot be measured.
-    /// Not set if the table has no findings.
+    /// Highest severity of the table's findings. Not set if the table has no findings, or if
+    /// `status` is not `measured`.
     pub max_severity: Option<TableHealthFindingSeverity>,
     pub finding_count: i32,
     /// Bytes of the data files of the current snapshot. Set if `status` is `measured`.
