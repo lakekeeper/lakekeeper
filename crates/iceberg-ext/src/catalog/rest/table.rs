@@ -202,8 +202,9 @@ fn normalize_table_metadata_order(value: &mut serde_json::Value) {
         });
     }
 
-    sort_object_map_keys(obj, "properties");
-    sort_object_map_keys(obj, "refs");
+    // Recursively sort all JSON object keys so nested HashMap-backed maps
+    // (e.g. snapshot summary properties) are deterministic under `preserve_order`.
+    sort_json_object_keys_recursive(value);
 }
 
 fn sort_object_array_by_i64_key(
@@ -216,13 +217,26 @@ fn sort_object_array_by_i64_key(
     }
 }
 
-fn sort_object_map_keys(root: &mut serde_json::Map<String, serde_json::Value>, map_field: &str) {
-    if let Some(serde_json::Value::Object(map)) = root.get_mut(map_field) {
-        let sorted: std::collections::BTreeMap<String, serde_json::Value> =
-            std::mem::take(map).into_iter().collect();
-        for (k, v) in sorted {
-            map.insert(k, v);
+fn sort_json_object_keys_recursive(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sort_json_object_keys_recursive(item);
+            }
         }
+        serde_json::Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<String, serde_json::Value> = std::mem::take(map)
+                .into_iter()
+                .map(|(k, mut v)| {
+                    sort_json_object_keys_recursive(&mut v);
+                    (k, v)
+                })
+                .collect();
+            for (k, v) in sorted {
+                map.insert(k, v);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -597,6 +611,27 @@ mod tests {
         build_result.into()
     }
 
+    fn build_test_snapshot() -> iceberg::spec::Snapshot {
+        use iceberg::spec::{Operation, Snapshot, Summary};
+
+        Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_timestamp_ms(1_700_000_000_000)
+            .with_manifest_list("memory://dummy/snap-1.avro")
+            .with_schema_id(1)
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::from([
+                    ("added-data-files".to_string(), "1".to_string()),
+                    ("added-records".to_string(), "10".to_string()),
+                    ("total-files-size".to_string(), "1024".to_string()),
+                    ("changed-partition-count".to_string(), "1".to_string()),
+                ]),
+            })
+            .build()
+    }
+
     fn build_multi_spec_table_metadata() -> Arc<TableMetadata> {
         use iceberg::spec::{
             NestedField, NullOrder, PrimitiveType, SortDirection, SortField, Transform, Type,
@@ -692,6 +727,8 @@ mod tests {
         .add_sort_order(sort1)
         .unwrap()
         .set_default_sort_order(1)
+        .unwrap()
+        .add_snapshot(build_test_snapshot())
         .unwrap();
 
         Arc::new(builder.build().unwrap().into())
@@ -701,7 +738,11 @@ mod tests {
     fn normalize_table_metadata_order_sorts_remaining_collections() {
         let mut value = serde_json::json!({
             "snapshots": [
-                {"snapshot-id": 3, "timestamp-ms": 200},
+                {
+                    "snapshot-id": 3,
+                    "timestamp-ms": 200,
+                    "summary": {"operation": "append", "zeta": "1", "alpha": "2"}
+                },
                 {"snapshot-id": 2, "timestamp-ms": 100},
                 {"snapshot-id": 1, "timestamp-ms": 100}
             ],
@@ -730,6 +771,13 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(ref_keys, vec!["main", "zeta"]);
+        let summary_keys: Vec<&str> = value["snapshots"][2]["summary"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(summary_keys, vec!["alpha", "operation", "zeta"]);
     }
 
     #[test]
