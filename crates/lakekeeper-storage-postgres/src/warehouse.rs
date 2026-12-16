@@ -15,12 +15,12 @@ use lakekeeper::{
         },
     },
     service::{
-        AllowedFormatVersions, CatalogCreateWarehouseError, CatalogCreateWarehouseRequest,
-        CatalogDeleteWarehouseError, CatalogGetWarehouseByIdError, CatalogGetWarehouseByNameError,
-        CatalogListWarehousesError, CatalogRenameWarehouseError, DatabaseIntegrityError,
-        DeletedWarehouse, EnsureWarehouseSpecMutableError, GetProjectResponse, ManagedBy,
-        OnRoleConflict, ProjectIdNotFoundError, RenamedWarehouse, ResolvedWarehouse,
-        SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
+        AllowedFormatVersions, CatalogBackendError, CatalogCreateWarehouseError,
+        CatalogCreateWarehouseRequest, CatalogDeleteWarehouseError, CatalogGetWarehouseByIdError,
+        CatalogGetWarehouseByNameError, CatalogListWarehousesError, CatalogRenameWarehouseError,
+        DatabaseIntegrityError, DeletedWarehouse, EnsureWarehouseSpecMutableError,
+        GetProjectResponse, ManagedBy, OnRoleConflict, ProjectIdNotFoundError, RenamedWarehouse,
+        ResolvedWarehouse, SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
         SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
         StorageProfileSerializationError, UpdateWarehouseStorageProfileError,
         UpdatedWarehouseStorage, UserId, WarehouseAlreadyExists, WarehouseFormatVersionPolicy,
@@ -633,6 +633,19 @@ pub(crate) async fn delete_warehouse(
         name: deleted.warehouse_name,
         storage_secret_id: deleted.storage_secret_id.map(Into::into),
     })
+}
+
+pub(crate) async fn warehouse_has_namespaces(
+    warehouse_id: WarehouseId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<bool, CatalogBackendError> {
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM namespace WHERE warehouse_id = $1) AS "exists!""#,
+        *warehouse_id
+    )
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)
 }
 
 /// A task inserted after [`delete_warehouse`] checked for unfinished tasks fails the DELETE

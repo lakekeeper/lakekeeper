@@ -150,7 +150,7 @@ use crate::{
     user::{create_or_update_user, delete_user, list_users, search_user},
     warehouse::{
         ensure_warehouse_spec_mutable, get_warehouse_stats, set_warehouse_format_version_policy,
-        set_warehouse_managed_by, set_warehouse_protection,
+        set_warehouse_managed_by, set_warehouse_protection, warehouse_has_namespaces,
     },
 };
 
@@ -1263,6 +1263,13 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> std::result::Result<DeletedWarehouse, CatalogDeleteWarehouseError> {
         delete_warehouse(warehouse_id, query, transaction).await
+    }
+
+    async fn warehouse_has_namespaces_impl<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError> {
+        warehouse_has_namespaces(warehouse_id, transaction).await
     }
 
     async fn rename_warehouse_impl<'a>(

@@ -651,13 +651,24 @@ async fn test_non_empty_warehouse_delete_keeps_cancel_queue_tasks(pool: PgPool) 
         expected_rows
     );
 
-    let query = DeleteWarehouseQuery::builder().build();
-    let err = delete_warehouse(&ctx, warehouse.warehouse_id, query)
+    // A worker holds the scheduled task's row. A delete that cancelled would wait for it.
+    let mut worker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE task_id = $1 FOR UPDATE")
+        .bind(*scheduled)
+        .execute(&mut *worker)
         .await
-        .unwrap_err();
+        .unwrap();
+    let query = DeleteWarehouseQuery::builder().build();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        delete_warehouse(&ctx, warehouse.warehouse_id, query),
+    )
+    .await
+    .expect("the delete fails before it cancels a task")
+    .unwrap_err();
+    worker.rollback().await.unwrap();
     assert_eq!(err.error.r#type, "WarehouseNotEmpty");
     assert_eq!(err.error.code, 409);
-    // The cancellation rolled back with the failed delete.
     assert_eq!(
         task_attempts(&pool, warehouse.warehouse_id).await,
         expected_rows

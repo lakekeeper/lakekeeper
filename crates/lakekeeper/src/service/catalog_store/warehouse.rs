@@ -860,6 +860,15 @@ where
         Self::ensure_warehouse_spec_mutable_impl(warehouse_id, bypass, transaction).await
     }
 
+    /// Whether the warehouse has a namespace. See
+    /// [`CatalogStore::warehouse_has_namespaces_impl`].
+    async fn warehouse_has_namespaces<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<bool, CatalogBackendError> {
+        Self::warehouse_has_namespaces_impl(warehouse_id, transaction).await
+    }
+
     /// Delete a warehouse, returning the storage secret it referenced, if any.
     async fn delete_warehouse(
         warehouse_id: WarehouseId,

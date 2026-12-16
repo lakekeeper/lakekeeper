@@ -633,6 +633,14 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<DeletedWarehouse, CatalogDeleteWarehouseError>;
 
+    /// Whether the warehouse has a namespace, whatever its status. Takes no lock: a delete asks
+    /// before it cancels tasks, and [`Self::delete_warehouse_impl`] still rejects a namespace
+    /// created after this check.
+    async fn warehouse_has_namespaces_impl<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError>;
+
     /// Rename a warehouse.
     async fn rename_warehouse_impl<'a>(
         warehouse_id: WarehouseId,
