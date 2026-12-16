@@ -1318,8 +1318,12 @@ mod tests {
         .unwrap();
 
         // Retrieve the project-level task
-        let task_ids = results.iter().map(|result| result.task_id).collect_vec();
-        let project_task_id = task_ids[1];
+        // Results come back in insert (key) order, not input order.
+        let project_task_id = results
+            .iter()
+            .find(|result| result.entity_id.is_none())
+            .unwrap()
+            .task_id;
 
         let result = get_task_details(
             project_task_id,
