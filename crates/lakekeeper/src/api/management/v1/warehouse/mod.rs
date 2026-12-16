@@ -42,7 +42,8 @@ use crate::{
         CachePolicy, CatalogNamespaceOps, CatalogStore, CatalogTabularOps, CatalogTaskOps,
         CatalogWarehouseOps, EnsureWarehouseSpecMutableError, NamespaceId, State, TabularId,
         TabularListFlags, Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
-        WarehouseFormatVersionPolicy, WarehouseNotEmpty, WarehouseSpecLocked, WriteTransaction,
+        WarehouseFormatVersionPolicy, WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked,
+        WriteTransaction,
         authz::{
             AuthZProjectOps, AuthZTableOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
@@ -1306,8 +1307,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // ------------------- Business Logic -------------------
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
         // Fail a non-empty warehouse before cancelling its tasks, which the failed delete would
-        // roll back. A managed warehouse still reports its lock first. Locking the warehouse row
-        // here is safe: this path returns without touching a task row.
+        // roll back. A managed warehouse still reports its lock first, then protection. Locking the
+        // warehouse row here is safe: this path returns without touching a task row.
         if C::warehouse_has_namespaces(warehouse_id, transaction.transaction())
             .await
             .map_err(ErrorModel::from)?
@@ -1322,6 +1323,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await
             .map_err(|e| spec_lock_to_error(&event_ctx, e))?;
+            if event_ctx.resolved().protected && !query.force {
+                return Err(ErrorModel::from(WarehouseProtected::new()).into());
+            }
             return Err(ErrorModel::from(WarehouseNotEmpty::new()).into());
         }
         // Delete schedules before the warehouse row is locked: the materializer holds a schedule

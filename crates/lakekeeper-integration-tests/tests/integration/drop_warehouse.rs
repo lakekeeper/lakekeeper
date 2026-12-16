@@ -614,6 +614,41 @@ async fn test_protected_warehouse_delete_keeps_cancel_queue_tasks(pool: PgPool) 
     assert_eq!(task_rows(&pool, warehouse.warehouse_id).await, vec![]);
 }
 
+/// A protected warehouse that still has a namespace reports the protection, not that it is not
+/// empty, so the user learns it before emptying the warehouse.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_protected_non_empty_warehouse_delete_reports_the_protection(pool: PgPool) {
+    let (ctx, warehouse) = setup_with_test_queues(pool.clone(), 1).await;
+    create_ns(
+        ctx.clone(),
+        warehouse.warehouse_id.to_string(),
+        "ns".to_string(),
+    )
+    .await;
+    ApiServer::set_warehouse_protection(
+        warehouse.warehouse_id,
+        true,
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+
+    let query = DeleteWarehouseQuery::builder().build();
+    let err = delete_warehouse(&ctx, warehouse.warehouse_id, query)
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.r#type, "WarehouseProtected");
+    assert_eq!(err.error.code, 409);
+
+    let query = DeleteWarehouseQuery::builder().force().build();
+    let err = delete_warehouse(&ctx, warehouse.warehouse_id, query)
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.r#type, "WarehouseNotEmpty");
+    assert_eq!(err.error.code, 409);
+}
+
 /// `(task_id, status, attempt)` of every task row of the warehouse, sorted by status. Leaves out
 /// the `table_health` task that creating a table schedules.
 async fn task_attempts(pool: &PgPool, warehouse_id: WarehouseId) -> Vec<(Uuid, String, i32)> {
