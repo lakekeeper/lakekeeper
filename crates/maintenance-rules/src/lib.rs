@@ -13,6 +13,7 @@ pub mod compaction;
 pub mod consts;
 pub mod expire_snapshots;
 pub mod rewrite_manifests;
+mod snapshot;
 pub mod table_properties;
 
 pub use consts::*;

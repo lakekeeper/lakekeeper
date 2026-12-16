@@ -6,7 +6,10 @@ use iceberg::spec::{
     MAIN_BRANCH, SnapshotRef, SnapshotReference, SnapshotRetention, TableMetadata, TableProperties,
 };
 
-use crate::table_properties::{InvalidTablePropertyError, is_truthy, whole_number_property};
+use crate::{
+    snapshot::ancestors_from,
+    table_properties::{InvalidTablePropertyError, is_truthy, whole_number_property},
+};
 
 pub const LAKEKEEPER_EXPIRE_SNAPSHOTS_ENABLED_PROPERTY: &str = "lakekeeper.history.expire.enabled";
 
@@ -447,74 +450,7 @@ where
     F: Fn(i64) -> Option<SnapshotRef>,
 {
     let start = lookup(snapshot_id).ok_or(SnapshotError::MissingInitialSnapshot(snapshot_id))?;
-    Ok(ancestors_of_inner(Some(start), lookup))
-}
-
-/// Returns an iterable of snapshots, starting from the specified snapshot and following the parent
-/// relationship until a snapshot with no parent is found.
-///
-/// # Arguments
-///
-/// * `start` - The snapshot to start from. If this is None, returns an empty iterator.
-/// * `lookup` - A function that looks up a snapshot by ID
-///
-/// # Returns
-///
-/// An iterator over snapshots, from the given snapshot to its oldest ancestor
-fn ancestors_of_inner<F>(start: Option<SnapshotRef>, lookup: F) -> impl Iterator<Item = SnapshotRef>
-where
-    F: Fn(i64) -> Option<SnapshotRef>,
-{
-    // Use a struct to hold the iterator state
-    struct AncestorIterator<F>
-    where
-        F: Fn(i64) -> Option<SnapshotRef>,
-    {
-        lookup: F,
-        current: Option<SnapshotRef>,
-        // Parents come from client commits and may loop back.
-        visited: HashSet<i64>,
-    }
-
-    impl<F> Iterator for AncestorIterator<F>
-    where
-        F: Fn(i64) -> Option<SnapshotRef>,
-    {
-        type Item = SnapshotRef;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            // If there's no current snapshot, we're at the end
-            let current_id = self.current.as_ref()?.snapshot_id();
-            if !self.visited.insert(current_id) {
-                tracing::warn!("Snapshot {current_id} is its own ancestor; stopping the walk");
-                self.current = None;
-                return None;
-            }
-
-            // Get the current snapshot to return
-            let snapshot = self.current.clone();
-
-            // Move to the parent for the next iteration
-            if let Some(current_snapshot) = &self.current {
-                if let Some(parent_id) = current_snapshot.parent_snapshot_id() {
-                    self.current = (self.lookup)(parent_id);
-                } else {
-                    // This snapshot has no parent, so we're at the end
-                    self.current = None;
-                }
-            }
-
-            // Return the current snapshot
-            snapshot
-        }
-    }
-
-    // Create and return the iterator
-    AncestorIterator {
-        lookup,
-        current: start,
-        visited: HashSet::new(),
-    }
+    Ok(ancestors_from(Some(start), lookup))
 }
 
 #[cfg(test)]

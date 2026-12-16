@@ -2,6 +2,8 @@
 
 use iceberg::spec::{Operation, Snapshot, SnapshotRef, TableMetadata};
 
+use crate::snapshot::ancestors_from;
+
 /// Compaction walks back at most this many snapshots, to bound the work per commit.
 pub const REWRITE_WALK_LIMIT: usize = 10_000;
 
@@ -16,12 +18,10 @@ pub fn summary_value(snapshot: &Snapshot, key: &str) -> Option<u64> {
 }
 
 /// The current snapshot and its ancestors in the metadata, newest first, at most
-/// [`REWRITE_WALK_LIMIT`].
+/// [`REWRITE_WALK_LIMIT`]. Ends at a snapshot already walked.
 pub fn ancestors(metadata: &TableMetadata) -> impl Iterator<Item = &SnapshotRef> {
-    std::iter::successors(metadata.current_snapshot(), |snapshot| {
-        snapshot
-            .parent_snapshot_id()
-            .and_then(|id| metadata.snapshot_by_id(id))
+    ancestors_from(metadata.current_snapshot(), |id| {
+        metadata.snapshot_by_id(id)
     })
     .take(REWRITE_WALK_LIMIT)
 }
