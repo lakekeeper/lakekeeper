@@ -2683,23 +2683,34 @@ pub enum ApiRoleProviders {
 
 #[async_trait::async_trait]
 /// Interface to provide Authorization functions to the catalog.
-/// For metadata passed into all methods except `check_actor`, the `actor()` in `RequestMetadata`
-/// has been validate with `check_actor` beforehand during the auth middleware step.
 ///
-/// If the `for_user` argument to `is_allowed_x_action` methods is `Some`, then the request user
-/// (from `RequestMetadata`) is requesting to know whether the `for_user` is allowed to perform the action.
-/// Authorizers must return the error `CannotInspectPermissions` if the request user is not authorized to know about the permissions
-/// of `for_user`.
+/// An authorizer implements this trait: its `_impl` methods decide, such as
+/// [`Authorizer::are_allowed_role_actions_impl`], and hooks such as
+/// [`Authorizer::create_role`] keep the authorizer in step with the catalog. The `…Ops`
+/// traits build on it, and every authorizer gets them through a blanket implementation:
+/// [`AuthZServerOps`], [`AuthZProjectOps`], [`AuthzWarehouseOps`], [`AuthzNamespaceOps`],
+/// [`AuthZTableOps`], [`AuthZViewOps`], [`AuthZGenericTableOps`], [`AuthZUserOps`],
+/// [`AuthZRoleOps`], [`AuthZTagOps`] and [`AuthZGrantOps`]. They hold the `is_allowed_*`
+/// and `are_allowed_*` methods, which return decisions, such as
+/// [`AuthZRoleOps::is_allowed_role_action`], and the `require_*` methods, which return an
+/// error for a denial, such as [`AuthZRoleOps::require_role_action`].
 ///
-/// # Single vs batch checks
+/// For metadata passed into every method except [`Authorizer::check_assume_role_impl`],
+/// the `actor()` in [`RequestMetadata`] has been validated with
+/// [`AuthZServerOps::check_actor`] beforehand, in the authentication middleware.
 ///
-/// Methods `is_allowed_x_action` check a single tuple. When checking many tuples, sending a
-/// separate request for each check is inefficient. Use `are_allowed_x_actions` in these cases
-/// for checking tuples in batches, which sends fewer requests.
+/// If the `for_user` argument of an `_impl` method is `Some`, the request user (from
+/// `RequestMetadata`) asks whether `for_user` may perform the action. Authorizers return
+/// [`CannotInspectPermissions`] if the request user may not know the permissions of
+/// `for_user`. The methods for tables, views and generic tables take an
+/// [`ActingPrincipal`] in its place, as [`Authorizer::are_allowed_table_actions_impl`]
+/// describes.
 ///
-/// Note that doing checks in batches is up to the implementers this trait. The default
-/// implementations of `are_allowed_x_actions` just call `is_allowed_x_action` in parallel for
-/// every item. These default implementations are provided for backwards compatibility.
+/// # Batch checks
+///
+/// The `are_allowed_*_impl` methods take a batch of checks and return one decision per
+/// check, in order. An authorizer may decide a batch with fewer requests to its backend
+/// than checks.
 pub trait Authorizer
 where
     Self: Send + Sync + 'static + HealthExt + Clone + std::fmt::Debug,
