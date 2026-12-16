@@ -1216,19 +1216,19 @@ mod test {
         );
     }
 
-    static HEALTH: ExtensionEndpoint = ExtensionEndpoint::new(
-        "ext-table-health",
+    static STATS: ExtensionEndpoint = ExtensionEndpoint::new(
+        "ext-table-stats",
         Method::GET,
-        "/management/v1/warehouse/{warehouse_id}/table/{table_id}/ext-health",
+        "/management/v1/warehouse/{warehouse_id}/table/{table_id}/ext-stats",
     );
     static RECHECK: ExtensionEndpoint = ExtensionEndpoint::new(
-        "ext-table-health-recheck",
+        "ext-table-stats-recheck",
         Method::POST,
-        "/management/v1/warehouse/{warehouse_id}/table/{table_id}/ext-health",
+        "/management/v1/warehouse/{warehouse_id}/table/{table_id}/ext-stats",
     );
 
     fn extension_endpoints() -> ExtensionEndpoints {
-        ExtensionEndpoints::new([&HEALTH, &RECHECK])
+        ExtensionEndpoints::new([&STATS, &RECHECK])
     }
 
     #[test]
@@ -1238,18 +1238,18 @@ mod test {
             ServedEndpoint::from_method_and_matched_path_in(Some(&extensions), method, path)
         };
         assert_eq!(
-            lookup(&Method::GET, HEALTH.path()),
-            Some(ServedEndpoint::Extension(&HEALTH))
+            lookup(&Method::GET, STATS.path()),
+            Some(ServedEndpoint::Extension(&STATS))
         );
         assert_eq!(
-            lookup(&Method::HEAD, HEALTH.path()),
-            Some(ServedEndpoint::Extension(&HEALTH))
+            lookup(&Method::HEAD, STATS.path()),
+            Some(ServedEndpoint::Extension(&STATS))
         );
         assert_eq!(
             lookup(&Method::POST, RECHECK.path()),
             Some(ServedEndpoint::Extension(&RECHECK))
         );
-        assert_eq!(lookup(&Method::DELETE, HEALTH.path()), None);
+        assert_eq!(lookup(&Method::DELETE, STATS.path()), None);
         assert_eq!(
             lookup(&Method::GET, ManagementV1Endpoint::ServerInfo.path()),
             Some(ServedEndpoint::Lakekeeper(
@@ -1257,7 +1257,7 @@ mod test {
             ))
         );
         assert_eq!(
-            ServedEndpoint::from_method_and_matched_path_in(None, &Method::GET, HEALTH.path()),
+            ServedEndpoint::from_method_and_matched_path_in(None, &Method::GET, STATS.path()),
             None
         );
     }
@@ -1273,11 +1273,11 @@ mod test {
             ))
         );
         assert_eq!(
-            from_name("ext-table-health"),
-            Some(ServedEndpoint::Extension(&HEALTH))
+            from_name("ext-table-stats"),
+            Some(ServedEndpoint::Extension(&STATS))
         );
         assert_eq!(from_name("ext-unknown"), None);
-        assert_eq!(ServedEndpoint::from_name_in(None, "ext-table-health"), None);
+        assert_eq!(ServedEndpoint::from_name_in(None, "ext-table-stats"), None);
     }
 
     #[test]
@@ -1287,10 +1287,10 @@ mod test {
         assert_eq!(lakekeeper.http_route(), "GET /management/v1/info");
 
         let extension = ServedEndpoint::from(&RECHECK);
-        assert_eq!(extension.name(), "ext-table-health-recheck");
+        assert_eq!(extension.name(), "ext-table-stats-recheck");
         assert_eq!(
             extension.http_route(),
-            "POST /management/v1/warehouse/{warehouse_id}/table/{table_id}/ext-health"
+            "POST /management/v1/warehouse/{warehouse_id}/table/{table_id}/ext-stats"
         );
     }
 
@@ -1314,7 +1314,7 @@ mod test {
             Ok(())
         );
         assert_eq!(
-            install_extension_endpoints_into(&installed, ExtensionEndpoints::new([&HEALTH])),
+            install_extension_endpoints_into(&installed, ExtensionEndpoints::new([&STATS])),
             Err(ManagementApiExtensionError::DifferentEndpointsInstalled)
         );
         assert_eq!(installed.get(), Some(&extension_endpoints()));
