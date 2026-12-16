@@ -198,11 +198,19 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
             NotMeasurableReason::MissingFileSize { path },
         ));
     }
+    let statistics_bytes = match statistics_bytes(metadata, snapshot_id) {
+        Ok(bytes) => bytes,
+        Err(path) => {
+            return Ok(MeasureOutcome::NotMeasurable(
+                NotMeasurableReason::MissingFileSize { path },
+            ));
+        }
+    };
 
     let live_metadata_bytes = metadata_file_bytes
         .saturating_add(to_i64(list.actual_length))
         .saturating_add(to_i64(manifest_bytes))
-        .saturating_add(statistics_bytes(metadata, snapshot_id));
+        .saturating_add(statistics_bytes);
 
     Ok(MeasureOutcome::Measured(Measurement {
         sizes: Sizes {
@@ -276,16 +284,25 @@ fn manifest_totals(
     Ok(totals)
 }
 
-/// Sizes of the statistics and partition statistics files of a snapshot.
-fn statistics_bytes(metadata: &TableMetadata, snapshot_id: i64) -> i64 {
-    metadata
+/// Sizes of the statistics and partition statistics files of a snapshot, or the path of the first
+/// one with a negative size.
+fn statistics_bytes(metadata: &TableMetadata, snapshot_id: i64) -> Result<i64, String> {
+    let statistics = metadata
         .statistics_for_snapshot(snapshot_id)
-        .map_or(0, |file| file.file_size_in_bytes)
-        .saturating_add(
-            metadata
-                .partition_statistics_for_snapshot(snapshot_id)
-                .map_or(0, |file| file.file_size_in_bytes),
-        )
+        .map(|file| (file.file_size_in_bytes, &file.statistics_path));
+    let partition_statistics = metadata
+        .partition_statistics_for_snapshot(snapshot_id)
+        .map(|file| (file.file_size_in_bytes, &file.statistics_path));
+    statistics
+        .into_iter()
+        .chain(partition_statistics)
+        .try_fold(0_i64, |total, (size, path)| {
+            if size < 0 {
+                Err(path.clone())
+            } else {
+                Ok(total.saturating_add(size))
+            }
+        })
 }
 
 /// Every entry of a manifest list. A parse function for [`ManifestReader::visit_manifest_lists`].
@@ -1237,6 +1254,27 @@ mod tests {
                     "min-files": 5,
                 }),
             }]
+        );
+    }
+
+    /// A negative statistics file size would break the stored size, so the table is not measurable.
+    #[test]
+    fn a_negative_statistics_file_size_is_reported() {
+        let metadata = metadata(HashMap::new(), true);
+        assert_eq!(statistics_bytes(&metadata, SNAPSHOT_ID), Ok(110));
+
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata, None)
+            .set_partition_statistics(PartitionStatisticsFile {
+                snapshot_id: SNAPSHOT_ID,
+                statistics_path: "memory://t/metadata/partition-stats.parquet".to_string(),
+                file_size_in_bytes: -1,
+            })
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(
+            statistics_bytes(&metadata, SNAPSHOT_ID),
+            Err("memory://t/metadata/partition-stats.parquet".to_string())
         );
     }
 

@@ -133,8 +133,9 @@ pub enum NotMeasurableReason {
     Encrypted,
     /// The scan ran over the run time limit of the queue.
     TimeLimit,
-    /// An alive manifest entry has no file size. `path` is metadata.json if it has none, else
-    /// the manifest of the entry.
+    /// An alive manifest entry or a statistics file has no valid file size. `path` is
+    /// metadata.json if it has none, the statistics file if its size is negative, else the
+    /// manifest of the entry.
     MissingFileSize { path: String },
     /// A manifest list or manifest can't be parsed.
     MetadataUnreadable { path: String },
