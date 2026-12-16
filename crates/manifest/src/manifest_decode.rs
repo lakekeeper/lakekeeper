@@ -7,13 +7,16 @@
 //! another integer type. Only a missing path fails, as the file it names would look unreferenced.
 
 use apache_avro::{
-    Reader, Schema,
+    Decimal, Reader, Schema,
     error::Details,
     reader::datum::GenericDatumReader,
     schema::{RecordField, UnionSchema},
     types::Value,
 };
-use iceberg::spec::{DataContentType, Manifest, ManifestContentType, ManifestStatus};
+use iceberg::spec::{
+    DataContentType, Literal, Manifest, ManifestContentType, ManifestStatus, PrimitiveLiteral,
+    Struct,
+};
 
 use crate::error::{ParseError, ReadError};
 
@@ -90,6 +93,9 @@ pub struct ManifestEntryStats<'a> {
     pub content_offset: Option<i64>,
     /// The size of a deletion vector in its Puffin file.
     pub content_size_in_bytes: Option<i64>,
+    /// The file's partition value as iceberg-rust reads it, `None` if missing or not a record of
+    /// values a partition transform produces.
+    pub partition: Option<&'a Struct>,
 }
 
 impl<'a> From<ManifestEntryStats<'a>> for ManifestEntryPaths<'a> {
@@ -178,6 +184,10 @@ const FILE_PATH: SpecField = SpecField {
     name: "file_path",
     id: 100,
 };
+const PARTITION: SpecField = SpecField {
+    name: "partition",
+    id: 102,
+};
 const REFERENCED_DATA_FILE: SpecField = SpecField {
     name: "referenced_data_file",
     id: 143,
@@ -251,8 +261,8 @@ pub fn visit_manifest(
     visit_manifest_stats(bytes, path, |entry| visit(entry.into()))
 }
 
-/// [`visit_manifest`] with the status, size, record count and deletion-vector range of each
-/// entry's file. A missing size or count is `None`, not an error.
+/// [`visit_manifest`] with the status, size, record count, deletion-vector range and partition
+/// value of each entry's file. A missing size or count is `None`, not an error.
 ///
 /// # Errors
 /// Returns a [`ParseError`] if the file is no Avro file or an entry has no data file path, or the
@@ -290,6 +300,7 @@ pub fn visit_manifest_stats(
             referenced_data_file: entry.referenced_data_file.as_deref(),
             content_offset: entry.content_offset,
             content_size_in_bytes: entry.content_size_in_bytes,
+            partition: entry.partition.as_ref(),
         })?;
     }
     Ok(())
@@ -317,6 +328,7 @@ fn visit_parsed_manifest(
             referenced_data_file: referenced_data_file.as_deref(),
             content_offset: data_file.content_offset(),
             content_size_in_bytes: data_file.content_size_in_bytes(),
+            partition: Some(data_file.partition()),
         })?;
     }
     Ok(())
@@ -469,6 +481,7 @@ struct EntryLayout {
     file_size_in_bytes: Option<usize>,
     content_offset: Option<usize>,
     content_size_in_bytes: Option<usize>,
+    partition: Option<usize>,
 }
 
 /// A manifest entry as [`EntryLayout::entry`] reads it.
@@ -482,6 +495,7 @@ struct Entry {
     file_size_in_bytes: Option<i64>,
     content_offset: Option<i64>,
     content_size_in_bytes: Option<i64>,
+    partition: Option<Struct>,
 }
 
 impl EntryLayout {
@@ -503,6 +517,7 @@ impl EntryLayout {
                 FILE_SIZE_IN_BYTES,
                 CONTENT_OFFSET,
                 CONTENT_SIZE_IN_BYTES,
+                PARTITION,
             ],
         );
         Ok(Self {
@@ -517,6 +532,7 @@ impl EntryLayout {
             file_size_in_bytes: data_file_fields.position(FILE_SIZE_IN_BYTES),
             content_offset: data_file_fields.position(CONTENT_OFFSET),
             content_size_in_bytes: data_file_fields.position(CONTENT_SIZE_IN_BYTES),
+            partition: data_file_fields.position(PARTITION),
         })
     }
 
@@ -554,6 +570,7 @@ impl EntryLayout {
             Some(Value::String(path)) => Some(path),
             _ => None,
         };
+        let partition = take(&mut data_file, self.partition).and_then(partition);
         let mut integer_at = |position| take(&mut data_file, position).as_ref().and_then(integer);
         Ok(Entry {
             status,
@@ -564,6 +581,7 @@ impl EntryLayout {
             file_size_in_bytes: integer_at(self.file_size_in_bytes),
             content_offset: integer_at(self.content_offset),
             content_size_in_bytes: integer_at(self.content_size_in_bytes),
+            partition,
         })
     }
 }
@@ -640,4 +658,61 @@ fn integer(value: &Value) -> Option<i64> {
         Value::Long(v) => Some(*v),
         _ => None,
     }
+}
+
+/// A partition value as iceberg-rust reads it from `value`; `None` unless a record of values a
+/// partition transform produces.
+fn partition(value: Value) -> Option<Struct> {
+    let Value::Record(fields) = value else {
+        return None;
+    };
+    fields
+        .into_iter()
+        .map(|(_, value)| partition_field(value))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+        .map(Struct::from_iter)
+}
+
+/// One field of a partition value, `None` for null. A value no partition transform produces is
+/// the error.
+fn partition_field(value: Value) -> Result<Option<Literal>, Value> {
+    let literal = match value {
+        Value::Null => return Ok(None),
+        Value::Union(_, inner) => return partition_field(*inner),
+        Value::Boolean(v) => PrimitiveLiteral::Boolean(v),
+        Value::Int(v) | Value::Date(v) => PrimitiveLiteral::Int(v),
+        Value::Long(v)
+        | Value::TimeMicros(v)
+        | Value::TimestampMicros(v)
+        | Value::TimestampNanos(v)
+        | Value::LocalTimestampMicros(v)
+        | Value::LocalTimestampNanos(v) => PrimitiveLiteral::Long(v),
+        Value::Float(v) => PrimitiveLiteral::Float(v.into()),
+        Value::Double(v) => PrimitiveLiteral::Double(v.into()),
+        Value::String(v) => PrimitiveLiteral::String(v),
+        Value::Bytes(v) | Value::Fixed(_, v) => PrimitiveLiteral::Binary(v),
+        Value::Uuid(v) => PrimitiveLiteral::UInt128(v.as_u128()),
+        Value::Decimal(v) => match unscaled(&v) {
+            Some(unscaled) => PrimitiveLiteral::Int128(unscaled),
+            None => return Err(Value::Decimal(v)),
+        },
+        value => return Err(value),
+    };
+    Ok(Some(Literal::Primitive(literal)))
+}
+
+/// The unscaled value of a decimal of at most 16 bytes.
+fn unscaled(decimal: &Decimal) -> Option<i128> {
+    let bytes = Vec::<u8>::try_from(decimal).ok()?;
+    let sign = if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+        0xFF
+    } else {
+        0
+    };
+    let mut be_bytes = [sign; 16];
+    be_bytes
+        .get_mut(16_usize.checked_sub(bytes.len())?..)?
+        .copy_from_slice(&bytes);
+    Some(i128::from_be_bytes(be_bytes))
 }

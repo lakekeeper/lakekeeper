@@ -27,7 +27,7 @@ use crate::{
     server::{
         compression_codec::CompressionCodec,
         tables::validate_table_or_view_ident_creation,
-        tabular::{determine_tabular_location, file_io_if_empty},
+        tabular::{claim_idempotency_key, determine_tabular_location, file_io_if_empty},
     },
     service::{
         AllowedFormatVersions, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogIdempotencyOps,
@@ -45,6 +45,7 @@ use crate::{
         idempotency::{IdempotencyInfo, IdempotencyKey},
         secrets::SecretStore,
         storage::{StoragePermissions, credential_revalidate_after_ms},
+        tasks::table_health_queue,
     },
 };
 
@@ -430,30 +431,26 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
     )
     .await?;
 
-    // Insert idempotency key in the same transaction.
-    if let Some(key) = idempotency_key
-        && !C::try_insert_idempotency_key(
-            warehouse_id,
-            &IdempotencyInfo::builder()
-                .key(*key)
-                .endpoint(EndpointFlat::CatalogV1CreateTable)
-                .http_status(StatusCode::OK)
-                .build(),
-            t.transaction(),
-        )
-        .await?
-    {
-        t.rollback()
-            .await
-            .inspect_err(|e| {
-                tracing::warn!("Rollback failed after idempotency conflict: {e}");
-            })
-            .ok();
-        return Err(ErrorModel::request_in_progress().into());
-    }
+    table_health_queue::schedule_new_table::<C>(
+        &warehouse.project_id,
+        &table_info,
+        &table_metadata,
+        &mut t,
+    )
+    .await?;
 
-    // Commit transaction
-    t.commit().await?;
+    // Insert idempotency key in the same transaction, then commit.
+    let idempotency = idempotency_key.map(|key| {
+        IdempotencyInfo::builder()
+            .key(*key)
+            .endpoint(EndpointFlat::CatalogV1CreateTable)
+            .http_status(StatusCode::OK)
+            .build()
+    });
+    claim_idempotency_key::<C>(t, warehouse_id, idempotency.as_ref())
+        .await?
+        .commit()
+        .await?;
 
     // Held across the create event below, which consumes the context.
     let grant_dispatcher = event_ctx.dispatcher().clone();

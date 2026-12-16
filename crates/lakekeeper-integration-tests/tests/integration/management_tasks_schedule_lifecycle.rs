@@ -762,7 +762,7 @@ async fn get_config_of_unregistered_queue_returns_404(pool: PgPool) {
         404,
         "QueueNotFound".to_string(),
         "Queue 'never-registered-queue' not found! Configurable queues: \
-         [soft_deletion, tabular_purge, task_log_cleanup]"
+         [soft_deletion, table_health, tabular_purge, task_log_cleanup]"
             .to_string(),
     );
 
@@ -916,7 +916,7 @@ async fn config_of_queue_without_user_configuration_is_not_found(pool: PgPool) {
             "QueueNotFound".to_string(),
             format!(
                 "Queue '{queue_name}' not found! Configurable queues: \
-                 [soft_deletion, tabular_purge, task_log_cleanup]"
+                 [soft_deletion, table_health, tabular_purge, task_log_cleanup]"
             ),
         )
     };
@@ -1012,6 +1012,8 @@ async fn queue_without_user_configuration_is_listed_in_server_info(pool: PgPool)
         server_info.queues,
         vec![
             "soft_deletion",
+            "table_health",
+            "table_health_enumeration",
             "tabular_purge",
             "task_log_cleanup",
             "test_unconfigurable_project",

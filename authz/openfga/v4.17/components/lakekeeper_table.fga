@@ -45,6 +45,7 @@ type lakekeeper_table
     define can_manage_tags: manage_tags
     # Task permissions
     define can_get_tasks: describe_effective
+    define can_get_health: describe_effective
     define can_control_tasks: modify_effective
 
     # GRANT Permissions

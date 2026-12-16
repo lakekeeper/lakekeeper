@@ -30,6 +30,7 @@ use lakekeeper::{
             ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData,
             TaskEntity, TaskExecutionDetails, TaskId, TaskInput, TaskQueueName, TaskQueueRegistry,
             TaskScheduleUpsert, UserConfiguration, UserScheduling, WarehouseTaskEntityId,
+            table_health_enumeration_queue, table_health_queue,
         },
     },
 };
@@ -613,10 +614,47 @@ async fn test_protected_warehouse_delete_keeps_cancel_queue_tasks(pool: PgPool) 
     assert_eq!(task_rows(&pool, warehouse.warehouse_id).await, vec![]);
 }
 
-/// `(task_id, status, attempt)` of every task row of the warehouse, sorted by status.
+/// A protected warehouse that still has a namespace reports the protection, not that it is not
+/// empty, so the user learns it before emptying the warehouse.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_protected_non_empty_warehouse_delete_reports_the_protection(pool: PgPool) {
+    let (ctx, warehouse) = setup_with_test_queues(pool.clone(), 1).await;
+    create_ns(
+        ctx.clone(),
+        warehouse.warehouse_id.to_string(),
+        "ns".to_string(),
+    )
+    .await;
+    ApiServer::set_warehouse_protection(
+        warehouse.warehouse_id,
+        true,
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap();
+
+    let query = DeleteWarehouseQuery::builder().build();
+    let err = delete_warehouse(&ctx, warehouse.warehouse_id, query)
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.r#type, "WarehouseProtected");
+    assert_eq!(err.error.code, 409);
+
+    let query = DeleteWarehouseQuery::builder().force().build();
+    let err = delete_warehouse(&ctx, warehouse.warehouse_id, query)
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.r#type, "WarehouseNotEmpty");
+    assert_eq!(err.error.code, 409);
+}
+
+/// `(task_id, status, attempt)` of every task row of the warehouse, sorted by status. Leaves out
+/// the `table_health` task that creating a table schedules.
 async fn task_attempts(pool: &PgPool, warehouse_id: WarehouseId) -> Vec<(Uuid, String, i32)> {
     sqlx::query_as(
-        r#"SELECT task_id, status::text, attempt FROM task WHERE warehouse_id = $1
+        r#"SELECT task_id, status::text, attempt FROM task
+           WHERE warehouse_id = $1 AND queue_name <> 'table_health'
            ORDER BY status::text COLLATE "C""#,
     )
     .bind(*warehouse_id)
@@ -648,20 +686,32 @@ async fn test_non_empty_warehouse_delete_keeps_cancel_queue_tasks(pool: PgPool) 
         expected_rows
     );
 
-    let query = DeleteWarehouseQuery::builder().build();
-    let err = delete_warehouse(&ctx, warehouse.warehouse_id, query)
+    // A worker holds the scheduled task's row. A delete that cancelled would wait for it.
+    let mut worker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM task WHERE task_id = $1 FOR UPDATE")
+        .bind(*scheduled)
+        .execute(&mut *worker)
         .await
-        .unwrap_err();
+        .unwrap();
+    let query = DeleteWarehouseQuery::builder().build();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        delete_warehouse(&ctx, warehouse.warehouse_id, query),
+    )
+    .await
+    .expect("the delete fails before it cancels a task")
+    .unwrap_err();
+    worker.rollback().await.unwrap();
     assert_eq!(err.error.r#type, "WarehouseNotEmpty");
     assert_eq!(err.error.code, 409);
-    // The cancellation rolled back with the failed delete.
     assert_eq!(
         task_attempts(&pool, warehouse.warehouse_id).await,
         expected_rows
     );
 }
 
-/// Every queue the built-in registration adds keeps the default: its tasks block the delete.
+/// Every queue the built-in registration adds keeps the default, so its tasks block the delete,
+/// except `table_health` and `table_health_enumeration`: the delete cancels their tasks.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_built_in_queue_tasks_block_warehouse_delete(pool: PgPool) {
     let (ctx, warehouse, _registry) = setup_with_registry(
@@ -681,13 +731,22 @@ async fn test_built_in_queue_tasks_block_warehouse_delete(pool: PgPool) {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
-        ["soft_deletion", "tabular_purge", "task_log_cleanup"]
+        [
+            "soft_deletion",
+            "table_health",
+            "table_health_enumeration",
+            "tabular_purge",
+            "task_log_cleanup"
+        ]
     );
 
     let warehouse_entity = TaskEntity::Warehouse {
         warehouse_id: warehouse.warehouse_id,
     };
-    for queue_name in built_in_queues {
+    for queue_name in built_in_queues.into_iter().filter(|queue_name| {
+        *queue_name != &*table_health_queue::QUEUE_NAME
+            && *queue_name != &*table_health_enumeration_queue::QUEUE_NAME
+    }) {
         let task_id = enqueue_entity(
             &ctx,
             queue_name,
@@ -726,4 +785,25 @@ async fn test_built_in_queue_tasks_block_warehouse_delete(pool: PgPool) {
             "{queue_name}"
         );
     }
+
+    for queue_name in [
+        &*table_health_queue::QUEUE_NAME,
+        &*table_health_enumeration_queue::QUEUE_NAME,
+    ] {
+        enqueue_entity(
+            &ctx,
+            queue_name,
+            &warehouse.project_id,
+            warehouse_entity.clone(),
+        )
+        .await;
+    }
+    let query = DeleteWarehouseQuery::builder().build();
+    delete_warehouse(&ctx, warehouse.warehouse_id, query)
+        .await
+        .unwrap();
+    assert_eq!(
+        task_rows(&pool, warehouse.warehouse_id).await,
+        Vec::<(String, String)>::new()
+    );
 }

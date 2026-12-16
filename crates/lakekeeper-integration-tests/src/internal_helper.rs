@@ -163,6 +163,12 @@ pub async fn put_memory_file(path: &str) {
     io.write(path, "data".into()).await.unwrap();
 }
 
+/// Length in bytes of the file at `path` in the in-memory storage of the test's thread.
+pub async fn memory_file_length(path: &str) -> i64 {
+    let io = memory_io_profile().file_io(None).await.unwrap();
+    io.read(path).await.unwrap().bytes.len().try_into().unwrap()
+}
+
 /// The files under `location` in the in-memory storage of the test's thread, sorted.
 pub async fn memory_files_under(location: &str) -> Vec<String> {
     let io = memory_io_profile().file_io(None).await.unwrap();

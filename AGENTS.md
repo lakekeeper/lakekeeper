@@ -37,6 +37,7 @@ Clippy runs with multiple feature flag combinations — don't just run `cargo cl
 | lakekeeper-alloc | crates/alloc | Allocator configuration and observability |
 | lakekeeper-bin | crates/lakekeeper-bin | Server binary |
 | lakekeeper-io | crates/io | Storage I/O (S3, GCS, Azure, etc.) |
+| lakekeeper-maintenance-rules | crates/maintenance-rules | Maintenance decision rules shared by table health and Plus |
 | lakekeeper-manifest | crates/manifest | Iceberg manifest reading: decoder, reader, parse slots |
 | iceberg-ext | crates/iceberg-ext | Iceberg format extensions |
 | lakekeeper-authz-openfga | crates/authz-openfga | OpenFGA authorization |
@@ -136,7 +137,7 @@ Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the re
 
 ## Downstream: Lakekeeper Plus
 
-Lakekeeper Plus (private repository) builds on this workspace, pinned to a git revision. It uses `lakekeeper`'s public API (`service`, `api`, `audit`, `__private`, the `test-utils` feature), `lakekeeper-storage-postgres`'s `ExtensionMigrations` and `lakekeeper-manifest`.
+Lakekeeper Plus (private repository) builds on this workspace, pinned to a git revision. It uses `lakekeeper`'s public API (`service`, `api`, `audit`, `__private`, the `test-utils` feature), `lakekeeper-storage-postgres`'s `ExtensionMigrations`, `lakekeeper-manifest` and `lakekeeper-maintenance-rules`.
 
 - Treat every `pub` item of these crates as API. A rename, removal or signature change breaks Plus at its next revision bump: name it in the PR description under `## Downstream follow-up`.
 - Table names starting with `ext_` are reserved for downstream extensions.

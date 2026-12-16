@@ -3924,6 +3924,7 @@ dependencies = [
  "lakekeeper",
  "lakekeeper-audit-macros",
  "lakekeeper-io",
+ "lakekeeper-maintenance-rules",
  "lakekeeper-manifest",
  "lazy-regex",
  "limes",
@@ -4196,6 +4197,15 @@ dependencies = [
  "uuid",
  "veil",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "lakekeeper-maintenance-rules"
+version = "0.15.0"
+dependencies = [
+ "iceberg",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

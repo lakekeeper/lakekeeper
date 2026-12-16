@@ -1039,7 +1039,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].task_id, task_ids[1]);
+        // Results come back in insert (key) order, not input order.
+        let project_task_id = results
+            .iter()
+            .find(|r| r.entity_id.is_none())
+            .unwrap()
+            .task_id;
+        assert_eq!(result[0].task_id, project_task_id);
     }
 
     #[lakekeeper_storage_postgres::db_test]

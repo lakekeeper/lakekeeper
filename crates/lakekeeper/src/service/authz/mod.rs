@@ -1129,6 +1129,10 @@ pub enum CatalogWarehouseAction {
     SetProtection,
     SetFormatVersionPolicy,
     GetEndpointStatistics,
+    /// List the health of every table in the warehouse, ranked, with the tables' sizes.
+    ListTableHealth,
+    /// Get the sizes of all tables in the warehouse, summed.
+    GetTableHealthTotals,
     /// Register files that are already in the warehouse's storage, for example orphaned files
     /// of a dropped table: register a table from an existing metadata file, or create a
     /// generic table on a location that holds files.
@@ -1189,7 +1193,7 @@ pub enum CatalogWarehouseAction {
 /// The warehouse actions enumerated for permission introspection (`GET
 /// /warehouse/{id}/actions`). The subtree grant actions are enumerated with the
 /// absent scope (the base-capability form).
-static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 29]> = LazyLock::new(|| {
+static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 31]> = LazyLock::new(|| {
     [
         CatalogWarehouseAction::CreateNamespace {
             name: None,
@@ -1216,6 +1220,8 @@ static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 29]> = LazyL
         CatalogWarehouseAction::SetProtection,
         CatalogWarehouseAction::SetFormatVersionPolicy,
         CatalogWarehouseAction::GetEndpointStatistics,
+        CatalogWarehouseAction::ListTableHealth,
+        CatalogWarehouseAction::GetTableHealthTotals,
         CatalogWarehouseAction::RegisterTable,
         CatalogWarehouseAction::RegisterView,
         CatalogWarehouseAction::ManageTags,
@@ -1230,7 +1236,7 @@ static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 29]> = LazyL
 impl CatalogWarehouseAction {
     /// Introspectable warehouse actions — see [`WAREHOUSE_ACTION_VARIANTS`].
     #[must_use]
-    pub fn variants() -> &'static [CatalogWarehouseAction; 29] {
+    pub fn variants() -> &'static [CatalogWarehouseAction; 31] {
         &WAREHOUSE_ACTION_VARIANTS
     }
 
@@ -1270,6 +1276,8 @@ impl CatalogWarehouseAction {
             | CatalogWarehouseAction::GetAllTasks
             | CatalogWarehouseAction::ControlAllTasks
             | CatalogWarehouseAction::GetEndpointStatistics
+            | CatalogWarehouseAction::ListTableHealth
+            | CatalogWarehouseAction::GetTableHealthTotals
             // Adds a table or a view, does not change the warehouse.
             | CatalogWarehouseAction::RegisterTable
             | CatalogWarehouseAction::RegisterView
@@ -1328,6 +1336,8 @@ impl EventAction for CatalogWarehouseAction {
             | Self::SetProtection { .. }
             | Self::SetFormatVersionPolicy { .. }
             | Self::GetEndpointStatistics { .. }
+            | Self::ListTableHealth { .. }
+            | Self::GetTableHealthTotals { .. }
             | Self::RegisterTable { .. }
             | Self::RegisterView { .. }
             | Self::ManageTags { .. }
@@ -1767,6 +1777,8 @@ pub enum CatalogTableAction {
     IncludeInList,
     Undrop,
     GetTasks,
+    /// Get the table's health: its sizes and findings.
+    GetHealth,
     ControlTasks,
     SetProtection,
     /// Attach/detach governance tags on this table.
@@ -1774,7 +1786,7 @@ pub enum CatalogTableAction {
     /// Can list the grants held on this table.
     ReadGrants,
 }
-static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 14]> = LazyLock::new(|| {
+static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 15]> = LazyLock::new(|| {
     [
         CatalogTableAction::Drop {
             force: false,
@@ -1791,6 +1803,7 @@ static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 14]> = LazyLock::new
         CatalogTableAction::IncludeInList,
         CatalogTableAction::Undrop,
         CatalogTableAction::GetTasks,
+        CatalogTableAction::GetHealth,
         CatalogTableAction::ControlTasks,
         CatalogTableAction::SetProtection,
         CatalogTableAction::ManageTags,
@@ -1799,7 +1812,7 @@ static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 14]> = LazyLock::new
 });
 impl CatalogTableAction {
     #[must_use]
-    pub fn variants() -> &'static [CatalogTableAction; 14] {
+    pub fn variants() -> &'static [CatalogTableAction; 15] {
         &TABLE_ACTION_VARIANTS
     }
 
@@ -1972,6 +1985,7 @@ impl EventAction for CatalogTableAction {
             | Self::IncludeInList { .. }
             | Self::Undrop { .. }
             | Self::GetTasks { .. }
+            | Self::GetHealth { .. }
             | Self::ControlTasks { .. }
             | Self::SetProtection { .. }
             | Self::ManageTags { .. }
@@ -2426,6 +2440,8 @@ pub enum CatalogWarehouseActionKind {
     SetProtection,
     SetFormatVersionPolicy,
     GetEndpointStatistics,
+    ListTableHealth,
+    GetTableHealthTotals,
     RegisterTable,
     RegisterView,
     ManageTags,
@@ -2460,6 +2476,8 @@ impl From<&CatalogWarehouseAction> for CatalogWarehouseActionKind {
             CatalogWarehouseAction::SetProtection => Self::SetProtection,
             CatalogWarehouseAction::SetFormatVersionPolicy => Self::SetFormatVersionPolicy,
             CatalogWarehouseAction::GetEndpointStatistics => Self::GetEndpointStatistics,
+            CatalogWarehouseAction::ListTableHealth => Self::ListTableHealth,
+            CatalogWarehouseAction::GetTableHealthTotals => Self::GetTableHealthTotals,
             CatalogWarehouseAction::RegisterTable => Self::RegisterTable,
             CatalogWarehouseAction::RegisterView => Self::RegisterView,
             CatalogWarehouseAction::ManageTags => Self::ManageTags,
@@ -2540,6 +2558,7 @@ pub enum CatalogTableActionKind {
     IncludeInList,
     Undrop,
     GetTasks,
+    GetHealth,
     ControlTasks,
     SetProtection,
     ManageTags,
@@ -2558,6 +2577,7 @@ impl From<&CatalogTableAction> for CatalogTableActionKind {
             CatalogTableAction::IncludeInList => Self::IncludeInList,
             CatalogTableAction::Undrop => Self::Undrop,
             CatalogTableAction::GetTasks => Self::GetTasks,
+            CatalogTableAction::GetHealth => Self::GetHealth,
             CatalogTableAction::ControlTasks => Self::ControlTasks,
             CatalogTableAction::SetProtection => Self::SetProtection,
             CatalogTableAction::ManageTags => Self::ManageTags,

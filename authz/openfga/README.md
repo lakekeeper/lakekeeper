@@ -4,6 +4,26 @@
 
 `ADDS_TUPLES` indicates whether new tuples are added to the store during the migration.
 
+## `v4.17`
+
+```text
+MODIFIES_TUPLES: FALSE
+ADDS_TUPLES:     FALSE
+```
+
+Adds the rights to view table health. No tuple is written, rewritten or backfilled.
+
+`warehouse`:
+
+- Add `can_list_table_health` (from `describe_effective`). The ranking shows the health and sizes of every table in the warehouse, without a check per table.
+- Add `can_get_table_health_totals` (from `describe_effective`). The totals sum the sizes of every table in the warehouse.
+
+`lakekeeper_table`:
+
+- Add `can_get_health` (from `describe_effective`). The health of one table: its sizes and findings.
+
+During a rolling upgrade from `v4.16`, pods of the previous release do not serve the table health routes, so they never ask these relations.
+
 ## `v4.16`
 
 ```text
