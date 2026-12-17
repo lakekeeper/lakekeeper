@@ -1,9 +1,11 @@
 //! Table health: sizes and findings of the Iceberg tables in a warehouse.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt as _;
+use iceberg_ext::catalog::rest::ErrorModel;
+use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -18,14 +20,18 @@ use crate::{
     },
     server::UnfilteredPage,
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogStore, CatalogTableHealthOps, CatalogTaskOps,
-        SecretStore, State, TableId, TableInfo, TabularListFlags, Transaction, WarehouseStatus,
+        ArcResolvedWarehouse, CachePolicy, CatalogStore, CatalogTableHealthOps, CatalogTabularOps,
+        CatalogTaskOps, SecretStore, State, TableId, TableInfo, TabularId, TabularListFlags,
+        Transaction, ViewOrTableInfo, WarehouseStatus,
         authz::{
-            AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogTableAction,
-            CatalogWarehouseAction,
+            AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps,
+            CatalogTableAction, CatalogWarehouseAction,
         },
-        events::APIEventContext,
-        requested_objects::{resolve_table_by_id, resolve_warehouse_by_id},
+        events::{APIEventContext, context::authz_to_error_no_audit},
+        requested_objects::{
+            WarehouseDecisionScope, resolve_parents_of_tabulars, resolve_table_by_id,
+            resolve_warehouse_by_id,
+        },
         tasks::{TaskFilter, TaskId, TaskInfo, table_health_queue::QUEUE_NAME},
     },
 };
@@ -344,15 +350,18 @@ where
             warehouse_id,
             CatalogWarehouseAction::ListTableHealth,
         );
-        // The ranking shows every table's health without a per-table check.
+        // With `ListEverything` the ranking shows every table; without it, the tables the caller
+        // may get the health of.
         let authz_result = authorize_warehouse_health_action(
             &context.v1_state,
             &event_ctx,
             WarehouseStatus::active(),
         )
         .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
-        let catalog = context.v1_state.catalog;
+        let (event_ctx, (warehouse, can_list_everything)) =
+            event_ctx.record_authorization_result(authz_result)?;
+        let v1_state = &context.v1_state;
+        let request_metadata = event_ctx.request_metadata().clone();
 
         // ------------------- Business Logic -------------------
         let ListTableHealthQuery {
@@ -364,7 +373,7 @@ where
         let (tables, _, next_page_token) = crate::server::fetch_until_full_page::<_, _, _, C>(
             pagination_query.page_size,
             pagination_query.page_token,
-            catalog,
+            v1_state.catalog.clone(),
             |page_size, page_token, t| {
                 async move {
                     C::list_table_health(
@@ -382,10 +391,23 @@ where
                 .boxed()
             },
             |page_size, page| {
+                let request_metadata = request_metadata.clone();
+                let warehouse = &warehouse;
+                let event_ctx = &event_ctx;
                 async move {
                     let (ids, summaries, tokens): (Vec<_>, Vec<_>, Vec<_>) =
                         itertools::multiunzip(page.into_iter_with_page_tokens());
-                    let allowed = vec![true; ids.len()];
+                    let allowed = if can_list_everything {
+                        vec![true; ids.len()]
+                    } else {
+                        may_get_health(v1_state, warehouse, &request_metadata, &ids)
+                            .await?
+                            .ok_or_else(|| {
+                                event_ctx.record_late_authorization_failure(
+                                    AuthZCannotUseWarehouseId::new_not_found(warehouse_id),
+                                )
+                            })?
+                    };
                     Ok(UnfilteredPage::new(
                         summaries,
                         ids,
@@ -462,14 +484,31 @@ where
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
             warehouse_id,
-            CatalogWarehouseAction::GetTableHealthTotals,
+            // The totals sum every table's sizes, so they need `ListEverything` too.
+            vec![
+                CatalogWarehouseAction::GetTableHealthTotals,
+                CatalogWarehouseAction::ListEverything,
+            ],
         );
-        // The totals sum every table's sizes without a per-table check.
-        let authz_result = authorize_warehouse_health_action(
-            &context.v1_state,
-            &event_ctx,
-            WarehouseStatus::active_and_inactive(),
-        )
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Use,
+                WarehouseStatus::active_and_inactive(),
+                warehouse_id,
+            )
+            .await?;
+            context
+                .v1_state
+                .authz
+                .require_warehouse_actions(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(())
+        }
         .await;
         let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
@@ -478,7 +517,8 @@ where
     }
 }
 
-/// Requires the event's warehouse action on the warehouse, in one of `status`.
+/// Requires the event's warehouse action on the warehouse, in one of `status`. Returns whether
+/// `ListEverything` is allowed.
 async fn authorize_warehouse_health_action<
     A: Authorizer + Clone,
     C: CatalogStore,
@@ -491,7 +531,7 @@ async fn authorize_warehouse_health_action<
         CatalogWarehouseAction,
     >,
     status: &[WarehouseStatus],
-) -> std::result::Result<(), AuthZError> {
+) -> std::result::Result<(WarehouseDecisionScope, bool), AuthZError> {
     let warehouse = resolve_warehouse_by_id(
         state,
         CachePolicy::Use,
@@ -499,15 +539,62 @@ async fn authorize_warehouse_health_action<
         *event_ctx.user_provided_entity(),
     )
     .await?;
-    state
+    let (warehouse, [can_list_everything]) = state
         .authz
-        .require_warehouse_action(
+        .require_warehouse_actions_and_decide(
             event_ctx.request_metadata(),
             warehouse,
-            event_ctx.action().clone(),
+            None,
+            &[event_ctx.action().clone()],
+            [CatalogWarehouseAction::ListEverything],
         )
         .await?;
-    Ok(())
+    Ok((warehouse, can_list_everything))
+}
+
+/// Whether the caller may get the health of each table of `ids`, in that order. A table dropped
+/// since `ids` was read is not allowed. `None` if the warehouse is gone.
+async fn may_get_health<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse: &WarehouseDecisionScope,
+    metadata: &RequestMetadata,
+    ids: &[TableId],
+) -> Result<Option<Vec<bool>>> {
+    let tabular_ids = ids.iter().copied().map(TabularId::from).collect_vec();
+    let tables = C::get_tabular_infos_by_id(
+        warehouse.warehouse().warehouse_id,
+        &tabular_ids,
+        TabularListFlags::all(),
+        state.catalog.clone(),
+    )
+    .await
+    .map_err(ErrorModel::from)?
+    .into_iter()
+    .filter_map(ViewOrTableInfo::into_table_info)
+    .collect_vec();
+    let Some(batch) = resolve_parents_of_tabulars(state, warehouse, &tables)
+        .await
+        .map_err(ErrorModel::from)?
+    else {
+        return Ok(None);
+    };
+    let decisions = state
+        .authz
+        .are_allowed_table_actions_in_batch(
+            metadata,
+            &batch,
+            &tables,
+            CatalogTableAction::GetHealth,
+        )
+        .await
+        .map_err(authz_to_error_no_audit)?
+        .into_allowed();
+    let allowed: HashSet<TableId> = tables
+        .iter()
+        .zip(decisions)
+        .filter_map(|(table, allowed)| allowed.then_some(table.tabular_id))
+        .collect();
+    Ok(Some(ids.iter().map(|id| allowed.contains(id)).collect()))
 }
 
 /// Requires `GetHealth` on the table, and says whether the caller may also see its tasks:

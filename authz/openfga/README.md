@@ -15,7 +15,7 @@ Adds the rights to view table health. No tuple is written, rewritten or backfill
 
 `warehouse`:
 
-- Add `can_list_table_health` (from `describe_effective`). The ranking shows the health and sizes of every table in the warehouse, without a check per table.
+- Add `can_list_table_health` (from `describe_effective`). The ranking shows the health and sizes of every table in the warehouse.
 - Add `can_get_table_health_totals` (from `describe_effective`). The totals sum the sizes of every table in the warehouse.
 
 `lakekeeper_table`:

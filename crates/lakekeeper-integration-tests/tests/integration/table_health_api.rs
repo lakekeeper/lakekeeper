@@ -196,8 +196,8 @@ async fn totals(setup: &Setup) -> lakekeeper::api::Result<GetTableHealthTotalsRe
     .await
 }
 
-/// The ranking pages through every table, and needs `ListTableHealth` on the warehouse: a table
-/// the caller may not see is still listed.
+/// The ranking pages through the tables and needs `ListTableHealth` on the warehouse. With
+/// `ListEverything` it lists every table; without it, only those the caller may get the health of.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_ranking_needs_list_table_health(pool: PgPool) {
     let setup = setup(pool.clone()).await;
@@ -214,7 +214,9 @@ async fn test_ranking_needs_list_table_health(pool: PgPool) {
 
     setup.authz.block_can_list_everything();
     setup.authz.block_action("warehouse:GetMetadata");
-    assert_eq!(ranking(&setup).await, tables);
+    assert_eq!(ranking(&setup).await, vec![tables[0], tables[2]]);
+    setup.authz.block_action("table:GetHealth");
+    assert_eq!(ranking(&setup).await, Vec::<TableId>::new());
     setup.authz.block_action("warehouse:ListTableHealth");
     let error = Api::list_table_health(
         setup.warehouse_id,
@@ -460,8 +462,11 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
     assert_eq!(totals(&setup).await.unwrap(), measured_totals);
 
     setup.authz.block_action("warehouse:GetMetadata");
-    setup.authz.block_action("warehouse:ListEverything");
     assert_eq!(totals(&setup).await.unwrap(), measured_totals);
+    // The sums cover every table.
+    setup.authz.block_action("warehouse:ListEverything");
+    assert_eq!(totals(&setup).await.unwrap_err().error.code, 403);
+    setup.authz.unblock_action("warehouse:ListEverything");
     setup.authz.block_action("warehouse:GetTableHealthTotals");
     assert_eq!(totals(&setup).await.unwrap_err().error.code, 403);
 }
