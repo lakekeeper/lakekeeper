@@ -296,8 +296,10 @@ jobs:
           - 5432:5432
     env:
       RUSTFLAGS: --cfg tracing_unstable -D warnings -C debuginfo=0
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      GCS_CREDENTIAL: ${{ secrets.GCS_CREDENTIAL }}
+      # Step conditions cannot read secrets, and a secret in `env` would reach every step.
+      # These flags tell the conditions whether a secret is set.
+      HAS_AZURE_LOGIN: ${{ secrets.AZURE_CLIENT_ID != '' }}
+      HAS_GCS_CREDENTIAL: ${{ secrets.GCS_CREDENTIAL != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -345,13 +347,13 @@ jobs:
           docker exec minio /usr/bin/mc version enable local/tests-versioned
 
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        if: ${{ env.AZURE_CLIENT_ID != '' }}
+        if: ${{ env.HAS_AZURE_LOGIN == 'true' }}
         with:
           creds: '{"clientId":"${{ secrets.AZURE_CLIENT_ID }}","clientSecret":"${{ secrets.AZURE_CLIENT_SECRET }}","tenantId":"${{ secrets.AZURE_TENANT_ID }}"}'
           allow-no-subscriptions: true
 
       - name: Write gcp credential to file
-        if: ${{ env.GCS_CREDENTIAL != '' }}
+        if: ${{ env.HAS_GCS_CREDENTIAL == 'true' }}
         run: echo '${{ secrets.GCS_CREDENTIAL }}' > /tmp/gcs.json
         shell: bash
 

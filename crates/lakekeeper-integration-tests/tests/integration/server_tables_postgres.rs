@@ -7,9 +7,10 @@ use http::StatusCode;
 use iceberg::{
     NamespaceIdent, TableIdent, TableUpdate,
     spec::{
-        EncryptedKey, FormatVersion, MAIN_BRANCH, NestedField, Operation, PrimitiveType, Schema,
-        Snapshot, SnapshotReference, SnapshotRetention, Summary, TableMetadata, TableProperties,
-        Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
+        EncryptedKey, FormatVersion, GeographyType, GeometryType, MAIN_BRANCH, NestedField,
+        Operation, PrimitiveType, Schema, Snapshot, SnapshotReference, SnapshotRetention, Summary,
+        TableMetadata, TableProperties, Transform, Type, UnboundPartitionField,
+        UnboundPartitionSpec, geospatial::EdgeInterpolationAlgorithm,
     },
 };
 use iceberg_ext::catalog::rest::{
@@ -1120,6 +1121,134 @@ async fn test_table_v3(pg_pool: PgPool) {
             final_table.metadata.location()
         )
     );
+}
+
+/// Geometry and geography columns survive create, load and schema evolution with their exact CRS
+/// text and edge interpolation algorithm.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_table_v3_geospatial_columns(pg_pool: PgPool) {
+    let (ctx, ns, ns_params, _) = table_test_setup(pg_pool).await;
+    let geometry = Type::Primitive(PrimitiveType::Geometry(
+        GeometryType::new(Some("srid:3857".to_string())).unwrap(),
+    ));
+    let geography = Type::Primitive(PrimitiveType::Geography(
+        GeographyType::new(
+            Some("EPSG:4326".to_string()),
+            EdgeInterpolationAlgorithm::Karney,
+        )
+        .unwrap(),
+    ));
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::optional(2, "geom", geometry.clone()).into(),
+            NestedField::optional(3, "geog", geography.clone()).into(),
+        ])
+        .build()
+        .unwrap();
+    let mut create_request = create_table_request_with_format("geo_table", Some(FormatVersion::V3));
+    create_request.schema = schema;
+
+    let created = CatalogServer::create_table(
+        ns_params.clone(),
+        create_request,
+        DataAccess {
+            vended_credentials: true,
+            remote_signing: false,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.metadata.format_version(), FormatVersion::V3);
+
+    let loaded = load_table(&ctx, &ns_params, "geo_table").await;
+    let loaded_schema = loaded.metadata.current_schema();
+    assert_eq!(
+        *loaded_schema.field_by_name("geom").unwrap().field_type,
+        geometry
+    );
+    assert_eq!(
+        *loaded_schema.field_by_name("geog").unwrap().field_type,
+        geography
+    );
+    assert_exact_geo_columns(loaded_schema);
+
+    // Evolve the schema with a second geometry column that uses the default CRS.
+    let default_geometry = Type::Primitive(PrimitiveType::Geometry(GeometryType::default()));
+    let evolved = Schema::builder()
+        .with_schema_id(1)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::optional(2, "geom", geometry.clone()).into(),
+            NestedField::optional(3, "geog", geography.clone()).into(),
+            NestedField::optional(4, "geom_default", default_geometry.clone()).into(),
+        ])
+        .build()
+        .unwrap();
+    let table_ident = TableIdent {
+        namespace: ns.namespace.clone(),
+        name: "geo_table".to_string(),
+    };
+    commit_table_changes(
+        &ctx,
+        &ns_params,
+        &table_ident,
+        vec![
+            TableUpdate::AddSchema { schema: evolved },
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+        ],
+    )
+    .await;
+
+    let reloaded = load_table(&ctx, &ns_params, "geo_table").await;
+    let reloaded_schema = reloaded.metadata.current_schema();
+    assert_eq!(reloaded_schema.schema_id(), 1);
+    assert_eq!(
+        *reloaded_schema.field_by_name("geom").unwrap().field_type,
+        geometry
+    );
+    assert_eq!(
+        *reloaded_schema.field_by_name("geog").unwrap().field_type,
+        geography
+    );
+    assert_eq!(
+        *reloaded_schema
+            .field_by_name("geom_default")
+            .unwrap()
+            .field_type,
+        default_geometry
+    );
+    assert_exact_geo_columns(reloaded_schema);
+    assert_eq!(
+        geometry_field(reloaded_schema, "geom_default").crs(),
+        "OGC:CRS84"
+    );
+}
+
+/// Asserts the exact CRS text and algorithm of the `geom` and `geog` columns of
+/// `test_table_v3_geospatial_columns`. `PartialEq` on the geo types compares the CRS ignoring
+/// upper and lower case.
+fn assert_exact_geo_columns(schema: &Schema) {
+    assert_eq!(geometry_field(schema, "geom").crs(), "srid:3857");
+    let geog = geography_field(schema, "geog");
+    assert_eq!(geog.crs(), "EPSG:4326");
+    assert_eq!(geog.algorithm(), EdgeInterpolationAlgorithm::Karney);
+}
+
+fn geometry_field<'a>(schema: &'a Schema, name: &str) -> &'a GeometryType {
+    match &*schema.field_by_name(name).unwrap().field_type {
+        Type::Primitive(PrimitiveType::Geometry(geometry)) => geometry,
+        other => panic!("column {name} is not a geometry: {other:?}"),
+    }
+}
+
+fn geography_field<'a>(schema: &'a Schema, name: &str) -> &'a GeographyType {
+    match &*schema.field_by_name(name).unwrap().field_type {
+        Type::Primitive(PrimitiveType::Geography(geography)) => geography,
+        other => panic!("column {name} is not a geography: {other:?}"),
+    }
 }
 
 #[lakekeeper_storage_postgres::db_test]
