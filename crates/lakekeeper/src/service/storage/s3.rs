@@ -17,6 +17,8 @@ use iceberg_ext::{
         table::{TableProperties, client, creds, custom, s3, signer},
     },
 };
+#[cfg(feature = "s3-signer")]
+use lakekeeper_io::s3::S3UrlStyle;
 use lakekeeper_io::{
     InvalidLocationError, Location, S3_CUSTOM_SCHEMES,
     s3::{
@@ -156,18 +158,17 @@ pub struct S3Profile {
     #[serde(default)]
     #[builder(default, setter(strip_option))]
     pub allow_object_tagging: Option<bool>,
-    /// S3 URL style detection mode for remote signing.
-    /// One of `auto`, `path-style`, `virtual-host`.
-    /// Default: `auto`. When set to `auto`, Lakekeeper will first try to parse the URL as
-    /// `virtual-host` and then attempt `path-style`.
-    /// `path` assumes the bucket name is the first path segment in the URL. `virtual-host`
-    /// assumes the bucket name is the first subdomain if it is preceding `.s3` or `.s3-`.
+    /// S3 URL style detection mode for remote signing: how Lakekeeper reads the bucket from the
+    /// URL of a request to sign. One of `auto`, `path` or `virtual_host`. Default: `auto`.
+    /// `path` uses the first path segment as the bucket name. `virtual_host` uses the first part
+    /// of the host name. `auto` uses the part of the host name before `.s3.` or `.s3-` (or the
+    /// first part for Cloudflare R2), and otherwise the first path segment.
     ///
     /// Examples
     ///
     /// Virtual host:
     ///   - <https://bucket.s3.endpoint.com/bar/a/key>
-    ///   - <https://bucket.s3-eu-central-1.amazonaws.com/file>
+    ///   - <https://bucket.s3.eu-central-1.amazonaws.com/file>
     ///
     /// Path style:
     ///   - <https://s3.endpoint.com/bucket/bar/a/key>
@@ -315,6 +316,24 @@ impl S3Profile {
             .chain(self.endpoint.as_ref().and_then(host_of))
             .chain(self.sts_endpoint.as_ref().and_then(host_of))
             .collect()
+    }
+
+    /// The URLs at which the storage serves the bucket of this profile in `style`, see
+    /// [`S3Settings::bucket_urls`].
+    ///
+    /// With a custom endpoint and `path-style-access`, there are no virtual-host URLs: such a
+    /// store may serve buckets only by path and ignore the bucket in the host. Without
+    /// `path-style-access`, Lakekeeper's own client uses virtual-host style, so a store that
+    /// works with Lakekeeper takes the bucket from the host.
+    #[cfg(feature = "s3-signer")]
+    pub(crate) fn bucket_urls(&self, style: S3UrlStyle) -> Vec<url::Url> {
+        if style == S3UrlStyle::VirtualHost
+            && self.endpoint.is_some()
+            && self.path_style_access == Some(true)
+        {
+            return Vec::new();
+        }
+        storage_profile_to_s3_settings(self).bucket_urls(&self.bucket, style)
     }
 
     /// Allow alternate schemes for S3 locations.
@@ -1730,8 +1749,9 @@ fn escape_iam_glob_literal(value: &str) -> String {
 
 /// Until when the cache treats a signing identity as valid. Static keys of the system identity,
 /// for example from the environment, carry no expiry and count as valid for
-/// [`STATIC_SIGNING_IDENTITY_VALIDITY`], so the cache serves them for half of it and picks up a
-/// rotated key within that time.
+/// [`STATIC_SIGNING_IDENTITY_VALIDITY`], so the cache serves them for half of it.
+/// [`S3Settings::get_sdk_config`] reuses the config they come from for up to 5 minutes, so a key
+/// changed in the AWS profile files is used within 10 minutes.
 fn signing_identity_valid_until(
     expiration: Option<SystemTime>,
     system_now: SystemTime,
@@ -3298,8 +3318,8 @@ pub(crate) mod test {
         (format!("http://{addr}/").parse().unwrap(), calls)
     }
 
-    /// A profile that signs with a role assumed through `sts`. The role is unique, so the
-    /// process-wide cache holds nothing for it yet.
+    /// A profile that signs with a role assumed through `sts`. The role is unique, so no
+    /// process-wide cache holds anything for it yet.
     fn assume_role_profile(sts: url::Url) -> S3Profile {
         S3Profile::builder()
             .bucket("test-bucket".to_string())

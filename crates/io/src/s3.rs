@@ -11,7 +11,7 @@ use aws_config::{
 use aws_sdk_s3::config::{
     IdentityCache, RequestChecksumCalculation, SharedAsyncSleep, SharedCredentialsProvider,
     SharedHttpClient,
-    endpoint::{DefaultResolver, Params, ResolveEndpoint},
+    endpoint::{DefaultResolver, Params, ParamsBuilder, ResolveEndpoint},
     http::HttpRequest,
     retry::RetryPartition,
 };
@@ -107,22 +107,26 @@ static TOKIO_SLEEP: LazyLock<Arc<dyn sleep::AsyncSleep>> =
 static SLEEP_IMPL: LazyLock<SharedAsyncSleep> =
     LazyLock::new(|| SharedAsyncSleep::from(TOKIO_SLEEP.clone()));
 
-/// Shared identity cache for system identity (IMDS/ECS task role).
-/// Safe as a global static because there is only one system identity,
-/// so only one cache partition is ever created.
-static SYSTEM_IDENTITY_CACHE: LazyLock<aws_sdk_s3::config::SharedIdentityCache> =
-    LazyLock::new(|| IdentityCache::lazy().build());
+/// Holds the SDK configs of the system identity and of assumed roles. Clients built from equal
+/// settings and an equal credential share one config, and with it the credentials provider and
+/// the credentials it loaded. The key holds the whole credential, an access key's secret
+/// included, so only a caller with the same secret gets the same config. An entry lives for 5
+/// minutes. A config built after that loads its credentials again, so it uses keys changed in the
+/// AWS profile files.
+static SHARED_SDK_CONFIGS: LazyLock<moka::future::Cache<(S3Settings, Option<S3Auth>), SdkConfig>> =
+    LazyLock::new(|| {
+        moka::future::Cache::builder()
+            .max_capacity(1000)
+            .time_to_live(Duration::from_mins(5))
+            .build()
+    });
 
 /// Macro to apply common AWS configuration to any builder that supports these methods.
-/// Uses `no_cache` by default to avoid the unbounded partition growth described in
-/// `<https://github.com/smithy-lang/smithy-rs/issues/4340>`.
-/// Pass `system_identity` to use a shared cache for IMDS/ECS credential resolution.
+/// Without an identity cache argument it uses `no_cache`, which suits static keys and requests
+/// without credentials.
 macro_rules! apply_aws_config {
     ($builder:expr, $region:expr) => {
         apply_aws_config!($builder, $region, IdentityCache::no_cache())
-    };
-    ($builder:expr, $region:expr, system_identity) => {
-        apply_aws_config!($builder, $region, SYSTEM_IDENTITY_CACHE.clone())
     };
     ($builder:expr, $region:expr, $identity_cache:expr) => {
         $builder
@@ -177,7 +181,16 @@ pub struct S3AccessKeyAuth {
     pub external_id: Option<String>,
 }
 
-#[derive(Debug, Eq, Clone, PartialEq, typed_builder::TypedBuilder)]
+/// Where an S3 URL names the bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3UrlStyle {
+    /// The first path segment names the bucket.
+    Path,
+    /// The host names the bucket.
+    VirtualHost,
+}
+
+#[derive(Debug, Eq, Clone, PartialEq, Hash, typed_builder::TypedBuilder)]
 pub struct S3Settings {
     // -------- AWS Settings for multiple services --------
     #[builder(default)]
@@ -248,21 +261,61 @@ impl S3Settings {
     /// from these settings.
     #[must_use]
     pub fn bucket_host(&self, bucket: &str) -> Option<url::Host> {
-        let mut params = Params::builder()
-            .bucket(bucket)
-            .region(self.region.clone())
+        let params = self
+            .endpoint_params(bucket)
             .force_path_style(self.path_style_access.unwrap_or(false));
-        if let Some(endpoint) = &self.endpoint {
-            params = params.endpoint(endpoint.to_string());
+        resolve_endpoint(params)?.host().map(|host| host.to_owned())
+    }
+
+    /// The URLs the SDK builds for `bucket` in `style`. Besides the default endpoint, they
+    /// include the endpoints a client can turn on: the global endpoint in us-east-1, and the
+    /// dual-stack, FIPS and transfer acceleration endpoints. A custom endpoint has none of these.
+    /// There are no virtual-host URLs if the bucket cannot be part of a host name, as with a
+    /// bucket name with dots over https or with an IP endpoint.
+    #[must_use]
+    pub fn bucket_urls(&self, bucket: &str, style: S3UrlStyle) -> Vec<url::Url> {
+        let variants: [fn(ParamsBuilder) -> ParamsBuilder; 7] = [
+            |params| params,
+            |params| params.use_global_endpoint(true),
+            |params| params.use_dual_stack(true),
+            |params| params.use_fips(true),
+            |params| params.use_fips(true).use_dual_stack(true),
+            |params| params.accelerate(true),
+            |params| params.accelerate(true).use_dual_stack(true),
+        ];
+        let resolve = |path_style: bool| {
+            variants
+                .into_iter()
+                .filter_map(|variant| {
+                    resolve_endpoint(variant(
+                        self.endpoint_params(bucket).force_path_style(path_style),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut urls = match style {
+            S3UrlStyle::Path => resolve(true),
+            S3UrlStyle::VirtualHost => {
+                // The SDK falls back to path style where the bucket cannot be part of the host.
+                let path_style_urls = resolve(true);
+                resolve(false)
+                    .into_iter()
+                    .filter(|url| !path_style_urls.contains(url))
+                    .collect()
+            }
+        };
+        urls.sort();
+        urls.dedup();
+        urls
+    }
+
+    /// The endpoint resolver parameters for requests on `bucket`.
+    fn endpoint_params(&self, bucket: &str) -> ParamsBuilder {
+        let params = Params::builder().bucket(bucket).region(self.region.clone());
+        match &self.endpoint {
+            Some(endpoint) => params.endpoint(endpoint.to_string()),
+            None => params,
         }
-        let params = params.build().ok()?;
-        // The default resolver answers without waiting.
-        let endpoint = DefaultResolver::new()
-            .resolve_endpoint(&params)
-            .now_or_never()?
-            .ok()?;
-        let url = url::Url::parse(endpoint.url()).ok()?;
-        url.host().map(|host| host.to_owned())
     }
 
     /// Names the S3 service: the origin of its endpoint, or the AWS region.
@@ -273,7 +326,24 @@ impl S3Settings {
         )
     }
 
+    /// The SDK config for these settings and `s3_credential`. If they use the system identity or
+    /// assume a role, calls with equal settings and an equal credential share one config for up to
+    /// 5 minutes, so the credentials are not loaded again for every client.
     pub async fn get_sdk_config(&self, s3_credential: Option<&S3Auth>) -> SdkConfig {
+        let shared = self.assume_role_arn.is_some()
+            || matches!(s3_credential, Some(S3Auth::AwsSystemIdentity(_)));
+        if !shared {
+            return self.load_sdk_config(s3_credential).await;
+        }
+        SHARED_SDK_CONFIGS
+            .get_with(
+                (self.clone(), s3_credential.cloned()),
+                self.load_sdk_config(s3_credential),
+            )
+            .await
+    }
+
+    async fn load_sdk_config(&self, s3_credential: Option<&S3Auth>) -> SdkConfig {
         let S3Settings {
             assume_role_arn,
             sts_session_tags,
@@ -315,8 +385,11 @@ impl S3Settings {
             Some(S3Auth::AwsSystemIdentity(S3AwsSystemIdentityAuth {
                 external_id: _, // External ID handled below in this function in the assume role path
             })) => {
-                let mut builder =
-                    apply_aws_config!(aws_config::from_env(), region, system_identity);
+                let mut builder = apply_aws_config!(
+                    aws_config::from_env(),
+                    region,
+                    IdentityCache::lazy().build()
+                );
                 if let Some(endpoint) = endpoint {
                     builder = builder.endpoint_url(endpoint.to_string());
                 }
@@ -361,7 +434,6 @@ impl S3Settings {
             let assume_role_provider = Box::pin(assume_role_provider.build()).await;
 
             // The provider calls STS on every request, so this config caches its credentials.
-            // The cache belongs to the clients built from this config and goes away with them.
             sdk_config
                 .into_builder()
                 .credentials_provider(SharedCredentialsProvider::new(assume_role_provider))
@@ -452,6 +524,18 @@ pub(crate) fn is_checksum_required(operation: &str) -> bool {
     )
 }
 
+/// The URL the SDK sends a request with these parameters to. `None` if the SDK cannot build an
+/// endpoint from them.
+fn resolve_endpoint(params: ParamsBuilder) -> Option<url::Url> {
+    let params = params.build().ok()?;
+    // The default resolver answers without waiting.
+    let endpoint = DefaultResolver::new()
+        .resolve_endpoint(&params)
+        .now_or_never()?
+        .ok()?;
+    url::Url::parse(endpoint.url()).ok()
+}
+
 /// Validate the S3 region.
 ///
 /// # Errors
@@ -495,6 +579,125 @@ mod tests {
         assert_eq!(
             settings("https://10.1.2.3:9000", None).bucket_host("bucket"),
             Some(url::Host::Ipv4([10, 1, 2, 3].into()))
+        );
+    }
+
+    #[test]
+    fn bucket_urls_list_the_endpoints_of_the_bucket() {
+        let urls = |settings: &S3Settings, bucket: &str, style: S3UrlStyle| {
+            settings
+                .bucket_urls(bucket, style)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let aws = S3Settings::builder()
+            .region("us-east-1".to_string())
+            .build();
+        assert_eq!(
+            urls(&aws, "bucket", S3UrlStyle::VirtualHost),
+            [
+                "https://bucket.s3-accelerate.amazonaws.com/",
+                "https://bucket.s3-accelerate.dualstack.amazonaws.com/",
+                "https://bucket.s3-fips.dualstack.us-east-1.amazonaws.com/",
+                "https://bucket.s3-fips.us-east-1.amazonaws.com/",
+                "https://bucket.s3.amazonaws.com/",
+                "https://bucket.s3.dualstack.us-east-1.amazonaws.com/",
+                "https://bucket.s3.us-east-1.amazonaws.com/",
+            ]
+        );
+        assert_eq!(
+            urls(&aws, "bucket", S3UrlStyle::Path),
+            [
+                "https://s3-fips.dualstack.us-east-1.amazonaws.com/bucket",
+                "https://s3-fips.us-east-1.amazonaws.com/bucket",
+                "https://s3.amazonaws.com/bucket",
+                "https://s3.dualstack.us-east-1.amazonaws.com/bucket",
+                "https://s3.us-east-1.amazonaws.com/bucket",
+            ]
+        );
+        // Over https, a bucket name with dots cannot be a subdomain.
+        assert!(urls(&aws, "lake.data.prod", S3UrlStyle::VirtualHost).is_empty());
+
+        let minio = settings("http://minio.example.com:9000", None);
+        assert_eq!(
+            urls(&minio, "bucket", S3UrlStyle::VirtualHost),
+            ["http://bucket.minio.example.com:9000/"]
+        );
+        assert_eq!(
+            urls(&minio, "bucket", S3UrlStyle::Path),
+            ["http://minio.example.com:9000/bucket"]
+        );
+
+        let ip = settings("http://192.168.1.5:9000", None);
+        assert!(urls(&ip, "192", S3UrlStyle::VirtualHost).is_empty());
+        assert_eq!(
+            urls(&ip, "192", S3UrlStyle::Path),
+            ["http://192.168.1.5:9000/192"]
+        );
+    }
+
+    /// The cache partition of the credentials provider in the SDK config. The SDK caches
+    /// credentials per provider, so a new provider would load them again.
+    async fn partition(
+        settings: &S3Settings,
+        auth: &S3Auth,
+    ) -> Option<aws_smithy_runtime_api::client::identity::IdentityCachePartition> {
+        use aws_smithy_runtime_api::client::identity::ResolveIdentity as _;
+
+        settings
+            .get_sdk_config(Some(auth))
+            .await
+            .credentials_provider()
+            .unwrap()
+            .cache_partition()
+    }
+
+    #[tokio::test]
+    async fn sdk_configs_are_shared_per_settings_and_credential() {
+        let system_identity = |external_id: &str| {
+            S3Auth::AwsSystemIdentity(S3AwsSystemIdentityAuth {
+                external_id: Some(external_id.to_string()),
+            })
+        };
+        let access_key = |secret: &str| {
+            S3Auth::AccessKey(
+                S3AccessKeyAuth::builder()
+                    .aws_access_key_id("AKIAEXAMPLE".to_string())
+                    .aws_secret_access_key(secret.to_string())
+                    .external_id(Some("lakekeeper".to_string()))
+                    .build(),
+            )
+        };
+        let direct = settings("https://s3.example.com", None);
+        let mut assume_role = direct.clone();
+        assume_role.assume_role_arn = Some("arn:aws:iam::123456789012:role/lakekeeper".to_string());
+
+        let direct_identity = partition(&direct, &system_identity("a")).await;
+        let assumed_by_identity = partition(&assume_role, &system_identity("a")).await;
+        let assumed_by_key = partition(&assume_role, &access_key("secret-a")).await;
+        assert_eq!(
+            partition(&direct, &system_identity("a")).await,
+            direct_identity
+        );
+        assert_eq!(
+            partition(&assume_role, &system_identity("a")).await,
+            assumed_by_identity
+        );
+        assert_eq!(
+            partition(&assume_role, &access_key("secret-a")).await,
+            assumed_by_key
+        );
+
+        // A config is shared only with callers of the same settings and the same credential.
+        assert_ne!(direct_identity, assumed_by_identity);
+        assert_ne!(
+            partition(&assume_role, &system_identity("b")).await,
+            assumed_by_identity
+        );
+        assert_ne!(
+            partition(&assume_role, &access_key("secret-b")).await,
+            assumed_by_key
         );
     }
 }
