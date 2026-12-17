@@ -749,7 +749,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: ListMembersQuery,
     ) -> Result<ListRoleMembersResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz.clone();
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
@@ -846,7 +846,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: AddRoleMembersRequest,
     ) -> Result<AddRoleMembersResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz.clone();
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
@@ -891,7 +891,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             // provider and converged by sync; reject manual (un)assignment via the
             // API so it cannot drift from what the next sync would produce. Ahead of
             // the authorizer-arm split below, so the rule holds on both backends.
-            reject_provider_owned_membership::<_, ManagedRoleImmutable>(&authorizer, &role)?;
+            reject_provider_owned_membership::<_, ManagedRoleImmutable>(authorizer, &role)?;
             reject_system_role_membership(&role, event_ctx.request_metadata(), adds_role_member)
                 .map_err(AuthZError::from)?;
             Ok(())
@@ -950,7 +950,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         member_id: String,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz.clone();
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
@@ -973,7 +973,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 .into_role();
             // A provider-managed role's member list is maintained by provider sync;
             // reject manual removal via the API so it cannot drift from sync.
-            reject_provider_owned_membership::<_, ManagedRoleImmutable>(&authorizer, &role)?;
+            reject_provider_owned_membership::<_, ManagedRoleImmutable>(authorizer, &role)?;
             reject_system_role_membership(&role, event_ctx.request_metadata(), false)
                 .map_err(AuthZError::from)?;
             Ok(())
@@ -1027,7 +1027,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: ListRolesPageQuery,
     ) -> Result<ListRoleMembershipsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz.clone();
+        let authorizer = &context.v1_state.authz;
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
