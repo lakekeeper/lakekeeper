@@ -1924,3 +1924,216 @@ def test_encryption_key_id_set_same_value(spark, namespace):
         .set_index("key")
     )
     assert props.loc["encryption.key-id"]["value"] == "my-master-key"
+
+
+def _assert_table_health_sizes_match_spark(spark, namespace, table_name):
+    """Compare the table health sizes of a Spark table with Spark's metadata tables."""
+    table = f"{namespace.spark_name}.{table_name}"
+    data_bytes = spark.sql(
+        f"SELECT coalesce(sum(file_size_in_bytes), 0) FROM {table}.files WHERE content = 0"
+    ).collect()[0][0]
+    # Deletion vectors of several data files share one Puffin file, which counts once.
+    delete_bytes = spark.sql(
+        f"SELECT coalesce(sum(file_size_in_bytes), 0) FROM "
+        f"(SELECT DISTINCT file_path, file_size_in_bytes FROM {table}.delete_files)"
+    ).collect()[0][0]
+    manifest_bytes = spark.sql(f"SELECT sum(length) FROM {table}.manifests").collect()[
+        0
+    ][0]
+    conftest.assert_table_health_sizes(
+        namespace.warehouse,
+        namespace.pyiceberg_catalog.load_table((*namespace.name, table_name)),
+        data_bytes,
+        delete_bytes,
+        manifest_bytes,
+    )
+
+
+def test_table_health_sizes_match_spark_v2_merge_on_read(spark, namespace):
+    table = f"{namespace.spark_name}.health_v2"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, data STRING) USING iceberg TBLPROPERTIES ("
+        "'format-version' = '2', "
+        "'write.delete.mode' = 'merge-on-read', "
+        "'write.update.mode' = 'merge-on-read')"
+    )
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    spark.sql(f"INSERT INTO {table} VALUES (4, 'd'), (5, 'e')")
+    spark.sql(f"DELETE FROM {table} WHERE id IN (2, 4)")
+    spark.sql(f"UPDATE {table} SET data = 'x' WHERE id = 5")
+    assert spark.sql(f"SELECT * FROM {table}.delete_files").count() > 0
+
+    _assert_table_health_sizes_match_spark(spark, namespace, "health_v2")
+
+
+@pytest.mark.skipif(
+    conftest.settings.spark_supports_v3 is not True, reason="Iceberg v3 not supported"
+)
+def test_table_health_sizes_match_spark_v3_deletion_vectors(spark, namespace):
+    table = f"{namespace.spark_name}.health_v3"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT) USING iceberg TBLPROPERTIES ("
+        "'format-version' = '3', "
+        "'write.delete.mode' = 'merge-on-read')"
+    )
+    # One data file per insert. A file whose rows all match a delete is dropped
+    # without a deletion vector.
+    for rows in ["(1), (2)", "(3), (4)", "(5), (6)"]:
+        spark.sql(
+            f"INSERT INTO {table} SELECT /*+ REPARTITION(1) */ * FROM VALUES {rows}"
+        )
+    # One task writes the deletion vectors of a delete into one Puffin file.
+    shuffle_partitions = spark.conf.get("spark.sql.shuffle.partitions")
+    spark.conf.set("spark.sql.shuffle.partitions", "1")
+    try:
+        # A Puffin file with the vectors of the first and second data file.
+        spark.sql(f"DELETE FROM {table} WHERE id IN (1, 3)")
+        # A new vector replaces the first file's; the first Puffin file stays live
+        # for the second data file's vector.
+        spark.sql(f"DELETE FROM {table} WHERE id IN (2, 5)")
+    finally:
+        spark.conf.set("spark.sql.shuffle.partitions", shuffle_partitions)
+
+    delete_files = spark.sql(f"SELECT file_path FROM {table}.delete_files").collect()
+    assert len(delete_files) > len({row.file_path for row in delete_files}) >= 2
+
+    _assert_table_health_sizes_match_spark(spark, namespace, "health_v3")
+
+
+# WKB points, the same values as Iceberg's own `TestSparkGeospatial`.
+GEOM_WKB = "01010000000000000000003E400000000000002440"
+GEOG_WKB = "01010000000000000000C051C00000000000004540"
+OTHER_WKB = "010100000000000000000059400000000000004940"
+
+
+def create_geo_table(spark, namespace, name: str) -> str:
+    """Create a v3 table with geometry and geography columns, return its Spark name.
+
+    Spark keeps its geospatial types behind a flag. A bare `GEOMETRY` column is
+    mixed-SRID, which Iceberg does not support, so both columns use SRID 4326
+    (OGC:CRS84), the only CRS Spark accepts for geography.
+    """
+    spark.conf.set("spark.sql.geospatial.enabled", "true")
+    table = f"{namespace.spark_name}.{name}"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, geom GEOMETRY(4326), geog GEOGRAPHY(4326)) "
+        "USING iceberg TBLPROPERTIES ('format-version' = '3')"
+    )
+    return table
+
+
+def insert_geo_rows(spark, table: str, rows: list[tuple[int, str | None, str | None]]):
+    """Insert `(id, geometry WKB hex, geography WKB hex)` rows into `table`."""
+    values = ", ".join(
+        f"({row_id}, "
+        + (f"X'{geom}'" if geom else "CAST(NULL AS BINARY)")
+        + ", "
+        + (f"X'{geog}'" if geog else "CAST(NULL AS BINARY)")
+        + ")"
+        for row_id, geom, geog in rows
+    )
+    # `st_geomfromwkb` yields SRID 0, so set the column's SRID for the write to be accepted.
+    spark.sql(
+        f"INSERT INTO {table} SELECT id, "
+        "CASE WHEN geom_wkb IS NULL THEN NULL ELSE st_setsrid(st_geomfromwkb(geom_wkb), 4326) END, "
+        "CASE WHEN geog_wkb IS NULL THEN NULL ELSE st_setsrid(st_geogfromwkb(geog_wkb), 4326) END "
+        f"FROM VALUES {values} AS v(id, geom_wkb, geog_wkb)"
+    )
+
+
+def read_geo_rows(spark, table: str) -> list[tuple]:
+    """Read `(id, geometry WKB hex, geography WKB hex)` rows from `table`, ordered by id."""
+    rows = spark.sql(
+        f"SELECT id, hex(st_asbinary(geom)) AS geom, hex(st_asbinary(geog)) AS geog "
+        f"FROM {table} ORDER BY id"
+    ).collect()
+    return [(row.id, row.geom, row.geog) for row in rows]
+
+
+@pytest.mark.skipif(
+    conftest.settings.spark_supports_geo is not True,
+    reason="Geospatial types need Iceberg 1.12 on Spark 4.1",
+)
+def test_geo_create_insert_and_read(spark, namespace, warehouse: conftest.Warehouse):
+    """Lakekeeper stores the geo columns Spark creates, and Spark reads its writes back."""
+    table = create_geo_table(spark, namespace, "geo_rw")
+    insert_geo_rows(spark, table, [(1, GEOM_WKB, GEOG_WKB), (2, None, None)])
+
+    assert read_geo_rows(spark, table) == [(1, GEOM_WKB, GEOG_WKB), (2, None, None)]
+
+    load_uri = (
+        warehouse.server.catalog_url.strip("/")
+        + "/"
+        + "/".join(
+            [
+                "v1",
+                str(warehouse.warehouse_id),
+                "namespaces",
+                namespace.url_name,
+                "tables",
+                "geo_rw",
+            ]
+        )
+    )
+    response = requests.get(
+        load_uri,
+        headers={"Authorization": f"Bearer {warehouse.access_token}"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    metadata = response.json()["metadata"]
+    schema = next(
+        s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"]
+    )
+    types = {field["name"]: field["type"] for field in schema["fields"]}
+    assert types == {
+        "id": "long",
+        "geom": "geometry(OGC:CRS84)",
+        "geog": "geography(OGC:CRS84, spherical)",
+    }
+
+
+@pytest.mark.skipif(
+    conftest.settings.spark_supports_geo is not True,
+    reason="Geospatial types need Iceberg 1.12 on Spark 4.1",
+)
+def test_geo_update_and_delete(spark, namespace):
+    """Row-level updates and deletes rewrite files that carry geo columns."""
+    table = create_geo_table(spark, namespace, "geo_dml")
+    insert_geo_rows(
+        spark, table, [(1, GEOM_WKB, GEOG_WKB), (2, GEOM_WKB, None), (3, None, None)]
+    )
+
+    spark.sql(
+        f"UPDATE {table} SET geom = st_setsrid(st_geomfromwkb(X'{OTHER_WKB}'), 4326) "
+        "WHERE id = 2"
+    )
+    spark.sql(f"DELETE FROM {table} WHERE id = 3")
+
+    assert read_geo_rows(spark, table) == [(1, GEOM_WKB, GEOG_WKB), (2, OTHER_WKB, None)]
+
+
+@pytest.mark.skipif(
+    conftest.settings.spark_supports_geo is not True,
+    reason="Geospatial types need Iceberg 1.12 on Spark 4.1",
+)
+def test_geo_rewrite_data_files(spark, namespace, warehouse: conftest.Warehouse):
+    """Compaction merges data files with geo columns and keeps their values."""
+    table = create_geo_table(spark, namespace, "geo_compact")
+    insert_geo_rows(spark, table, [(1, GEOM_WKB, GEOG_WKB)])
+    insert_geo_rows(spark, table, [(2, OTHER_WKB, None)])
+    insert_geo_rows(spark, table, [(3, None, None)])
+
+    result = spark.sql(
+        f"CALL {warehouse.normalized_catalog_name}.system.rewrite_data_files("
+        f"table => '{namespace.spark_name}.geo_compact', "
+        "options => map('rewrite-all', 'true'))"
+    ).collect()[0]
+
+    assert result.rewritten_data_files_count == 3
+    assert result.added_data_files_count == 1
+    assert read_geo_rows(spark, table) == [
+        (1, GEOM_WKB, GEOG_WKB),
+        (2, OTHER_WKB, None),
+        (3, None, None),
+    ]

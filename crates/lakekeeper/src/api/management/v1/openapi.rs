@@ -88,6 +88,7 @@ use crate::{
         super::get_server_actions,
         super::get_server_info,
         super::get_table_actions,
+        super::get_table_health,
         super::get_table_protection,
         super::get_tag_definition,
         super::get_task_details,
@@ -100,9 +101,11 @@ use crate::{
         super::get_generic_table_protection,
         super::get_view_protection,
         super::get_warehouse_actions,
+        super::get_warehouse_health_totals,
         super::get_warehouse_statistics,
         super::get_warehouse,
         super::list_deleted_tabulars,
+        super::list_table_health,
         super::list_projects,
         super::list_project_tasks,
         super::list_roles,
@@ -200,6 +203,8 @@ use crate::{
         // auto-collect into `components/schemas`. Register it explicitly so the
         // `$ref`s those params emit resolve instead of dangling.
         crate::api::management::v1::role_membership::RoleMemberType,
+        // Referenced only through the `?orderBy=` query parameter of the table health ranking.
+        crate::api::management::v1::table_health::TableHealthOrderBy,
     )),
     modifiers(&SecurityAddon)
 )]
@@ -1293,17 +1298,16 @@ fn fix_task_queue_config_paths(
         let path = set_task_queue_config_path.replace("{queue_name}", queue_name);
         paths.insert(path, path_item);
 
-        let queue_config_type_ref = schema_ref(utoipa_type_name);
         comps
             .schemas
             .insert(utoipa_type_name.to_string(), utoipa_schema.clone());
         comps.schemas.insert(
             set_queue_config_type_name,
-            with_queue_config_type::<SetTaskQueueConfigRequest>(&queue_config_type_ref),
+            with_queue_config_type::<SetTaskQueueConfigRequest>(utoipa_type_name),
         );
         comps.schemas.insert(
             get_queue_config_type_name,
-            with_queue_config_type::<GetTaskQueueConfigResponse>(&queue_config_type_ref),
+            with_queue_config_type::<GetTaskQueueConfigResponse>(utoipa_type_name),
         );
     }
 
@@ -1397,8 +1401,9 @@ fn queue_config_path_item(
     Some(p)
 }
 
-/// `T`'s schema with its `queue-config` property referencing the queue's config type.
-fn with_queue_config_type<T: ToSchema>(queue_config_type_ref: &RefOr<Schema>) -> RefOr<Schema> {
+/// `T`'s schema with its `queue-config` property, and its `effective-config` property if it has
+/// one, referencing the queue's config type.
+fn with_queue_config_type<T: ToSchema>(queue_config_type_name: &str) -> RefOr<Schema> {
     let name = T::name();
     let mut schema = T::schema();
     match &mut schema {
@@ -1406,11 +1411,22 @@ fn with_queue_config_type<T: ToSchema>(queue_config_type_ref: &RefOr<Schema>) ->
             unreachable!("The schema for {name} should not be a reference.");
         }
         RefOr::T(Schema::Object(obj)) => {
-            let ins = obj
-                .properties
-                .insert("queue-config".to_string(), queue_config_type_ref.clone());
+            let ins = obj.properties.insert(
+                "queue-config".to_string(),
+                schema_ref(queue_config_type_name),
+            );
             if ins.is_none() {
                 unreachable!("The schema for {name} should have a 'queue-config' property.");
+            }
+            if let Some(effective_config) = obj.properties.get_mut("effective-config") {
+                let description = match effective_config {
+                    RefOr::T(Schema::Object(property)) => property.description.take(),
+                    _ => None,
+                };
+                *effective_config = utoipa::openapi::schema::RefBuilder::new()
+                    .ref_location_from_schema_name(queue_config_type_name)
+                    .description(description)
+                    .into();
             }
         }
         RefOr::T(_) => {
@@ -1462,9 +1478,11 @@ mod task_queue_path_tests {
     use std::sync::LazyLock;
 
     use serde_json::{Value, json};
-    use utoipa::ToSchema;
+    use utoipa::{PartialSchema, ToSchema};
 
-    use super::{api_doc, spec_integrity::assert_internally_consistent};
+    use super::{
+        GetTaskQueueConfigResponse, api_doc, spec_integrity::assert_internally_consistent,
+    };
     use crate::service::{
         authz::AllowAllAuthorizer,
         tasks::{QueueApiConfig, QueueScope, TaskQueueName, UserConfiguration, UserScheduling},
@@ -1651,6 +1669,15 @@ mod task_queue_path_tests {
                 "{schema}"
             );
         }
+        let generic_response = serde_json::to_value(GetTaskQueueConfigResponse::schema()).unwrap();
+        let response = &spec["components"]["schemas"]["GetConfigurableQueueConfig"];
+        assert_eq!(
+            response["properties"]["effective-config"],
+            json!({
+                "$ref": "#/components/schemas/ConfigurableQueueConfig",
+                "description": generic_response["properties"]["effective-config"]["description"],
+            })
+        );
         let schedule = &spec["paths"]["/management/v1/warehouse/{warehouse_id}/task-queue/unconfigurable/schedule"];
         assert_eq!(
             schedule["post"]["requestBody"]["content"]["application/json"]["schema"],

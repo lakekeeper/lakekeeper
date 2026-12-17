@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
-    io::{Read as _, Write},
+    io::{Read, Write},
     sync::Arc,
 };
 
@@ -34,30 +34,71 @@ impl<T: PropertyMap> PropertyMap for Arc<T> {
 
 pub(crate) const PROPERTY_METADATA_COMPRESSION_CODEC: &str = "write.metadata.compression-codec";
 
-/// Most bytes a gzip-compressed file is decompressed to. A larger one is refused: a small
-/// compressed file can expand without bound.
-const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Most bytes [`decompress_metadata`] and [`CompressionCodec::decompress`] decompress a
+/// gzip-compressed file to. They refuse a larger one: a small compressed file can expand without
+/// bound. [`metadata_reader`] has no limit.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 
-/// A metadata file's content, decompressed if it is gzip-compressed. Compression is told by the
-/// gzip magic number, not by the file name.
+/// A metadata file's content, decompressed if it is gzip-compressed. Compression is recognized by
+/// the gzip magic number, not by the file name. For a file that decompresses to more than
+/// [`MAX_DECOMPRESSED_BYTES`], see [`metadata_reader`].
 ///
 /// # Errors
-/// Fails on a corrupt gzip stream, or one that decompresses to more than 512 `MiB`.
+/// Fails on a corrupt gzip stream, or one that decompresses to more than
+/// [`MAX_DECOMPRESSED_BYTES`].
 pub fn decompress_metadata(content: &[u8]) -> std::io::Result<Cow<'_, [u8]>> {
-    if content.starts_with(&GZIP_MAGIC) {
-        gunzip(content, MAX_DECOMPRESSED_BYTES).map(Cow::Owned)
-    } else {
-        Ok(Cow::Borrowed(content))
+    match MetadataReader::new(content) {
+        MetadataReader::Plain(content) => Ok(Cow::Borrowed(content)),
+        MetadataReader::Gzip(decoder) => {
+            read_at_most(decoder, MAX_DECOMPRESSED_BYTES).map(Cow::Owned)
+        }
+    }
+}
+
+/// A reader over a metadata file's content, decompressed if it is gzip-compressed, like
+/// [`decompress_metadata`] but with no limit on the decompressed size. The caller bounds what it
+/// reads, for example with [`Read::take`]. Wrap it in a `BufReader` for small reads, such as those
+/// of `serde_json::from_reader`.
+#[must_use]
+pub fn metadata_reader(content: &[u8]) -> impl Read + Send + '_ {
+    MetadataReader::new(content)
+}
+
+/// The reader of [`metadata_reader`].
+enum MetadataReader<'a> {
+    Plain(&'a [u8]),
+    Gzip(MultiGzDecoder<&'a [u8]>),
+}
+
+impl<'a> MetadataReader<'a> {
+    fn new(content: &'a [u8]) -> Self {
+        if content.starts_with(&GZIP_MAGIC) {
+            Self::Gzip(MultiGzDecoder::new(content))
+        } else {
+            Self::Plain(content)
+        }
+    }
+}
+
+impl Read for MetadataReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(content) => content.read(buf),
+            Self::Gzip(decoder) => decoder.read(buf),
+        }
     }
 }
 
 fn gunzip(payload: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
+    read_at_most(MultiGzDecoder::new(payload), limit)
+}
+
+/// What `decoder` decompresses to, refused if it is more than `limit` bytes.
+fn read_at_most(decoder: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut decompressed = Vec::new();
-    MultiGzDecoder::new(payload)
-        .take(limit + 1)
-        .read_to_end(&mut decompressed)?;
+    decoder.take(limit + 1).read_to_end(&mut decompressed)?;
     if decompressed.len() as u64 > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -175,6 +216,16 @@ mod tests {
         let json = br#"{"format-version":2}"#;
         assert!(matches!(decompress_metadata(json).unwrap(), Cow::Borrowed(c) if c == json));
         assert_eq!(&*decompress_metadata(&gzip(json)).unwrap(), json);
+    }
+
+    #[test]
+    fn test_metadata_reader_tells_gzip_by_magic_number() {
+        let json = br#"{"format-version":2}"#;
+        for content in [json.to_vec(), gzip(json)] {
+            let mut read = Vec::new();
+            metadata_reader(&content).read_to_end(&mut read).unwrap();
+            assert_eq!(read, json);
+        }
     }
 
     #[test]

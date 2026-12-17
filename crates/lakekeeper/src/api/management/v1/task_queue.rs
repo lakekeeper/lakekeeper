@@ -12,7 +12,8 @@ use crate::{
         authz::Authorizer,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            EnqueueOutcome, TaskId, TaskQueueName, WarehouseTaskEntityId, task_log_cleanup_queue,
+            EnqueueOutcome, TaskId, TaskQueueName, WarehouseTaskEntityId, table_health_queue,
+            task_log_cleanup_queue,
         },
     },
 };
@@ -52,6 +53,13 @@ impl QueueConfig {
 pub struct GetTaskQueueConfigResponse {
     pub queue_config: QueueConfigResponse,
     pub max_seconds_since_last_heartbeat: Option<i64>,
+    /// The config in force: the values the queue runs with. Each value the saved config leaves
+    /// out is filled in, and a saved value the queue does not accept is replaced by the one it
+    /// uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+    /// config. Do not save it as the config: that would save every filled-in value, and later
+    /// changes to the defaults would not apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -111,6 +119,17 @@ pub(crate) async fn set_task_queue_config<C: CatalogStore, A: Authorizer, S: Sec
         config_check_fn(request.queue_config.0.clone())?;
     }
     let mut transaction = C::Transaction::begin_write(context.v1_state.catalog).await?;
+    if let Some(warehouse_id) = warehouse_id
+        && queue_name == &*table_health_queue::QUEUE_NAME
+    {
+        table_health_queue::apply_queue_config::<C>(
+            project_id.clone(),
+            warehouse_id,
+            &request.queue_config.0,
+            &mut transaction,
+        )
+        .await?;
+    }
     C::set_task_queue_config(
         project_id.clone(),
         warehouse_id,
@@ -206,14 +225,14 @@ async fn queue_not_found_message(
     format!("Queue '{queue_name}' not found! Configurable queues: [{configurable_queue_names}]")
 }
 
-/// The stored config of the queue, or an empty config if none is stored. `queue_name` is the
-/// current name from [`require_configurable_queue`].
+/// The stored config of the queue, or an empty config if none is stored, and the values in force.
+/// `queue_name` is the current name from [`require_configurable_queue`].
 pub(crate) async fn get_task_queue_config<C: CatalogStore, A: Authorizer, S: SecretStore>(
     filter: &TaskQueueConfigFilter,
     queue_name: &TaskQueueName,
     context: ApiContext<State<A, C, S>>,
 ) -> Result<GetTaskQueueConfigResponse> {
-    let config = C::get_task_queue_config(filter, queue_name, context.v1_state.catalog)
+    let mut response = C::get_task_queue_config(filter, queue_name, context.v1_state.catalog)
         .await?
         .unwrap_or_else(|| GetTaskQueueConfigResponse {
             queue_config: QueueConfigResponse {
@@ -221,8 +240,14 @@ pub(crate) async fn get_task_queue_config<C: CatalogStore, A: Authorizer, S: Sec
                 queue_name: queue_name.clone(),
             },
             max_seconds_since_last_heartbeat: None,
+            effective_config: None,
         });
-    Ok(config)
+    response.effective_config = context
+        .v1_state
+        .registered_task_queues
+        .effective_config(queue_name, response.queue_config.config.clone())
+        .await;
+    Ok(response)
 }
 
 /// Schedule a single task on `queue_name` for a previously-resolved entity.
