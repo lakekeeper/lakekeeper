@@ -327,6 +327,7 @@ generate_endpoints! {
         DeactivateWarehouse(POST, "/management/v1/warehouse/{warehouse_id}/deactivate"),
         ActivateWarehouse(POST, "/management/v1/warehouse/{warehouse_id}/activate"),
         UpdateStorageProfile(POST, "/management/v1/warehouse/{warehouse_id}/storage"),
+        UpdateStorageSettings(PATCH, "/management/v1/warehouse/{warehouse_id}/storage/settings"),
         UpdateStorageCredential(POST, "/management/v1/warehouse/{warehouse_id}/storage-credential"),
         ValidateStorageProfile(POST, "/management/v1/warehouse/{warehouse_id}/storage/validate-profile"),
         ValidateStorageCredential(POST, "/management/v1/warehouse/{warehouse_id}/storage/validate-credential"),
@@ -1131,6 +1132,7 @@ mod test {
         "management-v1-list-table-health",
         "management-v1-get-warehouse-health-totals",
         "management-v1-get-table-health",
+        "management-v1-update-storage-settings",
     ];
 
     #[test]

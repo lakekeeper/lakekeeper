@@ -82,6 +82,24 @@ Each storage page has the policy and how to apply it: [S3](storage-s3.md#cors), 
 
 The storage layout controls how namespace and table directories are structured under the Warehouse location. It is set with the `storage-layout` field of the storage profile; see [Storage Layout](storage-layout.md).
 
+## Changing Storage Settings
+
+Settings such as token lifetimes can be changed later without sending the credential again. Lakekeeper keeps the stored credential and checks storage access with it before it saves the change. A request names only the settings to change: every other setting keeps its stored value.
+
+These settings can be changed this way:
+
+| Storage | Settings |
+|---|---|
+| S3 | `sts-enabled`, `sts-token-validity-seconds`, `sts-session-policy-principal`, `remote-signing-enabled`, `allow-object-tagging`, `allow-alternative-protocols`, `push-s3-delete-disabled`, `storage-layout` |
+| STACKIT | `sts-enabled`, `sts-token-validity-seconds`, `remote-signing-enabled`, `push-s3-delete-disabled`, `storage-layout` |
+| ADLS | `sas-enabled`, `sas-token-validity-seconds`, `allow-alternative-protocols`, `storage-layout` |
+| OneLake | `sas-enabled`, `sas-token-validity-seconds`, `storage-layout` |
+| GCS | `sts-enabled`, `storage-layout` |
+
+A request can set `null` for `storage-layout`, `sas-token-validity-seconds`, `sts-session-policy-principal`, `allow-object-tagging` and, on S3 only, `allow-alternative-protocols`. This resets the setting to its default. Every other setting refuses `null`.
+
+Other fields, such as the endpoint or a role to assume, change only with a full update of the storage profile that includes the credential. Some fields, such as the bucket, cannot change at all: each storage page lists them. The [Management API reference](./api/management.md) describes both requests: Update Storage Settings and Update Storage Profile.
+
 ## Validating a Storage Configuration
 
 Creating a Warehouse or updating its storage fails if any storage or configuration check fails. The validation endpoints run the same checks without saving anything and report each one; see [Storage Validation](storage-validation.md).

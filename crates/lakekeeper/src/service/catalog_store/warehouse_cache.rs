@@ -447,6 +447,19 @@ impl EventListener for WarehouseCacheEventListener {
         Ok(())
     }
 
+    async fn warehouse_storage_settings_updated(
+        &self,
+        event: events::UpdateWarehouseStorageSettingsEvent,
+    ) -> anyhow::Result<()> {
+        let events::UpdateWarehouseStorageSettingsEvent {
+            request: _request,
+            updated_warehouse,
+            request_metadata: _request_metadata,
+        } = event;
+        warehouse_cache_insert(updated_warehouse).await;
+        Ok(())
+    }
+
     async fn warehouse_storage_credential_updated(
         &self,
         event: events::UpdateWarehouseStorageCredentialEvent,

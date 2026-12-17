@@ -22,7 +22,8 @@
 //! of a grant change. Views are reached through the owner property rules, refused before
 //! and after authorization, and through a register, which records its warehouse right. A
 //! second test refuses that right with a blocking test authorizer, for the denied form. A
-//! storage profile change records two actions on one warehouse.
+//! storage profile change records two actions on one warehouse, and a storage settings change
+//! records one.
 //! Not yet reached, cheapest to add first: table commits; several entities in one record;
 //! per-decision `id`/`for_principal`/`determined_by`, which need a batch-style check;
 //! and a real authorizer with an authenticated actor (`AllowAllAuthorizer` and
@@ -80,8 +81,12 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        RoleId, UserId, authn::Actor, authz::AllowAllAuthorizer,
-        events::backends::audit::AuditEventListener, idempotency::IdempotencyKey,
+        RoleId, UserId,
+        authn::Actor,
+        authz::AllowAllAuthorizer,
+        events::backends::audit::AuditEventListener,
+        idempotency::IdempotencyKey,
+        storage::{StorageSettingsPatch, storage_layout::StorageLayout},
     },
 };
 use lakekeeper_integration_tests::{
@@ -98,7 +103,7 @@ use lakekeeper_integration_tests::{
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 40;
+const EXPECTED_RECORDS: usize = 41;
 
 /// How long to wait for [`EXPECTED_RECORDS`] before failing.
 ///
@@ -595,6 +600,8 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
 
     // Replacing the storage credential records `update_storage_credential`. Changing the
     // storage profile also replaces the credential, so its record carries both actions.
+    // Changing settings leaves the credential alone, so its record carries `update_storage`
+    // only.
     let _ = lakekeeper::api::management::v1::ApiServer::update_storage_credential(
         warehouse_response.warehouse_id,
         UpdateWarehouseCredentialRequest {
@@ -610,6 +617,17 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
             storage_profile: memory_io_profile(),
             storage_credential: None,
         },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await;
+    let _ = lakekeeper::api::management::v1::ApiServer::update_storage_settings(
+        warehouse_response.warehouse_id,
+        StorageSettingsPatch::from_json(serde_json::json!({
+            "type": "memory",
+            "storage-layout": StorageLayout::try_new_flat("{uuid}".to_string()).unwrap(),
+        }))
+        .unwrap(),
         ctx.clone(),
         random_request_metadata(),
     )

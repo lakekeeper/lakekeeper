@@ -10,6 +10,7 @@ use iceberg_ext::catalog::rest::{
     LoadTableResult, LoadViewResult,
 };
 use lakekeeper::{
+    SecretId, WarehouseId,
     api::{
         ApiContext,
         iceberg::{
@@ -23,10 +24,13 @@ use lakekeeper::{
         },
     },
     server::CatalogServer,
-    service::{CatalogStore, SecretStore, State, authz::Authorizer},
+    service::{
+        ArcResolvedWarehouse, CachePolicy, CatalogStore, CatalogWarehouseOps as _, SecretStore,
+        State, WarehouseStatus, authz::Authorizer, storage::StorageCredential,
+    },
 };
 use lakekeeper_io::LakekeeperStorage as _;
-use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
+use lakekeeper_storage_postgres::{CatalogState, PostgresBackend, SecretsState};
 use serde_json::json;
 use tokio::runtime::Runtime;
 
@@ -290,4 +294,41 @@ pub async fn create_generic_table<T: Authorizer>(
         random_request_metadata(),
     )
     .await
+}
+
+/// An S3 access-key credential with placeholder values.
+#[must_use]
+pub fn s3_test_credential() -> StorageCredential {
+    serde_json::from_value(json!({
+        "type": "s3",
+        "credential-type": "access-key",
+        "access-key-id": "placeholder-access-key",
+        "secret-access-key": "placeholder-secret-key"
+    }))
+    .unwrap()
+}
+
+/// Store [`s3_test_credential`] and return its secret id.
+pub async fn create_s3_test_secret<S: SecretStore>(secrets: &S) -> SecretId {
+    secrets
+        .create_storage_secret(s3_test_credential())
+        .await
+        .unwrap()
+}
+
+/// The warehouse as stored, read past the cache.
+pub async fn stored_warehouse(
+    catalog: CatalogState,
+    warehouse_id: WarehouseId,
+    status_filter: &[WarehouseStatus],
+) -> ArcResolvedWarehouse {
+    PostgresBackend::get_warehouse_by_id_cache_aware(
+        warehouse_id,
+        status_filter,
+        CachePolicy::Skip,
+        catalog,
+    )
+    .await
+    .unwrap()
+    .unwrap()
 }

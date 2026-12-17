@@ -30,7 +30,7 @@ pub mod v1 {
         Extension, Json, Router,
         extract::{Path, State as AxumState},
         response::{IntoResponse, Response},
-        routing::{delete, get, post, put},
+        routing::{delete, get, patch, post, put},
     };
     use axum_extra::extract::Query;
     use generic_table::GenericTableManagementService as _;
@@ -96,7 +96,7 @@ pub mod v1 {
     use warehouse::{
         CreateWarehouseRequest, CreateWarehouseResponse, GetWarehouseResponse,
         ListDeletedTabularsQuery, ListWarehousesRequest, ListWarehousesResponse,
-        RenameWarehouseRequest, Service as _, SetWarehouseManagedByRequest,
+        RenameWarehouseRequest, Service as _, SetWarehouseManagedByRequest, StorageSettingsPatch,
         UpdateWarehouseCredentialRequest, UpdateWarehouseDeleteProfileRequest,
         UpdateWarehouseFormatVersionPolicyRequest, UpdateWarehouseStorageRequest,
         ValidateWarehouseResponse, WarehouseStatisticsResponse,
@@ -2972,6 +2972,7 @@ pub mod v1 {
     /// Update Storage Profile
     ///
     /// Updates both the storage profile and credentials of a warehouse.
+    /// To change settings without sending the credential again, use "Update Storage Settings".
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "warehouse",
@@ -2991,6 +2992,40 @@ pub mod v1 {
     ) -> Result<GetWarehouseResponse> {
         ApiServer::<C, A, S>::update_storage(warehouse_id.into(), request, api_context, metadata)
             .await
+    }
+
+    /// Update Storage Settings
+    ///
+    /// Changes settings of the storage profile of a warehouse and keeps the stored credential.
+    /// A field that is not sent keeps its stored value. `null` resets a setting to its default
+    /// if the schema of the setting allows `null`. Other fields change with "Update Storage
+    /// Profile", which needs the credential.
+    /// Lakekeeper tests storage access with the stored credential before it saves the change.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        patch,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::UpdateStorageSettings.path(),
+        params(("warehouse_id" = Uuid,)),
+        request_body = warehouse::StorageSettings,
+        responses(
+            (status = 200, body=GetWarehouseResponse, description = "Storage settings updated successfully"),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn update_storage_settings<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(warehouse_id): Path<uuid::Uuid>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Result<GetWarehouseResponse> {
+        let request = StorageSettingsPatch::from_json(body)?;
+        ApiServer::<C, A, S>::update_storage_settings(
+            warehouse_id.into(),
+            request,
+            api_context,
+            metadata,
+        )
+        .await
     }
 
     /// Update Storage Credential
@@ -4647,6 +4682,106 @@ pub mod v1 {
                 .route("/endpoint-statistics", post(get_endpoint_statistics))
         }
 
+        /// Routes that manage a warehouse and its storage. Warehouse tags and grants are registered
+        /// with the other tag and grant routes.
+        fn new_v1_warehouse_router() -> Router<ApiContext<State<A, C, S>>> {
+            Router::new()
+                // Create a new warehouse
+                .route("/warehouse", post(create_warehouse).get(list_warehouses))
+                // Dry-run of warehouse creation
+                .route(
+                    ManagementV1Endpoint::ValidateWarehouse.path_in_management_v1(),
+                    post(validate_warehouse),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}",
+                    get(get_warehouse).delete(delete_warehouse),
+                )
+                // Rename warehouse
+                .route("/warehouse/{warehouse_id}/rename", post(rename_warehouse))
+                // Deactivate warehouse
+                .route(
+                    "/warehouse/{warehouse_id}/deactivate",
+                    post(deactivate_warehouse),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/activate",
+                    post(activate_warehouse),
+                )
+                // Update storage profile and credential.
+                // The old credential is not re-used. If credentials are not provided,
+                // we assume that this endpoint does not require a secret.
+                .route(
+                    "/warehouse/{warehouse_id}/storage",
+                    post(update_storage_profile),
+                )
+                // Change settings of the storage profile and keep the stored credential
+                .route(
+                    ManagementV1Endpoint::UpdateStorageSettings.path_in_management_v1(),
+                    patch(update_storage_settings),
+                )
+                // Update only the storage credential - keep the storage profile as is
+                .route(
+                    "/warehouse/{warehouse_id}/storage-credential",
+                    post(update_storage_credential),
+                )
+                // Dry-runs of the profile and credential updates above
+                .route(
+                    ManagementV1Endpoint::ValidateStorageProfile.path_in_management_v1(),
+                    post(validate_storage_profile),
+                )
+                .route(
+                    ManagementV1Endpoint::ValidateStorageCredential.path_in_management_v1(),
+                    post(validate_storage_credential),
+                )
+                // Validate the configuration the warehouse currently runs with
+                .route(
+                    ManagementV1Endpoint::ValidateStorageAccess.path_in_management_v1(),
+                    post(validate_storage_access),
+                )
+                // Get warehouse statistics
+                .route(
+                    "/warehouse/{warehouse_id}/statistics",
+                    get(get_warehouse_statistics),
+                )
+                .route(
+                    ManagementV1Endpoint::SearchTabular.path_in_management_v1(),
+                    post(search_tabular),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/deleted-tabulars",
+                    get(list_deleted_tabulars),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/deleted-tabulars/undrop",
+                    post(undrop_tabulars),
+                )
+                .route(
+                    ManagementV1Endpoint::ListTableHealth.path_in_management_v1(),
+                    get(list_table_health),
+                )
+                .route(
+                    ManagementV1Endpoint::GetWarehouseHealthTotals.path_in_management_v1(),
+                    get(get_warehouse_health_totals),
+                )
+                .route(
+                    ManagementV1Endpoint::GetTableHealth.path_in_management_v1(),
+                    get(get_table_health),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/delete-profile",
+                    post(update_warehouse_delete_profile),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/format-version-policy",
+                    post(update_warehouse_format_version_policy),
+                )
+                .route(
+                    ManagementV1Endpoint::GetWarehouseActions.path_in_management_v1(),
+                    get(get_warehouse_actions),
+                )
+        }
+
         #[allow(clippy::too_many_lines)]
         pub fn new_v1_router(authorizer: &A) -> Router<ApiContext<State<A, C, S>>> {
             Self::new_v1_server_router()
@@ -4889,97 +5024,9 @@ pub mod v1 {
                     "/project/{project_id}/rename",
                     post(rename_project_by_id_deprecated),
                 )
-                // Create a new warehouse
-                .route("/warehouse", post(create_warehouse).get(list_warehouses))
-                // Dry-run of warehouse creation
-                .route(
-                    ManagementV1Endpoint::ValidateWarehouse.path_in_management_v1(),
-                    post(validate_warehouse),
-                )
                 // List all projects
                 .route("/project-list", get(list_projects))
-                .route(
-                    "/warehouse/{warehouse_id}",
-                    get(get_warehouse).delete(delete_warehouse),
-                )
-                // Rename warehouse
-                .route("/warehouse/{warehouse_id}/rename", post(rename_warehouse))
-                // Deactivate warehouse
-                .route(
-                    "/warehouse/{warehouse_id}/deactivate",
-                    post(deactivate_warehouse),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/activate",
-                    post(activate_warehouse),
-                )
-                // Update storage profile and credential.
-                // The old credential is not re-used. If credentials are not provided,
-                // we assume that this endpoint does not require a secret.
-                .route(
-                    "/warehouse/{warehouse_id}/storage",
-                    post(update_storage_profile),
-                )
-                // Update only the storage credential - keep the storage profile as is
-                .route(
-                    "/warehouse/{warehouse_id}/storage-credential",
-                    post(update_storage_credential),
-                )
-                // Dry-runs of the two storage updates above
-                .route(
-                    ManagementV1Endpoint::ValidateStorageProfile.path_in_management_v1(),
-                    post(validate_storage_profile),
-                )
-                .route(
-                    ManagementV1Endpoint::ValidateStorageCredential.path_in_management_v1(),
-                    post(validate_storage_credential),
-                )
-                // Validate the configuration the warehouse currently runs with
-                .route(
-                    ManagementV1Endpoint::ValidateStorageAccess.path_in_management_v1(),
-                    post(validate_storage_access),
-                )
-                // Get warehouse statistics
-                .route(
-                    "/warehouse/{warehouse_id}/statistics",
-                    get(get_warehouse_statistics),
-                )
-                .route(
-                    ManagementV1Endpoint::SearchTabular.path_in_management_v1(),
-                    post(search_tabular),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/deleted-tabulars",
-                    get(list_deleted_tabulars),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/deleted-tabulars/undrop",
-                    post(undrop_tabulars),
-                )
-                .route(
-                    ManagementV1Endpoint::ListTableHealth.path_in_management_v1(),
-                    get(list_table_health),
-                )
-                .route(
-                    ManagementV1Endpoint::GetWarehouseHealthTotals.path_in_management_v1(),
-                    get(get_warehouse_health_totals),
-                )
-                .route(
-                    ManagementV1Endpoint::GetTableHealth.path_in_management_v1(),
-                    get(get_table_health),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/delete-profile",
-                    post(update_warehouse_delete_profile),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/format-version-policy",
-                    post(update_warehouse_format_version_policy),
-                )
-                .route(
-                    ManagementV1Endpoint::GetWarehouseActions.path_in_management_v1(),
-                    get(get_warehouse_actions),
-                )
+                .merge(Self::new_v1_warehouse_router())
                 .route(
                     ManagementV1Endpoint::GetTableProtection.path_in_management_v1(),
                     get(get_table_protection).post(set_table_protection),
