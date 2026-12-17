@@ -459,8 +459,12 @@ impl AdlsStorageRoot {
     ) -> Self {
         // The parser lowercases, percent-decodes and IDNA-maps the host, as the
         // Azure SDK does before it connects.
-        let host = url::Host::parse(host)
+        let mut host = url::Host::parse(host)
             .map_or_else(|_| host.to_ascii_lowercase(), |host| host.to_string());
+        // A trailing dot names the same host; parsing decodes `%2E` into one.
+        if host.ends_with('.') {
+            host.pop();
+        }
         let account_namespace = AZURE_STORAGE_DNS_SUFFIXES
             .iter()
             .find(|suffix| {
@@ -1237,6 +1241,8 @@ mod is_overlapping_location_tests {
             (Some("dfs.core.windows.net"), Some("DFS.Core.Windows.Net")),
             (None, Some("%64fs.core.windows.net")),
             (None, Some("dfs%2Ecore%2Ewindows%2Enet")),
+            // `Location` rejects a literal trailing dot, not an encoded one.
+            (None, Some("dfs.core.windows.net%2E")),
             // Fullwidth `d`.
             (None, Some("\u{ff44}fs.core.windows.net")),
             (None, Some("blob.core.windows.net")),
