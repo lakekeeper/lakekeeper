@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use http::StatusCode;
 use iceberg_ext::catalog::rest::ErrorModel;
@@ -1014,6 +1017,37 @@ where
             }
         }
         Ok(result)
+    }
+
+    /// The roles of `role_ids` in any project, keyed by id; an id with no role is absent.
+    ///
+    /// Reads through [`Self::list_roles_across_projects`], once per chunk of at most
+    /// `pagination_size_max` distinct ids, with the page sized to the chunk: an id is the
+    /// role's primary key, so one page holds every role of its chunk, and a chunk whose
+    /// roles are all cached is answered from the role cache.
+    async fn get_roles_by_ids_across_projects(
+        role_ids: &[RoleId],
+        catalog_state: Self::State,
+    ) -> Result<HashMap<RoleId, ArcRole>, ListRolesError> {
+        let mut role_ids = role_ids.to_vec();
+        role_ids.sort_unstable();
+        role_ids.dedup();
+        let chunk_size = usize::try_from(CONFIG.pagination_size_max)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut roles = HashMap::with_capacity(role_ids.len());
+        for chunk in role_ids.chunks(chunk_size) {
+            let page = Self::list_roles_across_projects(
+                CatalogListRolesByIdFilter::builder()
+                    .role_ids(Some(chunk))
+                    .build(),
+                PaginationQuery::new_with_page_size(i64::try_from(chunk.len()).unwrap_or(i64::MAX)),
+                catalog_state.clone(),
+            )
+            .await?;
+            roles.extend(page.roles.into_iter().map(|role| (role.id, role)));
+        }
+        Ok(roles)
     }
 
     async fn get_role_by_id_across_projects(
