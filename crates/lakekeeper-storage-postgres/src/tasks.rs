@@ -449,9 +449,19 @@ impl TaskInsertColumns {
 pub(crate) async fn queue_task_batch(
     conn: &mut PgConnection,
     queue_name: &TaskQueueName,
-    tasks: Vec<TaskInput>,
+    mut tasks: Vec<TaskInput>,
 ) -> Result<Vec<InsertResult>, IcebergErrorResponse> {
     let queue_name = queue_name.as_str();
+    // Every batch inserts in key order, so two batches never wait on each other's keys in
+    // opposite order and deadlock.
+    tasks.sort_by_cached_key(|task| {
+        let (warehouse_id, _, entity_id) = task_entity_columns(&task.task_metadata.entity);
+        (
+            task.task_metadata.project_id.clone(),
+            warehouse_id,
+            entity_id,
+        )
+    });
     let TaskInsertColumns {
         task_ids,
         parent_task_ids,
@@ -4137,6 +4147,51 @@ mod test {
                 warehouse_id,
             },
         }
+    }
+
+    /// Two batches with the same keys in opposite order don't deadlock: each inserts in key order,
+    /// so the second waits for the first key before it holds any other.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_queue_batches_in_opposite_order_do_not_deadlock(pool: PgPool) {
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let tq_name = generate_tq_name();
+        let input = |id: u128| TaskInput {
+            task_metadata: task_schedule_metadata(
+                project_id.clone(),
+                warehouse_id,
+                WarehouseTaskEntityId::Table {
+                    table_id: Uuid::from_u128(id).into(),
+                },
+            ),
+            payload: serde_json::Value::default(),
+        };
+
+        let mut first = pool.begin().await.unwrap();
+        queue_task_batch(&mut first, &tq_name, vec![input(1)])
+            .await
+            .unwrap();
+        let second = tokio::spawn({
+            let pool = pool.clone();
+            let batch = vec![input(2), input(1)];
+            let tq_name = tq_name.clone();
+            async move {
+                let mut second = pool.begin().await.unwrap();
+                let inserted = queue_task_batch(&mut second, &tq_name, batch)
+                    .await
+                    .unwrap();
+                second.commit().await.unwrap();
+                inserted.len()
+            }
+        });
+        // The second batch waits for key 1, which the first transaction holds.
+        crate::warehouse::test::wait_for_a_lock_wait(&pool).await;
+        let inserted = queue_task_batch(&mut first, &tq_name, vec![input(2)])
+            .await
+            .unwrap();
+        first.commit().await.unwrap();
+
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(second.await.unwrap(), 0);
     }
 
     #[lakekeeper_storage_postgres::db_test]
