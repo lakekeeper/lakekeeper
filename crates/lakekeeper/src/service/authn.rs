@@ -1148,6 +1148,8 @@ async fn resolve_actor<C: super::CatalogStore>(
 
     match role_id {
         Some(role_id) => {
+            // Not a resolve: the middleware reads the assumed role before authorization
+            // starts, and the admission gates run between this read and the assume-role check.
             match C::get_role_by_id_across_projects_cache_aware(
                 role_id,
                 crate::service::CachePolicy::Use,

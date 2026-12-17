@@ -155,9 +155,12 @@ pub async fn resolve_role_in_project<A: Authorizer + Clone, C: CatalogStore, S: 
                 role_id,
             }),
         ),
-        Err(GetRoleInProjectError::CatalogBackendError(e)) => Err(ListRolesError::from(e).into()),
+        // The variants, not `From`: it would add a stack line the store's error holds already.
+        Err(GetRoleInProjectError::CatalogBackendError(e)) => {
+            Err(ListRolesError::CatalogBackendError(e).into())
+        }
         Err(GetRoleInProjectError::InvalidPaginationToken(e)) => {
-            Err(ListRolesError::from(e).into())
+            Err(ListRolesError::InvalidPaginationToken(e).into())
         }
     }
 }
@@ -183,11 +186,12 @@ pub async fn resolve_role_across_projects<
         Err(GetRoleAcrossProjectsError::RoleIdNotFound(_)) => Ok(
             AwaitingAuthorization::from_missing(MissingRole::AcrossProjects { role_id }),
         ),
+        // The variants, not `From`: it would add a stack line the store's error holds already.
         Err(GetRoleAcrossProjectsError::CatalogBackendError(e)) => {
-            Err(ListRolesError::from(e).into())
+            Err(ListRolesError::CatalogBackendError(e).into())
         }
         Err(GetRoleAcrossProjectsError::InvalidPaginationToken(e)) => {
-            Err(ListRolesError::from(e).into())
+            Err(ListRolesError::InvalidPaginationToken(e).into())
         }
     }
 }
