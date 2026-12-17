@@ -17,11 +17,13 @@ use iceberg_ext::{
         table::{TableProperties, client, creds, custom, s3, signer},
     },
 };
+#[cfg(feature = "s3-signer")]
+use lakekeeper_io::s3::S3UrlStyle;
 use lakekeeper_io::{
     InvalidLocationError, Location, S3_CUSTOM_SCHEMES,
     s3::{
         S3AccessKeyAuth, S3Auth, S3AwsSystemIdentityAuth, S3Location, S3Settings, S3Storage,
-        S3UrlStyle, validate_bucket_name,
+        validate_bucket_name,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -323,6 +325,7 @@ impl S3Profile {
     /// store may serve buckets only by path and ignore the bucket in the host. Without
     /// `path-style-access`, Lakekeeper's own client uses virtual-host style, so a store that
     /// works with Lakekeeper takes the bucket from the host.
+    #[cfg(feature = "s3-signer")]
     pub(crate) fn bucket_urls(&self, style: S3UrlStyle) -> Vec<url::Url> {
         if style == S3UrlStyle::VirtualHost
             && self.endpoint.is_some()
