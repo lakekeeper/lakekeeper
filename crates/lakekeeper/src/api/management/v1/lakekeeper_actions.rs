@@ -14,15 +14,15 @@ use crate::{
         TagDefinitionId, UserId, ViewId, WarehouseStatus,
         authn::ArcUserId,
         authz::{
-            AuthZCannotSeeRole, AuthZCannotSeeTag, AuthZError, AuthZProjectActionForbidden,
-            AuthZProjectOps, AuthZRoleOps, AuthZServerOps, AuthZTagOps, AuthZUserActionForbidden,
-            AuthZUserOps, Authorizer, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogNamespaceActionKind, CatalogProjectAction, CatalogProjectActionKind,
-            CatalogRoleAction, CatalogRoleActionKind, CatalogServerAction, CatalogServerActionKind,
+            AuthZCannotSeeTag, AuthZError, AuthZProjectActionForbidden, AuthZProjectOps,
+            AuthZServerOps, AuthZTagOps, AuthZUserActionForbidden, AuthZUserOps, Authorizer,
+            CatalogGenericTableAction, CatalogNamespaceAction, CatalogNamespaceActionKind,
+            CatalogProjectAction, CatalogProjectActionKind, CatalogRoleAction,
+            CatalogRoleActionKind, CatalogServerAction, CatalogServerActionKind,
             CatalogTableAction, CatalogTableActionKind, CatalogTagAction, CatalogUserAction,
             CatalogViewAction, CatalogViewActionKind, CatalogWarehouseAction,
-            CatalogWarehouseActionKind, RequireProjectActionError, RequireRoleActionError,
-            RequireTagActionError, RoleAssignee, UserOrRole, UserOrRoleId, allowed_actions,
+            CatalogWarehouseActionKind, RequireProjectActionError, RequireTagActionError,
+            RoleAssignee, UserOrRole, UserOrRoleId, allowed_actions,
         },
         events::{
             APIEventContext,
@@ -31,8 +31,8 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_generic_table_by_id, resolve_namespace_by_id, resolve_table_by_id,
-            resolve_view_by_id, resolve_warehouse_by_id,
+            resolve_generic_table_by_id, resolve_namespace_by_id, resolve_role_in_project,
+            resolve_table_by_id, resolve_view_by_id, resolve_warehouse_by_id,
         },
     },
 };
@@ -386,25 +386,23 @@ pub(super) async fn get_allowed_role_actions<A: Authorizer, C: CatalogStore, S: 
     query: GetAccessQuery,
     role_id: RoleId,
 ) -> Result<Vec<CatalogRoleActionKind>> {
-    let authorizer = context.v1_state.authz;
     let for_user_api = query.try_parse()?.principal;
     let project_id = request_metadata.require_project_id(None)?;
 
     let mut event_ctx = APIEventContext::for_role(
         Arc::new(request_metadata),
-        context.v1_state.events,
+        context.v1_state.events.clone(),
         role_id,
         IntrospectPermissions {},
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result = authorize_get_role_actions::<C>(
+    let authz_result = authorize_get_role_actions(
+        &context.v1_state,
         event_ctx.request_metadata(),
-        authorizer,
         for_user_api,
-        project_id,
+        &project_id,
         role_id,
-        context.v1_state.catalog,
     )
     .await;
     let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
@@ -412,68 +410,16 @@ pub(super) async fn get_allowed_role_actions<A: Authorizer, C: CatalogStore, S: 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
-async fn authorize_get_role_actions<C: CatalogStore>(
+async fn authorize_get_role_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
-    project_id: ArcProjectId,
+    project_id: &ArcProjectId,
     role_id: RoleId,
-    catalog_state: C::State,
 ) -> Result<Vec<CatalogRoleAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
-    let actions = CatalogRoleAction::variants();
-    let can_see_permission = CatalogRoleAction::Read;
-
-    // Short-circuit: if resolve_principal already fetched the target role (i.e.
-    // for_user_api was APIUserOrRole::Role with the same id and project), reuse
-    // that role instead of calling C::get_role_by_id_cache_aware again.
-    let role = if let Some(UserOrRole::Role(assignee)) = &for_user
-        && assignee.role().id() == role_id
-        && assignee.role().project_id_arc() == project_id
-    {
-        assignee.role_arc()
-    } else {
-        let fetched =
-            C::get_role_by_id_cache_aware(&project_id, role_id, CachePolicy::Use, catalog_state)
-                .await;
-        authorizer.require_role_presence(fetched)?
-    };
-
-    let results = authorizer
-        .are_allowed_role_actions_vec(
-            request_metadata,
-            for_user.as_ref(),
-            &actions
-                .iter()
-                .map(|action| (&*role, action.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .await?
-        .into_allowed();
-
-    let mut can_see = false;
-    let allowed_actions = results
-        .iter()
-        .zip(actions)
-        .filter_map(|(allowed, action)| {
-            if *allowed {
-                if action == &can_see_permission {
-                    can_see = true;
-                }
-                Some(action.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if !can_see {
-        let err: RequireRoleActionError =
-            AuthZCannotSeeRole::new(project_id, role_id, false, vec![]).into();
-        return Err(err.into());
-    }
-
-    Ok(allowed_actions)
+    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let role = resolve_role_in_project(state, CachePolicy::Use, project_id, role_id).await?;
+    allowed_actions(&state.authz, request_metadata, role, for_user.as_ref()).await
 }
 
 pub(super) async fn get_allowed_project_actions<C: CatalogStore, A: Authorizer, S: SecretStore>(

@@ -18,9 +18,9 @@ use crate::service::{BasicTabularInfo, TagTarget, TagWithName};
 use crate::{
     WarehouseId,
     service::{
-        ArcResolvedWarehouse, GenericTableIdentOrId, GenericTabularInfo, NamespaceHierarchy,
-        NamespaceId, NamespaceIdentOrId, NamespaceWithParent, TableIdentOrId, TableInfo,
-        ViewIdentOrId, ViewInfo,
+        ArcProjectId, ArcResolvedWarehouse, ArcRole, GenericTableIdentOrId, GenericTabularInfo,
+        NamespaceHierarchy, NamespaceId, NamespaceIdentOrId, NamespaceWithParent, RoleId,
+        TableIdentOrId, TableInfo, ViewIdentOrId, ViewInfo,
     },
 };
 
@@ -374,6 +374,38 @@ impl ListedWarehousesDecisionScope {
     pub fn into_warehouses(self) -> Vec<ArcResolvedWarehouse> {
         self.warehouses
     }
+}
+
+/// A role, for a decision on it.
+#[derive(Debug, Clone)]
+pub struct RoleDecisionScope {
+    role: ArcRole,
+}
+
+impl RoleDecisionScope {
+    pub(in crate::service) fn new(role: ArcRole) -> Self {
+        Self { role }
+    }
+
+    #[must_use]
+    pub fn role(&self) -> &ArcRole {
+        &self.role
+    }
+}
+
+impl DecisionScope for RoleDecisionScope {
+    type Requested = RoleId;
+    type Missing = MissingRole;
+}
+
+/// A role the request named that does not exist where it was looked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingRole {
+    /// Answers `RoleIdNotFoundInProject`: no role, or a role of another project.
+    InProject {
+        project_id: ArcProjectId,
+        role_id: RoleId,
+    },
 }
 
 /// Helpers for the unit tests of the resolve functions and the decisions.

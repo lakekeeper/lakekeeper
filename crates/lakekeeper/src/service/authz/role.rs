@@ -16,6 +16,7 @@ use crate::{
             AuthorizationFailureReason, AuthorizationFailureSource,
             delegate_authorization_failure_source,
         },
+        requested_objects::MissingRole,
     },
 };
 
@@ -36,28 +37,37 @@ impl RoleAction for CatalogRoleAction {}
 
 // --------------------------- Errors ---------------------------
 
+/// "Not found" for a role, named as the request named it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AuthZCannotSeeRole {
-    project_id: ArcProjectId,
-    role_id: RoleId,
+    role: MissingRole,
     /// Whether the resource was confirmed not to exist (for audit logging)
     /// HTTP response is deliberately ambiguous, but audit log should be concrete
     internal_resource_not_found: bool,
     internal_server_stack: Vec<String>,
 }
 impl AuthZCannotSeeRole {
+    /// A missing role, recorded as `resource_not_found`.
     #[must_use]
-    pub fn new(
-        project_id: ArcProjectId,
-        role_id: RoleId,
-        resource_not_found: bool,
-        error_stack: Vec<String>,
-    ) -> Self {
+    pub(in crate::service) fn new_missing(role: MissingRole) -> Self {
         Self {
-            project_id,
-            role_id,
-            internal_resource_not_found: resource_not_found,
-            internal_server_stack: error_stack,
+            role,
+            internal_resource_not_found: true,
+            internal_server_stack: Vec::new(),
+        }
+    }
+
+    /// The role `role_id` of the project `project_id`, which the principal may not see. It
+    /// answers like a missing role, recorded as `cannot_see_resource`.
+    #[must_use]
+    pub(in crate::service) fn new_hidden(project_id: ArcProjectId, role_id: RoleId) -> Self {
+        Self {
+            role: MissingRole::InProject {
+                project_id,
+                role_id,
+            },
+            internal_resource_not_found: false,
+            internal_server_stack: Vec::new(),
         }
     }
 }
@@ -69,8 +79,10 @@ impl From<RoleIdNotFoundInProject> for AuthZCannotSeeRole {
             stack,
         } = err;
         AuthZCannotSeeRole {
-            project_id,
-            role_id,
+            role: MissingRole::InProject {
+                project_id,
+                role_id,
+            },
             internal_resource_not_found: true,
             internal_server_stack: stack,
         }
@@ -79,11 +91,14 @@ impl From<RoleIdNotFoundInProject> for AuthZCannotSeeRole {
 impl AuthorizationFailureSource for AuthZCannotSeeRole {
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotSeeRole {
-            project_id,
-            role_id,
+            role,
             internal_resource_not_found: _,
             internal_server_stack,
         } = self;
+        let MissingRole::InProject {
+            project_id,
+            role_id,
+        } = role;
         RoleIdNotFoundInProject::new(role_id, project_id)
             .append_detail("Role not found or access denied")
             .append_details(internal_server_stack)
