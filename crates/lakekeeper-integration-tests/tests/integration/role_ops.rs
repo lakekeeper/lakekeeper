@@ -2543,3 +2543,50 @@ async fn a_missing_role_on_the_metadata_route_is_recorded_as_not_found(pool: PgP
         [AuthorizationFailureReason::ResourceNotFound]
     );
 }
+
+/// A failing read of the role answers 503 `CatalogBackendError`, recorded once as
+/// `internal_catalog_error`, with each line of the catalog store's stack once.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_role_read_is_recorded_as_internal_catalog_error(pool: PgPool) {
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let project_id = &warehouse_resp.project_id;
+
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    pool.close().await;
+
+    let error = ApiServer::get_role(
+        ctx.clone(),
+        request_metadata_with_project(project_id),
+        RoleId::new_random(),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert_eq!(
+        (error.code, error.r#type.as_str()),
+        (503, "CatalogBackendError")
+    );
+    assert_eq!(
+        error.stack,
+        [
+            "Error listing Roles catalog",
+            "Error getting Role from catalog"
+        ]
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [AuthorizationFailureReason::InternalCatalogError]
+    );
+}

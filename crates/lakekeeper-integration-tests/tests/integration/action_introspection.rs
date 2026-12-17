@@ -521,6 +521,39 @@ async fn a_missing_or_foreign_role_answers_role_not_found_in_project(pool: PgPoo
     );
 }
 
+/// The actions on a role for that role itself, as `principalRole`: every action while the
+/// role is visible, and `RoleNotFoundInProject` once it is hidden, recorded as
+/// `cannot_see_resource`.
+#[lakekeeper_storage_postgres::db_test]
+async fn the_actions_on_a_role_can_be_asked_for_the_role_itself(pool: PgPool) {
+    let f = fixture(pool, HidingAuthorizer::new()).await;
+    let role_id = f.create_role("analysts").await;
+    let uri = format!("/management/v1/role/{role_id}/actions?principalRole={role_id}");
+    let every_role_action = names(
+        CatalogRoleAction::variants()
+            .iter()
+            .map(CatalogRoleActionKind::from),
+    );
+    assert_eq!(f.actions(uri.clone()).await.unwrap(), every_role_action);
+
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    f.authz.hide(&format!("role:{role_id}"));
+    assert_eq!(
+        f.actions(uri).await,
+        Err((StatusCode::NOT_FOUND, "RoleNotFoundInProject".to_string()))
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [AuthorizationFailureReason::CannotSeeResource]
+    );
+}
+
 /// A role that does not exist answers "not found" for the role, before the object is
 /// looked at: a missing object answers the same.
 #[lakekeeper_storage_postgres::db_test]
