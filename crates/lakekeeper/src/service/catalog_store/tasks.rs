@@ -311,13 +311,20 @@ where
         Self::enqueue_tasks_impl(queue_name, tasks, transaction).await
     }
 
-    /// List tasks
+    /// List tasks.
+    ///
+    /// `payload_fields`: Only list the tasks whose payload has each of these top-level keys with
+    /// an equal value. For an object or array value, the payload's value must contain the given
+    /// one. No index covers it: it is checked on each task the other filters select.
+    /// An empty map filters nothing. Each attempt is matched by the payload it ran with, even after
+    /// [`Self::reparent_pending_task`] gave the task a new one.
     async fn list_tasks(
         filter: &TaskFilter,
+        payload_fields: &serde_json::Map<String, serde_json::Value>,
         query: &ListTasksRequest,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> Result<TaskList> {
-        Self::list_tasks_impl(filter, query, transaction).await
+        Self::list_tasks_impl(filter, payload_fields, query, transaction).await
     }
 
     /// Resolve tasks among all known active and historical tasks.

@@ -759,7 +759,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             project_id,
         };
         let mut t = C::Transaction::begin_read(context.v1_state.catalog).await?;
-        let tasks = C::list_tasks(&filter, event_ctx.action(), t.transaction()).await?;
+        let tasks = C::list_tasks(
+            &filter,
+            &serde_json::Map::new(),
+            event_ctx.action(),
+            t.transaction(),
+        )
+        .await?;
         t.commit().await?;
         Ok(ListTasksResponse::try_from(tasks)?)
     }
@@ -1026,7 +1032,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             include_sub_tasks: false, // Not yet implemented, so hardcoded here
         };
         let mut t = C::Transaction::begin_read(context.v1_state.catalog).await?;
-        let tasks = C::list_tasks(&filter, &query, t.transaction()).await?;
+        let tasks =
+            C::list_tasks(&filter, &serde_json::Map::new(), &query, t.transaction()).await?;
         t.commit().await?;
         Ok(ListProjectTasksResponse::try_from(tasks)?)
     }
