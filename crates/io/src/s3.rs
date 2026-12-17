@@ -107,22 +107,26 @@ static TOKIO_SLEEP: LazyLock<Arc<dyn sleep::AsyncSleep>> =
 static SLEEP_IMPL: LazyLock<SharedAsyncSleep> =
     LazyLock::new(|| SharedAsyncSleep::from(TOKIO_SLEEP.clone()));
 
-/// Shared identity cache for system identity (IMDS/ECS task role).
-/// Safe as a global static because there is only one system identity,
-/// so only one cache partition is ever created.
-static SYSTEM_IDENTITY_CACHE: LazyLock<aws_sdk_s3::config::SharedIdentityCache> =
-    LazyLock::new(|| IdentityCache::lazy().build());
+/// Holds the SDK configs of the system identity and of assumed roles. Clients built from equal
+/// settings and an equal credential share one config, and with it the credentials provider and
+/// the credentials it loaded. The key holds the whole credential, an access key's secret
+/// included, so only a caller with the same secret gets the same config. An entry lives for 5
+/// minutes. A config built after that loads its credentials again, so it uses keys changed in the
+/// AWS profile files.
+static SHARED_SDK_CONFIGS: LazyLock<moka::future::Cache<(S3Settings, Option<S3Auth>), SdkConfig>> =
+    LazyLock::new(|| {
+        moka::future::Cache::builder()
+            .max_capacity(1000)
+            .time_to_live(Duration::from_mins(5))
+            .build()
+    });
 
 /// Macro to apply common AWS configuration to any builder that supports these methods.
-/// Uses `no_cache` by default to avoid the unbounded partition growth described in
-/// `<https://github.com/smithy-lang/smithy-rs/issues/4340>`.
-/// Pass `system_identity` to use a shared cache for IMDS/ECS credential resolution.
+/// Without an identity cache argument it uses `no_cache`, which suits static keys and requests
+/// without credentials.
 macro_rules! apply_aws_config {
     ($builder:expr, $region:expr) => {
         apply_aws_config!($builder, $region, IdentityCache::no_cache())
-    };
-    ($builder:expr, $region:expr, system_identity) => {
-        apply_aws_config!($builder, $region, SYSTEM_IDENTITY_CACHE.clone())
     };
     ($builder:expr, $region:expr, $identity_cache:expr) => {
         $builder
@@ -186,7 +190,7 @@ pub enum S3UrlStyle {
     VirtualHost,
 }
 
-#[derive(Debug, Eq, Clone, PartialEq, typed_builder::TypedBuilder)]
+#[derive(Debug, Eq, Clone, PartialEq, Hash, typed_builder::TypedBuilder)]
 pub struct S3Settings {
     // -------- AWS Settings for multiple services --------
     #[builder(default)]
@@ -322,7 +326,24 @@ impl S3Settings {
         )
     }
 
+    /// The SDK config for these settings and `s3_credential`. If they use the system identity or
+    /// assume a role, calls with equal settings and an equal credential share one config for up to
+    /// 5 minutes, so the credentials are not loaded again for every client.
     pub async fn get_sdk_config(&self, s3_credential: Option<&S3Auth>) -> SdkConfig {
+        let shared = self.assume_role_arn.is_some()
+            || matches!(s3_credential, Some(S3Auth::AwsSystemIdentity(_)));
+        if !shared {
+            return self.load_sdk_config(s3_credential).await;
+        }
+        SHARED_SDK_CONFIGS
+            .get_with(
+                (self.clone(), s3_credential.cloned()),
+                self.load_sdk_config(s3_credential),
+            )
+            .await
+    }
+
+    async fn load_sdk_config(&self, s3_credential: Option<&S3Auth>) -> SdkConfig {
         let S3Settings {
             assume_role_arn,
             sts_session_tags,
@@ -364,8 +385,11 @@ impl S3Settings {
             Some(S3Auth::AwsSystemIdentity(S3AwsSystemIdentityAuth {
                 external_id: _, // External ID handled below in this function in the assume role path
             })) => {
-                let mut builder =
-                    apply_aws_config!(aws_config::from_env(), region, system_identity);
+                let mut builder = apply_aws_config!(
+                    aws_config::from_env(),
+                    region,
+                    IdentityCache::lazy().build()
+                );
                 if let Some(endpoint) = endpoint {
                     builder = builder.endpoint_url(endpoint.to_string());
                 }
@@ -410,7 +434,6 @@ impl S3Settings {
             let assume_role_provider = Box::pin(assume_role_provider.build()).await;
 
             // The provider calls STS on every request, so this config caches its credentials.
-            // The cache belongs to the clients built from this config and goes away with them.
             sdk_config
                 .into_builder()
                 .credentials_provider(SharedCredentialsProvider::new(assume_role_provider))
@@ -611,6 +634,70 @@ mod tests {
         assert_eq!(
             urls(&ip, "192", S3UrlStyle::Path),
             ["http://192.168.1.5:9000/192"]
+        );
+    }
+
+    /// The cache partition of the credentials provider in the SDK config. The SDK caches
+    /// credentials per provider, so a new provider would load them again.
+    async fn partition(
+        settings: &S3Settings,
+        auth: &S3Auth,
+    ) -> Option<aws_smithy_runtime_api::client::identity::IdentityCachePartition> {
+        use aws_smithy_runtime_api::client::identity::ResolveIdentity as _;
+
+        settings
+            .get_sdk_config(Some(auth))
+            .await
+            .credentials_provider()
+            .unwrap()
+            .cache_partition()
+    }
+
+    #[tokio::test]
+    async fn sdk_configs_are_shared_per_settings_and_credential() {
+        let system_identity = |external_id: &str| {
+            S3Auth::AwsSystemIdentity(S3AwsSystemIdentityAuth {
+                external_id: Some(external_id.to_string()),
+            })
+        };
+        let access_key = |secret: &str| {
+            S3Auth::AccessKey(
+                S3AccessKeyAuth::builder()
+                    .aws_access_key_id("AKIAEXAMPLE".to_string())
+                    .aws_secret_access_key(secret.to_string())
+                    .external_id(Some("lakekeeper".to_string()))
+                    .build(),
+            )
+        };
+        let direct = settings("https://s3.example.com", None);
+        let mut assume_role = direct.clone();
+        assume_role.assume_role_arn = Some("arn:aws:iam::123456789012:role/lakekeeper".to_string());
+
+        let direct_identity = partition(&direct, &system_identity("a")).await;
+        let assumed_by_identity = partition(&assume_role, &system_identity("a")).await;
+        let assumed_by_key = partition(&assume_role, &access_key("secret-a")).await;
+        assert_eq!(
+            partition(&direct, &system_identity("a")).await,
+            direct_identity
+        );
+        assert_eq!(
+            partition(&assume_role, &system_identity("a")).await,
+            assumed_by_identity
+        );
+        assert_eq!(
+            partition(&assume_role, &access_key("secret-a")).await,
+            assumed_by_key
+        );
+
+        // A config is shared only with callers of the same settings and the same credential.
+        assert_ne!(direct_identity, assumed_by_identity);
+        assert_ne!(
+            partition(&assume_role, &system_identity("b")).await,
+            assumed_by_identity
+        );
+        assert_ne!(
+            partition(&assume_role, &access_key("secret-b")).await,
+            assumed_by_key
         );
     }
 }

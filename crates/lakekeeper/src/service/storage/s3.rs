@@ -1749,8 +1749,9 @@ fn escape_iam_glob_literal(value: &str) -> String {
 
 /// Until when the cache treats a signing identity as valid. Static keys of the system identity,
 /// for example from the environment, carry no expiry and count as valid for
-/// [`STATIC_SIGNING_IDENTITY_VALIDITY`], so the cache serves them for half of it and picks up a
-/// rotated key within that time.
+/// [`STATIC_SIGNING_IDENTITY_VALIDITY`], so the cache serves them for half of it.
+/// [`S3Settings::get_sdk_config`] reuses the config they come from for up to 5 minutes, so a key
+/// changed in the AWS profile files is used within 10 minutes.
 fn signing_identity_valid_until(
     expiration: Option<SystemTime>,
     system_now: SystemTime,
@@ -3317,8 +3318,8 @@ pub(crate) mod test {
         (format!("http://{addr}/").parse().unwrap(), calls)
     }
 
-    /// A profile that signs with a role assumed through `sts`. The role is unique, so the
-    /// process-wide cache holds nothing for it yet.
+    /// A profile that signs with a role assumed through `sts`. The role is unique, so no
+    /// process-wide cache holds anything for it yet.
     fn assume_role_profile(sts: url::Url) -> S3Profile {
         S3Profile::builder()
             .bucket("test-bucket".to_string())
