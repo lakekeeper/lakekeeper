@@ -425,6 +425,65 @@ pub(super) fn adls_catalog_config() -> CatalogConfig {
     }
 }
 
+/// DNS suffixes of the Azure clouds. Under one of them an account name is
+/// unique, whatever endpoint (`dfs`, `blob`, `privatelink.dfs`) sits between
+/// the account name and the suffix.
+const AZURE_STORAGE_DNS_SUFFIXES: &[&str] = &[
+    "core.windows.net",
+    "core.usgovcloudapi.net",
+    "core.chinacloudapi.cn",
+    // Azure DNS zone endpoints: `<account>.z<NN>.dfs.storage.azure.net`.
+    "storage.azure.net",
+    "fabric.microsoft.com",
+];
+
+/// The folder an ADLS storage profile writes to, keyed so that two spellings
+/// of one folder overlap.
+#[derive(Debug)]
+pub(super) struct AdlsStorageRoot {
+    /// Where `account_name` is unique: the cloud's DNS suffix
+    /// for a host in a known Azure cloud, otherwise the whole host.
+    account_namespace: String,
+    account_name: String,
+    filesystem: String,
+    key_prefix: Option<String>,
+}
+
+impl AdlsStorageRoot {
+    /// `host` is the endpoint after the account name, such as `dfs.core.windows.net`.
+    pub(super) fn new(
+        host: &str,
+        account_name: &str,
+        filesystem: &str,
+        key_prefix: Option<&str>,
+    ) -> Self {
+        // The parser lowercases, percent-decodes and IDNA-maps the host, as the
+        // Azure SDK does before it connects.
+        let host = url::Host::parse(host)
+            .map_or_else(|_| host.to_ascii_lowercase(), |host| host.to_string());
+        let account_namespace = AZURE_STORAGE_DNS_SUFFIXES
+            .iter()
+            .find(|suffix| {
+                host.strip_suffix(**suffix)
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+            })
+            .map_or(host, ToString::to_string);
+        Self {
+            account_namespace,
+            account_name: account_name.to_string(),
+            filesystem: filesystem.to_string(),
+            key_prefix: key_prefix.map(ToString::to_string),
+        }
+    }
+
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        self.account_namespace == other.account_namespace
+            && self.account_name == other.account_name
+            && self.filesystem == other.filesystem
+            && key_prefix_overlaps(self.key_prefix.as_deref(), other.key_prefix.as_deref())
+    }
+}
+
 /// Prefix-overlap predicate used by both profiles' `is_overlapping_location`.
 ///
 /// `None` is treated as the filesystem root — any path overlaps root. Two
@@ -1151,14 +1210,66 @@ mod is_overlapping_location_tests {
 
     #[test]
     fn test_non_overlapping_different_host() {
-        let profile1 = create_profile("filesystem", "account", Some("host1"), None, Some("prefix"));
-        let profile2 = create_profile("filesystem", "account", Some("host2"), None, Some("prefix"));
+        for (host1, host2) in [
+            (Some("host1"), Some("host2")),
+            // Another cloud.
+            (None, Some("dfs.core.usgovcloudapi.net")),
+            // A host outside the known clouds is compared in full.
+            (
+                Some("dfs.storage.example.com"),
+                Some("blob.storage.example.com"),
+            ),
+        ] {
+            let profile1 = create_profile("filesystem", "account", host1, None, Some("prefix"));
+            let profile2 = create_profile("filesystem", "account", host2, None, Some("prefix"));
 
-        assert!(!profile1.is_overlapping_location(&profile2));
+            assert!(
+                !profile1.is_overlapping_location(&profile2),
+                "{host1:?} and {host2:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_non_overlapping_different_authority_host() {
+    fn test_overlapping_same_account_spelled_differently() {
+        for (host1, host2) in [
+            (None, Some("dfs.core.windows.net")),
+            (Some("dfs.core.windows.net"), Some("DFS.Core.Windows.Net")),
+            (None, Some("%64fs.core.windows.net")),
+            (None, Some("dfs%2Ecore%2Ewindows%2Enet")),
+            // Fullwidth `d`.
+            (None, Some("\u{ff44}fs.core.windows.net")),
+            (None, Some("blob.core.windows.net")),
+            (None, Some("privatelink.dfs.core.windows.net")),
+            (
+                Some("dfs.core.chinacloudapi.cn"),
+                Some("privatelink.blob.core.chinacloudapi.cn"),
+            ),
+            (
+                Some("z01.dfs.storage.azure.net"),
+                Some("z01.blob.storage.azure.net"),
+            ),
+            (
+                Some("dfs.fabric.microsoft.com"),
+                Some("blob.fabric.microsoft.com"),
+            ),
+        ] {
+            let profile1 = create_profile("filesystem", "account", host1, None, Some("prefix"));
+            let profile2 = create_profile("filesystem", "account", host2, None, Some("prefix"));
+
+            assert!(
+                profile1.is_overlapping_location(&profile2),
+                "{host1:?} and {host2:?}"
+            );
+            assert!(
+                profile2.is_overlapping_location(&profile1),
+                "{host2:?} and {host1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_overlapping_different_authority_host() {
         let profile1 = create_profile(
             "filesystem",
             "account",
@@ -1174,7 +1285,7 @@ mod is_overlapping_location_tests {
             Some("prefix"),
         );
 
-        assert!(!profile1.is_overlapping_location(&profile2));
+        assert!(profile1.is_overlapping_location(&profile2));
     }
 
     #[test]
