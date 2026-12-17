@@ -52,11 +52,7 @@ use crate::{
     api::{
         ApiContext, ArcRequestMetadata, RequestMetadata,
         iceberg::v1::{PaginationQuery, Result},
-        management::v1::{
-            ApiServer,
-            check::UserOrRole,
-            lakekeeper_actions::{resolve_principal, set_for_user},
-        },
+        management::v1::{ApiServer, check::UserOrRole, lakekeeper_actions::set_for_user},
     },
     service::{
         ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogRoleOps, CatalogStore,
@@ -88,9 +84,9 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
-            resolve_table_by_id_in_project, resolve_view_by_id_in_project,
-            resolve_warehouse_in_project,
+            resolve_for_user, resolve_generic_table_by_id_in_project,
+            resolve_namespace_by_id_in_project, resolve_table_by_id_in_project,
+            resolve_view_by_id_in_project, resolve_warehouse_in_project,
         },
     },
 };
@@ -3142,8 +3138,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: GetGrantAccessQuery,
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = &context.v1_state.authz;
 
         let mut event_ctx = APIEventContext::for_server(
             request_metadata.into(),
@@ -3155,9 +3150,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx;
 
         let authz_result = async {
-            let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
+            let for_user = resolve_for_user(&context.v1_state, for_user_api).await?;
             allowed_privileges(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 for_user,
                 RequestedGrantTarget::Server,
@@ -3179,8 +3174,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = &context.v1_state.authz;
 
         let mut event_ctx = APIEventContext::for_project(
             request_metadata.into(),
@@ -3192,9 +3186,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx;
 
         let authz_result = async {
-            let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
+            let for_user = resolve_for_user(&context.v1_state, for_user_api).await?;
             allowed_privileges(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 for_user,
                 RequestedGrantTarget::Project(&project_id),
@@ -3217,8 +3211,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz.clone();
-        let catalog_state = context.v1_state.catalog.clone();
+        let authorizer = &context.v1_state.authz;
 
         let mut event_ctx = APIEventContext::for_warehouse(
             request_metadata.into(),
@@ -3239,9 +3232,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
             )
             .await?;
-            let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
+            let for_user = resolve_for_user(&context.v1_state, for_user_api).await?;
             allowed_privileges(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 for_user,
                 RequestedGrantTarget::Warehouse(warehouse),
@@ -3265,8 +3258,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz.clone();
-        let catalog_state = context.v1_state.catalog.clone();
+        let authorizer = &context.v1_state.authz;
 
         let mut event_ctx = APIEventContext::for_namespace(
             request_metadata.into(),
@@ -3287,9 +3279,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 namespace_id,
             )
             .await?;
-            let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
+            let for_user = resolve_for_user(&context.v1_state, for_user_api).await?;
             allowed_privileges(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 for_user,
                 RequestedGrantTarget::Namespace(namespace),
@@ -3313,8 +3305,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz.clone();
-        let catalog_state = context.v1_state.catalog.clone();
+        let authorizer = &context.v1_state.authz;
 
         let mut event_ctx = APIEventContext::for_table(
             request_metadata.into(),
@@ -3336,9 +3327,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 TABULAR_FLAGS,
             )
             .await?;
-            let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
+            let for_user = resolve_for_user(&context.v1_state, for_user_api).await?;
             allowed_privileges(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 for_user,
                 RequestedGrantTarget::Table(table),
@@ -3362,8 +3353,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz.clone();
-        let catalog_state = context.v1_state.catalog.clone();
+        let authorizer = &context.v1_state.authz;
 
         let mut event_ctx = APIEventContext::for_view(
             request_metadata.into(),
@@ -3385,9 +3375,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 TABULAR_FLAGS,
             )
             .await?;
-            let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
+            let for_user = resolve_for_user(&context.v1_state, for_user_api).await?;
             allowed_privileges(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 for_user,
                 RequestedGrantTarget::View(view),
@@ -3411,8 +3401,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz.clone();
-        let catalog_state = context.v1_state.catalog.clone();
+        let authorizer = &context.v1_state.authz;
 
         let mut event_ctx = APIEventContext::for_generic_table(
             request_metadata.into(),
@@ -3434,9 +3423,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 TABULAR_FLAGS,
             )
             .await?;
-            let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
+            let for_user = resolve_for_user(&context.v1_state, for_user_api).await?;
             allowed_privileges(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 for_user,
                 RequestedGrantTarget::GenericTable(generic_table),
@@ -3459,8 +3448,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ResourceGrantablePrivilegesResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let for_user_api = query.try_principal()?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = &context.v1_state.authz;
 
         let mut event_ctx = APIEventContext::for_tag(
             request_metadata.into(),
@@ -3472,12 +3460,16 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx;
 
         let authz_result = async {
-            let definition =
-                C::get_tag_definition(&project_id, tag_definition_id, catalog_state.clone()).await;
+            let definition = C::get_tag_definition(
+                &project_id,
+                tag_definition_id,
+                context.v1_state.catalog.clone(),
+            )
+            .await;
             let definition = authorizer.require_tag_presence(tag_definition_id, definition)?;
-            let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
+            let for_user = resolve_for_user(&context.v1_state, for_user_api).await?;
             allowed_privileges(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 for_user,
                 RequestedGrantTarget::Tag(&definition),

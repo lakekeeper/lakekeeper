@@ -2467,6 +2467,97 @@ async fn grantable_privileges_answer_for_an_unknown_role_before_a_missing_target
     );
 }
 
+/// A for-user role that does not exist answers 404 `RoleIdNotFound` on every
+/// grantable-privileges route, recorded as `invalid_request_data`: the request named a role
+/// that does not exist.
+#[lakekeeper_storage_postgres::db_test]
+async fn grantable_privileges_record_an_unknown_for_user_as_invalid_request_data(pool: PgPool) {
+    use lakekeeper::{
+        api::endpoints::ManagementV1Endpoint,
+        axum::{
+            Router,
+            body::Body,
+            http::{Request, StatusCode},
+        },
+        service::events::AuthorizationFailureReason,
+    };
+    use strum::IntoEnumIterator as _;
+    use tower::ServiceExt as _;
+
+    let f = setup(pool).await;
+    let tag_definition_id = Server::create_tag_definition(
+        CreateTagDefinitionRequest::builder()
+            .name("grantable".to_string())
+            .scope(vec![TagScope::Table])
+            .value_kind(TagValueKind::Marker)
+            .allowed_values(None)
+            .build(),
+        f.ctx.clone(),
+        f.metadata.clone(),
+    )
+    .await
+    .unwrap()
+    .id;
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    let router: Router = Router::new()
+        .nest(
+            "/management/v1",
+            Server::new_v1_router(&f.ctx.v1_state.authz),
+        )
+        .with_state(f.ctx.clone());
+
+    let unknown = RoleId::new_random();
+    let mut answers = Vec::new();
+    for endpoint in ManagementV1Endpoint::iter().filter(|e| {
+        e.path().ends_with("/grants/grantable-privileges")
+            && !matches!(e, ManagementV1Endpoint::GetGrantablePrivileges)
+    }) {
+        // A missing namespace, table, view or generic table answers after the for-user; a
+        // missing tag definition answers before it.
+        let path = endpoint
+            .path()
+            .replace("{warehouse_id}", &f.warehouse_id.to_string())
+            .replace("{namespace_id}", &uuid::Uuid::now_v7().to_string())
+            .replace("{table_id}", &uuid::Uuid::now_v7().to_string())
+            .replace("{view_id}", &uuid::Uuid::now_v7().to_string())
+            .replace("{generic_table_id}", &uuid::Uuid::now_v7().to_string())
+            .replace("{tag_definition_id}", &tag_definition_id.to_string());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{path}?principalRole={unknown}"))
+                    .extension(f.metadata.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = lakekeeper::axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        answers.push((status, body["error"]["type"].as_str().unwrap().to_string()));
+    }
+
+    assert_eq!(
+        answers,
+        vec![(StatusCode::NOT_FOUND, "RoleIdNotFound".to_string()); 8]
+    );
+    assert_eq!(listener.settled_counts(0, 8).await, (0, 8));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::InvalidRequestData; 8]
+    );
+}
+
 /// Naming both principal parameters is ambiguous here for the same reason it is on the
 /// listing, and reports the same error type.
 #[lakekeeper_storage_postgres::db_test]

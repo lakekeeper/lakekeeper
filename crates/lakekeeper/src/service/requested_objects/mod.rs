@@ -3,7 +3,8 @@
 //! The `resolve_…` functions load what a round of a request names, with the parents of each
 //! object, and return it as an [`AwaitingAuthorization`] that only the decision methods
 //! open. A missing object is a fact that the decision answers; only a failing store is an
-//! error. They never ask for a decision.
+//! error. They never ask for a decision. The for-user is the exception: no decision is about
+//! it, so [`resolve_for_user`] answers an unknown role itself.
 //!
 //! The loading rules:
 //!
@@ -22,6 +23,7 @@ mod awaiting_authorization;
 mod batch;
 mod checked_objects;
 mod decision_scope;
+mod for_user;
 mod in_project;
 mod load_chain;
 mod tags;
@@ -47,6 +49,7 @@ pub use self::{
         NamespaceDecisionScope, RoleDecisionScope, TableDecisionScope, TabularDecisionScope,
         ViewDecisionScope, WarehouseDecisionScope,
     },
+    for_user::{ResolveForUserError, resolve_for_user},
     in_project::{
         resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
         resolve_table_by_id_in_project, resolve_view_by_id_in_project,
