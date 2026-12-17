@@ -21,7 +21,9 @@ The default storage endpoint is http://silo:9000 on the Compose network. If the
 demo warehouse already exists, its storage type, endpoint, bucket and key prefix
 must match the demo settings.
 
-The client creates the `datafusion_demo.trips` table, adds three rows and filters them with SQL. Re-running the command uses the same demo table. The result contains two rows.
+The client uses the configured project ID and warehouse name for both management and Iceberg REST requests. It creates `datafusion_demo.trips` with the table property `lakekeeper.example=datafusion`. If an existing table lacks this marker, the client stops before writing or querying rows. Use a fresh demo warehouse in that case.
+
+The client adds three rows only when the demo table has no current snapshot. Running the command again queries the same rows. The result contains two rows.
 
 ```text
 +----+-------------+
@@ -32,7 +34,9 @@ The client creates the `datafusion_demo.trips` table, adds three rows and filter
 +----+-------------+
 ```
 
-The following command removes the demo containers and their data volumes.
+If an external catalog uses the local Silo instance, keep the volumes until the catalog owner confirms that no registered objects depend on them. Coordinate removal of the demo table and any dedicated demo namespace and warehouse with the owner while Silo is available. Keep shared resources intact. Removing the volumes deletes the Iceberg files but leaves external registrations in place. Recreating the bucket cannot restore those files.
+
+For the disposable local stack, the following command removes the demo containers and their data volumes.
 
 ```bash
 docker compose -p lakekeeper-datafusion -f ../minimal/docker-compose.yaml -f docker-compose.yaml down --volumes
@@ -41,8 +45,8 @@ docker compose -p lakekeeper-datafusion -f ../minimal/docker-compose.yaml -f doc
 To check the example, run the integration test from `examples/datafusion`.
 It uses a separate Compose project and the same Python dependencies as the
 example. It runs the query twice, checks that the rows are not duplicated,
-and verifies that the client rejects a mismatched warehouse and an external
-HTTP catalog.
+and verifies that the client rejects unrelated tables, a mismatched warehouse
+and an external HTTP catalog.
 
 ```bash
 docker compose -p lakekeeper-datafusion-test -f ../minimal/docker-compose.yaml -f docker-compose.yaml run --rm datafusion python /example/test_query.py
