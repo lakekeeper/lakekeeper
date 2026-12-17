@@ -6,7 +6,15 @@ import pyarrow as pa
 import requests
 from datafusion import SessionContext
 from pyiceberg.catalog import load_catalog
+from pyiceberg.table import Table
 from pyiceberg_core.datafusion import IcebergDataFusionTable
+
+DEMO_PROPERTY = "lakekeeper.example"
+
+
+def check_demo_table(table: Table) -> None:
+    if table.properties.get(DEMO_PROPERTY) != "datafusion":
+        raise RuntimeError("datafusion_demo.trips is not a DataFusion demo table.")
 
 
 def check_response(response: requests.Response, already_exists: tuple[int, str] | None = None) -> None:
@@ -68,7 +76,7 @@ def run_query(context: SessionContext, url: str, warehouse: dict):
         "lakekeeper",
         type="rest",
         uri=f"{url}/catalog",
-        warehouse="demo",
+        warehouse=f"{warehouse['project-id']}/{warehouse['warehouse-name']}",
     )
 
     namespace = ("datafusion_demo",)
@@ -76,12 +84,16 @@ def run_query(context: SessionContext, url: str, warehouse: dict):
     catalog.create_namespace_if_not_exists(namespace)
 
     data = pa.table({"id": [1, 2, 3], "destination": ["Oslo", "Berlin", "Lisbon"]})
-    table = catalog.create_table_if_not_exists(identifier, schema=data.schema)
+    table = catalog.create_table_if_not_exists(
+        identifier, schema=data.schema, properties={DEMO_PROPERTY: "datafusion"}
+    )
+    check_demo_table(table)
     if table.current_snapshot() is None:
         table.append(data)
 
     # Load the table and its vended storage credentials from the REST catalog.
     table = catalog.load_table(identifier)
+    check_demo_table(table)
 
     # The native provider accepts string-valued FileIO settings, including S3 credentials.
     provider = IcebergDataFusionTable(
