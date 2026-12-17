@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use http::StatusCode;
-use iceberg::{NamespaceIdent, TableIdent};
+use iceberg::TableIdent;
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use lakekeeper_io::{Location, LocationParseError};
 
@@ -77,20 +77,15 @@ pub struct TabularInfo<T: std::fmt::Debug + PartialEq + Copy> {
     pub namespace_id: NamespaceId,
     pub namespace_version: NamespaceVersion,
     pub warehouse_version: WarehouseVersion,
-    /// Case handling note: the case carried by `tabular_ident` depends on how
-    /// this entry was fetched.
-    ///
-    /// - **By ident** (e.g. `get_tabular_infos_by_idents`): `tabular_ident` carries
-    ///   the *caller's* case — namespace and table name both reflect the case the
-    ///   caller sent, even when it differs from the stored (canonical) case due to
-    ///   case-insensitive matching via the DB collation.
-    /// - **By id** (e.g. `get_tabular_infos_by_ids`): `tabular_ident` carries the
-    ///   *canonical* (stored, creation-time) case, because there is no caller case
-    ///   to honor.
-    ///
-    /// If you need a stable, case-deterministic identifier across requests (e.g.
-    /// for audit logs), refetch by `tabular_id` or use the id itself as the key.
-    pub tabular_ident: TableIdent, // Not used to determine type
+    /// The ident as the request named the tabular, or as stored when the request named it
+    /// by id. Names match without regard to upper and lower case, so this can differ from
+    /// [`Self::canonical_ident`] in case only. Use it for answers back to the caller.
+    pub requested_ident: TableIdent, // Not used to determine type
+    /// The ident as stored, the one an authorizer decides on. Its last part keeps the case
+    /// of the create or rename that named the tabular. Its namespace part is the namespace's
+    /// own stored path. Use it for anything that is stored or compared, or that finds the
+    /// tabular again. Answers back to the caller use [`Self::requested_ident`].
+    pub canonical_ident: TableIdent,
     pub tabular_id: T, // Contains type info
     pub location: Location,
     pub metadata_location: Option<Location>,
@@ -109,8 +104,8 @@ impl BasicTabularInfo for TableInfo {
         self.warehouse_id
     }
 
-    fn tabular_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    fn requested_tabular_ident(&self) -> &TableIdent {
+        &self.requested_ident
     }
 
     fn tabular_id(&self) -> TabularId {
@@ -132,8 +127,8 @@ impl BasicTabularInfo for ViewInfo {
         self.warehouse_id
     }
 
-    fn tabular_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    fn requested_tabular_ident(&self) -> &TableIdent {
+        &self.requested_ident
     }
 
     fn tabular_id(&self) -> TabularId {
@@ -154,8 +149,8 @@ impl BasicTabularInfo for GenericTabularInfo {
         self.warehouse_id
     }
 
-    fn tabular_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    fn requested_tabular_ident(&self) -> &TableIdent {
+        &self.requested_ident
     }
 
     fn tabular_id(&self) -> TabularId {
@@ -261,13 +256,37 @@ impl ViewOrTableInfo {
         }
     }
 
+    /// The ident as the request named it, or as stored when the request named the tabular by
+    /// id.
     #[must_use]
-    pub fn tabular_ident(&self) -> &TableIdent {
+    pub fn requested_tabular_ident(&self) -> &TableIdent {
         match self {
-            Self::Table(info) => &info.tabular_ident,
-            Self::View(info) => &info.tabular_ident,
-            Self::GenericTable(info) => &info.tabular_ident,
+            Self::Table(info) => &info.requested_ident,
+            Self::View(info) => &info.requested_ident,
+            Self::GenericTable(info) => &info.requested_ident,
         }
+    }
+
+    /// The ident as stored.
+    #[must_use]
+    pub fn canonical_tabular_ident(&self) -> &TableIdent {
+        match self {
+            Self::Table(info) => &info.canonical_ident,
+            Self::View(info) => &info.canonical_ident,
+            Self::GenericTable(info) => &info.canonical_ident,
+        }
+    }
+
+    /// Returns this entry with `requested_ident` set to `ident`, the caller's case of the
+    /// stored ident.
+    #[must_use]
+    pub fn with_requested_ident(mut self, ident: TableIdent) -> Self {
+        match &mut self {
+            Self::Table(info) => info.requested_ident = ident,
+            Self::View(info) => info.requested_ident = ident,
+            Self::GenericTable(info) => info.requested_ident = ident,
+        }
+        self
     }
 
     #[must_use]
@@ -333,7 +352,8 @@ impl TableInfo {
             namespace_id: NamespaceId::new_random(),
             namespace_version: 0.into(),
             warehouse_version: 0.into(),
-            tabular_ident,
+            canonical_ident: tabular_ident.clone(),
+            requested_ident: tabular_ident,
             tabular_id: table_id,
             metadata_location: Some(
                 Location::from_str(&format!("{location}/metadata/metadata.json")).unwrap(),
@@ -362,7 +382,8 @@ impl ViewInfo {
             namespace_id: NamespaceId::new_random(),
             namespace_version: 0.into(),
             warehouse_version: 0.into(),
-            tabular_ident,
+            canonical_ident: tabular_ident.clone(),
+            requested_ident: tabular_ident,
             tabular_id: view_id,
             metadata_location: Some(
                 Location::from_str(&format!("{location}/metadata/metadata.json")).unwrap(),
@@ -399,7 +420,8 @@ impl<T: std::fmt::Debug + std::fmt::Display + PartialEq + Copy> TabularInfo<T> {
             namespace_id,
             namespace_version: 0.into(),
             warehouse_version: 0.into(),
-            tabular_ident,
+            canonical_ident: tabular_ident.clone(),
+            requested_ident: tabular_ident,
             tabular_id,
             metadata_location: None,
             location,
@@ -427,7 +449,8 @@ impl GenericTabularInfo {
             namespace_id: NamespaceId::new_random(),
             namespace_version: 0.into(),
             warehouse_version: 0.into(),
-            tabular_ident,
+            canonical_ident: tabular_ident.clone(),
+            requested_ident: tabular_ident,
             tabular_id: gt_id,
             metadata_location: None,
             location,
@@ -457,34 +480,43 @@ pub struct GenericTableNamed {
 }
 pub trait AuthZTableInfo: Send + Sync {
     fn warehouse_id(&self) -> WarehouseId;
-    fn table_ident(&self) -> &TableIdent;
+    /// The ident as the request named it, for answers back to the caller. A request that
+    /// names the table by id gets it as stored. An authorizer decides on
+    /// [`Self::canonical_table_ident`].
+    fn requested_table_ident(&self) -> &TableIdent;
+    /// The ident as stored, the one an authorizer decides on. A request may name the same
+    /// table in other upper and lower case.
+    fn canonical_table_ident(&self) -> &TableIdent;
     fn table_id(&self) -> TableId;
     fn namespace_id(&self) -> NamespaceId;
-    fn namespace_ident(&self) -> &NamespaceIdent {
-        self.table_ident().namespace()
-    }
     fn is_protected(&self) -> bool;
     fn properties(&self) -> &HashMap<String, String>;
 }
 pub trait AuthZViewInfo: Send + Sync {
     fn warehouse_id(&self) -> WarehouseId;
-    fn view_ident(&self) -> &TableIdent;
+    /// The ident as the request named it, for answers back to the caller. A request that
+    /// names the view by id gets it as stored. An authorizer decides on
+    /// [`Self::canonical_view_ident`].
+    fn requested_view_ident(&self) -> &TableIdent;
+    /// The ident as stored, the one an authorizer decides on. A request may name the same
+    /// view in other upper and lower case.
+    fn canonical_view_ident(&self) -> &TableIdent;
     fn view_id(&self) -> ViewId;
     fn namespace_id(&self) -> NamespaceId;
-    fn namespace_ident(&self) -> &NamespaceIdent {
-        self.view_ident().namespace()
-    }
     fn is_protected(&self) -> bool;
     fn properties(&self) -> &HashMap<String, String>;
 }
 pub trait AuthZGenericTableInfo: Send + Sync {
     fn warehouse_id(&self) -> WarehouseId;
-    fn generic_table_ident(&self) -> &TableIdent;
+    /// The ident as the request named it, for answers back to the caller. A request that
+    /// names the generic table by id gets it as stored. An authorizer decides on
+    /// [`Self::canonical_generic_table_ident`].
+    fn requested_generic_table_ident(&self) -> &TableIdent;
+    /// The ident as stored, the one an authorizer decides on. A request may name the same
+    /// generic table in other upper and lower case.
+    fn canonical_generic_table_ident(&self) -> &TableIdent;
     fn generic_table_id(&self) -> GenericTableId;
     fn namespace_id(&self) -> NamespaceId;
-    fn namespace_ident(&self) -> &NamespaceIdent {
-        self.generic_table_ident().namespace()
-    }
     fn is_protected(&self) -> bool;
     fn properties(&self) -> &HashMap<String, String>;
 }
@@ -493,8 +525,11 @@ impl AuthZTableInfo for TableInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
     }
-    fn table_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    fn requested_table_ident(&self) -> &TableIdent {
+        &self.requested_ident
+    }
+    fn canonical_table_ident(&self) -> &TableIdent {
+        &self.canonical_ident
     }
     fn table_id(&self) -> TableId {
         self.tabular_id
@@ -514,8 +549,11 @@ impl AuthZTableInfo for TableDeletionInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.tabular.warehouse_id
     }
-    fn table_ident(&self) -> &TableIdent {
-        &self.tabular.tabular_ident
+    fn requested_table_ident(&self) -> &TableIdent {
+        &self.tabular.requested_ident
+    }
+    fn canonical_table_ident(&self) -> &TableIdent {
+        &self.tabular.canonical_ident
     }
     fn table_id(&self) -> TableId {
         self.tabular.tabular_id
@@ -535,8 +573,11 @@ impl AuthZViewInfo for ViewInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
     }
-    fn view_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    fn requested_view_ident(&self) -> &TableIdent {
+        &self.requested_ident
+    }
+    fn canonical_view_ident(&self) -> &TableIdent {
+        &self.canonical_ident
     }
     fn view_id(&self) -> ViewId {
         self.tabular_id
@@ -556,8 +597,11 @@ impl AuthZGenericTableInfo for GenericTabularInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
     }
-    fn generic_table_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    fn requested_generic_table_ident(&self) -> &TableIdent {
+        &self.requested_ident
+    }
+    fn canonical_generic_table_ident(&self) -> &TableIdent {
+        &self.canonical_ident
     }
     fn generic_table_id(&self) -> GenericTableId {
         self.tabular_id
@@ -577,8 +621,11 @@ impl AuthZGenericTableInfo for GenericTableDeletionInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.tabular.warehouse_id
     }
-    fn generic_table_ident(&self) -> &TableIdent {
-        &self.tabular.tabular_ident
+    fn requested_generic_table_ident(&self) -> &TableIdent {
+        &self.tabular.requested_ident
+    }
+    fn canonical_generic_table_ident(&self) -> &TableIdent {
+        &self.tabular.canonical_ident
     }
     fn generic_table_id(&self) -> GenericTableId {
         self.tabular.tabular_id
@@ -598,8 +645,11 @@ impl AuthZViewInfo for ViewDeletionInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.tabular.warehouse_id
     }
-    fn view_ident(&self) -> &TableIdent {
-        &self.tabular.tabular_ident
+    fn requested_view_ident(&self) -> &TableIdent {
+        &self.tabular.requested_ident
+    }
+    fn canonical_view_ident(&self) -> &TableIdent {
+        &self.tabular.canonical_ident
     }
     fn view_id(&self) -> ViewId {
         self.tabular.tabular_id
@@ -618,9 +668,6 @@ impl AuthZViewInfo for ViewDeletionInfo {
 pub trait AuthZTabularInfo: BasicTabularInfo + Send + Sync {
     fn tabular_id(&self) -> TabularId;
     fn namespace_id(&self) -> NamespaceId;
-    fn namespace_ident(&self) -> &NamespaceIdent {
-        self.tabular_ident().namespace()
-    }
     fn is_protected(&self) -> bool;
     fn properties(&self) -> &HashMap<String, String>;
 }
@@ -662,12 +709,11 @@ impl AuthZTabularInfo for ViewOrTableInfo {
 pub trait BasicTabularInfo: Send + Sync {
     fn warehouse_id(&self) -> WarehouseId;
     fn warehouse_version(&self) -> WarehouseVersion;
-    fn tabular_ident(&self) -> &TableIdent;
+    /// The ident as the request named it, or as stored when the request named the tabular by
+    /// id.
+    fn requested_tabular_ident(&self) -> &TableIdent;
     fn tabular_id(&self) -> TabularId;
     fn namespace_id(&self) -> NamespaceId;
-    fn namespace_ident(&self) -> &NamespaceIdent {
-        self.tabular_ident().namespace()
-    }
     fn namespace_version(&self) -> NamespaceVersion;
 }
 impl BasicTabularInfo for ViewOrTableInfo {
@@ -699,11 +745,11 @@ impl BasicTabularInfo for ViewOrTableInfo {
             Self::GenericTable(info) => info.warehouse_id,
         }
     }
-    fn tabular_ident(&self) -> &TableIdent {
+    fn requested_tabular_ident(&self) -> &TableIdent {
         match self {
-            Self::Table(info) => &info.tabular_ident,
-            Self::View(info) => &info.tabular_ident,
-            Self::GenericTable(info) => &info.tabular_ident,
+            Self::Table(info) => &info.requested_ident,
+            Self::View(info) => &info.requested_ident,
+            Self::GenericTable(info) => &info.requested_ident,
         }
     }
     fn tabular_id(&self) -> TabularId {
@@ -736,11 +782,11 @@ impl BasicTabularInfo for ViewOrTableDeletionInfo {
             Self::GenericTable(info) => info.tabular.warehouse_id,
         }
     }
-    fn tabular_ident(&self) -> &TableIdent {
+    fn requested_tabular_ident(&self) -> &TableIdent {
         match self {
-            Self::Table(info) => &info.tabular.tabular_ident,
-            Self::View(info) => &info.tabular.tabular_ident,
-            Self::GenericTable(info) => &info.tabular.tabular_ident,
+            Self::Table(info) => &info.tabular.requested_ident,
+            Self::View(info) => &info.tabular.requested_ident,
+            Self::GenericTable(info) => &info.tabular.requested_ident,
         }
     }
     fn tabular_id(&self) -> TabularId {
@@ -867,12 +913,14 @@ impl ViewOrTableDeletionInfo {
         }
     }
 
+    /// The ident as the request named it, or as stored when the request named the tabular by
+    /// id.
     #[must_use]
-    pub fn tabular_ident(&self) -> &TableIdent {
+    pub fn requested_tabular_ident(&self) -> &TableIdent {
         match self {
-            Self::Table(info) => &info.tabular.tabular_ident,
-            Self::View(info) => &info.tabular.tabular_ident,
-            Self::GenericTable(info) => &info.tabular.tabular_ident,
+            Self::Table(info) => &info.tabular.requested_ident,
+            Self::View(info) => &info.tabular.requested_ident,
+            Self::GenericTable(info) => &info.tabular.requested_ident,
         }
     }
 
@@ -906,8 +954,8 @@ impl BasicTabularInfo for CatalogSearchTabularInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.tabular.warehouse_id()
     }
-    fn tabular_ident(&self) -> &TableIdent {
-        self.tabular.tabular_ident()
+    fn requested_tabular_ident(&self) -> &TableIdent {
+        self.tabular.requested_tabular_ident()
     }
     fn tabular_id(&self) -> TabularId {
         self.tabular.tabular_id()

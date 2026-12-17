@@ -29,7 +29,7 @@ use crate::{
             GrantSpec, emit_bootstrap_grants_async,
         },
         events::{
-            APIEventContext,
+            APIEventContext, DecidedAuthorization,
             context::{AuthzChecked, ResolvedNamespace, Unresolved, UserProvidedNamespace},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
@@ -234,7 +234,7 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
     target: RegistrationTarget<'_>,
 ) -> Result<AuthorizedRegistration> {
     let authorizer = &state.v1_state.authz;
-    let mut event_ctx = APIEventContext::for_namespace(
+    let event_ctx = APIEventContext::for_namespace(
         target.request_metadata,
         state.v1_state.events.clone(),
         target.warehouse_id,
@@ -276,11 +276,15 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
                 .collect(),
         ),
     };
-    event_ctx.override_action(action.clone());
     let authz_result = authorizer
-        .require_namespace_action(event_ctx.request_metadata(), namespace.into(), action)
+        .require_namespace_action(
+            event_ctx.request_metadata(),
+            namespace.into(),
+            action.clone(),
+        )
         .await;
-    let (event_ctx, namespace) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, namespace) = event_ctx
+        .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
     let (_, namespace) = namespace.into_parts();
 
     // Security: an engine owner property (e.g. `trino.run-as-owner`) names the user an engine

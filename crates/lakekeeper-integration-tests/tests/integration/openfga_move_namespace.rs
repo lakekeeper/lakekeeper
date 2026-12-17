@@ -205,7 +205,10 @@ mod move_namespace {
             .await
             .unwrap()
             .unwrap();
-            assert_eq!(reloaded.namespace_ident(), &ns_ident(&["dst", "movable"]));
+            assert_eq!(
+                reloaded.requested_namespace_ident(),
+                &ns_ident(&["dst", "movable"])
+            );
         }
 
         /// A move to the warehouse root crosses parent *kinds*, so the inverse relation
@@ -282,7 +285,10 @@ mod move_namespace {
             .await
             .unwrap()
             .unwrap();
-            assert_eq!(reloaded.namespace_ident(), &ns_ident(&["src", "movable"]));
+            assert_eq!(
+                reloaded.requested_namespace_ident(),
+                &ns_ident(&["src", "movable"])
+            );
 
             let after = drift_report(&ctx, &pool).await;
             assert_eq!(after.tuples_deleted, 0);
@@ -353,7 +359,10 @@ mod move_namespace {
             .await
             .unwrap()
             .unwrap();
-            assert_eq!(reloaded.namespace_ident(), &ns_ident(&["managed", "mine"]));
+            assert_eq!(
+                reloaded.requested_namespace_ident(),
+                &ns_ident(&["managed", "mine"])
+            );
         }
 
         /// Under an assumed role, managed access cannot be evaluated, so moving a namespace

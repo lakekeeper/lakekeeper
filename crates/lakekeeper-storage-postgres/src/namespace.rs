@@ -1842,7 +1842,10 @@ pub mod tests {
         .into_hashmap();
 
         assert_eq!(response.len(), 1);
-        assert_eq!(response[&namespace_id].namespace_ident(), &namespace);
+        assert_eq!(
+            response[&namespace_id].requested_namespace_ident(),
+            &namespace
+        );
 
         let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
             .await
@@ -1980,8 +1983,8 @@ pub mod tests {
         assert_eq!(namespaces.len(), 1);
         let namespaces = namespaces.into_hashmap();
         assert_eq!(
-            namespaces[&namespace_info_1.namespace_id()].namespace_ident(),
-            namespace_info_1.namespace_ident()
+            namespaces[&namespace_info_1.namespace_id()].requested_namespace_ident(),
+            namespace_info_1.requested_namespace_ident()
         );
         assert!(!namespaces[&namespace_info_1.namespace_id()].is_protected());
         // Root namespaces should have no parents
@@ -2014,14 +2017,14 @@ pub mod tests {
         let namespaces = namespaces.into_hashmap();
 
         assert_eq!(
-            namespaces[&namespace_info_2.namespace_id()].namespace_ident(),
-            namespace_info_2.namespace_ident()
+            namespaces[&namespace_info_2.namespace_id()].requested_namespace_ident(),
+            namespace_info_2.requested_namespace_ident()
         );
         assert!(!namespaces[&namespace_info_2.namespace_id()].is_protected());
         assert!(namespaces[&namespace_info_2.namespace_id()].is_root());
         assert_eq!(
-            namespaces[&namespace_info_3.namespace_id()].namespace_ident(),
-            namespace_info_3.namespace_ident()
+            namespaces[&namespace_info_3.namespace_id()].requested_namespace_ident(),
+            namespace_info_3.requested_namespace_ident()
         );
         assert!(!namespaces[&namespace_info_3.namespace_id()].is_protected());
         assert!(namespaces[&namespace_info_3.namespace_id()].is_root());
@@ -3581,7 +3584,7 @@ pub mod tests {
         transaction.commit().await.unwrap();
 
         // Check that the namespace is created with the correct case
-        assert_eq!(response.namespace_ident(), &namespace_1);
+        assert_eq!(response.requested_namespace_ident(), &namespace_1);
 
         let mut transaction = PostgresTransaction::begin_write(state.clone())
             .await
@@ -3865,7 +3868,7 @@ pub mod tests {
         let result_map = result.into_hashmap();
 
         let root_hierarchy = &result_map[&root_ns.namespace_id()];
-        assert_eq!(root_hierarchy.namespace_ident(), &root);
+        assert_eq!(root_hierarchy.requested_namespace_ident(), &root);
         assert!(root_hierarchy.is_root());
 
         // List children of root
@@ -3894,7 +3897,7 @@ pub mod tests {
         let result_map = result.into_hashmap();
 
         let child_hierarchy = &result_map[&child_ns.namespace_id()];
-        assert_eq!(child_hierarchy.namespace_ident(), &child);
+        assert_eq!(child_hierarchy.requested_namespace_ident(), &child);
         assert!(!child_hierarchy.is_root());
 
         // List children of root.child
@@ -3923,7 +3926,10 @@ pub mod tests {
         let result_map = result.into_hashmap();
 
         let grandchild_hierarchy = &result_map[&grandchild_ns.namespace_id()];
-        assert_eq!(grandchild_hierarchy.namespace_ident(), &grandchild);
+        assert_eq!(
+            grandchild_hierarchy.requested_namespace_ident(),
+            &grandchild
+        );
         assert!(!grandchild_hierarchy.is_root());
     }
 
@@ -4195,15 +4201,15 @@ pub mod tests {
         let parent3 = parents
             .get(&level4_hierarchy.parent_namespaces_id().unwrap())
             .unwrap();
-        assert_eq!(parent3.namespace_ident(), &level3);
+        assert_eq!(parent3.requested_namespace_ident(), &level3);
         let parent2 = parents
             .get(&parent3.parent_namespaces_id().unwrap())
             .unwrap();
-        assert_eq!(parent2.namespace_ident(), &level2);
+        assert_eq!(parent2.requested_namespace_ident(), &level2);
         let parent1 = parents
             .get(&parent2.parent_namespaces_id().unwrap())
             .unwrap();
-        assert_eq!(parent1.namespace_ident(), &level1);
+        assert_eq!(parent1.requested_namespace_ident(), &level1);
         assert!(parent1.is_root());
     }
 
@@ -4237,7 +4243,7 @@ pub mod tests {
         assert_eq!(result.namespaces.len(), 1);
         let ns = result.namespaces.into_hashmap();
         let stored = ns.values().next().unwrap();
-        assert_eq!(stored.namespace_ident(), &ns_mixed);
+        assert_eq!(stored.requested_namespace_ident(), &ns_mixed);
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -4311,7 +4317,7 @@ pub mod tests {
         .unwrap()
         .expect("namespace should be found");
         // Response should carry the caller's requested case.
-        assert_eq!(via_upper_ident.namespace_ident(), &upper_ident);
+        assert_eq!(via_upper_ident.requested_namespace_ident(), &upper_ident);
 
         // Caller B does an id-based lookup. The id has no case context, so the
         // canonical (stored) case must be returned — NOT whatever case caller A
@@ -4326,7 +4332,7 @@ pub mod tests {
         .unwrap()
         .expect("namespace should be found by id");
         assert_eq!(
-            via_id.namespace_ident(),
+            via_id.requested_namespace_ident(),
             &canonical_ident,
             "id-based lookup must return canonical case, not the case from a prior ident-based caller"
         );
@@ -4354,7 +4360,7 @@ pub mod tests {
         .await
         .unwrap()
         .expect("found");
-        assert_eq!(a.namespace_ident(), &upper);
+        assert_eq!(a.requested_namespace_ident(), &upper);
 
         // Caller B looks up with lowercase. The cache entry exists (canonical-case id
         // cache entry + uppercase ident cache entry). Lowercase ident cache misses →
@@ -4369,7 +4375,7 @@ pub mod tests {
         .await
         .unwrap()
         .expect("found");
-        assert_eq!(b.namespace_ident(), &lower);
+        assert_eq!(b.requested_namespace_ident(), &lower);
 
         // Caller C looks up with lowercase again. This time the ident cache hits.
         // The response still carries lowercase, not whatever case caller A used.
@@ -4382,7 +4388,7 @@ pub mod tests {
         .await
         .unwrap()
         .expect("found");
-        assert_eq!(c.namespace_ident(), &lower);
+        assert_eq!(c.requested_namespace_ident(), &lower);
     }
 
     /// Multi-level lookup must return the caller's case for the leaf AND all
@@ -4422,15 +4428,15 @@ pub mod tests {
         .expect("found");
 
         // Leaf carries caller's case.
-        assert_eq!(hier.namespace_ident(), &upper);
+        assert_eq!(hier.requested_namespace_ident(), &upper);
         // Parents carry corresponding prefix in caller's case.
         assert_eq!(hier.parents.len(), 2);
         assert_eq!(
-            hier.parents[0].namespace_ident(),
+            hier.parents[0].requested_namespace_ident(),
             &NamespaceIdent::from_vec(vec!["FOO".to_string(), "BAR".to_string()]).unwrap()
         );
         assert_eq!(
-            hier.parents[1].namespace_ident(),
+            hier.parents[1].requested_namespace_ident(),
             &NamespaceIdent::from_vec(vec!["FOO".to_string()]).unwrap()
         );
 
@@ -4471,7 +4477,7 @@ pub mod tests {
 
         let ids_for = |ident: &NamespaceIdent| {
             rows.iter()
-                .filter(|r| r.namespace_ident() == ident)
+                .filter(|r| r.requested_namespace_ident() == ident)
                 .map(|r| r.namespace_id())
                 .collect::<Vec<_>>()
         };
@@ -4528,8 +4534,9 @@ pub mod tests {
 
         // Both entries should carry the uppercase case the caller requested.
         let uppercase_idents: std::collections::HashSet<_> = results
+            .namespaces
             .values()
-            .map(|ns| ns.namespace_ident().clone())
+            .map(|ns| ns.requested_namespace_ident().clone())
             .collect();
         assert!(
             uppercase_idents.contains(&upper_a),
@@ -4539,6 +4546,140 @@ pub mod tests {
             uppercase_idents.contains(&upper_b),
             "BETA should be in results (DB path), got: {uppercase_idents:?}"
         );
+    }
+
+    /// A batch lookup gives each name the id it found, also when several names find one
+    /// namespace, some in the cache and one in the store. The cache serves `sales.emea` a copy
+    /// that the store does not have, a protected one, which shows that the cache answered.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_batch_ident_lookup_keeps_the_id_of_each_name(pool: sqlx::PgPool) {
+        use lakekeeper::service::namespace_cache::NAMESPACE_CACHE;
+
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let parent = initialize_namespace(state.clone(), warehouse_id, &ident(&["Sales"]), None)
+            .await
+            .namespace_id();
+        let child = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["Sales", "Emea"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let cached = ident(&["sales", "emea"]);
+        PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            &cached,
+            CachePolicy::Use,
+            state.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut protected = NAMESPACE_CACHE.get(&child).await.expect("cached");
+        std::sync::Arc::make_mut(&mut protected.namespace).protected = true;
+        NAMESPACE_CACHE.insert(child, protected).await;
+        NAMESPACE_CACHE.run_pending_tasks().await;
+
+        let names = [
+            cached,
+            ident(&["Sales"]),
+            ident(&["sales"]),
+            ident(&["SALES"]),
+            ident(&["missing"]),
+        ];
+        let found = PostgresBackend::get_namespaces_by_ident(
+            warehouse_id,
+            &names.iter().collect::<Vec<_>>(),
+            state.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            found.ids,
+            HashMap::from([
+                (names[0].clone(), child),
+                (names[1].clone(), parent),
+                (names[2].clone(), parent),
+                (names[3].clone(), parent),
+            ])
+        );
+        let protected: HashMap<NamespaceId, bool> = found
+            .namespaces
+            .iter()
+            .map(|(namespace_id, namespace)| (*namespace_id, namespace.namespace.protected))
+            .collect();
+        assert_eq!(protected, HashMap::from([(parent, false), (child, true)]));
+    }
+
+    /// A batch lookup that finds a cached namespace at another version than the store has
+    /// reads every name again: a namespace the cache served comes back at the store's
+    /// version, and each spelling of one namespace keeps its id.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_batch_ident_refetch_keeps_the_id_of_each_name(pool: sqlx::PgPool) {
+        use lakekeeper::service::namespace_cache::{IDENT_TO_ID_CACHE, NAMESPACE_CACHE};
+
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let sales = initialize_namespace(state.clone(), warehouse_id, &ident(&["Sales"]), None)
+            .await
+            .namespace_id();
+        let marketing =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["Marketing"]), None)
+                .await
+                .namespace_id();
+        PostgresBackend::get_namespaces_by_id(warehouse_id, &[sales, marketing], state.clone())
+            .await
+            .unwrap();
+        // The cache holds versions the store does not have, so the copy the store returns for
+        // `sales` conflicts with the cached copy found for `Sales`. `Marketing` is served only
+        // by the cache. Replacing an entry drops its name from the name cache, so the name is
+        // put back.
+        let mut stored_versions = HashMap::new();
+        for (namespace_id, name) in [(sales, "Sales"), (marketing, "Marketing")] {
+            let mut ahead = NAMESPACE_CACHE.get(&namespace_id).await.expect("cached");
+            let stored_version = ahead.version();
+            stored_versions.insert(namespace_id, stored_version);
+            std::sync::Arc::make_mut(&mut ahead.namespace).version = (*stored_version + 1).into();
+            NAMESPACE_CACHE.insert(namespace_id, ahead).await;
+            NAMESPACE_CACHE.run_pending_tasks().await;
+            IDENT_TO_ID_CACHE
+                .insert((warehouse_id, vec![name.to_string()]), namespace_id)
+                .await;
+        }
+
+        let names = [ident(&["Sales"]), ident(&["sales"]), ident(&["Marketing"])];
+        let found = PostgresBackend::get_namespaces_by_ident(
+            warehouse_id,
+            &names.iter().collect::<Vec<_>>(),
+            state.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            found.ids,
+            HashMap::from([
+                (names[0].clone(), sales),
+                (names[1].clone(), sales),
+                (names[2].clone(), marketing),
+            ])
+        );
+        let versions: HashMap<_, _> = found
+            .namespaces
+            .iter()
+            .map(|(namespace_id, namespace)| (*namespace_id, namespace.version()))
+            .collect();
+        assert_eq!(versions, stored_versions);
     }
 
     /// After populating the cache with a specific case, subsequent lookups with
@@ -4563,7 +4704,7 @@ pub mod tests {
         .await
         .unwrap()
         .expect("found");
-        assert_eq!(first.namespace_ident(), &canonical);
+        assert_eq!(first.requested_namespace_ident(), &canonical);
 
         // Second lookup with SAME case: cache hit path, same result.
         let second = PostgresBackend::get_namespace_cache_aware(
@@ -4575,7 +4716,7 @@ pub mod tests {
         .await
         .unwrap()
         .expect("found");
-        assert_eq!(second.namespace_ident(), &canonical);
+        assert_eq!(second.requested_namespace_ident(), &canonical);
 
         // Third lookup with different case: response still correct (caller's case),
         // but this path went through DB first time → cache now has both entries.
@@ -4589,7 +4730,7 @@ pub mod tests {
         .await
         .unwrap()
         .expect("found");
-        assert_eq!(third.namespace_ident(), &other);
+        assert_eq!(third.requested_namespace_ident(), &other);
     }
 
     /// Reads through a transaction that may write leave the shared namespace caches cold: a
@@ -4647,7 +4788,7 @@ pub mod tests {
         assert_eq!(
             (
                 by_id.contains_key(&namespace_id),
-                by_ident.contains_key(&namespace_id),
+                by_ident.namespaces.contains_key(&namespace_id),
                 cache_aware.is_some(),
                 required.is_some(),
                 single.is_some(),
@@ -4812,7 +4953,7 @@ pub mod tests {
         txn.rollback().await.unwrap();
 
         let after = NAMESPACE_CACHE.get(&parent_id).await.expect("still cached");
-        assert_eq!(after.namespace_ident(), &parent);
+        assert_eq!(after.requested_namespace_ident(), &parent);
         assert!(NAMESPACE_CACHE.get(&child_id).await.is_none());
     }
 
@@ -4948,7 +5089,7 @@ pub mod tests {
             "the canonical ident is what was stored"
         );
         assert_eq!(
-            child.namespace_ident(),
+            child.requested_namespace_ident(),
             &ident(&["a", "B", "c"]),
             "create reports the stored path, not the requested one — no requested-case overlay, \
              matching `move_namespace`"
@@ -6045,7 +6186,7 @@ pub mod tests {
             warehouse_id,
             state.clone(),
             false,
-            Some(source.namespace_ident().clone()),
+            Some(source.requested_namespace_ident().clone()),
             None,
             Some("tbl".to_string()),
         )

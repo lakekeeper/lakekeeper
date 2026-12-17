@@ -196,7 +196,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await?;
         let (namespaces, protection): (Vec<_>, Vec<_>) = idents
             .into_iter()
-            .map(|n| (n.namespace_ident().clone(), n.is_protected()))
+            .map(|n| (n.requested_namespace_ident().clone(), n.is_protected()))
             .unzip();
         let namespaces = Arc::new(namespaces);
 
@@ -443,7 +443,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             namespace: namespace.namespace,
         });
         let namespace = &event_ctx.resolved().namespace;
-        let namespace_ident = namespace.namespace_ident().clone();
+        let namespace_ident = namespace.requested_namespace_ident().clone();
 
         // ------------------- BUSINESS LOGIC -------------------
         let namespace_id = namespace.namespace_id();

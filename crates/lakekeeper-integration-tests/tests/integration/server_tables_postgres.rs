@@ -3357,6 +3357,21 @@ async fn test_move_table_without_accept_moved_tabular_on_destination(pool: sqlx:
     assert!(!table_exists(&ctx, warehouse_id, "to_ns", "tbl").await);
 }
 
+/// A move refused on both ends answers with the table's refusal: it comes first in the request.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_table_refused_on_both_ends_answers_for_the_table(pool: sqlx::PgPool) {
+    let (ctx, authz, warehouse_id) = move_table_setup(pool).await;
+    authz.block_action("table:Move");
+    authz.block_action("namespace:AcceptMovedTabular");
+
+    let err = rename_table_between(&ctx, warehouse_id, ("from_ns", "tbl"), ("to_ns", "tbl"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::FORBIDDEN, "{err:?}");
+    assert_eq!(err.error.r#type, "TableActionForbidden");
+    assert!(table_exists(&ctx, warehouse_id, "from_ns", "tbl").await);
+}
+
 /// A rename into another namespace is recorded as `move` with its destination, whether it is
 /// allowed or refused; a rename within one namespace, however its path is cased, is recorded
 /// as `rename`.
@@ -3402,6 +3417,49 @@ async fn test_move_table_is_recorded_as_move(pool: sqlx::PgPool) {
         )
     );
     assert!(table_exists(&ctx, warehouse_id, "to_ns", "tbl2").await);
+}
+
+/// A move into another namespace is checked and recorded with the destination as stored,
+/// however the request spells it, whether it is refused or allowed.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_table_is_checked_on_the_stored_destination(pool: sqlx::PgPool) {
+    use lakekeeper::service::events::{EventListener, context::ActionContextKey};
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+
+    let (ctx, authz, warehouse_id) = move_table_setup(pool).await;
+    create_ns(ctx.clone(), warehouse_id.to_string(), "Archive".to_string()).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    // Prefix match on the checked action: only a move to the stored path is refused.
+    authz.block_action("table:Move { destination: [\"Archive\"]");
+
+    let err = rename_table_between(&ctx, warehouse_id, ("from_ns", "tbl"), ("ARCHIVE", "tbl"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.r#type, "TableActionForbidden");
+    assert!(table_exists(&ctx, warehouse_id, "from_ns", "tbl").await);
+
+    authz.unblock_action("table:Move { destination: [\"Archive\"]");
+    rename_table_between(&ctx, warehouse_id, ("from_ns", "tbl"), ("archive", "tbl"))
+        .await
+        .unwrap();
+    assert!(table_exists(&ctx, warehouse_id, "Archive", "tbl").await);
+
+    let moved_to_archive = RecordedAction {
+        action_name: "move".to_string(),
+        context: vec![ActionContextKey::Destination(vec!["Archive".to_string()])],
+    };
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(
+        listener.recorded_actions(),
+        (
+            vec![vec![moved_to_archive.clone()]],
+            vec![vec![moved_to_archive]],
+        )
+    );
 }
 
 /// With both move permissions a table moves; a rename within one namespace asks neither.
@@ -4242,6 +4300,61 @@ async fn test_register_table_returns_not_found_to_a_caller_who_cannot_see_the_ta
     assert_eq!(load_err.error.code, err.error.code);
     assert_eq!(load_err.error.r#type, err.error.r#type);
     assert_eq!(load_err.error.message, err.error.message);
+}
+
+/// A register that is refused once the table is created names the table as the request does,
+/// also when the request spells the namespace differently from how it is stored.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_table_names_the_refused_table_as_the_request_does(pool: PgPool) {
+    use lakekeeper::service::events::{EventListener, context::EntityField};
+    use lakekeeper_integration_tests::CapturingAuthzListener;
+
+    let (ctx, authz, ns_params, existing_location, _) = register_table_setup(pool).await;
+    let prefix = ns_params.prefix.clone().unwrap();
+    drop_table_helper(
+        ctx.clone(),
+        prefix.as_str(),
+        "reg_ns",
+        "existing",
+        Some(false),
+        false,
+    )
+    .await
+    .unwrap();
+    authz.block_action(&format!("table:{:?}", CatalogTableAction::GetMetadata));
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let err = CatalogServer::register_table(
+        NamespaceParameters {
+            prefix: Some(prefix.clone()),
+            namespace: NamespaceIdent::new("REG_NS".to_string()),
+        },
+        iceberg_ext::catalog::rest::RegisterTableRequest::builder()
+            .name("Adopted".to_string())
+            .metadata_location(existing_location)
+            .build(),
+        DataAccess::not_specified(),
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchTableException");
+
+    assert_eq!(listener.settled_counts(2, 1).await, (2, 1));
+    assert_eq!(
+        listener.failed_entity_fields(),
+        vec![vec![vec![
+            (EntityField::WarehouseId, prefix.as_str().to_string()),
+            (EntityField::Namespace, "REG_NS".to_string()),
+            (EntityField::Table, "Adopted".to_string()),
+        ]]]
+    );
 }
 
 /// A register that fails after its commit leaves the table registered. A replay with the same

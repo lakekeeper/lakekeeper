@@ -704,7 +704,7 @@ impl EventListener for CommitRecorder {
         let tables = event
             .commits
             .iter()
-            .map(|commit| commit.table_info.tabular_ident.name.clone())
+            .map(|commit| commit.table_info.requested_ident.name.clone())
             .collect();
         self.0.lock().unwrap().push(tables);
         Ok(())

@@ -1531,6 +1531,52 @@ pub mod tests {
         assert_eq!(id_lower, created.table_id.into());
     }
 
+    /// A lookup by ident returns the ident as requested and the ident as stored. The stored
+    /// names are mixed case, so neither a lowercase nor an uppercase form passes for them.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_lookup_by_ident_returns_requested_and_stored_ident(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let parent = NamespaceIdent::new("Sales".to_string());
+        let namespace =
+            NamespaceIdent::from_vec(vec!["Sales".to_string(), "Emea".to_string()]).unwrap();
+        initialize_namespace(state.clone(), warehouse_id, &parent, None).await;
+        initialize_namespace(state.clone(), warehouse_id, &namespace, None).await;
+        initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(namespace.clone()),
+            None,
+            Some("Orders".to_string()),
+        )
+        .await;
+        let stored = TableIdent::new(namespace, "Orders".to_string());
+        let lower = TableIdent::from_strs(["sales", "emea", "orders"]).unwrap();
+        let upper = TableIdent::from_strs(["SALES", "EMEA", "ORDERS"]).unwrap();
+
+        let infos = get_tabular_infos_by_idents(
+            warehouse_id,
+            &[
+                TabularIdentBorrowed::Table(&lower),
+                TabularIdentBorrowed::Table(&upper),
+            ],
+            TabularListFlags::active(),
+            &state.read_pool(),
+        )
+        .await
+        .unwrap();
+
+        let idents = |requested: &TableIdent| {
+            let ViewOrTableInfo::Table(info) = &infos[requested] else {
+                panic!("{requested} is a table");
+            };
+            (info.requested_ident.clone(), info.canonical_ident.clone())
+        };
+        assert_eq!(idents(&lower), (lower.clone(), stored.clone()));
+        assert_eq!(idents(&upper), (upper.clone(), stored.clone()));
+    }
+
     #[lakekeeper_storage_postgres::db_test]
     async fn test_rename_without_namespace(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
@@ -1965,8 +2011,11 @@ pub mod tests {
 
         assert_eq!(renamed.namespace_id(), namespace_id);
         assert_eq!(
-            renamed.tabular_ident().namespace,
-            namespace,
+            renamed.canonical_tabular_ident(),
+            &TableIdent {
+                namespace,
+                name: "renamed".to_string(),
+            },
             "the stored namespace name must stay the namespace's own spelling"
         );
     }
@@ -2018,8 +2067,11 @@ pub mod tests {
 
         assert_eq!(renamed.namespace_id(), destination_id);
         assert_eq!(
-            renamed.tabular_ident().namespace,
-            destination,
+            renamed.canonical_tabular_ident(),
+            &TableIdent {
+                namespace: destination,
+                name: "moved".to_string(),
+            },
             "the reported path must use the destination namespace's spelling"
         );
 
@@ -2318,7 +2370,10 @@ pub mod tests {
         .unwrap();
         assert_eq!(tables.len(), 1);
         assert_eq!(
-            tables.get(&table1.table_id.into()).unwrap().tabular_ident(),
+            tables
+                .get(&table1.table_id.into())
+                .unwrap()
+                .requested_tabular_ident(),
             &table1.table_ident
         );
 
@@ -2349,7 +2404,10 @@ pub mod tests {
         .unwrap();
         assert_eq!(tables.len(), 1);
         assert_eq!(
-            tables.get(&table2.table_id.into()).unwrap().tabular_ident(),
+            tables
+                .get(&table2.table_id.into())
+                .unwrap()
+                .requested_tabular_ident(),
             &table2.table_ident
         );
     }
@@ -2422,7 +2480,10 @@ pub mod tests {
         assert_eq!(tables.len(), 2);
 
         assert_eq!(
-            tables.get(&table2.table_id.into()).unwrap().tabular_ident(),
+            tables
+                .get(&table2.table_id.into())
+                .unwrap()
+                .requested_tabular_ident(),
             &table2.table_ident
         );
 
@@ -2445,7 +2506,10 @@ pub mod tests {
 
         assert_eq!(tables.len(), 1);
         assert_eq!(
-            tables.get(&table3.table_id.into()).unwrap().tabular_ident(),
+            tables
+                .get(&table3.table_id.into())
+                .unwrap()
+                .requested_tabular_ident(),
             &table3.table_ident
         );
 
@@ -2770,7 +2834,7 @@ pub mod tests {
         .unwrap();
         assert_eq!(listed.len(), 1);
         let (_, info, _) = listed.into_iter_with_page_tokens().next().unwrap();
-        assert_eq!(info.tabular_ident().name, "My_Table");
+        assert_eq!(info.requested_tabular_ident().name, "My_Table");
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -2839,7 +2903,7 @@ pub mod tests {
         assert_eq!(listed.len(), 2);
         let names: std::collections::HashSet<String> = listed
             .iter()
-            .map(|(_, info)| info.tabular_ident().name.clone())
+            .map(|(_, info)| info.requested_tabular_ident().name.clone())
             .collect();
         assert!(names.contains("table_one"));
         assert!(names.contains("table_two"));

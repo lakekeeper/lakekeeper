@@ -285,7 +285,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     request_metadata,
                     state.v1_state.events.clone(),
                     warehouse_id,
-                    gt_info.tabular_ident.clone(),
+                    gt_info.requested_ident.clone(),
                     action,
                 );
                 let authz_result = authorize_generic_table_action_for_sign(
@@ -768,7 +768,7 @@ async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: Secr
     };
 
     // We also need to check later if the path matches the table location.
-    let requested = TableIdentOrId::from(table_info.table_ident().clone());
+    let requested = TableIdentOrId::from(table_info.requested_table_ident().clone());
     let table = resolve_found_tabular_in_warehouse(state, warehouse, requested, table_info).await?;
     let table = state
         .authz
@@ -787,7 +787,7 @@ async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore,
     request_metadata: &RequestMetadata,
     action: CatalogGenericTableAction,
 ) -> Result<GenericTabularInfo, AuthZError> {
-    let requested = GenericTableIdentOrId::from(gt_info.tabular_ident.clone());
+    let requested = GenericTableIdentOrId::from(gt_info.requested_ident.clone());
     let generic_table =
         resolve_found_tabular_in_warehouse(state, warehouse, requested, gt_info).await?;
     let generic_table = state

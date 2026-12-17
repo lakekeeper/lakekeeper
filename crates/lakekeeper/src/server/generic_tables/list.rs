@@ -94,12 +94,10 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
         page_token,
         state.v1_state.catalog,
         |page_size, page_token, t: &mut _| {
-            let namespace = namespace.clone();
             async move {
                 Ok(C::list_generic_tables(
                     warehouse_id,
                     namespace_id,
-                    &namespace,
                     Some(page_size),
                     page_token.as_deref(),
                     t.transaction(),

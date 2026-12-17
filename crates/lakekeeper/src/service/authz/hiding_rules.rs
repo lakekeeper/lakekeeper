@@ -13,7 +13,11 @@
 //! A decision method asks whether the caller can see an object in the same call as its
 //! actions, in the order of [`require_asks`], and turns the decisions into an
 //! [`ObjectAccessOutcome`] with [`conclude_require`], for rules 1 and 2. It turns the outcome
-//! into its kind's error for rule 4. [`apply_hiding_rules`] holds rule 3.
+//! into its kind's error for rule 4. [`apply_hiding_rules`] holds rule 3. [`decided_together`]
+//! holds it for two objects decided at the same time; there, an error that decides nothing,
+//! such as an authorizer that could not answer, answers before both.
+
+use crate::service::events::{AuthorizationFailureReason, AuthorizationFailureSource};
 
 /// What a decision concluded for one object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,20 +85,64 @@ pub(super) enum Refusal<E> {
     Forbids(E),
 }
 
+impl<E: AuthorizationFailureSource> Refusal<E> {
+    /// The refusal that `error` states, or `error` itself if it decides nothing, such as an
+    /// authorizer that could not answer.
+    pub(super) fn of(error: E) -> Result<Self, E> {
+        match error.to_failure_reason() {
+            AuthorizationFailureReason::ResourceNotFound
+            | AuthorizationFailureReason::CannotSeeResource => Ok(Self::Hides(error)),
+            AuthorizationFailureReason::ActionForbidden => Ok(Self::Forbids(error)),
+            AuthorizationFailureReason::InternalAuthorizationError
+            | AuthorizationFailureReason::InternalCatalogError
+            | AuthorizationFailureReason::InvalidRequestData => Err(error),
+        }
+    }
+}
+
+impl<E> Refusal<E> {
+    /// The error that answers for this refusal.
+    fn into_error(self) -> E {
+        match self {
+            Self::Hides(error) | Self::Forbids(error) => error,
+        }
+    }
+}
+
+/// The results of two objects a request decided at the same time, given in request order, or
+/// the error that answers for them: an error that decides nothing first, such as an
+/// authorizer that could not answer, then an object that is missing or hidden, then a
+/// refusal. Within each kind, `first` answers before `second`.
+pub(crate) fn decided_together<T, U, E: AuthorizationFailureSource>(
+    first: Result<T, E>,
+    second: Result<U, E>,
+) -> Result<(T, U), E> {
+    match (first, second) {
+        (Ok(first), Ok(second)) => Ok((first, second)),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Err(first), Err(second)) => {
+            Err(answering_refusal(Refusal::of(first)?, Refusal::of(second)?).into_error())
+        }
+    }
+}
+
+/// Of two refusals in request order, the one that answers: `second` if it hides its object
+/// and `first` only forbids, `first` otherwise.
+fn answering_refusal<E>(first: Refusal<E>, second: Refusal<E>) -> Refusal<E> {
+    match (first, second) {
+        (Refusal::Forbids(_), hides @ Refusal::Hides(_)) => hides,
+        (first, _) => first,
+    }
+}
+
 /// The error that answers a request that names several objects, from the refusals of its
 /// refused objects in request order: the first that hides its object, before any forbidden
 /// one. `None` if no object is refused.
 pub(super) fn apply_hiding_rules<E>(refusals: impl IntoIterator<Item = Refusal<E>>) -> Option<E> {
-    let mut first_forbidden = None;
-    for refusal in refusals {
-        match refusal {
-            Refusal::Hides(error) => return Some(error),
-            Refusal::Forbids(error) => {
-                first_forbidden.get_or_insert(error);
-            }
-        }
-    }
-    first_forbidden
+    refusals
+        .into_iter()
+        .reduce(answering_refusal)
+        .map(Refusal::into_error)
 }
 
 #[cfg(test)]
@@ -194,6 +242,80 @@ mod tests {
                 expected,
                 "{refusals:?}"
             );
+        }
+    }
+
+    /// An error of a test, which answers with its reason.
+    #[derive(Debug)]
+    struct Answer(&'static str, AuthorizationFailureReason);
+
+    impl AuthorizationFailureSource for Answer {
+        fn to_failure_reason(&self) -> AuthorizationFailureReason {
+            self.1.clone()
+        }
+
+        fn into_error_model(self) -> iceberg_ext::catalog::rest::ErrorModel {
+            iceberg_ext::catalog::rest::ErrorModel::internal(self.0, "TestAnswer", None)
+        }
+    }
+
+    /// Two objects decided at the same time answer like two in a row, after an error that
+    /// decides nothing, whichever object has it.
+    #[test]
+    fn test_two_objects_decided_together_answer_by_the_hiding_rules() {
+        use AuthorizationFailureReason::{
+            ActionForbidden, CannotSeeResource, InternalAuthorizationError, ResourceNotFound,
+        };
+
+        let first = |reason| Err::<(), _>(Answer("first", reason));
+        let second = |reason| Err::<(), _>(Answer("second", reason));
+        // (the first object's result, the second's, the error that answers)
+        let cases = [
+            (Ok(()), Ok(()), None),
+            (first(ActionForbidden), Ok(()), Some("first")),
+            (Ok(()), second(ResourceNotFound), Some("second")),
+            (
+                first(ActionForbidden),
+                second(ActionForbidden),
+                Some("first"),
+            ),
+            (
+                first(ActionForbidden),
+                second(CannotSeeResource),
+                Some("second"),
+            ),
+            (
+                first(ResourceNotFound),
+                second(CannotSeeResource),
+                Some("first"),
+            ),
+            (
+                first(CannotSeeResource),
+                second(ActionForbidden),
+                Some("first"),
+            ),
+            (
+                first(ResourceNotFound),
+                second(InternalAuthorizationError),
+                Some("second"),
+            ),
+            (
+                first(InternalAuthorizationError),
+                second(ResourceNotFound),
+                Some("first"),
+            ),
+            (
+                first(InternalAuthorizationError),
+                second(InternalAuthorizationError),
+                Some("first"),
+            ),
+        ];
+        for (first, second, expected) in cases {
+            let case = format!("{first:?}, {second:?}");
+            let answered = decided_together(first, second)
+                .err()
+                .map(|Answer(name, _)| name);
+            assert_eq!(answered, expected, "{case}");
         }
     }
 }

@@ -2094,7 +2094,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                         if r.expiration_task().is_none() {
                             tracing::warn!(
                                 "No expiration task found for tabular '{}' with soft deletion marker set.",
-                                r.tabular_ident()
+                                r.requested_tabular_ident()
                             );
                         }
                         r.expiration_task().map(|t| t.task_id)})
@@ -2292,7 +2292,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     );
                     return None;
                 };
-                let tabular_ident = info.tabular_ident().clone();
+                let tabular_ident = info.requested_tabular_ident().clone();
                 Some(DeletedTabularResponse {
                     id: *k,
                     name: tabular_ident.name,

@@ -14,10 +14,11 @@ use crate::{
         WarehouseStatus,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, ObjectBelowWarehouse, refusal_on,
+            CatalogWarehouseAction, ObjectBelowWarehouse, decided_together, refusal_on,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
+            DecidedAuthorization,
             context::{APIEventActions, EntityType, ResolutionState, UserProvidedEntity},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
@@ -217,7 +218,9 @@ pub(crate) fn ensure_authorized_destination(
     Err(destination_namespace_changed().into())
 }
 
-fn destination_namespace_changed() -> ErrorModel {
+/// The conflict that answers a rename or a move whose destination namespace changed while it
+/// was decided. The caller may retry.
+pub(crate) fn destination_namespace_changed() -> ErrorModel {
     ErrorModel::conflict(
         "The destination namespace changed while the request was in flight. Please retry.",
         "DestinationNamespaceChanged",
@@ -251,7 +254,8 @@ pub(crate) fn ensure_rename_stays_in_namespace(
 /// Decided on the request's paths, so the audit record names the action the checks ask
 /// (`move` or `rename`) before anything is resolved, a served replay included. Paths equal
 /// ignoring ASCII case name one namespace; any other difference counts as a move, which can
-/// only ask more than needed (see [`is_same_namespace_path_ignoring_ascii_case`]).
+/// only ask more than needed (see [`is_same_namespace_path_ignoring_ascii_case`]). The move
+/// itself is checked on the destination's stored path; see [`authorize_tabular_move`].
 pub(crate) fn tabular_move_destination(
     source: &NamespaceIdent,
     destination: &NamespaceIdent,
@@ -260,52 +264,66 @@ pub(crate) fn tabular_move_destination(
         .then(|| Arc::new(destination.as_ref().clone()))
 }
 
-/// The action a rename is recorded and checked under: `move` into another namespace,
-/// `rename` within one.
-pub(crate) fn rename_or_move<A>(
-    move_destination: Option<&Arc<Vec<String>>>,
-    rename: A,
-    move_to: impl FnOnce(Arc<Vec<String>>) -> A,
-) -> A {
-    move_destination.map_or(rename, |destination| move_to(destination.clone()))
-}
-
 /// The namespaces at both ends of a rename, as [`authorize_tabular_move`] checks them.
 pub(crate) struct TabularRenameEnds<'a> {
     pub(crate) source_namespace: &'a NamespaceHierarchy,
     pub(crate) destination_namespace: NamespaceDecisionScope,
-    /// From [`tabular_move_destination`].
-    pub(crate) move_destination: Option<Arc<Vec<String>>>,
+    /// Whether the request's paths name two namespaces; see [`tabular_move_destination`].
+    pub(crate) is_move: bool,
 }
 
-/// The move half of a rename into another namespace: `AcceptMovedTabular` on the destination
-/// namespace and, through `require_move`, the tabular's own `Move`. A rename within one
-/// namespace asks neither; [`ensure_rename_stays_in_namespace`] holds it to that.
+impl TabularRenameEnds<'_> {
+    /// The action the rename is decided on: `rename_or_move` of the destination namespace's
+    /// stored path for a move, or of `None` for a rename within one namespace.
+    fn action<A>(&self, rename_or_move: impl FnOnce(Option<Arc<Vec<String>>>) -> A) -> A {
+        rename_or_move(self.is_move.then(|| {
+            Arc::new(
+                self.destination_namespace
+                    .namespace()
+                    .canonical_ident()
+                    .as_ref()
+                    .clone(),
+            )
+        }))
+    }
+}
+
+/// The move half of a rename. A rename into another namespace asks two things at the same
+/// time: the tabular's `move` to the destination's stored path, built by `rename_or_move` and
+/// asked through `require_move`, and `AcceptMovedTabular` on the destination namespace. The
+/// errors answer as [`decided_together`] orders them, the tabular first, because the request
+/// names it first. A rename within one namespace asks neither and returns
+/// `rename_or_move(None)`; [`ensure_rename_stays_in_namespace`] holds it to that.
 ///
 /// A moved tabular carries its direct grants and inherits the destination's, so, as for a
 /// namespace move, the authorizer may ask for grant authority at either end.
-pub(crate) async fn authorize_tabular_move<A, T, E, Fut>(
+pub(crate) async fn authorize_tabular_move<A, T, Act, E, Fut>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
     ends: TabularRenameEnds<'_>,
     tabular: T,
-    require_move: impl FnOnce(T, Arc<Vec<String>>) -> Fut,
-) -> std::result::Result<(NamespaceHierarchy, T), AuthZError>
+    rename_or_move: impl FnOnce(Option<Arc<Vec<String>>>) -> Act,
+    require_move: impl FnOnce(T, Act) -> Fut,
+) -> DecidedAuthorization<Act, (NamespaceHierarchy, T), AuthZError>
 where
     A: Authorizer,
+    Act: Clone,
     Fut: Future<Output = std::result::Result<T, E>>,
     AuthZError: From<E>,
 {
+    let action = ends.action(rename_or_move);
     let TabularRenameEnds {
         source_namespace,
         destination_namespace,
-        move_destination,
+        is_move,
     } = ends;
-    let Some(destination_path) = move_destination else {
-        return Ok((destination_namespace.into_parts().1, tabular));
-    };
-    let source_path = Arc::new(source_namespace.namespace_ident().as_ref().clone());
-    let (destination_namespace, tabular) = tokio::join!(
+    if !is_move {
+        let destination_namespace = destination_namespace.into_parts().1;
+        return DecidedAuthorization::new(action, Ok((destination_namespace, tabular)));
+    }
+    let source_path = Arc::new(source_namespace.canonical_ident().as_ref().clone());
+    let (tabular, destination_namespace) = tokio::join!(
+        require_move(tabular, action.clone()),
         authorizer.require_namespace_action(
             request_metadata,
             destination_namespace.into(),
@@ -313,11 +331,12 @@ where
                 source: source_path,
             },
         ),
-        require_move(tabular, destination_path),
     );
-    let destination_namespace = destination_namespace
-        .map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()))?;
-    Ok((destination_namespace.into_parts().1, tabular?))
+    let destination_namespace =
+        destination_namespace.map_err(|refusal| refusal_on(EntityType::Namespace, refusal.into()));
+    let result = decided_together(tabular.map_err(AuthZError::from), destination_namespace)
+        .map(|(tabular, destination_namespace)| (destination_namespace.into_parts().1, tabular));
+    DecidedAuthorization::new(action, result)
 }
 
 /// Commit a rename, re-pointing the tabular's authorizer hierarchy when it crosses

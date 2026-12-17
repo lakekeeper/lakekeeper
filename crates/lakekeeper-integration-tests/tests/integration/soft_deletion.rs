@@ -810,7 +810,7 @@ async fn test_cancel_soft_deletion_task_emits_the_undrop(pool: PgPool) {
         event
             .responses
             .iter()
-            .map(|r| (r.tabular_id(), r.tabular_ident().clone()))
+            .map(|r| (r.tabular_id(), r.requested_tabular_ident().clone()))
             .collect::<Vec<_>>(),
         vec![(
             TabularId::Table(table_id),
