@@ -332,7 +332,7 @@ impl GenericAdlsProfile {
         self.storage_root().overlaps(&other.storage_root())
     }
 
-    fn storage_root(&self) -> AdlsStorageRoot {
+    pub(in crate::service::storage) fn storage_root(&self) -> AdlsStorageRoot {
         AdlsStorageRoot::new(
             self.endpoint_host(),
             &self.account_name,

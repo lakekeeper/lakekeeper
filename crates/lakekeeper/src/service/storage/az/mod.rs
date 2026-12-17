@@ -484,12 +484,12 @@ impl AdlsStorageRoot {
     }
 }
 
-/// Prefix-overlap predicate used by both profiles' `is_overlapping_location`.
+/// Prefix-overlap predicate of [`AdlsStorageRoot::overlaps`].
 ///
 /// `None` is treated as the filesystem root — any path overlaps root. Two
 /// `Some` values overlap iff one is a directory prefix of the other (with `/`
 /// boundary handling, so `prefix` does not overlap `prefix-extra`).
-pub(super) fn key_prefix_overlaps(a: Option<&str>, b: Option<&str>) -> bool {
+fn key_prefix_overlaps(a: Option<&str>, b: Option<&str>) -> bool {
     if a == b {
         return true;
     }
