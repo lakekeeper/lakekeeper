@@ -1401,8 +1401,10 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `ListDeletedTabulars` | `list_deleted_tabulars` | `WarehouseDescribeActions` | List soft-deleted tables and views |
 | `GetTaskQueueConfig` | `get_task_queue_config` | `WarehouseDescribeActions` | View task queue configuration |
 | `GetAllTasks` | `get_all_tasks` | `WarehouseDescribeActions` | List all background tasks in the warehouse |
-| `ListEverythingInWarehouse` | `list_everything` | `WarehouseDescribeActions` | List everything in warehouse-wide listings without the per-item `Include…InList` checks: top-level namespaces, the table and view search, soft-deleted tables and views, and background tasks. Listings inside a namespace need `ListEverythingInNamespace` |
+| `ListEverythingInWarehouse` | `list_everything` | `WarehouseDescribeActions` | List everything in warehouse-wide listings without the per-item `Include…InList` checks: top-level namespaces, the table and view search, soft-deleted tables and views, and background tasks. Listings inside a namespace need `ListEverythingInNamespace`. Also shows every table in the table health ranking without the per-table `GetTableHealth` check |
 | `GetWarehouseEndpointStatistics` | `get_endpoint_statistics` | `WarehouseDescribeActions` | View API usage statistics for the warehouse |
+| `ListWarehouseTableHealth` | `list_table_health` | `WarehouseDescribeActions` | List the health of the tables in the warehouse, ranked. Without `ListEverythingInWarehouse`, the list has only the tables with `GetTableHealth` |
+| `GetWarehouseTableHealthTotals` | `get_table_health_totals` | `WarehouseDescribeActions` | View the sizes of all tables in the warehouse, summed. Asked together with `ListEverythingInWarehouse` |
 | `CreateNamespaceInWarehouse` | `create_namespace` | `WarehouseCreateActions` | Create a namespace directly in the warehouse |
 | `DeleteWarehouse` | `delete` | `WarehouseManageActions` | Delete the warehouse |
 | `UpdateStorage` | `update_storage` | `WarehouseManageActions` | Change or validate the storage profile, or validate the storage the warehouse currently runs with. Changing or validating the profile also checks `UpdateStorageCredential` |
@@ -1451,6 +1453,7 @@ A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTab
 | `GetTableMetadata` | `get_metadata` | `TableDescribeActions` | View table schema, metadata, and configuration |
 | `IncludeTableInList` | `include_in_list` | `TableDescribeActions` | Include the table in table listings |
 | `GetTableTasks` | `get_tasks` | `TableDescribeActions` | List background tasks for the table |
+| `GetTableHealth` | `get_health` | `TableDescribeActions` | View the table's health: its sizes and findings |
 | `ReadTableData` | `read_data` | `TableSelectActions` | Read data from the table |
 | `WriteTableData` | `write_data` | `TableWriteActions` | Get write credentials for the table, together with `ReadTableData` |
 | `CommitTable` | `commit` | `TableWriteActions` | Commit table changes (data, schema, properties). `context.data_commit` says whether the commit changes only data |

@@ -16,7 +16,9 @@ use crate::{
     audit::validate::contract_fields,
     request_metadata::{RequestMetadata, RequestMetadataTestBuilder, UserAgent},
     server::views::{
-        owner_property::{ProtectedPropertyModification, ProtectedViewVersionChange},
+        owner_property::{
+            PropertyOrigin, ProtectedPropertyModification, ProtectedViewVersionChange,
+        },
         security_mode::{RefusedIdentity, SecurityModeChangeForbidden, SecurityModeSwitch},
     },
     service::{
@@ -1307,6 +1309,7 @@ fn fixture_authz_failed_create_view_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::Request,
         },
     );
 
@@ -1333,6 +1336,7 @@ fn fixture_authz_failed_view_commit_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::Request,
         },
     );
 
@@ -1443,7 +1447,7 @@ fn fixture_authz_failed_register_view() {
 }
 
 /// A view register refused after authorization because the registered file holds an engine
-/// owner property and the client is not a trusted engine. The namespace is the entity, and
+/// owner property, refused for every client. The namespace is the entity, and
 /// `create_view` carries the view id and the properties from the file.
 #[test]
 fn fixture_authz_failed_register_view_owner_property() {
@@ -1474,6 +1478,7 @@ fn fixture_authz_failed_register_view_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::RegisteredFile,
         },
     );
 

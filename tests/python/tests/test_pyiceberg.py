@@ -568,3 +568,24 @@ def test_write_read_multiple_tables(namespace: conftest.Namespace):
 
     assert read_df_1.equals(df_1)
     assert read_df_2.equals(df_2)
+
+
+def test_table_health_sizes_match_pyiceberg_append(namespace: conftest.Namespace):
+    catalog = namespace.pyiceberg_catalog
+    identifier = (*namespace.name, "health_append")
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("data", pa.string())])
+    catalog.create_table(identifier, schema=schema)
+    catalog.load_table(identifier).append(
+        pa.Table.from_pandas(pd.DataFrame({"id": [1, 2, 3], "data": ["a", "b", "c"]}))
+    )
+
+    table = catalog.load_table(identifier)
+    files = table.inspect.files().to_pandas()
+    delete_files = table.inspect.delete_files().to_pandas()
+    conftest.assert_table_health_sizes(
+        namespace.warehouse,
+        table,
+        int(files.loc[files["content"] == 0, "file_size_in_bytes"].sum()),
+        int(delete_files.drop_duplicates("file_path")["file_size_in_bytes"].sum()),
+        int(table.inspect.manifests().to_pandas()["length"].sum()),
+    )

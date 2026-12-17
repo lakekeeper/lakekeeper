@@ -539,20 +539,20 @@ mod tests {
 
     use super::*;
 
-    static HEALTH: ExtensionEndpoint = ExtensionEndpoint::new(
-        "ext-table-health",
+    static STATS: ExtensionEndpoint = ExtensionEndpoint::new(
+        "ext-table-stats",
         Method::GET,
-        "/management/v1/warehouse/{warehouse_id}/table/{table_id}/health",
+        "/management/v1/warehouse/{warehouse_id}/table/{table_id}/ext-stats",
     );
     static RECHECK: ExtensionEndpoint = ExtensionEndpoint::new(
-        "ext-table-health-recheck",
+        "ext-table-stats-recheck",
         Method::POST,
-        "/management/v1/warehouse/{warehouse_id}/table/{table_id}/health",
+        "/management/v1/warehouse/{warehouse_id}/table/{table_id}/ext-stats",
     );
     static RECHECK_ALL: ExtensionEndpoint = ExtensionEndpoint::new(
-        "ext-table-health-recheck-all",
+        "ext-table-stats-recheck-all",
         Method::POST,
-        "/management/v1/warehouse/{warehouse_id}/table-health/recheck",
+        "/management/v1/warehouse/{warehouse_id}/table-stats/recheck",
     );
 
     fn check(routed: &[&'static ExtensionEndpoint]) -> Result<(), ManagementApiExtensionError> {
@@ -562,18 +562,18 @@ mod tests {
     #[test]
     fn valid_extensions_pass() {
         assert_eq!(
-            check_endpoints(&[&HEALTH, &RECHECK, &RECHECK_ALL]),
-            Ok(ExtensionEndpoints::new([&HEALTH, &RECHECK, &RECHECK_ALL]))
+            check_endpoints(&[&STATS, &RECHECK, &RECHECK_ALL]),
+            Ok(ExtensionEndpoints::new([&STATS, &RECHECK, &RECHECK_ALL]))
         );
     }
 
     #[test]
     fn a_name_needs_the_extension_prefix_and_kebab_case() {
-        for name in ["table-health", "ext-Table", "ext-table--health"] {
+        for name in ["table-stats", "ext-Table", "ext-table--stats"] {
             let endpoint: &'static ExtensionEndpoint = Box::leak(Box::new(ExtensionEndpoint::new(
                 name,
                 Method::GET,
-                "/management/v1/ext/health",
+                "/management/v1/ext/stats",
             )));
             assert_eq!(
                 check(&[endpoint]),
@@ -586,11 +586,11 @@ mod tests {
     #[test]
     fn a_name_is_declared_once() {
         static OTHER_PATH: ExtensionEndpoint =
-            ExtensionEndpoint::new("ext-table-health", Method::GET, "/management/v1/ext/health");
+            ExtensionEndpoint::new("ext-table-stats", Method::GET, "/management/v1/ext/stats");
         assert_eq!(
-            check(&[&HEALTH, &OTHER_PATH]),
+            check(&[&STATS, &OTHER_PATH]),
             Err(ManagementApiExtensionError::DuplicateName {
-                name: "ext-table-health"
+                name: "ext-table-stats"
             })
         );
     }
@@ -605,22 +605,22 @@ mod tests {
         ] {
             assert_eq!(check_path(path), Err(rule), "{path}");
         }
-        assert_eq!(check_path(HEALTH.path()), Ok(()));
+        assert_eq!(check_path(STATS.path()), Ok(()));
     }
 
     #[test]
     fn a_path_does_not_overlap_a_lakekeeper_path() {
-        // Would take requests for a project named `ext-health`.
+        // Would take requests for a project named `ext-stats`.
         static SHADOWING: ExtensionEndpoint = ExtensionEndpoint::new(
             "ext-shadowing",
             Method::GET,
-            "/management/v1/project/ext-health",
+            "/management/v1/project/ext-stats",
         );
         assert_eq!(
             check(&[&SHADOWING]),
             Err(ManagementApiExtensionError::OverlapsLakekeeperPath {
                 name: "ext-shadowing",
-                path: "/management/v1/project/ext-health",
+                path: "/management/v1/project/ext-stats",
                 lakekeeper_path: "/management/v1/project/{project_id}",
             })
         );
@@ -629,15 +629,15 @@ mod tests {
     #[test]
     fn a_parameter_is_named_like_lakekeeper_parameters_at_its_position() {
         static WAREHOUSE_ID: ExtensionEndpoint = ExtensionEndpoint::new(
-            "ext-warehouse-health",
+            "ext-warehouse-stats",
             Method::GET,
-            "/management/v1/warehouse/{id}/ext-health",
+            "/management/v1/warehouse/{id}/ext-stats",
         );
         assert_eq!(
             check(&[&WAREHOUSE_ID]),
             Err(ManagementApiExtensionError::ParameterName {
-                name: "ext-warehouse-health",
-                path: "/management/v1/warehouse/{id}/ext-health",
+                name: "ext-warehouse-stats",
+                path: "/management/v1/warehouse/{id}/ext-stats",
                 parameter: "id",
                 expected: "warehouse_id",
                 lakekeeper_path: "/management/v1/warehouse/{warehouse_id}",
@@ -675,8 +675,8 @@ mod tests {
             },
         };
 
-        /// Documents `GET` on [`HEALTH`], answering with `response`.
-        fn health_doc(response: Option<&str>) -> OpenApi {
+        /// Documents `GET` on [`STATS`], answering with `response`.
+        fn stats_doc(response: Option<&str>) -> OpenApi {
             let mut operation = OperationBuilder::new();
             if let Some(response) = response {
                 let content = ContentBuilder::new()
@@ -685,13 +685,13 @@ mod tests {
                 operation = operation.response(
                     "200",
                     ResponseBuilder::new()
-                        .description("health")
+                        .description("stats")
                         .content("application/json", content),
                 );
             }
             OpenApiBuilder::new()
                 .paths(PathsBuilder::new().path(
-                    HEALTH.path(),
+                    STATS.path(),
                     PathItem::new(HttpMethod::Get, operation.build()),
                 ))
                 .build()
@@ -712,7 +712,7 @@ mod tests {
             doc: OpenApi,
             queue_api_configs: &[&QueueApiConfig],
         ) -> Result<(), ManagementApiExtensionError> {
-            check_documents::<AllowAllAuthorizer>(&[vec![&HEALTH]], &[doc], queue_api_configs, &[])
+            check_documents::<AllowAllAuthorizer>(&[vec![&STATS]], &[doc], queue_api_configs, &[])
         }
 
         fn queue_api_configs() -> Vec<&'static QueueApiConfig> {
@@ -734,26 +734,26 @@ mod tests {
             let documents = |routed: &[&'static ExtensionEndpoint], doc: OpenApi| {
                 check_documents::<AllowAllAuthorizer>(&[routed.to_vec()], &[doc], &[], &[])
             };
-            assert_eq!(documents(&[&HEALTH], health_doc(None)), Ok(()));
+            assert_eq!(documents(&[&STATS], stats_doc(None)), Ok(()));
             assert_eq!(
-                documents(&[&HEALTH, &RECHECK], health_doc(None)),
+                documents(&[&STATS, &RECHECK], stats_doc(None)),
                 Err(ManagementApiExtensionError::Undocumented {
                     method: "POST".to_string(),
                     path: RECHECK.path().to_string(),
                 })
             );
             assert_eq!(
-                documents(&[], health_doc(None)),
+                documents(&[], stats_doc(None)),
                 Err(ManagementApiExtensionError::NotRouted {
                     method: "GET".to_string(),
-                    path: HEALTH.path().to_string(),
+                    path: STATS.path().to_string(),
                 })
             );
         }
 
         #[test]
         fn an_identical_copy_of_a_shared_type_is_accepted() {
-            let mut doc = health_doc(Some(&IcebergErrorResponse::name()));
+            let mut doc = stats_doc(Some(&IcebergErrorResponse::name()));
             doc.components = Some(
                 ComponentsBuilder::new()
                     .schema_from::<IcebergErrorResponse>()
@@ -764,18 +764,14 @@ mod tests {
 
         #[test]
         fn an_own_component_and_a_reference_to_it_are_accepted() {
-            let doc = with_schema(
-                health_doc(Some("TableHealth")),
-                "TableHealth",
-                object("health"),
-            );
+            let doc = with_schema(stats_doc(Some("TableStats")), "TableStats", object("stats"));
             assert_eq!(check_doc(doc, &queue_api_configs()), Ok(()));
         }
 
         #[test]
         fn a_different_lakekeeper_component_is_rejected() {
             let doc = with_schema(
-                health_doc(Some(&IcebergErrorResponse::name())),
+                stats_doc(Some(&IcebergErrorResponse::name())),
                 &IcebergErrorResponse::name(),
                 object("not Lakekeeper's"),
             );
@@ -791,7 +787,7 @@ mod tests {
         /// A queue pass creates the name, and the copy equals its definition.
         #[test]
         fn an_identical_copy_of_a_queue_config_is_accepted() {
-            let mut doc = health_doc(Some(&SoftDeletionQueueConfig::name()));
+            let mut doc = stats_doc(Some(&SoftDeletionQueueConfig::name()));
             doc.components = Some(
                 ComponentsBuilder::new()
                     .schema_from::<SoftDeletionQueueConfig>()
@@ -802,7 +798,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(
                 check_documents::<AllowAllAuthorizer>(
-                    &[vec![&HEALTH]],
+                    &[vec![&STATS]],
                     &[doc],
                     &queue_api_configs(),
                     &project_queue_api_configs,
@@ -815,7 +811,7 @@ mod tests {
         fn an_operation_id_is_used_once() {
             assert_eq!(
                 check_doc(
-                    operation_doc(HEALTH.path(), HttpMethod::Get, "get_warehouse"),
+                    operation_doc(STATS.path(), HttpMethod::Get, "get_warehouse"),
                     &queue_api_configs()
                 ),
                 Err(ManagementApiExtensionError::DuplicateOperationId {
@@ -824,16 +820,16 @@ mod tests {
             );
             assert_eq!(
                 check_documents::<AllowAllAuthorizer>(
-                    &[vec![&HEALTH], vec![&RECHECK_ALL]],
+                    &[vec![&STATS], vec![&RECHECK_ALL]],
                     &[
-                        operation_doc(HEALTH.path(), HttpMethod::Get, "table_health"),
-                        operation_doc(RECHECK_ALL.path(), HttpMethod::Post, "table_health"),
+                        operation_doc(STATS.path(), HttpMethod::Get, "table_stats"),
+                        operation_doc(RECHECK_ALL.path(), HttpMethod::Post, "table_stats"),
                     ],
                     &queue_api_configs(),
                     &[],
                 ),
                 Err(ManagementApiExtensionError::DuplicateOperationId {
-                    operation_id: "table_health".to_string(),
+                    operation_id: "table_stats".to_string(),
                 })
             );
         }
@@ -872,7 +868,7 @@ mod tests {
         #[test]
         fn a_tag_name_is_used_once() {
             let with_tag = |description: &str| {
-                let mut doc = health_doc(None);
+                let mut doc = stats_doc(None);
                 doc.tags = Some(vec![
                     TagBuilder::new()
                         .name("server")
@@ -893,7 +889,7 @@ mod tests {
 
         #[test]
         fn document_level_servers_are_rejected() {
-            let mut doc = health_doc(None);
+            let mut doc = stats_doc(None);
             doc.servers = Some(vec![Server::new("https://extension.example.com")]);
             assert_eq!(
                 check_doc(doc, &[]),

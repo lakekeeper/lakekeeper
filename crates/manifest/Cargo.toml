@@ -1,0 +1,30 @@
+[package]
+name = "lakekeeper-manifest"
+resolver = "2"
+version = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+description = """
+Reading Iceberg manifests for Lakekeeper
+"""
+
+[dependencies]
+apache-avro = { workspace = true }
+fastrand = { workspace = true }
+futures = { workspace = true }
+iceberg = { workspace = true }
+lakekeeper-io = { path = "../io", default-features = false }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tryhard = { workspace = true }
+
+[dev-dependencies]
+lakekeeper-io = { path = "../io", default-features = false, features = [
+    "storage-in-memory",
+] }
+serde_json = { workspace = true }

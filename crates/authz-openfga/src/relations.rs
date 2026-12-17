@@ -1042,6 +1042,8 @@ pub enum WarehouseRelation {
     CanSetProtection,
     CanSetFormatVersionPolicy,
     CanGetEndpointStatistics,
+    CanListTableHealth,
+    CanGetTableHealthTotals,
     CanRegisterTable,
     CanRegisterView,
     // -- Revoke actions --
@@ -1350,6 +1352,10 @@ impl ReducedRelation for CatalogWarehouseAction {
             }
             CatalogWarehouseAction::GetEndpointStatistics => {
                 WarehouseRelation::CanGetEndpointStatistics
+            }
+            CatalogWarehouseAction::ListTableHealth => WarehouseRelation::CanListTableHealth,
+            CatalogWarehouseAction::GetTableHealthTotals => {
+                WarehouseRelation::CanGetTableHealthTotals
             }
             CatalogWarehouseAction::RegisterTable => WarehouseRelation::CanRegisterTable,
             CatalogWarehouseAction::RegisterView => WarehouseRelation::CanRegisterView,
@@ -1808,6 +1814,7 @@ pub enum TableRelation {
     CanChangeOwnership,
     CanUndrop,
     CanGetTasks,
+    CanGetHealth,
     CanControlTasks,
     CanSetProtection,
     // -- Revoke actions --
@@ -2061,6 +2068,7 @@ impl ReducedRelation for CatalogTableAction {
             CatalogTableAction::IncludeInList => TableRelation::CanIncludeInList,
             CatalogTableAction::Undrop => TableRelation::CanUndrop,
             CatalogTableAction::GetTasks => TableRelation::CanGetTasks,
+            CatalogTableAction::GetHealth => TableRelation::CanGetHealth,
             CatalogTableAction::ControlTasks => TableRelation::CanControlTasks,
             CatalogTableAction::SetProtection => TableRelation::CanSetProtection,
             // Same permission as `APITableAction::ReadAssignments`; see the

@@ -18,7 +18,9 @@ use lakekeeper::{
         warehouse_cache::WAREHOUSE_CACHE,
     },
 };
-use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile, random_request_metadata};
+use lakekeeper_integration_tests::{
+    SetupTestCatalog, create_ns, memory_io_profile, random_request_metadata,
+};
 use lakekeeper_storage_postgres::{CatalogState, PostgresBackend};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -1634,6 +1636,43 @@ async fn test_all_spec_mutations_blocked_on_managed_warehouse(pool: PgPool) {
             non_admin.clone(),
         )
     );
+}
+
+/// Deleting a managed warehouse that still has a namespace reports the managed-by lock, not
+/// that the warehouse is not empty.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_non_empty_managed_warehouse_delete_reports_the_lock(pool: PgPool) {
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse_resp.warehouse_id;
+    create_ns(ctx.clone(), warehouse_id.to_string(), "ns".to_string()).await;
+    ApiServer::set_warehouse_managed_by(
+        warehouse_id,
+        SetWarehouseManagedByRequest {
+            managed_by: ManagedBy::InstanceAdmin,
+        },
+        ctx.clone(),
+        RequestMetadata::test_instance_admin(UserId::new_unchecked("oidc", "admin")),
+    )
+    .await
+    .unwrap();
+
+    let err = ApiServer::delete_warehouse(
+        warehouse_id,
+        DeleteWarehouseQuery::builder().build(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, 403);
+    assert_eq!(err.error.r#type, "WarehouseManaged");
 }
 
 /// The owners of a managed warehouse keep its soft-deletion settings and its

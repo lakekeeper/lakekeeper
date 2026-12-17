@@ -100,7 +100,7 @@ use crate::{
         },
         secrets::SecretStore,
         tasks::{
-            ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
+            ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId, table_health_queue,
             tabular_expiration_queue::{TabularExpirationPayload, TabularExpirationTask},
             tabular_purge_queue::{TabularPurgePayload, TabularPurgeTask},
         },
@@ -403,7 +403,10 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let storage_secret_ref = storage_secret.as_deref();
 
         // Checked before the file's contents are validated, so a caller who may not create
-        // here learns only that the file exists and parses.
+        // here learns that the file exists and parses, and nothing from the validation.
+        // What the refusal shows depends on the authorizer: one whose action type is
+        // `CatalogNamespaceAction` names the action with its context, so it shows the table id
+        // and the properties from the file.
         let action = CatalogNamespaceAction::CreateTable {
             name: Some(request.name.clone()),
             table_id: Some(TableId::from(table_metadata.uuid())),
@@ -498,29 +501,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await?;
 
+        table_health_queue::schedule_new_table::<C>(
+            &warehouse.project_id,
+            &table_info,
+            &table_metadata,
+            &mut t_write,
+        )
+        .await?;
         // Insert idempotency key in the same transaction.
-        if let Some(ref key) = idempotency_key
-            && !C::try_insert_idempotency_key(
-                warehouse_id,
-                &IdempotencyInfo::builder()
-                    .key(*key)
-                    .endpoint(EndpointFlat::CatalogV1RegisterTable)
-                    .http_status(StatusCode::OK)
-                    .build(),
-                t_write.transaction(),
-            )
-            .await?
-        {
-            // Concurrent request committed the same key.
-            t_write
-                .rollback()
-                .await
-                .inspect_err(|e| {
-                    tracing::warn!("Rollback failed after idempotency conflict: {e}");
-                })
-                .ok();
-            return Err(ErrorModel::request_in_progress().into());
-        }
+        let idempotency = idempotency_key.map(|key| {
+            IdempotencyInfo::builder()
+                .key(key)
+                .endpoint(EndpointFlat::CatalogV1RegisterTable)
+                .http_status(StatusCode::OK)
+                .build()
+        });
+        let mut t_write =
+            claim_idempotency_key::<C>(t_write, warehouse_id, idempotency.as_ref()).await?;
 
         let mut auth_needs_delete = false;
         // Delete the previous table from authorizer if it exists and differs from the new one
@@ -1836,6 +1833,13 @@ async fn write_commits<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
             warehouse_id,
             commits.iter().map(CommitContext::commit),
             transaction.transaction(),
+        )
+        .await?;
+        table_health_queue::schedule_after_commit::<C>(
+            &warehouse.project_id,
+            warehouse_id,
+            &commits,
+            &mut transaction,
         )
         .await?;
 

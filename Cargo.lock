@@ -3954,6 +3954,8 @@ dependencies = [
  "lakekeeper",
  "lakekeeper-audit-macros",
  "lakekeeper-io",
+ "lakekeeper-maintenance-rules",
+ "lakekeeper-manifest",
  "lazy-regex",
  "limes",
  "maplit",
@@ -4229,6 +4231,32 @@ dependencies = [
  "uuid",
  "veil 0.2.0",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "lakekeeper-maintenance-rules"
+version = "0.15.0"
+dependencies = [
+ "iceberg",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "lakekeeper-manifest"
+version = "0.15.0"
+dependencies = [
+ "apache-avro",
+ "fastrand",
+ "futures",
+ "iceberg",
+ "lakekeeper-io",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tryhard",
 ]
 
 [[package]]
