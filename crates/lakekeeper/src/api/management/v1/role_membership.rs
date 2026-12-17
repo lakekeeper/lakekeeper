@@ -76,16 +76,17 @@ use crate::{
     service::{
         ArcProjectId, ArcRole, ArcRoleIdent, CachePolicy, CatalogListRolesByIdFilter,
         CatalogRoleAssignmentOps, CatalogRoleMember, CatalogRoleOps, CatalogStore,
-        ManagedRoleImmutable, Result, RoleId, RoleMemberKind, RoleMembershipEntry, SecretStore,
-        State, SystemRoleMemberRolesNotSupported, SystemRoleMembershipRequiresInstanceAdmin,
-        UserId, UserMembershipEntry,
+        ManagedRoleImmutable, ProjectId, Result, RoleId, RoleMemberKind, RoleMembershipEntry,
+        SecretStore, State, SystemRoleMemberRolesNotSupported,
+        SystemRoleMembershipRequiresInstanceAdmin, UserId, UserMembershipEntry,
         authz::{
             AuthZError, AuthZProjectOps, AuthZRoleOps, AuthZUserOps, Authorizer,
             CatalogProjectAction, CatalogRoleAction, CatalogUserAction, ManagesRoleAssignments,
             RoleAssignmentFilter, RoleAssignmentRow, UserOrRoleId,
         },
         events::{
-            APIEventContext, AuthorizationFailureSource, delegate_authorization_failure_source,
+            APIEventContext, AuthorizationFailureSource, context::Unresolved,
+            delegate_authorization_failure_source,
         },
         requested_objects::resolve_role_in_project,
     },
@@ -704,6 +705,34 @@ fn transitive_listing_not_supported_under_authorizer() -> ErrorModel {
     )
 }
 
+/// Authorizes a transitive listing of the role `role_id`: `ListRoles` on the project of
+/// `event_ctx`, then "not found" for a role the project does not hold. The role is looked up
+/// after the decision, so a caller without `ListRoles` cannot probe whether it exists.
+///
+/// A transitive listing traverses a closure of roles, so the project-scoped `ListRoles`
+/// authorizes it, not the per-role `ReadRoleAssignments`. Under OpenFGA the two coincide
+/// (`can_read_assignments` resolves to `can_list_roles from project`); under an authorizer
+/// that decides per role, the project gate keeps one role's read grant from disclosing the
+/// nested roles of its closure.
+async fn authorize_transitive_listing<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    event_ctx: &APIEventContext<ProjectId, Unresolved, CatalogProjectAction>,
+    role_id: RoleId,
+) -> std::result::Result<(), AuthZError> {
+    let project_id = event_ctx.user_provided_entity_arc_ref();
+    state
+        .authz
+        .require_project_action(
+            event_ctx.request_metadata(),
+            project_id,
+            event_ctx.action().clone(),
+        )
+        .await?;
+    let role = resolve_role_in_project(state, CachePolicy::Skip, project_id, role_id).await?;
+    state.authz.require_role_presence(role)?;
+    Ok(())
+}
+
 impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore> Service<C, A, S>
     for ApiServer<C, A, S>
 {
@@ -1130,43 +1159,21 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: ListMembersQuery,
     ) -> Result<ListRoleMembersResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz.clone();
 
-        let catalog = context.v1_state.catalog.clone();
-
-        // Transitive listings traverse a CLOSURE of roles, so they are authorized by
-        // the PROJECT-scoped `ListRoles` capability, not per-role `ReadRoleAssignments`.
-        // Under OpenFGA the two coincide (`can_read_assignments` resolves to
-        // `can_list_roles from project`); under a per-role authorizer (Cedar) the
-        // project gate is what stops one role's read grant from authorizing disclosure
-        // of nested roles in the closure. The named role must still exist (404),
-        // checked AFTER the capability so a forbidden caller can't probe existence.
         let event_ctx = APIEventContext::for_project_arc(
             request_metadata.into(),
             context.v1_state.events.clone(),
             project_id.clone(),
             std::sync::Arc::new(CatalogProjectAction::ListRoles),
         );
-        let authz_result: std::result::Result<(), AuthZError> = async {
-            authorizer
-                .require_project_action(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity_arc_ref(),
-                    event_ctx.action().clone(),
-                )
-                .await?;
-            let role =
-                resolve_role_in_project(&context.v1_state, CachePolicy::Skip, &project_id, role_id)
-                    .await?;
-            authorizer.require_role_presence(role)?;
-            Ok(())
-        }
-        .await;
+        let authz_result =
+            authorize_transitive_listing(&context.v1_state, &event_ctx, role_id).await;
         event_ctx.record_authorization_result(authz_result)?;
 
-        // Transitive listing is catalog-only; see the helper for why OpenFGA is
-        // excluded. The direct `/members` listing IS supported under OpenFGA.
-        if authorizer.role_assignments().is_some() {
+        // Transitive listing is catalog-only; see
+        // `transitive_listing_not_supported_under_authorizer` for why OpenFGA is excluded.
+        // The direct `/members` listing IS supported under OpenFGA.
+        if context.v1_state.authz.role_assignments().is_some() {
             return Err(transitive_listing_not_supported_under_authorizer().into());
         }
         let page = C::list_transitive_role_members_page(
@@ -1174,7 +1181,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             query.r#type.map(RoleMemberKind::from),
             query.pagination_query(),
-            catalog,
+            context.v1_state.catalog,
         )
         .await?;
         // The page is already JOIN-hydrated with display identity, exactly as the
@@ -1212,7 +1219,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await;
         event_ctx.record_authorization_result(authz_result)?;
 
-        // Transitive listing is catalog-only; see the helper. The direct
+        // Transitive listing is catalog-only; see
+        // `transitive_listing_not_supported_under_authorizer`. The direct
         // `/user/{id}/roles` listing IS supported under OpenFGA.
         if authorizer.role_assignments().is_some() {
             return Err(transitive_listing_not_supported_under_authorizer().into());
@@ -1247,47 +1255,28 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: ListRolesPageQuery,
     ) -> Result<ListRoleMembershipsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz.clone();
 
-        let catalog = context.v1_state.catalog.clone();
-
-        // Transitive listings traverse a CLOSURE of roles, so they are authorized by
-        // the PROJECT-scoped `ListRoles` capability, not per-role `ReadRoleAssignments`
-        // (see `list_role_transitive_members` for the full rationale). The named role
-        // must still exist (404), checked AFTER the capability.
         let event_ctx = APIEventContext::for_project_arc(
             request_metadata.into(),
             context.v1_state.events.clone(),
             project_id.clone(),
             std::sync::Arc::new(CatalogProjectAction::ListRoles),
         );
-        let authz_result: std::result::Result<(), AuthZError> = async {
-            authorizer
-                .require_project_action(
-                    event_ctx.request_metadata(),
-                    event_ctx.user_provided_entity_arc_ref(),
-                    event_ctx.action().clone(),
-                )
-                .await?;
-            let role =
-                resolve_role_in_project(&context.v1_state, CachePolicy::Skip, &project_id, role_id)
-                    .await?;
-            authorizer.require_role_presence(role)?;
-            Ok(())
-        }
-        .await;
+        let authz_result =
+            authorize_transitive_listing(&context.v1_state, &event_ctx, role_id).await;
         event_ctx.record_authorization_result(authz_result)?;
 
-        // Transitive listing is catalog-only; see the helper. The direct
+        // Transitive listing is catalog-only; see
+        // `transitive_listing_not_supported_under_authorizer`. The direct
         // `/role/{id}/member-of` listing IS supported under OpenFGA.
-        if authorizer.role_assignments().is_some() {
+        if context.v1_state.authz.role_assignments().is_some() {
             return Err(transitive_listing_not_supported_under_authorizer().into());
         }
         let page = C::list_transitive_role_member_of_page(
             &project_id,
             role_id,
             query.pagination_query(),
-            catalog,
+            context.v1_state.catalog,
         )
         .await?;
         Ok(ListRoleMembershipsResponse {
