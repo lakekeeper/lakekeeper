@@ -387,9 +387,21 @@ impl RoleDecisionScope {
         Self { role }
     }
 
+    /// A scope for `role`, for tests outside `service`.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn new_for_tests(role: ArcRole) -> Self {
+        Self::new(role)
+    }
+
     #[must_use]
     pub fn role(&self) -> &ArcRole {
         &self.role
+    }
+
+    #[must_use]
+    pub fn into_role(self) -> ArcRole {
+        self.role
     }
 }
 
@@ -406,6 +418,8 @@ pub enum MissingRole {
         project_id: ArcProjectId,
         role_id: RoleId,
     },
+    /// Answers `RoleIdNotFound`: no role in any project.
+    AcrossProjects { role_id: RoleId },
 }
 
 /// Helpers for the unit tests of the resolve functions and the decisions.

@@ -337,10 +337,9 @@ impl IntrospectedScope for RoleDecisionScope {
         principal: Option<&'a UserOrRole>,
         actions: &'a [CatalogRoleAction],
     ) -> Result<Vec<bool>, IsAllowedActionError> {
-        let role = &**self.role();
         let checks: Vec<_> = actions
             .iter()
-            .map(|action| (role, action.clone()))
+            .map(|action| (self, action.clone()))
             .collect();
         Ok(authorizer
             .are_allowed_role_actions_vec(metadata, principal, &checks)

@@ -3,8 +3,7 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use crate::{
     api::RequestMetadata,
     service::{
-        ArcProjectId, ArcRole, CatalogBackendError, GetRoleInProjectError, InvalidPaginationToken,
-        Role, RoleId, RoleIdNotFoundInProject,
+        ArcProjectId, Role, RoleId, RoleIdNotFound, RoleIdNotFoundInProject,
         authz::{
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
@@ -16,7 +15,7 @@ use crate::{
             AuthorizationFailureReason, AuthorizationFailureSource,
             delegate_authorization_failure_source,
         },
-        requested_objects::MissingRole,
+        requested_objects::{AwaitingAuthorization, MissingRole, RoleDecisionScope},
     },
 };
 
@@ -44,7 +43,6 @@ pub struct AuthZCannotSeeRole {
     /// Whether the resource was confirmed not to exist (for audit logging)
     /// HTTP response is deliberately ambiguous, but audit log should be concrete
     internal_resource_not_found: bool,
-    internal_server_stack: Vec<String>,
 }
 impl AuthZCannotSeeRole {
     /// A missing role, recorded as `resource_not_found`.
@@ -53,7 +51,6 @@ impl AuthZCannotSeeRole {
         Self {
             role,
             internal_resource_not_found: true,
-            internal_server_stack: Vec::new(),
         }
     }
 
@@ -67,42 +64,20 @@ impl AuthZCannotSeeRole {
                 role_id,
             },
             internal_resource_not_found: false,
-            internal_server_stack: Vec::new(),
-        }
-    }
-}
-impl From<RoleIdNotFoundInProject> for AuthZCannotSeeRole {
-    fn from(err: RoleIdNotFoundInProject) -> Self {
-        let RoleIdNotFoundInProject {
-            project_id,
-            role_id,
-            stack,
-        } = err;
-        AuthZCannotSeeRole {
-            role: MissingRole::InProject {
-                project_id,
-                role_id,
-            },
-            internal_resource_not_found: true,
-            internal_server_stack: stack,
         }
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeRole {
     fn into_error_model(self) -> ErrorModel {
-        let AuthZCannotSeeRole {
-            role,
-            internal_resource_not_found: _,
-            internal_server_stack,
-        } = self;
-        let MissingRole::InProject {
-            project_id,
-            role_id,
-        } = role;
-        RoleIdNotFoundInProject::new(role_id, project_id)
-            .append_detail("Role not found or access denied")
-            .append_details(internal_server_stack)
-            .into()
+        match self.role {
+            MissingRole::InProject {
+                project_id,
+                role_id,
+            } => RoleIdNotFoundInProject::new(role_id, project_id)
+                .append_detail("Role not found or access denied")
+                .into(),
+            MissingRole::AcrossProjects { role_id } => RoleIdNotFound::new(role_id).into(),
+        }
     }
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         if self.internal_resource_not_found {
@@ -152,24 +127,12 @@ pub enum RequireRoleActionError {
     AuthorizerValidationFailed(AuthzBadRequest),
     // Hide the existence of the role
     AuthZCannotSeeRole(AuthZCannotSeeRole),
-    // Propagated directly
-    CatalogBackendError(CatalogBackendError),
-    InvalidPaginationToken(InvalidPaginationToken),
 }
 impl From<BackendUnavailableOrCountMismatch> for RequireRoleActionError {
     fn from(err: BackendUnavailableOrCountMismatch) -> Self {
         match err {
             BackendUnavailableOrCountMismatch::AuthorizationBackendUnavailable(e) => e.into(),
             BackendUnavailableOrCountMismatch::AuthorizationCountMismatch(e) => e.into(),
-        }
-    }
-}
-impl From<GetRoleInProjectError> for RequireRoleActionError {
-    fn from(err: GetRoleInProjectError) -> Self {
-        match err {
-            GetRoleInProjectError::CatalogBackendError(e) => e.into(),
-            GetRoleInProjectError::RoleIdNotFoundInProject(e) => AuthZCannotSeeRole::from(e).into(),
-            GetRoleInProjectError::InvalidPaginationToken(e) => e.into(),
         }
     }
 }
@@ -191,26 +154,25 @@ delegate_authorization_failure_source!(RequireRoleActionError => {
     AuthorizationCountMismatch,
     AuthorizationInternalError,
     AuthZCannotSeeRole,
-    CatalogBackendError,
-    InvalidPaginationToken,
     AuthorizerValidationFailed
 });
 
 #[async_trait::async_trait]
 pub trait AuthZRoleOps: Authorizer {
+    /// "Not found" for a missing role; nothing for a found one.
     fn require_role_presence(
         &self,
-        role: Result<ArcRole, GetRoleInProjectError>,
-    ) -> Result<ArcRole, RequireRoleActionError> {
-        let role = role?;
-        Ok(role)
+        role: AwaitingAuthorization<RoleDecisionScope>,
+    ) -> Result<(), RequireRoleActionError> {
+        role.open_or(AuthZCannotSeeRole::new_missing)?;
+        Ok(())
     }
 
     async fn is_allowed_role_action(
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        role: &Role,
+        role: &RoleDecisionScope,
         action: impl Into<Self::RoleAction> + Send + Clone + Sync,
     ) -> Result<MustUse<bool>, IsAllowedActionError> {
         let decisions = self
@@ -227,13 +189,13 @@ pub trait AuthZRoleOps: Authorizer {
         &self,
         metadata: &RequestMetadata,
         for_user: Option<&UserOrRole>,
-        roles_with_actions: &[(&Role, A)],
+        roles_with_actions: &[(&RoleDecisionScope, A)],
     ) -> Result<MustUse<Vec<AuthorizationDecision>>, IsAllowedActionError> {
         let actions: Vec<((&Role, Self::RoleAction), _)> = roles_with_actions
             .iter()
             .map(|(role, action)| {
                 (
-                    (*role, action.clone().into()),
+                    (&**role.role(), action.clone().into()),
                     AccessCheckFacts::CONTROL_PLANE,
                 )
             })
@@ -262,11 +224,10 @@ pub trait AuthZRoleOps: Authorizer {
     async fn require_role_action(
         &self,
         metadata: &RequestMetadata,
-        role: Result<ArcRole, GetRoleInProjectError>,
+        role: AwaitingAuthorization<RoleDecisionScope>,
         action: impl Into<Self::RoleAction> + Send,
-    ) -> Result<ArcRole, RequireRoleActionError> {
-        let role = self.require_role_presence(role)?;
-
+    ) -> Result<RoleDecisionScope, RequireRoleActionError> {
+        let role = role.open_or(AuthZCannotSeeRole::new_missing)?;
         let action = action.into();
         if self
             .is_allowed_role_action(metadata, None, &role, action.clone())
@@ -275,7 +236,7 @@ pub trait AuthZRoleOps: Authorizer {
         {
             Ok(role)
         } else {
-            Err(AuthZRoleActionForbidden::new(role.id, &action).into())
+            Err(AuthZRoleActionForbidden::new(role.role().id, &action).into())
         }
     }
 }

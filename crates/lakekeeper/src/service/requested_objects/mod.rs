@@ -68,11 +68,11 @@ use crate::{
         ArcProjectId, ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogBackendError,
         CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps,
         CatalogRoleOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
-        GenericTableIdentOrId, GetRoleInProjectError, GetTabularInfoError, ListRolesError,
-        NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceIdentOrId, NamespaceVersion,
-        NamespaceWithParent, ResolvedWarehouse, RoleId, SecretStore, State, TableId, TableIdent,
-        TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId,
-        WarehouseStatus, WarehouseVersion,
+        GenericTableIdentOrId, GetRoleAcrossProjectsError, GetRoleInProjectError,
+        GetTabularInfoError, ListRolesError, NamespaceHierarchy, NamespaceId, NamespaceIdent,
+        NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, RoleId,
+        SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo, TabularId,
+        TabularListFlags, TagTarget, ViewId, ViewIdentOrId, WarehouseStatus, WarehouseVersion,
         authz::Authorizer,
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
@@ -157,6 +157,36 @@ pub async fn resolve_role_in_project<A: Authorizer + Clone, C: CatalogStore, S: 
         ),
         Err(GetRoleInProjectError::CatalogBackendError(e)) => Err(ListRolesError::from(e).into()),
         Err(GetRoleInProjectError::InvalidPaginationToken(e)) => {
+            Err(ListRolesError::from(e).into())
+        }
+    }
+}
+
+/// The role `role_id` of any project.
+///
+/// # Errors
+/// The store's error if it cannot read the role.
+pub async fn resolve_role_across_projects<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    role_id: RoleId,
+) -> Resolved<RoleDecisionScope> {
+    let role =
+        C::get_role_by_id_across_projects_cache_aware(role_id, cache_policy, state.catalog.clone())
+            .await;
+    match role {
+        Ok(role) => Ok(RoleDecisionScope::new(role).into()),
+        Err(GetRoleAcrossProjectsError::RoleIdNotFound(_)) => Ok(
+            AwaitingAuthorization::from_missing(MissingRole::AcrossProjects { role_id }),
+        ),
+        Err(GetRoleAcrossProjectsError::CatalogBackendError(e)) => {
+            Err(ListRolesError::from(e).into())
+        }
+        Err(GetRoleAcrossProjectsError::InvalidPaginationToken(e)) => {
             Err(ListRolesError::from(e).into())
         }
     }

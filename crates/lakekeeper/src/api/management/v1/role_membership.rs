@@ -87,6 +87,7 @@ use crate::{
         events::{
             APIEventContext, AuthorizationFailureSource, delegate_authorization_failure_source,
         },
+        requested_objects::resolve_role_in_project,
     },
 };
 
@@ -719,7 +720,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: ListMembersQuery,
     ) -> Result<ListRoleMembersResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
+        let authorizer = context.v1_state.authz.clone();
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
@@ -727,21 +728,21 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             CatalogRoleAction::ReadRoleAssignments,
         );
-        let role = C::get_role_by_id_cache_aware(
-            &project_id,
-            role_id,
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
+        let authz_result = async {
+            let role =
+                resolve_role_in_project(&context.v1_state, CachePolicy::Skip, &project_id, role_id)
+                    .await?;
+            authorizer
+                .require_role_action(
+                    event_ctx.request_metadata(),
+                    role,
+                    CatalogRoleAction::ReadRoleAssignments,
+                )
+                .await?;
+            Ok::<_, AuthZError>(())
+        }
         .await;
-        let authz_result = authorizer
-            .require_role_action(
-                event_ctx.request_metadata(),
-                role,
-                CatalogRoleAction::ReadRoleAssignments,
-            )
-            .await;
-        let (event_ctx, _role) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // Authorizer arm (OpenFGA): members live as `assignee` tuples; read them
         // id-only and hydrate identity from the catalog. User members are hydrated
@@ -816,7 +817,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: AddRoleMembersRequest,
     ) -> Result<AddRoleMembersResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
+        let authorizer = context.v1_state.authz.clone();
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
@@ -824,13 +825,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             CatalogRoleAction::ManageRoleAssignments,
         );
-        let role = C::get_role_by_id_cache_aware(
-            &project_id,
-            role_id,
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
         // Dedup on the typed identifier so a member named twice (the request is
         // already typed, so no string-spelling ambiguity remains) collapses to one
         // echoed row. Order preserved. Computed before the authorization decision
@@ -853,13 +847,17 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // the decision that refused it. Feeding them through the one `Result`
         // records a single verdict per request.
         let authz_result: Result<_, AuthZError> = async {
+            let role =
+                resolve_role_in_project(&context.v1_state, CachePolicy::Skip, &project_id, role_id)
+                    .await?;
             let role = authorizer
                 .require_role_action(
                     event_ctx.request_metadata(),
                     role,
                     CatalogRoleAction::ManageRoleAssignments,
                 )
-                .await?;
+                .await?
+                .into_role();
             // A provider-managed role's member list is authoritative from its role
             // provider and converged by sync; reject manual (un)assignment via the
             // API so it cannot drift from what the next sync would produce. Ahead of
@@ -923,7 +921,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         member_id: String,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
+        let authorizer = context.v1_state.authz.clone();
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
@@ -931,22 +929,19 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             CatalogRoleAction::ManageRoleAssignments,
         );
-        let role = C::get_role_by_id_cache_aware(
-            &project_id,
-            role_id,
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
         // Both guards are part of the authorization decision — see `add_role_members`.
         let authz_result: Result<_, AuthZError> = async {
+            let role =
+                resolve_role_in_project(&context.v1_state, CachePolicy::Skip, &project_id, role_id)
+                    .await?;
             let role = authorizer
                 .require_role_action(
                     event_ctx.request_metadata(),
                     role,
                     CatalogRoleAction::ManageRoleAssignments,
                 )
-                .await?;
+                .await?
+                .into_role();
             // A provider-managed role's member list is maintained by provider sync;
             // reject manual removal via the API so it cannot drift from sync.
             reject_provider_owned_membership::<_, ManagedRoleImmutable>(&authorizer, &role)?;
@@ -1003,7 +998,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: ListRolesPageQuery,
     ) -> Result<ListRoleMembershipsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
+        let authorizer = context.v1_state.authz.clone();
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
@@ -1011,21 +1006,21 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             CatalogRoleAction::ReadRoleAssignments,
         );
-        let role = C::get_role_by_id_cache_aware(
-            &project_id,
-            role_id,
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
+        let authz_result = async {
+            let role =
+                resolve_role_in_project(&context.v1_state, CachePolicy::Skip, &project_id, role_id)
+                    .await?;
+            authorizer
+                .require_role_action(
+                    event_ctx.request_metadata(),
+                    role,
+                    CatalogRoleAction::ReadRoleAssignments,
+                )
+                .await?;
+            Ok::<_, AuthZError>(())
+        }
         .await;
-        let authz_result = authorizer
-            .require_role_action(
-                event_ctx.request_metadata(),
-                role,
-                CatalogRoleAction::ReadRoleAssignments,
-            )
-            .await;
-        let (event_ctx, _role) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // Authorizer arm (OpenFGA): the parent roles are the targets of this
         // role's `assignee` tuples; read them id-only and hydrate from the catalog.
@@ -1135,9 +1130,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: ListMembersQuery,
     ) -> Result<ListRoleMembersResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
+        let authorizer = context.v1_state.authz.clone();
 
-        let catalog = context.v1_state.catalog;
+        let catalog = context.v1_state.catalog.clone();
 
         // Transitive listings traverse a CLOSURE of roles, so they are authorized by
         // the PROJECT-scoped `ListRoles` capability, not per-role `ReadRoleAssignments`.
@@ -1160,13 +1155,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     event_ctx.action().clone(),
                 )
                 .await?;
-            let role = C::get_role_by_id_cache_aware(
-                &project_id,
-                role_id,
-                CachePolicy::Skip,
-                catalog.clone(),
-            )
-            .await;
+            let role =
+                resolve_role_in_project(&context.v1_state, CachePolicy::Skip, &project_id, role_id)
+                    .await?;
             authorizer.require_role_presence(role)?;
             Ok(())
         }
@@ -1256,9 +1247,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         query: ListRolesPageQuery,
     ) -> Result<ListRoleMembershipsResponse> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
+        let authorizer = context.v1_state.authz.clone();
 
-        let catalog = context.v1_state.catalog;
+        let catalog = context.v1_state.catalog.clone();
 
         // Transitive listings traverse a CLOSURE of roles, so they are authorized by
         // the PROJECT-scoped `ListRoles` capability, not per-role `ReadRoleAssignments`
@@ -1278,13 +1269,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     event_ctx.action().clone(),
                 )
                 .await?;
-            let role = C::get_role_by_id_cache_aware(
-                &project_id,
-                role_id,
-                CachePolicy::Skip,
-                catalog.clone(),
-            )
-            .await;
+            let role =
+                resolve_role_in_project(&context.v1_state, CachePolicy::Skip, &project_id, role_id)
+                    .await?;
             authorizer.require_role_presence(role)?;
             Ok(())
         }
