@@ -36,7 +36,7 @@ Table and view locations must use the scheme of the Warehouse's storage, which m
 
 Alternative protocols are meant for registering legacy Hadoop-based tables. Tables with `s3a://` paths are not accessible outside the Java ecosystem.
 
-Registering a table or a view adopts a metadata file that already exists in storage. The metadata file and the location of the table or view must be inside the Warehouse's storage location. They do not need to be inside the location of the namespace, so a table or view that comes from another catalog keeps its paths. Because these files can be anywhere in the Warehouse's storage, registering needs a right on the Warehouse: `register_table` for tables and `register_view` for views, in addition to the right to create in the namespace. With OpenFGA, both come with `modify` on the Warehouse.
+Registering a table or a view adopts a metadata file that already exists in storage. The metadata file and the location of the table or view must be inside the Warehouse's storage location. They do not need to be inside the location of the namespace, so a table or view that comes from another catalog keeps its paths. Because these files can be anywhere in the Warehouse's storage, registering needs a right on the Warehouse: `register_table` for tables and `register_view` for views, in addition to the right to create in the namespace. With OpenFGA, both come with `modify` on the Warehouse. If authentication is enabled, Lakekeeper refuses to register a view from a metadata file that holds an owner property, such as `trino.run-as-owner`, that names the user a query engine runs the view as. See [Registering DEFINER Views](./view-security.md#registering-definer-views).
 
 ## How Clients Access Data
 
