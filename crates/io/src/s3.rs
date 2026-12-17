@@ -11,7 +11,7 @@ use aws_config::{
 use aws_sdk_s3::config::{
     IdentityCache, RequestChecksumCalculation, SharedAsyncSleep, SharedCredentialsProvider,
     SharedHttpClient,
-    endpoint::{DefaultResolver, Params, ResolveEndpoint},
+    endpoint::{DefaultResolver, Params, ParamsBuilder, ResolveEndpoint},
     http::HttpRequest,
     retry::RetryPartition,
 };
@@ -177,6 +177,15 @@ pub struct S3AccessKeyAuth {
     pub external_id: Option<String>,
 }
 
+/// Where an S3 URL names the bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3UrlStyle {
+    /// The first path segment names the bucket.
+    Path,
+    /// The host names the bucket.
+    VirtualHost,
+}
+
 #[derive(Debug, Eq, Clone, PartialEq, typed_builder::TypedBuilder)]
 pub struct S3Settings {
     // -------- AWS Settings for multiple services --------
@@ -248,21 +257,61 @@ impl S3Settings {
     /// from these settings.
     #[must_use]
     pub fn bucket_host(&self, bucket: &str) -> Option<url::Host> {
-        let mut params = Params::builder()
-            .bucket(bucket)
-            .region(self.region.clone())
+        let params = self
+            .endpoint_params(bucket)
             .force_path_style(self.path_style_access.unwrap_or(false));
-        if let Some(endpoint) = &self.endpoint {
-            params = params.endpoint(endpoint.to_string());
+        resolve_endpoint(params)?.host().map(|host| host.to_owned())
+    }
+
+    /// The URLs the SDK builds for `bucket` in `style`. Besides the default endpoint, they
+    /// include the endpoints a client can turn on: the global endpoint in us-east-1, and the
+    /// dual-stack, FIPS and transfer acceleration endpoints. A custom endpoint has none of these.
+    /// There are no virtual-host URLs if the bucket cannot be part of a host name, as with a
+    /// bucket name with dots over https or with an IP endpoint.
+    #[must_use]
+    pub fn bucket_urls(&self, bucket: &str, style: S3UrlStyle) -> Vec<url::Url> {
+        let variants: [fn(ParamsBuilder) -> ParamsBuilder; 7] = [
+            |params| params,
+            |params| params.use_global_endpoint(true),
+            |params| params.use_dual_stack(true),
+            |params| params.use_fips(true),
+            |params| params.use_fips(true).use_dual_stack(true),
+            |params| params.accelerate(true),
+            |params| params.accelerate(true).use_dual_stack(true),
+        ];
+        let resolve = |path_style: bool| {
+            variants
+                .into_iter()
+                .filter_map(|variant| {
+                    resolve_endpoint(variant(
+                        self.endpoint_params(bucket).force_path_style(path_style),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut urls = match style {
+            S3UrlStyle::Path => resolve(true),
+            S3UrlStyle::VirtualHost => {
+                // The SDK falls back to path style where the bucket cannot be part of the host.
+                let path_style_urls = resolve(true);
+                resolve(false)
+                    .into_iter()
+                    .filter(|url| !path_style_urls.contains(url))
+                    .collect()
+            }
+        };
+        urls.sort();
+        urls.dedup();
+        urls
+    }
+
+    /// The endpoint resolver parameters for requests on `bucket`.
+    fn endpoint_params(&self, bucket: &str) -> ParamsBuilder {
+        let params = Params::builder().bucket(bucket).region(self.region.clone());
+        match &self.endpoint {
+            Some(endpoint) => params.endpoint(endpoint.to_string()),
+            None => params,
         }
-        let params = params.build().ok()?;
-        // The default resolver answers without waiting.
-        let endpoint = DefaultResolver::new()
-            .resolve_endpoint(&params)
-            .now_or_never()?
-            .ok()?;
-        let url = url::Url::parse(endpoint.url()).ok()?;
-        url.host().map(|host| host.to_owned())
     }
 
     /// Names the S3 service: the origin of its endpoint, or the AWS region.
@@ -452,6 +501,18 @@ pub(crate) fn is_checksum_required(operation: &str) -> bool {
     )
 }
 
+/// The URL the SDK sends a request with these parameters to. `None` if the SDK cannot build an
+/// endpoint from them.
+fn resolve_endpoint(params: ParamsBuilder) -> Option<url::Url> {
+    let params = params.build().ok()?;
+    // The default resolver answers without waiting.
+    let endpoint = DefaultResolver::new()
+        .resolve_endpoint(&params)
+        .now_or_never()?
+        .ok()?;
+    url::Url::parse(endpoint.url()).ok()
+}
+
 /// Validate the S3 region.
 ///
 /// # Errors
@@ -495,6 +556,61 @@ mod tests {
         assert_eq!(
             settings("https://10.1.2.3:9000", None).bucket_host("bucket"),
             Some(url::Host::Ipv4([10, 1, 2, 3].into()))
+        );
+    }
+
+    #[test]
+    fn bucket_urls_list_the_endpoints_of_the_bucket() {
+        let urls = |settings: &S3Settings, bucket: &str, style: S3UrlStyle| {
+            settings
+                .bucket_urls(bucket, style)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let aws = S3Settings::builder()
+            .region("us-east-1".to_string())
+            .build();
+        assert_eq!(
+            urls(&aws, "bucket", S3UrlStyle::VirtualHost),
+            [
+                "https://bucket.s3-accelerate.amazonaws.com/",
+                "https://bucket.s3-accelerate.dualstack.amazonaws.com/",
+                "https://bucket.s3-fips.dualstack.us-east-1.amazonaws.com/",
+                "https://bucket.s3-fips.us-east-1.amazonaws.com/",
+                "https://bucket.s3.amazonaws.com/",
+                "https://bucket.s3.dualstack.us-east-1.amazonaws.com/",
+                "https://bucket.s3.us-east-1.amazonaws.com/",
+            ]
+        );
+        assert_eq!(
+            urls(&aws, "bucket", S3UrlStyle::Path),
+            [
+                "https://s3-fips.dualstack.us-east-1.amazonaws.com/bucket",
+                "https://s3-fips.us-east-1.amazonaws.com/bucket",
+                "https://s3.amazonaws.com/bucket",
+                "https://s3.dualstack.us-east-1.amazonaws.com/bucket",
+                "https://s3.us-east-1.amazonaws.com/bucket",
+            ]
+        );
+        // Over https, a bucket name with dots cannot be a subdomain.
+        assert!(urls(&aws, "lake.data.prod", S3UrlStyle::VirtualHost).is_empty());
+
+        let minio = settings("http://minio.example.com:9000", None);
+        assert_eq!(
+            urls(&minio, "bucket", S3UrlStyle::VirtualHost),
+            ["http://bucket.minio.example.com:9000/"]
+        );
+        assert_eq!(
+            urls(&minio, "bucket", S3UrlStyle::Path),
+            ["http://minio.example.com:9000/bucket"]
+        );
+
+        let ip = settings("http://192.168.1.5:9000", None);
+        assert!(urls(&ip, "192", S3UrlStyle::VirtualHost).is_empty());
+        assert_eq!(
+            urls(&ip, "192", S3UrlStyle::Path),
+            ["http://192.168.1.5:9000/192"]
         );
     }
 }
