@@ -380,6 +380,55 @@ async fn test_changing_the_cleanup_period_applies_to_the_schedule(pool: PgPool) 
 }
 
 #[lakekeeper_storage_postgres::db_test]
+async fn test_the_config_get_shows_the_periods_the_cleanup_uses(pool: PgPool) {
+    use lakekeeper::api::management::v1::{
+        ApiServer, project::Service as _, task_queue::SetTaskQueueConfigRequest,
+    };
+    type Server =
+        ApiServer<PostgresBackend, AllowAllAuthorizer, lakekeeper_storage_postgres::SecretsState>;
+
+    let (ctx, _state, project_id) = setup(&pool).await;
+    let request_metadata = || {
+        let mut request_metadata = lakekeeper_integration_tests::random_request_metadata();
+        request_metadata.with_project_id((*project_id).clone());
+        request_metadata
+    };
+    let get =
+        || Server::get_project_task_queue_config(&QUEUE_NAME, ctx.clone(), request_metadata());
+
+    let nothing_saved = get().await.unwrap();
+    assert_eq!(
+        (
+            nothing_saved.queue_config.config,
+            nothing_saved.effective_config
+        ),
+        (
+            serde_json::json!({}),
+            Some(serde_json::json!({"cleanup-period": "P1D", "retention-period": "P90D"}))
+        )
+    );
+
+    let request: SetTaskQueueConfigRequest = serde_json::from_value(serde_json::json!({
+        "queue-config": {"cleanup-period": "PT1H"},
+    }))
+    .unwrap();
+    Server::set_project_task_queue_config(&QUEUE_NAME, request, ctx.clone(), request_metadata())
+        .await
+        .unwrap();
+    let below_the_minimum = get().await.unwrap();
+    assert_eq!(
+        (
+            below_the_minimum.queue_config.config,
+            below_the_minimum.effective_config
+        ),
+        (
+            serde_json::json!({"cleanup-period": "PT1H"}),
+            Some(serde_json::json!({"cleanup-period": "P1D", "retention-period": "P90D"}))
+        )
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
 async fn test_post_migration_hooks_sync_cleanup_schedules_with_the_config(pool: PgPool) {
     let (_ctx, state, project_id) = setup(&pool).await;
     let existing = cleanup_schedules(state.clone(), &project_id).await;

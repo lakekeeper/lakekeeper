@@ -10009,6 +10009,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/PurgeQueueConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -10057,6 +10065,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/SoftDeletionQueueConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -10126,6 +10142,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/TaskLogCleanupConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -17261,6 +17285,12 @@ components:
             - object
             - 'null'
           description: Execution details for this attempt
+        last-heartbeat-at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When this attempt last sent a heartbeat. Its start counts as one.
         message:
           type:
             - string
