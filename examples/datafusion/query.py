@@ -5,11 +5,19 @@ from pathlib import Path
 import pyarrow as pa
 import requests
 from datafusion import SessionContext
-from pyiceberg.catalog import load_catalog
+from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.table import Table
 from pyiceberg_core.datafusion import IcebergDataFusionTable
 
 DEMO_PROPERTY = "lakekeeper.example"
+
+
+class DemoCatalog(RestCatalog):
+    def _create_session(self) -> requests.Session:
+        # Keep both config and subsequent catalog requests on the configured endpoint.
+        session = super()._create_session()
+        session.max_redirects = 0
+        return session
 
 
 def check_demo_table(table: Table) -> None:
@@ -33,7 +41,7 @@ def check_response(response: requests.Response, already_exists: tuple[int, str] 
     )
 
 
-def prepare_warehouse(url: str, warehouse: dict) -> None:
+def prepare_warehouse(url: str, warehouse: dict) -> str:
     bootstrap = requests.post(
         f"{url}/management/v1/bootstrap",
         json={"accept-terms-of-use": True},
@@ -50,19 +58,21 @@ def prepare_warehouse(url: str, warehouse: dict) -> None:
         allow_redirects=False,
     )
     check_response(warehouses)
-    existing = next(
-        (item for item in warehouses.json()["warehouses"] if item["name"] == warehouse["warehouse-name"]),
-        None,
-    )
-    if existing is None:
-        check_response(requests.post(warehouse_url, json=warehouse, timeout=30, allow_redirects=False))
-    else:
+    name = warehouse["warehouse-name"].casefold()
+    for existing in warehouses.json()["warehouses"]:
+        if existing["name"].casefold() != name:
+            continue
         expected = warehouse["storage-profile"]
         actual = existing["storage-profile"]
         same_bucket = all(actual.get(key) == expected[key] for key in ("type", "bucket", "key-prefix"))
         same_endpoint = (actual.get("endpoint") or "").rstrip("/") == expected["endpoint"].rstrip("/")
         if not (same_bucket and same_endpoint):
             raise RuntimeError(f"Warehouse {warehouse['warehouse-name']} uses a different storage location.")
+        return existing["warehouse-id"]
+
+    created = requests.post(warehouse_url, json=warehouse, timeout=30, allow_redirects=False)
+    check_response(created)
+    return created.json()["warehouse-id"]
 
 
 def run_query(context: SessionContext, url: str, warehouse: dict):
@@ -71,13 +81,18 @@ def run_query(context: SessionContext, url: str, warehouse: dict):
     if url != "http://lakekeeper:8181" and not url.startswith("https://"):
         raise ValueError("Use HTTPS for a Lakekeeper catalog outside the demo network.")
 
-    prepare_warehouse(url, warehouse)
-    catalog = load_catalog(
+    warehouse_id = prepare_warehouse(url, warehouse)
+    uri = f"{url}/catalog"
+    catalog = DemoCatalog(
         "lakekeeper",
-        type="rest",
-        uri=f"{url}/catalog",
+        uri=uri,
         warehouse=f"{warehouse['project-id']}/{warehouse['warehouse-name']}",
     )
+
+    if catalog.uri != uri:
+        raise ValueError("Lakekeeper returned a different catalog URI.")
+    if not warehouse_id or catalog.properties.get("prefix") != warehouse_id:
+        raise RuntimeError("The REST prefix does not match the demo warehouse ID.")
 
     namespace = ("datafusion_demo",)
     identifier = (*namespace, "trips")

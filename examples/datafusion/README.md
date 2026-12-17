@@ -19,7 +19,9 @@ An alternate catalog must allow unauthenticated management and Iceberg REST requ
 the S3 and STS endpoint in [the demo warehouse settings](../minimal/create-default-warehouse.json).
 The default storage endpoint is http://silo:9000 on the Compose network. If the
 demo warehouse already exists, its storage type, endpoint, bucket and key prefix
-must match the demo settings.
+must match the demo settings. Warehouse names are case-insensitive.
+
+Use the direct catalog address without redirects. The example requires Lakekeeper to advertise the same `<LAKEKEEPER_URL>/catalog` URI and use its default REST prefix (`{warehouse_id}`). Before creating the namespace, the client checks that the prefix matches the warehouse ID returned by the management API.
 
 The client uses the configured project ID and warehouse name for both management and Iceberg REST requests. It creates `datafusion_demo.trips` with the table property `lakekeeper.example=datafusion`. If an existing table lacks this marker, the client stops before writing or querying rows. Use a fresh demo warehouse in that case.
 
