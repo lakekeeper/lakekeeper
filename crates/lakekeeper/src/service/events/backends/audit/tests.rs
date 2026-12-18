@@ -976,13 +976,16 @@ fn fixture_authz_succeeded_update_storage() {
 }
 
 /// A storage settings change, which keeps the credential and returns the warehouse. Built from
-/// the handler's own action list.
+/// the handler's own entity and action list.
 #[test]
 fn fixture_authz_succeeded_update_storage_settings() {
     let record = emit_and_capture_one(|| {
         LISTENER.authorization_succeeded(fixture_succeeded_event(
             fixture_metadata(),
-            EventEntities::one(fixture_warehouse_entity()),
+            crate::service::WarehouseId::new(
+                FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+            )
+            .event_entities(),
             crate::api::management::v1::warehouse::update_storage_settings_actions()
                 .event_actions(),
             fixture_context(&[]),

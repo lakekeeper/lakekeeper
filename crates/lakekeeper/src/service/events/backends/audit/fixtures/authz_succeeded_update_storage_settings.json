@@ -19,7 +19,6 @@
   "entities": [
     {
       "entity_type": "warehouse",
-      "project_id": "00000000-0000-0000-0000-000000000000",
       "warehouse_id": "019684ff-0000-7000-8000-000000000001"
     }
   ],
@@ -36,7 +35,6 @@
       },
       "entity": {
         "entity_type": "warehouse",
-        "project_id": "00000000-0000-0000-0000-000000000000",
         "warehouse_id": "019684ff-0000-7000-8000-000000000001"
       },
       "allowed": true,
@@ -48,7 +46,6 @@
       },
       "entity": {
         "entity_type": "warehouse",
-        "project_id": "00000000-0000-0000-0000-000000000000",
         "warehouse_id": "019684ff-0000-7000-8000-000000000001"
       },
       "allowed": true,

@@ -98,7 +98,7 @@ These settings can be changed this way:
 
 A request can set `null` for `storage-layout`, `sas-token-validity-seconds`, `sts-session-policy-principal`, `allow-object-tagging` and, on S3 only, `allow-alternative-protocols`. This resets the setting to its default. Every other setting refuses `null`.
 
-On S3, a Cloudflare R2 or Alibaba Cloud OSS credential keeps `sts-enabled` at `true`.
+On S3, a settings change keeps `sts-enabled` at `true` for a Cloudflare R2 or Alibaba Cloud OSS credential.
 
 Other fields, such as the endpoint or a role to assume, change only with a full update of the storage profile that includes the credential. Some fields, such as the bucket, cannot change at all: each storage page lists them. The [Management API reference](./api/management.md) describes both requests: Update Storage Settings and Update Storage Profile.
 
