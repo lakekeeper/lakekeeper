@@ -590,6 +590,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_bootstrap",
     "authz_failed_bootstrap",
     "authz_succeeded_update_storage",
+    "authz_succeeded_update_storage_settings",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
     "grant_created",
@@ -972,6 +973,29 @@ fn fixture_authz_succeeded_update_storage() {
     });
 
     assert_matches_fixture("authz_succeeded_update_storage", &contract_fields(record));
+}
+
+/// A storage settings change, which keeps the credential and returns the warehouse. Built from
+/// the handler's own entity and action list.
+#[test]
+fn fixture_authz_succeeded_update_storage_settings() {
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            crate::service::WarehouseId::new(
+                FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+            )
+            .event_entities(),
+            crate::api::management::v1::warehouse::update_storage_settings_actions()
+                .event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_update_storage_settings",
+        &contract_fields(record),
+    );
 }
 
 /// A request that asked for nothing: a commit that changed nothing, and a drop that forced

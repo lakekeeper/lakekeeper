@@ -196,7 +196,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 None,
             )));
         };
-        if !s3_profile.remote_signing_enabled {
+        if !s3_profile.settings.remote_signing_enabled {
             return Err(IcebergErrorResponse::from(ErrorModel::forbidden(
                 "Remote signing is disabled for this storage profile",
                 "RemoteSigningDisabled",
@@ -400,7 +400,7 @@ fn check_request(
     policy::require_signable_headers(
         &headers,
         request_method,
-        s3_profile.aws_kms_key_arn.as_deref(),
+        s3_profile.connection.aws_kms_key_arn.as_deref(),
     )?;
     policy::require_signable_tagging(
         request_url,
@@ -419,14 +419,17 @@ fn check_request(
 }
 
 /// S3 takes the bucket from the host in virtual-host style and from the path in path style. The
-/// request must go to the signed host of one of the [`S3Profile::bucket_urls`] for the style the
-/// request was parsed in.
+/// request must go to the signed host of one of the [`bucket_urls`] for the style the request was
+/// parsed in.
+///
+/// [`bucket_urls`]: crate::service::storage::S3Connection::bucket_urls
 fn validate_endpoint(
     s3_profile: &S3Profile,
     parsed_request: &s3_utils::ParsedSignRequest,
 ) -> Result<()> {
     let bucket_hosts = |style| {
         s3_profile
+            .connection
             .bucket_urls(style)
             .iter()
             .filter_map(|url| signed_host(url).ok())
@@ -660,7 +663,7 @@ fn signed_host(request_url: &url::Url) -> Result<String> {
 }
 
 fn validate_region(region: &str, storage_profile: &S3Profile) -> Result<()> {
-    if region != storage_profile.region {
+    if region != storage_profile.connection.region {
         return Err(ErrorModel::builder()
             .code(http::StatusCode::BAD_REQUEST.into())
             .message("Region does not match storage profile".to_string())
@@ -1535,7 +1538,7 @@ mod test {
 
     use super::*;
     use crate::service::storage::{
-        S3Flavor,
+        S3Connection, S3Flavor, S3StorageSettings,
         s3::{S3AccessKeyCredential, S3UrlStyleDetectionMode},
     };
 
@@ -1543,10 +1546,14 @@ mod test {
     /// of the response body.
     async fn sign_put(headers: &[(&str, &str)]) -> HashMap<String, Vec<String>> {
         let profile = S3Profile::builder()
-            .region("local".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .bucket("bucket".to_string())
+            .connection(
+                S3Connection::builder()
+                    .region("local".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .bucket("bucket".to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         let credential = S3Credential::AccessKey(S3AccessKeyCredential {
             access_key_id: "access-key".to_string(),
@@ -1645,10 +1652,14 @@ mod test {
     #[tokio::test]
     async fn test_cache_control_forbids_reuse_for_every_method() {
         let profile = S3Profile::builder()
-            .region("local".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .bucket("bucket".to_string())
+            .connection(
+                S3Connection::builder()
+                    .region("local".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .bucket("bucket".to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         let credential = S3Credential::AccessKey(S3AccessKeyCredential {
             access_key_id: "access-key".to_string(),
@@ -2487,10 +2498,14 @@ mod test {
     #[test]
     fn test_validate_region() {
         let storage_profile = S3Profile::builder()
-            .region("my-region".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .bucket("should-not-be-used".to_string())
+            .connection(
+                S3Connection::builder()
+                    .region("my-region".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .bucket("should-not-be-used".to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
 
         let result = validate_region("my-region", &storage_profile);
@@ -2520,13 +2535,17 @@ mod test {
 
     fn s3_profile(kms_key: Option<&str>) -> S3Profile {
         let mut profile = S3Profile::builder()
-            .region("my-region".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .bucket("bucket".to_string())
+            .connection(
+                S3Connection::builder()
+                    .region("my-region".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .bucket("bucket".to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
-        profile.endpoint = Some("http://s3.example.com:8333".parse().unwrap());
-        profile.aws_kms_key_arn = kms_key.map(ToString::to_string);
+        profile.connection.endpoint = Some("http://s3.example.com:8333".parse().unwrap());
+        profile.connection.aws_kms_key_arn = kms_key.map(ToString::to_string);
         profile
     }
 
@@ -2609,7 +2628,7 @@ mod test {
     #[test]
     fn test_check_request_tagging_is_a_write() {
         let mut profile = s3_profile(None);
-        profile.allow_object_tagging = Some(true);
+        profile.settings.allow_object_tagging = Some(true);
         let tagging = format!("{OBJECT_URI}?tagging");
         for (method, uri, headers, expected) in [
             (
@@ -2753,13 +2772,17 @@ mod test {
         mode: S3UrlStyleDetectionMode,
     ) -> S3Profile {
         let mut profile = S3Profile::builder()
-            .bucket("wh-bucket".to_string())
-            .region(region.to_string())
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("wh-bucket".to_string())
+                    .region(region.to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .remote_signing_url_style(mode)
             .build();
-        profile.endpoint = endpoint.map(|endpoint| endpoint.parse().unwrap());
+        profile.connection.endpoint = endpoint.map(|endpoint| endpoint.parse().unwrap());
         profile
     }
 
@@ -2882,7 +2905,7 @@ mod test {
     fn test_path_style_access_with_an_endpoint_refuses_virtual_host_requests() {
         use S3UrlStyleDetectionMode::Auto;
         let mut store = warehouse_profile("local", Some("http://s3.example.com:9000"), Auto);
-        store.path_style_access = Some(true);
+        store.connection.path_style_access = Some(true);
         let err = check_uri(&store, "http://wh-bucket.s3.example.com:9000/t/x")
             .expect_err("a virtual-host request must not be signable")
             .error;
@@ -2894,7 +2917,7 @@ mod test {
             .expect("a path-style request must be signable");
 
         let mut aws = warehouse_profile("us-west-2", AWS, Auto);
-        aws.path_style_access = Some(true);
+        aws.connection.path_style_access = Some(true);
         check_uri(&aws, "https://wh-bucket.s3.us-west-2.amazonaws.com/t/x")
             .expect("a virtual-host request to AWS must be signable");
     }
@@ -2932,7 +2955,7 @@ mod test {
         );
 
         let mut store = warehouse_profile("local", Some("http://s3.example.com:9000"), Auto);
-        store.path_style_access = Some(true);
+        store.connection.path_style_access = Some(true);
         assert_eq!(
             check_uri(&store, "http://wh-bucket.s3.example.com:9000/t/x")
                 .expect_err("the request must not be signable")

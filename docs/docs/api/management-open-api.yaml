@@ -6415,7 +6415,9 @@ paths:
       tags:
         - warehouse
       summary: Update Storage Profile
-      description: Updates both the storage profile and credentials of a warehouse.
+      description: |-
+        Updates both the storage profile and credentials of a warehouse.
+        To change settings without sending the credential again, use "Update Storage Settings".
       operationId: update_storage_profile
       parameters:
         - name: warehouse_id
@@ -6468,6 +6470,44 @@ paths:
       responses:
         '200':
           description: Storage credential updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetWarehouseResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/storage/settings:
+    patch:
+      tags:
+        - warehouse
+      summary: Update Storage Settings
+      description: |-
+        Changes settings of the storage profile of a warehouse and keeps the stored credential.
+        A field that is not sent keeps its stored value. `null` resets a setting to its default
+        if the schema of the setting allows `null`. Other fields change with "Update Storage
+        Profile", which needs the credential.
+        Lakekeeper tests storage access with the stored credential before it saves the change.
+      operationId: update_storage_settings
+      parameters:
+        - name: warehouse_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StorageSettings'
+        required: true
+      responses:
+        '200':
+          description: Storage settings updated successfully
           content:
             application/json:
               schema:
@@ -8449,18 +8489,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/RoleMemberRef'
-    AdlsProfile:
+    AdlsConnection:
       type: object
-      description: |-
-        Storage profile for a generic Azure Data Lake Storage Gen2 account.
-
-        This profile speaks ADLS Gen2 against any storage account (including
-        Microsoft Fabric / `OneLake`, if you configure `account_name = "onelake"`,
-        `host = "dfs.fabric.microsoft.com"`, and a `key_prefix` like
-        `<lakehouse>/Files/<sub>`). Lakekeeper offers `OneLakeProfile` as a
-        convenience layer that knows how to compute those values from
-        workspace + lakehouse IDs and that supports `OneLake`'s private-link endpoint
-        pattern.
+      description: The ADLS filesystem of a warehouse and how Lakekeeper connects to it.
       required:
         - filesystem
         - account-name
@@ -8468,12 +8499,6 @@ components:
         account-name:
           type: string
           description: Name of the azure storage account.
-        allow-alternative-protocols:
-          type: boolean
-          description: |-
-            Allow alternative protocols such as `wasbs://` in locations.
-            This is disabled by default. We do not recommend to use this setting
-            except for migration of old tables via the register endpoint.
         authority-host:
           type:
             - string
@@ -8493,24 +8518,54 @@ components:
             - string
             - 'null'
           description: Subpath in the filesystem to use.
+    AdlsProfile:
+      allOf:
+        - $ref: '#/components/schemas/AdlsConnection'
+        - $ref: '#/components/schemas/AdlsStorageSettings'
+      description: |-
+        Storage profile for a generic Azure Data Lake Storage Gen2 account.
+
+        This profile speaks ADLS Gen2 against any storage account (including
+        Microsoft Fabric / `OneLake`, if you configure `account_name = "onelake"`,
+        `host = "dfs.fabric.microsoft.com"`, and a `key_prefix` like
+        `<lakehouse>/Files/<sub>`). Lakekeeper offers `OneLakeProfile` as a
+        convenience layer that knows how to compute those values from
+        workspace + lakehouse IDs and that supports `OneLake`'s private-link endpoint
+        pattern.
+    AdlsStorageSettings:
+      type: object
+      description: Settings of an ADLS warehouse that control how clients and Lakekeeper use the filesystem.
+      properties:
+        allow-alternative-protocols:
+          type: boolean
+          description: |-
+            Allow alternative protocols such as `wasbs://` in locations.
+            We do not recommend to use this setting
+            except for migration of old tables via the register endpoint.
+            A storage profile created or replaced without this field uses `false`.
         sas-enabled:
           type: boolean
           description: |-
             Enable SAS (Shared Access Signature) token generation for Azure Data Lake Storage.
             When disabled, clients cannot use vended credentials for this storage profile.
-            Defaults to true.
+            A storage profile created or replaced without this field uses `true`.
         sas-token-validity-seconds:
           type:
             - integer
             - 'null'
           format: int64
-          description: 'The validity of the sas token in seconds. Default: 3600. Max: 7 days.'
+          description: |-
+            The validity of the sas token in seconds. Max: 7 days.
+            A storage profile created or replaced without this field uses 3600.
           minimum: 0
         storage-layout:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/StorageLayout'
-              description: Storage layout for namespace and tabular paths.
+              description: |-
+                Storage layout for namespace and tabular paths.
+                A storage profile created without this field uses the default layout. A replace without
+                this field keeps the stored layout.
     AppliedTag:
       type: object
       required:
@@ -9695,6 +9750,20 @@ components:
         type:
           type: string
           description: Internal type definition of the error
+    GcsConnection:
+      type: object
+      description: The GCS bucket of a warehouse and how Lakekeeper connects to it.
+      required:
+        - bucket
+      properties:
+        bucket:
+          type: string
+          description: Name of the GCS bucket
+        key-prefix:
+          type:
+            - string
+            - 'null'
+          description: Subpath in the bucket to use.
     GcsCredential:
       oneOf:
         - $ref: '#/components/schemas/GcsCredentialServiceAccountKey'
@@ -9761,29 +9830,9 @@ components:
         - service-account-key
         - gcp-system-identity
     GcsProfile:
-      type: object
-      required:
-        - bucket
-      properties:
-        bucket:
-          type: string
-          description: Name of the GCS bucket
-        key-prefix:
-          type:
-            - string
-            - 'null'
-          description: Subpath in the bucket to use.
-        storage-layout:
-          oneOf:
-            - type: 'null'
-            - $ref: '#/components/schemas/StorageLayout'
-              description: Storage layout for namespace and tabular paths.
-        sts-enabled:
-          type: boolean
-          description: |-
-            Enable STS (Security Token Service) downscoped token generation for GCS.
-            When disabled, clients cannot use vended credentials for this storage profile.
-            Defaults to true.
+      allOf:
+        - $ref: '#/components/schemas/GcsConnection'
+        - $ref: '#/components/schemas/GcsStorageSettings'
     GcsServiceKey:
       type: object
       required:
@@ -9821,6 +9870,24 @@ components:
           type: string
         universe_domain:
           type: string
+    GcsStorageSettings:
+      type: object
+      description: Settings of a GCS warehouse that control how clients and Lakekeeper use the bucket.
+      properties:
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: |-
+                Storage layout for namespace and tabular paths.
+                A storage profile created without this field uses the default layout. A replace without
+                this field keeps the stored layout.
+        sts-enabled:
+          type: boolean
+          description: |-
+            Enable STS (Security Token Service) downscoped token generation for GCS.
+            When disabled, clients cannot use vended credentials for this storage profile.
+            A storage profile created or replaced without this field uses `true`.
     GenericTableAction:
       type: string
       enum:
@@ -14088,9 +14155,11 @@ components:
     LakekeeperWarehouseActionUpdateStorage:
       type: object
       description: |-
-        Change or validate the warehouse's storage profile, or validate the storage the warehouse
-        currently runs with. Changing or validating a profile also requires
-        `update_storage_credential`, because a profile change replaces or clears the credential.
+        Change the warehouse's storage profile, or validate the storage the warehouse uses. A
+        change either sets settings of the profile and keeps the credential, or replaces the whole
+        profile. Replacing the profile, or validating a replacement, also requires
+        `update_storage_credential`, because replacing the profile replaces or clears the
+        credential.
       required:
         - action
       properties:
@@ -14805,15 +14874,9 @@ components:
         - write
         - modify
         - manage_tags
-    OneLakeProfile:
+    OneLakeConnection:
       type: object
-      description: |-
-        Storage profile for a Microsoft Fabric / `OneLake` lakehouse.
-
-        Convenience wrapper around the ADLS Gen2 surface that derives the
-        account name (`onelake`), container (workspace ID), key prefix
-        (`<lakehouse>/Files/<sub>`), and endpoint host from the supplied workspace
-        and lakehouse UUIDs and endpoint mode.
+      description: The `OneLake` lakehouse of a warehouse and how Lakekeeper connects to it.
       required:
         - workspace-id
         - lakehouse-id
@@ -14840,21 +14903,6 @@ components:
           type: string
           format: uuid
           description: UUID of the lakehouse within the workspace.
-        sas-enabled:
-          type: boolean
-          description: Enable SAS-token generation. Defaults to true.
-        sas-token-validity-seconds:
-          type:
-            - integer
-            - 'null'
-          format: int64
-          description: 'SAS-token validity in seconds. Default: 3600. Max: 3600 (`OneLake` cap).'
-          minimum: 0
-        storage-layout:
-          oneOf:
-            - type: 'null'
-            - $ref: '#/components/schemas/StorageLayout'
-              description: Storage layout for namespace and tabular paths.
         top-level-folder:
           $ref: '#/components/schemas/TopLevelFolder'
           description: Top-level managed folder. Defaults to `Files`.
@@ -14862,6 +14910,43 @@ components:
           type: string
           format: uuid
           description: UUID of the Fabric workspace this warehouse lives in.
+    OneLakeProfile:
+      allOf:
+        - $ref: '#/components/schemas/OneLakeConnection'
+        - $ref: '#/components/schemas/OneLakeStorageSettings'
+      description: |-
+        Storage profile for a Microsoft Fabric / `OneLake` lakehouse.
+
+        Convenience wrapper around the ADLS Gen2 surface that derives the
+        account name (`onelake`), container (workspace ID), key prefix
+        (`<lakehouse>/Files/<sub>`), and endpoint host from the supplied workspace
+        and lakehouse UUIDs and endpoint mode.
+    OneLakeStorageSettings:
+      type: object
+      description: Settings of a `OneLake` warehouse that control how clients and Lakekeeper use the lakehouse.
+      properties:
+        sas-enabled:
+          type: boolean
+          description: |-
+            Enable SAS-token generation.
+            A storage profile created or replaced without this field uses `true`.
+        sas-token-validity-seconds:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: |-
+            SAS-token validity in seconds. Max: 3600 (`OneLake` cap).
+            A storage profile created or replaced without this field uses 3600.
+          minimum: 0
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: |-
+                Storage layout for namespace and tabular paths.
+                A storage profile created without this field uses the default layout. A replace without
+                this field keeps the stored layout.
     OpenFGAGenericTableAction:
       type: string
       enum:
@@ -15732,6 +15817,80 @@ components:
           description: |-
             Token associated with the access key ID.
             This is used to fetch downscoped temporary credentials for vended credentials.
+    S3Connection:
+      type: object
+      description: The S3 bucket of a warehouse and how Lakekeeper connects to it.
+      required:
+        - bucket
+        - region
+      properties:
+        assume-role-arn:
+          type:
+            - string
+            - 'null'
+          description: Optional ARN to assume when accessing the bucket from Lakekeeper.
+        aws-kms-key-arn:
+          type:
+            - string
+            - 'null'
+          description: ARN of the KMS key used to encrypt the S3 bucket, if any.
+        bucket:
+          type: string
+          description: Name of the S3 bucket
+        endpoint:
+          type:
+            - string
+            - 'null'
+          format: uri
+          description: |-
+            Optional endpoint to use for S3 requests, if not provided
+            the region will be used to determine the endpoint.
+            If both region and endpoint are provided, the endpoint will be used.
+            Example: `http://s3-de.my-domain.com:9000`
+        flavor:
+          $ref: '#/components/schemas/S3Flavor'
+          description: |-
+            S3 flavor to use.
+            Defaults to AWS
+        key-prefix:
+          type:
+            - string
+            - 'null'
+          description: Subpath in the bucket to use.
+        legacy-md5-behavior:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Legacy MD5 behavior for S3 operations requiring checksums.
+            When enabled, Lakekeeper will use the legacy MD5 checksum for operations like `DeleteObjects`.
+        path-style-access:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Path style access for S3 requests.
+            If the underlying S3 supports both, we recommend to not set `path_style_access`.
+        region:
+          type: string
+          description: Region to use for S3 requests.
+        sts-endpoint:
+          type:
+            - string
+            - 'null'
+          format: uri
+          description: |-
+            Optional endpoint to use for STS requests.
+            Use this when the STS endpoint differs from the S3 endpoint,
+            which is common with S3-compatible storage systems.
+            If not provided, the S3 `endpoint` is used for STS requests as well.
+        sts-session-tags:
+          type: object
+          description: Optional session tags for STS assume role operations.
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
     S3Credential:
       oneOf:
         - $ref: '#/components/schemas/S3CredentialAccessKey'
@@ -15823,11 +15982,40 @@ components:
         - aws
         - s3-compat
     S3Profile:
+      allOf:
+        - $ref: '#/components/schemas/S3Connection'
+        - $ref: '#/components/schemas/S3StorageSettings'
+        - type: object
+          properties:
+            remote-signing-url-style:
+              $ref: '#/components/schemas/S3UrlStyleDetectionMode'
+              description: |-
+                S3 URL style detection mode for remote signing: how Lakekeeper reads the bucket from the
+                URL of a request to sign. One of `auto`, `path` or `virtual_host`. Default: `auto`.
+                `path` uses the first path segment as the bucket name. `virtual_host` uses the first part
+                of the host name. `auto` uses the part of the host name before `.s3.` or `.s3-` (or the
+                first part for Cloudflare R2), and otherwise the first path segment.
+
+                Examples
+
+                Virtual host:
+                  - <https://bucket.s3.endpoint.com/bar/a/key>
+                  - <https://bucket.s3.eu-central-1.amazonaws.com/file>
+
+                Path style:
+                  - <https://s3.endpoint.com/bucket/bar/a/key>
+                  - <https://s3.us-east-1.amazonaws.com/bucket/file>
+            sts-role-arn:
+              type:
+                - string
+                - 'null'
+              description: |-
+                Optional role ARN to assume for sts vended-credentials.
+                If not provided, `assume_role_arn` is used.
+                Either `assume_role_arn` or `sts_role_arn` must be provided if `sts_enabled` is true.
+    S3StorageSettings:
       type: object
-      required:
-        - bucket
-        - region
-        - sts-enabled
+      description: Settings of an S3 warehouse that control how Lakekeeper and clients use the bucket.
       properties:
         allow-alternative-protocols:
           type:
@@ -15835,9 +16023,11 @@ components:
             - 'null'
           description: |-
             Allow `s3a://` and `s3n://` in locations.
-            This is disabled by default. We do not recommend to use this setting
-            except for migration of old hadoop-based tables via the register endpoint.
+            We do not recommend to use this setting except for migration of old hadoop-based
+            tables via the register endpoint.
             Tables with `s3a` paths are not accessible outside the Java ecosystem.
+            A storage profile created without this field uses `false`. A replace without this
+            field keeps the stored value.
         allow-object-tagging:
           type:
             - boolean
@@ -15846,54 +16036,8 @@ components:
             Let clients that can write to a table also read and set the tags of its objects, with
             vended credentials and with remote signing. Iceberg needs this for `s3.write.tags.*`
             and `s3.delete.tags.*`. The identities that Lakekeeper uses for the bucket must allow
-            tagging too. Cloudflare R2 does not support object tags. Defaults to false.
-        assume-role-arn:
-          type:
-            - string
-            - 'null'
-          description: Optional ARN to assume when accessing the bucket from Lakekeeper.
-        aws-kms-key-arn:
-          type:
-            - string
-            - 'null'
-          description: ARN of the KMS key used to encrypt the S3 bucket, if any.
-        bucket:
-          type: string
-          description: Name of the S3 bucket
-        endpoint:
-          type:
-            - string
-            - 'null'
-          format: uri
-          description: |-
-            Optional endpoint to use for S3 requests, if not provided
-            the region will be used to determine the endpoint.
-            If both region and endpoint are provided, the endpoint will be used.
-            Example: `http://s3-de.my-domain.com:9000`
-        flavor:
-          $ref: '#/components/schemas/S3Flavor'
-          description: |-
-            S3 flavor to use.
-            Defaults to AWS
-        key-prefix:
-          type:
-            - string
-            - 'null'
-          description: Subpath in the bucket to use.
-        legacy-md5-behavior:
-          type:
-            - boolean
-            - 'null'
-          description: |-
-            Legacy MD5 behavior for S3 operations requiring checksums.
-            When enabled, Lakekeeper will use the legacy MD5 checksum for operations like `DeleteObjects`.
-        path-style-access:
-          type:
-            - boolean
-            - 'null'
-          description: |-
-            Path style access for S3 requests.
-            If the underlying S3 supports both, we recommend to not set `path_style_access`.
+            tagging too. Cloudflare R2 does not support object tags.
+            A storage profile created or replaced without this field uses `false`.
         push-s3-delete-disabled:
           type: boolean
           description: |-
@@ -15912,58 +16056,26 @@ components:
             For more details, refer to Lakekeeper's
             [Soft-Deletion documentation](https://docs.lakekeeper.io/docs/nightly/concepts/#soft-deletion).
             This flag has no effect if Soft-Deletion is disabled for the warehouse.
-        region:
-          type: string
-          description: Region to use for S3 requests.
+            A storage profile created or replaced without this field uses `true`.
         remote-signing-enabled:
           type: boolean
           description: |-
             Enable remote signing for S3 requests.
             When disabled, clients cannot use remote signing even if STS is disabled.
-            Defaults to true.
-        remote-signing-url-style:
-          $ref: '#/components/schemas/S3UrlStyleDetectionMode'
-          description: |-
-            S3 URL style detection mode for remote signing: how Lakekeeper reads the bucket from the
-            URL of a request to sign. One of `auto`, `path` or `virtual_host`. Default: `auto`.
-            `path` uses the first path segment as the bucket name. `virtual_host` uses the first part
-            of the host name. `auto` uses the part of the host name before `.s3.` or `.s3-` (or the
-            first part for Cloudflare R2), and otherwise the first path segment.
-
-            Examples
-
-            Virtual host:
-              - <https://bucket.s3.endpoint.com/bar/a/key>
-              - <https://bucket.s3.eu-central-1.amazonaws.com/file>
-
-            Path style:
-              - <https://s3.endpoint.com/bucket/bar/a/key>
-              - <https://s3.us-east-1.amazonaws.com/bucket/file>
+            A storage profile created or replaced without this field uses `true`.
         storage-layout:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/StorageLayout'
-              description: Storage layout for namespace and tabular paths.
+              description: |-
+                Storage layout for namespace and tabular paths.
+                A storage profile created without this field uses the default layout. A replace without
+                this field keeps the stored layout.
         sts-enabled:
           type: boolean
-        sts-endpoint:
-          type:
-            - string
-            - 'null'
-          format: uri
           description: |-
-            Optional endpoint to use for STS requests.
-            Use this when the STS endpoint differs from the S3 endpoint,
-            which is common with S3-compatible storage systems.
-            If not provided, the S3 `endpoint` is used for STS requests as well.
-        sts-role-arn:
-          type:
-            - string
-            - 'null'
-          description: |-
-            Optional role ARN to assume for sts vended-credentials.
-            If not provided, `assume_role_arn` is used.
-            Either `assume_role_arn` or `sts_role_arn` must be provided if `sts_enabled` is true.
+            Vend temporary credentials to clients.
+            A storage profile created or replaced without this field uses `false`.
         sts-session-policy-principal:
           type:
             - boolean
@@ -15972,18 +16084,14 @@ components:
             Add `"Principal": "*"` to every statement of the STS session policy.
             Some S3-compatible STS implementations, such as Yandex Object Storage, reject
             session policies without a principal, while AWS and MinIO reject policies that
-            have one. Defaults to false.
-        sts-session-tags:
-          type: object
-          description: Optional session tags for STS assume role operations.
-          additionalProperties:
-            type: string
-          propertyNames:
-            type: string
+            have one.
+            A storage profile created or replaced without this field uses `false`.
         sts-token-validity-seconds:
           type: integer
           format: int64
-          description: The validity of the sts tokens in seconds. Default is 3600
+          description: |-
+            The validity of the sts tokens in seconds.
+            A storage profile created or replaced without this field uses 3600.
           minimum: 0
     S3UrlStyleDetectionMode:
       type: string
@@ -16420,6 +16528,53 @@ components:
         secret-access-key:
           type: string
           description: Secret shown once when the access key was created.
+    StackitConnection:
+      type: object
+      description: The STACKIT bucket of a warehouse and how Lakekeeper connects to it.
+      required:
+        - bucket
+        - region
+      properties:
+        bucket:
+          type: string
+          description: |-
+            Name of the STACKIT bucket.
+
+            Must not contain `.`: STACKIT addresses buckets as a subdomain of the
+            endpoint, and its wildcard certificate covers only a single label.
+        endpoint:
+          type:
+            - string
+            - 'null'
+          format: uri
+          description: |-
+            Endpoint override. Normally omitted — the endpoint is derived from
+            `region` and `storage-service`. Takes precedence over `storage-service`
+            when set.
+
+            Set this only for a STACKIT endpoint outside the public naming scheme,
+            which STACKIT hands out per customer. Such an endpoint is a distinct
+            storage tenant, not another route to the same bucket, so the resolved
+            endpoint is immutable once the warehouse exists. An update may switch
+            between `endpoint` and `storage-service` if both resolve to the same
+            endpoint.
+        key-prefix:
+          type:
+            - string
+            - 'null'
+          description: Subpath within the bucket to use.
+        region:
+          type: string
+          description: STACKIT region, e.g. `eu01`.
+        storage-service:
+          $ref: '#/components/schemas/StackitStorageService'
+          description: |-
+            STACKIT storage service that holds the bucket. Defaults to
+            `object-storage`. Ignored when `endpoint` is set.
+
+            Each service is a distinct storage tenant, so the resolved endpoint is
+            immutable once the warehouse exists. An update may switch between
+            `storage-service` and `endpoint` if both resolve to the same endpoint.
     StackitCredential:
       oneOf:
         - $ref: '#/components/schemas/StackitCredentialAccessKey'
@@ -16451,91 +16606,23 @@ components:
       enum:
         - stackit-access-key
     StackitProfile:
-      type: object
+      allOf:
+        - $ref: '#/components/schemas/StackitConnection'
+        - $ref: '#/components/schemas/StackitStorageSettings'
+        - type: object
+          properties:
+            credentials-group-urn:
+              type:
+                - string
+                - 'null'
+              description: |-
+                URN of the STACKIT credentials group to assume when vending credentials,
+                e.g. `urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3`.
+
+                Copy it verbatim from the credentials group; it is not derivable.
+                Required when `sts-enabled` is true, optional otherwise — but validated
+                whenever it is present.
       description: Storage profile for STACKIT Object Storage.
-      required:
-        - bucket
-        - region
-      properties:
-        bucket:
-          type: string
-          description: |-
-            Name of the STACKIT bucket.
-
-            Must not contain `.`: STACKIT addresses buckets as a subdomain of the
-            endpoint, and its wildcard certificate covers only a single label.
-        credentials-group-urn:
-          type:
-            - string
-            - 'null'
-          description: |-
-            URN of the STACKIT credentials group to assume when vending credentials,
-            e.g. `urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3`.
-
-            Copy it verbatim from the credentials group; it is not derivable.
-            Required when `sts-enabled` is true, optional otherwise — but validated
-            whenever it is present.
-        endpoint:
-          type:
-            - string
-            - 'null'
-          format: uri
-          description: |-
-            Endpoint override. Normally omitted — the endpoint is derived from
-            `region` and `storage-service`. Takes precedence over `storage-service`
-            when set.
-
-            Set this only for a STACKIT endpoint outside the public naming scheme,
-            which STACKIT hands out per customer. Such an endpoint is a distinct
-            storage tenant, not another route to the same bucket, so the resolved
-            endpoint is immutable once the warehouse exists. An update may switch
-            between `endpoint` and `storage-service` if both resolve to the same
-            endpoint.
-        key-prefix:
-          type:
-            - string
-            - 'null'
-          description: Subpath within the bucket to use.
-        push-s3-delete-disabled:
-          type: boolean
-          description: |-
-            Push `s3.delete-enabled=false` to clients, discouraging Spark from
-            deleting files directly and bypassing soft-deletion. Defaults to true.
-        region:
-          type: string
-          description: STACKIT region, e.g. `eu01`.
-        remote-signing-enabled:
-          type: boolean
-          description: |-
-            Allow clients to have Lakekeeper sign their S3 requests. Defaults to
-            enabled, and is the only client path when `sts-enabled` is false.
-        storage-layout:
-          oneOf:
-            - type: 'null'
-            - $ref: '#/components/schemas/StorageLayout'
-              description: Storage layout for namespace and tabular paths.
-        storage-service:
-          $ref: '#/components/schemas/StackitStorageService'
-          description: |-
-            STACKIT storage service that holds the bucket. Defaults to
-            `object-storage`. Ignored when `endpoint` is set.
-
-            Each service is a distinct storage tenant, so the resolved endpoint is
-            immutable once the warehouse exists. An update may switch between
-            `storage-service` and `endpoint` if both resolve to the same endpoint.
-        sts-enabled:
-          type: boolean
-          description: |-
-            Vend temporary downscoped credentials via STS. Defaults to enabled.
-
-            Requires `credentials-group-urn`, and a trust policy on that group
-            allowing `sts:AssumeRole`. Disable it to fall back to remote signing on
-            STACKIT storage without STS.
-        sts-token-validity-seconds:
-          type: integer
-          format: int64
-          description: Validity of vended credentials in seconds. Defaults to 3600.
-          minimum: 0
     StackitStorageService:
       type: string
       description: |-
@@ -16547,6 +16634,121 @@ components:
       enum:
         - object-storage
         - data-platform
+    StackitStorageSettings:
+      type: object
+      description: |-
+        How Lakekeeper vends credentials and lays out the data of a STACKIT warehouse.
+        None of these settings changes which storage the warehouse uses.
+      properties:
+        push-s3-delete-disabled:
+          type: boolean
+          description: |-
+            Push `s3.delete-enabled=false` to clients, discouraging Spark from
+            deleting files directly and bypassing soft-deletion.
+            A storage profile created or replaced without this field uses `true`.
+        remote-signing-enabled:
+          type: boolean
+          description: |-
+            Allow clients to have Lakekeeper sign their S3 requests. It is the only
+            client path when `sts-enabled` is false.
+            A storage profile created or replaced without this field uses `true`.
+        storage-layout:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/StorageLayout'
+              description: |-
+                Storage layout for namespace and tabular paths.
+                A storage profile created without this field uses the default layout. A replace without
+                this field keeps the stored layout.
+        sts-enabled:
+          type: boolean
+          description: |-
+            Vend temporary downscoped credentials via STS.
+
+            Requires `credentials-group-urn`, and a trust policy on that group
+            allowing `sts:AssumeRole`. Disable it to fall back to remote signing on
+            STACKIT storage without STS.
+            A storage profile created or replaced without this field uses `true`.
+        sts-token-validity-seconds:
+          type: integer
+          format: int64
+          description: |-
+            Validity of vended credentials in seconds.
+            A storage profile created or replaced without this field uses 3600.
+          minimum: 0
+    StorageConnection:
+      oneOf:
+        - $ref: '#/components/schemas/StorageConnectionAdls'
+        - $ref: '#/components/schemas/StorageConnectionOneLake'
+        - $ref: '#/components/schemas/StorageConnectionS3'
+        - $ref: '#/components/schemas/StorageConnectionStackit'
+        - $ref: '#/components/schemas/StorageConnectionGcs'
+      description: |-
+        The fields of a storage profile that say where the data of a warehouse lives and how
+        Lakekeeper reaches it, without the storage settings.
+      discriminator:
+        propertyName: type
+        mapping:
+          adls: '#/components/schemas/StorageConnectionAdls'
+          gcs: '#/components/schemas/StorageConnectionGcs'
+          onelake: '#/components/schemas/StorageConnectionOneLake'
+          s3: '#/components/schemas/StorageConnectionS3'
+          stackit: '#/components/schemas/StorageConnectionStackit'
+    StorageConnectionAdls:
+      allOf:
+        - $ref: '#/components/schemas/AdlsConnection'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - adls
+    StorageConnectionGcs:
+      allOf:
+        - $ref: '#/components/schemas/GcsConnection'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - gcs
+    StorageConnectionOneLake:
+      allOf:
+        - $ref: '#/components/schemas/OneLakeConnection'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - onelake
+    StorageConnectionS3:
+      allOf:
+        - $ref: '#/components/schemas/S3Connection'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - s3
+    StorageConnectionStackit:
+      allOf:
+        - $ref: '#/components/schemas/StackitConnection'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - stackit
     StorageCredential:
       oneOf:
         - $ref: '#/components/schemas/StorageCredentialAccessKey'
@@ -17064,6 +17266,80 @@ components:
       description: |-
         STACKIT Object Storage. S3 over `NetApp` `StorageGRID`, with a reduced knob
         set and STACKIT's own endpoint derivation and credentials-group STS.
+    StorageSettings:
+      oneOf:
+        - $ref: '#/components/schemas/StorageSettingsAdls'
+        - $ref: '#/components/schemas/StorageSettingsOneLake'
+        - $ref: '#/components/schemas/StorageSettingsS3'
+        - $ref: '#/components/schemas/StorageSettingsStackit'
+        - $ref: '#/components/schemas/StorageSettingsGcs'
+      description: |-
+        The storage settings of a warehouse, by storage type. They control how Lakekeeper and
+        clients use the storage, for example whether Lakekeeper vends credentials. They do not
+        change the storage location of the warehouse or how Lakekeeper reaches it.
+      discriminator:
+        propertyName: type
+        mapping:
+          adls: '#/components/schemas/StorageSettingsAdls'
+          gcs: '#/components/schemas/StorageSettingsGcs'
+          onelake: '#/components/schemas/StorageSettingsOneLake'
+          s3: '#/components/schemas/StorageSettingsS3'
+          stackit: '#/components/schemas/StorageSettingsStackit'
+    StorageSettingsAdls:
+      allOf:
+        - $ref: '#/components/schemas/AdlsStorageSettings'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - adls
+    StorageSettingsGcs:
+      allOf:
+        - $ref: '#/components/schemas/GcsStorageSettings'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - gcs
+    StorageSettingsOneLake:
+      allOf:
+        - $ref: '#/components/schemas/OneLakeStorageSettings'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - onelake
+    StorageSettingsS3:
+      allOf:
+        - $ref: '#/components/schemas/S3StorageSettings'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - s3
+    StorageSettingsStackit:
+      allOf:
+        - $ref: '#/components/schemas/StackitStorageSettings'
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              enum:
+                - stackit
     SubtreeGrantPrincipal:
       oneOf:
         - type: object

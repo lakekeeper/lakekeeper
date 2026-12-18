@@ -187,6 +187,7 @@ use crate::{
         super::update_role,
         super::update_storage_credential,
         super::update_storage_profile,
+        super::update_storage_settings,
         super::update_tag_definition,
         super::update_user,
         super::update_warehouse_delete_profile,
@@ -205,6 +206,9 @@ use crate::{
         crate::api::management::v1::role_membership::RoleMemberType,
         // Referenced only through the `?orderBy=` query parameter of the table health ranking.
         crate::api::management::v1::table_health::TableHealthOrderBy,
+        // No route uses `StorageConnection`. Extensions refer to it in their own
+        // documents, so it is published here.
+        crate::service::storage::StorageConnection,
     )),
     modifiers(&SecurityAddon)
 )]

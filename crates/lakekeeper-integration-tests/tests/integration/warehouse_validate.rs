@@ -16,7 +16,10 @@ use lakekeeper::{
     service::{
         CatalogCreateWarehouseRequest, CatalogWarehouseOps, WarehouseStatus, WriteTransaction,
         authz::{AllowAllAuthorizer, CatalogWarehouseAction, tests::HidingAuthorizer},
-        storage::{MemoryProfile, S3Flavor, S3Profile, StorageProfile},
+        storage::{
+            MemoryProfile, S3Connection, S3Flavor, S3Profile, S3StorageSettings, StorageProfile,
+            StorageSettingsPatch,
+        },
     },
 };
 use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile, random_request_metadata};
@@ -311,10 +314,14 @@ async fn test_validate_warehouse_reports_an_unusable_profile_without_probing(poo
 
     // Bucket names must be at least 3 characters: `normalize` rejects this.
     let bad_profile: StorageProfile = S3Profile::builder()
-        .bucket("a".to_string())
-        .region("us-east-1".to_string())
-        .sts_enabled(false)
-        .flavor(S3Flavor::Aws)
+        .connection(
+            S3Connection::builder()
+                .bucket("a".to_string())
+                .region("us-east-1".to_string())
+                .flavor(S3Flavor::Aws)
+                .build(),
+        )
+        .settings(S3StorageSettings::builder().sts_enabled(false).build())
         .build()
         .into();
 
@@ -372,13 +379,17 @@ async fn test_validate_warehouse_reports_a_location_overlap(pool: PgPool) {
         .await;
 
     let profile: StorageProfile = S3Profile::builder()
-        .bucket("overlap-bucket".to_string())
-        .key_prefix("shared".to_string())
-        .region("us-east-1".to_string())
-        .endpoint("http://127.0.0.1:1".parse().unwrap())
-        .path_style_access(true)
-        .sts_enabled(false)
-        .flavor(S3Flavor::S3Compat)
+        .connection(
+            S3Connection::builder()
+                .bucket("overlap-bucket".to_string())
+                .key_prefix("shared".to_string())
+                .region("us-east-1".to_string())
+                .endpoint("http://127.0.0.1:1".parse().unwrap())
+                .path_style_access(true)
+                .flavor(S3Flavor::S3Compat)
+                .build(),
+        )
+        .settings(S3StorageSettings::builder().sts_enabled(false).build())
         .build()
         .into();
 
@@ -565,8 +576,8 @@ fn assert_refused<T: std::fmt::Debug>(
 }
 
 /// Calls each storage endpoint and returns its result in a fixed order: the credential
-/// replacement and its dry run, the profile change and its dry run, then the check of the
-/// current storage.
+/// replacement and its dry run, the profile change and its dry run, the settings change,
+/// then the check of the current storage.
 async fn call_storage_endpoints(
     ctx: &lakekeeper::api::ApiContext<
         lakekeeper::service::State<HidingAuthorizer, PostgresBackend, SecretsState>,
@@ -616,6 +627,14 @@ async fn call_storage_endpoints(
         )
         .await
         .map(drop),
+        settings: ApiServer::update_storage_settings(
+            warehouse_id,
+            StorageSettingsPatch::from_json(serde_json::json!({"type": "memory"})).unwrap(),
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .map(drop),
         validate_access: ApiServer::validate_storage_access(
             warehouse_id,
             ctx.clone(),
@@ -631,6 +650,7 @@ struct StorageEndpointResults {
     validate_credential: lakekeeper::api::Result<()>,
     profile: lakekeeper::api::Result<()>,
     validate_profile: lakekeeper::api::Result<()>,
+    settings: lakekeeper::api::Result<()>,
     validate_access: lakekeeper::api::Result<()>,
 }
 
@@ -657,8 +677,9 @@ async fn storage_catalog(
 }
 
 /// Replacing the credential asks `update_storage_credential`. Changing the profile also
-/// replaces the credential, so it asks it too. Each dry run asks what its mutation asks;
-/// checking the current storage does not ask it.
+/// replaces the credential, so it asks it too. Changing the settings keeps the credential,
+/// so it does not ask it. Each dry run asks what its mutation asks; checking the current
+/// storage does not ask it.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_storage_credential_action_is_asked_by_credential_and_profile_changes(pool: PgPool) {
     let (ctx, authz, warehouse_id) = storage_catalog(pool).await;
@@ -684,12 +705,15 @@ async fn test_storage_credential_action_is_asked_by_credential_and_profile_chang
         warehouse_id,
     );
     results
+        .settings
+        .expect("changing the settings does not ask update_storage_credential");
+    results
         .validate_access
         .expect("validate access asks update_storage only");
 }
 
-/// Changing the profile and checking the current storage ask `update_storage`; replacing
-/// the credential does not.
+/// Changing the profile, changing the settings and checking the current storage ask
+/// `update_storage`; replacing the credential does not.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_storage_action_is_not_asked_by_credential_changes(pool: PgPool) {
     let (ctx, authz, warehouse_id) = storage_catalog(pool).await;
@@ -714,12 +738,32 @@ async fn test_storage_action_is_not_asked_by_credential_changes(pool: PgPool) {
         refused,
         warehouse_id,
     );
+    assert_refused("settings", results.settings, refused, warehouse_id);
     assert_refused(
         "validate access",
         results.validate_access,
         refused,
         warehouse_id,
     );
+}
+
+/// Changing the settings returns the warehouse, so it asks `get_metadata`. The other storage
+/// operations do not.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_metadata_action_is_asked_by_settings_changes_only(pool: PgPool) {
+    let (ctx, authz, warehouse_id) = storage_catalog(pool).await;
+    authz.block_action_exact(&format!(
+        "warehouse:{:?}",
+        CatalogWarehouseAction::GetMetadata
+    ));
+
+    let results = call_storage_endpoints(&ctx, warehouse_id).await;
+    assert_refused("settings", results.settings, "get_metadata", warehouse_id);
+    results.credential.expect("credential");
+    results.validate_credential.expect("validate credential");
+    results.profile.expect("profile");
+    results.validate_profile.expect("validate profile");
+    results.validate_access.expect("validate access");
 }
 
 /// The id-availability check reports what the dry run can actually determine:
