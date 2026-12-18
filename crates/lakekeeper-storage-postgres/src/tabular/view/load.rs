@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    str::FromStr as _,
-    sync::Arc,
-};
+use std::{collections::HashMap, str::FromStr as _, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use iceberg::{
