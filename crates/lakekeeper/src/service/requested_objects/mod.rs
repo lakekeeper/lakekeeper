@@ -4,7 +4,8 @@
 //! object, and return it as an [`AwaitingAuthorization`] that only the decision methods
 //! open. A missing object is a fact that the decision answers; only a failing store is an
 //! error. They never ask for a decision. The for-user is the exception: no decision is about
-//! it, so [`resolve_for_user`] answers an unknown role itself.
+//! it, so [`resolve_for_user`] and [`resolve_for_user_roles`] answer an unknown role
+//! themselves.
 //!
 //! The loading rules:
 //!
@@ -49,7 +50,7 @@ pub use self::{
         NamespaceDecisionScope, RoleDecisionScope, TableDecisionScope, TabularDecisionScope,
         ViewDecisionScope, WarehouseDecisionScope,
     },
-    for_user::{ResolveForUserError, resolve_for_user},
+    for_user::{ResolveForUserError, resolve_for_user, resolve_for_user_roles},
     in_project::{
         resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
         resolve_table_by_id_in_project, resolve_view_by_id_in_project,
