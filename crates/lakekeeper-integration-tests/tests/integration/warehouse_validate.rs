@@ -706,7 +706,7 @@ async fn test_storage_credential_action_is_asked_by_credential_and_profile_chang
     );
     results
         .settings
-        .expect("changing the settings asks update_storage only");
+        .expect("changing the settings does not ask update_storage_credential");
     results
         .validate_access
         .expect("validate access asks update_storage only");
@@ -745,6 +745,25 @@ async fn test_storage_action_is_not_asked_by_credential_changes(pool: PgPool) {
         refused,
         warehouse_id,
     );
+}
+
+/// Changing the settings returns the warehouse, so it asks `get_metadata`. The other storage
+/// operations do not.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_metadata_action_is_asked_by_settings_changes_only(pool: PgPool) {
+    let (ctx, authz, warehouse_id) = storage_catalog(pool).await;
+    authz.block_action_exact(&format!(
+        "warehouse:{:?}",
+        CatalogWarehouseAction::GetMetadata
+    ));
+
+    let results = call_storage_endpoints(&ctx, warehouse_id).await;
+    assert_refused("settings", results.settings, "get_metadata", warehouse_id);
+    results.credential.expect("credential");
+    results.validate_credential.expect("validate credential");
+    results.profile.expect("profile");
+    results.validate_profile.expect("validate profile");
+    results.validate_access.expect("validate access");
 }
 
 /// The id-availability check reports what the dry run can actually determine:

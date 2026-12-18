@@ -2008,8 +2008,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     }
 
     /// Change settings of the storage profile and keep the stored credential.
-    ///
-    /// Changing settings leaves the credential alone, so this asks `update_storage` only.
     async fn update_storage_settings(
         warehouse_id: WarehouseId,
         request: StorageSettingsPatch,
@@ -2023,7 +2021,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Arc::new(request_metadata),
             context.v1_state.events.clone(),
             warehouse_id,
-            CatalogWarehouseAction::UpdateStorage,
+            update_storage_settings_actions(),
         );
 
         let authz_result = async {
@@ -2035,10 +2033,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             )
             .await?;
             let warehouse = authorizer
-                .require_warehouse_action(
+                .require_warehouse_actions(
                     event_ctx.request_metadata(),
                     warehouse,
-                    event_ctx.action().clone(),
+                    event_ctx.action(),
                 )
                 .await?;
             Ok::<_, AuthZError>(warehouse.into_warehouse())
@@ -2067,7 +2065,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
         C::ensure_warehouse_spec_mutable(
             warehouse_id,
-            event_ctx.action(),
+            &CatalogWarehouseAction::UpdateStorage,
             event_ctx
                 .request_metadata()
                 .bypasses_control_plane_authz(None),
@@ -2657,6 +2655,15 @@ pub(crate) fn update_storage_actions() -> Vec<CatalogWarehouseAction> {
     vec![
         CatalogWarehouseAction::UpdateStorage,
         CatalogWarehouseAction::UpdateStorageCredential,
+    ]
+}
+
+/// What changing the storage settings asks. It keeps the credential, so it does not ask
+/// `update_storage_credential`. Its response holds the warehouse, so it asks `get_metadata`.
+pub(crate) fn update_storage_settings_actions() -> Vec<CatalogWarehouseAction> {
+    vec![
+        CatalogWarehouseAction::UpdateStorage,
+        CatalogWarehouseAction::GetMetadata,
     ]
 }
 

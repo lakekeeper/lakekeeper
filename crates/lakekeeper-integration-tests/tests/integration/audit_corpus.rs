@@ -600,8 +600,8 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
 
     // Replacing the storage credential records `update_storage_credential`. Changing the
     // storage profile also replaces the credential, so its record carries both actions.
-    // Changing settings leaves the credential alone, so its record carries `update_storage`
-    // only.
+    // Changing settings leaves the credential alone and returns the warehouse, so its record
+    // carries `update_storage` and `get_metadata`.
     let _ = lakekeeper::api::management::v1::ApiServer::update_storage_credential(
         warehouse_response.warehouse_id,
         UpdateWarehouseCredentialRequest {

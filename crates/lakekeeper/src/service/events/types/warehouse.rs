@@ -132,6 +132,23 @@ impl
             let () = dispatcher.warehouse_storage_updated(event).await;
         });
     }
+
+    /// Emit warehouse storage settings updated event
+    pub(crate) fn emit_warehouse_storage_settings_updated(
+        self,
+        request: Arc<StorageSettingsPatch>,
+        updated_warehouse: ArcResolvedWarehouse,
+    ) {
+        let event = UpdateWarehouseStorageSettingsEvent {
+            request,
+            updated_warehouse,
+            request_metadata: self.request_metadata,
+        };
+        let dispatcher = self.dispatcher;
+        tokio::spawn(async move {
+            let () = dispatcher.warehouse_storage_settings_updated(event).await;
+        });
+    }
 }
 
 impl
@@ -221,23 +238,6 @@ impl
             let () = dispatcher
                 .warehouse_format_version_policy_updated(event)
                 .await;
-        });
-    }
-
-    /// Emit warehouse storage settings updated event
-    pub(crate) fn emit_warehouse_storage_settings_updated(
-        self,
-        request: Arc<StorageSettingsPatch>,
-        updated_warehouse: ArcResolvedWarehouse,
-    ) {
-        let event = UpdateWarehouseStorageSettingsEvent {
-            request,
-            updated_warehouse,
-            request_metadata: self.request_metadata,
-        };
-        let dispatcher = self.dispatcher;
-        tokio::spawn(async move {
-            let () = dispatcher.warehouse_storage_settings_updated(event).await;
         });
     }
 
