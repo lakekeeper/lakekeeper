@@ -6,8 +6,10 @@
 //! order; unknown fields are skipped; fields the callers can do without may be missing or of
 //! another integer type. Only a missing path fails, as the file it names would look unreferenced.
 
+use std::{borrow::Cow, io::Read, str::FromStr};
+
 use apache_avro::{
-    Decimal, Reader, Schema,
+    Codec, Decimal, Reader, Schema,
     error::Details,
     reader::datum::GenericDatumReader,
     schema::{RecordField, UnionSchema},
@@ -233,15 +235,13 @@ pub fn visit_manifest_list_full(
     mut visit: impl FnMut(ManifestListEntryFull) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let parse_error = parse_error("Manifest List", path);
+    let file = AvroFile::read(bytes).map_err(&parse_error)?;
     let reader = Reader::new(bytes).map_err(|e| parse_error(e.to_string()))?;
-    check_block_framing(bytes).map_err(&parse_error)?;
     let layout = ListLayout::of(reader.writer_schema()).map_err(&parse_error)?;
-    for record in reader {
-        let record = record.map_err(|e| parse_error(e.to_string()))?;
+    file.for_each_record(reader.writer_schema(), &parse_error, |record| {
         let entry = layout.entry(record).map_err(&parse_error)?;
-        visit(entry)?;
-    }
-    Ok(())
+        visit(entry)
+    })
 }
 
 /// Decodes the manifest in `bytes` and passes each entry to `visit`.
@@ -273,6 +273,7 @@ pub fn visit_manifest_stats(
     mut visit: impl FnMut(ManifestEntryStats<'_>) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let parse_error = parse_error("Manifest (Avro)", path);
+    let file = AvroFile::read(bytes).map_err(&parse_error)?;
     let reader = match Reader::new(bytes) {
         Ok(reader) => reader,
         Err(e)
@@ -281,14 +282,12 @@ pub fn visit_manifest_stats(
                 Details::AmbiguousSchemaDefinition(_) | Details::FieldName(_)
             ) =>
         {
-            return visit_parsed_manifest(bytes, path, visit);
+            return visit_parsed_manifest(bytes, path, &file, visit);
         }
         Err(e) => return Err(parse_error(e.to_string()).into()),
     };
-    check_block_framing(bytes).map_err(&parse_error)?;
     let layout = EntryLayout::of(reader.writer_schema()).map_err(&parse_error)?;
-    for record in reader {
-        let record = record.map_err(|e| parse_error(e.to_string()))?;
+    file.for_each_record(reader.writer_schema(), &parse_error, |record| {
         let entry = layout.entry(record).map_err(&parse_error)?;
         visit(ManifestEntryStats {
             alive: entry.status != Some(ManifestStatus::Deleted),
@@ -301,20 +300,29 @@ pub fn visit_manifest_stats(
             content_offset: entry.content_offset,
             content_size_in_bytes: entry.content_size_in_bytes,
             partition: entry.partition.as_ref(),
-        })?;
-    }
-    Ok(())
+        })
+    })
 }
 
 /// [`visit_manifest_stats`] through iceberg-rust's parser.
 fn visit_parsed_manifest(
     bytes: &[u8],
     path: &str,
+    file: &AvroFile<'_>,
     mut visit: impl FnMut(ManifestEntryStats<'_>) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    let (_metadata, entries) = Manifest::try_from_avro_bytes(bytes, Some(path))
-        .map_err(|e| parse_error("Manifest (Avro)", path)(e.to_string()))?;
-    check_block_framing(bytes).map_err(parse_error("Manifest (Avro)", path))?;
+    let parse_error = parse_error("Manifest (Avro)", path);
+    // iceberg-rust's reader holds each block whole, and ends without an error at an empty block.
+    let records = file.check_blocks().map_err(&parse_error)?;
+    let (_metadata, entries) =
+        Manifest::try_from_avro_bytes(bytes, Some(path)).map_err(|e| parse_error(e.to_string()))?;
+    if entries.len() != records {
+        return Err(parse_error(format!(
+            "the parser read {} of the {records} entries the blocks of the file hold",
+            entries.len()
+        ))
+        .into());
+    }
     for entry in &entries {
         let data_file = entry.data_file();
         let referenced_data_file = data_file.referenced_data_file();
@@ -334,40 +342,182 @@ fn visit_parsed_manifest(
     Ok(())
 }
 
-/// Fails unless the Avro file in `bytes` is its header and whole blocks up to its end: each a
-/// record count, a byte size, that many bytes and the sync marker of the header. apache-avro reads
-/// a file cut inside a block count as one that ends there, which would drop the entries of the
-/// blocks cut off.
-fn check_block_framing(bytes: &[u8]) -> Result<(), String> {
-    // An Avro file header: the magic, a map of metadata and the sync marker.
-    const MAGIC: &[u8] = b"Obj\x01";
-    const SYNC_MARKER_LEN: usize = 16;
-    let cut_short = || "a block of the file is cut short or does not end with its sync marker";
+/// The most bytes a compressed block of a file may decompress to. Writers end blocks far below
+/// this; a block past it is unreadable, so that a small file can't make the reader hold gigabytes.
+const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+/// The most bytes of a file's writer schema. A manifest's schema holds the entry fields and the
+/// partition fields; a larger one is unreadable, as parsing a schema takes many times its size.
+const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
 
-    let mut rest = bytes.strip_prefix(MAGIC).ok_or_else(cut_short)?;
-    let metadata_schema = Schema::map(Schema::Bytes).build();
-    let metadata = GenericDatumReader::builder(&metadata_schema).build();
-    let long = GenericDatumReader::builder(&Schema::Long).build();
-    let (Ok(metadata), Ok(long)) = (metadata, long) else {
-        return Err(cut_short().to_string());
-    };
-    metadata.read_value(&mut rest).map_err(|_| cut_short())?;
-    let (marker, mut rest) = rest
-        .split_first_chunk::<SYNC_MARKER_LEN>()
-        .ok_or_else(cut_short)?;
-    while !rest.is_empty() {
-        let (Ok(Value::Long(_count)), Ok(Value::Long(size))) =
-            (long.read_value(&mut rest), long.read_value(&mut rest))
-        else {
-            return Err(cut_short().to_string());
+const CUT_SHORT: &str = "a block of the file is cut short or does not end with its sync marker";
+const HEADER_CUT_SHORT: &str = "the header of the file is cut short";
+
+/// An Avro object container file: the codec of its header, and its blocks.
+struct AvroFile<'a> {
+    codec: Codec,
+    marker: &'a [u8; 16],
+    blocks: &'a [u8],
+}
+
+impl<'a> AvroFile<'a> {
+    /// Reads the header of the Avro file in `bytes`: the magic, a map of metadata and the sync
+    /// marker. Fails if it is cut short, names an unknown codec, or its writer schema is larger
+    /// than [`MAX_SCHEMA_BYTES`].
+    fn read(bytes: &'a [u8]) -> Result<Self, String> {
+        const MAGIC: &[u8] = b"Obj\x01";
+        let mut rest = bytes
+            .strip_prefix(MAGIC)
+            .ok_or("the file is not an Avro object container file")?;
+        let metadata_schema = Schema::map(Schema::Bytes).build();
+        let metadata = GenericDatumReader::builder(&metadata_schema)
+            .build()
+            .map_err(|e| e.to_string())?
+            .read_value(&mut rest)
+            .map_err(|_| HEADER_CUT_SHORT)?;
+        let Value::Map(metadata) = metadata else {
+            return Err(HEADER_CUT_SHORT.to_string());
         };
-        rest = usize::try_from(size)
-            .ok()
-            .and_then(|size| rest.get(size..))
-            .and_then(|after_block| after_block.strip_prefix(marker))
-            .ok_or_else(cut_short)?;
+        let bytes_of = |key| match metadata.get(key) {
+            Some(Value::Bytes(value)) => Some(value.as_slice()),
+            _ => None,
+        };
+        let schema_bytes = bytes_of("avro.schema").map_or(0, <[u8]>::len);
+        if schema_bytes > MAX_SCHEMA_BYTES {
+            return Err(format!(
+                "the writer schema of the file is {schema_bytes} bytes, more than \
+                 {MAX_SCHEMA_BYTES}"
+            ));
+        }
+        let codec = match bytes_of("avro.codec") {
+            None => Codec::Null,
+            Some(name) => std::str::from_utf8(name)
+                .ok()
+                .and_then(|name| Codec::from_str(name).ok())
+                .ok_or_else(|| format!("unknown codec {}", String::from_utf8_lossy(name)))?,
+        };
+        let (marker, blocks) = rest.split_first_chunk::<16>().ok_or(HEADER_CUT_SHORT)?;
+        Ok(Self {
+            codec,
+            marker,
+            blocks,
+        })
     }
-    Ok(())
+
+    /// Each block of the file: its record count and its bytes, still compressed. Fails unless the
+    /// file is whole blocks up to its end, each a record count, a byte size, that many bytes and
+    /// the sync marker of the header.
+    fn blocks(&self) -> impl Iterator<Item = Result<(usize, &'a [u8]), String>> {
+        let long = GenericDatumReader::builder(&Schema::Long).build();
+        let marker = self.marker;
+        let mut rest = self.blocks;
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let block = (|| {
+                let long = long.as_ref().map_err(|_| CUT_SHORT)?;
+                let (Ok(Value::Long(count)), Ok(Value::Long(size))) =
+                    (long.read_value(&mut rest), long.read_value(&mut rest))
+                else {
+                    return Err(CUT_SHORT.to_string());
+                };
+                let count = usize::try_from(count).map_err(|_| CUT_SHORT)?;
+                let size = usize::try_from(size).map_err(|_| CUT_SHORT)?;
+                let block = rest.get(..size).ok_or(CUT_SHORT)?;
+                rest = rest[size..].strip_prefix(marker).ok_or(CUT_SHORT)?;
+                Ok((count, block))
+            })();
+            if block.is_err() {
+                rest = &[];
+            }
+            Some(block)
+        })
+    }
+
+    /// The number of records the blocks hold. Fails unless [`Self::blocks`] reads the whole file
+    /// and each block decompresses within [`MAX_BLOCK_BYTES`].
+    fn check_blocks(&self) -> Result<usize, String> {
+        let mut records = 0usize;
+        for block in self.blocks() {
+            let (count, block) = block?;
+            decompress(self.codec, block)?;
+            records = records.saturating_add(count);
+        }
+        Ok(records)
+    }
+
+    /// Decodes each record with `schema` and passes it to `visit`. A block of no records is
+    /// skipped. Fails as [`Self::blocks`] does, or if a block decompresses past
+    /// [`MAX_BLOCK_BYTES`], or its records are not exactly its bytes: a count that is too low
+    /// would drop entries without an error.
+    fn for_each_record(
+        &self,
+        schema: &Schema,
+        parse_error: &impl Fn(String) -> ParseError,
+        mut visit: impl FnMut(Value) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let reader = GenericDatumReader::builder(schema)
+            .build()
+            .map_err(|e| parse_error(e.to_string()))?;
+        for block in self.blocks() {
+            let (count, block) = block.map_err(parse_error)?;
+            let block = decompress(self.codec, block).map_err(parse_error)?;
+            // Every record of a manifest or manifest list takes at least one byte.
+            if count > block.len() {
+                return Err(parse_error(format!(
+                    "a block says it holds {count} records in {} bytes",
+                    block.len()
+                ))
+                .into());
+            }
+            let mut rest = &block[..];
+            for _ in 0..count {
+                let record = reader
+                    .read_value(&mut rest)
+                    .map_err(|e| parse_error(e.to_string()))?;
+                visit(record)?;
+            }
+            if !rest.is_empty() {
+                return Err(parse_error(format!(
+                    "a block holds {} bytes after its {count} records",
+                    rest.len()
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of `block`, decompressed with `codec`, at most [`MAX_BLOCK_BYTES`].
+fn decompress(codec: Codec, block: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    let decompressed = match codec {
+        Codec::Null => return Ok(Cow::Borrowed(block)),
+        // The codec iceberg writers use by default, read here to stop at the limit.
+        Codec::Deflate(_) => {
+            let mut decompressed = Vec::new();
+            flate2::read::DeflateDecoder::new(block)
+                .take(MAX_BLOCK_BYTES as u64 + 1)
+                .read_to_end(&mut decompressed)
+                .map_err(|e| format!("a deflate block is invalid: {e}"))?;
+            decompressed
+        }
+        // apache-avro decompresses these up to its own limit (512 MiB by default) before the
+        // check below.
+        _ => {
+            let mut decompressed = block.to_vec();
+            codec
+                .decompress(&mut decompressed)
+                .map_err(|e| e.to_string())?;
+            decompressed
+        }
+    };
+    if decompressed.len() > MAX_BLOCK_BYTES {
+        return Err(format!(
+            "a block decompresses to more than {MAX_BLOCK_BYTES} bytes"
+        ));
+    }
+    Ok(Cow::Owned(decompressed))
 }
 
 fn parse_error(target_type: &str, path: &str) -> impl Fn(String) -> ParseError {
