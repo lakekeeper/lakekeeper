@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT t.tabular_id AS table_id,\n               t.tabular_namespace_name AS namespace,\n               t.name,\n               p.value AS \"health_property?\"\n        FROM tabular t\n        LEFT JOIN health_iceberg_table h\n               ON h.warehouse_id = t.warehouse_id AND h.table_id = t.tabular_id\n        LEFT JOIN table_properties p\n               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.tabular_id AND p.key = $4\n        WHERE t.warehouse_id = $1\n          AND t.typ = 'table'\n          AND t.metadata_location IS NOT NULL\n          AND (h.table_id IS NULL OR h.measurement_version < $2)\n          AND t.tabular_id > $3\n        ORDER BY t.tabular_id\n        LIMIT $5\n        ",
+  "query": "\n        SELECT t.tabular_id AS table_id,\n               t.tabular_namespace_name AS namespace,\n               t.name,\n               p.value AS \"health_property?\"\n        FROM tabular t\n        LEFT JOIN health_iceberg_table h\n               ON h.warehouse_id = t.warehouse_id AND h.table_id = t.tabular_id\n        LEFT JOIN table_properties p\n               ON p.warehouse_id = t.warehouse_id AND p.table_id = t.tabular_id AND p.key = $4\n        WHERE t.warehouse_id = $1\n          AND t.typ = 'table'\n          AND t.metadata_location IS NOT NULL\n          AND (h.table_id IS NULL OR h.measurement_version < $2)\n          AND t.tabular_id >= $3\n        ORDER BY t.tabular_id\n        LIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -64,5 +64,5 @@
       false
     ]
   },
-  "hash": "b689f6cef8046bcd1a0777dfe2f0516eae259cbf9c44039da77e56a6495c078e"
+  "hash": "edf36b102773d2962afb49ae145255b1c1d4be3f3160976326f799e62edec1f3"
 }
