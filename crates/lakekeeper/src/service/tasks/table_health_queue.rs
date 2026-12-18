@@ -2,6 +2,7 @@
 //! [`crate::service::table_health`].
 
 use std::{
+    collections::HashSet,
     future::Future,
     ops::ControlFlow,
     sync::{Arc, LazyLock},
@@ -10,7 +11,7 @@ use std::{
 
 use iceberg::{
     TableUpdate,
-    spec::{Operation, TableMetadata},
+    spec::{Operation, Snapshot, TableMetadata},
 };
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use lakekeeper_io::{Location, StorageBackend};
@@ -40,8 +41,8 @@ use crate::{
     server::{maybe_get_secret, tables::CommitContext},
     service::{
         ArcProjectId, CachePolicy, CatalogStore, CatalogTableHealthOps, CatalogTableOps,
-        CatalogTaskOps, CatalogWarehouseOps, NamedEntity, SecretStore, TableInfo, Transaction,
-        WarehouseStatus,
+        CatalogTaskOps, CatalogWarehouseOps, NamedEntity, SecretStore, TableId, TableInfo,
+        Transaction, WarehouseStatus,
         table_health::{
             EarlierMeasurement, HealthSwitch, MEASUREMENT_VERSION, MeasureError, MeasureOutcome,
             NotMeasurableReason, PROPERTY_HEALTH_ENABLED, TableHealthWrite,
@@ -393,6 +394,23 @@ fn fixes_or_expires(updates: &[TableUpdate]) -> bool {
     })
 }
 
+/// Whether `current` holds maintenance since the `measured` snapshots, as [`fixes_or_expires`]
+/// sees it in a commit: a new snapshot that replaces files, or a measured snapshot removed.
+fn maintained_since<'a>(
+    measured: &HashSet<i64>,
+    current: impl IntoIterator<Item = &'a Arc<Snapshot>>,
+) -> bool {
+    let mut kept = 0;
+    for snapshot in current {
+        if measured.contains(&snapshot.snapshot_id()) {
+            kept += 1;
+        } else if snapshot.summary().operation == Operation::Replace {
+            return true;
+        }
+    }
+    kept < measured.len()
+}
+
 /// Turn table health on for a new warehouse, in the transaction that creates it.
 ///
 /// # Errors
@@ -611,6 +629,7 @@ async fn finish_in_transaction<C: CatalogStore>(
             serde_json::to_string(reason).expect("the reason serializes")
         ),
     };
+    let measured_snapshots = scan.measured_snapshots;
     let write = TableHealthWrite {
         warehouse_id,
         table_id,
@@ -659,9 +678,22 @@ async fn finish_in_transaction<C: CatalogStore>(
             next_run.location_changed.then_some(next_run.not_before)
         }
     };
+    let follow_up = match follow_up {
+        Some(not_before) => Some(
+            follow_up_of_commit::<C>(
+                warehouse_id,
+                table_id,
+                &measured_snapshots,
+                not_before,
+                &mut transaction,
+            )
+            .await?,
+        ),
+        None => None,
+    };
     task.record_success_in_transaction::<C>(transaction.transaction(), Some(&message))
         .await;
-    if let Some(next_not_before) = follow_up {
+    if let Some((next_not_before, reason)) = follow_up {
         TableHealthTask::schedule_task::<C>(
             ScheduleTaskMetadata {
                 project_id: task.task_metadata.project_id.clone(),
@@ -670,13 +702,49 @@ async fn finish_in_transaction<C: CatalogStore>(
                 entity: task.task_metadata.entity.clone(),
                 resource_demand: None,
             },
-            HealthQueuePayload::new(HealthRunReason::Commit),
+            HealthQueuePayload::new(reason),
             transaction.transaction(),
         )
         .await?;
     }
     transaction.commit().await?;
     Ok(())
+}
+
+/// The follow-up of a run during which a commit changed the table: due at `not_before`, and within
+/// [`MAINTENANCE_DELAY`] of the last commit if the table was maintained since the `measured`
+/// snapshots. The commit's schedule leaves a running measurement to its finish, so the finish
+/// keeps the commit's hour.
+async fn follow_up_of_commit<C: CatalogStore>(
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    measured: &HashSet<i64>,
+    not_before: chrono::DateTime<chrono::Utc>,
+    transaction: &mut C::Transaction,
+) -> Result<(chrono::DateTime<chrono::Utc>, HealthRunReason)> {
+    let tables = C::load_tables(
+        warehouse_id,
+        [table_id],
+        true,
+        &LoadTableFilters::default(),
+        transaction.transaction(),
+    )
+    .await?;
+    // Counted from the last commit, which is the maintenance or came after it.
+    let maintained_at = tables
+        .iter()
+        .find(|table| table.table_id == table_id)
+        .filter(|table| maintained_since(measured, table.table_metadata.snapshots()))
+        .and_then(|table| {
+            chrono::DateTime::from_timestamp_millis(table.table_metadata.last_updated_ms())
+        });
+    Ok(match maintained_at {
+        Some(at) => (
+            not_before.min(at + MAINTENANCE_DELAY),
+            HealthRunReason::Maintenance,
+        ),
+        None => (not_before, HealthRunReason::Commit),
+    })
 }
 
 /// Time from the end of a run to the earliest next run: [`INTERVAL_PER_SCAN_TIME`] times the scan
@@ -699,6 +767,8 @@ struct ScanEnd {
     scan_duration: Duration,
     /// The metadata location that was measured.
     metadata_location: Location,
+    /// The snapshot ids of the measured metadata.
+    measured_snapshots: HashSet<i64>,
 }
 
 /// A task whose entity is not a table fails, so it is retried until a worker that knows it picks
@@ -871,18 +941,20 @@ async fn scan<C: CatalogStore>(
         return Ok(RunEnd::NotActive);
     };
     let scan_duration = started.elapsed();
-
-    match result {
-        Ok(outcome) => Ok(RunEnd::Ended(ScanEnd {
+    let ended = |outcome| {
+        Ok(RunEnd::Ended(ScanEnd {
             outcome,
             scan_duration,
             metadata_location: metadata_location.clone(),
-        })),
-        Err(MeasureError::Cancelled) if deadline_reached => Ok(RunEnd::Ended(ScanEnd {
-            outcome: MeasureOutcome::NotMeasurable(NotMeasurableReason::TimeLimit),
-            scan_duration,
-            metadata_location: metadata_location.clone(),
-        })),
+            measured_snapshots: metadata.snapshots().map(|s| s.snapshot_id()).collect(),
+        }))
+    };
+
+    match result {
+        Ok(outcome) => ended(outcome),
+        Err(MeasureError::Cancelled) if deadline_reached => ended(MeasureOutcome::NotMeasurable(
+            NotMeasurableReason::TimeLimit,
+        )),
         Err(MeasureError::Cancelled) => Ok(RunEnd::Stopped),
         Err(MeasureError::Read(e)) => Err(ErrorModel::internal(
             "Failed to read the table's metadata files.",
@@ -983,6 +1055,48 @@ mod tests {
         assert!(!fixes_or_expires(&[TableUpdate::SetProperties {
             updates: std::collections::HashMap::new(),
         }]));
+    }
+
+    /// A change since the measured snapshots is maintenance if it replaced files or removed a
+    /// measured snapshot.
+    #[test]
+    fn a_replace_or_a_removed_snapshot_since_the_measurement_is_maintenance() {
+        let snapshot = |id, operation| {
+            Arc::new(
+                Snapshot::builder()
+                    .with_snapshot_id(id)
+                    .with_sequence_number(id)
+                    .with_timestamp_ms(0)
+                    .with_manifest_list(String::new())
+                    .with_summary(iceberg::spec::Summary {
+                        operation,
+                        additional_properties: std::collections::HashMap::new(),
+                    })
+                    .build(),
+            )
+        };
+        let measured = HashSet::from([1, 2]);
+        let one = snapshot(1, Operation::Append);
+        let two = snapshot(2, Operation::Append);
+
+        assert!(!maintained_since(&measured, [&one, &two]));
+        assert!(!maintained_since(
+            &measured,
+            [&one, &two, &snapshot(3, Operation::Append)]
+        ));
+        assert!(maintained_since(
+            &measured,
+            [&one, &two, &snapshot(3, Operation::Replace)]
+        ));
+        assert!(maintained_since(
+            &measured,
+            [&two, &snapshot(3, Operation::Append)]
+        ));
+        // A replace that was measured is not new.
+        assert!(!maintained_since(
+            &measured,
+            [&one, &snapshot(2, Operation::Replace)]
+        ));
     }
 
     /// A failed measurement is retried with no limit on attempts; the wait doubles from 30 s up

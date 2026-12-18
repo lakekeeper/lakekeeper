@@ -890,6 +890,69 @@ async fn test_commit_during_measurement_schedules_follow_up(pool: PgPool) {
     cancellation_token.cancel();
 }
 
+/// A commit that removes a measured snapshot during the measurement is maintenance: the
+/// follow-up is due an hour after the table's last update, earlier than the run's own next time.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_maintenance_during_measurement_keeps_the_hour(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table(&setup, "t").await;
+    replace_files(&setup, &pool, "t", table_id).await;
+    sqlx::query("DELETE FROM task WHERE queue_name = 'table_health'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let task_id = schedule_measurement_now(&setup, table_id, "t").await;
+
+    // Stands in for a commit that expires the snapshot while the table is measured.
+    // Before the finish, whose own next time is an hour after it.
+    let updated_at = Utc::now().trunc_subsecs(3);
+    let mut commit_transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE tabular SET metadata_location = metadata_location || '.next' \
+         WHERE tabular_id = $1",
+    )
+    .bind(*table_id)
+    .execute(&mut *commit_transaction)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM table_snapshot WHERE table_id = $1")
+        .bind(*table_id)
+        .execute(&mut *commit_transaction)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE "table" SET last_updated_ms = $2 WHERE table_id = $1"#)
+        .bind(*table_id)
+        .bind(updated_at.timestamp_millis())
+        .execute(&mut *commit_transaction)
+        .await
+        .unwrap();
+
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let _queues = spawn_build_in_queues(
+        &setup.ctx,
+        Some(Duration::from_millis(100)),
+        cancellation_token.clone(),
+    )
+    .await;
+    wait_for_lock_waiter(&pool).await;
+    commit_transaction.commit().await.unwrap();
+
+    assert_eq!(wait_for_final_status(&pool, task_id).await, "success");
+    let tasks = health_tasks(&pool).await;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| (task.entity_id, task.scheduled_for, task.payload.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            *table_id,
+            updated_at + chrono::TimeDelta::hours(1),
+            serde_json::json!({ "reason": "maintenance" })
+        )]
+    );
+    cancellation_token.cancel();
+}
+
 /// A measurement in a warehouse deactivated on another replica, which the cache of this one
 /// doesn't know yet, fails and is retried: the table is not taken as gone.
 #[lakekeeper_storage_postgres::db_test]
