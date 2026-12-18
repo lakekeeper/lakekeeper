@@ -11,9 +11,9 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    AdlsTableConfigContext, AzCredential, MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS, SasMintContext,
-    adls_catalog_config, adls_lakekeeper_io, generate_adls_table_config,
-    iceberg_expiration_property_key, iceberg_sas_property_key, key_prefix_overlaps,
+    AdlsStorageRoot, AdlsTableConfigContext, AzCredential, MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS,
+    SasMintContext, adls_catalog_config, adls_lakekeeper_io, generate_adls_table_config,
+    iceberg_expiration_property_key, iceberg_sas_property_key,
     lakekeeper_io_from_vended_adls_table_config, validate_sas_token_validity_seconds,
 };
 use crate::{
@@ -581,15 +581,17 @@ impl OneLakeProfile {
     /// path through different endpoints overlap.
     #[must_use]
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
-        if self.workspace_id != other.workspace_id
-            || self.lakehouse_id != other.lakehouse_id
-            || self.top_level_folder != other.top_level_folder
-        {
-            return false;
-        }
-        key_prefix_overlaps(
-            self.directory_rel_path.as_deref(),
-            other.directory_rel_path.as_deref(),
+        self.storage_root().overlaps(&other.storage_root())
+    }
+
+    /// The lakehouse folder as a generic ADLS profile on `OneLake` names it:
+    /// account `onelake`, whatever host the endpoint mode picks.
+    pub(in crate::service::storage) fn storage_root(&self) -> AdlsStorageRoot {
+        AdlsStorageRoot::new(
+            &self.endpoint_suffix(),
+            self.sas_account(),
+            &self.filesystem(),
+            Some(&self.key_prefix()),
         )
     }
 

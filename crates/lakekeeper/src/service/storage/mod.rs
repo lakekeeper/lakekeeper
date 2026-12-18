@@ -1362,6 +1362,13 @@ impl StorageProfile {
             (StorageProfile::OneLake(profile), StorageProfile::OneLake(other_profile)) => {
                 profile.is_overlapping_location(other_profile)
             }
+            // An ADLS profile can name a `OneLake` lakehouse folder.
+            // shortcut: an ADLS profile that names the workspace or lakehouse by name, not by
+            // ID, is not matched; matching it needs the Fabric API.
+            (StorageProfile::Adls(adls), StorageProfile::OneLake(onelake))
+            | (StorageProfile::OneLake(onelake), StorageProfile::Adls(adls)) => {
+                adls.storage_root().overlaps(&onelake.storage_root())
+            }
             (StorageProfile::Gcs(profile), StorageProfile::Gcs(other_profile)) => {
                 profile.is_overlapping_location(other_profile)
             }
@@ -2252,6 +2259,65 @@ mod tests {
         // A profile whose endpoint cannot be derived cannot be proven disjoint.
         other_region.region = "EU01".to_string();
         assert!(s3("c", "wh").is_overlapping_location(&other_region.into()));
+    }
+
+    #[test]
+    fn a_generic_adls_and_a_onelake_profile_of_one_folder_overlap() {
+        const WORKSPACE: &str = "c5e8a1f3-7b2d-4e8a-9f1c-3b6d8e5a2f47";
+        const LAKEHOUSE: &str = "9d3e7a1b-4c6f-4a8e-b2d5-1f8c7e3a9b04";
+        let onelake = |endpoint_mode: EndpointMode| -> StorageProfile {
+            OneLakeProfile {
+                workspace_id: Uuid::parse_str(WORKSPACE).unwrap(),
+                lakehouse_id: Uuid::parse_str(LAKEHOUSE).unwrap(),
+                directory_rel_path: Some("wh".to_string()),
+                top_level_folder: TopLevelFolder::Files,
+                endpoint_mode,
+                sas_token_validity_seconds: None,
+                sas_enabled: true,
+                authority_host: None,
+                storage_layout: None,
+            }
+            .into()
+        };
+        let adls = |host: Option<&str>, filesystem: &str, key_prefix: &str| -> StorageProfile {
+            GenericAdlsProfile {
+                filesystem: filesystem.to_string(),
+                key_prefix: Some(key_prefix.to_string()),
+                account_name: "onelake".to_string(),
+                authority_host: None,
+                host: host.map(ToString::to_string),
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            }
+            .into()
+        };
+        let fabric = Some("dfs.fabric.microsoft.com");
+
+        for endpoint_mode in [
+            EndpointMode::Default,
+            EndpointMode::Regional {
+                region: "westus".to_string(),
+            },
+            EndpointMode::WorkspacePrivateLink,
+        ] {
+            let onelake = onelake(endpoint_mode);
+            let inner = adls(fabric, WORKSPACE, &format!("{LAKEHOUSE}/Files/wh/inner"));
+            assert!(inner.is_overlapping_location(&onelake), "{onelake:?}");
+            assert!(onelake.is_overlapping_location(&inner), "{onelake:?}");
+        }
+
+        let onelake = onelake(EndpointMode::Default);
+        for disjoint in [
+            adls(fabric, WORKSPACE, &format!("{LAKEHOUSE}/Files/other")),
+            adls(fabric, WORKSPACE, &format!("{LAKEHOUSE}/Tables/wh")),
+            adls(fabric, LAKEHOUSE, &format!("{LAKEHOUSE}/Files/wh")),
+            adls(None, WORKSPACE, &format!("{LAKEHOUSE}/Files/wh")),
+        ] {
+            assert!(!disjoint.is_overlapping_location(&onelake), "{disjoint:?}");
+            assert!(!onelake.is_overlapping_location(&disjoint), "{disjoint:?}");
+        }
     }
 
     #[test]
