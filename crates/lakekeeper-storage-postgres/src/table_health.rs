@@ -627,18 +627,22 @@ pub(crate) async fn get_warehouse_health_totals(
                    ON h.warehouse_id = tb.warehouse_id AND h.table_id = tb.tabular_id
             WHERE tb.warehouse_id = $1 AND tb.typ = 'table'
         )
+        -- A sum of bigints is a numeric: stop it at the largest bigint.
         SELECT count(*) AS "tables!",
                count(*) FILTER (WHERE status = 'measured') AS "tables_measured!",
                count(*) FILTER (WHERE status = 'not-measurable') AS "tables_not_measurable!",
-               coalesce(sum(live_data_bytes), 0)::bigint AS "live_data_bytes!",
-               coalesce(sum(live_delete_bytes), 0)::bigint AS "live_delete_bytes!",
-               coalesce(sum(live_metadata_bytes), 0)::bigint AS "live_metadata_bytes!",
+               least(coalesce(sum(live_data_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_data_bytes!",
+               least(coalesce(sum(live_delete_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_delete_bytes!",
+               least(coalesce(sum(live_metadata_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_metadata_bytes!",
                count(*) FILTER (WHERE deleted) AS "soft_deleted_tables!",
-               coalesce(sum(live_data_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_data_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_data_bytes!",
-               coalesce(sum(live_delete_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_delete_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_delete_bytes!",
-               coalesce(sum(live_metadata_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_metadata_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_metadata_bytes!",
                (SELECT coalesce(jsonb_agg(jsonb_build_object(
                            'version', v.measurement_version,
@@ -708,8 +712,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        RankToken, StoredResult, get_table_health, list_table_health, rank_by_severity,
-        write_table_health,
+        RankToken, StoredResult, get_table_health, get_warehouse_health_totals, list_table_health,
+        rank_by_severity, write_table_health,
     };
     use crate::{
         CatalogState,
@@ -932,6 +936,35 @@ mod tests {
         transaction.commit().await.unwrap();
         assert_eq!(row_count(&pool, *table.table_id).await, 0);
         assert_eq!(row_count(&pool, *other.table_id).await, 1);
+    }
+
+    /// Sums past the largest bigint stop there.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn the_totals_saturate_at_the_largest_bigint(pool: sqlx::PgPool) {
+        let (state, warehouse_id, table) = setup(&pool).await;
+        let other = initialize_table(warehouse_id, state, false, None, None, None).await;
+        for id in [*table.table_id, *other.table_id] {
+            let row = Row {
+                sizes: Some((i64::MAX, 1, 2)),
+                ..measured()
+            };
+            insert(&pool, warehouse_id, id, row).await.unwrap();
+        }
+
+        let totals = get_warehouse_health_totals(warehouse_id, &pool)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (
+                totals.tables,
+                totals.tables_measured,
+                totals.live_data_bytes,
+                totals.live_delete_bytes,
+                totals.live_metadata_bytes
+            ),
+            (2, 2, i64::MAX, 2, 4)
+        );
     }
 
     const MEASURED_LOCATION: &str = "s3://bucket/t/metadata/00001.metadata.json";
