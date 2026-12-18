@@ -4248,6 +4248,7 @@ version = "0.15.0"
 dependencies = [
  "apache-avro",
  "fastrand",
+ "flate2",
  "futures",
  "iceberg",
  "lakekeeper-io",

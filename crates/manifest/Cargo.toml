@@ -14,6 +14,7 @@ Reading Iceberg manifests for Lakekeeper
 [dependencies]
 apache-avro = { workspace = true }
 fastrand = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 iceberg = { workspace = true }
 lakekeeper-io = { path = "../io", default-features = false }
