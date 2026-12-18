@@ -545,9 +545,12 @@ async fn test_set_ref(pool: PgPool) {
     let snapshot = Snapshot::builder()
         .with_snapshot_id(1)
         .with_timestamp_ms(last_updated + 1)
-        .with_sequence_number(0)
+        .with_sequence_number(1)
         .with_schema_id(0)
-        .with_manifest_list("/snap-1.avro")
+        .with_manifest_list(format!(
+            "{}/metadata/snap-1.avro",
+            table.metadata.location()
+        ))
         .with_summary(Summary {
             operation: Operation::Append,
             additional_properties: HashMap::from_iter(vec![
@@ -963,7 +966,7 @@ async fn test_table_v3(pg_pool: PgPool) {
         1,
         last_updated + 1,
         1,
-        "/snap-1.avro",
+        &format!("{}/metadata/snap-1.avro", table.metadata.location()),
         Some((0, 100)),
         100,
         "key-1",
@@ -1014,7 +1017,7 @@ async fn test_table_v3(pg_pool: PgPool) {
         2,
         last_updated + 2,
         2,
-        "/snap-2-invalid.avro",
+        &format!("{}/metadata/snap-2-invalid.avro", table.metadata.location()),
         Some((50, 100)),
         100,
         "key-1",
@@ -1057,7 +1060,7 @@ async fn test_table_v3(pg_pool: PgPool) {
         3,
         last_updated + 3,
         2,
-        "/snap-3-valid.avro",
+        &format!("{}/metadata/snap-3-valid.avro", table.metadata.location()),
         Some((100, 50)), // first_row_id: 100, added_rows_count: 50
         50,              // added_records: 50
         "key-1",
@@ -1088,7 +1091,10 @@ async fn test_table_v3(pg_pool: PgPool) {
     );
     let snapshot = final_table.metadata.snapshot_by_id(3).unwrap();
     assert_eq!(snapshot.row_range(), Some((100, 50)));
-    assert_eq!(snapshot.manifest_list(), "/snap-3-valid.avro");
+    assert_eq!(
+        snapshot.manifest_list(),
+        format!("{}/metadata/snap-3-valid.avro", table.metadata.location())
+    );
 }
 
 #[sqlx::test]
@@ -1151,7 +1157,10 @@ async fn test_v2_to_v3_migration(pg_pool: PgPool) {
         .with_timestamp_ms(last_updated + 1)
         .with_sequence_number(1)
         .with_schema_id(0)
-        .with_manifest_list("/snap-1.avro")
+        .with_manifest_list(format!(
+            "{}/metadata/snap-1.avro",
+            table.metadata.location()
+        ))
         // No row_range for V2 table - this is the realistic scenario
         .with_summary(Summary {
             operation: Operation::Append,
@@ -1261,7 +1270,10 @@ async fn test_v2_to_v3_migration(pg_pool: PgPool) {
         .with_timestamp_ms(last_updated + 2)
         .with_sequence_number(2)
         .with_schema_id(0)
-        .with_manifest_list("/snap-2.avro")
+        .with_manifest_list(format!(
+            "{}/metadata/snap-2.avro",
+            table.metadata.location()
+        ))
         .with_row_range(0, 50) // first_row_id: 0, added_rows_count: 50
         .with_summary(Summary {
             operation: Operation::Append,
@@ -1326,9 +1338,12 @@ async fn test_remove_snapshot_commit(pg_pool: PgPool) {
     let snap = Snapshot::builder()
         .with_snapshot_id(1)
         .with_timestamp_ms(last_updated + 1)
-        .with_sequence_number(0)
+        .with_sequence_number(1)
         .with_schema_id(0)
-        .with_manifest_list("/snap-1.avro")
+        .with_manifest_list(format!(
+            "{}/metadata/snap-1.avro",
+            table.metadata.location()
+        ))
         .with_summary(Summary {
             operation: Operation::Append,
             additional_properties: HashMap::from_iter(vec![
@@ -1408,9 +1423,9 @@ async fn test_remove_snapshot_commit(pg_pool: PgPool) {
         .with_snapshot_id(2)
         .with_parent_snapshot_id(Some(1))
         .with_timestamp_ms(last_updated + 1)
-        .with_sequence_number(1)
+        .with_sequence_number(2)
         .with_schema_id(0)
-        .with_manifest_list("/snap-2.avro")
+        .with_manifest_list(format!("{}/metadata/snap-2.avro", tab.metadata.location()))
         .with_summary(Summary {
             operation: Operation::Append,
             additional_properties: HashMap::from_iter(vec![
@@ -1470,9 +1485,9 @@ async fn test_remove_snapshot_commit(pg_pool: PgPool) {
         .with_snapshot_id(3)
         .with_timestamp_ms(last_updated + 1)
         .with_parent_snapshot_id(Some(2))
-        .with_sequence_number(2)
+        .with_sequence_number(3)
         .with_schema_id(0)
-        .with_manifest_list("/snap-2.avro")
+        .with_manifest_list(format!("{}/metadata/snap-2.avro", tab.metadata.location()))
         .with_summary(Summary {
             operation: Operation::Append,
             additional_properties: HashMap::from_iter(vec![
@@ -1599,7 +1614,10 @@ async fn test_remove_snapshots_refuses_to_drop_a_concurrently_created_tag(pg_poo
             .with_timestamp_ms(metadata.last_updated_ms() + 1)
             .with_sequence_number(snapshot_id)
             .with_schema_id(0)
-            .with_manifest_list(format!("/snap-{snapshot_id}.avro"))
+            .with_manifest_list(format!(
+                "{}/metadata/snap-{snapshot_id}.avro",
+                metadata.location()
+            ))
             .with_summary(Summary {
                 operation: Operation::Append,
                 additional_properties: HashMap::new(),
@@ -3815,4 +3833,648 @@ mod register_data_access {
             );
         }
     }
+}
+
+// ------------------- Commit times and snapshot rules -------------------
+
+const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
+
+/// Status code and error type of a refused commit.
+type ErrorCode = (u16, &'static str);
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// A snapshot whose manifest list is inside `location`.
+fn snapshot_at(
+    location: &str,
+    snapshot_id: i64,
+    parent: Option<i64>,
+    sequence_number: i64,
+    timestamp_ms: i64,
+) -> Snapshot {
+    Snapshot::builder()
+        .with_snapshot_id(snapshot_id)
+        .with_parent_snapshot_id(parent)
+        .with_timestamp_ms(timestamp_ms)
+        .with_sequence_number(sequence_number)
+        .with_schema_id(0)
+        .with_manifest_list(format!("{location}/metadata/snap-{snapshot_id}.avro"))
+        .with_summary(Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::new(),
+        })
+        .build()
+}
+
+fn main_branch_at(snapshot_id: i64) -> TableUpdate {
+    TableUpdate::SetSnapshotRef {
+        ref_name: MAIN_BRANCH.to_string(),
+        reference: SnapshotReference {
+            snapshot_id,
+            retention: SnapshotRetention::Branch {
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
+        },
+    }
+}
+
+/// Commit `updates` to `tab-1`; the error's status code and type on failure.
+async fn try_commit(
+    ctx: &ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    updates: Vec<TableUpdate>,
+) -> Result<(), (u16, String)> {
+    try_commit_transaction(ctx, ns_params, vec![("tab-1", updates)]).await
+}
+
+/// Commit the updates of several tables in one transaction.
+async fn try_commit_transaction(
+    ctx: &ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    changes: Vec<(&str, Vec<TableUpdate>)>,
+) -> Result<(), (u16, String)> {
+    commit_tables_with_authz(
+        ns_params.prefix.clone(),
+        CommitTransactionRequest {
+            table_changes: changes
+                .into_iter()
+                .map(|(name, updates)| CommitTableRequest {
+                    identifier: Some(TableIdent {
+                        namespace: ns_params.namespace.clone(),
+                        name: name.to_string(),
+                    }),
+                    requirements: vec![],
+                    updates,
+                })
+                .collect(),
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+        None,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| (e.error.code, e.error.r#type))
+}
+
+/// `tab-1` as an Iceberg client parses it.
+async fn load_as_client(
+    ctx: &ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+) -> TableMetadata {
+    load_named_as_client(ctx, ns_params, "tab-1").await
+}
+
+/// A table as an Iceberg client parses it.
+async fn load_named_as_client(
+    ctx: &ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    name: &str,
+) -> TableMetadata {
+    let loaded = load_table(ctx, ns_params, name).await;
+    let json = serde_json::to_value(&*loaded.metadata).unwrap();
+    serde_json::from_value(json).expect("clients must be able to load the table")
+}
+
+#[sqlx::test]
+async fn test_commit_gives_a_future_snapshot_the_server_time(pool: PgPool) {
+    let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
+    let location = table.metadata.location().to_string();
+
+    let client_time = now_ms() + 30 * 60 * 1000;
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 1, None, 1, client_time),
+            },
+            main_branch_at(1),
+        ],
+    )
+    .await
+    .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params).await;
+    let assigned = metadata.snapshot_by_id(1).unwrap().timestamp_ms();
+    assert_eq!(metadata.last_updated_ms(), assigned);
+    assert_eq!(metadata.history().last().unwrap().timestamp_ms, assigned);
+
+    // The table stays writable for a client with a correct clock.
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 2, Some(1), 2, now_ms()),
+            },
+            main_branch_at(2),
+        ],
+    )
+    .await
+    .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params).await;
+    let second = metadata.snapshot_by_id(2).unwrap().timestamp_ms();
+    assert_eq!(metadata.last_updated_ms(), second);
+    assert_eq!(metadata.history().last().unwrap().timestamp_ms, second);
+}
+
+#[sqlx::test]
+async fn test_commit_refuses_a_snapshot_far_in_the_future(pool: PgPool) {
+    let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
+    let location = table.metadata.location().to_string();
+    let result = try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 1, None, 1, now_ms() + 2 * ONE_HOUR_MS),
+            },
+            main_branch_at(1),
+        ],
+    )
+    .await;
+    assert_eq!(
+        result,
+        Err((400, "SnapshotTimestampTooFarInFuture".to_string()))
+    );
+}
+
+#[sqlx::test]
+async fn test_commit_keeps_the_time_of_a_client_behind_the_server(pool: PgPool) {
+    let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
+    let location = table.metadata.location().to_string();
+    // A time after the table's history and, after the pause, behind the server clock.
+    let client_time = table.metadata.last_updated_ms() + 10;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 1, None, 1, client_time),
+            },
+            main_branch_at(1),
+        ],
+    )
+    .await
+    .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params).await;
+    assert_eq!(
+        metadata.snapshot_by_id(1).unwrap().timestamp_ms(),
+        client_time
+    );
+    assert_eq!(metadata.last_updated_ms(), client_time);
+}
+
+#[sqlx::test]
+async fn test_metadata_change_after_a_future_snapshot_keeps_the_logs_ordered(pool: PgPool) {
+    let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
+    let location = table.metadata.location().to_string();
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 1, None, 1, now_ms() + 30 * 60 * 1000),
+            },
+            main_branch_at(1),
+        ],
+    )
+    .await
+    .unwrap();
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![TableUpdate::SetProperties {
+            updates: HashMap::from([("k".to_string(), "v".to_string())]),
+        }],
+    )
+    .await
+    .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params).await;
+    let snapshot_time = metadata.snapshot_by_id(1).unwrap().timestamp_ms();
+    assert_eq!(
+        metadata.history().last().unwrap().timestamp_ms,
+        snapshot_time
+    );
+    assert_eq!(
+        metadata.metadata_log().last().unwrap().timestamp_ms,
+        snapshot_time
+    );
+}
+
+#[sqlx::test]
+async fn test_snapshots_of_one_commit_share_the_commit_time(pool: PgPool) {
+    let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
+    let location = table.metadata.location().to_string();
+    let client_time = now_ms();
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 1, None, 1, client_time),
+            },
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 2, Some(1), 2, client_time),
+            },
+            main_branch_at(2),
+        ],
+    )
+    .await
+    .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params).await;
+    let first = metadata.snapshot_by_id(1).unwrap().timestamp_ms();
+    let second = metadata.snapshot_by_id(2).unwrap().timestamp_ms();
+    assert_eq!(second, first);
+    assert_eq!(metadata.last_updated_ms(), second);
+    assert_eq!(metadata.history().last().unwrap().timestamp_ms, second);
+}
+
+#[sqlx::test]
+async fn test_commit_snapshot_rules(pool: PgPool) {
+    let (ctx, _ns, ns_params, table) = commit_test_setup(pool).await;
+    let location = table.metadata.location().to_string();
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 1, None, 1, now_ms()),
+            },
+            main_branch_at(1),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let elsewhere = Snapshot::builder()
+        .with_snapshot_id(2)
+        .with_parent_snapshot_id(Some(1))
+        .with_timestamp_ms(now_ms())
+        .with_sequence_number(2)
+        .with_schema_id(0)
+        .with_manifest_list(format!("{location}_other/metadata/snap-2.avro"))
+        .with_summary(Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::new(),
+        })
+        .build();
+    let cases: Vec<(&str, Vec<TableUpdate>, (u16, &str))> = vec![
+        (
+            "sequence number behind the table",
+            vec![TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 2, Some(1), 1, now_ms()),
+            }],
+            (409, "CommitFailedException"),
+        ),
+        (
+            "sequence number with a gap",
+            vec![TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 2, Some(1), 3, now_ms()),
+            }],
+            (400, "InvalidSnapshotSequenceNumber"),
+        ),
+        (
+            "unknown parent",
+            vec![TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 2, Some(99), 2, now_ms()),
+            }],
+            (409, "CommitFailedException"),
+        ),
+        (
+            "manifest list outside the table location",
+            vec![TableUpdate::AddSnapshot {
+                snapshot: elsewhere,
+            }],
+            (400, "ManifestListOutsideTableLocation"),
+        ),
+        (
+            "main as a tag",
+            vec![TableUpdate::SetSnapshotRef {
+                ref_name: MAIN_BRANCH.to_string(),
+                reference: SnapshotReference {
+                    snapshot_id: 1,
+                    retention: SnapshotRetention::Tag {
+                        max_ref_age_ms: None,
+                    },
+                },
+            }],
+            (400, "MainRefMustBeBranch"),
+        ),
+    ];
+    for (case, updates, (code, error_type)) in cases {
+        assert_eq!(
+            try_commit(&ctx, &ns_params, updates).await,
+            Err((code, error_type.to_string())),
+            "{case}"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn test_commit_row_id_rules(pool: PgPool) {
+    let (ctx, _ns, ns_params, _) = table_test_setup(pool).await;
+    let table = CatalogServer::create_table(
+        ns_params.clone(),
+        create_table_request_with_format("tab-1", Some(FormatVersion::V3)),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    let location = table.metadata.location().to_string();
+    let v3_snapshot =
+        |snapshot_id: i64, parent: Option<i64>, sequence_number: i64, rows: (u64, u64)| {
+            Snapshot::builder()
+                .with_snapshot_id(snapshot_id)
+                .with_parent_snapshot_id(parent)
+                .with_timestamp_ms(now_ms())
+                .with_sequence_number(sequence_number)
+                .with_schema_id(0)
+                .with_manifest_list(format!("{location}/metadata/snap-{snapshot_id}.avro"))
+                .with_row_range(rows.0, rows.1)
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .build()
+        };
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: v3_snapshot(1, None, 1, (0, 10)),
+            },
+            main_branch_at(1),
+        ],
+    )
+    .await
+    .unwrap();
+    let cases: [(&str, (u64, u64), ErrorCode); 3] = [
+        (
+            "first-row-id behind",
+            (5, 10),
+            (409, "CommitFailedException"),
+        ),
+        (
+            "first-row-id ahead",
+            (11, 10),
+            (400, "InvalidSnapshotRowRange"),
+        ),
+        (
+            "row ids past the largest",
+            (10, i64::MAX.unsigned_abs()),
+            (400, "InvalidSnapshotRowRange"),
+        ),
+    ];
+    for (case, rows, (code, error_type)) in cases {
+        assert_eq!(
+            try_commit(
+                &ctx,
+                &ns_params,
+                vec![TableUpdate::AddSnapshot {
+                    snapshot: v3_snapshot(2, Some(1), 2, rows),
+                }],
+            )
+            .await,
+            Err((code, error_type.to_string())),
+            "{case}"
+        );
+    }
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: v3_snapshot(2, Some(1), 2, (10, 5)),
+            },
+            main_branch_at(2),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(load_as_client(&ctx, &ns_params).await.next_row_id(), 15);
+}
+
+/// Registers `tab-1` from a copy of a new table's metadata with `last-updated-ms` set to
+/// `last_updated_ms`.
+async fn register_with_last_updated(
+    ctx: &ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    last_updated_ms: i64,
+) -> Result<LoadTableResult, (u16, String)> {
+    let io = memory_io_profile().file_io(None).await.unwrap();
+    let table = CatalogServer::create_table(
+        ns_params.clone(),
+        create_request(Some("tab-1".to_string()), Some(false)),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    CatalogServer::drop_table(
+        TableParameters {
+            prefix: ns_params.prefix.clone(),
+            table: TableIdent {
+                namespace: ns_params.namespace.clone(),
+                name: "tab-1".to_string(),
+            },
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    let mut metadata = serde_json::to_value(&*table.metadata).unwrap();
+    metadata["last-updated-ms"] = serde_json::json!(last_updated_ms);
+    let metadata_location = format!(
+        "{}/metadata/00001-registered.metadata.json",
+        table.metadata.location()
+    );
+    io.write(
+        &metadata_location,
+        serde_json::to_vec(&metadata).unwrap().into(),
+    )
+    .await
+    .unwrap();
+    CatalogServer::register_table(
+        ns_params.clone(),
+        iceberg_ext::catalog::rest::RegisterTableRequest::builder()
+            .name("tab-1".to_string())
+            .metadata_location(metadata_location)
+            .build(),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .map_err(|e| (e.error.code, e.error.r#type))
+}
+
+#[sqlx::test]
+async fn test_register_refuses_metadata_more_than_a_minute_ahead(pool: PgPool) {
+    let (ctx, _ns, ns_params, _) = table_test_setup(pool).await;
+    let result = register_with_last_updated(&ctx, &ns_params, now_ms() + 2 * 60 * 1000).await;
+    assert_eq!(
+        result.map(|_| ()),
+        Err((400, "TableMetadataTimestampTooFarInFuture".to_string()))
+    );
+}
+
+/// A table whose times run ahead of the server, here registered 30 seconds ahead, accepts
+/// commits: new times continue after its latest time.
+#[sqlx::test]
+async fn test_table_with_times_ahead_of_the_server_stays_writable(pool: PgPool) {
+    let (ctx, _ns, ns_params, _) = table_test_setup(pool).await;
+    let ahead = now_ms() + 30 * 1000;
+    let table = register_with_last_updated(&ctx, &ns_params, ahead)
+        .await
+        .unwrap();
+    let location = table.metadata.location().to_string();
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 1, None, 1, now_ms()),
+            },
+            main_branch_at(1),
+        ],
+    )
+    .await
+    .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params).await;
+    assert_eq!(
+        metadata.snapshot_by_id(1).unwrap().timestamp_ms(),
+        ahead + 1
+    );
+    assert_eq!(metadata.last_updated_ms(), ahead + 1);
+
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![TableUpdate::SetProperties {
+            updates: HashMap::from([("k".to_string(), "v".to_string())]),
+        }],
+    )
+    .await
+    .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params).await;
+    assert_eq!(metadata.last_updated_ms(), ahead + 2);
+}
+
+/// The tables of one transaction share the server time, and a refused table fails the
+/// whole transaction.
+#[sqlx::test]
+async fn test_transaction_shares_the_commit_time(pool: PgPool) {
+    let (ctx, _ns, ns_params, _) = table_test_setup(pool).await;
+    let mut locations = HashMap::new();
+    for name in ["tab-1", "tab-2"] {
+        let table = CatalogServer::create_table(
+            ns_params.clone(),
+            create_request(Some(name.to_string()), Some(false)),
+            DataAccess::not_specified(),
+            ctx.clone(),
+            RequestMetadata::new_unauthenticated(),
+        )
+        .await
+        .unwrap();
+        locations.insert(name, table.metadata.location().to_string());
+    }
+    let client_time = now_ms() + 30 * 60 * 1000;
+    let add = |name: &str, snapshot_id: i64, parent: Option<i64>, client_time: i64| {
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(
+                    &locations[name],
+                    snapshot_id,
+                    parent,
+                    snapshot_id,
+                    client_time,
+                ),
+            },
+            main_branch_at(snapshot_id),
+        ]
+    };
+    try_commit_transaction(
+        &ctx,
+        &ns_params,
+        vec![
+            ("tab-1", add("tab-1", 1, None, client_time)),
+            ("tab-2", add("tab-2", 1, None, client_time)),
+        ],
+    )
+    .await
+    .unwrap();
+    let first = load_named_as_client(&ctx, &ns_params, "tab-1").await;
+    let second = load_named_as_client(&ctx, &ns_params, "tab-2").await;
+    assert_eq!(
+        first.snapshot_by_id(1).unwrap().timestamp_ms(),
+        second.snapshot_by_id(1).unwrap().timestamp_ms()
+    );
+
+    let refused = try_commit_transaction(
+        &ctx,
+        &ns_params,
+        vec![
+            ("tab-1", add("tab-1", 2, Some(1), now_ms())),
+            (
+                "tab-2",
+                add("tab-2", 2, Some(1), now_ms() + 2 * ONE_HOUR_MS),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        refused,
+        Err((400, "SnapshotTimestampTooFarInFuture".to_string()))
+    );
+    let first = load_named_as_client(&ctx, &ns_params, "tab-1").await;
+    assert!(first.snapshot_by_id(2).is_none());
+}
+
+/// A staged table has no metadata file yet; its first commit gets the same times.
+#[sqlx::test]
+async fn test_staged_table_commit_gets_the_server_time(pool: PgPool) {
+    let (ctx, _ns, ns_params, _) = table_test_setup(pool).await;
+    let table = CatalogServer::create_table(
+        ns_params.clone(),
+        create_request(Some("tab-1".to_string()), Some(true)),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert!(table.metadata_location.is_none());
+    let location = table.metadata.location().to_string();
+    let client_time = now_ms() + 30 * 60 * 1000;
+    try_commit(
+        &ctx,
+        &ns_params,
+        vec![
+            TableUpdate::AddSnapshot {
+                snapshot: snapshot_at(&location, 1, None, 1, client_time),
+            },
+            main_branch_at(1),
+        ],
+    )
+    .await
+    .unwrap();
+    let metadata = load_as_client(&ctx, &ns_params).await;
+    let assigned = metadata.snapshot_by_id(1).unwrap().timestamp_ms();
+    assert_eq!(metadata.last_updated_ms(), assigned);
+    assert_eq!(metadata.history().last().unwrap().timestamp_ms, assigned);
 }

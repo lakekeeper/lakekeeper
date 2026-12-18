@@ -189,6 +189,15 @@ fn spark_commit_update_request(
     warehouse_id: WarehouseId,
     asserted_uuid: Option<Uuid>,
 ) -> CommitViewRequest {
+    spark_commit_update_request_at(warehouse_id, asserted_uuid, Utc::now().timestamp_millis())
+}
+
+/// The commit of [`spark_commit_update_request`] with a view version dated `timestamp_ms`.
+fn spark_commit_update_request_at(
+    warehouse_id: WarehouseId,
+    asserted_uuid: Option<Uuid>,
+    timestamp_ms: i64,
+) -> CommitViewRequest {
     let uuid = asserted_uuid.map_or("019059cb-9277-7ff0-b71a-537df05b33f8".into(), |u| {
         u.to_string()
     });
@@ -248,7 +257,7 @@ fn spark_commit_update_request(
       "view-version": {
         "version-id": 2,
         "schema-id": -1,
-        "timestamp-ms": Utc::now().timestamp_millis(),
+        "timestamp-ms": timestamp_ms,
         "summary": {
           "engine-name": "spark",
           "engine-version": "3.5.1",
@@ -275,4 +284,55 @@ fn spark_commit_update_request(
     }
   ]
 })).unwrap()
+}
+
+/// Commit a version dated `timestamp_ms` to a new view.
+async fn commit_version_dated(
+    pool: PgPool,
+    timestamp_ms: i64,
+) -> lakekeeper::api::Result<iceberg_ext::catalog::rest::LoadViewResult> {
+    let (api_context, namespace, whi, _) = views_test_setup(pool, None).await;
+    let prefix = whi.to_string();
+    let view_name = "myview";
+    let view = create_view_helper(
+        api_context.clone(),
+        namespace.clone(),
+        create_view_request(Some(view_name), None),
+        Some(prefix.clone()),
+    )
+    .await
+    .unwrap();
+    Box::pin(commit_view(
+        ViewParameters {
+            prefix: Some(Prefix(prefix)),
+            view: TableIdent::from_strs(namespace.inner().into_iter().chain([view_name.into()]))
+                .unwrap(),
+        },
+        spark_commit_update_request_at(whi, Some(view.metadata.uuid()), timestamp_ms),
+        api_context,
+        DataAccess::not_specified(),
+        RequestMetadata::new_unauthenticated(),
+    ))
+    .await
+}
+
+#[sqlx::test]
+async fn test_commit_view_gives_a_future_version_the_server_time(pool: PgPool) {
+    let client_time = Utc::now().timestamp_millis() + 30 * 60 * 1000;
+    let res = commit_version_dated(pool, client_time).await.unwrap();
+    let stored = res.metadata.current_version().timestamp_ms();
+    assert_eq!(
+        res.metadata.history().last().unwrap().timestamp_ms(),
+        stored
+    );
+}
+
+#[sqlx::test]
+async fn test_commit_view_refuses_a_version_far_in_the_future(pool: PgPool) {
+    let client_time = Utc::now().timestamp_millis() + 2 * 60 * 60 * 1000;
+    let err = commit_version_dated(pool, client_time).await.unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (400, "ViewVersionTimestampTooFarInFuture")
+    );
 }

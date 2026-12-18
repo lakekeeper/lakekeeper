@@ -145,6 +145,32 @@ Projects can contain multiple Roles, allowing Roles to be reused in all Warehous
 
 Clients such as Iceberg Java 1.11 and newer can ask whether a table changed since they last loaded it. If it did not change, Lakekeeper answers `304 Not Modified` and does not send the metadata again. If the earlier response contained vended credentials, Lakekeeper stops answering `304` well before they expire, so the client gets new credentials.
 
+## Table Commits
+
+Lakekeeper checks every table commit, so that a client with a wrong clock or a faulty writer cannot make a table unusable for other clients.
+
+### Snapshot Times
+
+Lakekeeper decides the time it stores for each new snapshot. It keeps the time the client sent if that time is not ahead of Lakekeeper's own clock, is later than every time in the table's history, and is not earlier than the time of the snapshot's parent. If the client's time is ahead of Lakekeeper's clock, Lakekeeper stores its own time. If the client's time is too early, Lakekeeper stores the earliest time that keeps this order. Several snapshots of one commit may get the same time. A commit that adds no snapshot gets Lakekeeper's time, or a time one millisecond after the latest time in the table's history if that is later.
+
+A new view version gets its time the same way: the client's time if it is later than every entry of the view's version history and not ahead of Lakekeeper's clock, otherwise the nearest time that is.
+
+Lakekeeper refuses a commit whose snapshot or view version time is more than one hour ahead of the later of Lakekeeper's clock and the latest time of the table or view, because the clock of that client or of Lakekeeper is wrong. Change this limit with [`LAKEKEEPER__MAX_FUTURE_COMMIT_TIMESTAMP`](./configuration.md#table-commits). A limit of `0s` refuses every client whose clock is ahead of Lakekeeper's.
+
+Lakekeeper refuses to register a table whose metadata holds any time more than one minute ahead of its clock: in `last-updated-ms`, a snapshot, the snapshot log or the metadata log.
+
+Iceberg clients refuse to commit to a table that holds times more than one minute ahead of their own clock. Keep the clocks of all clients and all Lakekeeper instances synchronized, well within one minute of each other. Lakekeeper counts times it moved by more than one minute, or refused, in the metric [`lakekeeper_commit_timestamps_off_total`](./monitoring.md#table-commit-metrics), and logs a warning for each moved time.
+
+A table may already hold times in the future, for example from a client or server with a wrong clock. Lakekeeper accepts new snapshots for such a table, and their times continue right after the latest time of the table. Lakekeeper refuses a commit that adds no snapshot while the last entry of the table's snapshot log or of its metadata log is more than one minute ahead of Lakekeeper's clock. For the same reason it refuses a commit that sets `main` to an existing snapshot, unless the commit adds a snapshot before that. Clients built on Iceberg Java (such as Spark, Flink and Trino) and on iceberg-rust check the times themselves before they send a commit, and fail until their own clock is less than one minute behind the latest time of the table.
+
+### Snapshot Contents
+
+A new snapshot must continue the table. Its id must be new to the table, its parent must be a snapshot of the table, and its schema must be a schema of the table. Its sequence number must be the next sequence number of the table, or 0 for tables with format version 1. For tables with format version 3, its first row ID must be the next row ID of the table, and the table must not run out of row IDs. Row IDs are only assigned forward and are never given back. If another commit changed the table first, Lakekeeper answers with a conflict, and the client reloads the table and tries again. Lakekeeper refuses a sequence number or first row ID ahead of the table. Encryption keys, and the key ID and row range of a snapshot, need format version 3.
+
+The manifest list of a new snapshot and new statistics files must be inside the table location. Lakekeeper compares the locations as written, except that it treats `s3a://` and `s3n://` as `s3://`. Other spellings of the same location, such as `wasbs://` for `abfss://`, count as a different location. Lakekeeper refuses paths with a backslash, or with a segment that decodes to `.`, `..` or a slash. Snapshots and statistics files that a table already references are not checked.
+
+The `main` reference must stay a branch. Lakekeeper refuses a commit that turns it into a tag.
+
 ## Dropping Tables
 
 Currently all tables stored in Lakekeeper are assumed to be managed by Lakekeeper. The concept of "external" tables will follow in a later release. When managed tables are dropped, Lakekeeper defaults to setting `purgeRequested` parameter of the `dropTable` endpoint to true unless explicitly set to false. Currently most query engines do not set this flag, which defaults to enabling purge. If purge is enabled for a drop, all files of the table are removed.

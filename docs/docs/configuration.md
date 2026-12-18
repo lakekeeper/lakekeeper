@@ -692,6 +692,14 @@ These code paths do _not_ use the bundled webpki roots and therefore require a s
 
 The official `distroless` and `ubi` images ship a CA bundle, so these work without extra configuration. If you roll your own minimal image and use Google Cloud Storage, Vault or Kafka, install `ca-certificates` or copy a bundle to `/etc/ssl/certs/ca-certificates.crt`.
 
+### Table Commits
+
+Lakekeeper decides the times it stores for new snapshots and view versions. See [Table Commits](./concepts.md#table-commits).
+
+| Variable | Example | Default | Description |
+|---|---|---|---|
+| <nobr>`LAKEKEEPER__MAX_FUTURE_COMMIT_TIMESTAMP`</nobr> | `600s` | `3600s` | How far a snapshot or view version time sent by a client may be ahead of the later of Lakekeeper's clock and the latest time of the table or view. Lakekeeper refuses a commit with such a time further ahead. `0s` refuses every client whose clock is ahead of Lakekeeper's. Accepts format `{number}{ms\|s}`. |
+
 ### Request Limits
 
 Lakekeeper allows you to configure limits on incoming requests to protect against resource exhaustion and denial-of-service attacks.

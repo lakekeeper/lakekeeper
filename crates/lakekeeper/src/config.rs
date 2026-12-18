@@ -756,6 +756,20 @@ pub struct DynAppConfig {
     )]
     pub default_tabular_expiration_delay_seconds: chrono::Duration,
 
+    // ------------- Table commits -------------
+    /// How far a snapshot or view version time sent by a client may be ahead of the later of
+    /// the server clock and the latest time of the table or view. Lakekeeper refuses a commit
+    /// with such a time further ahead. `0s` refuses every client whose clock is ahead of the
+    /// server.
+    /// Defaults to one hour.
+    ///
+    /// Accepts a string of format "{number}{ms|s}", e.g. "3600s".
+    #[serde(
+        deserialize_with = "seconds_to_std_duration",
+        serialize_with = "serialize_std_duration_as_ms"
+    )]
+    pub max_future_commit_timestamp: Duration,
+
     // ------------- Page size for paginated queries -------------
     pub pagination_size_default: u32,
     pub pagination_size_max: u32,
@@ -1544,6 +1558,7 @@ impl Default for DynAppConfig {
             task_idle_exit_after: None,
             task_max_lifetime: None,
             default_tabular_expiration_delay_seconds: chrono::Duration::days(7),
+            max_future_commit_timestamp: Duration::from_hours(1),
             pagination_size_default: 100,
             pagination_size_max: 1000,
             metrics: Metrics::default(),
@@ -1737,6 +1752,22 @@ mod test {
             ..Default::default()
         };
         assert_eq!(resolve_default_project_id(&config), None);
+    }
+
+    #[test]
+    fn test_max_future_commit_timestamp() {
+        assert_eq!(
+            DynAppConfig::default().max_future_commit_timestamp,
+            Duration::from_hours(1)
+        );
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("LAKEKEEPER_TEST__MAX_FUTURE_COMMIT_TIMESTAMP", "600s");
+            assert_eq!(
+                get_config().max_future_commit_timestamp,
+                Duration::from_secs(600)
+            );
+            Ok(())
+        });
     }
 
     #[test]

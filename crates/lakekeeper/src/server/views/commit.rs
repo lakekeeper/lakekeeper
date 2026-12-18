@@ -5,7 +5,9 @@ use std::{
 };
 
 use http::StatusCode;
-use iceberg::spec::{ViewFormatVersion, ViewMetadata, ViewMetadataBuilder};
+use iceberg::spec::{
+    ViewFormatVersion, ViewMetadata, ViewMetadataBuilder, ViewVersion, ViewVersionLog,
+};
 use iceberg_ext::catalog::{ViewRequirement, rest::ViewUpdate};
 use lakekeeper_io::{LakekeeperStorage, Location};
 use uuid::Uuid;
@@ -22,9 +24,10 @@ use crate::{
     config::MatchedEngines,
     request_metadata::RequestMetadata,
     server::{
+        commit_tables::{CommitClock, MovedTime, TimedEntity, just_after, too_far_ahead},
         compression_codec::CompressionCodec,
         io::{cleanup_before_response, delete_on_failure, remove_all, write_file},
-        require_warehouse_id,
+        maybe_get_secret, require_warehouse_id,
         tables::{
             MAX_RETRIES_ON_CONCURRENT_UPDATE, determine_table_ident,
             extract_count_from_metadata_location, validate_table_or_view_ident,
@@ -223,10 +226,11 @@ async fn try_commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await?
         .into_result()?;
 
-    let (new_metadata, delete_old_location) = build_new_metadata(
+    let (new_metadata, delete_old_location, moved_times) = build_new_metadata(
         ctx.request.clone(),
         (*previous_view.metadata).clone(),
         &previous_view_location,
+        CommitClock::now(),
     )?;
     let new_metadata = Arc::new(new_metadata);
 
@@ -262,19 +266,7 @@ async fn try_commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     )
     .await?;
 
-    // Get storage secret
-    let storage_secret = if let Some(secret_id) = ctx.storage_secret_id {
-        Some(
-            state
-                .v1_state
-                .secrets
-                .require_storage_secret_by_id(secret_id)
-                .await?
-                .secret,
-        )
-    } else {
-        None
-    };
+    let storage_secret = maybe_get_secret(ctx.storage_secret_id, &state.v1_state.secrets).await?;
     let storage_secret_ref = storage_secret.as_deref();
 
     // Write the metadata file and commit
@@ -332,6 +324,10 @@ async fn try_commit_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         Ok(config)
     })
     .await?;
+
+    for moved in moved_times {
+        moved.report(warehouse_id, ctx.view_info.tabular_id);
+    }
 
     // The removal ends before the response: the client's next commit may move the view back
     // into this location.
@@ -394,12 +390,105 @@ fn check_requirements(requirements: Option<&Vec<ViewRequirement>>, view_id: View
 
 struct DeleteLocation<'c>(&'c Location);
 
+/// `view_version` with `timestamp-ms` replaced, every other field kept.
+fn view_version_with_timestamp(view_version: &ViewVersion, timestamp_ms: i64) -> ViewVersion {
+    ViewVersion::builder()
+        .with_version_id(view_version.version_id())
+        .with_schema_id(view_version.schema_id())
+        .with_timestamp_ms(timestamp_ms)
+        .with_summary(view_version.summary().clone())
+        .with_representations(view_version.representations().clone())
+        .with_default_catalog(view_version.default_catalog().cloned())
+        .with_default_namespace(view_version.default_namespace().clone())
+        .build()
+}
+
+/// Times of the view versions a commit adds.
+///
+/// A new version keeps the time its client sent if that time is after the latest entry of the
+/// version log, not before an earlier version of the request, and not ahead of the server
+/// clock; otherwise it gets the nearest time that is (see [`CommitClock::place`]).
+struct ViewVersionTimes {
+    clock: CommitClock,
+    floor_ms: i64,
+    /// Versions the view had before the commit.
+    previous_version_ids: HashSet<i32>,
+    moved: Vec<MovedTime>,
+}
+
+impl ViewVersionTimes {
+    fn new(before: &ViewMetadata, clock: CommitClock) -> Result<Self> {
+        let floor_ms = match before
+            .history()
+            .iter()
+            .map(ViewVersionLog::timestamp_ms)
+            .max()
+        {
+            Some(history_end_ms) => just_after(history_end_ms)?,
+            None => i64::MIN,
+        };
+        Ok(Self {
+            clock,
+            floor_ms,
+            previous_version_ids: before.versions().map(|v| v.version_id()).collect(),
+            moved: Vec::new(),
+        })
+    }
+
+    /// `view_version` with the time to store, or the refusal of a time too far ahead.
+    fn place(&mut self, view_version: &ViewVersion) -> Result<ViewVersion> {
+        let client_ms = view_version.timestamp_ms();
+        let version_id = i64::from(view_version.version_id());
+        let assigned_ms = self.clock.place(client_ms, self.floor_ms).ok_or_else(|| {
+            too_far_ahead(
+                TimedEntity::ViewVersion,
+                version_id,
+                client_ms,
+                self.clock,
+                self.floor_ms,
+            )
+        })?;
+        self.moved.extend(MovedTime::if_moved(
+            TimedEntity::ViewVersion,
+            version_id,
+            client_ms,
+            assigned_ms,
+        ));
+        self.floor_ms = assigned_ms;
+        Ok(view_version_with_timestamp(view_version, assigned_ms))
+    }
+
+    /// The moved times of versions `built` stored, under their stored ids. A version the
+    /// builder matched to an existing one keeps that version's time and is not reported.
+    fn stored(self, built: &ViewMetadata) -> Vec<MovedTime> {
+        let mut new_versions: Vec<(i32, i64)> = built
+            .versions()
+            .filter(|v| !self.previous_version_ids.contains(&v.version_id()))
+            .map(|v| (v.version_id(), v.timestamp_ms()))
+            .collect();
+        new_versions.sort_unstable();
+        self.moved
+            .into_iter()
+            .filter_map(|moved| {
+                let index = new_versions
+                    .iter()
+                    .position(|(_, ms)| *ms == moved.assigned_ms())?;
+                let (version_id, _) = new_versions.remove(index);
+                Some(moved.with_id(i64::from(version_id)))
+            })
+            .collect()
+    }
+}
+
+/// The view metadata after `request`, with view version times from [`ViewVersionTimes`].
 fn build_new_metadata(
     request: CommitViewRequest,
     before_update_metadata: ViewMetadata,
     before_location: &Location,
-) -> Result<(ViewMetadata, Option<DeleteLocation<'_>>)> {
+    clock: CommitClock,
+) -> Result<(ViewMetadata, Option<DeleteLocation<'_>>, Vec<MovedTime>)> {
     let previous_location = before_update_metadata.location().to_string();
+    let mut times = ViewVersionTimes::new(&before_update_metadata, clock)?;
     // Snapshot persisted schemas before the builder consumes the metadata, to reject a commit that
     // recycles a schema id onto different content (defense-in-depth: views have no RemoveSchema
     // update today, so this cannot currently trip — but the storage store diffs schemas by id).
@@ -446,7 +535,7 @@ fn build_new_metadata(
             })?,
             ViewUpdate::RemoveProperties { removals } => m.remove_properties(&removals),
             ViewUpdate::AddViewVersion { view_version } => {
-                m.add_version(view_version).map_err(|e| {
+                m.add_version(times.place(&view_version)?).map_err(|e| {
                     ErrorModel::bad_request(
                         format!("Error appending view version: {e}"),
                         "AppendViewVersionError".to_string(),
@@ -477,7 +566,12 @@ fn build_new_metadata(
         previous_schemas.iter(),
         requested_update_metadata.metadata.schemas_iter(),
     )?;
-    Ok((requested_update_metadata.metadata, delete_old_location))
+    let moved_times = times.stored(&requested_update_metadata.metadata);
+    Ok((
+        requested_update_metadata.metadata,
+        delete_old_location,
+        moved_times,
+    ))
 }
 
 pub(crate) fn parse_view_property_updates(
@@ -737,6 +831,202 @@ mod tests {
     use lakekeeper_io::Location;
 
     use super::build_new_metadata;
+    use crate::server::commit_tables::CommitClock;
+
+    const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
+
+    fn clock_at(now_ms: i64) -> CommitClock {
+        CommitClock {
+            now_ms,
+            max_future_ms: ONE_HOUR_MS,
+        }
+    }
+
+    fn version(sql: &str, timestamp_ms: i64) -> ViewVersion {
+        ViewVersion::builder()
+            .with_schema_id(0)
+            .with_timestamp_ms(timestamp_ms)
+            .with_default_namespace(NamespaceIdent::from_vec(vec!["ns".to_string()]).unwrap())
+            .with_representations(
+                ViewRepresentations::builder()
+                    .add_representation(ViewRepresentation::Sql(SqlViewRepresentation {
+                        sql: sql.to_string(),
+                        dialect: "ansi".to_string(),
+                    }))
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+    }
+
+    /// Add versions in one request; the last one becomes current.
+    fn add_versions(versions: Vec<ViewVersion>) -> CommitViewRequest {
+        let mut updates: Vec<ViewUpdate> = versions
+            .into_iter()
+            .map(|view_version| ViewUpdate::AddViewVersion { view_version })
+            .collect();
+        updates.push(ViewUpdate::SetCurrentViewVersion {
+            view_version_id: -1,
+        });
+        CommitViewRequest {
+            identifier: None,
+            requirements: None,
+            updates,
+        }
+    }
+
+    /// The view of [`view_metadata`] with a version dated `history_end` as current.
+    fn view_with_history_end(history_end: i64) -> ViewMetadata {
+        let before = Location::from_str("s3://bucket/view").unwrap();
+        build_new_metadata(
+            add_versions(vec![version("select 0", history_end)]),
+            view_metadata("s3://bucket/view"),
+            &before,
+            clock_at(history_end),
+        )
+        .unwrap()
+        .0
+    }
+
+    /// The time stored for a version dated `client` on a view whose version log ends at
+    /// `history_end`, committed at `now`; or the status code and error type.
+    fn stored_time(history_end: i64, client: i64, now: i64) -> Result<i64, (u16, String)> {
+        let before = Location::from_str("s3://bucket/view").unwrap();
+        build_new_metadata(
+            add_versions(vec![version("select 2", client)]),
+            view_with_history_end(history_end),
+            &before,
+            clock_at(now),
+        )
+        .map(|(metadata, _, _)| {
+            let current = metadata.current_version().timestamp_ms();
+            assert_eq!(metadata.history().last().unwrap().timestamp_ms(), current);
+            current
+        })
+        .map_err(|e| (e.error.code, e.error.r#type))
+    }
+
+    #[test]
+    fn view_version_times_follow_the_commit_time_policy() {
+        let history_end = 1_000_000;
+        let now = history_end + 10_000;
+        let too_far = Err((400, "ViewVersionTimestampTooFarInFuture".to_string()));
+        let cases = [
+            ("ahead of the server", now + 30 * 60 * 1000, now, Ok(now)),
+            ("far ahead", now + ONE_HOUR_MS + 1, now, too_far.clone()),
+            ("behind the server", now - 5_000, now, Ok(now - 5_000)),
+            (
+                "equal to the history end",
+                history_end,
+                now,
+                Ok(history_end + 1),
+            ),
+            (
+                "before the history end",
+                history_end - 30 * 60 * 1000,
+                now,
+                Ok(history_end + 1),
+            ),
+        ];
+        for (case, client, now, expected) in cases {
+            assert_eq!(stored_time(history_end, client, now), expected, "{case}");
+        }
+        // A version log ahead of the server: the tolerance counts from its end.
+        let history_end = now + 2 * ONE_HOUR_MS;
+        let floor = history_end + 1;
+        assert_eq!(
+            stored_time(history_end, now + 90 * 60 * 1000, now),
+            Ok(floor)
+        );
+        assert_eq!(
+            stored_time(history_end, floor + ONE_HOUR_MS, now),
+            Ok(floor)
+        );
+        assert_eq!(
+            stored_time(history_end, floor + ONE_HOUR_MS + 1, now),
+            too_far
+        );
+    }
+
+    #[test]
+    fn view_versions_of_one_request_share_the_commit_time() {
+        let history_end = 1_000_000;
+        let now = history_end + 10_000;
+        let before = Location::from_str("s3://bucket/view").unwrap();
+        let (metadata, _, moved) = build_new_metadata(
+            add_versions(vec![
+                version("select 2", now + 30 * 60 * 1000),
+                version("select 3", now + 30 * 60 * 1000),
+            ]),
+            view_with_history_end(history_end),
+            &before,
+            clock_at(now),
+        )
+        .unwrap();
+        let times: Vec<i64> = metadata
+            .versions()
+            .filter(|v| v.version_id() > 2)
+            .map(|v| v.timestamp_ms())
+            .collect();
+        assert_eq!(times, vec![now, now]);
+        assert_eq!(moved.len(), 2);
+    }
+
+    /// A version the builder matches to an existing one keeps that version's time, so its
+    /// time is not reported as moved.
+    #[test]
+    fn reused_view_version_is_not_reported_as_moved() {
+        let history_end = 1_000_000;
+        let now = history_end + 10_000;
+        let before = Location::from_str("s3://bucket/view").unwrap();
+        let (metadata, _, moved) = build_new_metadata(
+            add_versions(vec![version("select 0", now + 30 * 60 * 1000)]),
+            view_with_history_end(history_end),
+            &before,
+            clock_at(now),
+        )
+        .unwrap();
+        assert_eq!(metadata.current_version().version_id(), 2);
+        assert_eq!(metadata.current_version().timestamp_ms(), history_end);
+        assert!(moved.is_empty());
+
+        let (_, _, moved) = build_new_metadata(
+            add_versions(vec![version("select 9", now + 30 * 60 * 1000)]),
+            view_with_history_end(history_end),
+            &before,
+            clock_at(now),
+        )
+        .unwrap();
+        assert_eq!(moved.len(), 1);
+    }
+
+    /// Rebuilding a view version with another time keeps every other field.
+    #[test]
+    fn view_version_with_timestamp_keeps_every_other_field() {
+        let full = ViewVersion::builder()
+            .with_version_id(3)
+            .with_schema_id(2)
+            .with_timestamp_ms(1)
+            .with_summary(HashMap::from([(
+                "engine-name".to_string(),
+                "spark".to_string(),
+            )]))
+            .with_representations(
+                ViewRepresentations::builder()
+                    .add_representation(ViewRepresentation::Sql(SqlViewRepresentation {
+                        sql: "select 1".to_string(),
+                        dialect: "spark".to_string(),
+                    }))
+                    .build()
+                    .unwrap(),
+            )
+            .with_default_catalog(Some("prod".to_string()))
+            .with_default_namespace(NamespaceIdent::from_vec(vec!["ns".to_string()]).unwrap())
+            .build();
+        let moved = super::view_version_with_timestamp(&full, 2);
+        assert_eq!(moved.timestamp_ms(), 2);
+        assert_eq!(super::view_version_with_timestamp(&moved, 1), full);
+    }
 
     fn view_metadata(location: &str) -> ViewMetadata {
         let schema = Schema::builder()
@@ -793,10 +1083,11 @@ mod tests {
     #[test]
     fn recommitting_the_same_location_with_a_slash_deletes_nothing() {
         let before = Location::from_str("s3://bucket/view").unwrap();
-        let (metadata, delete_old) = build_new_metadata(
+        let (metadata, delete_old, _) = build_new_metadata(
             set_location("s3://bucket/view/"),
             view_metadata("s3://bucket/view"),
             &before,
+            clock_at(0),
         )
         .unwrap();
 
@@ -811,10 +1102,11 @@ mod tests {
     #[test]
     fn relocating_a_view_deletes_the_old_location() {
         let before = Location::from_str("s3://bucket/view").unwrap();
-        let (metadata, delete_old) = build_new_metadata(
+        let (metadata, delete_old, _) = build_new_metadata(
             set_location("s3://bucket/elsewhere"),
             view_metadata("s3://bucket/view"),
             &before,
+            clock_at(0),
         )
         .unwrap();
 

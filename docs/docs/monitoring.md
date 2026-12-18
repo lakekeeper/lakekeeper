@@ -133,6 +133,16 @@ How to read them:
 - Many `overflow` resets mean that large changes often empty the caches of all instances. A shorter `LAKEKEEPER__CACHE__INVALIDATION__POLL_INTERVAL` reads fewer records at a time.
 - A growing `lakekeeper_cache_change_log_prune_errors_total` means that old records are not deleted and the table grows.
 
+### Table Commit Metrics
+
+Lakekeeper decides the times it stores for new snapshots and view versions (see [Table Commits](./concepts.md#table-commits)). It counts the times it moved by more than one minute, or refused.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| <code class="selectable">lakekeeper_commit_<wbr>timestamps_off_total</code> | Counter | `entity`, `outcome` | Times moved by more than one minute, or refused. `entity`: `snapshot` or `view_version`. `outcome`: `lowered` (the client's time was ahead of Lakekeeper's clock), `raised` (the client's time was before the history), `refused` (the client's time was further ahead than `LAKEKEEPER__MAX_FUTURE_COMMIT_TIMESTAMP`) |
+
+A growing count means that the clock of a client or of a Lakekeeper instance is off. Lakekeeper counts moved times only for commits it stored.
+
 ### Audit Enrichment Metrics
 
 With [user emails on audit records](./logging.md#audit-user-emails) enabled, Lakekeeper counts the users whose email a record looked up in the catalog. Emails taken from the caller's token are not counted, since they need no lookup.

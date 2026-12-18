@@ -21,7 +21,7 @@ use iceberg_ext::{
     },
 };
 use itertools::Itertools;
-use lakekeeper_io::{Location, s3::S3Location};
+use lakekeeper_io::Location;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -37,7 +37,9 @@ pub(crate) use authorize_load::*;
 use super::{
     CatalogServer,
     commit_tables::{
-        apply_commit, ensure_format_version_upgrades_allowed, refs_from_updates, update_kinds,
+        AppliedCommit, CommitClock, MovedTime, apply_commit,
+        ensure_format_version_upgrades_allowed, ensure_registered_times_not_too_far_ahead,
+        is_inside_table_location, refs_from_updates, update_kinds,
     },
     io::{cleanup_in_background, delete_files, delete_on_failure, read_metadata_file, write_file},
     maybe_get_secret,
@@ -73,9 +75,10 @@ use crate::{
     service::{
         ArcResolvedWarehouse, AuthZTableInfo, CONCURRENT_UPDATE_ERROR_TYPE, CachePolicy,
         CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTableOps,
-        CatalogTabularOps, CatalogWarehouseOps, NamedEntity, ResolvedWarehouse, State, TableCommit,
-        TableCreation, TableId, TableIdentOrId, TableInfo, TabularId, TabularIdentBorrowed,
-        TabularInfo, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
+        CatalogTabularOps, CatalogWarehouseOps, LoadTableResponse, NamedEntity, ResolvedWarehouse,
+        State, TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo, TabularId,
+        TabularIdentBorrowed, TabularInfo, TabularListFlags, TabularNotFound, Transaction,
+        WarehouseStatus,
         authz::{
             ActionOnTableOrView, AuthZCannotSeeNamespace, AuthZCannotSeeTable, AuthZCannotSeeView,
             AuthZError, AuthZTableActionForbidden, AuthZTableOps, AuthorizationCountMismatch,
@@ -421,17 +424,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .await;
         let (event_ctx, namespace) = event_ctx.emit_authz(authz_result)?;
 
-        let table_location = parse_location(table_metadata.location(), StatusCode::BAD_REQUEST)?;
-        validate_table_properties(table_metadata.properties().keys())?;
-        storage_profile.require_allowed_location(&table_location)?;
-        // Register is the only way a table enters the warehouse without going
-        // through `createTable`, so without this the format-version policy is
-        // advisory: a v3 file could be registered into a v1/v2-only warehouse
-        // and only fail later, in whichever engine cannot read it.
-        create_table::ensure_format_version_allowed(
-            table_metadata.format_version(),
-            &warehouse.allowed_format_versions,
-        )?;
+        let table_location = validate_registered_metadata(&table_metadata, &warehouse)?;
 
         let namespace_id = namespace.namespace_id();
         let table_metadata = Arc::new(table_metadata);
@@ -1700,6 +1693,8 @@ async fn try_commit_tables<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     transaction.commit().await?;
 
     let mut expired_metadata_files: Vec<Location> = vec![];
+    let mut moved_snapshot_times = vec![];
+    let clock = CommitClock::now();
 
     // Apply changes
     let commits = request
@@ -1730,65 +1725,21 @@ async fn try_commit_tables<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
                     TabularNotFound::new(warehouse_id, TableIdentOrId::from(table_ident.clone()))
                         .append_detail("Table metadata not returned from table load".to_string())
                 })?;
-            ensure_format_version_upgrades_allowed(
-                &change.updates,
-                &warehouse.allowed_format_versions,
-            )?;
-            let TableMetadataBuildResult {
-                metadata: new_metadata,
-                changes: _,
-                expired_metadata_logs: this_expired,
-            } = apply_commit(
-                previous_table_metadata.table_metadata.clone(),
-                previous_table_metadata.metadata_location.as_ref(),
-                &change.requirements,
-                change.updates.clone(),
-            )?;
-
-            let number_expired_metadata_log_entries = this_expired.len();
-
-            let next_metadata_count = previous_table_metadata
-                .metadata_location
-                .as_ref()
-                .and_then(extract_count_from_metadata_location)
-                .map_or(0, |v| v + 1);
-
-            let new_table_location =
-                parse_location(new_metadata.location(), StatusCode::INTERNAL_SERVER_ERROR)?;
-            if new_metadata.location() != previous_table_metadata.table_metadata.location() {
-                warehouse
-                    .storage_profile
-                    .require_allowed_location(&new_table_location)?;
-            }
-            if delete_after_commit_enabled(new_metadata.properties()) {
-                expired_metadata_files.extend(expired_metadata_files_to_delete(
-                    this_expired,
-                    &new_table_location,
-                ));
-            }
-            let new_compression_codec = CompressionCodec::try_from_metadata(&new_metadata)?;
-            let new_metadata_location = warehouse.storage_profile.default_metadata_location(
-                &new_table_location,
-                &new_compression_codec,
-                Uuid::now_v7(),
-                next_metadata_count,
-            );
-
-            let number_added_metadata_log_entries = (new_metadata.metadata_log().len()
-                + number_expired_metadata_log_entries)
-                .saturating_sub(previous_table_metadata.table_metadata.metadata_log().len());
-
-            Ok(CommitContext {
-                new_metadata: Arc::new(new_metadata),
-                new_metadata_location,
+            let prepared = prepare_table_commit(
+                change,
                 table_info,
-                new_compression_codec,
-                previous_metadata_location: previous_table_metadata.metadata_location,
-                updates: Arc::new(change.updates.clone()),
-                previous_metadata: Arc::new(previous_table_metadata.table_metadata),
-                number_expired_metadata_log_entries,
-                number_added_metadata_log_entries,
-            })
+                previous_table_metadata,
+                warehouse,
+                clock,
+            )?;
+            expired_metadata_files.extend(prepared.expired_metadata_files);
+            moved_snapshot_times.extend(
+                prepared
+                    .moved_snapshot_times
+                    .into_iter()
+                    .map(|moved| (table_id, moved)),
+            );
+            Ok(prepared.commit)
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -1858,6 +1809,10 @@ async fn try_commit_tables<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     })
     .await?;
 
+    for (table_id, moved) in moved_snapshot_times {
+        moved.report(warehouse_id, table_id);
+    }
+
     if !expired_metadata_files.is_empty() {
         cleanup_in_background(event_ctx.request_metadata().received_at(), async move {
             delete_files(&file_io, &expired_metadata_files).await;
@@ -1868,14 +1823,116 @@ async fn try_commit_tables<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     Ok(Arc::new(commits))
 }
 
+/// Refuse metadata a client asks to register that a commit could not have produced; returns
+/// the table location.
+fn validate_registered_metadata(
+    table_metadata: &TableMetadata,
+    warehouse: &ResolvedWarehouse,
+) -> Result<Location> {
+    let table_location = parse_location(table_metadata.location(), StatusCode::BAD_REQUEST)?;
+    validate_table_properties(table_metadata.properties().keys())?;
+    ensure_registered_times_not_too_far_ahead(table_metadata, CommitClock::now().now_ms)?;
+    warehouse
+        .storage_profile
+        .require_allowed_location(&table_location)?;
+    // Register is the only way a table enters the warehouse without going
+    // through `createTable`, so without this the format-version policy is
+    // advisory: a v3 file could be registered into a v1/v2-only warehouse
+    // and only fail later, in whichever engine cannot read it.
+    create_table::ensure_format_version_allowed(
+        table_metadata.format_version(),
+        &warehouse.allowed_format_versions,
+    )?;
+    Ok(table_location)
+}
+
+/// One table's change of a commit, applied and ready to store.
+struct PreparedTableCommit {
+    commit: CommitContext,
+    expired_metadata_files: Vec<Location>,
+    moved_snapshot_times: Vec<MovedTime>,
+}
+
+/// Apply `change` to the table's previous metadata and choose the new metadata location.
+fn prepare_table_commit(
+    change: &CommitTableRequest,
+    table_info: Arc<TableInfo>,
+    previous_table_metadata: LoadTableResponse,
+    warehouse: &ResolvedWarehouse,
+    clock: CommitClock,
+) -> Result<PreparedTableCommit> {
+    ensure_format_version_upgrades_allowed(&change.updates, &warehouse.allowed_format_versions)?;
+    let AppliedCommit {
+        build:
+            TableMetadataBuildResult {
+                metadata: new_metadata,
+                changes: _,
+                expired_metadata_logs: this_expired,
+            },
+        moved_snapshot_times,
+    } = apply_commit(
+        previous_table_metadata.table_metadata.clone(),
+        previous_table_metadata.metadata_location.as_ref(),
+        &change.requirements,
+        change.updates.clone(),
+        clock,
+    )?;
+
+    let number_expired_metadata_log_entries = this_expired.len();
+
+    let next_metadata_count = previous_table_metadata
+        .metadata_location
+        .as_ref()
+        .and_then(extract_count_from_metadata_location)
+        .map_or(0, |v| v + 1);
+
+    let new_table_location =
+        parse_location(new_metadata.location(), StatusCode::INTERNAL_SERVER_ERROR)?;
+    if new_metadata.location() != previous_table_metadata.table_metadata.location() {
+        warehouse
+            .storage_profile
+            .require_allowed_location(&new_table_location)?;
+    }
+    let expired_metadata_files = if delete_after_commit_enabled(new_metadata.properties()) {
+        expired_metadata_files_to_delete(this_expired, &new_table_location)
+    } else {
+        vec![]
+    };
+    let new_compression_codec = CompressionCodec::try_from_metadata(&new_metadata)?;
+    let new_metadata_location = warehouse.storage_profile.default_metadata_location(
+        &new_table_location,
+        &new_compression_codec,
+        Uuid::now_v7(),
+        next_metadata_count,
+    );
+
+    let number_added_metadata_log_entries = (new_metadata.metadata_log().len()
+        + number_expired_metadata_log_entries)
+        .saturating_sub(previous_table_metadata.table_metadata.metadata_log().len());
+
+    Ok(PreparedTableCommit {
+        commit: CommitContext {
+            new_metadata: Arc::new(new_metadata),
+            new_metadata_location,
+            table_info,
+            new_compression_codec,
+            previous_metadata_location: previous_table_metadata.metadata_location,
+            updates: Arc::new(change.updates.clone()),
+            previous_metadata: Arc::new(previous_table_metadata.table_metadata),
+            number_expired_metadata_log_entries,
+            number_added_metadata_log_entries,
+        },
+        expired_metadata_files,
+        moved_snapshot_times,
+    })
+}
+
 /// The expired metadata files a commit deletes: those inside the table location. A registered
 /// table carries a client-supplied metadata log, so an entry may name any path.
 fn expired_metadata_files_to_delete(
     expired_metadata_logs: Vec<MetadataLog>,
     table_location: &Location,
 ) -> Vec<Location> {
-    let mut table_location = with_canonical_s3_scheme(table_location);
-    table_location.without_trailing_slash();
     expired_metadata_logs
         .into_iter()
         .filter_map(|expired_metadata_log| {
@@ -1888,9 +1945,7 @@ fn expired_metadata_files_to_delete(
                     );
                 })
                 .ok()?;
-            let mut canonical = with_canonical_s3_scheme(&location);
-            canonical.without_trailing_slash();
-            if canonical != table_location && canonical.is_sublocation_of(&table_location) {
+            if is_inside_table_location(&location, table_location) {
                 Some(location)
             } else {
                 tracing::warn!(
@@ -1900,14 +1955,6 @@ fn expired_metadata_files_to_delete(
             }
         })
         .collect()
-}
-
-/// `location` with an `s3a`/`s3n` scheme spelled `s3`, so the aliases compare equal.
-fn with_canonical_s3_scheme(location: &Location) -> Location {
-    S3Location::try_from_location(location, true).map_or_else(
-        |_| location.clone(),
-        |s3_location| s3_location.set_s3_scheme().into_location(),
-    )
 }
 
 pub fn extract_count_from_metadata_location(location: &Location) -> Option<usize> {
