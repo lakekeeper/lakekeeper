@@ -33,16 +33,17 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        CatalogNamespaceOps, NamespaceIdent, State, UserId,
+        CatalogNamespaceOps, NamespaceIdent, RoleId, State, UserId,
         authz::{
             self, CatalogGenericTableAction, CatalogNamespaceAction, CatalogServerAction,
             CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, TableUpdateKind,
             tests::HidingAuthorizer,
         },
+        events::{AuthorizationFailureReason, EventListener},
     },
 };
 use lakekeeper_integration_tests::{
-    create_generic_table, create_table_request, create_view_request,
+    CapturingAuthzListener, create_generic_table, create_table_request, create_view_request,
 };
 use lakekeeper_storage_postgres::{CatalogState, PostgresBackend, SecretsState};
 
@@ -1005,7 +1006,7 @@ async fn test_check_internal_role_based_identity(pool: sqlx::PgPool) {
 
     let metadata = RequestMetadata::new_unauthenticated();
 
-    // Create a role in the project so fetch_identity_roles can resolve it.
+    // Create a role in the project so resolve_for_user_roles can resolve it.
     let role = ApiServer::<PostgresBackend, _, _>::create_role(
         CreateRoleRequest {
             name: "test-role".to_string(),
@@ -1021,7 +1022,7 @@ async fn test_check_internal_role_based_identity(pool: sqlx::PgPool) {
     .unwrap();
     let role_id = role.id;
 
-    // Test 1: server action with role identity — exercises fetch_identity_roles +
+    // Test 1: server action with role identity — exercises resolve_for_user_roles +
     // resolve_identity end-to-end.
     let request = CatalogActionsBatchCheckRequest {
         checks: vec![CatalogActionCheckItem {
@@ -1137,6 +1138,125 @@ async fn test_check_internal_role_based_identity(pool: sqlx::PgPool) {
         response.results[1].id,
         Some("batch-no-identity".to_string())
     );
+}
+
+/// Role identities that do not exist answer 404 `RoleIdNotFound` for the smallest of their
+/// ids, whatever their order in the request, recorded as `invalid_request_data`: the request
+/// named a role that does not exist.
+#[lakekeeper_storage_postgres::db_test]
+async fn an_unknown_role_identity_is_recorded_as_invalid_request_data(pool: sqlx::PgPool) {
+    let (api_context, _) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    api_context
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let (one, other) = (RoleId::new_random(), RoleId::new_random());
+    let (smaller, larger) = (one.min(other), one.max(other));
+    let check = |role_id| CatalogActionCheckItem {
+        id: None,
+        identity: Some(UserOrRole::Role(RoleAssignee::from_role(role_id))),
+        operation: CatalogActionCheckOperation::Server {
+            action: CatalogServerAction::CreateProject {
+                name: None,
+                project_id: None,
+            },
+        },
+    };
+    let request = CatalogActionsBatchCheckRequest {
+        checks: vec![check(larger), check(smaller)],
+        error_on_not_found: false,
+    };
+
+    let error = check_internal(api_context, RequestMetadata::new_unauthenticated(), request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.code, error.r#type, error.message, error.stack),
+        (
+            404,
+            "RoleIdNotFound".to_string(),
+            format!("A role with id '{smaller}' does not exist"),
+            vec!["Error getting Role from catalog".to_string()]
+        )
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [AuthorizationFailureReason::InvalidRequestData]
+    );
+}
+/// A batch check answers for every role it names, however many pages they span.
+/// `just test-page-size` runs it with a page of two roles, so its three roles span two.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_batch_check_finds_every_role_at_any_page_size(pool: sqlx::PgPool) {
+    use lakekeeper::api::management::v1::{
+        ApiServer,
+        role::{CreateRoleRequest, Service as RoleService},
+    };
+
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let metadata = RequestMetadata::new_unauthenticated();
+
+    let names = ["role-1", "role-2", "role-3"];
+    let mut checks = Vec::new();
+    for name in names {
+        let role = ApiServer::<PostgresBackend, _, _>::create_role(
+            CreateRoleRequest {
+                name: name.to_string(),
+                description: None,
+                project_id: Some((*test_warehouse.project_id).clone()),
+                provider_id: None,
+                source_id: None,
+            },
+            api_context.clone(),
+            metadata.clone(),
+        )
+        .await
+        .unwrap();
+        checks.push(CatalogActionCheckItem {
+            id: Some(name.to_string()),
+            identity: Some(UserOrRole::Role(RoleAssignee::from_role(role.id))),
+            operation: CatalogActionCheckOperation::Server {
+                action: CatalogServerAction::CreateProject {
+                    name: None,
+                    project_id: None,
+                },
+            },
+        });
+    }
+    let request = CatalogActionsBatchCheckRequest {
+        checks,
+        error_on_not_found: false,
+    };
+
+    let response = check_internal(api_context, metadata, request)
+        .await
+        .unwrap();
+    let answers: Vec<_> = response
+        .results
+        .into_iter()
+        .map(|result| (result.id, result.allowed))
+        .collect();
+    assert_eq!(answers, names.map(|name| (Some(name.to_string()), true)));
 }
 
 #[lakekeeper_storage_postgres::db_test]

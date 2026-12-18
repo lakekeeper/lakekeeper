@@ -10,14 +10,9 @@
 
 use std::collections::HashMap;
 
-use crate::{
-    CONFIG,
-    api::iceberg::v1::PaginationQuery,
-    service::{
-        ArcRoleIdent, CatalogBackendError, CatalogListRolesByIdFilter, CatalogRoleOps as _,
-        CatalogStore, RoleId, UserId,
-        user_cache::{self, UserEmail},
-    },
+use crate::service::{
+    ArcRoleIdent, CatalogBackendError, CatalogRoleOps as _, CatalogStore, RoleId, UserId,
+    user_cache::{self, UserEmail},
 };
 
 /// Reads from the catalog that event listeners need.
@@ -90,28 +85,15 @@ impl<C: CatalogStore> EventCatalog for CatalogStoreReader<C> {
         &self,
         role_ids: &[RoleId],
     ) -> Result<HashMap<RoleId, ArcRoleIdent>, CatalogBackendError> {
-        // One query per page of ids. A page whose ids are all cached is answered from the
-        // cache; otherwise the query loads the page and caches what it finds. An id is the
-        // role's primary key, so a page returns at most one role per id and never more than
-        // its `LIMIT`.
-        let page_size = usize::try_from(CONFIG.pagination_size_max)
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let mut sources = HashMap::with_capacity(role_ids.len());
-        for page in role_ids.chunks(page_size) {
-            let roles = C::list_roles_across_projects(
-                CatalogListRolesByIdFilter::builder()
-                    .role_ids(Some(page))
-                    .build(),
-                PaginationQuery::new_with_page_size(i64::try_from(page.len()).unwrap_or(i64::MAX)),
-                self.state.clone(),
-            )
+        // A role that does not exist is left out.
+        let roles = C::get_roles_by_ids_across_projects(role_ids, self.state.clone())
             .await
             .map_err(|error| {
                 CatalogBackendError::new_unexpected(std::io::Error::other(error.to_string()))
             })?;
-            sources.extend(roles.roles.iter().map(|role| (role.id, role.ident_arc())));
-        }
-        Ok(sources)
+        Ok(roles
+            .into_iter()
+            .map(|(role_id, role)| (role_id, role.ident_arc()))
+            .collect())
     }
 }

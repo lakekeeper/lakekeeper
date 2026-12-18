@@ -130,6 +130,13 @@ audit-format-release version:
 test-audit-corpus:
     cargo test -p lakekeeper-integration-tests --all-features --test integration audit_corpus:: -- --nocapture
 
+# Each `*_at_any_page_size` test names three roles. With a page of two roles they span two
+# pages, so a route that loads them in one page fails. Needs the local Postgres from the
+# initial setup in the developer guide. The `test` job of unittests.yml runs the same tests.
+# Run the tests of routes that load several roles with a page of two roles
+test-page-size:
+    LAKEKEEPER__PAGINATION_SIZE_MAX=2 cargo test -p lakekeeper-integration-tests --all-features --test integration _at_any_page_size
+
 # AUDIT_FORMAT is computed from the last release tag and audit-format/unreleased/. Then the
 # fixture writers run, then the whole audit test module verifies them; it also reports a new
 # field `docs/docs/logging.md` does not document and a fixture missing from FIXTURE_NAMES.

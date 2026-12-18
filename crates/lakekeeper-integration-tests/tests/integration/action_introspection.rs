@@ -571,3 +571,78 @@ async fn an_unknown_role_answers_role_not_found(pool: PgPool) {
         }
     }
 }
+
+/// A for-user role that does not exist answers 404 `RoleIdNotFound` on every actions route,
+/// recorded as `invalid_request_data`: the request named a role that does not exist.
+#[lakekeeper_storage_postgres::db_test]
+async fn an_unknown_for_user_is_recorded_as_invalid_request_data(pool: PgPool) {
+    use lakekeeper::api::endpoints::ManagementV1Endpoint;
+    use strum::IntoEnumIterator as _;
+
+    let f = fixture(pool, HidingAuthorizer::new()).await;
+    let role_id = f.create_role("analysts").await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let unknown = RoleId::new_random();
+    let mut answers = Vec::new();
+    for endpoint in ManagementV1Endpoint::iter().filter(|e| e.path().ends_with("/actions")) {
+        let path = endpoint
+            .path()
+            .replace("{warehouse_id}", &f.warehouse_id.to_string())
+            .replace("{namespace_id}", &f.ns_id)
+            .replace("{table_id}", &f.t_id.to_string())
+            .replace("{view_id}", &f.v_id.to_string())
+            .replace("{generic_table_id}", &f.g_id.to_string())
+            .replace("{user_id}", "oidc~test-user-id")
+            .replace("{role_id}", &role_id.to_string())
+            // The for-user answers before the tag definition is read.
+            .replace("{tag_definition_id}", &Uuid::now_v7().to_string());
+        answers.push(f.actions(format!("{path}?principalRole={unknown}")).await);
+    }
+
+    assert_eq!(
+        answers,
+        vec![Err((StatusCode::NOT_FOUND, "RoleIdNotFound".to_string())); 10]
+    );
+    assert_eq!(listener.settled_counts(0, 10).await, (0, 10));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::InvalidRequestData; 10]
+    );
+}
+
+/// A failing read of the for-user role answers 503 `CatalogBackendError`, recorded as
+/// `internal_catalog_error`.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_for_user_read_is_recorded_as_internal_catalog_error(pool: PgPool) {
+    let f = fixture(pool.clone(), HidingAuthorizer::new()).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    pool.close().await;
+
+    let uri = format!(
+        "/management/v1/server/actions?principalRole={}",
+        RoleId::new_random()
+    );
+    assert_eq!(
+        f.actions(uri).await,
+        Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CatalogBackendError".to_string()
+        ))
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [AuthorizationFailureReason::InternalCatalogError]
+    );
+}

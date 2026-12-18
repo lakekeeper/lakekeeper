@@ -9,12 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ProjectId, WarehouseId,
-    api::{ApiContext, RequestMetadata, Result, iceberg::v1::PaginationQuery},
+    api::{ApiContext, RequestMetadata, Result},
     request_metadata::ProjectIdMissing,
     service::{
-        ArcProjectId, ArcRole, CatalogListRolesByIdFilter, CatalogRoleOps, CatalogStore,
-        GenericTableIdentOrId, GetRoleAcrossProjectsError, NamespaceId, NamespaceIdentOrId, RoleId,
-        RoleIdNotFound, SecretStore, State, TableIdentOrId, UserId, ViewIdentOrId,
+        ArcProjectId, ArcRole, CatalogStore, GenericTableIdentOrId, NamespaceId,
+        NamespaceIdentOrId, RoleId, SecretStore, State, TableIdentOrId, UserId, ViewIdentOrId,
         authz::{
             ActionDescriptor, AuthZError, AuthZProjectOps, AuthZServerOps,
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
@@ -36,7 +35,7 @@ use crate::{
                 FIELD_NAME_WAREHOUSE_ID, IntrospectPermissions,
             },
         },
-        requested_objects::resolve_checked_objects,
+        requested_objects::{resolve_checked_objects, resolve_for_user_roles},
     },
 };
 
@@ -664,54 +663,10 @@ fn group_checks(
     Ok((grouped, results))
 }
 
-/// Fetch `ArcRole` for every `Role(RoleId)` identity referenced in the check items.
-/// Returns an error if any requested role ID is not found in the catalog.
-async fn fetch_identity_roles<C: CatalogStore>(
-    checks: &[CatalogActionCheckItem],
-    catalog_state: C::State,
-) -> Result<HashMap<RoleId, ArcRole>, AuthZError> {
-    let mut role_ids: Vec<RoleId> = checks
-        .iter()
-        .filter_map(|c| {
-            if let Some(UserOrRole::Role(r)) = c.identity.as_ref() {
-                Some(r.role_id())
-            } else {
-                None
-            }
-        })
-        .collect();
-    role_ids.sort_unstable();
-    role_ids.dedup();
-
-    if role_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let filter = CatalogListRolesByIdFilter::builder()
-        .role_ids(Some(&role_ids))
-        .build();
-    let response = C::list_roles_across_projects(
-        filter,
-        PaginationQuery::new_with_page_size(i64::try_from(role_ids.len()).unwrap_or(i64::MAX)),
-        catalog_state,
-    )
-    .await?;
-
-    let role_map: HashMap<RoleId, ArcRole> =
-        response.roles.into_iter().map(|r| (r.id(), r)).collect();
-
-    for rid in &role_ids {
-        if !role_map.contains_key(rid) {
-            return Err(GetRoleAcrossProjectsError::from(RoleIdNotFound::new(*rid)).into());
-        }
-    }
-    Ok(role_map)
-}
-
 /// Convert an API-level `UserOrRole` (which carries only a `RoleId`) into the
 /// internal `AuthzUserOrRole` (which carries the full `ArcRole`).
 /// Unreachable if a role ID is not present in `roles` — callers must pre-populate
-/// the map via `fetch_identity_roles`.
+/// the map via `resolve_for_user_roles`.
 fn resolve_identity(
     identity: Option<UserOrRole>,
     roles: &HashMap<RoleId, ArcRole>,
@@ -724,7 +679,7 @@ fn resolve_identity(
                 .get(&rid.role_id())
                 .unwrap_or_else(|| {
                     unreachable!(
-                        "role {rid:?} missing from pre-fetched map — bug in fetch_identity_roles"
+                        "role {rid:?} missing from pre-fetched map — bug in resolve_for_user_roles"
                     )
                 })
                 .clone();
@@ -931,9 +886,16 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
     metadata: &RequestMetadata,
     error_on_not_found: bool,
 ) -> Result<Vec<CatalogActionsBatchCheckResult>, AuthZError> {
-    // The roles the checks name, in one catalog call; an unknown role fails the batch. Must
-    // run before `group_checks` consumes `checks`.
-    let roles = fetch_identity_roles::<C>(&checks, state.catalog.clone()).await?;
+    // The roles the checks name; an unknown role fails the batch. Must run before
+    // `group_checks` consumes `checks`.
+    let role_ids: Vec<RoleId> = checks
+        .iter()
+        .filter_map(|c| match &c.identity {
+            Some(UserOrRole::Role(r)) => Some(r.role_id()),
+            Some(UserOrRole::User(_)) | None => None,
+        })
+        .collect();
+    let roles = resolve_for_user_roles(state, &role_ids).await?;
 
     let (grouped, mut results) = group_checks(checks, metadata)?;
     let GroupedChecks {

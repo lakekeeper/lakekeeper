@@ -9,9 +9,9 @@ use crate::{
     WarehouseId,
     api::{ApiContext, RequestMetadata},
     service::{
-        ArcProjectId, CachePolicy, CatalogRoleOps, CatalogStore, CatalogTagOps, GenericTableId,
-        NamespaceId, ProjectId, Result, RoleId, SecretStore, State, TableId, TabularListFlags,
-        TagDefinitionId, UserId, ViewId, WarehouseStatus,
+        ArcProjectId, CachePolicy, CatalogStore, CatalogTagOps, GenericTableId, NamespaceId,
+        ProjectId, Result, RoleId, SecretStore, State, TableId, TabularListFlags, TagDefinitionId,
+        UserId, ViewId, WarehouseStatus,
         authn::ArcUserId,
         authz::{
             AuthZCannotSeeTag, AuthZError, AuthZProjectActionForbidden, AuthZProjectOps,
@@ -22,7 +22,7 @@ use crate::{
             CatalogTableAction, CatalogTableActionKind, CatalogTagAction, CatalogUserAction,
             CatalogViewAction, CatalogViewActionKind, CatalogWarehouseAction,
             CatalogWarehouseActionKind, RequireProjectActionError, RequireTagActionError,
-            RoleAssignee, UserOrRole, UserOrRoleId, allowed_actions,
+            UserOrRoleId, allowed_actions,
         },
         events::{
             APIEventContext,
@@ -31,8 +31,9 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_generic_table_by_id, resolve_namespace_by_id, resolve_role_in_project,
-            resolve_table_by_id, resolve_view_by_id, resolve_warehouse_by_id,
+            resolve_for_user, resolve_generic_table_by_id, resolve_namespace_by_id,
+            resolve_role_in_project, resolve_table_by_id, resolve_view_by_id,
+            resolve_warehouse_by_id,
         },
     },
 };
@@ -156,19 +157,18 @@ pub(super) async fn get_allowed_tag_actions<A: Authorizer, C: CatalogStore, S: S
 
     let mut event_ctx = APIEventContext::for_tag(
         Arc::new(request_metadata),
-        context.v1_state.events,
+        context.v1_state.events.clone(),
         tag_definition_id,
         IntrospectPermissions {},
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result = authorize_get_tag_actions::<C>(
+    let authz_result = authorize_get_tag_actions(
+        &context.v1_state,
         event_ctx.request_metadata(),
-        context.v1_state.authz,
         for_user_api,
         &project_id,
         tag_definition_id,
-        context.v1_state.catalog,
     )
     .await;
     let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
@@ -176,15 +176,14 @@ pub(super) async fn get_allowed_tag_actions<A: Authorizer, C: CatalogStore, S: S
     Ok(allowed_actions)
 }
 
-async fn authorize_get_tag_actions<C: CatalogStore>(
+async fn authorize_get_tag_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     project_id: &ProjectId,
     tag_definition_id: TagDefinitionId,
-    catalog_state: C::State,
 ) -> Result<Vec<CatalogTagAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state.clone()).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     let actions = CatalogTagAction::variants();
     // Reading the definition at all is the visibility action here; tags have no
     // `IncludeInList`.
@@ -192,10 +191,11 @@ async fn authorize_get_tag_actions<C: CatalogStore>(
 
     // Fetched within the request's project, so a definition in another project is
     // simply absent — no separate cross-project check needed.
-    let tag = C::get_tag_definition(project_id, tag_definition_id, catalog_state).await;
-    let tag = authorizer.require_tag_presence(tag_definition_id, tag)?;
+    let tag = C::get_tag_definition(project_id, tag_definition_id, state.catalog.clone()).await;
+    let tag = state.authz.require_tag_presence(tag_definition_id, tag)?;
 
-    let results = authorizer
+    let results = state
+        .authz
         .are_allowed_tag_actions_vec(
             request_metadata,
             for_user.as_ref(),
@@ -232,31 +232,6 @@ async fn authorize_get_tag_actions<C: CatalogStore>(
     Ok(allowed_actions)
 }
 
-/// Resolve an API-level principal (which may contain only a `RoleId`) into the authz `UserOrRole`
-/// by fetching the full role from the catalog when needed.
-///
-/// Exposed so downstream crates (e.g. enterprise authorizers) that accept an API-level
-/// `UserOrRole` in request bodies can convert it to the authz form without duplicating the
-/// role-lookup logic.
-pub async fn resolve_principal<C: CatalogStore>(
-    principal: Option<APIUserOrRole>,
-    catalog_state: C::State,
-) -> Result<Option<UserOrRole>, AuthZError> {
-    match principal {
-        None => Ok(None),
-        Some(APIUserOrRole::User(id)) => Ok(Some(UserOrRole::User(id))),
-        Some(APIUserOrRole::Role(assignee)) => {
-            let role = C::get_role_by_id_across_projects_cache_aware(
-                assignee.role_id(),
-                CachePolicy::Use,
-                catalog_state,
-            )
-            .await?;
-            Ok(Some(UserOrRole::Role(RoleAssignee::from_role(role))))
-        }
-    }
-}
-
 pub(super) async fn get_allowed_server_actions<C: CatalogStore, A: Authorizer, S: SecretStore>(
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
@@ -267,14 +242,14 @@ pub(super) async fn get_allowed_server_actions<C: CatalogStore, A: Authorizer, S
 
     let mut event_ctx = APIEventContext::for_server(
         Arc::new(request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         IntrospectPermissions {},
         state.v1_state.authz.server_id(),
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
     let authz_result: Result<_, AuthZError> = async {
-        let for_user = resolve_principal::<C>(for_user_api, state.v1_state.catalog.clone()).await?;
+        let for_user = resolve_for_user(&state.v1_state, for_user_api).await?;
         Ok(state
             .v1_state
             .authz
@@ -314,18 +289,17 @@ pub(super) async fn get_allowed_user_actions<C: CatalogStore, A: Authorizer, S: 
 
     let mut event_ctx = APIEventContext::for_user(
         Arc::new(request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         object,
         IntrospectPermissions {},
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let allowed_actions = authorize_get_user_actions::<C>(
+    let allowed_actions = authorize_get_user_actions(
+        &state.v1_state,
         event_ctx.request_metadata(),
-        state.v1_state.authz,
         for_user_api,
         event_ctx.user_provided_entity(),
-        state.v1_state.catalog,
     )
     .await;
 
@@ -334,18 +308,18 @@ pub(super) async fn get_allowed_user_actions<C: CatalogStore, A: Authorizer, S: 
     Ok(allowed_actions)
 }
 
-async fn authorize_get_user_actions<C: CatalogStore>(
+async fn authorize_get_user_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     object: &UserId,
-    catalog_state: C::State,
 ) -> Result<Vec<CatalogUserAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     let actions = CatalogUserAction::VARIANTS;
     let can_see_permission = CatalogUserAction::Read;
 
-    let results = authorizer
+    let results = state
+        .authz
         .are_allowed_user_actions_vec(
             request_metadata,
             for_user.as_ref(),
@@ -417,7 +391,7 @@ async fn authorize_get_role_actions<A: Authorizer, C: CatalogStore, S: SecretSto
     project_id: &ArcProjectId,
     role_id: RoleId,
 ) -> Result<Vec<CatalogRoleAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     let role = resolve_role_in_project(state, CachePolicy::Use, project_id, role_id).await?;
     allowed_actions(&state.authz, request_metadata, role, for_user.as_ref()).await
 }
@@ -432,18 +406,17 @@ pub(super) async fn get_allowed_project_actions<C: CatalogStore, A: Authorizer, 
 
     let mut event_ctx = APIEventContext::for_project_arc(
         Arc::new(request_metadata),
-        state.v1_state.events,
+        state.v1_state.events.clone(),
         object.clone(),
         Arc::new(IntrospectPermissions {}),
     );
     set_for_user(&mut event_ctx, for_user_api.as_ref());
 
-    let authz_result = authorize_get_project_actions::<C>(
+    let authz_result = authorize_get_project_actions(
+        &state.v1_state,
         event_ctx.request_metadata(),
-        state.v1_state.authz,
         for_user_api,
         object,
-        state.v1_state.catalog,
     )
     .await;
     let (_event_ctx, allowed_actions) = event_ctx.record_authorization_result(authz_result)?;
@@ -451,17 +424,16 @@ pub(super) async fn get_allowed_project_actions<C: CatalogStore, A: Authorizer, 
     Ok(allowed_actions.iter().map(Into::into).collect())
 }
 
-async fn authorize_get_project_actions<C: CatalogStore>(
+async fn authorize_get_project_actions<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
-    authorizer: impl Authorizer,
     for_user_api: Option<APIUserOrRole>,
     object: &ArcProjectId,
-    catalog_state: C::State,
 ) -> Result<Vec<CatalogProjectAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, catalog_state).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     // The project-wide listing answers 501 where the authorizer owns its grants, so
     // reporting its action allowed there would promise an operation that refuses.
-    let subtree_answers = authorizer.grants().is_none();
+    let subtree_answers = state.authz.grants().is_none();
     let actions: Vec<CatalogProjectAction> = CatalogProjectAction::variants()
         .iter()
         .filter(|action| {
@@ -471,7 +443,8 @@ async fn authorize_get_project_actions<C: CatalogStore>(
         .collect();
     let can_see_permission = CatalogProjectAction::GetMetadata;
 
-    let results = authorizer
+    let results = state
+        .authz
         .are_allowed_project_actions_vec(
             request_metadata,
             for_user.as_ref(),
@@ -546,7 +519,7 @@ async fn authorize_get_warehouse_actions<A: Authorizer, C: CatalogStore, S: Secr
     for_user_api: Option<APIUserOrRole>,
     warehouse_id: WarehouseId,
 ) -> Result<Vec<CatalogWarehouseAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     let warehouse = resolve_warehouse_by_id(
         state,
         CachePolicy::Skip,
@@ -599,7 +572,7 @@ async fn authorize_get_namespace_actions<A: Authorizer, C: CatalogStore, S: Secr
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
 ) -> Result<Vec<CatalogNamespaceAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     let namespace =
         resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id).await?;
     allowed_actions(&state.authz, request_metadata, namespace, for_user.as_ref()).await
@@ -643,7 +616,7 @@ async fn authorize_get_table_actions<A: Authorizer, C: CatalogStore, S: SecretSt
     warehouse_id: WarehouseId,
     table_id: TableId,
 ) -> Result<Vec<CatalogTableAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     let table = resolve_table_by_id(
         state,
         CachePolicy::Use,
@@ -693,7 +666,7 @@ async fn authorize_get_view_actions<A: Authorizer, C: CatalogStore, S: SecretSto
     warehouse_id: WarehouseId,
     view_id: ViewId,
 ) -> Result<Vec<CatalogViewAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     let view = resolve_view_by_id(
         state,
         CachePolicy::Use,
@@ -747,7 +720,7 @@ async fn authorize_get_generic_table_actions<A: Authorizer, C: CatalogStore, S: 
     warehouse_id: WarehouseId,
     generic_table_id: GenericTableId,
 ) -> Result<Vec<CatalogGenericTableAction>, AuthZError> {
-    let for_user = resolve_principal::<C>(for_user_api, state.catalog.clone()).await?;
+    let for_user = resolve_for_user(state, for_user_api).await?;
     let generic_table = resolve_generic_table_by_id(
         state,
         CachePolicy::Use,
