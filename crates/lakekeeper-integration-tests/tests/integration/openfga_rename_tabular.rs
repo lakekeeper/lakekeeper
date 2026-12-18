@@ -612,13 +612,11 @@ mod rename_tabular {
                 )
             };
 
+            // Both ends refuse a role; the moved table answers first.
             for (from, to) in [("open", "managed"), ("managed", "open")] {
                 let err = move_table(&role_md, from, to).await.unwrap_err();
                 assert_eq!(err.error.code, 403, "{from} -> {to}: {err:?}");
-                assert_eq!(
-                    err.error.r#type, "NamespaceActionForbidden",
-                    "{from} -> {to}"
-                );
+                assert_eq!(err.error.r#type, "TableActionForbidden", "{from} -> {to}");
             }
             let (status, body) = post_namespace_managed_access(&ctx, &role_md, open, true).await;
             assert_eq!(status, 400, "{body}");
