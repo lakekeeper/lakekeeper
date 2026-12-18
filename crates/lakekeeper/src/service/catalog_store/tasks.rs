@@ -21,7 +21,7 @@ use crate::{
         impl_error_stack_methods, impl_from_with_detail,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, MaterializedTick, PickTaskRequest,
+            CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovableTask, PickTaskRequest,
             ProjectTaskScheduleState, ResolvedTaskEntity, RetryDecision, Task, TaskAttemptId,
             TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInfo, TaskInput,
             TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
@@ -271,6 +271,15 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> Result<()> {
         Self::run_tasks_at_impl(task_ids, scheduled_for, transaction).await
+    }
+
+    /// Locks the tasks among `task_ids` until the transaction ends, so that none of them changes
+    /// its state before [`Self::run_tasks_at`] moves them. Returns those that it moves.
+    async fn lock_tasks_for_run_at(
+        task_ids: &[TaskId],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> Result<HashMap<TaskId, MovableTask>> {
+        Self::lock_tasks_for_run_at_impl(task_ids, transaction).await
     }
 
     /// Get task details by task id.

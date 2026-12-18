@@ -6,8 +6,9 @@ use std::sync::{Arc, LazyLock};
 use iceberg::spec::{Schema, UnboundPartitionSpec};
 use iceberg_ext::catalog::rest::CreateTableRequest;
 use lakekeeper::{
+    WarehouseId,
     api::{
-        RequestMetadata,
+        ApiContext, RequestMetadata,
         iceberg::{
             types::Prefix,
             v1::{DataAccess, NamespaceParameters, tables::TablesService as _},
@@ -25,20 +26,21 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        CatalogTaskOps, CatalogWarehouseOps as _, TableId, WarehouseStatus, WriteTransaction,
-        authz::{AllowAllAuthorizer, tests::HidingAuthorizer},
+        ArcProjectId, CatalogTaskOps, CatalogWarehouseOps as _, State, TableId, WarehouseStatus,
+        WriteTransaction,
+        authz::{AllowAllAuthorizer, Authorizer, tests::HidingAuthorizer},
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            QueueRegistration, QueueScope, TaskConfig, TaskData, TaskQueueName, TaskQueueRegistry,
-            UserConfiguration, UserScheduling, WarehouseTaskEntityId,
+            QueueRegistration, QueueScope, TaskConfig, TaskData, TaskEntity, TaskId, TaskQueueName,
+            TaskQueueRegistry, UserConfiguration, UserScheduling, WarehouseTaskEntityId,
         },
         warehouse_cache::WAREHOUSE_CACHE,
     },
 };
 use lakekeeper_integration_tests::{
-    create_ns, memory_io_profile, random_request_metadata, setup_with_registry,
+    create_ns, enqueue_task, memory_io_profile, random_request_metadata, setup_with_registry,
 };
-use lakekeeper_storage_postgres::PostgresBackend;
+use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -100,6 +102,26 @@ impl TaskConfig for RejectingSchedulableConfig {
     }
 }
 
+/// Registers [`TEST_QUEUE_NAME`], a warehouse queue with user scheduling and configuration
+/// enabled.
+async fn register_schedulable_test_queue(registry: &TaskQueueRegistry) {
+    registry
+        .register_queue::<TestSchedulableConfig, TestSchedulablePayload>(QueueRegistration {
+            queue_name: &TEST_QUEUE_NAME,
+            worker_fn: Arc::new(|_| Box::pin(async {})),
+            num_workers: 0,
+            scope: QueueScope::Warehouse,
+            #[cfg(feature = "open-api")]
+            user_scheduling: UserScheduling::Enabled {
+                payload_schema: None,
+            },
+            #[cfg(not(feature = "open-api"))]
+            user_scheduling: UserScheduling::Enabled,
+            user_configuration: UserConfiguration::Enabled,
+        })
+        .await;
+}
+
 fn build_schema() -> Schema {
     use iceberg::spec::{NestedField, PrimitiveType};
     Schema::builder()
@@ -125,21 +147,7 @@ async fn schedule_then_409_then_runnow(pool: PgPool) {
     )
     .await;
 
-    registry
-        .register_queue::<TestSchedulableConfig, TestSchedulablePayload>(QueueRegistration {
-            queue_name: &TEST_QUEUE_NAME,
-            worker_fn: Arc::new(|_| Box::pin(async {})),
-            num_workers: 0,
-            scope: QueueScope::Warehouse,
-            #[cfg(feature = "open-api")]
-            user_scheduling: UserScheduling::Enabled {
-                payload_schema: None,
-            },
-            #[cfg(not(feature = "open-api"))]
-            user_scheduling: UserScheduling::Enabled,
-            user_configuration: UserConfiguration::Enabled,
-        })
-        .await;
+    register_schedulable_test_queue(&registry).await;
 
     let warehouse_id = warehouse.warehouse_id;
     let ns = create_ns(ctx.clone(), warehouse_id.to_string(), "ns1".to_string()).await;
@@ -543,21 +551,7 @@ async fn schedule_missing_table_returns_404(pool: PgPool) {
     )
     .await;
 
-    registry
-        .register_queue::<TestSchedulableConfig, TestSchedulablePayload>(QueueRegistration {
-            queue_name: &TEST_QUEUE_NAME,
-            worker_fn: Arc::new(|_| Box::pin(async {})),
-            num_workers: 0,
-            scope: QueueScope::Warehouse,
-            #[cfg(feature = "open-api")]
-            user_scheduling: UserScheduling::Enabled {
-                payload_schema: None,
-            },
-            #[cfg(not(feature = "open-api"))]
-            user_scheduling: UserScheduling::Enabled,
-            user_configuration: UserConfiguration::Enabled,
-        })
-        .await;
+    register_schedulable_test_queue(&registry).await;
 
     let err = ApiServer::schedule_task(
         warehouse.warehouse_id,
@@ -714,16 +708,11 @@ async fn set_config_refused_by_check_config_is_not_stored(pool: PgPool) {
     assert_eq!(stored.queue_config.config, serde_json::json!({"level": 2}));
 
     // Project route: the same check applies.
-    let project_metadata = || {
-        let mut request_metadata = random_request_metadata();
-        request_metadata.with_project_id((*warehouse.project_id).clone());
-        request_metadata
-    };
     let err = ApiServer::set_project_task_queue_config(
         &STRICT_PROJECT_QUEUE_NAME,
         set_config_request(0),
         ctx.clone(),
-        project_metadata(),
+        project_metadata(&warehouse.project_id),
     )
     .await
     .expect_err("project route: level 0 must be refused");
@@ -738,7 +727,7 @@ async fn set_config_refused_by_check_config_is_not_stored(pool: PgPool) {
     let stored = ApiServer::get_project_task_queue_config(
         &STRICT_PROJECT_QUEUE_NAME,
         ctx,
-        project_metadata(),
+        project_metadata(&warehouse.project_id),
     )
     .await
     .unwrap();
@@ -780,11 +769,13 @@ async fn get_config_of_unregistered_queue_returns_404(pool: PgPool) {
         expected
     );
 
-    let mut project_metadata = random_request_metadata();
-    project_metadata.with_project_id((*warehouse.project_id).clone());
-    let err = ApiServer::get_project_task_queue_config(&unknown, ctx, project_metadata)
-        .await
-        .expect_err("project route: unknown queue must not return 2xx");
+    let err = ApiServer::get_project_task_queue_config(
+        &unknown,
+        ctx,
+        project_metadata(&warehouse.project_id),
+    )
+    .await
+    .expect_err("project route: unknown queue must not return 2xx");
     assert_eq!(
         (err.error.code, err.error.r#type, err.error.message),
         expected
@@ -982,21 +973,7 @@ async fn scheduling_for_a_hidden_table_is_not_found(pool: PgPool) {
         None,
     )
     .await;
-    registry
-        .register_queue::<TestSchedulableConfig, TestSchedulablePayload>(QueueRegistration {
-            queue_name: &TEST_QUEUE_NAME,
-            worker_fn: Arc::new(|_| Box::pin(async {})),
-            num_workers: 0,
-            scope: QueueScope::Warehouse,
-            #[cfg(feature = "open-api")]
-            user_scheduling: UserScheduling::Enabled {
-                payload_schema: None,
-            },
-            #[cfg(not(feature = "open-api"))]
-            user_scheduling: UserScheduling::Enabled,
-            user_configuration: UserConfiguration::Enabled,
-        })
-        .await;
+    register_schedulable_test_queue(&registry).await;
     let warehouse_id = warehouse.warehouse_id;
     let ns = create_ns(ctx.clone(), warehouse_id.to_string(), "ns1".to_string()).await;
     let table = CatalogServer::create_table(
@@ -1067,21 +1044,7 @@ async fn task_details_refresh_the_warehouse(pool: PgPool) {
         None,
     )
     .await;
-    registry
-        .register_queue::<TestSchedulableConfig, TestSchedulablePayload>(QueueRegistration {
-            queue_name: &TEST_QUEUE_NAME,
-            worker_fn: Arc::new(|_| Box::pin(async {})),
-            num_workers: 0,
-            scope: QueueScope::Warehouse,
-            #[cfg(feature = "open-api")]
-            user_scheduling: UserScheduling::Enabled {
-                payload_schema: None,
-            },
-            #[cfg(not(feature = "open-api"))]
-            user_scheduling: UserScheduling::Enabled,
-            user_configuration: UserConfiguration::Enabled,
-        })
-        .await;
+    register_schedulable_test_queue(&registry).await;
     let warehouse_id = warehouse.warehouse_id;
     let ns = create_ns(ctx.clone(), warehouse_id.to_string(), "ns1".to_string()).await;
     let table = CatalogServer::create_table(
@@ -1199,7 +1162,8 @@ impl TaskConfig for UnconfigurableProjectConfig {
     }
 }
 
-/// Registers a warehouse and a project queue, both with configuration disabled.
+/// Registers a warehouse and a project queue, both with user scheduling and configuration
+/// disabled.
 async fn register_unconfigurable_queues(registry: &TaskQueueRegistry) {
     registry
         .register_queue::<UnconfigurableWarehouseConfig, TestSchedulablePayload>(
@@ -1243,11 +1207,6 @@ async fn config_of_queue_without_user_configuration_is_not_found(pool: PgPool) {
     .await;
     register_unconfigurable_queues(&registry).await;
     let warehouse_id = warehouse.warehouse_id;
-    let project_metadata = || {
-        let mut request_metadata = random_request_metadata();
-        request_metadata.with_project_id((*warehouse.project_id).clone());
-        request_metadata
-    };
     let request = || SetTaskQueueConfigRequest {
         queue_config: QueueConfig::from_json(serde_json::json!({})),
         max_seconds_since_last_heartbeat: Some(1),
@@ -1301,9 +1260,13 @@ async fn config_of_queue_without_user_configuration_is_not_found(pool: PgPool) {
 
     // Project routes.
     let queue_name = &*UNCONFIGURABLE_PROJECT_QUEUE_NAME;
-    let err = ApiServer::get_project_task_queue_config(queue_name, ctx.clone(), project_metadata())
-        .await
-        .expect_err("project route: GET must not return 2xx");
+    let err = ApiServer::get_project_task_queue_config(
+        queue_name,
+        ctx.clone(),
+        project_metadata(&warehouse.project_id),
+    )
+    .await
+    .expect_err("project route: GET must not return 2xx");
     assert_eq!(
         (err.error.code, err.error.r#type, err.error.message),
         not_found(404, queue_name)
@@ -1312,7 +1275,7 @@ async fn config_of_queue_without_user_configuration_is_not_found(pool: PgPool) {
         queue_name,
         request(),
         ctx.clone(),
-        project_metadata(),
+        project_metadata(&warehouse.project_id),
     )
     .await
     .expect_err("project route: SET must not return 2xx");
@@ -1361,5 +1324,524 @@ async fn queue_without_user_configuration_is_listed_in_server_info(pool: PgPool)
             "test_unconfigurable_project",
             "test_unconfigurable_warehouse",
         ]
+    );
+}
+
+type Ctx<A> = ApiContext<State<A, PostgresBackend, SecretsState>>;
+
+/// Applies `action` to `task_ids` through the warehouse route.
+async fn control_tasks<A: Authorizer + Clone>(
+    ctx: &Ctx<A>,
+    warehouse_id: WarehouseId,
+    action: ControlTaskAction,
+    task_ids: Vec<TaskId>,
+) -> lakekeeper::api::Result<()> {
+    ApiServer::control_tasks(
+        warehouse_id,
+        ControlTasksRequest { action, task_ids },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+}
+
+/// Request metadata that names the project `project_id`.
+fn project_metadata(project_id: &ArcProjectId) -> RequestMetadata {
+    let mut request_metadata = random_request_metadata();
+    request_metadata.with_project_id((**project_id).clone());
+    request_metadata
+}
+
+/// Applies `action` to `task_ids` through the project route.
+async fn control_project_tasks<A: Authorizer + Clone>(
+    ctx: &Ctx<A>,
+    project_id: &ArcProjectId,
+    action: ControlTaskAction,
+    task_ids: Vec<TaskId>,
+) -> lakekeeper::api::Result<()> {
+    ApiServer::control_project_tasks(
+        ControlTasksRequest { action, task_ids },
+        ctx.clone(),
+        project_metadata(project_id),
+    )
+    .await
+}
+
+/// When the task `task_id` of the warehouse is due.
+async fn scheduled_for(
+    ctx: &Ctx<AllowAllAuthorizer>,
+    warehouse_id: WarehouseId,
+    task_id: TaskId,
+) -> chrono::DateTime<chrono::Utc> {
+    ApiServer::get_task_details(
+        warehouse_id,
+        task_id,
+        GetTaskDetailsQuery { num_attempts: None },
+        ctx.clone(),
+        random_request_metadata(),
+    )
+    .await
+    .unwrap()
+    .task
+    .scheduled_for
+}
+
+/// When the task `task_id` of the project is due.
+async fn project_task_scheduled_for(
+    ctx: &Ctx<AllowAllAuthorizer>,
+    project_id: &ArcProjectId,
+    task_id: TaskId,
+) -> chrono::DateTime<chrono::Utc> {
+    ApiServer::get_project_task_details(
+        task_id,
+        GetTaskDetailsQuery { num_attempts: None },
+        ctx.clone(),
+        project_metadata(project_id),
+    )
+    .await
+    .unwrap()
+    .task
+    .scheduled_for
+}
+
+static NOT_USER_SCHEDULABLE_QUEUE_NAME: LazyLock<TaskQueueName> =
+    LazyLock::new(|| "test_not_user_schedulable".into());
+static NOT_USER_SCHEDULABLE_QUEUE_LEGACY_NAME: LazyLock<TaskQueueName> =
+    LazyLock::new(|| "test_not_user_schedulable_legacy".into());
+
+/// A queue that also answers to a legacy name. The tests register it with
+/// [`register_warehouse_queue`]: user scheduling disabled, configuration enabled.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(lakekeeper::utoipa::ToSchema))]
+struct NotUserSchedulableConfig {}
+
+impl TaskConfig for NotUserSchedulableConfig {
+    fn queue_name() -> &'static TaskQueueName {
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME
+    }
+    fn max_time_since_last_heartbeat() -> chrono::Duration {
+        chrono::Duration::seconds(60)
+    }
+    fn legacy_queue_names() -> Vec<&'static TaskQueueName> {
+        vec![&NOT_USER_SCHEDULABLE_QUEUE_LEGACY_NAME]
+    }
+}
+
+/// A `run-at` that moves a task of a queue without user scheduling to a later time is refused,
+/// and no task of the request moves. Such a task moves to an earlier time, also one in the
+/// future. A task of a queue with user scheduling moves to a later time.
+#[lakekeeper_storage_postgres::db_test]
+async fn run_at_later_than_due_is_refused_for_queue_without_user_scheduling(pool: PgPool) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_schedulable_test_queue(&registry).await;
+    register_warehouse_queue::<NotUserSchedulableConfig>(
+        &registry,
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+    )
+    .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let entity = TaskEntity::Warehouse { warehouse_id };
+    let due = (chrono::Utc::now() + chrono::Duration::days(2)).trunc_subsecs(0);
+    let user_schedulable = enqueue_task(
+        ctx.clone(),
+        &TEST_QUEUE_NAME,
+        &warehouse.project_id,
+        entity.clone(),
+        Some(due),
+    )
+    .await;
+    let not_user_schedulable = enqueue_task(
+        ctx.clone(),
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+        &warehouse.project_id,
+        entity,
+        Some(due),
+    )
+    .await;
+
+    let later = due + chrono::Duration::days(1);
+    let err = control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: later,
+        },
+        vec![user_schedulable, not_user_schedulable],
+    )
+    .await
+    .expect_err("run-at later than due on a task of a queue without user scheduling");
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            400,
+            "TaskCannotBeMovedLater".to_string(),
+            format!(
+                "Task '{not_user_schedulable}' of queue 'test_not_user_schedulable' is scheduled \
+                 for {due}. A task of this queue cannot be moved to a later time in the future."
+            )
+        )
+    );
+    assert_eq!(
+        scheduled_for(&ctx, warehouse_id, user_schedulable).await,
+        due
+    );
+    assert_eq!(
+        scheduled_for(&ctx, warehouse_id, not_user_schedulable).await,
+        due
+    );
+
+    control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: later,
+        },
+        vec![user_schedulable],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scheduled_for(&ctx, warehouse_id, user_schedulable).await,
+        later
+    );
+
+    let earlier = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(0);
+    control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: earlier,
+        },
+        vec![not_user_schedulable],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scheduled_for(&ctx, warehouse_id, not_user_schedulable).await,
+        earlier
+    );
+}
+
+/// A `run-at` more than 365 days in the future is refused on a queue with user scheduling, and
+/// the task does not move.
+#[lakekeeper_storage_postgres::db_test]
+async fn run_at_beyond_the_schedule_horizon_is_refused(pool: PgPool) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_schedulable_test_queue(&registry).await;
+    let warehouse_id = warehouse.warehouse_id;
+    let due = (chrono::Utc::now() + chrono::Duration::days(2)).trunc_subsecs(0);
+    let task_id = enqueue_task(
+        ctx.clone(),
+        &TEST_QUEUE_NAME,
+        &warehouse.project_id,
+        TaskEntity::Warehouse { warehouse_id },
+        Some(due),
+    )
+    .await;
+
+    let too_late = (chrono::Utc::now() + chrono::Duration::days(366)).trunc_subsecs(0);
+    let err = control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: too_late,
+        },
+        vec![task_id],
+    )
+    .await
+    .expect_err("run-at more than 365 days in the future");
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            400,
+            "ScheduledForTooFarInFuture".to_string(),
+            format!(
+                "`scheduled-for` cannot be more than 365 days in the future (got {too_late}). \
+                 Use a closer timestamp."
+            )
+        )
+    );
+    assert_eq!(scheduled_for(&ctx, warehouse_id, task_id).await, due);
+}
+
+/// A task stored under the legacy name of a queue without user scheduling cannot be moved to a
+/// later time. The error names the queue by its current name.
+#[lakekeeper_storage_postgres::db_test]
+async fn run_at_later_than_due_is_refused_for_task_under_legacy_queue_name(pool: PgPool) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_warehouse_queue::<NotUserSchedulableConfig>(
+        &registry,
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+    )
+    .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let due = (chrono::Utc::now() + chrono::Duration::days(2)).trunc_subsecs(0);
+    let task_id = enqueue_task(
+        ctx.clone(),
+        &NOT_USER_SCHEDULABLE_QUEUE_LEGACY_NAME,
+        &warehouse.project_id,
+        TaskEntity::Warehouse { warehouse_id },
+        Some(due),
+    )
+    .await;
+
+    let err = control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: due + chrono::Duration::hours(1),
+        },
+        vec![task_id],
+    )
+    .await
+    .expect_err("run-at later than due on a task under a legacy queue name");
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            400,
+            "TaskCannotBeMovedLater".to_string(),
+            format!(
+                "Task '{task_id}' of queue 'test_not_user_schedulable' is scheduled for {due}. A \
+                 task of this queue cannot be moved to a later time in the future."
+            )
+        )
+    );
+    assert_eq!(scheduled_for(&ctx, warehouse_id, task_id).await, due);
+}
+
+/// Authorization runs first: on either route, a caller who may not control a task gets the
+/// authorization error for a `run-at` in the future, also when the task's queue has user
+/// scheduling disabled. `TaskCannotBeMovedLater` would tell that caller when the task is due.
+#[lakekeeper_storage_postgres::db_test]
+async fn run_at_without_permission_is_forbidden_for_queue_without_user_scheduling(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_warehouse_queue::<NotUserSchedulableConfig>(
+        &registry,
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+    )
+    .await;
+    register_unconfigurable_queues(&registry).await;
+    let warehouse_id = warehouse.warehouse_id;
+    let project_id = &warehouse.project_id;
+    let warehouse_task = enqueue_task(
+        ctx.clone(),
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+        project_id,
+        TaskEntity::Warehouse { warehouse_id },
+        None,
+    )
+    .await;
+    let project_task = enqueue_task(
+        ctx.clone(),
+        &UNCONFIGURABLE_PROJECT_QUEUE_NAME,
+        project_id,
+        TaskEntity::Project,
+        None,
+    )
+    .await;
+    authz.block_action("warehouse:ControlAllTasks");
+    authz.block_action("project:ControlProjectTasks");
+    let later = chrono::Utc::now() + chrono::Duration::hours(1);
+    let run_later = || ControlTaskAction::RunAt {
+        scheduled_for: later,
+    };
+
+    let err = control_tasks(&ctx, warehouse_id, run_later(), vec![warehouse_task])
+        .await
+        .expect_err("warehouse route: run-at without permission");
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            403,
+            "WarehouseActionForbidden".to_string(),
+            format!("Warehouse action `control_all_tasks` forbidden on warehouse `{warehouse_id}`")
+        )
+    );
+    let err = control_project_tasks(&ctx, project_id, run_later(), vec![project_task])
+        .await
+        .expect_err("project route: run-at without permission");
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            403,
+            "ProjectActionForbidden".to_string(),
+            format!("Project action `control_project_tasks` forbidden on project `{project_id}`")
+        )
+    );
+}
+
+/// The project route refuses a `run-at` that moves a task of a project queue without user
+/// scheduling to a later time, and the task does not move. An earlier time moves it.
+#[lakekeeper_storage_postgres::db_test]
+async fn project_run_at_later_than_due_is_refused_for_queue_without_user_scheduling(pool: PgPool) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_unconfigurable_queues(&registry).await;
+    let project_id = &warehouse.project_id;
+    let due = (chrono::Utc::now() + chrono::Duration::days(2)).trunc_subsecs(0);
+    let task_id = enqueue_task(
+        ctx.clone(),
+        &UNCONFIGURABLE_PROJECT_QUEUE_NAME,
+        project_id,
+        TaskEntity::Project,
+        Some(due),
+    )
+    .await;
+
+    let err = control_project_tasks(
+        &ctx,
+        project_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: due + chrono::Duration::days(1),
+        },
+        vec![task_id],
+    )
+    .await
+    .expect_err("run-at later than due on a task of a queue without user scheduling");
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            400,
+            "TaskCannotBeMovedLater".to_string(),
+            format!(
+                "Task '{task_id}' of queue 'test_unconfigurable_project' is scheduled for {due}. A \
+                 task of this queue cannot be moved to a later time in the future."
+            )
+        )
+    );
+    assert_eq!(
+        project_task_scheduled_for(&ctx, project_id, task_id).await,
+        due
+    );
+
+    let earlier = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(0);
+    control_project_tasks(
+        &ctx,
+        project_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: earlier,
+        },
+        vec![task_id],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        project_task_scheduled_for(&ctx, project_id, task_id).await,
+        earlier
+    );
+}
+
+/// The project route refuses a `run-at` more than 365 days in the future, and the task does not
+/// move.
+#[lakekeeper_storage_postgres::db_test]
+async fn project_run_at_beyond_the_schedule_horizon_is_refused(pool: PgPool) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_unconfigurable_queues(&registry).await;
+    let project_id = &warehouse.project_id;
+    let due = (chrono::Utc::now() + chrono::Duration::days(2)).trunc_subsecs(0);
+    let task_id = enqueue_task(
+        ctx.clone(),
+        &UNCONFIGURABLE_PROJECT_QUEUE_NAME,
+        project_id,
+        TaskEntity::Project,
+        Some(due),
+    )
+    .await;
+
+    let too_late = (chrono::Utc::now() + chrono::Duration::days(366)).trunc_subsecs(0);
+    let err = control_project_tasks(
+        &ctx,
+        project_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: too_late,
+        },
+        vec![task_id],
+    )
+    .await
+    .expect_err("run-at more than 365 days in the future");
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            400,
+            "ScheduledForTooFarInFuture".to_string(),
+            format!(
+                "`scheduled-for` cannot be more than 365 days in the future (got {too_late}). \
+                 Use a closer timestamp."
+            )
+        )
+    );
+    assert_eq!(
+        project_task_scheduled_for(&ctx, project_id, task_id).await,
+        due
     );
 }

@@ -159,9 +159,8 @@ pub struct ScheduleTaskRequest {
     /// `400` from the pre-check.
     pub entity: WarehouseTaskEntityId,
     /// When the task should run. Omit (or pass `null`) to run on the next
-    /// worker poll. RFC 3339 / ISO 8601 format. Must be within roughly one
-    /// year of now; further-out values return
-    /// `400 ScheduledForTooFarInFuture`.
+    /// worker poll. RFC 3339 / ISO 8601 format. Fails with
+    /// `400 ScheduledForTooFarInFuture` for a time more than 365 days in the future.
     #[serde(default)]
     #[cfg_attr(feature = "open-api", schema(example = "2026-12-31T23:59:59Z"))]
     pub scheduled_for: Option<chrono::DateTime<chrono::Utc>>,

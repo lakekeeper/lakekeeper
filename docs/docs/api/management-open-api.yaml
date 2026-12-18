@@ -2099,7 +2099,11 @@ paths:
       tags:
         - tasks
       summary: Control a set of Project-level tasks by their IDs (e.g., cancel, request stop, run now)
-      description: Accepts at most 100 task IDs in one request.
+      description: |-
+        Accepts at most 100 task IDs in one request. `run-at` fails with
+        `400 ScheduledForTooFarInFuture` for a time more than 365 days in the future, and with
+        `400 TaskCannotBeMovedLater` when it moves a task of a queue without a schedule endpoint
+        to a time in the future later than the one the task is scheduled for.
       operationId: control_project_tasks
       parameters:
         - name: x-project-id
@@ -7863,7 +7867,11 @@ paths:
       tags:
         - tasks
       summary: Control a set of tasks by their IDs (e.g., cancel, request stop, run now)
-      description: Accepts at most 100 task IDs in one request.
+      description: |-
+        Accepts at most 100 task IDs in one request. `run-at` fails with
+        `400 ScheduledForTooFarInFuture` for a time more than 365 days in the future, and with
+        `400 TaskCannotBeMovedLater` when it moves a task of a queue without a schedule endpoint
+        to a time in the future later than the one the task is scheduled for.
       operationId: control_tasks
       parameters:
         - name: warehouse_id
@@ -9082,6 +9090,8 @@ components:
         Run the task at the specified time, moving the `scheduled_for` time to the provided timestamp.
         Affects only tasks in `Scheduled` or `Stopping` state.
         Timestamps must be in RFC 3339 format.
+        A task of a queue without a schedule endpoint cannot move to a time in the future later
+        than the one it is scheduled for.
       required:
         - scheduled-for
         - action-type
@@ -16009,9 +16019,8 @@ components:
           format: date-time
           description: |-
             When the task should run. Omit (or pass `null`) to run on the next
-            worker poll. RFC 3339 / ISO 8601 format. Must be within roughly one
-            year of now; further-out values return
-            `400 ScheduledForTooFarInFuture`.
+            worker poll. RFC 3339 / ISO 8601 format. Fails with
+            `400 ScheduledForTooFarInFuture` for a time more than 365 days in the future.
           example: 2026-12-31T23:59:59Z
     ScheduleTaskResponse:
       type: object
@@ -18089,13 +18098,15 @@ components:
           description: |-
             How often to run the cleanup task in ISO8601 duration format. Defaults to once a day (P1D).
             Values below 1 day are raised to 1 day; values above 100 years are lowered to 100 years.
-          example: PT1H30M45.5S
+          example: P1D
         retention-period:
           type:
             - string
             - 'null'
-          description: How long to retain task logs before deletion in ISO8601 duration format. Defaults to 90 days.
-          example: PT1H30M45.5S
+          description: |-
+            How long to retain task logs before deletion in ISO8601 duration format. Defaults to 90 days.
+            Values below 1 day are raised to 1 day.
+          example: P30D
     TaskStatus:
       type: string
       enum:

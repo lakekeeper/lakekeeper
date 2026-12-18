@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use itertools::Itertools;
@@ -13,12 +13,13 @@ use lakekeeper::{
         TableId, ViewId,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, RetryDecision,
-            RetryPolicy, ScheduleTaskMetadata, TASK_ATTEMPT_ALREADY_COMPLETED_ERROR_TYPE,
-            TASK_ATTEMPT_ALREADY_FAILED_ERROR_TYPE, Task, TaskAttemptId, TaskCheckState,
-            TaskEntity, TaskId, TaskInput, TaskIntermediateStatus, TaskMetadata, TaskOutcome,
-            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResourceDemandRange,
-            TaskScheduleId, WarehouseTaskEntityId, given_up_message, record_timed_out_attempt,
+            CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, MovableTask,
+            RetryDecision, RetryPolicy, ScheduleTaskMetadata,
+            TASK_ATTEMPT_ALREADY_COMPLETED_ERROR_TYPE, TASK_ATTEMPT_ALREADY_FAILED_ERROR_TYPE,
+            Task, TaskAttemptId, TaskCheckState, TaskEntity, TaskId, TaskInput,
+            TaskIntermediateStatus, TaskMetadata, TaskOutcome, TaskQueueDemand,
+            TaskQueueDemandRequest, TaskQueueName, TaskResourceDemandRange, TaskScheduleId,
+            WarehouseTaskEntityId, given_up_message, record_timed_out_attempt,
         },
     },
 };
@@ -1631,6 +1632,45 @@ pub(crate) async fn reschedule_tasks_for(
     })?;
 
     Ok(())
+}
+
+/// Locks every row of `task_ids` until the transaction ends, so that no task changes its state
+/// before [`reschedule_tasks_for`] moves it. Returns the tasks that it moves, those in the
+/// `scheduled` or `should-stop` state.
+pub(crate) async fn lock_tasks_for_run_at(
+    transaction: &mut PgConnection,
+    task_ids: &[TaskId],
+) -> lakekeeper::api::Result<HashMap<TaskId, MovableTask>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT
+            task_id,
+            queue_name,
+            scheduled_for,
+            status IN ('should-stop', 'scheduled') AS "movable!"
+        FROM task
+        WHERE task_id = ANY($1)
+        FOR UPDATE
+        "#,
+        &task_ids.iter().map(|s| **s).collect_vec(),
+    )
+    .fetch_all(transaction)
+    .await
+    .map_err(|e| e.into_error_model("Failed to lock tasks for run-at."))?;
+
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.movable)
+        .map(|row| {
+            (
+                TaskId::from(row.task_id),
+                MovableTask {
+                    queue_name: TaskQueueName::from(row.queue_name),
+                    scheduled_for: row.scheduled_for,
+                },
+            )
+        })
+        .collect())
 }
 
 pub(crate) async fn check_and_heartbeat_task(

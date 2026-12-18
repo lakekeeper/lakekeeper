@@ -4343,7 +4343,10 @@ pub mod v1 {
 
     /// Control a set of tasks by their IDs (e.g., cancel, request stop, run now)
     ///
-    /// Accepts at most 100 task IDs in one request.
+    /// Accepts at most 100 task IDs in one request. `run-at` fails with
+    /// `400 ScheduledForTooFarInFuture` for a time more than 365 days in the future, and with
+    /// `400 TaskCannotBeMovedLater` when it moves a task of a queue without a schedule endpoint
+    /// to a time in the future later than the one the task is scheduled for.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "tasks",
@@ -4514,7 +4517,10 @@ pub mod v1 {
 
     /// Control a set of Project-level tasks by their IDs (e.g., cancel, request stop, run now)
     ///
-    /// Accepts at most 100 task IDs in one request.
+    /// Accepts at most 100 task IDs in one request. `run-at` fails with
+    /// `400 ScheduledForTooFarInFuture` for a time more than 365 days in the future, and with
+    /// `400 TaskCannotBeMovedLater` when it moves a task of a queue without a schedule endpoint
+    /// to a time in the future later than the one the task is scheduled for.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "tasks",

@@ -78,7 +78,7 @@ use lakekeeper::{
         },
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, MaterializedTick, PickTaskRequest,
+            CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovableTask, PickTaskRequest,
             ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
             TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
             TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
@@ -142,10 +142,10 @@ use crate::{
         cancel_scheduled_tasks, check_and_heartbeat_task, cleanup_task_logs_older_than,
         delete_task_schedule, delete_warehouse_task_schedules, enqueue_task, get_task_details,
         get_task_queue_config, list_project_task_schedule_states, list_task_schedules, list_tasks,
-        materialize_due_task_schedules, pick_task_with_retry_policy, queue_task_batch,
-        record_failure, record_success, reparent_pending_task, request_tasks_stop,
-        reschedule_tasks_for, resolve_tasks, set_task_queue_config, task_queue_demand,
-        task_queue_oldest_due, trigger_task_schedule, upsert_task_schedule,
+        lock_tasks_for_run_at, materialize_due_task_schedules, pick_task_with_retry_policy,
+        queue_task_batch, record_failure, record_success, reparent_pending_task,
+        request_tasks_stop, reschedule_tasks_for, resolve_tasks, set_task_queue_config,
+        task_queue_demand, task_queue_oldest_due, trigger_task_schedule, upsert_task_schedule,
     },
     user::{create_or_update_user, delete_user, list_users, search_user},
     warehouse::{
@@ -1677,6 +1677,13 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> Result<()> {
         reschedule_tasks_for(&mut *transaction, task_ids, scheduled_for).await
+    }
+
+    async fn lock_tasks_for_run_at_impl(
+        task_ids: &[TaskId],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> Result<HashMap<TaskId, MovableTask>> {
+        lock_tasks_for_run_at(&mut *transaction, task_ids).await
     }
 
     async fn set_task_queue_config_impl(
