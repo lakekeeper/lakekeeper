@@ -230,6 +230,10 @@ pub(crate) async fn list_tables_needing_measurement(
     limit: i64,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<Vec<TableNeedingMeasurement>> {
+    // The first page starts at the nil UUID, the smallest id, so it needs no `IS NULL` branch.
+    let Some(from) = after.map_or(Some(0), |id| id.as_u128().checked_add(1)) else {
+        return Ok(Vec::new());
+    };
     let rows = sqlx::query!(
         r#"
         SELECT t.tabular_id AS table_id,
@@ -245,14 +249,13 @@ pub(crate) async fn list_tables_needing_measurement(
           AND t.typ = 'table'
           AND t.metadata_location IS NOT NULL
           AND (h.table_id IS NULL OR h.measurement_version < $2)
-          AND t.tabular_id > $3
+          AND t.tabular_id >= $3
         ORDER BY t.tabular_id
         LIMIT $5
         "#,
         *warehouse_id,
         version,
-        // The nil UUID sorts before every table id, so the first page needs no `IS NULL` branch.
-        after.map_or(Uuid::nil(), |id| *id),
+        Uuid::from_u128(from),
         table_health::PROPERTY_HEALTH_ENABLED,
         limit,
     )
@@ -713,7 +716,7 @@ mod tests {
 
     use super::{
         RankToken, StoredResult, get_table_health, get_warehouse_health_totals, list_table_health,
-        rank_by_severity, write_table_health,
+        list_tables_needing_measurement, rank_by_severity, write_table_health,
     };
     use crate::{
         CatalogState,
@@ -965,6 +968,46 @@ mod tests {
             ),
             (2, 2, i64::MAX, 2, 4)
         );
+    }
+
+    /// The pages of tables to measure start at the nil UUID and end after the largest one.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn the_tables_to_measure_include_the_smallest_and_largest_ids(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        for id in [Uuid::nil(), Uuid::max()] {
+            initialize_table(
+                warehouse_id,
+                state.clone(),
+                false,
+                None,
+                Some(TableId::from(id)),
+                None,
+            )
+            .await;
+        }
+        let page = |after: Option<Uuid>| {
+            let pool = pool.clone();
+            async move {
+                let mut transaction = pool.begin().await.unwrap();
+                list_tables_needing_measurement(
+                    warehouse_id,
+                    1,
+                    after.map(TableId::from),
+                    1,
+                    &mut transaction,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|table| *table.table_id)
+                .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(page(None).await, vec![Uuid::nil()]);
+        assert_eq!(page(Some(Uuid::nil())).await, vec![Uuid::max()]);
+        assert_eq!(page(Some(Uuid::max())).await, Vec::<Uuid>::new());
     }
 
     const MEASURED_LOCATION: &str = "s3://bucket/t/metadata/00001.metadata.json";
