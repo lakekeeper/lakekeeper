@@ -39,8 +39,9 @@ use crate::{
     },
     server::{maybe_get_secret, tables::CommitContext},
     service::{
-        ArcProjectId, CatalogStore, CatalogTableHealthOps, CatalogTableOps, CatalogTaskOps,
-        CatalogWarehouseOps, NamedEntity, SecretStore, TableInfo, Transaction, WarehouseStatus,
+        ArcProjectId, CachePolicy, CatalogStore, CatalogTableHealthOps, CatalogTableOps,
+        CatalogTaskOps, CatalogWarehouseOps, NamedEntity, SecretStore, TableInfo, Transaction,
+        WarehouseStatus,
         table_health::{
             EarlierMeasurement, HealthSwitch, MEASUREMENT_VERSION, MeasureError, MeasureOutcome,
             NotMeasurableReason, PROPERTY_HEALTH_ENABLED, TableHealthWrite,
@@ -540,6 +541,12 @@ async fn run<C: CatalogStore, S: SecretStore>(
         Ok(RunEnd::Ended(scan)) => {
             finish::<C>(catalog_state, task, scan).await;
         }
+        // An expected state: retried like a failure, without an error in the log.
+        Ok(RunEnd::WarehouseInactive) => {
+            tracing::info!(%warehouse_id, %table_id, table_name, "Table health not measured: the warehouse is inactive");
+            task.record_failure::<C>(catalog_state, "Not measured: the warehouse is inactive.")
+                .await;
+        }
         Ok(RunEnd::Stopped) => {
             tracing::info!(%warehouse_id, %table_id, table_name, "Table health measurement stopped");
             task.record_failure::<C>(catalog_state, "Stopped before the measurement finished.")
@@ -709,6 +716,8 @@ fn unexpected_task_scope() -> IcebergErrorResponse {
 enum RunEnd {
     /// Nothing to measure.
     Skipped(&'static str),
+    /// The warehouse is inactive, so the table can't be read until it is active again.
+    WarehouseInactive,
     /// The scan ended with an outcome.
     Ended(ScanEnd),
     /// A stop was requested during the scan.
@@ -751,7 +760,23 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
     .await?;
     transaction.commit().await?;
     let Some(table) = tables.into_iter().find(|table| table.table_id == table_id) else {
-        return Ok(RunEnd::Skipped("The table no longer exists."));
+        // An inactive warehouse lists no tables. Read past the cache, which can lag a
+        // deactivation on another replica.
+        let warehouse = C::get_warehouse_by_id_cache_aware(
+            warehouse_id,
+            WarehouseStatus::active_and_inactive(),
+            CachePolicy::Skip,
+            catalog_state,
+        )
+        .await
+        .map_err(ErrorModel::from)?;
+        return Ok(
+            if warehouse.is_some_and(|warehouse| warehouse.status == WarehouseStatus::Inactive) {
+                RunEnd::WarehouseInactive
+            } else {
+                RunEnd::Skipped("The table no longer exists.")
+            },
+        );
     };
     let Some(metadata_location) = table.metadata_location else {
         return Ok(RunEnd::Skipped("The table is staged."));
