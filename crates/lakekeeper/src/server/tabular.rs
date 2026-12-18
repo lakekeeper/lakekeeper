@@ -203,6 +203,10 @@ pub(crate) async fn claim_no_content_idempotency_key<C: CatalogStore>(
 /// one — or, when the two happen to coincide with the source, not re-pointed at all.
 /// Nothing about that reaches the caller or shows up in an assignment listing.
 ///
+/// A rename of the source or destination namespace, or of a namespace above them, between
+/// the decision and the write passes: the ids stay, and the row lands where it would if that
+/// rename came right after this one.
+///
 /// Called before the commit, so returning here rolls the rename back.
 pub(crate) fn ensure_authorized_destination(
     authorized: NamespaceId,

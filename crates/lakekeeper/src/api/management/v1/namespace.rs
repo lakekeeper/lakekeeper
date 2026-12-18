@@ -87,6 +87,9 @@ async fn authorize_namespace_move<A: Authorizer + Clone, C: CatalogStore, S: Sec
 /// decided on: another request moved or renamed the namespace, or replaced the destination's
 /// parent, while this one was decided. A move that changes nothing succeeds.
 ///
+/// A rename of the destination's parent, or of a namespace above it, passes: the parent keeps
+/// its id, and the move lands where it would if that rename came right after the move.
+///
 /// `decided_path` is the namespace's stored path that the move was decided on, and
 /// `decided_parent` the destination's parent, `None` for the warehouse root. Called before the
 /// commit, so returning here rolls the move back.
