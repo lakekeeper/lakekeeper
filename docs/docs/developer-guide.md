@@ -585,6 +585,10 @@ export LAKEKEEPER_TEST__OPENFGA__ENDPOINT="http://localhost:36081"
 cargo nextest run --all-features --ignore-default-filter -E "test(::openfga_integration_tests::)"
 ```
 
+### Running the page-size tests
+
+A route that loads several roles by id must find all of them, however many pages of `pagination_size_max` they span. Each test named `*_at_any_page_size` names three roles. `just test-page-size` runs these tests with `LAKEKEEPER__PAGINATION_SIZE_MAX=2`, so the roles span two pages; it needs the local Postgres from the [Initial setup](#initial-setup). The `test` job of CI runs them the same way.
+
 ## Extending Authz
 
 When adding a new endpoint, you may need to extend the authorization model. Please check the [Authorization Docs](./authorization.md) for more information. For OpenFGA, perform the following steps:

@@ -132,6 +132,7 @@ Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the re
 ## Testing
 
 - Write Postgres tests with `#[lakekeeper_storage_postgres::db_test]`: it copies a migrated template database. Use `#[sqlx::test]` only for a test that needs an empty database, such as a migration test.
+- A route that loads several roles by id gets a test named `*_at_any_page_size` that names three roles. `just test-page-size`, and CI, run these tests with `LAKEKEEPER__PAGINATION_SIZE_MAX=2`.
 - Assert exact expected values. Never `assert x in (a, b)` or approximate matches — ambiguity in tests hides real bugs. If you're unsure which value is correct, find out first.
 
 ## Downstream: Lakekeeper Plus

@@ -1229,6 +1229,42 @@ async fn a_role_outside_the_project_cannot_be_granted(pool: PgPool) {
     assert_eq!(err.error.r#type, "GrantRoleNotInProject");
 }
 
+/// A grant write finds every grantee role it names, however many pages they span.
+/// `just test-page-size` runs it with a page of two roles, so its three roles span two.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_grant_write_finds_every_grantee_at_any_page_size(pool: PgPool) {
+    let f = setup(pool).await;
+    let mut grants = Vec::new();
+    for name in ["grantee-1", "grantee-2", "grantee-3"] {
+        let role = Server::create_role(
+            CreateRoleRequest {
+                name: name.to_string(),
+                description: None,
+                project_id: None,
+                provider_id: None,
+                source_id: None,
+            },
+            f.ctx.clone(),
+            f.metadata.clone(),
+        )
+        .await
+        .unwrap();
+        grants.push(GrantEntry {
+            privilege: "get_metadata".to_string(),
+            principal: UserOrRole::Role(role.id.into_api_assignee()),
+        });
+    }
+
+    Server::apply_warehouse_grants(
+        f.warehouse_id,
+        f.ctx.clone(),
+        f.metadata.clone(),
+        writes(grants),
+    )
+    .await
+    .unwrap();
+}
+
 #[lakekeeper_storage_postgres::db_test]
 async fn granting_to_an_unprovisioned_user_is_refused(pool: PgPool) {
     let f = setup(pool).await;

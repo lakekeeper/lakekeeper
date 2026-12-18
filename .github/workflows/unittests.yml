@@ -499,6 +499,13 @@ jobs:
         with:
           name: junit-pg${{ matrix.postgres-version }}
           path: target/nextest/${{ env.NEXTEST_PROFILE }}/junit.xml
+      - name: Test with a page of two roles
+        # The tests of `just test-page-size`. The same flags as the Test step reuse its build;
+        # after the junit upload, because this run writes junit.xml too.
+        run: cargo nextest run --profile ${{ env.NEXTEST_PROFILE }} --all-targets --all-features --workspace _at_any_page_size
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+          LAKEKEEPER__PAGINATION_SIZE_MAX: 2
       - name: Doc Test
         run: cargo test --no-fail-fast --doc --all-features --workspace
         env:

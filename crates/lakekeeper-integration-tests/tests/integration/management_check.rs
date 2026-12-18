@@ -1196,6 +1196,68 @@ async fn an_unknown_role_identity_is_recorded_as_invalid_request_data(pool: sqlx
         [AuthorizationFailureReason::InvalidRequestData]
     );
 }
+/// A batch check answers for every role it names, however many pages they span.
+/// `just test-page-size` runs it with a page of two roles, so its three roles span two.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_batch_check_finds_every_role_at_any_page_size(pool: sqlx::PgPool) {
+    use lakekeeper::api::management::v1::{
+        ApiServer,
+        role::{CreateRoleRequest, Service as RoleService},
+    };
+
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let metadata = RequestMetadata::new_unauthenticated();
+
+    let names = ["role-1", "role-2", "role-3"];
+    let mut checks = Vec::new();
+    for name in names {
+        let role = ApiServer::<PostgresBackend, _, _>::create_role(
+            CreateRoleRequest {
+                name: name.to_string(),
+                description: None,
+                project_id: Some((*test_warehouse.project_id).clone()),
+                provider_id: None,
+                source_id: None,
+            },
+            api_context.clone(),
+            metadata.clone(),
+        )
+        .await
+        .unwrap();
+        checks.push(CatalogActionCheckItem {
+            id: Some(name.to_string()),
+            identity: Some(UserOrRole::Role(RoleAssignee::from_role(role.id))),
+            operation: CatalogActionCheckOperation::Server {
+                action: CatalogServerAction::CreateProject {
+                    name: None,
+                    project_id: None,
+                },
+            },
+        });
+    }
+    let request = CatalogActionsBatchCheckRequest {
+        checks,
+        error_on_not_found: false,
+    };
+
+    let response = check_internal(api_context, metadata, request)
+        .await
+        .unwrap();
+    let answers: Vec<_> = response
+        .results
+        .into_iter()
+        .map(|result| (result.id, result.allowed))
+        .collect();
+    assert_eq!(answers, names.map(|name| (Some(name.to_string()), true)));
+}
 
 #[lakekeeper_storage_postgres::db_test]
 async fn test_check_internal_generic_table_operation(pool: sqlx::PgPool) {
