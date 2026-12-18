@@ -61,7 +61,7 @@ async fn setup(pool: PgPool) -> (Ctx, NamespaceIdent, lakekeeper::WarehouseId) {
         None,
     )
     .await
-    .namespace_ident()
+    .requested_namespace_ident()
     .clone();
 
     (api_context, namespace, warehouse_id)
@@ -608,7 +608,7 @@ async fn test_rename_generic_table_cross_namespace(pool: PgPool) {
         None,
     )
     .await
-    .namespace_ident()
+    .requested_namespace_ident()
     .clone();
 
     CatalogServer::create_generic_table(
@@ -674,7 +674,7 @@ async fn move_generic_table_setup(
     let source_ns = create_ns(ctx.clone(), prefix.clone(), "from_ns".to_string())
         .await
         .namespace;
-    let dest_ns = create_ns(ctx.clone(), prefix.clone(), "to_ns".to_string())
+    let dest_ns = create_ns(ctx.clone(), prefix.clone(), "To_Ns".to_string())
         .await
         .namespace;
     CatalogServer::create_generic_table(
@@ -761,8 +761,58 @@ async fn test_move_generic_table_without_accept_moved_tabular_on_destination(poo
             vec![],
             vec![vec![RecordedAction {
                 action_name: "move".to_string(),
-                context: vec![ActionContextKey::Destination(vec!["to_ns".to_string()])],
+                context: vec![ActionContextKey::Destination(vec!["To_Ns".to_string()])],
             }]],
+        )
+    );
+}
+
+/// A move into another namespace is checked and recorded with the destination as stored,
+/// however the request spells it, whether it is refused or allowed.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_generic_table_is_checked_on_the_stored_destination(pool: PgPool) {
+    use lakekeeper::service::events::{EventListener, context::ActionContextKey};
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+
+    let (ctx, authz, prefix, source_ns, _) = move_generic_table_setup(pool).await;
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    let move_generic_table = |destination: &str| {
+        CatalogServer::rename_generic_table(
+            Some(prefix.clone().into()),
+            RenameGenericTableRequest {
+                source: rename_target(&source_ns, "movable"),
+                destination: rename_target(
+                    &NamespaceIdent::new(destination.to_string()),
+                    "movable",
+                ),
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+    };
+    // Prefix match on the checked action: only a move to the stored path is refused.
+    authz.block_action("generic_table:Move { destination: [\"To_Ns\"]");
+
+    let err = move_generic_table("TO_NS").await.unwrap_err();
+    assert_eq!(err.error.r#type, "GenericTableActionForbidden", "{err:?}");
+
+    authz.unblock_action("generic_table:Move { destination: [\"To_Ns\"]");
+    move_generic_table("to_ns").await.unwrap();
+
+    let moved_to_destination = RecordedAction {
+        action_name: "move".to_string(),
+        context: vec![ActionContextKey::Destination(vec!["To_Ns".to_string()])],
+    };
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(
+        listener.recorded_actions(),
+        (
+            vec![vec![moved_to_destination.clone()]],
+            vec![vec![moved_to_destination]],
         )
     );
 }

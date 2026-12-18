@@ -126,7 +126,8 @@ impl TabularRowCore {
         let view_or_table_info = match self.typ {
             TabularType::Table => ViewOrTableInfo::Table(TableInfo {
                 namespace_id: self.namespace_id.into(),
-                tabular_ident,
+                canonical_ident: tabular_ident.clone(),
+                requested_ident: tabular_ident,
                 warehouse_id,
                 tabular_id: self.tabular_id.into(),
                 protected: self.protected,
@@ -139,7 +140,8 @@ impl TabularRowCore {
             }),
             TabularType::View => ViewOrTableInfo::View(ViewInfo {
                 namespace_id: self.namespace_id.into(),
-                tabular_ident,
+                canonical_ident: tabular_ident.clone(),
+                requested_ident: tabular_ident,
                 warehouse_id,
                 tabular_id: self.tabular_id.into(),
                 protected: self.protected,
@@ -152,7 +154,8 @@ impl TabularRowCore {
             }),
             TabularType::GenericTable => ViewOrTableInfo::GenericTable(GenericTabularInfo {
                 namespace_id: self.namespace_id.into(),
-                tabular_ident,
+                canonical_ident: tabular_ident.clone(),
+                requested_ident: tabular_ident,
                 warehouse_id,
                 tabular_id: self.tabular_id.into(),
                 protected: self.protected,
@@ -228,6 +231,85 @@ impl TabularRowWithProperties {
             fs_protocol: self.fs_protocol,
         };
         core.try_into_table_or_view_with_properties(warehouse_id, properties)
+    }
+}
+
+/// A row of [`get_tabular_infos_by_idents`]: the tabular with its stored names, and the
+/// names it was requested by. It copies the fields of [`TabularRowWithProperties`], because
+/// `query_as!` cannot fill a nested struct.
+#[derive(Debug)]
+struct TabularRowByIdent {
+    requested_namespace_name: Vec<String>,
+    requested_tabular_name: String,
+    tabular_id: Uuid,
+    warehouse_version: i64,
+    namespace_name: Vec<String>,
+    namespace_version: i64,
+    namespace_id: Uuid,
+    tabular_name: String,
+    updated_at: Option<chrono::DateTime<Utc>>,
+    metadata_location: Option<String>,
+    protected: bool,
+    typ: TabularType,
+    fs_location: String,
+    fs_protocol: String,
+    view_properties_keys: Option<Vec<String>>,
+    view_properties_values: Option<Vec<String>>,
+    table_properties_keys: Option<Vec<String>>,
+    table_properties_values: Option<Vec<String>>,
+    generic_table_properties_keys: Option<Vec<String>>,
+    generic_table_properties_values: Option<Vec<String>>,
+}
+
+impl TabularRowByIdent {
+    fn try_into_table_or_view(
+        self,
+        warehouse_id: WarehouseId,
+    ) -> Result<ViewOrTableInfo, FromTabularRowError> {
+        let requested = TableIdent {
+            namespace: parse_namespace_identifier_from_vec(
+                &self.requested_namespace_name,
+                warehouse_id,
+                Some(self.namespace_id),
+            )?,
+            name: self.requested_tabular_name,
+        };
+        let row = TabularRowWithProperties {
+            tabular_id: self.tabular_id,
+            warehouse_version: self.warehouse_version,
+            namespace_name: self.namespace_name,
+            namespace_version: self.namespace_version,
+            namespace_id: self.namespace_id,
+            tabular_name: self.tabular_name,
+            updated_at: self.updated_at,
+            metadata_location: self.metadata_location,
+            protected: self.protected,
+            typ: self.typ,
+            fs_location: self.fs_location,
+            fs_protocol: self.fs_protocol,
+            view_properties_keys: self.view_properties_keys,
+            view_properties_values: self.view_properties_values,
+            table_properties_keys: self.table_properties_keys,
+            table_properties_values: self.table_properties_values,
+            generic_table_properties_keys: self.generic_table_properties_keys,
+            generic_table_properties_values: self.generic_table_properties_values,
+        };
+        Ok(row
+            .try_into_table_or_view(warehouse_id)?
+            .with_requested_ident(requested))
+    }
+
+    /// The tabulars of the rows, each keyed by the ident it was requested by.
+    fn by_requested_ident(
+        rows: Vec<Self>,
+        warehouse_id: WarehouseId,
+    ) -> Result<HashMap<TableIdent, ViewOrTableInfo>, GetTabularInfoError> {
+        rows.into_iter()
+            .map(|row| {
+                let info = row.try_into_table_or_view(warehouse_id)?;
+                Ok((info.requested_tabular_ident().clone(), info))
+            })
+            .collect()
     }
 }
 
@@ -381,14 +463,15 @@ fn ident_query_params<'a>(
     Ok((ns_names_json, t_names, t_typs))
 }
 
-/// The returned tabulars have the same case (name and namespace) as the input identifiers.
+/// The map key and the `requested_ident` of each returned tabular have the case (name and
+/// namespace) of the input identifier; its `canonical_ident` has the stored case.
 ///
-/// These may differ from identifiers stored in the db, since case insensitivity is achieved
-/// by collation. For example:
+/// The two may differ, since case insensitivity is achieved by collation. For example:
 ///
 /// - Table name in the db is `table1`
 /// - The input parameter is `TABLE1`
-/// - `table1` and `TABLE1` match due to collation and the key in the returned map is `TABLE1`
+/// - `table1` and `TABLE1` match due to collation; the key and `requested_ident` are `TABLE1`,
+///   `canonical_ident` is `table1`
 ///
 /// In line with that, querying both `table1` and `TABLE1` returns a map with two entries,
 /// both mapping to the same table id.
@@ -411,15 +494,17 @@ where
     }
     let (ns_names_json, t_names, t_typs) = ident_query_params(tabulars)?;
 
-    // For columns with collation, the query must return the value as in input `tables`.
+    // Names match under a collation: the query returns them as stored and as requested.
     let rows = sqlx::query_as!(
-        TabularRowWithProperties,
+        TabularRowByIdent,
         r#"
         WITH selected_tabulars AS (
             -- One row per requested identifier: the live tabular, else the latest dropped one.
             SELECT DISTINCT ON (in_t.idx) t.tabular_id,
-                in_ns.name as namespace_name,
-                in_t.name as tabular_name,
+                in_ns.name as requested_namespace_name,
+                in_t.name as requested_tabular_name,
+                t.tabular_namespace_name as namespace_name,
+                t.name as tabular_name,
                 t.namespace_id,
                 t.typ,
                 t.metadata_location,
@@ -459,7 +544,9 @@ where
         selected_generic_tables AS (
             SELECT tabular_id FROM selected_tabulars WHERE typ = 'generic-table'
         )
-        SELECT st.tabular_id,
+        SELECT st.requested_namespace_name as "requested_namespace_name!",
+               st.requested_tabular_name as "requested_tabular_name!",
+               st.tabular_id,
                st.warehouse_version,
                st.namespace_name as "namespace_name!",
                st.namespace_version,
@@ -508,14 +595,7 @@ where
     .await
     .map_err(super::dbutils::DBErrorHandler::into_catalog_backend_error)?;
 
-    let result = rows
-        .into_iter()
-        .map(|row| {
-            let info = row.try_into_table_or_view(warehouse_id)?;
-            Ok((info.tabular_ident().clone(), info))
-        })
-        .collect::<Result<_, GetTabularInfoError>>()?;
-    Ok(result)
+    TabularRowByIdent::by_requested_ident(rows, warehouse_id)
 }
 
 pub(crate) struct CreateTabular<'a> {
@@ -1118,7 +1198,8 @@ impl PostgresSearchTabularInfo {
         let tabular = match self.typ {
             TabularType::Table => ViewOrTableInfo::Table(TableInfo {
                 namespace_id: self.namespace_id.into(),
-                tabular_ident,
+                canonical_ident: tabular_ident.clone(),
+                requested_ident: tabular_ident,
                 warehouse_id,
                 tabular_id: self.tabular_id.into(),
                 protected: self.protected,
@@ -1134,7 +1215,8 @@ impl PostgresSearchTabularInfo {
             }),
             TabularType::View => ViewOrTableInfo::View(ViewInfo {
                 namespace_id: self.namespace_id.into(),
-                tabular_ident,
+                canonical_ident: tabular_ident.clone(),
+                requested_ident: tabular_ident,
                 warehouse_id,
                 tabular_id: self.tabular_id.into(),
                 protected: self.protected,
@@ -1150,7 +1232,8 @@ impl PostgresSearchTabularInfo {
             }),
             TabularType::GenericTable => ViewOrTableInfo::GenericTable(GenericTabularInfo {
                 namespace_id: self.namespace_id.into(),
-                tabular_ident,
+                canonical_ident: tabular_ident.clone(),
+                requested_ident: tabular_ident,
                 warehouse_id,
                 tabular_id: self.tabular_id.into(),
                 protected: self.protected,
@@ -3016,10 +3099,14 @@ mod tests {
         // Assert the best match is returned as first result.
         assert_eq!(res.tabular.tabular_id(), best_match_info.tabular_id());
         assert_eq!(
-            res.tabular.tabular_ident().namespace.clone().inner(),
+            res.tabular
+                .requested_tabular_ident()
+                .namespace
+                .clone()
+                .inner(),
             vec!["finance_ns".to_string()]
         );
-        assert_eq!(res.tabular.tabular_ident().name, "test_region_42");
+        assert_eq!(res.tabular.requested_tabular_ident().name, "test_region_42");
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -3081,10 +3168,14 @@ mod tests {
         // Assert the tabular with matching uuid is returned
         assert_eq!(res.tabular.tabular_id(), to_search.tabular_id());
         assert_eq!(
-            res.tabular.tabular_ident().namespace.clone().inner(),
+            res.tabular
+                .requested_tabular_ident()
+                .namespace
+                .clone()
+                .inner(),
             vec!["hr_ns".to_string()]
         );
-        assert_eq!(res.tabular.tabular_ident().name, "test_region_42");
+        assert_eq!(res.tabular.requested_tabular_ident().name, "test_region_42");
     }
 
     /// `list_tabulars` joins `task` only to decorate rows with soft-deletion

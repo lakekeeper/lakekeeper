@@ -887,7 +887,7 @@ pub mod tests {
         assert_eq!(views.len(), 1);
         let (list_view_uuid, view) = views.into_iter().next().unwrap();
         assert_eq!(list_view_uuid, TabularId::View(view_uuid));
-        assert_eq!(view.tabular_ident().name, "myview");
+        assert_eq!(view.requested_tabular_ident().name, "myview");
 
         // New name and uuid should succeed
         let mut tx = pool.begin().await.unwrap();

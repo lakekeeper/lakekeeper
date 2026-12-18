@@ -53,7 +53,7 @@ async fn test_create_view(pool: PgPool) {
     let namespace = NamespaceIdent::from_vec(vec![Uuid::now_v7().to_string()]).unwrap();
     let new_ns = initialize_namespace(api_context.v1_state.catalog.clone(), whi, &namespace, None)
         .await
-        .namespace_ident()
+        .requested_namespace_ident()
         .clone();
 
     let _view = create_view_helper(api_context, new_ns, rq, Some(whi.to_string()))

@@ -586,6 +586,8 @@ For each authorization request, Lakekeeper provides Cedar with the complete enti
 
 This hierarchy allows policies to reference any level in the path — you can grant access based on warehouse names, namespace hierarchies, or specific table properties.
 
+Names and paths reach Cedar in the upper and lower case they are stored in, whatever upper and lower case the request used. A table stored as `Orders` is `Orders` in Cedar, also when a query asks for `orders`, so write names in policies as they are stored. A name that a request gives, such as the name of a new table or the destination of a move, reaches Cedar as it will be stored.
+
 ## Entity ID Formats
 
 The following table documents the ID format used for each Cedar entity type. These IDs appear as the `id` field inside `uid` in entity JSON, and as the string literal in policy rules (e.g. `Lakekeeper::User::"oidc~alice"`).
@@ -1440,7 +1442,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `UpdateNamespaceProperties` | `update_properties` | `NamespaceManageActions` | Modify namespace properties |
 | `MoveNamespace` | `move` | none | Move the namespace to a new path: the source half of a move |
 | `AcceptMovedNamespaceInNamespace` | `accept_moved_namespace` | none | Accept a namespace moved in as a child. Asked together with `CreateNamespaceInNamespace` |
-| `AcceptMovedTabularInNamespace` | `accept_moved_tabular` | none | Accept a table, view or generic table moved in from another namespace. Asked together with the matching create action |
+| `AcceptMovedTabularInNamespace` | `accept_moved_tabular` | none | Accept a table, view or generic table moved in from another namespace. Asked together with `MoveTable`, `MoveView` or `MoveGenericTable` on the moved object, after the matching create action |
 
 A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTable`, `MoveView`, `MoveGenericTable` and the `AcceptMoved…` actions are in no group. Name them to allow a move. Moving out and moving in are decided separately. The predefined policies allow moving an object out with `manage` together with `manage_grants` on it, and moving something in with `create` or `manage` on the destination.
 
@@ -1457,7 +1459,7 @@ A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTab
 | `CommitTable` | `commit` | `TableWriteActions` | Commit table changes (data, schema, properties). `context.data_commit` says whether the commit changes only data |
 | `DropTable` | `drop` | `TableManageActions` | Delete the table |
 | `RenameTable` | `rename` | `TableManageActions` | Change the table's name |
-| `MoveTable` | `move` | none | Move the table to another namespace: the source half of a move. Asked together with `RenameTable` |
+| `MoveTable` | `move` | none | Move the table to another namespace: the source half of a move. Asked together with `AcceptMovedTabularInNamespace` on the destination, after `RenameTable` |
 | `UndropTable` | `undrop` | `TableManageActions` | Restore a soft-deleted table |
 | `ControlTableTasks` | `control_tasks` | `TableManageActions` | Manage the table's background tasks |
 | `SetTableProtection` | `set_protection` | `TableManageActions` | Enable or disable deletion protection |
@@ -1476,7 +1478,7 @@ A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTab
 | `CommitView` | `commit` | `ViewWriteActions` | Commit a new version of the view (definition, properties) |
 | `DropView` | `drop` | `ViewManageActions` | Delete the view |
 | `RenameView` | `rename` | `ViewManageActions` | Change the view's name |
-| `MoveView` | `move` | none | Move the view to another namespace: the source half of a move. Asked together with `RenameView` |
+| `MoveView` | `move` | none | Move the view to another namespace: the source half of a move. Asked together with `AcceptMovedTabularInNamespace` on the destination, after `RenameView` |
 | `UndropView` | `undrop` | `ViewManageActions` | Restore a soft-deleted view |
 | `ControlViewTasks` | `control_tasks` | `ViewManageActions` | Manage the view's background tasks |
 | `SetViewProtection` | `set_protection` | `ViewManageActions` | Enable or disable deletion protection |
@@ -1494,7 +1496,7 @@ A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTab
 | `WriteGenericTableData` | `write_data` | `GenericTableWriteActions` | Get write credentials for the generic table, together with `ReadGenericTableData` |
 | `DropGenericTable` | `drop` | `GenericTableManageActions` | Delete the generic table |
 | `RenameGenericTable` | `rename` | `GenericTableManageActions` | Change the generic table's name |
-| `MoveGenericTable` | `move` | none | Move the generic table to another namespace: the source half of a move. Asked together with `RenameGenericTable` |
+| `MoveGenericTable` | `move` | none | Move the generic table to another namespace: the source half of a move. Asked together with `AcceptMovedTabularInNamespace` on the destination, after `RenameGenericTable` |
 | `UndropGenericTable` | `undrop` | `GenericTableManageActions` | Restore a soft-deleted generic table |
 | `ControlGenericTableTasks` | `control_tasks` | `GenericTableManageActions` | Manage the generic table's background tasks |
 | `SetGenericTableProtection` | `set_protection` | `GenericTableManageActions` | Enable or disable deletion protection |

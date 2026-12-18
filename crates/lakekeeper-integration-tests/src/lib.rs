@@ -78,7 +78,7 @@ pub async fn views_test_setup(
         None,
     )
     .await
-    .namespace_ident()
+    .requested_namespace_ident()
     .clone();
     (api_context, namespace, warehouse_id, project_id)
 }
@@ -323,13 +323,7 @@ impl CapturingAuthzListener {
         fn recorded(
             actions: &[lakekeeper::service::authz::ActionDescriptor],
         ) -> Vec<RecordedAction> {
-            actions
-                .iter()
-                .map(|a| RecordedAction {
-                    action_name: a.action_name.to_string(),
-                    context: a.context.clone(),
-                })
-                .collect()
+            actions.iter().map(RecordedAction::of).collect()
         }
         let events = self.events.lock().unwrap();
         (
@@ -339,6 +333,37 @@ impl CapturingAuthzListener {
                 .map(|e| recorded(&e.actions))
                 .collect(),
             events.failed.iter().map(|e| recorded(&e.actions)).collect(),
+        )
+    }
+
+    /// Like [`Self::recorded_actions`], but for the decisions a record lists: one action per
+    /// entry of the record's `authorizations`.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    #[must_use]
+    pub fn recorded_decision_actions(
+        &self,
+    ) -> (Vec<Vec<RecordedAction>>, Vec<Vec<RecordedAction>>) {
+        fn recorded(
+            authorizations: &[lakekeeper::service::events::Authorization],
+        ) -> Vec<RecordedAction> {
+            authorizations
+                .iter()
+                .map(|a| RecordedAction::of(&a.action))
+                .collect()
+        }
+        let events = self.events.lock().unwrap();
+        (
+            events
+                .succeeded
+                .iter()
+                .map(|e| recorded(&e.authorizations))
+                .collect(),
+            events
+                .failed
+                .iter()
+                .map(|e| recorded(&e.authorizations))
+                .collect(),
         )
     }
 
@@ -356,6 +381,35 @@ impl CapturingAuthzListener {
             .failed
             .iter()
             .map(|e| e.entities.entities.iter().map(|d| d.entity_type).collect())
+            .collect()
+    }
+
+    /// The fields of the entities each failed record names, in order, each as its key and
+    /// value — so a test can pin how a refusal names its entity.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    #[must_use]
+    pub fn failed_entity_fields(
+        &self,
+    ) -> Vec<Vec<Vec<(lakekeeper::service::events::context::EntityField, String)>>> {
+        self.events
+            .lock()
+            .unwrap()
+            .failed
+            .iter()
+            .map(|e| {
+                e.entities
+                    .entities
+                    .iter()
+                    .map(|entity| {
+                        entity
+                            .fields
+                            .iter()
+                            .map(|field| (field.key, field.value.clone()))
+                            .collect()
+                    })
+                    .collect()
+            })
             .collect()
     }
 
@@ -440,6 +494,15 @@ pub struct RecordedDecision {
 pub struct RecordedAction {
     pub action_name: String,
     pub context: Vec<lakekeeper::service::events::context::ActionContextKey>,
+}
+
+impl RecordedAction {
+    fn of(action: &lakekeeper::service::authz::ActionDescriptor) -> Self {
+        Self {
+            action_name: action.action_name.to_string(),
+            context: action.context.clone(),
+        }
+    }
 }
 
 /// Test-only public reach into [`lakekeeper::service::post_migration_hooks`]'s

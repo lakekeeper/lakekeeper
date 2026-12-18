@@ -745,7 +745,8 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<NamespaceWithParent, CatalogCreateNamespaceError>;
 
-    // Return the specified namespaces and all parents
+    /// Return the specified namespaces and all parents. A namespace comes back once for each
+    /// requested spelling that finds it, carrying that spelling as its requested ident.
     async fn get_namespaces_by_ident_impl<'a, 'b, SOT>(
         warehouse_id: WarehouseId,
         namespaces: &[&NamespaceIdent],
@@ -891,7 +892,7 @@ where
 
     /// Dropped tabulars keep their names, so with `include_deleted` several tabulars can match
     /// one identifier. The map then holds the live tabular, or the most recently dropped one if
-    /// no live tabular matches.
+    /// no live tabular matches. Each tabular carries the stored names in `canonical_ident`.
     async fn get_tabular_infos_by_ident_impl(
         warehouse_id: WarehouseId,
         tabulars: &[TabularIdentBorrowed<'_>],
@@ -1102,7 +1103,6 @@ where
     async fn list_generic_tables_impl<'a>(
         warehouse_id: WarehouseId,
         namespace_id: NamespaceId,
-        namespace_ident: &iceberg::NamespaceIdent,
         page_size: Option<i64>,
         page_token: Option<&str>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,

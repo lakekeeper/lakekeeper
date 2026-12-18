@@ -67,11 +67,12 @@ use crate::{
     service::{
         ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogBackendError,
         CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps, CatalogStore,
-        CatalogTabularOps, CatalogWarehouseOps, GenericTableId, GenericTableIdentOrId,
-        GetTabularInfoError, NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceIdentOrId,
-        NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId,
-        TableIdent, TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, ViewId,
-        ViewIdentOrId, WarehouseStatus, WarehouseVersion,
+        CatalogTabularOps, CatalogWarehouseOps, FoundNamespaces, GenericTableId,
+        GenericTableIdentOrId, GetTabularInfoError, NamespaceHierarchy, NamespaceId,
+        NamespaceIdent, NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent,
+        ResolvedWarehouse, SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo,
+        TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId, WarehouseStatus,
+        WarehouseVersion,
         authz::Authorizer,
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
@@ -416,10 +417,13 @@ where
     };
     // A cached namespace of this name with another id was dropped or renamed since; the
     // refresh then loads the tabular's namespace by id.
-    let loaded = std::iter::once(namespace.namespace)
-        .chain(namespace.parents)
-        .map(|namespace| (namespace.namespace_id(), namespace))
-        .collect();
+    let loaded = FoundNamespaces {
+        namespaces: std::iter::once(namespace.namespace)
+            .chain(namespace.parents)
+            .map(|namespace| (namespace.namespace_id(), namespace))
+            .collect(),
+        ids: HashMap::new(),
+    };
     complete_tabular_scope(state, warehouse, loaded, tabular, requested, None).await
 }
 
@@ -474,7 +478,7 @@ where
     complete_tabular_scope(
         state,
         warehouse,
-        HashMap::new(),
+        FoundNamespaces::default(),
         tabular,
         requested,
         earlier,
@@ -488,7 +492,7 @@ where
 async fn complete_tabular_scope<A, C, S, T, I>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
-    loaded: HashMap<NamespaceId, NamespaceWithParent>,
+    loaded: FoundNamespaces,
     tabular: T,
     requested: I,
     earlier: Option<&ArcTagsOfRequestedObjects>,
@@ -533,8 +537,8 @@ where
     )
 }
 
-/// The scope of `table`, which the request has just created in the namespace of `namespace`,
-/// with the tags a decision on it needs.
+/// The scope of `table`, which the request has just created in the namespace of `namespace`
+/// and named `requested`, with the tags a decision on it needs.
 ///
 /// # Errors
 /// The store's error if it cannot read the tags.
@@ -542,6 +546,7 @@ pub async fn resolve_created_table<A, C, S>(
     state: &State<A, C, S>,
     namespace: &NamespaceDecisionScope,
     table: TableInfo,
+    requested: TableIdent,
 ) -> Result<TableDecisionScope, ResolveRequestedObjectsError>
 where
     A: Authorizer + Clone,
@@ -557,7 +562,12 @@ where
         .into_iter()
         .chain([table_target]);
     let tags = read_decision_tags(state, Some(namespace.tags()), targets).await?;
-    let requested = TableIdentOrId::from(table.tabular_ident.clone());
+    // The created row names the namespace as stored.
+    let table = TableInfo {
+        requested_ident: requested.clone(),
+        ..table
+    };
+    let requested = TableIdentOrId::from(requested);
     let warehouse = namespace.warehouse().clone();
     Ok(
         TableDecisionScope::new(warehouse, namespace.namespace().clone(), table, requested)
@@ -619,10 +629,13 @@ fn outdated_parents<'t, T: BasicTabularInfo + 't>(
 /// The parents of several tabulars, at least at the versions the tabulars carry.
 struct CurrentParents {
     warehouse: ArcResolvedWarehouse,
-    namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+    /// The namespaces with their parents, and the id that each namespace name of the request
+    /// found. Only [`CatalogNamespaceOps::get_namespaces_by_ident`] fills the names: there are
+    /// none for a single tabular named by name and for tabulars named by id.
+    found: FoundNamespaces,
     /// The namespaces that are still older than a tabular in them needs after a reload, or
-    /// that the reload did not find. Their tabulars count as missing; they stay in
-    /// `namespaces` as the parents of other namespaces.
+    /// that the reload did not find. Their tabulars count as missing; they stay in `found` as
+    /// the parents of other namespaces.
     outdated: HashSet<NamespaceId>,
 }
 
@@ -630,17 +643,16 @@ impl CurrentParents {
     /// The namespace `namespace_id` with its parents; `None` if it was not loaded, or is still
     /// older than a tabular in it needs.
     fn hierarchy_of(&self, namespace_id: NamespaceId) -> Option<NamespaceHierarchy> {
-        self.namespaces
+        let namespaces = &self.found.namespaces;
+        namespaces
             .get(&namespace_id)
             .filter(|_| !self.outdated.contains(&namespace_id))
-            .map(|namespace| build_namespace_hierarchy(namespace, &self.namespaces))
+            .map(|namespace| build_namespace_hierarchy(namespace, namespaces))
     }
 
-    /// Whether a namespace of the name `namespace` was loaded.
+    /// Whether the name `namespace` found a namespace.
     fn has_namespace_named(&self, namespace: &NamespaceIdent) -> bool {
-        self.namespaces
-            .values()
-            .any(|loaded| loaded.namespace_ident() == namespace)
+        self.found.ids.contains_key(namespace)
     }
 }
 
@@ -681,7 +693,7 @@ where
 }
 
 /// `warehouse` and the namespaces of `tabulars` brought up to the versions the tabulars
-/// carry: what `namespaces` does not hold, or holds at an older version, loads by id in one
+/// carry: what `loaded` does not hold, or holds at an older version, loads by id in one
 /// statement. A tabular whose namespace is not found counts as missing.
 ///
 /// `None` if the warehouse is missing or still older after the reload. A reload that still
@@ -690,7 +702,7 @@ where
 async fn refresh_parents_to_versions_of<'t, A, C, S, T>(
     state: &State<A, C, S>,
     warehouse: ArcResolvedWarehouse,
-    mut namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+    mut loaded: FoundNamespaces,
     tabulars: impl IntoIterator<Item = &'t T>,
 ) -> Result<Option<CurrentParents>, ResolveRequestedObjectsError>
 where
@@ -700,7 +712,7 @@ where
     T: BasicTabularInfo + 't,
 {
     let warehouse_id = warehouse.warehouse_id;
-    let outdated_parents = outdated_parents(&warehouse, &namespaces, tabulars);
+    let outdated_parents = outdated_parents(&warehouse, &loaded.namespaces, tabulars);
     let reload_warehouse = async {
         match outdated_parents.warehouse {
             None => Ok(Some(warehouse)),
@@ -748,32 +760,12 @@ where
             outdated.insert(*namespace_id);
         }
     }
-    merge_reloaded_namespaces(&mut namespaces, reloaded);
+    loaded.merge_keeping_newer(reloaded);
     Ok(Some(CurrentParents {
         warehouse,
-        namespaces,
+        found: loaded,
         outdated,
     }))
-}
-
-/// `reloaded` merged into `namespaces`. A namespace held at a newer version keeps that copy:
-/// a reload also returns parents, and a cached parent can be older. A reloaded namespace
-/// whose stored name did not change keeps the name as the request wrote it, upper and lower
-/// case included, so that the name still finds it; a renamed one carries its new name.
-fn merge_reloaded_namespaces(
-    namespaces: &mut HashMap<NamespaceId, NamespaceWithParent>,
-    reloaded: HashMap<NamespaceId, NamespaceWithParent>,
-) {
-    for (namespace_id, namespace) in reloaded {
-        let namespace = match namespaces.get(&namespace_id) {
-            Some(earlier) if earlier.version() > namespace.version() => continue,
-            Some(earlier) if earlier.canonical_ident() == namespace.canonical_ident() => {
-                namespace.with_requested_ident(earlier.namespace_ident().clone())
-            }
-            _ => namespace,
-        };
-        namespaces.insert(namespace_id, namespace);
-    }
 }
 
 #[cfg(test)]
@@ -839,8 +831,8 @@ mod tests {
     }
 
     /// A reloaded namespace keeps the name as the request wrote it, upper and lower case
-    /// included, while its stored name is the same, so that the name still finds it. After a
-    /// rename, it carries its new name.
+    /// included, while its stored name is the same, and each name that found it still finds
+    /// it. After a rename, it carries its new name, and those names find nothing.
     #[test]
     fn test_a_reloaded_namespace_keeps_the_requested_name_until_it_is_renamed() {
         let ident = |parts: &[&str]| {
@@ -857,26 +849,46 @@ mod tests {
             namespace
         };
         let requested = ident(&["Sales"]);
+        let lower = ident(&["sales"]);
         let earlier = stored_as(&["sales"], 1).with_requested_ident(requested.clone());
         let mut parents = CurrentParents {
             warehouse: Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
-            namespaces: HashMap::from([(namespace_id, earlier)]),
+            found: FoundNamespaces {
+                namespaces: HashMap::from([(namespace_id, earlier)]),
+                ids: HashMap::from([
+                    (requested.clone(), namespace_id),
+                    (lower.clone(), namespace_id),
+                ]),
+            },
             outdated: HashSet::new(),
+        };
+        let found = |parents: &CurrentParents| {
+            (
+                parents.has_namespace_named(&requested),
+                parents.has_namespace_named(&lower),
+            )
         };
 
         let reloaded = HashMap::from([(namespace_id, stored_as(&["sales"], 2))]);
-        merge_reloaded_namespaces(&mut parents.namespaces, reloaded);
+        parents.found.merge_keeping_newer(reloaded);
+        let reloaded_namespace = &parents.found.namespaces[&namespace_id];
         let reloaded_version: NamespaceVersion = 2.into();
         assert_eq!(
-            parents.namespaces[&namespace_id].version(),
-            reloaded_version
+            (
+                reloaded_namespace.version(),
+                reloaded_namespace.requested_namespace_ident()
+            ),
+            (reloaded_version, &requested)
         );
-        assert!(parents.has_namespace_named(&requested));
+        assert_eq!(found(&parents), (true, true));
 
         let renamed = HashMap::from([(namespace_id, stored_as(&["p", "sales"], 3))]);
-        merge_reloaded_namespaces(&mut parents.namespaces, renamed);
-        assert!(!parents.has_namespace_named(&requested));
-        assert!(parents.has_namespace_named(&ident(&["p", "sales"])));
+        parents.found.merge_keeping_newer(renamed);
+        assert_eq!(
+            parents.found.namespaces[&namespace_id].requested_namespace_ident(),
+            &ident(&["p", "sales"])
+        );
+        assert_eq!(found(&parents), (false, false));
     }
 
     /// A reload returns the parents of what it loads too, and a cached parent can be older
@@ -888,10 +900,14 @@ mod tests {
         let namespace_id = held.namespace_id();
         let mut older = held.clone();
         Arc::make_mut(&mut older.namespace).version = 6.into();
-        let mut namespaces = HashMap::from([(namespace_id, held)]);
+        let mut found = FoundNamespaces {
+            namespaces: HashMap::from([(namespace_id, held)]),
+            ids: HashMap::new(),
+        };
 
-        merge_reloaded_namespaces(&mut namespaces, HashMap::from([(namespace_id, older)]));
+        let reloaded = HashMap::from([(namespace_id, older)]);
+        found.merge_keeping_newer(reloaded);
         let held_version: NamespaceVersion = 7.into();
-        assert_eq!(namespaces[&namespace_id].version(), held_version);
+        assert_eq!(found.namespaces[&namespace_id].version(), held_version);
     }
 }

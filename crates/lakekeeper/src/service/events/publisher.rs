@@ -126,7 +126,7 @@ impl EventListener for CloudEventsPublisher {
         let mut event_table_ids: Vec<(TableIdent, TableId)> = Vec::with_capacity(estimated);
         let commit_map = commits
             .iter()
-            .map(|commit| (commit.table_info.table_ident(), commit))
+            .map(|commit| (commit.table_info.requested_table_ident(), commit))
             .collect::<std::collections::HashMap<_, _>>();
         for commit_table_request in &request.table_changes {
             if let Some(ident) = &commit_table_request.identifier
@@ -177,8 +177,8 @@ impl EventListener for CloudEventsPublisher {
             EventMetadata {
                 tabular_id: table.table.table_id().into(),
                 warehouse_id: table.warehouse.warehouse_id,
-                name: table.table.tabular_ident.name.clone(),
-                namespace: table.table.tabular_ident.namespace.to_string(),
+                name: table.table.requested_ident.name.clone(),
+                namespace: table.table.requested_ident.namespace.to_string(),
                 prefix: table.warehouse.warehouse_id.to_string(),
                 num_events: 1,
                 sequence_number: 0,
@@ -208,7 +208,7 @@ impl EventListener for CloudEventsPublisher {
                 tabular_id: TabularId::Table(metadata.uuid().into()),
                 warehouse_id: namespace.warehouse.warehouse_id,
                 name: request.name.clone(),
-                namespace: namespace.namespace.namespace_ident().to_string(),
+                namespace: namespace.namespace.requested_namespace_ident().to_string(),
                 prefix: namespace.warehouse.warehouse_id.to_string(),
                 num_events: 1,
                 sequence_number: 0,
@@ -240,7 +240,7 @@ impl EventListener for CloudEventsPublisher {
                 prefix: namespace.warehouse.warehouse_id.to_string(),
                 warehouse_id: namespace.warehouse.warehouse_id,
                 name: table_name,
-                namespace: namespace.namespace.namespace_ident().to_string(),
+                namespace: namespace.namespace.requested_namespace_ident().to_string(),
                 num_events: 1,
                 sequence_number: 0,
                 trace_id: request_metadata.request_id().clone(),
@@ -297,7 +297,7 @@ impl EventListener for CloudEventsPublisher {
                 tabular_id: TabularId::View(metadata.uuid().into()),
                 warehouse_id: namespace.warehouse.warehouse_id,
                 name: request.name.clone(),
-                namespace: namespace.namespace.namespace_ident().to_string(),
+                namespace: namespace.namespace.requested_namespace_ident().to_string(),
                 prefix: namespace.warehouse.warehouse_id.to_string(),
                 num_events: 1,
                 sequence_number: 0,
@@ -326,7 +326,7 @@ impl EventListener for CloudEventsPublisher {
                 tabular_id: TabularId::View(metadata.uuid().into()),
                 warehouse_id: namespace.warehouse.warehouse_id,
                 name: request.name.clone(),
-                namespace: namespace.namespace.namespace_ident().to_string(),
+                namespace: namespace.namespace.requested_namespace_ident().to_string(),
                 prefix: namespace.warehouse.warehouse_id.to_string(),
                 num_events: 1,
                 sequence_number: 0,
@@ -355,8 +355,8 @@ impl EventListener for CloudEventsPublisher {
             EventMetadata {
                 tabular_id: TabularId::View(metadata.new_metadata.uuid().into()),
                 warehouse_id: warehouse.warehouse_id,
-                name: view.view_ident().name.clone(),
-                namespace: view.view_ident().namespace.to_string(),
+                name: view.requested_view_ident().name.clone(),
+                namespace: view.requested_view_ident().namespace.to_string(),
                 prefix: warehouse.warehouse_id.to_string(),
                 num_events: 1,
                 sequence_number: 0,
@@ -382,8 +382,8 @@ impl EventListener for CloudEventsPublisher {
             EventMetadata {
                 tabular_id: TabularId::View(view.view.view_id()),
                 warehouse_id: view.warehouse.warehouse_id,
-                name: view.view.view_ident().name.clone(),
-                namespace: view.view.view_ident().namespace.to_string(),
+                name: view.view.requested_view_ident().name.clone(),
+                namespace: view.view.requested_view_ident().namespace.to_string(),
                 prefix: view.warehouse.warehouse_id.to_string(),
                 num_events: 1,
                 sequence_number: 0,
@@ -443,7 +443,7 @@ impl EventListener for CloudEventsPublisher {
                 prefix: namespace.warehouse.warehouse_id.to_string(),
                 warehouse_id: namespace.warehouse.warehouse_id,
                 name: generic_table.name.clone(),
-                namespace: namespace.namespace.namespace_ident().to_string(),
+                namespace: namespace.namespace.requested_namespace_ident().to_string(),
                 num_events: 1,
                 sequence_number: 0,
                 trace_id: request_metadata.request_id().clone(),
@@ -531,22 +531,27 @@ impl EventListener for CloudEventsPublisher {
         let num_tabulars = responses.len();
         let mut futs = Vec::with_capacity(responses.len());
         for (idx, tabular_info) in responses.iter().enumerate() {
-            futs.push(self.publish(
-                Uuid::now_v7(),
-                "undropTabulars",
-                serde_json::Value::Null,
-                EventMetadata {
-                    tabular_id: tabular_info.tabular_id(),
-                    warehouse_id: warehouse.warehouse_id,
-                    name: tabular_info.tabular_ident().name.clone(),
-                    namespace: tabular_info.tabular_ident().namespace.to_url_string(),
-                    prefix: String::new(),
-                    num_events: num_tabulars,
-                    sequence_number: idx,
-                    trace_id: request_metadata.request_id().clone(),
-                    actor: serialize_actor(&request_metadata)?,
-                },
-            ));
+            futs.push(
+                self.publish(
+                    Uuid::now_v7(),
+                    "undropTabulars",
+                    serde_json::Value::Null,
+                    EventMetadata {
+                        tabular_id: tabular_info.tabular_id(),
+                        warehouse_id: warehouse.warehouse_id,
+                        name: tabular_info.canonical_tabular_ident().name.clone(),
+                        namespace: tabular_info
+                            .canonical_tabular_ident()
+                            .namespace
+                            .to_url_string(),
+                        prefix: String::new(),
+                        num_events: num_tabulars,
+                        sequence_number: idx,
+                        trace_id: request_metadata.request_id().clone(),
+                        actor: serialize_actor(&request_metadata)?,
+                    },
+                ),
+            );
         }
         futures::future::try_join_all(futs)
             .await

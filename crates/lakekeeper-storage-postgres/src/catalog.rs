@@ -1762,7 +1762,6 @@ impl CatalogStore for super::PostgresBackend {
     async fn list_generic_tables_impl<'a>(
         warehouse_id: WarehouseId,
         namespace_id: NamespaceId,
-        namespace_ident: &iceberg::NamespaceIdent,
         page_size: Option<i64>,
         page_token: Option<&str>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
@@ -1773,7 +1772,6 @@ impl CatalogStore for super::PostgresBackend {
         super::tabular::generic_table::list_generic_tables(
             warehouse_id,
             namespace_id,
-            namespace_ident,
             page_size,
             page_token,
             transaction,
