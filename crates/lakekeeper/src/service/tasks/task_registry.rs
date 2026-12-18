@@ -334,8 +334,9 @@ impl RegisteredTaskQueues {
     }
 
     /// Whether a registered queue accepts manual scheduling via the
-    /// `task-queue/{name}/schedule` endpoint. Returns `None` if the queue is
-    /// not registered.
+    /// `task-queue/{name}/schedule` endpoint, and so whether the task control
+    /// endpoints may move its tasks to a later time in the future. Returns
+    /// `None` if the queue is not registered.
     #[must_use]
     pub async fn is_user_schedulable(&self, queue_name: &TaskQueueName) -> Option<bool> {
         self.queues

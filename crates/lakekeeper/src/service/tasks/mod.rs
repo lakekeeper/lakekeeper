@@ -677,13 +677,13 @@ pub enum TaskFilter {
 }
 
 /// A task that [`CatalogTaskOps::run_tasks_at`](crate::service::CatalogTaskOps::run_tasks_at)
-/// moves: one in the `Scheduled` or `Stopping` state.
+/// moved.
 #[derive(Debug, Clone, PartialEq)]
-pub struct MovableTask {
+pub struct MovedTask {
     /// The queue name as stored, which can be a legacy name of the queue.
     pub queue_name: TaskQueueName,
-    /// The time the task is scheduled for.
-    pub scheduled_for: chrono::DateTime<chrono::Utc>,
+    /// The time the task was scheduled for before the move.
+    pub scheduled_for_before_move: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1534,6 +1534,58 @@ async fn run_at_later_than_due_is_refused_for_queue_without_user_scheduling(pool
     );
 }
 
+/// An overdue task of a queue without user scheduling moves to a later time that is still in
+/// the past.
+#[lakekeeper_storage_postgres::db_test]
+async fn run_at_later_in_the_past_moves_overdue_task_of_queue_without_user_scheduling(
+    pool: PgPool,
+) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_warehouse_queue::<NotUserSchedulableConfig>(
+        &registry,
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+    )
+    .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let due = (chrono::Utc::now() - chrono::Duration::hours(2)).trunc_subsecs(0);
+    let task_id = enqueue_task(
+        ctx.clone(),
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+        &warehouse.project_id,
+        TaskEntity::Warehouse { warehouse_id },
+        Some(due),
+    )
+    .await;
+
+    let later_in_the_past = due + chrono::Duration::hours(1);
+    control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: later_in_the_past,
+        },
+        vec![task_id],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scheduled_for(&ctx, warehouse_id, task_id).await,
+        later_in_the_past
+    );
+}
+
 /// A `run-at` more than 365 days in the future is refused on a queue with user scheduling, and
 /// the task does not move.
 #[lakekeeper_storage_postgres::db_test]
@@ -1589,7 +1641,7 @@ async fn run_at_beyond_the_schedule_horizon_is_refused(pool: PgPool) {
 }
 
 /// A task stored under the legacy name of a queue without user scheduling cannot be moved to a
-/// later time. The error names the queue by its current name.
+/// later time in the future. The error names the queue by its current name.
 #[lakekeeper_storage_postgres::db_test]
 async fn run_at_later_than_due_is_refused_for_task_under_legacy_queue_name(pool: PgPool) {
     use chrono::SubsecRound as _;
@@ -1643,6 +1695,75 @@ async fn run_at_later_than_due_is_refused_for_task_under_legacy_queue_name(pool:
         )
     );
     assert_eq!(scheduled_for(&ctx, warehouse_id, task_id).await, due);
+}
+
+static UNREGISTERED_QUEUE_NAME: LazyLock<TaskQueueName> =
+    LazyLock::new(|| "test_unregistered".into());
+
+/// A task of a queue this server does not register cannot be moved to a later time in the
+/// future, and does not move. It moves to an earlier time.
+#[lakekeeper_storage_postgres::db_test]
+async fn run_at_later_than_due_is_refused_for_task_of_unregistered_queue(pool: PgPool) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, _registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let due = (chrono::Utc::now() + chrono::Duration::days(2)).trunc_subsecs(0);
+    let task_id = enqueue_task(
+        ctx.clone(),
+        &UNREGISTERED_QUEUE_NAME,
+        &warehouse.project_id,
+        TaskEntity::Warehouse { warehouse_id },
+        Some(due),
+    )
+    .await;
+
+    let err = control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: due + chrono::Duration::days(1),
+        },
+        vec![task_id],
+    )
+    .await
+    .expect_err("run-at later than due on a task of an unregistered queue");
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            400,
+            "TaskCannotBeMovedLater".to_string(),
+            format!(
+                "Task '{task_id}' of queue 'test_unregistered' is scheduled for {due}. This server \
+                 does not know the queue, so the task cannot be moved to a later time in the \
+                 future."
+            )
+        )
+    );
+    assert_eq!(scheduled_for(&ctx, warehouse_id, task_id).await, due);
+
+    let earlier = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(0);
+    control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: earlier,
+        },
+        vec![task_id],
+    )
+    .await
+    .unwrap();
+    assert_eq!(scheduled_for(&ctx, warehouse_id, task_id).await, earlier);
 }
 
 /// Authorization runs first: on either route, a caller who may not control a task gets the

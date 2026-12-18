@@ -43,9 +43,9 @@ use crate::{
             resolve_tabular_batch_by_id_in_warehouse, resolve_view_by_id, resolve_warehouse_by_id,
         },
         tasks::{
-            CancelTasksFilter, RegisteredTaskQueues, ResolvedTaskEntity, TaskDetailsScope,
-            TaskEntity, TaskFilter, TaskId, TaskInfo, TaskIntermediateStatus, TaskMetadata,
-            TaskOutcome, TaskQueueName, TaskResolveScope, WarehouseTaskEntityId,
+            CancelTasksFilter, MovedTask, RegisteredTaskQueues, ResolvedTaskEntity,
+            TaskDetailsScope, TaskEntity, TaskFilter, TaskId, TaskInfo, TaskIntermediateStatus,
+            TaskMetadata, TaskOutcome, TaskQueueName, TaskResolveScope, WarehouseTaskEntityId,
             tabular_expiration_queue::{
                 LEGACY_QUEUE_NAME as SOFT_DELETION_LEGACY_QUEUE_NAME,
                 QUEUE_NAME as SOFT_DELETION_QUEUE_NAME,
@@ -671,8 +671,8 @@ pub enum ControlTaskAction {
     /// Run the task at the specified time, moving the `scheduled_for` time to the provided timestamp.
     /// Affects only tasks in `Scheduled` or `Stopping` state.
     /// Timestamps must be in RFC 3339 format.
-    /// A task of a queue without a schedule endpoint cannot move to a time in the future later
-    /// than the one it is scheduled for.
+    /// Fails if it would move a task to a later time in the future and the task's queue has no
+    /// schedule endpoint or is not known to this server. No task of the request moves then.
     #[serde(rename_all = "kebab-case")]
     RunAt {
         /// The time to run the task at
@@ -844,12 +844,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // -------------------- Business Logic --------------------
         let ControlTasksRequest { action, task_ids } = event_ctx.action();
         let mut t = C::Transaction::begin_write(catalog_state).await?;
-        refuse_moving_tasks_later::<C>(
-            &context.v1_state.registered_task_queues,
-            event_ctx.action(),
-            t.transaction(),
-        )
-        .await?;
         let undropped = if *action == ControlTaskAction::Cancel && !event_ctx.resolved().is_empty()
         {
             C::clear_tabular_deleted_at_for_tasks(
@@ -862,7 +856,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         } else {
             Vec::new()
         };
-        apply_control_task_action::<C>(action, task_ids, t.transaction()).await?;
+        apply_control_task_action::<C>(
+            &context.v1_state.registered_task_queues,
+            action,
+            task_ids,
+            t.transaction(),
+        )
+        .await?;
         t.commit().await?;
 
         if !undropped.is_empty() {
@@ -1081,13 +1081,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         // -------------------- Business Logic --------------------
         let mut t = C::Transaction::begin_write(context.v1_state.catalog).await?;
-        refuse_moving_tasks_later::<C>(
+        apply_control_task_action::<C>(
             &context.v1_state.registered_task_queues,
-            &query,
+            &query.action,
+            &query.task_ids,
             t.transaction(),
         )
         .await?;
-        apply_control_task_action::<C>(&query.action, &query.task_ids, t.transaction()).await?;
         t.commit().await?;
 
         Ok(())
@@ -1363,7 +1363,7 @@ async fn authorize_control_tasks<A: Authorizer + Clone, C: CatalogStore, S: Secr
         .await
 }
 
-/// Returns the warehouse, the tabulars of the soft-deletion tasks, and the tasks of the request.
+/// Returns the warehouse and the tabulars of the soft-deletion tasks of the request.
 async fn check_control_tasks_authorization<
     A: Authorizer + Clone,
     C: CatalogStore,
@@ -1503,53 +1503,57 @@ fn validate_control_tasks_request(query: &ControlTasksRequest) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a `run-at` that moves a task to a time in the future later than the one it is
-/// scheduled for, if the task's queue is registered with
-/// [`UserScheduling::Disabled`](crate::service::tasks::UserScheduling::Disabled). The server
-/// decides when such a task runs: a caller can run it sooner, but cannot hold it back. The error
-/// names the first such task in the order of the request. A queue this server does not register
-/// is not checked.
-async fn refuse_moving_tasks_later<C: CatalogStore>(
+/// Returns `TaskCannotBeMovedLater` if a `run-at` to `scheduled_for` moved a task to a time in
+/// the future later than the one it was scheduled for, and the task's queue is registered with
+/// [`UserScheduling::Disabled`](crate::service::tasks::UserScheduling::Disabled) or this server
+/// does not register the queue. The caller must not commit then, so that no task of the request
+/// moves. The server decides when a task of such a registered queue runs:
+/// a caller can run it sooner, but cannot hold it back. For a queue it does not register, the
+/// server cannot tell whether the queue allows the move, so it refuses. The error names the first
+/// such task in the order of `task_ids`.
+async fn refuse_moving_tasks_later(
     task_queues: &RegisteredTaskQueues,
-    request: &ControlTasksRequest,
-    transaction: <C::Transaction as Transaction<C::State>>::Transaction<'_>,
+    task_ids: &[TaskId],
+    scheduled_for: chrono::DateTime<chrono::Utc>,
+    moved: &HashMap<TaskId, MovedTask>,
 ) -> Result<()> {
-    let ControlTaskAction::RunAt { scheduled_for } = request.action else {
-        return Ok(());
-    };
     if scheduled_for <= chrono::Utc::now() {
         return Ok(());
     }
-    let tasks = C::lock_tasks_for_run_at(&request.task_ids, transaction).await?;
-    for task_id in &request.task_ids {
+    for task_id in task_ids {
         // A task that runs or has ended is not moved.
-        let Some(task) = tasks.get(task_id) else {
+        let Some(task) = moved.get(task_id) else {
             continue;
         };
-        if scheduled_for <= task.scheduled_for {
+        let before = task.scheduled_for_before_move;
+        if scheduled_for <= before {
             continue;
         }
-        let Some(queue_name) = task_queues.resolve_queue_name(&task.queue_name).await else {
-            continue;
-        };
-        if task_queues.is_user_schedulable(queue_name).await == Some(false) {
-            return Err(ErrorModel::bad_request(
+        let message = match task_queues.resolve_queue_name(&task.queue_name).await {
+            Some(queue_name) => {
+                if task_queues.is_user_schedulable(queue_name).await == Some(true) {
+                    continue;
+                }
                 format!(
-                    "Task '{task_id}' of queue '{queue_name}' is scheduled for {}. A task of this \
-                     queue cannot be moved to a later time in the future.",
-                    task.scheduled_for
-                ),
-                "TaskCannotBeMovedLater",
-                None,
-            )
-            .into());
-        }
+                    "Task '{task_id}' of queue '{queue_name}' is scheduled for {before}. A task of \
+                     this queue cannot be moved to a later time in the future."
+                )
+            }
+            None => format!(
+                "Task '{task_id}' of queue '{}' is scheduled for {before}. This server does not \
+                 know the queue, so the task cannot be moved to a later time in the future.",
+                task.queue_name
+            ),
+        };
+        return Err(ErrorModel::bad_request(message, "TaskCannotBeMovedLater", None).into());
     }
     Ok(())
 }
 
-/// Applies `action` to the tasks `task_ids`.
+/// Applies `action` to the tasks `task_ids`. A refused `run-at` returns its error after it moved
+/// the tasks, so the caller must not commit the transaction then.
 async fn apply_control_task_action<C: CatalogStore>(
+    task_queues: &RegisteredTaskQueues,
     action: &ControlTaskAction,
     task_ids: &[TaskId],
     transaction: <C::Transaction as Transaction<C::State>>::Transaction<'_>,
@@ -1566,9 +1570,12 @@ async fn apply_control_task_action<C: CatalogStore>(
             )
             .await
         }
-        ControlTaskAction::RunNow => C::run_tasks_at(task_ids, None, transaction).await,
+        ControlTaskAction::RunNow => C::run_tasks_at(task_ids, None, transaction)
+            .await
+            .map(|_| ()),
         ControlTaskAction::RunAt { scheduled_for } => {
-            C::run_tasks_at(task_ids, Some(*scheduled_for), transaction).await
+            let moved = C::run_tasks_at(task_ids, Some(*scheduled_for), transaction).await?;
+            refuse_moving_tasks_later(task_queues, task_ids, *scheduled_for, &moved).await
         }
     }
 }

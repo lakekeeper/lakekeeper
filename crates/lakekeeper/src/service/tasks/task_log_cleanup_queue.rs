@@ -40,6 +40,8 @@ const DEFAULT_CLEANUP_PERIOD_DAYS: Duration = Duration::days(1);
 const DEFAULT_RETENTION_PERIOD_DAYS: Duration = Duration::days(90);
 /// An ended task's log is kept at least this long.
 const MIN_RETENTION_PERIOD: Duration = Duration::days(1);
+/// An ended task's log is kept at most this long: 100 years.
+const MAX_RETENTION_PERIOD: Duration = Duration::days(36_500);
 const MAX_CLEANUP_PERIOD: Duration = super::MAX_TASK_SCHEDULE_INTERVAL;
 
 pub type TaskLogCleanupTask =
@@ -91,7 +93,7 @@ pub struct TaskLogCleanupConfig {
     )]
     cleanup_period: Option<Duration>,
     /// How long to retain task logs before deletion in ISO8601 duration format. Defaults to 90 days.
-    /// Values below 1 day are raised to 1 day.
+    /// Values below 1 day are raised to 1 day; values above 100 years are lowered to 100 years.
     #[cfg_attr(feature = "open-api", schema(example = "P30D"))]
     #[serde(
         default,
@@ -128,6 +130,12 @@ impl TaskLogCleanupConfig {
                     "Specified retention_period {period} is below minimum of {MIN_RETENTION_PERIOD}, using the minimum instead",
                 );
                 MIN_RETENTION_PERIOD
+            }
+            Some(period) if period > MAX_RETENTION_PERIOD => {
+                tracing::warn!(
+                    "Specified retention_period {period} is above maximum of {MAX_RETENTION_PERIOD}, using the maximum instead",
+                );
+                MAX_RETENTION_PERIOD
             }
             Some(period) => period,
             None => DEFAULT_RETENTION_PERIOD_DAYS,
@@ -460,6 +468,19 @@ mod test {
         assert_eq!(
             serde_json::to_value(config.effective()).unwrap(),
             serde_json::json!({"cleanup-period": "P1D", "retention-period": "P1D"})
+        );
+    }
+
+    #[test]
+    fn retention_period_above_100_years_is_lowered_to_100_years() {
+        let config_json = r#"
+        {"cleanup-period":"P1D","retention-period":"P99999999D"}
+        "#;
+        let config: TaskLogCleanupConfig = from_str(config_json).unwrap();
+        assert_eq!(config.retention_period(), Duration::days(36_500));
+        assert_eq!(
+            serde_json::to_value(config.effective()).unwrap(),
+            serde_json::json!({"cleanup-period": "P1D", "retention-period": "P36500D"})
         );
     }
 

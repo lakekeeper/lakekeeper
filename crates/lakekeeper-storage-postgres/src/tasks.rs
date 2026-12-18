@@ -13,7 +13,7 @@ use lakekeeper::{
         TableId, ViewId,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, MovableTask,
+            CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, MovedTask,
             RetryDecision, RetryPolicy, ScheduleTaskMetadata,
             TASK_ATTEMPT_ALREADY_COMPLETED_ERROR_TYPE, TASK_ATTEMPT_ALREADY_FAILED_ERROR_TYPE,
             Task, TaskAttemptId, TaskCheckState, TaskEntity, TaskId, TaskInput,
@@ -1541,15 +1541,16 @@ pub(crate) async fn request_tasks_stop(
     Ok(())
 }
 
-// If scheduled_for is None, run immediately
+/// Moves the tasks among `task_ids` in the `scheduled` or `should-stop` state to
+/// `scheduled_for`, or to now if it is `None`. Returns the moved tasks.
 pub(crate) async fn reschedule_tasks_for(
     transaction: &mut PgConnection,
     task_ids: &[TaskId],
     scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
-) -> lakekeeper::api::Result<()> {
+) -> lakekeeper::api::Result<HashMap<TaskId, MovedTask>> {
     let run_now = scheduled_for.is_none();
     let scheduled_not_null = scheduled_for.unwrap_or_else(chrono::Utc::now);
-    sqlx::query!(
+    let rows = sqlx::query!(
         r#"
         WITH reschedule_tasks AS (
             SELECT t.* FROM task t 
@@ -1614,12 +1615,13 @@ pub(crate) async fn reschedule_tasks_for(
             picked_up_at = NULL
         FROM reschedule_tasks r
         WHERE task.task_id = r.task_id AND task.attempt = r.attempt
+        RETURNING r.task_id, r.queue_name, r.scheduled_for
         "#,
         &task_ids.iter().map(|s| **s).collect_vec(),
         scheduled_not_null,
         run_now
     )
-    .execute(transaction)
+    .fetch_all(transaction)
     .await
     .map_err(|e| {
         tracing::error!(?e, "Failed to reschedule tasks");
@@ -1631,42 +1633,14 @@ pub(crate) async fn reschedule_tasks_for(
         e.into_error_model(format!("Failed to reschedule tasks {time_str}."))
     })?;
 
-    Ok(())
-}
-
-/// Locks every row of `task_ids` until the transaction ends, so that no task changes its state
-/// before [`reschedule_tasks_for`] moves it. Returns the tasks that it moves, those in the
-/// `scheduled` or `should-stop` state.
-pub(crate) async fn lock_tasks_for_run_at(
-    transaction: &mut PgConnection,
-    task_ids: &[TaskId],
-) -> lakekeeper::api::Result<HashMap<TaskId, MovableTask>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT
-            task_id,
-            queue_name,
-            scheduled_for,
-            status IN ('should-stop', 'scheduled') AS "movable!"
-        FROM task
-        WHERE task_id = ANY($1)
-        FOR UPDATE
-        "#,
-        &task_ids.iter().map(|s| **s).collect_vec(),
-    )
-    .fetch_all(transaction)
-    .await
-    .map_err(|e| e.into_error_model("Failed to lock tasks for run-at."))?;
-
     Ok(rows
         .into_iter()
-        .filter(|row| row.movable)
         .map(|row| {
             (
                 TaskId::from(row.task_id),
-                MovableTask {
+                MovedTask {
                     queue_name: TaskQueueName::from(row.queue_name),
-                    scheduled_for: row.scheduled_for,
+                    scheduled_for_before_move: row.scheduled_for,
                 },
             )
         })
@@ -5423,6 +5397,108 @@ mod test {
         reschedule_tasks_for(&mut conn, &[non_existent_task_id], None)
             .await
             .unwrap();
+    }
+
+    /// A move returns the scheduled and the stopping tasks of the request, each with its stored
+    /// queue name and the time it was scheduled for before the move. A running task and an
+    /// unknown id are not moved.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reschedule_returns_the_moved_tasks(pool: PgPool) {
+        use chrono::SubsecRound as _;
+
+        let mut conn = pool.acquire().await.unwrap();
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let tq_name = generate_tq_name();
+        let entity = || {
+            let entity_id = WarehouseTaskEntityId::Table {
+                table_id: Uuid::now_v7().into(),
+            };
+            TaskEntity::EntityInWarehouse {
+                warehouse_id,
+                entity_id,
+                entity_name: vec![format!("entity-{}", entity_id.as_uuid())],
+            }
+        };
+        let stopping_due = (Utc::now() - chrono::Duration::minutes(2)).trunc_subsecs(6);
+        let stopping = queue_task(
+            &mut conn,
+            &tq_name,
+            None,
+            project_id.clone(),
+            Some(stopping_due),
+            None,
+            entity(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let picked = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.task_id(), stopping);
+        request_tasks_stop(&mut conn, &[stopping]).await.unwrap();
+
+        let running_due = (Utc::now() - chrono::Duration::minutes(1)).trunc_subsecs(6);
+        let running = queue_task(
+            &mut conn,
+            &tq_name,
+            None,
+            project_id.clone(),
+            Some(running_due),
+            None,
+            entity(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let picked = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.task_id(), running);
+
+        let scheduled_due = (Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        let scheduled = queue_task(
+            &mut conn,
+            &tq_name,
+            None,
+            project_id,
+            Some(scheduled_due),
+            None,
+            entity(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let unknown = TaskId::from(Uuid::now_v7());
+
+        let moved = reschedule_tasks_for(
+            &mut conn,
+            &[scheduled, stopping, running, unknown],
+            Some(Utc::now() + chrono::Duration::hours(2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            moved,
+            HashMap::from([
+                (
+                    scheduled,
+                    MovedTask {
+                        queue_name: tq_name.clone(),
+                        scheduled_for_before_move: scheduled_due,
+                    }
+                ),
+                (
+                    stopping,
+                    MovedTask {
+                        queue_name: tq_name.clone(),
+                        scheduled_for_before_move: stopping_due,
+                    }
+                ),
+            ])
+        );
     }
 
     #[lakekeeper_storage_postgres::db_test]

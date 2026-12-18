@@ -50,7 +50,7 @@ use crate::{
         health::HealthExt,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovableTask, PickTaskRequest,
+            CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
             ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
             TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
             TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
@@ -1868,20 +1868,14 @@ where
     ) -> Result<()>;
 
     /// Reschedule tasks to run at a specific time by setting `scheduled_for` to the provided timestamp.
-    /// If no `scheduled_for` is `None`, the tasks will be scheduled to run immediately.
-    /// Only affects tasks in the `Scheduled` or `Stopping` state.
+    /// If `scheduled_for` is `None`, the tasks run now.
+    /// Only affects tasks in the `Scheduled` or `Stopping` state. Returns each moved task by id,
+    /// with its queue name as stored and the time it was scheduled for before the move.
     async fn run_tasks_at_impl(
         task_ids: &[TaskId],
         scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> Result<()>;
-
-    /// Locks the tasks among `task_ids` until the transaction ends, so that none of them changes
-    /// its state before [`Self::run_tasks_at_impl`] moves them. Returns those that it moves.
-    async fn lock_tasks_for_run_at_impl(
-        task_ids: &[TaskId],
-        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> Result<HashMap<TaskId, MovableTask>>;
+    ) -> Result<HashMap<TaskId, MovedTask>>;
 
     async fn set_task_queue_config_impl(
         project_id: ArcProjectId,
