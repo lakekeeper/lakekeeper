@@ -56,9 +56,9 @@ use crate::{
     },
     service::{
         ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogRoleOps, CatalogStore,
-        CatalogTagOps, GenericTableId, GrantRevokeBatchTooLarge, ListGrantsStoreError,
-        ListRolesError, NamespaceId, ProjectId, RoleId, SecretStore, State, SubtreeGrantTooLarge,
-        TableId, TabularListFlags, TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
+        CatalogTagOps, GenericTableId, GrantRevokeBatchTooLarge, ListGrantsStoreError, NamespaceId,
+        ProjectId, RoleId, SecretStore, State, SubtreeGrantTooLarge, TableId, TabularListFlags,
+        TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
             ActionDescriptor, AuthZCannotSeeTag, AuthZError, AuthZGenericTableOps,
@@ -882,7 +882,7 @@ fn validate_write_privileges<A: Authorizer>(
 ///
 /// The authority check carries resolved grantees, so an authorizer can read a grantee
 /// role's identity and attributes instead of a `RoleId` it has no way to look up. One
-/// listing covers both sides of the diff.
+/// load covers both sides of the diff.
 ///
 /// Across projects, not within the request's: the server level has no project to scope to,
 /// and scoping here would make a cross-project role indistinguishable from a missing one,
@@ -897,41 +897,14 @@ async fn resolve_grantee_roles<C: CatalogRoleOps>(
     request: &ApplyGrantsRequest,
     catalog_state: C::State,
 ) -> Result<HashMap<RoleId, ArcRole>> {
-    let mut role_ids: Vec<_> = request
+    let role_ids: Vec<_> = request
         .entries()
         .filter_map(|entry| match &entry.principal {
             UserOrRole::Role(assignee) => Some(assignee.role_id()),
             UserOrRole::User(_) => None,
         })
         .collect();
-    role_ids.sort_unstable();
-    role_ids.dedup();
-    Ok(resolve_roles::<C>(role_ids, catalog_state).await?)
-}
-
-/// Look up each of `role_ids`, dropping the ones that do not resolve. `role_ids` must
-/// already be sorted and deduplicated; the page is sized to it, so one call covers them
-/// all.
-async fn resolve_roles<C: CatalogRoleOps>(
-    role_ids: Vec<RoleId>,
-    catalog_state: C::State,
-) -> std::result::Result<HashMap<RoleId, ArcRole>, ListRolesError> {
-    if role_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let found = C::list_roles_across_projects(
-        crate::service::CatalogListRolesByIdFilter::builder()
-            .role_ids(Some(role_ids.as_slice()))
-            .build(),
-        PaginationQuery::new(
-            crate::api::iceberg::v1::PageToken::Empty,
-            Some(i64::try_from(role_ids.len()).unwrap_or(i64::MAX)),
-        ),
-        catalog_state,
-    )
-    .await?
-    .roles;
-    Ok(found.into_iter().map(|role| (role.id(), role)).collect())
+    Ok(C::get_roles_by_ids_across_projects(&role_ids, catalog_state).await?)
 }
 
 /// Roles are project-scoped while their ids are global, so a caller could otherwise
