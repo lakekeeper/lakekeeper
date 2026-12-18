@@ -27,6 +27,7 @@ use crate::{
             APIEventContext,
             context::{Unresolved, authz_to_error_no_audit},
         },
+        requested_objects::{resolve_role_across_projects, resolve_role_in_project},
     },
 };
 
@@ -572,19 +573,18 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             CatalogRoleAction::Read,
         );
-        let authorizer = context.v1_state.authz;
-
-        let role = C::get_role_by_id_cache_aware(
-            &event_ctx.request_metadata().require_project_id(None)?,
-            role_id,
-            CachePolicy::Skip,
-            context.v1_state.catalog,
-        )
+        let project_id = event_ctx.request_metadata().require_project_id(None)?;
+        let state = context.v1_state;
+        let authz_result: Result<_, AuthZError> = async {
+            let role =
+                resolve_role_in_project(&state, CachePolicy::Skip, &project_id, role_id).await?;
+            let role = state
+                .authz
+                .require_role_action(event_ctx.request_metadata(), role, CatalogRoleAction::Read)
+                .await?;
+            Ok(role.into_role())
+        }
         .await;
-
-        let authz_result = authorizer
-            .require_role_action(event_ctx.request_metadata(), role, CatalogRoleAction::Read)
-            .await;
 
         let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(role);
@@ -604,10 +604,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             CatalogRoleAction::ReadMetadata,
         );
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
-        let authz_result =
-            authorize_get_role_metadata::<A, C>(authorizer, catalog_state, &event_ctx).await;
+        let authz_result = authorize_get_role_metadata(&context.v1_state, &event_ctx).await;
         let (event_ctx, role_metadata) = event_ctx.record_authorization_result(authz_result)?;
         let event_ctx = event_ctx.resolve(role_metadata);
         Ok(event_ctx.resolved().clone())
@@ -650,23 +647,16 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             CatalogRoleAction::Delete { force: query.force },
         );
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let state = context.v1_state;
         // A role a configured provider owns can be deleted: if its group still exists,
         // the provider recreates the role on its next sync.
-        let authz_result = authorize_role_action::<A, C>(
-            &authorizer,
-            catalog_state.clone(),
-            &event_ctx,
-            &project_id,
-        )
-        .await;
+        let authz_result = authorize_role_action(&state, &event_ctx, &project_id).await;
         let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
 
         // -------------------- Business Logic --------------------
         apply_delete_role::<A, C>(
-            &authorizer,
-            catalog_state,
+            &state.authz,
+            state.catalog,
             event_ctx.request_metadata(),
             &project_id,
             &role,
@@ -704,15 +694,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             role_id,
             CatalogRoleAction::Update,
         );
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
-        let authz_result =
-            check_role_action::<A, C>(&authorizer, catalog_state.clone(), &event_ctx, &project_id)
-                .await;
+        let state = context.v1_state;
+        let authz_result = check_role_action(&state, &event_ctx, &project_id).await;
         let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
 
         // -------------------- Business Logic --------------------
-        let role = apply_update_role::<C>(catalog_state, &project_id, &role, request)
+        let role = apply_update_role::<C>(state.catalog, &project_id, &role, request)
             .await
             .map_err(authz_to_error_no_audit)?;
         let event_ctx = event_ctx.resolve(role);
@@ -741,20 +728,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 }),
             },
         );
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
-        let authz_result = check_rebind_role::<A, C>(
-            &authorizer,
-            catalog_state.clone(),
-            &event_ctx,
-            &project_id,
-            &request.provider_id,
-        )
-        .await;
+        let state = context.v1_state;
+        let authz_result =
+            check_rebind_role(&state, &event_ctx, &project_id, &request.provider_id).await;
         let (event_ctx, role) = event_ctx.record_authorization_result(authz_result)?;
 
         // -------------------- Business Logic --------------------
-        let role = apply_update_role_source_system::<C>(catalog_state, &project_id, &role, request)
+        let role = apply_update_role_source_system::<C>(state.catalog, &project_id, &role, request)
             .await
             .map_err(authz_to_error_no_audit)?;
         let event_ctx = event_ctx.resolve(role);
@@ -847,22 +827,20 @@ async fn authorize_list_roles<A: Authorizer, C: CatalogStore>(
     Ok(roles)
 }
 
-async fn authorize_get_role_metadata<A: Authorizer, C: CatalogStore>(
-    authorizer: A,
-    catalog_state: C::State,
+async fn authorize_get_role_metadata<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     event_ctx: &APIEventContext<RoleId, Unresolved, CatalogRoleAction>,
 ) -> Result<Arc<RoleMetadata>, AuthZError> {
     let role_id = *event_ctx.user_provided_entity();
     let request_metadata = event_ctx.request_metadata();
     let action = event_ctx.action();
 
-    let role =
-        C::get_role_by_id_across_projects_cache_aware(role_id, CachePolicy::Use, catalog_state)
-            .await?;
-
-    let role = authorizer
-        .require_role_action(request_metadata, Ok(role), action.clone())
-        .await?;
+    let role = resolve_role_across_projects(state, CachePolicy::Use, role_id).await?;
+    let role = state
+        .authz
+        .require_role_action(request_metadata, role, action.clone())
+        .await?
+        .into_role();
 
     let role_metadata = RoleMetadata {
         id: role.id,
@@ -901,26 +879,22 @@ async fn authorize_search_role<A: Authorizer, C: CatalogStore>(
 /// Resolve the role addressed by `event_ctx` and authorize the context's action
 /// on it, refusing `system` roles. Writes nothing, so the handler can emit the
 /// authorization event before applying any change.
-async fn authorize_role_action<A: Authorizer, C: CatalogStore>(
-    authorizer: &A,
-    catalog_state: C::State,
+async fn authorize_role_action<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     event_ctx: &APIEventContext<RoleId, Unresolved, CatalogRoleAction>,
     project_id: &ArcProjectId,
 ) -> Result<ArcRole, AuthZError> {
-    let role = C::get_role_by_id_cache_aware(
-        project_id,
-        *event_ctx.user_provided_entity(),
-        CachePolicy::Skip,
-        catalog_state,
-    )
-    .await;
-    let role = authorizer
+    let role_id = *event_ctx.user_provided_entity();
+    let role = resolve_role_in_project(state, CachePolicy::Skip, project_id, role_id).await?;
+    let role = state
+        .authz
         .require_role_action(
             event_ctx.request_metadata(),
             role,
             event_ctx.action().clone(),
         )
-        .await?;
+        .await?
+        .into_role();
 
     // Identity guards belong here, not in the `apply_*` helpers: they are pure
     // reads on the resolved role, and the resource authorizer having allowed the
@@ -934,32 +908,29 @@ async fn authorize_role_action<A: Authorizer, C: CatalogStore>(
 }
 
 /// [`authorize_role_action`], also refusing roles a configured role provider owns.
-async fn check_role_action<A: Authorizer, C: CatalogStore>(
-    authorizer: &A,
-    catalog_state: C::State,
+async fn check_role_action<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     event_ctx: &APIEventContext<RoleId, Unresolved, CatalogRoleAction>,
     project_id: &ArcProjectId,
 ) -> Result<ArcRole, AuthZError> {
-    let role =
-        authorize_role_action::<A, C>(authorizer, catalog_state, event_ctx, project_id).await?;
-    reject_managed_role::<_, ManagedRoleImmutable>(authorizer, &role)?;
+    let role = authorize_role_action(state, event_ctx, project_id).await?;
+    reject_managed_role::<_, ManagedRoleImmutable>(&state.authz, &role)?;
     Ok(role)
 }
 
 /// [`check_role_action`] for a source-system rebind: the target namespace must be
 /// one the API may write roles into, and so must the role's current one.
-async fn check_rebind_role<A: Authorizer, C: CatalogStore>(
-    authorizer: &A,
-    catalog_state: C::State,
+async fn check_rebind_role<A: Authorizer, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     event_ctx: &APIEventContext<RoleId, Unresolved, CatalogRoleAction>,
     project_id: &ArcProjectId,
     target_provider_id: &RoleProviderId,
 ) -> Result<ArcRole, AuthZError> {
-    let role = check_role_action::<A, C>(authorizer, catalog_state, event_ctx, project_id).await?;
-    reject_role_provider_target(authorizer, target_provider_id)?;
+    let role = check_role_action(state, event_ctx, project_id).await?;
+    reject_role_provider_target(&state.authz, target_provider_id)?;
     // `check_role_action` has refused a `system` or provider-owned current namespace,
     // so this only decides a current namespace nothing syncs.
-    reject_role_provider_target(authorizer, role.ident.provider_id())?;
+    reject_role_provider_target(&state.authz, role.ident.provider_id())?;
     Ok(role)
 }
 

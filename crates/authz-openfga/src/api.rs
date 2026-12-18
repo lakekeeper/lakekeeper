@@ -2478,6 +2478,9 @@ async fn update_role_assignments_by_id<C: CatalogStore, S: SecretStore>(
             .into());
     }
 
+    // Not a resolve: this route decides on the authorizer's own relations, outside the
+    // decision methods that open a resolved role.
+    //
     // A `system` role's membership is also writable here: `assignee` is the same
     // tuple the role-membership API writes, and `ownership` confers `assignee`. The
     // catalog's rule has to hold on this path too, or it only covers whichever

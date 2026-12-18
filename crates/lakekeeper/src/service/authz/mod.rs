@@ -3375,7 +3375,9 @@ pub mod tests {
     #[cfg(test)]
     use crate::service::{
         BasicTabularInfo, TableIdent,
-        requested_objects::{NamespaceDecisionScope, TabularDecisionScope, WarehouseDecisionScope},
+        requested_objects::{
+            NamespaceDecisionScope, RoleDecisionScope, TabularDecisionScope, WarehouseDecisionScope,
+        },
     };
     #[allow(unused_imports)]
     use crate::service::{Namespace, NamespaceHierarchy, health::Health};
@@ -5885,7 +5887,7 @@ pub mod tests {
     test_block_action!(
         role,
         CatalogRoleAction::Delete { force: false },
-        &Role::new_random()
+        &RoleDecisionScope::new(Arc::new(Role::new_random()))
     );
     test_block_action!(
         project,
@@ -6008,7 +6010,7 @@ pub mod tests {
 
         let user = crate::service::UserId::try_from("oidc~admin").unwrap();
         let md = RequestMetadata::test_instance_admin(user);
-        let role = Role::new_random();
+        let role = RoleDecisionScope::new(Arc::new(Role::new_random()));
 
         let allowed = authz
             .is_allowed_role_action(&md, None, &role, CatalogRoleAction::Delete { force: false })
@@ -6031,7 +6033,7 @@ pub mod tests {
 
         let user = crate::service::UserId::try_from("oidc~regular").unwrap();
         let md = RequestMetadata::test_user(user);
-        let role = Role::new_random();
+        let role = RoleDecisionScope::new(Arc::new(Role::new_random()));
 
         let allowed = authz
             .is_allowed_role_action(&md, None, &role, CatalogRoleAction::Delete { force: false })

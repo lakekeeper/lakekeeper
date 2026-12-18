@@ -113,7 +113,7 @@ pub enum FoundOrMissing<S: DecisionScope> {
 
 impl<S: DecisionScope> AwaitingAuthorization<S> {
     /// The requested object is missing, as `missing` describes it.
-    fn from_missing(missing: S::Missing) -> Self {
+    pub(in crate::service) fn from_missing(missing: S::Missing) -> Self {
         Self {
             found_or_missing: FoundOrMissing::Missing(missing),
         }
