@@ -138,9 +138,9 @@ enum Parent<'a> {
 }
 
 /// The finding for `snapshot`. The evidence names the number of wrong totals, the first [`MAX_EXAMPLES`] in
-/// [`TOTALS`] order, the writer, and whether each total equals the parent's plus what the commit
-/// added minus what it removed (`null` if the parent expired). A total the scan couldn't count is
-/// not compared.
+/// [`TOTALS`] order, the writer (cut to [`MAX_VALUE_CHARS`]), and whether each total equals the
+/// parent's plus what the commit added minus what it removed (`null` if the parent expired). A
+/// total the scan couldn't count is not compared.
 fn snapshot_summary_finding(
     snapshot: &Snapshot,
     parent: Parent<'_>,
@@ -173,7 +173,10 @@ fn snapshot_summary_finding(
             expected.is_some() && expected == summary_value(snapshot, total)
         })
     });
-    let writer = |key| snapshot.summary().additional_properties.get(key);
+    let writer = |key| {
+        let value = snapshot.summary().additional_properties.get(key)?;
+        Some(value.chars().take(MAX_VALUE_CHARS).collect::<String>())
+    };
     Some(Finding {
         kind: FindingKind::InconsistentSnapshotSummary,
         severity: Severity::Info,
@@ -934,6 +937,25 @@ mod tests {
                 thresholds: json!({}),
             })
         );
+    }
+
+    #[test]
+    fn the_writer_is_cut_in_the_evidence() {
+        let name = "x".repeat(MAX_VALUE_CHARS + 1);
+        let current = snapshot(
+            1,
+            None,
+            &[("engine-name", &name), ("engine-version", "1.4.5")],
+        );
+
+        let finding =
+            snapshot_summary_finding(&current, Parent::None, ScannedTotals([Some(7); 6])).unwrap();
+
+        assert_eq!(
+            finding.evidence["engine-name"],
+            json!("x".repeat(MAX_VALUE_CHARS))
+        );
+        assert_eq!(finding.evidence["engine-version"], json!("1.4.5"));
     }
 
     /// A parent with a wrong total leaves the child off by the same amount, though its commit
