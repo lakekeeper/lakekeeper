@@ -426,7 +426,10 @@ pub(crate) async fn commit_rename_with_reparent<C: CatalogStore, A: Authorizer>(
     Ok(())
 }
 
-pub(super) fn determine_tabular_location(
+/// The location of a new tabular: the requested location, which the storage profile must allow,
+/// or, if none is requested, one below the location of its namespace. It has no trailing slash.
+/// It is not checked to be empty, see [`require_empty_location`].
+pub fn determine_tabular_location(
     namespace_hierarchy: &NamespaceHierarchy,
     request_table_location: Option<String>,
     table_id: TabularId,
@@ -492,7 +495,7 @@ pub(super) async fn file_io_if_empty(
 
 /// Fails if `location` holds files. A purge, and a view that moves away, remove the whole
 /// location with all files in it, so a tabular takes only an empty location.
-pub(super) async fn require_empty_location(
+pub async fn require_empty_location(
     file_io: &impl LakekeeperStorage,
     location: &Location,
 ) -> Result<()> {

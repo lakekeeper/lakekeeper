@@ -22,6 +22,7 @@ use iceberg::spec::{TableMetadata, ViewMetadata};
 use iceberg_ext::catalog::rest::IcebergErrorResponse;
 use itertools::{FoldWhile, Itertools};
 pub use namespace::{MAX_NAMESPACE_DEPTH, NAMESPACE_ID_PROPERTY, UNSUPPORTED_NAMESPACE_PROPERTIES};
+pub use tabular::{determine_tabular_location, require_empty_location};
 
 use crate::{
     CONFIG, WarehouseId,

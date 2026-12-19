@@ -164,9 +164,10 @@ impl TagsOfRequestedObjects {
         }
     }
 
-    /// These tags together with `later`, which a later round of the same request read.
+    /// These tags together with `later`, such as those a later round of the same request
+    /// read. An object both hold keeps the rows these hold.
     #[must_use]
-    fn merged_with(mut self, later: TagsOfRequestedObjects) -> Self {
+    pub(super) fn merged_with(mut self, later: TagsOfRequestedObjects) -> Self {
         for (target, rows) in later.objects {
             self.objects.entry(target).or_insert(rows);
         }
@@ -216,7 +217,7 @@ impl TagsOfRequestedObjects {
 }
 
 /// The tabular of a column, as [`TagTarget::Tabular`]; `None` for any other target.
-fn tabular_of_column(target: TagTarget) -> Option<TagTarget> {
+pub(super) fn tabular_of_column(target: TagTarget) -> Option<TagTarget> {
     match target {
         TagTarget::Column {
             warehouse_id,

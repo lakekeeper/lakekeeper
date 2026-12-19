@@ -258,11 +258,14 @@ pub(crate) async fn schedule_after_commit<C: CatalogStore>(
 }
 
 /// Schedule a measurement of a created or registered table where health is on, in the
-/// transaction that creates it. A staged table is measured after its first commit.
+/// transaction that creates it. Does nothing for a table without a metadata location, such as a
+/// staged one. The commit endpoint schedules a staged table after its first commit. Code outside
+/// that endpoint that commits a staged table calls this in the commit's transaction, with the
+/// `TableInfo` that `commit_table_transaction` returns.
 ///
 /// # Errors
 /// Returns an error if the table's health cannot be read or scheduled.
-pub(crate) async fn schedule_new_table<C: CatalogStore>(
+pub async fn schedule_new_table<C: CatalogStore>(
     project_id: &ArcProjectId,
     table: &TableInfo,
     metadata: &TableMetadata,

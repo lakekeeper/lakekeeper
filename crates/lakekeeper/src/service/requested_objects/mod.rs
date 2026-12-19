@@ -2,8 +2,9 @@
 //!
 //! The `resolve_…` functions load what a round of a request names, with the parents of each
 //! object, and return it as an [`AwaitingAuthorization`] that only the decision methods
-//! open. A missing object is a fact that the decision answers; only a failing store is an
-//! error. They never ask for a decision.
+//! open. Those for listed objects, for the parents of tabulars and for a created table return
+//! the scope itself. A missing object is a fact that the decision answers; only a failing
+//! store is an error. They never ask for a decision.
 //!
 //! The loading rules:
 //!
@@ -17,6 +18,10 @@
 //! - They run inside the block whose result the record call records, so a failing store is
 //!   recorded.
 //! - They never run inside an open transaction.
+//!
+//! The `resolve_…` functions read from the store the tags a decision needs.
+//! [`planned_table_scope`] reads nothing: a table that does not exist yet has no stored tags,
+//! so the caller passes them.
 
 mod awaiting_authorization;
 mod batch;
@@ -26,7 +31,10 @@ mod in_project;
 mod load_chain;
 mod tags;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use iceberg_ext::catalog::rest::ErrorModel;
 
@@ -34,6 +42,7 @@ use iceberg_ext::catalog::rest::ErrorModel;
 pub(crate) use self::decision_scope::test_objects;
 #[cfg(any(test, feature = "test-utils"))]
 pub use self::tags::count_tag_statements;
+use self::tags::tabular_of_column;
 pub use self::{
     awaiting_authorization::{AwaitingAuthorization, FoundOrMissing, MissingObject},
     batch::{
@@ -70,9 +79,9 @@ use crate::{
         CatalogTabularOps, CatalogWarehouseOps, GenericTableId, GenericTableIdentOrId,
         GetTabularInfoError, NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceIdentOrId,
         NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId,
-        TableIdent, TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, ViewId,
-        ViewIdentOrId, WarehouseStatus, WarehouseVersion,
-        authz::Authorizer,
+        TableIdent, TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, TagWithName,
+        TagsToRead, ViewId, ViewIdentOrId, WarehouseStatus, WarehouseVersion,
+        authz::{AuthorizationInternalError, Authorizer, IsAllowedActionError},
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
     },
@@ -557,12 +566,87 @@ where
         .into_iter()
         .chain([table_target]);
     let tags = read_decision_tags(state, Some(namespace.tags()), targets).await?;
+    Ok(table_scope_in(namespace, table, tags))
+}
+
+/// The scope of `table`, a table that does not exist yet, in the namespace of `namespace`, for a
+/// decision on it before it is created.
+///
+/// The store is not read, so `tags` must hold every tag the table will carry, on itself and on
+/// its columns. Do not pass a table that exists: its stored tags would be ignored. An authorizer
+/// that learns of a table through its `create_table` hook has no record of this one yet, so it
+/// allows no action on it.
+///
+/// # Errors
+/// [`PlannedTableOutsideScope`] if `table` is not in the namespace of `namespace`, or a row of
+/// `tags` is on another object than the table or its columns.
+pub fn planned_table_scope(
+    namespace: &NamespaceDecisionScope,
+    table: TableInfo,
+    tags: impl IntoIterator<Item = TagWithName>,
+) -> Result<TableDecisionScope, PlannedTableOutsideScope> {
+    if table.namespace_id != namespace.namespace().namespace_id() {
+        return Err(PlannedTableOutsideScope::Namespace(table.namespace_id));
+    }
+    let warehouse_id = namespace.warehouse().warehouse_id;
+    let tabular_id = TabularId::Table(table.tabular_id);
+    let table_target = TagTarget::Tabular {
+        warehouse_id,
+        tabular_id,
+    };
+    let rows: Vec<TagWithName> = tags.into_iter().collect();
+    let on_table =
+        |target| target == table_target || tabular_of_column(target) == Some(table_target);
+    if let Some(row) = rows.iter().find(|row| !on_table(row.tag.target)) {
+        return Err(PlannedTableOutsideScope::Tag(row.tag.target));
+    }
+    let reads = [
+        TagsToRead::Target(table_target),
+        TagsToRead::AllColumnsOf {
+            warehouse_id,
+            tabular_id,
+        },
+    ];
+    let own_tags = TagsOfRequestedObjects::from_rows(&reads, rows);
+    let tags = namespace.tags().as_ref().clone().merged_with(own_tags);
+    Ok(table_scope_in(namespace, table, Arc::new(tags)))
+}
+
+/// A table or tag passed for a planned table scope that does not belong in it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlannedTableOutsideScope {
+    #[error("The planned table is in the namespace {0:?}, not in the namespace of the scope")]
+    Namespace(NamespaceId),
+    #[error("A tag passed for the planned table is on {0:?}, not on the table or its columns")]
+    Tag(TagTarget),
+}
+
+impl From<PlannedTableOutsideScope> for IsAllowedActionError {
+    fn from(err: PlannedTableOutsideScope) -> Self {
+        AuthorizationInternalError::new(err).into()
+    }
+}
+
+impl From<PlannedTableOutsideScope> for ErrorModel {
+    fn from(err: PlannedTableOutsideScope) -> Self {
+        ErrorModel::internal(
+            "The planned table or its tags do not fit the scope",
+            "PlannedTableOutsideScope",
+            Some(Box::new(err)),
+        )
+    }
+}
+
+/// The scope of `table` in the namespace of `namespace`, with the tags `tags`.
+fn table_scope_in(
+    namespace: &NamespaceDecisionScope,
+    table: TableInfo,
+    tags: ArcTagsOfRequestedObjects,
+) -> TableDecisionScope {
     let requested = TableIdentOrId::from(table.tabular_ident.clone());
     let warehouse = namespace.warehouse().clone();
-    Ok(
-        TableDecisionScope::new(warehouse, namespace.namespace().clone(), table, requested)
-            .with_tags(tags),
-    )
+    TableDecisionScope::new(warehouse, namespace.namespace().clone(), table, requested)
+        .with_tags(tags)
 }
 
 /// The active warehouse `warehouse_id`, for a resolve of the objects inside it.
@@ -778,8 +862,6 @@ fn merge_reloaded_namespaces(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     /// A namespace in `warehouse_id` at `version`.
@@ -893,5 +975,133 @@ mod tests {
         merge_reloaded_namespaces(&mut namespaces, HashMap::from([(namespace_id, older)]));
         let held_version: NamespaceVersion = 7.into();
         assert_eq!(namespaces[&namespace_id].version(), held_version);
+    }
+
+    /// The scope of a new namespace in `warehouse_id`, with `rows` on the warehouse or the
+    /// namespace.
+    fn namespace_scope(
+        warehouse_id: WarehouseId,
+        rows: impl IntoIterator<Item = TagWithName>,
+    ) -> NamespaceDecisionScope {
+        NamespaceDecisionScope::new_for_tests(
+            Arc::new(ResolvedWarehouse::new_with_id(warehouse_id)),
+            NamespaceHierarchy::new_with_id(warehouse_id, NamespaceId::new_random()),
+        )
+        .with_tags_for_tests(rows)
+    }
+
+    fn table_target(table: &TableInfo) -> TagTarget {
+        TagTarget::Tabular {
+            warehouse_id: table.warehouse_id,
+            tabular_id: TabularId::Table(table.tabular_id),
+        }
+    }
+
+    fn column_target(table: &TableInfo, field_id: i32) -> TagTarget {
+        TagTarget::Column {
+            warehouse_id: table.warehouse_id,
+            tabular_id: TabularId::Table(table.tabular_id),
+            field_id,
+        }
+    }
+
+    /// A table about to be created carries the tags it will be created with, on itself and its
+    /// columns, and the tags its namespace's round read: a decision on it finds every tag it
+    /// needs.
+    #[test]
+    fn test_a_planned_table_carries_its_own_tags_and_those_of_its_namespace() {
+        let warehouse_id = WarehouseId::new_random();
+        let warehouse_tag =
+            TagWithName::new_for_tests(TagTarget::Warehouse(warehouse_id), "owner", Some("sales"));
+        let namespace = namespace_scope(warehouse_id, [warehouse_tag.clone()]);
+        let table = table_in(warehouse_id, namespace.namespace().namespace_id(), (0, 0));
+        let table_tag = TagWithName::new_for_tests(table_target(&table), "pii", Some("yes"));
+
+        let scope = planned_table_scope(&namespace, table.clone(), [table_tag.clone()]).unwrap();
+
+        let decision_targets = tabular_tag_targets(
+            warehouse_id,
+            &namespace.namespace().namespace,
+            &namespace.parent_namespaces(),
+            TabularId::Table(table.tabular_id),
+        );
+        let reads: Vec<TagsToRead> = decision_targets
+            .iter()
+            .copied()
+            .map(TagsToRead::Target)
+            .chain([TagsToRead::AllColumnsOf {
+                warehouse_id,
+                tabular_id: TabularId::Table(table.tabular_id),
+            }])
+            .collect();
+        assert_eq!(
+            **scope.tags(),
+            TagsOfRequestedObjects::from_rows(&reads, [warehouse_tag, table_tag])
+        );
+        assert_eq!(scope.tags().require_tags_of(decision_targets), Ok(()));
+        assert_eq!(scope.tabular(), &table);
+        assert_eq!(
+            scope.requested(),
+            &TableIdentOrId::from(table.tabular_ident.clone())
+        );
+    }
+
+    /// A table about to be created with no tags is untagged, not unread, on itself and on its
+    /// columns.
+    #[test]
+    fn test_a_planned_table_given_no_tags_has_none() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace = namespace_scope(warehouse_id, []);
+        let table = table_in(warehouse_id, namespace.namespace().namespace_id(), (0, 0));
+
+        let scope = planned_table_scope(&namespace, table.clone(), []).unwrap();
+
+        let target = table_target(&table);
+        assert_eq!(scope.tags().direct_tags(target), Ok([].as_slice()));
+        assert_eq!(scope.tags().column_tags(target), Ok(Vec::new()));
+    }
+
+    /// A column tag a planned table is given is read as the tag of its column, not of the
+    /// table.
+    #[test]
+    fn test_a_planned_table_carries_the_column_tags_it_is_given() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace = namespace_scope(warehouse_id, []);
+        let table = table_in(warehouse_id, namespace.namespace().namespace_id(), (0, 0));
+        let column_tag = TagWithName::new_for_tests(column_target(&table, 1), "pii", Some("yes"));
+
+        let scope = planned_table_scope(&namespace, table.clone(), [column_tag.clone()]).unwrap();
+
+        let target = table_target(&table);
+        assert_eq!(scope.tags().direct_tags(target), Ok([].as_slice()));
+        assert_eq!(scope.tags().column_tags(target), Ok(vec![&column_tag]));
+    }
+
+    /// A table in another namespace than the scope's is an error: a decision would not see the
+    /// tags and permissions it inherits.
+    #[test]
+    fn test_a_planned_table_in_another_namespace_is_an_error() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace = namespace_scope(warehouse_id, []);
+        let other_namespace = NamespaceId::new_random();
+        let table = table_in(warehouse_id, other_namespace, (0, 0));
+
+        let error = planned_table_scope(&namespace, table, []).unwrap_err();
+
+        assert_eq!(error, PlannedTableOutsideScope::Namespace(other_namespace));
+    }
+
+    /// A tag on another tabular is an error: the table would read as untagged.
+    #[test]
+    fn test_a_planned_table_given_a_tag_of_another_tabular_is_an_error() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace = namespace_scope(warehouse_id, []);
+        let table = table_in(warehouse_id, namespace.namespace().namespace_id(), (0, 0));
+        let other = table_in(warehouse_id, namespace.namespace().namespace_id(), (0, 0));
+        let other_tag = TagWithName::new_for_tests(table_target(&other), "pii", Some("yes"));
+
+        let error = planned_table_scope(&namespace, table, [other_tag]).unwrap_err();
+
+        assert_eq!(error, PlannedTableOutsideScope::Tag(table_target(&other)));
     }
 }

@@ -2248,7 +2248,7 @@ pub(crate) fn validate_table_or_view_ident(table: &TableIdent) -> Result<()> {
 
 /// Validates the identifier of a new table or view, and the destination of a table, view or
 /// generic-table rename.
-pub(crate) fn validate_table_or_view_ident_creation(table: &TableIdent) -> Result<()> {
+pub fn validate_table_or_view_ident_creation(table: &TableIdent) -> Result<()> {
     validate_table_or_view_ident(table)?;
     validate_new_tabular_name(&table.name)
 }

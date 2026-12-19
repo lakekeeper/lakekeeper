@@ -1,8 +1,9 @@
 //! The objects of one decision.
 //!
-//! Only the `resolve_…` functions build a decision scope: the constructors are open to code
-//! in `service` only, so a handler cannot build a scope from objects it loaded itself. A
-//! decision method takes the scope out of an
+//! Decision scopes are built only in `service`: the constructors are open to code there only.
+//! Outside `service`, the one way to build a scope from what the caller passes, tags included,
+//! is [`planned_table_scope`](super::planned_table_scope), for a table that does not exist yet.
+//! A decision method takes the scope out of an
 //! [`AwaitingAuthorization`](super::AwaitingAuthorization) and hands it back once the caller
 //! may act on it. Tests outside `service` build scopes with the constructors of the
 //! `test-utils` feature: `new_for_tests` reads the tags of the scope's objects as a resolve

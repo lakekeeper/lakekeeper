@@ -557,7 +557,7 @@ pub fn create_table_request_into_table_metadata(
 }
 
 /// Reject a format version that is not permitted by the warehouse policy.
-pub(crate) fn ensure_format_version_allowed(
+pub fn ensure_format_version_allowed(
     version: FormatVersion,
     allowed_format_versions: &AllowedFormatVersions,
 ) -> Result<()> {

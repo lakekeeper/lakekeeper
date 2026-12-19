@@ -1280,8 +1280,9 @@ pub(crate) fn bootstrap_grant_specs<A: Authorizer>(
 ///
 /// Called after the authorizer's `create_*` hook so a hook failure still aborts first,
 /// and inside the create transaction because the rows reference a resource no other
-/// transaction can see yet.
-pub(crate) async fn write_bootstrap_grants<C: CatalogStore, A: Authorizer>(
+/// transaction can see yet. Code that creates a resource outside the server's create
+/// handlers calls it the same way, so the resource is born with the same grants.
+pub async fn write_bootstrap_grants<C: CatalogStore, A: Authorizer>(
     authorizer: &A,
     metadata: &RequestMetadata,
     resource: &GrantResource,
@@ -1305,7 +1306,7 @@ pub(crate) async fn write_bootstrap_grants<C: CatalogStore, A: Authorizer>(
 /// Announces no removals. That is exact for every create except re-registering a table
 /// that keeps its id, where the drop this write follows cascaded the old grants away
 /// unannounced — as any hard delete of a resource does.
-pub(crate) fn emit_bootstrap_grants_async(
+pub fn emit_bootstrap_grants_async(
     dispatcher: &EventDispatcher,
     request_metadata: ArcRequestMetadata,
     created: Vec<GrantSpec>,
