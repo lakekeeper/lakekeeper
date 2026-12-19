@@ -4,6 +4,7 @@ use lakekeeper_io::{
     RetryableErrorKind,
     adls::{InvalidADLSAccountName, InvalidADLSFilesystemName, InvalidADLSHost},
     gcs::InvalidGCSBucketName,
+    hf::InvalidHfRepoId,
 };
 
 use crate::server::{compression_codec::UnsupportedCompressionCodec, io::IOErrorExt};
@@ -74,6 +75,16 @@ impl From<InvalidGCSBucketName> for ValidationError {
             source: None,
             reason: value.to_string(),
             entity: "bucket_name".to_string(),
+        }))
+    }
+}
+
+impl From<InvalidHfRepoId> for ValidationError {
+    fn from(value: InvalidHfRepoId) -> Self {
+        ValidationError::InvalidProfile(Box::new(InvalidProfileError {
+            source: None,
+            reason: value.to_string(),
+            entity: "bucket".to_string(),
         }))
     }
 }

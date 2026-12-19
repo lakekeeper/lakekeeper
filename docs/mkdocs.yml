@@ -30,6 +30,7 @@ nav:
                 - Azure Data Lake Storage: storage-adls.md
                 - OneLake: storage-onelake.md
                 - Google Cloud Storage: storage-gcs.md
+                - Hugging Face Storage Buckets: storage-hf.md
                 - Storage Layout: storage-layout.md
                 - Validation: storage-validation.md
           - authentication.md

@@ -141,6 +141,13 @@ metrics = "0.24"
 mockall = "0.14.0"
 moka = { version = "^0.12", features = ["future"] }
 object_store = { version = "0.13", default-features = false }
+# Only the Hugging Face service is enabled, on the workspace's rustls stack.
+opendal = { version = "0.59", default-features = false, features = [
+    "executors-tokio",
+    "internal-tokio-rt",
+    "reqwest-rustls-tls",
+    "services-hf",
+] }
 pastey = "0.2.1"
 percent-encoding = "2.3.1"
 pretty_assertions = "~1.4"

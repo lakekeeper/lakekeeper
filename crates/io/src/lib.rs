@@ -37,6 +37,8 @@ pub mod adls;
 mod delete_limit;
 #[cfg(feature = "storage-gcs")]
 pub mod gcs;
+#[cfg(feature = "storage-hf")]
+pub mod hf;
 mod location;
 #[cfg(feature = "storage-in-memory")]
 pub mod memory;
@@ -196,6 +198,8 @@ pub enum StorageBackend {
     Adls(crate::adls::AdlsStorage),
     #[cfg(feature = "storage-gcs")]
     Gcs(crate::gcs::GcsStorage),
+    #[cfg(feature = "storage-hf")]
+    Hf(crate::hf::HfStorage),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -517,6 +521,7 @@ pub struct ObjectRead {
 #[cfg(any(
     feature = "storage-adls",
     feature = "storage-gcs",
+    feature = "storage-hf",
     feature = "storage-in-memory",
     feature = "storage-s3"
 ))]
@@ -567,6 +572,7 @@ where
     #[cfg(any(
         feature = "storage-adls",
         feature = "storage-gcs",
+        feature = "storage-hf",
         feature = "storage-in-memory",
         feature = "storage-s3"
     ))]
@@ -829,6 +835,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.delete(path).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.delete(path).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.delete(path).await,
         }
     }
 
@@ -842,6 +850,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.delete_batch(paths).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.delete_batch(paths).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.delete_batch(paths).await,
         }
     }
 
@@ -855,12 +865,15 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.write(path, bytes).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.write(path, bytes).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.write(path, bytes).await,
         }
     }
 
     #[cfg(any(
         feature = "storage-adls",
         feature = "storage-gcs",
+        feature = "storage-hf",
         feature = "storage-in-memory",
         feature = "storage-s3"
     ))]
@@ -874,6 +887,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.writer(path).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.writer(path).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.writer(path).await,
         }
     }
 
@@ -887,6 +902,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.read(path).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.read(path).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.read(path).await,
         }
     }
 
@@ -900,6 +917,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.read_single(path).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.read_single(path).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.read_single(path).await,
         }
     }
 
@@ -917,6 +936,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.read_range(path, range).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.read_range(path, range).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.read_range(path, range).await,
         }
     }
 
@@ -930,6 +951,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.metadata(path).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.metadata(path).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.metadata(path).await,
         }
     }
 
@@ -947,6 +970,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.list(path, page_size).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.list(path, page_size).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.list(path, page_size).await,
         }
     }
 
@@ -960,6 +985,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.is_directory_empty(path).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.is_directory_empty(path).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.is_directory_empty(path).await,
         }
     }
 
@@ -973,6 +1000,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.remove_all(path).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.remove_all(path).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.remove_all(path).await,
         }
     }
 
@@ -991,6 +1020,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.remove_empty_directory(path).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.remove_empty_directory(path).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.remove_empty_directory(path).await,
         }
     }
 
@@ -1006,6 +1037,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.read_version(path, version).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.read_version(path, version).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.read_version(path, version).await,
         }
     }
 
@@ -1023,6 +1056,8 @@ impl LakekeeperStorage for StorageBackend {
             }
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.metadata_version(path, version).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.metadata_version(path, version).await,
         }
     }
 
@@ -1051,6 +1086,10 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Gcs(gcs_storage) => {
                 gcs_storage.read_range_version(path, version, range).await
             }
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => {
+                hf_storage.read_range_version(path, version, range).await
+            }
         }
     }
 
@@ -1073,6 +1112,8 @@ impl LakekeeperStorage for StorageBackend {
             }
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.read_range_of(path, info, range).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.read_range_of(path, info, range).await,
         }
     }
 
@@ -1092,6 +1133,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.list_versions(path, page_size).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.list_versions(path, page_size).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.list_versions(path, page_size).await,
         }
     }
 
@@ -1115,6 +1158,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Gcs(gcs_storage) => {
                 gcs_storage.list_soft_deleted(path, page_size).await
             }
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.list_soft_deleted(path, page_size).await,
         }
     }
 
@@ -1128,6 +1173,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.get_tags(path, version).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.get_tags(path, version).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.get_tags(path, version).await,
         }
     }
 
@@ -1148,6 +1195,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.put_tags(path, version, tags).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.put_tags(path, version, tags).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.put_tags(path, version, tags).await,
         }
     }
 
@@ -1163,6 +1212,8 @@ impl LakekeeperStorage for StorageBackend {
             StorageBackend::Adls(adls_storage) => adls_storage.remove_tags(path, version).await,
             #[cfg(feature = "storage-gcs")]
             StorageBackend::Gcs(gcs_storage) => gcs_storage.remove_tags(path, version).await,
+            #[cfg(feature = "storage-hf")]
+            StorageBackend::Hf(hf_storage) => hf_storage.remove_tags(path, version).await,
         }
     }
 }
@@ -1214,6 +1265,7 @@ macro_rules! impl_lakekeeper_storage_delegating {
                 #[cfg(any(
                     feature = "storage-adls",
                     feature = "storage-gcs",
+                    feature = "storage-hf",
                     feature = "storage-in-memory",
                     feature = "storage-s3"
                 ))]
@@ -1599,7 +1651,11 @@ pub(crate) async fn pages_are_empty<T>(mut pages: ListPages<'_, T>) -> Result<bo
     Ok(true)
 }
 
-#[cfg(any(feature = "storage-gcs", feature = "storage-adls"))]
+#[cfg(any(
+    feature = "storage-gcs",
+    feature = "storage-adls",
+    feature = "storage-hf"
+))]
 pub(crate) fn delete_not_found_is_ok(result: Result<(), IOError>) -> Result<(), IOError> {
     match result {
         Ok(()) => Ok(()),

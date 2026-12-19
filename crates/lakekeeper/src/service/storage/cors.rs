@@ -254,6 +254,9 @@ pub(crate) fn probe_target(profile: &StorageProfile) -> Result<ProbeTarget, Stri
         StorageProfile::OneLake(_) => Ok(ProbeTarget::Unsupported(
             "The SQL page of the Lakekeeper UI does not support OneLake storage.",
         )),
+        StorageProfile::Hf(_) => Ok(ProbeTarget::Unsupported(
+            "A browser does not reach a Hugging Face bucket with an HTTP URL.",
+        )),
         #[cfg(feature = "test-utils")]
         StorageProfile::Memory(_) => Ok(ProbeTarget::Unsupported(
             "In-memory storage has no HTTP endpoint.",

@@ -758,6 +758,10 @@ pub struct DynAppConfig {
     /// Enable GCP System Identities
     pub(crate) enable_gcp_system_credentials: bool,
 
+    /// Enable Hugging Face system identities: the `HF_TOKEN` of the server, or the token
+    /// file written by `hf auth login`.
+    pub(crate) enable_hf_system_credentials: bool,
+
     // ------------- TRACING CLOUDEVENTS ----------
     pub log_cloudevents: Option<bool>,
 
@@ -1725,6 +1729,7 @@ impl Default for DynAppConfig {
             s3_enable_direct_system_credentials: false,
             s3_require_external_id_for_system_credentials: true,
             enable_gcp_system_credentials: false,
+            enable_hf_system_credentials: false,
             log_cloudevents: None,
             authz_backend: AuthZBackend::default(),
             instance_admins: HashSet::new(),
