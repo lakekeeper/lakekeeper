@@ -1534,6 +1534,61 @@ async fn run_at_later_than_due_is_refused_for_queue_without_user_scheduling(pool
     );
 }
 
+/// A `run-at` with nanoseconds, which the database does not keep, can be repeated for a task of a
+/// queue without user scheduling.
+#[lakekeeper_storage_postgres::db_test]
+async fn repeated_run_at_with_nanoseconds_is_accepted_for_queue_without_user_scheduling(
+    pool: PgPool,
+) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_warehouse_queue::<NotUserSchedulableConfig>(
+        &registry,
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+    )
+    .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let due = (chrono::Utc::now() + chrono::Duration::days(2)).trunc_subsecs(0);
+    let task_id = enqueue_task(
+        ctx.clone(),
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+        &warehouse.project_id,
+        TaskEntity::Warehouse { warehouse_id },
+        Some(due),
+    )
+    .await;
+
+    let earlier = (chrono::Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(0)
+        + chrono::Duration::nanoseconds(123_456_789);
+    for _ in 0..2 {
+        control_tasks(
+            &ctx,
+            warehouse_id,
+            ControlTaskAction::RunAt {
+                scheduled_for: earlier,
+            },
+            vec![task_id],
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        scheduled_for(&ctx, warehouse_id, task_id).await,
+        earlier.trunc_subsecs(6)
+    );
+}
+
 /// An overdue task of a queue without user scheduling moves to a later time that is still in
 /// the past.
 #[lakekeeper_storage_postgres::db_test]

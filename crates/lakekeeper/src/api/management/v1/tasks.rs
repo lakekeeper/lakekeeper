@@ -1574,8 +1574,11 @@ async fn apply_control_task_action<C: CatalogStore>(
             .await
             .map(|_| ()),
         ControlTaskAction::RunAt { scheduled_for } => {
-            let moved = C::run_tasks_at(task_ids, Some(*scheduled_for), transaction).await?;
-            refuse_moving_tasks_later(task_queues, task_ids, *scheduled_for, &moved).await
+            // The database keeps task times to the microsecond, so a repeated request equals the
+            // time it stored.
+            let scheduled_for = chrono::SubsecRound::trunc_subsecs(*scheduled_for, 6);
+            let moved = C::run_tasks_at(task_ids, Some(scheduled_for), transaction).await?;
+            refuse_moving_tasks_later(task_queues, task_ids, scheduled_for, &moved).await
         }
     }
 }
