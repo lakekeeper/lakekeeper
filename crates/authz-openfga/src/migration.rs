@@ -2,17 +2,17 @@ use std::sync::LazyLock;
 
 use lakekeeper::service::ServerId;
 use openfga_client::{
-    client::{
-        AuthorizationModel, BasicAuthLayer, BasicOpenFgaServiceClient,
-        ReadAuthorizationModelRequest, Store,
-    },
+    client::{AuthorizationModel, ReadAuthorizationModelRequest, Store},
     error::Error as OpenFGAClientError,
     migration::{AuthorizationModelVersion, MigrationFn, TupleModelManager},
 };
 use strum::IntoEnumIterator;
 
 use super::{AUTH_CONFIG, FgaType, OpenFGAError, OpenFGAResult, relations::relations_in_use};
-use crate::error::AuthModelError;
+use crate::{
+    client::{OpenFgaAuthLayer, OpenFgaServiceClient},
+    error::AuthModelError,
+};
 
 /// Prefix of the authorization models that `lakekeeper migrate` installs.
 pub(crate) const OWN_MODEL_PREFIX: &str = "collaboration";
@@ -46,9 +46,9 @@ mod migration_fns_v4;
 use migration_fns_v4::{MigrationState, v4_push_down_warehouse_id};
 
 fn get_model_manager(
-    client: &BasicOpenFgaServiceClient,
+    client: &OpenFgaServiceClient,
     store_name: Option<String>,
-) -> TupleModelManager<BasicAuthLayer, MigrationState> {
+) -> TupleModelManager<OpenFgaAuthLayer, MigrationState> {
     let manager = TupleModelManager::new(
         client.clone(),
         &store_name.unwrap_or(AUTH_CONFIG.store_name.clone()),
@@ -63,8 +63,8 @@ fn get_model_manager(
 /// Has no migration hooks.
 #[cfg(test)]
 pub(crate) fn add_model_v3(
-    manager: TupleModelManager<BasicAuthLayer, MigrationState>,
-) -> TupleModelManager<BasicAuthLayer, MigrationState> {
+    manager: TupleModelManager<OpenFgaAuthLayer, MigrationState>,
+) -> TupleModelManager<OpenFgaAuthLayer, MigrationState> {
     manager.add_model(
         serde_json::from_str(include_str!(
             // Change this for backward compatible changes.
@@ -82,8 +82,8 @@ pub(crate) fn add_model_v3(
 
 /// Does have a migration hook which may add tuples to the store.
 pub(crate) fn add_model_v4_0(
-    manager: TupleModelManager<BasicAuthLayer, MigrationState>,
-) -> TupleModelManager<BasicAuthLayer, MigrationState> {
+    manager: TupleModelManager<OpenFgaAuthLayer, MigrationState>,
+) -> TupleModelManager<OpenFgaAuthLayer, MigrationState> {
     manager.add_model(
         serde_json::from_str(V4_0_MODEL_JSON)
             // Change also the model version in this string:
@@ -97,8 +97,8 @@ pub(crate) fn add_model_v4_0(
 
 /// Does not have a migration hook
 pub(crate) fn add_model_v4_current(
-    manager: TupleModelManager<BasicAuthLayer, MigrationState>,
-) -> TupleModelManager<BasicAuthLayer, MigrationState> {
+    manager: TupleModelManager<OpenFgaAuthLayer, MigrationState>,
+) -> TupleModelManager<OpenFgaAuthLayer, MigrationState> {
     manager.add_model(
         serde_json::from_str(V4_CURRENT_MODEL_JSON)
             // Change also the model version in this string:
@@ -130,7 +130,7 @@ pub(crate) struct ActiveAuthModel {
 /// * [`OpenFGAError::ActiveAuthModelNotFound`] if the active model version is not applied
 /// * [`OpenFGAError::AuthModel`] if the server cannot use the active model
 pub(crate) async fn get_active_auth_model(
-    client: &mut BasicOpenFgaServiceClient,
+    client: &mut OpenFgaServiceClient,
     store_name: Option<String>,
 ) -> OpenFGAResult<ActiveAuthModel> {
     let store_name = store_name.unwrap_or(AUTH_CONFIG.store_name.clone());
@@ -174,14 +174,14 @@ fn model_version_to_use(
 /// and relation the server checks or writes. Only names are compared: under a prefix
 /// other than [`OWN_MODEL_PREFIX`] the definitions are the model owner's responsibility.
 async fn get_auth_model_id(
-    client: &mut BasicOpenFgaServiceClient,
+    client: &mut OpenFgaServiceClient,
     store: &Store,
     prefix: &str,
     configured_version: Option<AuthorizationModelVersion>,
 ) -> OpenFGAResult<String> {
     let model_version = model_version_to_use(prefix, configured_version)?;
     tracing::info!("Getting active OpenFGA Authorization Model ID for version {model_version}.");
-    let model_id = TupleModelManager::<BasicAuthLayer, MigrationState>::new(
+    let model_id = TupleModelManager::<OpenFgaAuthLayer, MigrationState>::new(
         client.clone(),
         &store.name,
         prefix,
@@ -268,7 +268,7 @@ fn missing_model_entries(model: &AuthorizationModel) -> Vec<String> {
 /// - Failed to write new model
 /// - Failed to write new version tuples
 pub async fn migrate(
-    client: &BasicOpenFgaServiceClient,
+    client: &OpenFgaServiceClient,
     store_name: Option<String>,
     server_id: ServerId,
 ) -> OpenFGAResult<()> {
@@ -299,8 +299,7 @@ pub(crate) mod tests {
         *,
     };
     use crate::client::new_client_from_default_config;
-    pub(crate) async fn authorizer_for_empty_store()
-    -> (BasicOpenFgaServiceClient, OpenFGAAuthorizer) {
+    pub(crate) async fn authorizer_for_empty_store() -> (OpenFgaServiceClient, OpenFGAAuthorizer) {
         let client = new_client_from_default_config().await.unwrap();
 
         let server_id = ServerId::new_random();
@@ -488,7 +487,7 @@ pub(crate) mod tests {
 
         /// Creates a store in which only `model` is applied, under [`CUSTOM_PREFIX`].
         async fn store_with_custom_model(
-            client: &mut BasicOpenFgaServiceClient,
+            client: &mut OpenFgaServiceClient,
             model: serde_json::Value,
             version: AuthorizationModelVersion,
         ) -> Store {
@@ -523,7 +522,7 @@ pub(crate) mod tests {
                 version,
             )
             .await;
-            let custom_model_id = TupleModelManager::<BasicAuthLayer, MigrationState>::new(
+            let custom_model_id = TupleModelManager::<OpenFgaAuthLayer, MigrationState>::new(
                 client.clone(),
                 &store.name,
                 CUSTOM_PREFIX,

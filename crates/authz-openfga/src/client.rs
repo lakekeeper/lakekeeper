@@ -2,27 +2,38 @@
 
 use lakekeeper::{api::management::v1::grant::MAX_GRANTS_PER_REQUEST, service::ServerId};
 use openfga_client::{
-    client::{BasicOpenFgaClient, BasicOpenFgaServiceClient, ConsistencyPreference},
+    client::ConsistencyPreference,
     error::Error as OpenFGAClientError,
     middle,
+    tonic::transport::{Channel, ClientTlsConfig, Endpoint},
 };
 
 use super::{AUTH_CONFIG, OpenFGAAuthorizer, OpenFGAError, OpenFGAResult};
 use crate::{
-    config::OpenFGAAuth, migration::get_active_auth_model, token_file::token_file_authorizer,
+    auth::OpenFgaAuthService, config::OpenFGAAuth, migration::get_active_auth_model,
+    token_file::token_file_authorizer,
 };
 
 pub type UnauthenticatedOpenFGAAuthorizer = OpenFGAAuthorizer;
 pub type BearerOpenFGAAuthorizer = OpenFGAAuthorizer;
 pub type ClientCredentialsOpenFGAAuthorizer = OpenFGAAuthorizer;
 
-pub async fn new_client_from_default_config() -> OpenFGAResult<BasicOpenFgaServiceClient> {
+/// The tonic service used by Lakekeeper's `OpenFGA` clients.
+pub type OpenFgaAuthLayer = OpenFgaAuthService;
+
+/// The low-level `OpenFGA` client that Lakekeeper uses.
+pub type OpenFgaServiceClient = openfga_client::client::OpenFgaServiceClient<OpenFgaAuthLayer>;
+
+/// The high-level `OpenFGA` client that Lakekeeper uses.
+pub type OpenFgaClient = openfga_client::client::OpenFgaClient<OpenFgaAuthLayer>;
+
+pub async fn new_client_from_default_config() -> OpenFGAResult<OpenFgaServiceClient> {
     let endpoint = AUTH_CONFIG.endpoint.clone();
 
-    let client = match &AUTH_CONFIG.auth {
+    let authorizer = match &AUTH_CONFIG.auth {
         OpenFGAAuth::Anonymous => {
             tracing::info!("Building OpenFGA Client without Authorization.");
-            BasicOpenFgaServiceClient::new_unauthenticated(endpoint)
+            None
         }
         OpenFGAAuth::ClientCredentials {
             client_id,
@@ -47,11 +58,11 @@ pub async fn new_client_from_default_config() -> OpenFGAResult<BasicOpenFgaServi
                 *allow_http_token_endpoint,
             )
             .await?;
-            BasicOpenFgaServiceClient::new_with_authorizer(endpoint, &authorizer)
+            Some(authorizer)
         }
         OpenFGAAuth::ApiKey(k) => {
             tracing::info!("Building OpenFGA Client with API Key Authorization.");
-            BasicOpenFgaServiceClient::new_with_basic_auth(endpoint, k.as_str())
+            Some(bearer_authorizer(k)?)
         }
         OpenFGAAuth::TokenFile {
             path,
@@ -62,11 +73,47 @@ pub async fn new_client_from_default_config() -> OpenFGAResult<BasicOpenFgaServi
                 path.display()
             );
             let authorizer = token_file_authorizer(path, *refresh_interval).await?;
-            BasicOpenFgaServiceClient::new_with_authorizer(endpoint, &authorizer)
+            Some(authorizer)
         }
     };
 
-    Ok(client?)
+    let channel = channel_for_endpoint(&endpoint)?;
+    Ok(OpenFgaServiceClient::new(OpenFgaAuthService::new(
+        channel, authorizer,
+    )))
+}
+
+fn bearer_authorizer(token: &str) -> Result<middle::Authorizer, OpenFGAClientError> {
+    middle::Authorizer::bearer(token).map_err(|e| {
+        tracing::error!("Could not construct OpenFGA client. Invalid token: {e}");
+        OpenFGAClientError::InvalidToken {
+            reason: e.to_string(),
+        }
+    })
+}
+
+fn channel_for_endpoint(endpoint: &url::Url) -> Result<Channel, OpenFGAClientError> {
+    let ep = Endpoint::new(endpoint.to_string()).map_err(|e| {
+        tracing::error!("Could not construct OpenFGA client. Invalid endpoint `{endpoint}`: {e}");
+        OpenFGAClientError::InvalidEndpoint(endpoint.to_string())
+    })?;
+
+    let ep = if endpoint.scheme() == "https" {
+        let tls_config = ClientTlsConfig::new().with_enabled_roots();
+        ep.tls_config(tls_config).map_err(|e| {
+            tracing::error!(
+                "Could not configure TLS for OpenFGA client endpoint `{endpoint}`: {e}"
+            );
+            OpenFGAClientError::TlsConfigurationFailed {
+                endpoint: endpoint.to_string(),
+                reason: e.to_string(),
+            }
+        })?
+    } else {
+        ep
+    };
+
+    Ok(ep.connect_lazy())
 }
 
 /// Build the authorizer that fetches `OpenFGA` access tokens with client credentials.
@@ -171,14 +218,14 @@ pub async fn new_authorizer_in_empty_store_from_default_config() -> OpenFGAResul
 /// - Server connection fails
 ///
 pub(crate) async fn new_authorizer(
-    mut service_client: BasicOpenFgaServiceClient,
+    mut service_client: OpenFgaServiceClient,
     store_name: Option<String>,
     default_consistency: ConsistencyPreference,
     server_id: ServerId,
 ) -> OpenFGAResult<OpenFGAAuthorizer> {
     let active_model = get_active_auth_model(&mut service_client, store_name).await?;
 
-    let client = BasicOpenFgaClient::new(
+    let client = OpenFgaClient::new(
         service_client,
         &active_model.store_id,
         &active_model.model_id,
@@ -288,5 +335,41 @@ mod tests {
 
         warn_if_allow_http_token_endpoint_is_unused(&tls_token_endpoint, true);
         assert!(logs_contain("Remove the setting"));
+    }
+
+    #[tokio::test]
+    async fn test_https_endpoint_builds_a_channel() {
+        let endpoint = "https://openfga.example.com".parse().unwrap();
+
+        drop(channel_for_endpoint(&endpoint).expect("an https endpoint builds a channel"));
+    }
+
+    #[tokio::test]
+    async fn test_an_invalid_endpoint_is_reported() {
+        let endpoint = "file:///tmp/openfga".parse().unwrap();
+
+        let error =
+            channel_for_endpoint(&endpoint).expect_err("a file URL is not an OpenFGA endpoint");
+
+        assert!(
+            matches!(
+                error,
+                OpenFGAClientError::InvalidEndpoint(ref reported) if reported == "file:///tmp/openfga"
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn test_bearer_authorizer_maps_an_invalid_token() {
+        let reason = middle::Error::InvalidHeaderValue.to_string();
+
+        let error =
+            bearer_authorizer("token with spaces").expect_err("a token with spaces is refused");
+        assert!(matches!(
+            error,
+            OpenFGAClientError::InvalidToken { reason: ref reported } if reported == &reason
+        ));
+        assert!(bearer_authorizer("valid-token").is_ok());
     }
 }

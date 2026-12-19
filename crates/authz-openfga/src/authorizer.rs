@@ -32,8 +32,8 @@ use lakekeeper::{
 };
 use openfga_client::{
     client::{
-        BasicOpenFgaClient, BatchCheckItem, CheckRequestTupleKey, ConsistencyPreference,
-        ReadRequestTupleKey, ReadResponse, Tuple, TupleKey, TupleKeyWithoutCondition, WriteOptions,
+        BatchCheckItem, CheckRequestTupleKey, ConsistencyPreference, ReadRequestTupleKey,
+        ReadResponse, Tuple, TupleKey, TupleKeyWithoutCondition, WriteOptions,
         batch_check_single_result::CheckResult,
     },
     tonic,
@@ -43,6 +43,7 @@ use utoipa::OpenApi as _;
 
 use crate::{
     AUTH_CONFIG, FgaType, MAX_TUPLES_PER_WRITE,
+    client::OpenFgaClient,
     entities::{OpenFgaEntity, ParseOpenFgaEntity},
     error::{
         BatchCheckError, MissingItemInBatchCheck, OpenFGABackendUnavailable, OpenFGAError,
@@ -60,14 +61,14 @@ type AuthorizerResult<T> = std::result::Result<T, IcebergErrorResponse>;
 
 #[derive(Clone, Debug)]
 pub struct OpenFGAAuthorizer {
-    pub(crate) client: BasicOpenFgaClient,
-    client_higher_consistency: BasicOpenFgaClient,
+    pub(crate) client: OpenFgaClient,
+    client_higher_consistency: OpenFgaClient,
     pub(crate) health: Arc<RwLock<Vec<Health>>>,
     server_id: ServerId,
 }
 
 impl OpenFGAAuthorizer {
-    pub fn new(client: BasicOpenFgaClient, server_id: ServerId) -> Self {
+    pub fn new(client: OpenFgaClient, server_id: ServerId) -> Self {
         let client_higher_consistency = client
             .clone()
             .set_consistency(ConsistencyPreference::HigherConsistency);
@@ -83,7 +84,7 @@ impl OpenFGAAuthorizer {
     /// maintenance entry points (e.g. reconcile) that need to issue
     /// store-level reads/writes alongside the authorizer.
     #[must_use]
-    pub fn client(&self) -> &BasicOpenFgaClient {
+    pub fn client(&self) -> &OpenFgaClient {
         &self.client
     }
 }
