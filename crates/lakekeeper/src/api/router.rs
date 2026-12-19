@@ -146,6 +146,9 @@ pub struct RouterArgs<C: CatalogStore, A: Authorizer + Clone, S: SecretStore, N:
     pub admission_gates: AdmissionGates,
     /// Routes added to the management API, behind the same layers as its own routes.
     pub management_api_extensions: Vec<ArcManagementApiExtension<A, C, S>>,
+    /// SCIM API settings. When set, the SCIM API is mounted at `/scim/v2`
+    /// with its own bearer-token authentication.
+    pub scim_config: Option<crate::config::ScimRuntimeConfig>,
 }
 
 impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore, N: Authenticator + Debug> Debug
@@ -169,7 +172,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore, N: Authenticator + 
             .field("instance_admin_membership", &self.instance_admin_membership)
             .field("admission_gates", &self.admission_gates)
             .field("management_api_extensions", &self.management_api_extensions)
+            .field("scim_config", &self.scim_config)
             .finish()
+    }
+}
+
+fn nest_scim_router<C, A, S>(
+    router: Router<ApiContext<State<A, C, S>>>,
+    scim_config: Option<crate::config::ScimRuntimeConfig>,
+) -> Router<ApiContext<State<A, C, S>>>
+where
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+{
+    match scim_config {
+        Some(scim_config) => router.nest("/scim/v2", crate::api::scim::router(scim_config)),
+        None => router,
     }
 }
 
@@ -197,19 +216,19 @@ pub async fn new_full_router<
         instance_admin_membership,
         admission_gates,
         management_api_extensions,
+        scim_config,
     }: RouterArgs<C, A, S, N>,
 ) -> anyhow::Result<Router> {
     let authentication = ServerAuthentication::of(authenticator.as_ref());
     set_authentication(&mut state.v1_state, authentication);
+    state.v1_state.scim_config = scim_config.clone();
     warn_about_trusted_engines_without_authentication(authentication);
 
     let v1_routes = new_v1_full_router::<crate::server::CatalogServer<C, A, S>, State<A, C, S>>();
-
     let generic_table_routes = crate::api::data::v1::generic_tables::router::<
         crate::server::CatalogServer<C, A, S>,
         State<A, C, S>,
     >();
-
     let registered_api_configs = state.v1_state.registered_task_queues.api_config().await;
     let (warehouse_task_api_configs, project_task_api_configs) = registered_api_configs
         .iter()
@@ -244,10 +263,16 @@ pub async fn new_full_router<
         option_layer(None)
     };
 
-    let router = Router::new()
+    let authenticated_api = Router::new()
         .nest("/catalog/v1", v1_routes)
         .nest("/management/v1", management_routes)
-        .nest("/lakekeeper/v1", generic_table_routes);
+        .nest("/lakekeeper/v1", generic_table_routes)
+        .layer(axum::middleware::from_fn_with_state(
+            endpoint_statistics_tracker_tx,
+            crate::service::endpoint_statistics::endpoint_statistics_middleware_fn,
+        ))
+        .layer(maybe_auth_layer);
+    let router = nest_scim_router(Router::new().merge(authenticated_api), scim_config);
     // Applied before `/health` is added so liveness/readiness probes are unaffected.
     let mut router = with_maintenance_gate(router, authorizer.read_only_post_paths())
         .layer(DefaultBodyLimit::max(CONFIG.max_request_body_size));
@@ -257,18 +282,11 @@ pub async fn new_full_router<
         router = router.layer(axum::middleware::from_fn(print_request_body));
     }
 
-    // Wraps the authentication layer, so that a request rejected there carries
+    // Wraps the authentication layers, so that a request rejected there carries
     // the cache directives too. `/health` is mounted below, outside the wrap.
-    let router = set_cache_directives(
-        router
-            .layer(axum::middleware::from_fn_with_state(
-                endpoint_statistics_tracker_tx,
-                crate::service::endpoint_statistics::endpoint_statistics_middleware_fn,
-            ))
-            .layer(maybe_auth_layer),
-    )
-    // Add health later so that it is not authenticated
-    .route("/health", health_route(service_health_provider));
+    let router = set_cache_directives(router)
+        // Add health later so that it is not authenticated
+        .route("/health", health_route(service_health_provider));
 
     let router = maybe_merge_swagger_router(
         router,

@@ -293,11 +293,14 @@ The same set is selected by `authorizations[].allowed == false`. Because one req
 
 // Internal system
 {"actor_type": "lakekeeper_internal"}
+
+// SCIM provisioning request
+{"actor_type": "scim"}
 ```
 
 | Field          | Type   | Description                                                                                       |
 |----------------|--------|---------------------------------------------------------------------------------------------------|
-| `actor_type`   | String | `"anonymous"`, `"principal"`, `"assumed_role"`, or `"lakekeeper_internal"`. Always present. |
+| `actor_type`   | String | `"anonymous"`, `"principal"`, `"assumed_role"`, `"lakekeeper_internal"`, or `"scim"`. Always present. |
 | `principal`    | String | The authenticated principal. Present for `principal` and `assumed_role`.                           |
 | `assumed_role` | Object | The role being acted as, with `role_id`, `provider_id`, and `source_id` unless [role source ids](#audit-role-sources) are turned off. Present for `assumed_role`. |
 | `email`        | String | The principal's email, for `principal` and `assumed_role`. Only with [user emails](#audit-user-emails) enabled, and only when known. |
@@ -349,7 +352,7 @@ Which fields appear depends on the entity type and on what the request gave. A f
 
 **Action Format** {#action-format}
 
-Each action has an `action_name` and, for some actions, fields describing what the caller asked for:
+Each action has an `action_name` and, for some actions, fields describing what the caller asked for. SCIM provisioning requests use `create_user`, `update_user`, `delete_user`, `list_users`, `get_user`, `create_group`, `update_group`, `delete_group`, `list_groups`, and `get_group`:
 
 ```json
 // Simple action (no context)

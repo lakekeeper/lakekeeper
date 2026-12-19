@@ -4701,6 +4701,8 @@ pub mod tests {
         /// Report an empty grant store of its own from [`Authorizer::grants`], as
         /// OpenFGA does. `false` keeps grants in the catalog.
         own_grant_store: bool,
+        /// Report itself as the role-assignment store, as OpenFGA does.
+        own_role_assignments: bool,
         /// Answer [`Authorizer::list_projects_impl`] with `Unsupported`, as Cedar does,
         /// so the listing asks about each project.
         unsupported_project_listing: bool,
@@ -4721,6 +4723,61 @@ pub mod tests {
         /// The tag that denies every check on an object it reaches. See
         /// [`Self::deny_when_tag`].
         deny_when_tag: Arc<RwLock<Option<String>>>,
+        /// User ids passed to [`Authorizer::delete_user`].
+        deleted_users: Arc<std::sync::Mutex<Vec<UserId>>>,
+        /// Remaining [`Authorizer::delete_user`] calls that fail before recording.
+        delete_user_failures: Arc<std::sync::atomic::AtomicUsize>,
+        /// Test-controlled barrier that signals and holds successful
+        /// [`Authorizer::delete_user`] calls.
+        delete_user_barrier: Option<Arc<DeleteUserBarrierGate>>,
+    }
+
+    /// Control handle for holding [`Authorizer::delete_user`] calls in a test.
+    pub struct DeleteUserBarrier {
+        started: tokio::sync::watch::Receiver<usize>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl std::fmt::Debug for DeleteUserBarrier {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("DeleteUserBarrier")
+                .field("started", &self.started())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl DeleteUserBarrier {
+        /// Wait until at least `count` successful [`Authorizer::delete_user`] calls have
+        /// started.
+        ///
+        /// # Panics
+        /// Panics if the authorizer is dropped before the calls start.
+        pub async fn wait_started(&mut self, count: usize) {
+            self.started
+                .wait_for(|started| *started >= count)
+                .await
+                .expect("authorizer dropped before delete_user started");
+        }
+
+        /// Number of successful [`Authorizer::delete_user`] calls that have started.
+        ///
+        /// # Panics
+        /// Panics if the internal `watch` lock is poisoned.
+        #[must_use]
+        pub fn started(&self) -> usize {
+            *self.started.borrow()
+        }
+
+        /// Let one blocked [`Authorizer::delete_user`] call finish and record the user.
+        pub fn release(&self) {
+            self.release.add_permits(1);
+        }
+    }
+
+    #[derive(Debug)]
+    struct DeleteUserBarrierGate {
+        started: tokio::sync::watch::Sender<usize>,
+        release: Arc<tokio::sync::Semaphore>,
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4774,6 +4831,40 @@ pub mod tests {
         }
     }
 
+    #[async_trait::async_trait]
+    impl ManagesRoleAssignments for HidingAuthorizer {
+        async fn add_role_assignments(
+            &self,
+            _metadata: &RequestMetadata,
+            _project_id: ArcProjectId,
+            _assignments: &[(UserOrRoleId, RoleId)],
+        ) -> std::result::Result<(), AddRoleAssignmentsError> {
+            Ok(())
+        }
+
+        async fn remove_role_assignments(
+            &self,
+            _metadata: &RequestMetadata,
+            _project_id: ArcProjectId,
+            _assignments: &[(UserOrRoleId, RoleId)],
+        ) -> std::result::Result<(), AuthorizationBackendUnavailable> {
+            Ok(())
+        }
+
+        async fn list_role_assignments(
+            &self,
+            _metadata: &RequestMetadata,
+            _project_id: ArcProjectId,
+            _filter: RoleAssignmentFilter,
+            _pagination: PaginationQuery,
+        ) -> std::result::Result<ListRoleAssignmentsResultPage, ListRoleAssignmentsError> {
+            Ok(ListRoleAssignmentsResultPage {
+                assignments: Vec::new(),
+                next_page_token: None,
+            })
+        }
+    }
+
     impl Default for HidingAuthorizer {
         fn default() -> Self {
             Self::new()
@@ -4798,6 +4889,7 @@ pub mod tests {
                 api_role_providers: ApiRoleProviders::AnyUnmanaged,
                 create_role_rejection: None,
                 own_grant_store: false,
+                own_role_assignments: false,
                 unsupported_project_listing: false,
                 check_hook: None,
                 assume_role_checks: Arc::default(),
@@ -4805,6 +4897,9 @@ pub mod tests {
                 failing_tabular_subjects: Arc::default(),
                 failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
+                deleted_users: Arc::default(),
+                delete_user_failures: Arc::default(),
+                delete_user_barrier: None,
             }
         }
 
@@ -4813,6 +4908,41 @@ pub mod tests {
         pub fn fail_table_checks(&self) {
             self.failing_table_checks
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// User ids passed to [`Authorizer::delete_user`], in call order.
+        ///
+        /// # Panics
+        /// Panics if the internal `Mutex` is poisoned.
+        #[must_use]
+        pub fn deleted_users(&self) -> Vec<UserId> {
+            self.deleted_users.lock().unwrap().clone()
+        }
+
+        /// Fail the next `failures` calls to [`Authorizer::delete_user`] before recording.
+        #[must_use]
+        pub fn with_delete_user_failures(mut self, failures: usize) -> Self {
+            self.delete_user_failures = Arc::new(std::sync::atomic::AtomicUsize::new(failures));
+            self
+        }
+
+        /// Hold successful [`Authorizer::delete_user`] calls until the returned handle
+        /// releases them. Each call signals when it starts before blocking.
+        #[must_use]
+        pub fn with_delete_user_barrier(mut self) -> (Self, DeleteUserBarrier) {
+            let (started_tx, started_rx) = tokio::sync::watch::channel(0);
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            self.delete_user_barrier = Some(Arc::new(DeleteUserBarrierGate {
+                started: started_tx,
+                release: Arc::clone(&release),
+            }));
+            (
+                self,
+                DeleteUserBarrier {
+                    started: started_rx,
+                    release,
+                },
+            )
         }
 
         /// One entry per table, view or generic-table batch, in call order.
@@ -4910,6 +5040,13 @@ pub mod tests {
         #[must_use]
         pub fn with_own_grant_store(mut self) -> Self {
             self.own_grant_store = true;
+            self
+        }
+
+        /// Act as the source of truth for role assignments, with a store that holds none.
+        #[must_use]
+        pub fn with_own_role_assignments(mut self) -> Self {
+            self.own_role_assignments = true;
             self
         }
 
@@ -5184,6 +5321,11 @@ pub mod tests {
 
         fn grants(&self) -> Option<&dyn ManagesGrants> {
             self.own_grant_store.then_some(self as &dyn ManagesGrants)
+        }
+
+        fn role_assignments(&self) -> Option<&dyn ManagesRoleAssignments> {
+            self.own_role_assignments
+                .then_some(self as &dyn ManagesRoleAssignments)
         }
 
         fn bootstrap_grants(&self, resource_type: ResourceType) -> &[&str] {
@@ -5663,7 +5805,42 @@ pub mod tests {
             Ok(Self::unless_denied(results, denied))
         }
 
-        async fn delete_user(&self, _metadata: &RequestMetadata, _user_id: UserId) -> Result<()> {
+        async fn delete_user(&self, _metadata: &RequestMetadata, user_id: UserId) -> Result<()> {
+            loop {
+                let remaining = self
+                    .delete_user_failures
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if remaining == 0 {
+                    break;
+                }
+                if self
+                    .delete_user_failures
+                    .compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    return Err(iceberg_ext::catalog::rest::ErrorModel::internal(
+                        "Injected delete_user failure",
+                        "TestAuthorizer",
+                        None,
+                    )
+                    .into());
+                }
+            }
+            if let Some(barrier) = &self.delete_user_barrier {
+                barrier.started.send_modify(|started| *started += 1);
+                let permit = barrier
+                    .release
+                    .acquire()
+                    .await
+                    .expect("delete_user barrier closed");
+                permit.forget();
+            }
+            self.deleted_users.lock().unwrap().push(user_id);
             Ok(())
         }
 

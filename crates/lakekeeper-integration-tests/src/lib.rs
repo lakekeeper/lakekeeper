@@ -16,6 +16,7 @@
 mod authz_helper;
 mod internal_helper;
 mod pagination_macro; // exports `impl_pagination_tests!` via `#[macro_export]`
+mod scim_helper;
 mod view_owner_helper;
 pub use authz_helper::*;
 pub use internal_helper::*;
@@ -23,6 +24,7 @@ pub use internal_helper::*;
 // expands to `paste! { ... }`. Re-export it so downstream test files don't
 // need to add a direct dep.
 pub use pastey;
+pub use scim_helper::*;
 pub use view_owner_helper::*;
 
 /// Lightweight setup specifically for the views test suite: applies

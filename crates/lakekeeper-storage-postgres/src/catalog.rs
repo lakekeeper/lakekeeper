@@ -45,24 +45,26 @@ use lakekeeper::{
         ListTagAttachmentsError, ListTagAttachmentsResponse, ListTagDefinitionsError,
         ListTagDefinitionsResponse, ListUserRoleAssignmentsResult, LoadGenericTableError,
         LoadTableError, LoadTableResponse, LoadViewError, ManagedBy, MarkTabularAsDeletedError,
-        MovedNamespace, NamespaceDropInfo, NamespaceId, NamespaceWithParent, ProjectId,
-        ReboundRole, RemoveRoleMembersError, RemoveRoleMembersResult, RemoveTagError,
-        RemoveUserRoleAssignmentsError, RemoveUserRoleAssignmentsResult, RenameTabularError,
-        RenamedWarehouse, ResolveTasksError, ResolvedTask, ResolvedWarehouse, Result,
-        RevokeSubtreeGrantsStoreError, Role, RoleId, RoleIdent, RoleMemberKind,
-        RoleMembershipDirection, RoleMembershipEntry, RoleProviderId, SearchRoleResponse,
-        SearchRolesError, SearchTabularError, ServerId, ServerInfo, SetTabularProtectionError,
-        SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
-        SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
-        StagedTableId, SyncFor, SyncRoleMembersError, SyncRoleMembersResult,
-        SyncUserRoleAssignmentsError, SyncUserRoleAssignmentsResult, TableCommit, TableCreation,
-        TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags, Tag,
-        TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource, TagTarget,
-        TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles,
-        UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
-        UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
-        UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
-        ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
+        MovedNamespace, NamespaceDropInfo, NamespaceId, NamespaceWithParent, NewScimGroup,
+        NewScimUser, PendingScimUserCleanup, ProjectId, ReboundRole, RemoveRoleMembersError,
+        RemoveRoleMembersResult, RemoveTagError, RemoveUserRoleAssignmentsError,
+        RemoveUserRoleAssignmentsResult, RenameTabularError, RenamedWarehouse, ResolveTasksError,
+        ResolvedTask, ResolvedWarehouse, Result, RevokeSubtreeGrantsStoreError, Role, RoleId,
+        RoleIdent, RoleMemberKind, RoleMembershipDirection, RoleMembershipEntry, RoleProviderId,
+        RoleSourceId, ScimGroup, ScimGroupFilter, ScimStoreError, ScimUser, ScimUserFilter,
+        ScimUserUpdate, SearchRoleResponse, SearchRolesError, SearchTabularError, ServerId,
+        ServerInfo, SetTabularProtectionError, SetWarehouseDeletionProfileError,
+        SetWarehouseFormatVersionPolicyError, SetWarehouseManagedByError,
+        SetWarehouseProtectedError, SetWarehouseStatusError, StagedTableId, SyncFor,
+        SyncRoleMembersError, SyncRoleMembersResult, SyncUserRoleAssignmentsError,
+        SyncUserRoleAssignmentsResult, TableCommit, TableCreation, TableId, TableIdent, TableInfo,
+        TabularId, TabularIdentBorrowed, TabularListFlags, Tag, TagAttachmentFilter, TagDefinition,
+        TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, TagsToRead, TaskDetails,
+        TaskList, Transaction, UniqueMembers, UniqueRoles, UpdateRoleError,
+        UpdateTagDefinitionError, UpdateTagDefinitionRequest, UpdateWarehouseStorageProfileError,
+        UpdatedNamespaceProperties, UpdatedWarehouseStorage, UserMembershipEntry, UserUpsertMode,
+        ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
+        WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
             AppliedGrants, GrantCandidate, GrantFilter, GrantResource, GrantRevokeCandidates,
@@ -597,6 +599,19 @@ impl CatalogStore for super::PostgresBackend {
         catalog_state: Self::State,
     ) -> Result<Vec<Role>, CatalogBackendError> {
         list_roles_by_idents_in_projects(project_ids, idents, &catalog_state.read_pool()).await
+    }
+
+    async fn get_role_by_ident_in_transaction_impl<'a>(
+        project_id: &ProjectId,
+        ident: &RoleIdent,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Option<Role>, CatalogBackendError> {
+        Ok(
+            list_roles_by_idents_in_projects(&[project_id], &[ident], &mut **transaction)
+                .await?
+                .into_iter()
+                .next(),
+        )
     }
 
     // ---------------- Grants ----------------
@@ -1176,6 +1191,176 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<DeletedUser>> {
         delete_user(user_id, transaction).await
+    }
+
+    // ---------------- SCIM ----------------
+    async fn scim_list_users_impl(
+        filter: Option<ScimUserFilter>,
+        offset: i64,
+        limit: i64,
+        state: Self::State,
+    ) -> std::result::Result<(Vec<ScimUser>, i64), CatalogBackendError> {
+        super::scim::scim_list_users(filter, offset, limit, state).await
+    }
+
+    async fn scim_get_user_impl(
+        id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError> {
+        super::scim::scim_get_user(id, state).await
+    }
+
+    async fn scim_get_user_in_transaction_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError> {
+        super::scim::scim_get_user_in_transaction(id, transaction).await
+    }
+
+    async fn scim_lock_user_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError> {
+        super::scim::scim_lock_user(id, transaction).await
+    }
+
+    async fn scim_get_user_by_user_id_impl(
+        user_id: &UserId,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError> {
+        super::scim::scim_get_user_by_user_id(user_id, state).await
+    }
+
+    async fn scim_create_user_impl<'a>(
+        id: uuid::Uuid,
+        new: &NewScimUser<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<ScimUser, ScimStoreError> {
+        super::scim::scim_create_user(id, new, transaction).await
+    }
+
+    async fn scim_update_user_impl<'a>(
+        id: uuid::Uuid,
+        update: &ScimUserUpdate<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, ScimStoreError> {
+        super::scim::scim_update_user(id, update, transaction).await
+    }
+
+    async fn scim_delete_user_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError> {
+        super::scim::scim_delete_user(id, transaction).await
+    }
+
+    async fn scim_list_groups_impl(
+        project_id: &ProjectId,
+        provider_id: &RoleProviderId,
+        filter: Option<ScimGroupFilter>,
+        offset: i64,
+        limit: i64,
+        state: Self::State,
+    ) -> std::result::Result<(Vec<ScimGroup>, i64), CatalogBackendError> {
+        super::scim::scim_list_groups(project_id, provider_id, filter, offset, limit, state).await
+    }
+
+    async fn scim_get_group_impl(
+        id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError> {
+        super::scim::scim_get_group(id, state).await
+    }
+
+    async fn scim_lock_group_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError> {
+        super::scim::scim_lock_group(id, transaction).await
+    }
+
+    async fn scim_get_group_by_ident_impl(
+        project_id: &ProjectId,
+        provider_id: &RoleProviderId,
+        source_id: &RoleSourceId,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError> {
+        super::scim::scim_get_group_by_ident(project_id, provider_id, source_id, state).await
+    }
+
+    async fn scim_create_group_impl<'a>(
+        group: &NewScimGroup<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<ScimGroup, ScimStoreError> {
+        super::scim::scim_create_group(group, transaction).await
+    }
+
+    async fn scim_update_group_impl<'a>(
+        id: uuid::Uuid,
+        display_name: &str,
+        external_id: Option<&str>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimGroup>, ScimStoreError> {
+        super::scim::scim_update_group(id, display_name, external_id, transaction).await
+    }
+
+    async fn scim_delete_group_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError> {
+        super::scim::scim_delete_group(id, transaction).await
+    }
+
+    async fn scim_group_members_impl(
+        group: &ScimGroup,
+        state: Self::State,
+    ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError> {
+        super::scim::scim_group_members(group, state).await
+    }
+
+    async fn scim_group_members_in_transaction_impl<'a>(
+        group: &ScimGroup,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError> {
+        super::scim::scim_group_members_in_transaction(group, transaction).await
+    }
+
+    async fn scim_record_user_cleanup_impl<'a>(
+        user_id: &UserId,
+        scim_id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<(), CatalogBackendError> {
+        super::scim::scim_record_user_cleanup(user_id, scim_id, transaction).await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_user_id_impl(
+        user_id: &UserId,
+        state: Self::State,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        super::scim::scim_get_pending_user_cleanup_by_user_id(user_id, state).await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_user_id_in_transaction_impl<'a>(
+        user_id: &UserId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        super::scim::scim_get_pending_user_cleanup_by_user_id_in_transaction(user_id, transaction)
+            .await
+    }
+
+    async fn scim_get_pending_user_cleanup_by_scim_id_impl(
+        scim_id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError> {
+        super::scim::scim_get_pending_user_cleanup_by_scim_id(scim_id, state).await
+    }
+
+    async fn scim_delete_pending_user_cleanup_impl<'a>(
+        user_id: &UserId,
+        generation: i64,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError> {
+        super::scim::scim_delete_pending_user_cleanup(user_id, generation, transaction).await
     }
 
     async fn create_warehouse_impl<'a>(

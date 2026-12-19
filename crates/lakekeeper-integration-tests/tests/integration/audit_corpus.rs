@@ -80,13 +80,19 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        RoleId, UserId, authn::Actor, authz::AllowAllAuthorizer,
-        events::backends::audit::AuditEventListener, idempotency::IdempotencyKey,
+        RoleId, UserId,
+        authn::Actor,
+        authz::AllowAllAuthorizer,
+        events::backends::audit::{
+            AuditEventListener,
+            sink::{AuditDelivery, AuditSink},
+        },
+        idempotency::IdempotencyKey,
     },
 };
 use lakekeeper_integration_tests::{
-    SetupTestCatalog, create_table_request, create_view_request, memory_io_profile,
-    random_request_metadata, trino_engine_request, user_request,
+    SCIM_TOKEN, SetupTestCatalog, create_table_request, create_view_request, memory_io_profile,
+    random_request_metadata, scim_request, setup_scim_harness, trino_engine_request, user_request,
 };
 
 /// How many audit records the request sequence in the test below emits.
@@ -1060,4 +1066,242 @@ fn describe(records: &[serde_json::Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[derive(Clone, Debug, Default)]
+struct CapturedAuditSink(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+impl AuditSink for CapturedAuditSink {
+    fn name(&self) -> &str {
+        "test-capture"
+    }
+
+    fn deliver(&self, delivery: &AuditDelivery) {
+        let value = serde_json::to_value(delivery.fields().as_ref())
+            .expect("audit fields serialize to JSON");
+        self.0.lock().expect("audit sink poisoned").push(value);
+    }
+}
+
+impl CapturedAuditSink {
+    fn records(&self) -> Vec<serde_json::Value> {
+        self.0
+            .lock()
+            .expect("audit sink poisoned")
+            .iter()
+            .cloned()
+            .map(lakekeeper::audit::validate::contract_fields)
+            .collect()
+    }
+}
+
+/// The SCIM request path emits authorization records with the SCIM actor, SCIM action
+/// vocabulary, mapped user ids, and role identity context. A duplicate and an unknown member
+/// produce denied records through the same handler path.
+#[lakekeeper_storage_postgres::db_test]
+async fn scim_authorization_records_satisfy_the_contract(pool: PgPool) {
+    const EXPECTED_SCIM_RECORDS: usize = 8;
+
+    let sink = CapturedAuditSink::default();
+    let harness = setup_scim_harness(pool, lakekeeper::ScimSubjectAttribute::ExternalId).await;
+    harness
+        .ctx
+        .v1_state
+        .events
+        .append(Arc::new(AuditEventListener::with_test_sink(Arc::new(
+            sink.clone(),
+        ))))
+        .await;
+
+    let alice = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "alice@example.com",
+        "externalId": "subject-1",
+        "displayName": "Alice",
+        "active": true
+    });
+    let (status, _, created) = scim_request(
+        &harness.router,
+        http::Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(alice.clone()),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::CREATED, "{created}");
+    let alice_scim_id = created["id"].as_str().unwrap().to_string();
+
+    let (status, _, conflict) = scim_request(
+        &harness.router,
+        http::Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(alice),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::CONFLICT, "{conflict}");
+
+    let (status, _, invalid_user) = scim_request(
+        &harness.router,
+        http::Method::POST,
+        "/scim/v2/Users",
+        Some(SCIM_TOKEN),
+        Some(serde_json::json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": 42
+        })),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::BAD_REQUEST, "{invalid_user}");
+
+    let group = serde_json::json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+        "displayName": "Data Eng",
+        "externalId": "group-1",
+        "members": [{"value": alice_scim_id}]
+    });
+    let (status, _, created_group) = scim_request(
+        &harness.router,
+        http::Method::POST,
+        "/scim/v2/Groups",
+        Some(SCIM_TOKEN),
+        Some(group),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::CREATED, "{created_group}");
+
+    let (status, _, missing) = scim_request(
+        &harness.router,
+        http::Method::GET,
+        &format!("/scim/v2/Groups/{}", RoleId::new_random()),
+        Some(SCIM_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::NOT_FOUND, "{missing}");
+
+    let (status, _, invalid_group) = scim_request(
+        &harness.router,
+        http::Method::POST,
+        "/scim/v2/Groups",
+        Some(SCIM_TOKEN),
+        Some(serde_json::json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+            "displayName": "Bad Group",
+            "members": [{"value": RoleId::new_random().to_string()}]
+        })),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::BAD_REQUEST, "{invalid_group}");
+
+    let deadline = std::time::Instant::now() + CAPTURE_DEADLINE;
+    let mut records = sink.records();
+    while records.len() < EXPECTED_SCIM_RECORDS && std::time::Instant::now() < deadline {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        records = sink.records();
+    }
+    assert!(
+        records.len() >= EXPECTED_SCIM_RECORDS,
+        "expected {EXPECTED_SCIM_RECORDS} SCIM audit records, captured {}.\n{}",
+        records.len(),
+        describe(&records)
+    );
+    tokio::time::sleep(SETTLE_WINDOW).await;
+    let records = sink.records();
+
+    let committed_schema: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/docs/audit/schema.json"),
+        )
+        .expect("the committed audit schema"),
+    )
+    .expect("the committed schema is JSON");
+    for (index, record) in records.iter().enumerate() {
+        lakekeeper::audit::validate::assert_valid_record(
+            &committed_schema,
+            record,
+            &format!("SCIM record {index}"),
+        );
+        assert_eq!(record["actor"]["actor_type"], "scim");
+        assert!(record.get("principal").is_none());
+    }
+
+    let create_user = records
+        .iter()
+        .find(|record| {
+            record["decision"] == "allowed" && record["actions"][0]["action_name"] == "create_user"
+        })
+        .expect("allowed SCIM create_user record");
+    assert_eq!(
+        create_user["entities"][0],
+        serde_json::json!({
+            "entity_type": "user",
+            "user_id": "oidc~subject-1"
+        })
+    );
+
+    let denied_unique = records
+        .iter()
+        .find(|record| {
+            record["decision"] == "denied"
+                && record["actions"][0]["action_name"] == "create_user"
+                && record["entities"][0].get("user_id").is_some()
+        })
+        .expect("denied duplicate SCIM create_user record");
+    assert_eq!(denied_unique["failure_reason"], "invalid_request_data");
+
+    let invalid_user = records
+        .iter()
+        .find(|record| {
+            record["decision"] == "denied"
+                && record["actions"][0]["action_name"] == "create_user"
+                && record["entities"][0].get("user_id").is_none()
+        })
+        .expect("denied malformed SCIM create_user record");
+    assert_eq!(
+        invalid_user["entities"][0],
+        serde_json::json!({"entity_type": "user"})
+    );
+
+    let create_group = records
+        .iter()
+        .find(|record| {
+            record["decision"] == "allowed" && record["actions"][0]["action_name"] == "create_group"
+        })
+        .expect("allowed SCIM create_group record");
+    assert_eq!(
+        create_group["entities"][0],
+        serde_json::json!({
+            "entity_type": "role",
+            "project_id": harness.project_id.as_str(),
+            "role_provider_id": "scim",
+            "role_source_id": "group-1"
+        })
+    );
+
+    let missing_group = records
+        .iter()
+        .find(|record| {
+            record["decision"] == "denied" && record["actions"][0]["action_name"] == "get_group"
+        })
+        .expect("denied SCIM get_group record");
+    assert_eq!(missing_group["failure_reason"], "resource_not_found");
+
+    let denied_group = records
+        .iter()
+        .find(|record| {
+            record["decision"] == "denied" && record["actions"][0]["action_name"] == "create_group"
+        })
+        .expect("denied SCIM create_group record");
+    assert_eq!(denied_group["entities"][0]["entity_type"], "role");
+    assert_eq!(
+        denied_group["entities"][0]["project_id"],
+        harness.project_id.as_str()
+    );
+    assert_eq!(denied_group["entities"][0]["role_provider_id"], "scim");
+    let denied_source = denied_group["entities"][0]["role_source_id"]
+        .as_str()
+        .expect("role source id");
+    uuid::Uuid::parse_str(denied_source).expect("generated group id is a UUID source id");
 }

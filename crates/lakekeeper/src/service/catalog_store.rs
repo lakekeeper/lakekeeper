@@ -88,6 +88,8 @@ mod role;
 pub use role::*;
 mod role_assignment;
 pub use role_assignment::*;
+mod scim;
+pub use scim::*;
 mod idempotency;
 pub(crate) mod role_assignments_cache;
 pub mod user_cache;
@@ -1186,6 +1188,13 @@ where
         catalog_state: Self::State,
     ) -> Result<Vec<Role>, CatalogBackendError>;
 
+    /// The role in `project_id` with `ident`, read inside `transaction`.
+    async fn get_role_by_ident_in_transaction_impl<'a>(
+        project_id: &ProjectId,
+        ident: &RoleIdent,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Option<Role>, CatalogBackendError>;
+
     // ---------------- Grants ----------------
     /// Apply a grant diff in one transaction, returning the grants actually created
     /// and removed. Idempotent: re-granting creates nothing, re-revoking removes
@@ -1706,6 +1715,131 @@ where
         user_id: UserId,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Option<DeletedUser>>;
+
+    // ---------------- SCIM ----------------
+    async fn scim_list_users_impl(
+        filter: Option<ScimUserFilter>,
+        offset: i64,
+        limit: i64,
+        state: Self::State,
+    ) -> std::result::Result<(Vec<ScimUser>, i64), CatalogBackendError>;
+
+    async fn scim_get_user_impl(
+        id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError>;
+
+    async fn scim_get_user_in_transaction_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError>;
+
+    async fn scim_lock_user_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError>;
+
+    async fn scim_get_user_by_user_id_impl(
+        user_id: &UserId,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimUser>, CatalogBackendError>;
+
+    async fn scim_create_user_impl<'a>(
+        id: uuid::Uuid,
+        new: &NewScimUser<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<ScimUser, ScimStoreError>;
+
+    async fn scim_update_user_impl<'a>(
+        id: uuid::Uuid,
+        update: &ScimUserUpdate<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimUser>, ScimStoreError>;
+
+    async fn scim_delete_user_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError>;
+
+    async fn scim_list_groups_impl(
+        project_id: &ProjectId,
+        provider_id: &RoleProviderId,
+        filter: Option<ScimGroupFilter>,
+        offset: i64,
+        limit: i64,
+        state: Self::State,
+    ) -> std::result::Result<(Vec<ScimGroup>, i64), CatalogBackendError>;
+
+    async fn scim_get_group_impl(
+        id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError>;
+
+    async fn scim_lock_group_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError>;
+
+    async fn scim_get_group_by_ident_impl(
+        project_id: &ProjectId,
+        provider_id: &RoleProviderId,
+        source_id: &RoleSourceId,
+        state: Self::State,
+    ) -> std::result::Result<Option<ScimGroup>, CatalogBackendError>;
+
+    async fn scim_create_group_impl<'a>(
+        group: &NewScimGroup<'_>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<ScimGroup, ScimStoreError>;
+
+    async fn scim_update_group_impl<'a>(
+        id: uuid::Uuid,
+        display_name: &str,
+        external_id: Option<&str>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<ScimGroup>, ScimStoreError>;
+
+    async fn scim_delete_group_impl<'a>(
+        id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError>;
+
+    async fn scim_group_members_impl(
+        group: &ScimGroup,
+        state: Self::State,
+    ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError>;
+
+    async fn scim_group_members_in_transaction_impl<'a>(
+        group: &ScimGroup,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Vec<ScimUser>, CatalogBackendError>;
+
+    async fn scim_record_user_cleanup_impl<'a>(
+        user_id: &UserId,
+        scim_id: uuid::Uuid,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<(), CatalogBackendError>;
+
+    async fn scim_get_pending_user_cleanup_by_user_id_impl(
+        user_id: &UserId,
+        state: Self::State,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError>;
+
+    async fn scim_get_pending_user_cleanup_by_user_id_in_transaction_impl<'a>(
+        user_id: &UserId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError>;
+
+    async fn scim_get_pending_user_cleanup_by_scim_id_impl(
+        scim_id: uuid::Uuid,
+        state: Self::State,
+    ) -> std::result::Result<Option<PendingScimUserCleanup>, CatalogBackendError>;
+
+    async fn scim_delete_pending_user_cleanup_impl<'a>(
+        user_id: &UserId,
+        generation: i64,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<bool, CatalogBackendError>;
 
     // ---------------- Endpoint Statistics ----------------
     /// Get endpoint statistics for the project

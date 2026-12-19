@@ -197,7 +197,11 @@ impl EventListener for UserCacheEventListener {
     }
 
     async fn user_deleted(&self, event: events::UserDeletedEvent) -> anyhow::Result<()> {
-        cache_user_write(&event.user.id, UserEmail::NoUser).await;
+        // Events are dispatched on independent spawned tasks, so a delete event can
+        // arrive after a newer create/update for the same user (a reactivation).
+        // Removing the entry makes the next read load the committed row instead of
+        // letting this older event's `NoUser` overwrite the newer email.
+        USER_CACHE.invalidate(&event.user.id).await;
         Ok(())
     }
 }

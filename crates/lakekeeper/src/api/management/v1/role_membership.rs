@@ -864,7 +864,11 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             // provider and converged by sync; reject manual (un)assignment via the
             // API so it cannot drift from what the next sync would produce. Ahead of
             // the authorizer-arm split below, so the rule holds on both backends.
-            reject_provider_owned_membership::<_, ManagedRoleImmutable>(&authorizer, &role)?;
+            reject_provider_owned_membership::<_, ManagedRoleImmutable>(
+                &authorizer,
+                &role,
+                context.v1_state.scim_config.as_ref(),
+            )?;
             reject_system_role_membership(&role, event_ctx.request_metadata(), adds_role_member)
                 .map_err(AuthZError::from)?;
             Ok(())
@@ -949,7 +953,11 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 .await?;
             // A provider-managed role's member list is maintained by provider sync;
             // reject manual removal via the API so it cannot drift from sync.
-            reject_provider_owned_membership::<_, ManagedRoleImmutable>(&authorizer, &role)?;
+            reject_provider_owned_membership::<_, ManagedRoleImmutable>(
+                &authorizer,
+                &role,
+                context.v1_state.scim_config.as_ref(),
+            )?;
             reject_system_role_membership(&role, event_ctx.request_metadata(), false)
                 .map_err(AuthZError::from)?;
             Ok(())

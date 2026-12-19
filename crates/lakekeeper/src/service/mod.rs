@@ -14,6 +14,9 @@ pub mod maintenance;
 pub mod maintenance_mode;
 pub(crate) mod request_project;
 pub mod requested_objects;
+pub(crate) mod role_delete;
+#[cfg(feature = "router")]
+pub(crate) mod scim;
 pub mod secrets;
 pub mod storage;
 pub mod table_health;
@@ -63,6 +66,20 @@ pub struct State<A: Authorizer + Clone, C: CatalogStore, S: SecretStore> {
     /// [`RouterArgs::authenticator`](crate::api::router::RouterArgs::authenticator); code that
     /// calls handlers with this state directly reads the value it set.
     pub authentication: ServerAuthentication,
+    /// Active SCIM provisioning settings, set by the router from its SCIM configuration.
+    pub scim_config: Option<crate::config::ScimRuntimeConfig>,
+}
+
+/// Role-provider namespaces managed by configured providers, including active SCIM.
+pub(crate) fn effective_managed_provider_ids<A: Authorizer>(
+    authorizer: &A,
+    scim_config: Option<&crate::config::ScimRuntimeConfig>,
+) -> std::collections::HashSet<RoleProviderId> {
+    let mut managed = authorizer.managed_role_provider_ids().clone();
+    if let Some(scim_config) = scim_config {
+        managed.insert(scim_config.provider_id.clone());
+    }
+    managed
 }
 
 /// Whether a server authenticates requests.

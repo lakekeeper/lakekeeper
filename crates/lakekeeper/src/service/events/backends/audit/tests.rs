@@ -22,6 +22,7 @@ use crate::{
         security_mode::{RefusedIdentity, SecurityModeChangeForbidden, SecurityModeSwitch},
     },
     service::{
+        ProjectId, RoleIdent, RoleProviderId,
         admission::{
             AdmissionContext, AdmissionGate, AdmissionGates, AdmissionRejection, AdmissionTrigger,
             GateDecision,
@@ -39,9 +40,9 @@ use crate::{
             context::{
                 APIEventActions as _, APIEventContext, EntityDescriptor, EntityType, EventEntities,
                 FIELD_NAME_NAMESPACE, FIELD_NAME_NAMESPACE_ID, FIELD_NAME_PROJECT_ID,
-                FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_WAREHOUSE_ID, HandlerContextKey,
-                UserProvidedEntity as _, UserProvidedNamespace, UserProvidedTable,
-                UserProvidedView, synthesise_authorizations,
+                FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_USER_ID, FIELD_NAME_WAREHOUSE_ID,
+                HandlerContextKey, ScimAction, UserProvidedEntity as _, UserProvidedNamespace,
+                UserProvidedRole, UserProvidedTable, UserProvidedView, synthesise_authorizations,
             },
         },
         idempotency::IdempotencyKey,
@@ -590,6 +591,8 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_bootstrap",
     "authz_failed_bootstrap",
     "authz_succeeded_update_storage",
+    "authz_succeeded_scim_create_user",
+    "authz_succeeded_scim_create_group",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
     "grant_created",
@@ -918,6 +921,68 @@ fn fixture_authz_succeeded_apply_grants() {
     });
 
     assert_matches_fixture("authz_succeeded_apply_grants", &contract_fields(record));
+}
+
+/// A SCIM provisioning request authenticated by the static bearer token: the internal
+/// SCIM actor with no principal and the SCIM action vocabulary.
+#[test]
+fn fixture_authz_succeeded_scim_create_user() {
+    let mut metadata = RequestMetadataTestBuilder::builder()
+        .request_id(
+            FIXTURE_REQUEST_ID
+                .parse::<uuid::Uuid>()
+                .expect("fixed test uuid"),
+        )
+        .build();
+    metadata.set_scim_actor();
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            metadata,
+            EventEntities::one(
+                EntityDescriptor::new(EntityType::User).field(FIELD_NAME_USER_ID, &"oidc~alice"),
+            ),
+            vec![ScimAction::CreateUser.action_descriptor()],
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture("authz_succeeded_scim_create_user", &contract_fields(record));
+}
+
+/// A SCIM group create records the role identity it provisions and the member sync
+/// action carries the provider-managed role descriptor.
+#[test]
+fn fixture_authz_succeeded_scim_create_group() {
+    let mut metadata = RequestMetadataTestBuilder::builder()
+        .request_id(
+            FIXTURE_REQUEST_ID
+                .parse::<uuid::Uuid>()
+                .expect("fixed test uuid"),
+        )
+        .build();
+    metadata.set_scim_actor();
+    let ident = Arc::new(RoleIdent::new(
+        RoleProviderId::new_unchecked("scim"),
+        "group-1".parse().expect("valid source id"),
+    ));
+    let entity = UserProvidedRole::Ident {
+        project_id: ProjectId::new(uuid::Uuid::nil()),
+        ident,
+    }
+    .event_entities();
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            metadata,
+            entity,
+            vec![ScimAction::CreateGroup.action_descriptor()],
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_scim_create_group",
+        &contract_fields(record),
+    );
 }
 
 /// A bootstrap, recorded on the server it bootstraps, as the handler builds it.
