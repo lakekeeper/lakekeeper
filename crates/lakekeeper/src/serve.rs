@@ -28,7 +28,10 @@ use crate::{
         events::{
             CloudEventBackend, CloudEventsMessage, CloudEventsPublisher,
             CloudEventsPublisherBackgroundTask, EventDispatcher,
-            backends::audit::{AuditEventListener, sink::activate_sinks},
+            backends::audit::{
+                AuditEventListener, WebhookSink,
+                sink::{ArcAuditSink, activate_sinks},
+            },
         },
         health::ServiceHealthProvider,
         tasks::{
@@ -565,7 +568,7 @@ async fn serve_inner<
             "No cloud-event sinks configured, not registering the cloud-events publisher"
         );
     }
-    register_built_in_listeners::<C>(&dispatcher, &catalog_state).await;
+    register_built_in_listeners::<C>(&dispatcher, &catalog_state).await?;
 
     // Task queues
     let task_queue_registry = TaskQueueRegistry::new();
@@ -799,7 +802,7 @@ fn serve_metrics<A: Authorizer, C: CatalogStore, S: SecretStore>(
 async fn register_built_in_listeners<C: CatalogStore>(
     dispatcher: &EventDispatcher,
     catalog_state: &C::State,
-) {
+) -> anyhow::Result<()> {
     if CONFIG.cache.warehouse.enabled {
         tracing::info!("Warehouse cache is enabled, registering warehouse cache event listener");
         dispatcher
@@ -841,7 +844,11 @@ async fn register_built_in_listeners<C: CatalogStore>(
         tracing::info!("User cache is disabled");
     }
     if CONFIG.audit.tracing.enabled {
-        let audit_dispatch = activate_sinks(true, Vec::new());
+        let mut audit_sinks: Vec<ArcAuditSink> = Vec::new();
+        if let Some(webhook) = &CONFIG.audit.webhook {
+            audit_sinks.push(Arc::new(WebhookSink::new(webhook)?));
+        }
+        let audit_dispatch = activate_sinks(true, audit_sinks);
         tracing::info!(
             "Audit tracing is enabled, registering audit event listener; records go to: {}",
             audit_dispatch.sink_names().join(", ")
@@ -858,8 +865,14 @@ async fn register_built_in_listeners<C: CatalogStore>(
             ))
             .await;
     } else {
+        if CONFIG.audit.webhook.is_some() {
+            tracing::warn!(
+                "Audit webhook is configured but audit logging is disabled; no audit records are sent"
+            );
+        }
         tracing::info!("Audit tracing is disabled");
     }
+    Ok(())
 }
 
 fn validate_server_info(server_info: &ServerInfo) -> anyhow::Result<()> {

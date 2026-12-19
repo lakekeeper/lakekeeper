@@ -159,6 +159,16 @@ Lakekeeper also counts the roles whose provider and source a record looked up, f
 
 These go through the role cache (`cache_type="role"`).
 
+### Audit Webhook Metrics {#audit-webhook-metrics}
+
+When [webhook audit delivery](./logging.md#audit-webhook) is configured, Lakekeeper counts each audit record handed to the webhook sink by its outcome.
+
+| Metric                                                                       | Type    | Labels    | Description |
+|------------------------------------------------------------------------------|---------|-----------|-------------|
+| <code class="selectable">lakekeeper_audit_<wbr>webhook_<wbr>records_total</code> | Counter | `outcome` | Audit records by webhook outcome: `delivered`, `failed` (all attempts failed or a non-retryable response), `dropped` (queue full or worker stopped) |
+
+A rising `dropped` count means the webhook or queue cannot keep up with the audit record rate. A rising `failed` count means the endpoint is rejecting or missing records; check its availability and the response status in the server log.
+
 ### Role Provider Metrics { .lkp }
 
 When a Role Provider (e.g. LDAP, Entra ID or Okta) is configured, Lakekeeper emits the following metrics, each labelled by `provider_id`:
