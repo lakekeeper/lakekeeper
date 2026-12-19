@@ -284,7 +284,7 @@ In a warehouse with soft deletion, these calls need this permission in addition 
 * Dropping a table, view or generic table with `force=true`
 * Deleting a namespace with `recursive=true`
 * Registering a table with `overwrite` that replaces an active table with another table (a different table UUID). Registering another metadata file of the same table, also at another location, needs no extra permission.
-* Running a soft-deletion task now or at a set time through the task management API
+* Running a soft-deletion task now or at an earlier time through the task management API
 
 In warehouses with hard deletion, and when deleting a namespace without `recursive=true`, `force` only skips protection and needs no extra permission.
 

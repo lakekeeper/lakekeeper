@@ -676,6 +676,16 @@ pub enum TaskFilter {
     },
 }
 
+/// A task that [`CatalogTaskOps::run_tasks_at`](crate::service::CatalogTaskOps::run_tasks_at)
+/// moved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovedTask {
+    /// The queue name as stored, which can be a legacy name of the queue.
+    pub queue_name: TaskQueueName,
+    /// The time the task was scheduled for before the move.
+    pub scheduled_for_before_move: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CancelTasksFilter {
     WarehouseId {
