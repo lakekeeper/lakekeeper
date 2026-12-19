@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO connection_postgres_relation (relation_id, oid, kind)\n        SELECT * FROM UNNEST($1::uuid[], $2::oid[], $3::connection_postgres_relation_kind[])\n        ON CONFLICT (relation_id) DO UPDATE SET oid = EXCLUDED.oid, kind = EXCLUDED.kind\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "OidArray",
+        {
+          "Custom": {
+            "name": "connection_postgres_relation_kind[]",
+            "kind": {
+              "Array": {
+                "Custom": {
+                  "name": "connection_postgres_relation_kind",
+                  "kind": {
+                    "Enum": [
+                      "table",
+                      "partitioned-table",
+                      "view",
+                      "materialized-view",
+                      "foreign-table"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "52f1bea923db5d6c06632e09b702be25b02d8bdf4e9ebc9b7cf674d72da7d124"
+}

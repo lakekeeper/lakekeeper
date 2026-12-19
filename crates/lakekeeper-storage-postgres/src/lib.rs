@@ -14,6 +14,7 @@ mod bootstrap;
 mod cache_change_log;
 mod catalog;
 pub mod config;
+mod connections;
 pub(crate) mod dbutils;
 pub mod endpoint_statistics;
 pub(crate) mod grant;

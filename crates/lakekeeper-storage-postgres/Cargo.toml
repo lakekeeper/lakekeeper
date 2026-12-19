@@ -44,6 +44,7 @@ iceberg-ext = { path = "../iceberg-ext", features = ["axum"] }
 iso8601 = { workspace = true }
 itertools = { workspace = true }
 lakekeeper = { path = "../lakekeeper", features = ["sqlx-postgres"] }
+lakekeeper-connections-postgres = { path = "../connections-postgres" }
 lakekeeper-io = { path = "../io", features = [
     "storage-s3",
     "storage-adls",

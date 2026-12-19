@@ -33,7 +33,7 @@ use lakekeeper::{
         CatalogRoleForAssignment, CatalogSearchTabularResponse, CatalogSetNamespaceProtectedError,
         CatalogStore, CatalogUpdateNamespacePropertiesError, CatalogUserRoleAssignmentUser,
         CatalogView, ClearTabularDeletedAtError, CommitTableTransactionError, CommitViewError,
-        CreateGenericTableError, CreateNamespaceRequest, CreateOrUpdateUserResponse,
+        ConnectionId, CreateGenericTableError, CreateNamespaceRequest, CreateOrUpdateUserResponse,
         CreateRoleError, CreateTableError, CreateTagDefinitionError, CreateViewError,
         DeleteRoleError, DeleteTagDefinitionError, DeletedUser, DeletedWarehouse,
         DropGenericTableError, DropTabularError, EffectiveTagCandidate,
@@ -70,6 +70,7 @@ use lakekeeper::{
             SubtreeGrantRoot, UserOrRoleId,
         },
         cache_invalidation::{BoxedCacheChangeLog, ChangeSet},
+        connections,
         idempotency::{IdempotencyCheck, IdempotencyInfo, IdempotencyKey},
         storage::StorageProfile,
         table_health::{
@@ -1794,5 +1795,39 @@ impl CatalogStore for super::PostgresBackend {
             transaction,
         )
         .await
+    }
+
+    // ---------------- Connections ----------------
+    async fn create_connection_impl<'a>(
+        request: connections::CreateConnectionRequest,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<connections::Connection, connections::CreateConnectionError> {
+        super::connections::create_connection(request, transaction).await
+    }
+
+    async fn get_connection_impl(
+        connection_id: ConnectionId,
+        state: Self::State,
+    ) -> std::result::Result<Option<connections::Connection>, CatalogBackendError> {
+        // Read from the primary; a replica may lag.
+        super::connections::get_connection(connection_id, &state.write_pool()).await
+    }
+
+    async fn load_connection_postgres_objects_impl<'a>(
+        connection_id: ConnectionId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<
+        (connections::Connection, connections::PostgresObjects),
+        connections::StorePostgresDiscoveryError,
+    > {
+        super::connections::load_postgres_objects(connection_id, transaction).await
+    }
+
+    async fn apply_connection_postgres_discovery_impl<'a>(
+        connection_id: ConnectionId,
+        changes: &connections::PostgresDiscoveryChanges,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<(), connections::StorePostgresDiscoveryError> {
+        super::connections::apply_postgres_discovery(connection_id, changes, transaction).await
     }
 }

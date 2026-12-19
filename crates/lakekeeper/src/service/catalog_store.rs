@@ -12,8 +12,8 @@ use moka::{
 use tracing::Instrument;
 
 use super::{
-    GenericTableId, NamespaceId, ProjectId, RoleId, RoleIdent, TableId, TagDefinitionId, TagId,
-    ViewId, WarehouseId, storage::StorageProfile,
+    ConnectionId, GenericTableId, NamespaceId, ProjectId, RoleId, RoleIdent, TableId,
+    TagDefinitionId, TagId, ViewId, WarehouseId, connections, storage::StorageProfile,
 };
 pub use crate::api::iceberg::v1::{
     CreateNamespaceRequest, CreateNamespaceResponse, ListNamespacesQuery, NamespaceIdent, Result,
@@ -1912,4 +1912,37 @@ where
         info: &crate::service::idempotency::IdempotencyInfo,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<bool>;
+
+    // ---------------- Connections (see `service::connections`) ----------------
+    async fn create_connection_impl<'a>(
+        request: connections::CreateConnectionRequest,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<connections::Connection, connections::CreateConnectionError>;
+
+    /// Must return the latest committed state: a sync compares the version in the result with the
+    /// one it reads again under the connection's lock, and fails if they differ.
+    async fn get_connection_impl(
+        connection_id: ConnectionId,
+        state: Self::State,
+    ) -> Result<Option<connections::Connection>, CatalogBackendError>;
+
+    /// Returns the connection and its stored Postgres objects, missing ones included, and locks
+    /// the connection until the transaction ends.
+    async fn load_connection_postgres_objects_impl<'a>(
+        connection_id: ConnectionId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<
+        (connections::Connection, connections::PostgresObjects),
+        connections::StorePostgresDiscoveryError,
+    >;
+
+    /// Writes the changes and raises the connection's version by one. Call it after
+    /// [`Self::load_connection_postgres_objects_impl`] in the same transaction, with changes
+    /// planned from what that call returned: the connection's lock keeps other syncs out until the
+    /// transaction ends.
+    async fn apply_connection_postgres_discovery_impl<'a>(
+        connection_id: ConnectionId,
+        changes: &connections::PostgresDiscoveryChanges,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<(), connections::StorePostgresDiscoveryError>;
 }

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO connection_relation\n            (relation_id, database_schema_id, name, comment, missing_since)\n        SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::timestamptz[])\n        ON CONFLICT (relation_id) DO UPDATE SET\n            database_schema_id = EXCLUDED.database_schema_id, name = EXCLUDED.name,\n            comment = EXCLUDED.comment, missing_since = EXCLUDED.missing_since\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "TimestamptzArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "52706c076ab838fabca5d26bd2c311a2c80149dfa0a537bab36e9ca2148b80be"
+}
