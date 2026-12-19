@@ -5,8 +5,8 @@ Google renders a `BreadcrumbList` as a navigation path in place of the raw URL
 `docs.lakekeeper.io/docs/latest/configuration`), and it gives an assistant the
 page's place in the hierarchy rather than a flat list of documents.
 
-The trail cannot be derived from the URL path alone: this site has no landing
-page at `/docs/`, `/docs/latest/` or `/about/`, so those segments are 404s.
+The trail cannot be derived from the URL path alone: some URL segments have
+no landing page, such as `/docs/` and `/about/`, so they are 404s.
 Emitting them as `item` links would be broken structured data, which is worse
 than emitting none. So the trail is built from the set of pages the build
 actually produced, and a segment is included only when a real page backs it.

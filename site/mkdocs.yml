@@ -61,19 +61,21 @@ nav:
   # dev/common.sh. Public URLs come from each unit's `site_name` (`docs/<version>`),
   # not from this path, so they are unaffected by where the worktree lives.
   - Docs:
-      - nightly: "!include versions/nightly/mkdocs.yml"
+      # The Docs tab opens the first entry.
       - latest: "!include versions/latest/mkdocs.yml"
+      - nightly: "!include versions/nightly/mkdocs.yml"
       - Release 0.15.x: "!include versions/0.15.x/mkdocs.yml"
       - Release 0.14.x: "!include versions/0.14.x/mkdocs.yml"
-      - Release 0.13.x: "!include versions/0.13.x/mkdocs.yml"
-      - Release 0.12.x: "!include versions/0.12.x/mkdocs.yml"
-      - Release 0.11.x: "!include versions/0.11.x/mkdocs.yml"
-      - Release 0.10.x: "!include versions/0.10.x/mkdocs.yml"
-      - Release 0.9.x: "!include versions/0.9.x/mkdocs.yml"
-      - Release 0.8.x: "!include versions/0.8.x/mkdocs.yml"
-      - Release 0.7.x: "!include versions/0.7.x/mkdocs.yml"
-      - Release 0.6.x: "!include versions/0.6.x/mkdocs.yml"
-      - Release 0.5.x: "!include versions/0.5.x/mkdocs.yml"
+      - Older Releases:
+          - Release 0.13.x: "!include versions/0.13.x/mkdocs.yml"
+          - Release 0.12.x: "!include versions/0.12.x/mkdocs.yml"
+          - Release 0.11.x: "!include versions/0.11.x/mkdocs.yml"
+          - Release 0.10.x: "!include versions/0.10.x/mkdocs.yml"
+          - Release 0.9.x: "!include versions/0.9.x/mkdocs.yml"
+          - Release 0.8.x: "!include versions/0.8.x/mkdocs.yml"
+          - Release 0.7.x: "!include versions/0.7.x/mkdocs.yml"
+          - Release 0.6.x: "!include versions/0.6.x/mkdocs.yml"
+          - Release 0.5.x: "!include versions/0.5.x/mkdocs.yml"
   - Release Notes:
       - Stay Updated: about/subscribe.md
       - Lakekeeper (OSS): about/release-notes.md

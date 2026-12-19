@@ -135,7 +135,7 @@ git switch --no-track -c "release-notes-$VERSION" origin/main
 
     Check that `logging.md` in the snapshot differs from the tag's only by the table row (`git diff --no-index`); if `main` changed it further since the tag, keep the tag's version and add the row by hand. Commit the folder to the `docs` branch through a pull request. Merging it deploys the site.
 
-8. **Add the release line to the site menu**, once the `docs` pull request has merged: add `- Release X.Y.x: "!include versions/X.Y.x/mkdocs.yml"` above the previous release under `Docs:` in `site/mkdocs.yml`, in a pull request to `main`.
+8. **Add the release line to the site menu**, once the `docs` pull request has merged: add `- Release X.Y.x: "!include versions/X.Y.x/mkdocs.yml"` above the previous release under `Docs:` in `site/mkdocs.yml`, in a pull request to `main`. Keep only the two newest releases next to `latest` and `nightly`: move the third into `Older Releases`.
 
 ### After the release
 

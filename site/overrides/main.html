@@ -151,8 +151,8 @@ striptags %} {% endif %}
 </script>
 {#
   Breadcrumbs. The trail comes from `hooks/breadcrumbs.py`, which includes an
-  ancestor only when a real page backs it — this site has no landing page at
-  `/docs/`, `/docs/latest/` or `/about/`, and pointing `item` at a 404 is worse
+  ancestor only when a real page backs it — some URL segments have no landing
+  page, such as `/docs/` and `/about/`, and pointing `item` at a 404 is worse
   than omitting the level. Every entry below therefore resolves.
 #}
 <script type="application/ld+json">

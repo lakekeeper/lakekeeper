@@ -12,7 +12,7 @@ For most deployments, we recommend to set at least the following variables: `LAK
 
 Some Lakekeeper endpoints return links pointing at Lakekeeper itself. By default, these links are generated using the `x-forwarded-host`, `x-forwarded-proto`, `x-forwarded-port` and `x-forwarded-prefix` headers, if these are not present, the `host` header is used. If this is not working for you, you may set the `LAKEKEEPER_BASE_URI` environment variable to the base-URL where Lakekeeper is externally reachable. This may be necessary if Lakekeeper runs behind a reverse proxy or load balancer, and you cannot set the headers accordingly. In general, we recommend relying on the headers. To respect the `host` header but not the `x-forwarded-` headers, set `LAKEKEEPER__USE_X_FORWARDED_HEADERS` to `false`.
 
-### General
+## General
 
 | Variable | Example | Default | Description |
 |---|---|---|---|
@@ -30,7 +30,7 @@ Some Lakekeeper endpoints return links pointing at Lakekeeper itself. By default
 | `LAKEKEEPER__ALLOW_ORIGIN` | `*` | `None` | A comma separated list of allowed origins for CORS. |
 | `LAKEKEEPER__USE_X_FORWARDED_HEADERS` | `false` | `true` (Headers are respected.) | If true, Lakekeeper respects the `x-forwarded-host`, `x-forwarded-proto`, `x-forwarded-port` and `x-forwarded-prefix` headers in incoming requests. This is mostly relevant for the `/config` endpoint. |
 
-### Pagination
+## Pagination
 
 Lakekeeper has default values for `default` and `max` page sizes of paginated queries. These are safeguards against malicious requests and the problems related to large page sizes described below.
 
@@ -44,7 +44,7 @@ The REST catalog [spec](https://github.com/apache/iceberg/blob/404c8057275c9cfe2
 | `LAKEKEEPER__PAGINATION_SIZE_DEFAULT` | `1024` | `100` | The default page size used for paginated queries. This value is used if the request's `pageToken` is set but empty. |
 | `LAKEKEEPER__PAGINATION_SIZE_MAX` | `2048` | `1000` | The max page size used for paginated queries. This value is used if the request's `pageToken` is not set. |
 
-### Storage
+## Storage
 
 | Variable | Example | Default | Description |
 |---|---|---|---|
@@ -54,7 +54,7 @@ The REST catalog [spec](https://github.com/apache/iceberg/blob/404c8057275c9cfe2
 | `LAKEKEEPER__ENABLE_AZURE_SYSTEM_CREDENTIALS` | `true` | `false` (Azure system credentials disabled) | Lakekeeper supports using Azure system identities (i.e. through `AZURE_*` environment variables or VM managed identities) as storage credentials for warehouses. This feature is disabled by default to prevent accidental access to restricted storage locations. To enable Azure system identities, set `LAKEKEEPER__ENABLE_AZURE_SYSTEM_CREDENTIALS` to `true`. |
 | `LAKEKEEPER__ENABLE_GCP_SYSTEM_CREDENTIALS` | `true` | `false` (GCP system credentials disabled) | Lakekeeper supports using GCP system identities (the file named in the `GOOGLE_APPLICATION_CREDENTIALS` environment variable, the gcloud default credentials file, or the metadata server of Compute Engine and GKE) as storage credentials for warehouses. This feature is disabled by default to prevent accidental access to restricted storage locations. To enable GCP system identities, set `LAKEKEEPER__ENABLE_GCP_SYSTEM_CREDENTIALS` to `true`. |
 
-### Persistence Store
+## Persistence Store
 
 Currently Lakekeeper supports only Postgres as a persistence store. You may either provide connection strings using `PG_DATABASE_URL_*` or use the `PG_*` environment variables. Connection strings take precedence. Postgres needs to be Version 15 or higher.
 
@@ -81,7 +81,7 @@ Lakekeeper supports configuring separate database URLs for read and write operat
 | `LAKEKEEPER__PG_CONNECTION_MAX_LIFETIME` | `1800` | `1800` | Seconds after which Lakekeeper closes a database connection and opens a new one. This frees memory that a connection keeps after reading large table metadata. `0` turns the limit off. |
 | `LAKEKEEPER__PG_ACQUIRE_TIMEOUT` | `10` | `5` | Timeout to acquire a new postgres connection in seconds. |
 
-#### Required Postgres extensions
+### Required Postgres extensions
 
 Lakekeeper migrations require the following extensions: `uuid-ossp`, `pgcrypto`, `pg_trgm`, `btree_gin`, `btree_gist`. They are part of the standard `postgresql-contrib` package and are pre-installed on most managed Postgres offerings (AWS RDS, Cloud SQL, Azure Database, etc.).
 
@@ -95,7 +95,7 @@ CREATE EXTENSION IF NOT EXISTS "btree_gin";
 CREATE EXTENSION IF NOT EXISTS "btree_gist";
 ```
 
-#### Using a non-`public` Postgres schema
+### Using a non-`public` Postgres schema
 
 Set `LAKEKEEPER__PG_SCHEMA=lakekeeper` to keep Lakekeeper's tables in a dedicated schema instead of `public`. Lakekeeper sets `search_path` to `"lakekeeper", public` on every connection, and `lakekeeper migrate` creates the schema when the role has `CREATE` on the database. Otherwise create it first: `CREATE SCHEMA lakekeeper AUTHORIZATION lakekeeper;`
 
@@ -115,7 +115,7 @@ ALTER ROLE lakekeeper SET search_path = lakekeeper, public;
 
 Do not set `search_path` through the `options` parameter of the connection URL. It has to be percent-encoded inside the URL, and poolers reject or ignore the parameter, so it fails silently.
 
-### Vault KV Version 2
+## Vault KV Version 2
 
 Configuration parameters if a Vault KV version 2 (i.e. Hashicorp Vault) compatible storage is used as a backend. Currently, we only support the `userpass` authentication method. Configuration may be passed as single values like `LAKEKEEPER__KV2__URL=http://vault.local` or as a compound value:
 `LAKEKEEPER__KV2='{url="http://localhost:1234", user="test", password="test", secret_mount="secret"}'`
@@ -127,7 +127,7 @@ Configuration parameters if a Vault KV version 2 (i.e. Hashicorp Vault) compatib
 | `LAKEKEEPER__KV2__PASSWORD` | `password` | — | Password to authenticate against the KV2 backend |
 | `LAKEKEEPER__KV2__SECRET_MOUNT` | `kv/data/iceberg` | — | Path to the secret mount in the KV2 backend |
 
-### Task Queues
+## Task Queues
 
 Lakekeeper uses task queues internally to remove soft-deleted tabulars and purge tabular files.
 
@@ -156,7 +156,7 @@ The following global configuration options are available:
 | `LAKEKEEPER__TASK_IDLE_EXIT_AFTER` | 180s | — | Stop the process after it ran no task for this long. Only for headless workers (`LAKEKEEPER__SERVE_HTTP_API=false`) that run as Jobs. The value must be greater than 0. Leave it unset to turn it off. Supported units: ms (milliseconds) and s (seconds). See [Stopping Task Workers](#stopping-task-workers). |
 | `LAKEKEEPER__TASK_MAX_LIFETIME` | 3600s | — | Stop the process this long after it started. Only for headless workers (`LAKEKEEPER__SERVE_HTTP_API=false`) that run as Jobs. The value must be greater than 0. Leave it unset to turn it off. Supported units: ms (milliseconds) and s (seconds). See [Stopping Task Workers](#stopping-task-workers). |
 
-#### Stopping Task Workers
+### Stopping Task Workers
 
 When Lakekeeper stops, it stops taking new tasks. If `LAKEKEEPER__TASK_DRAIN_TIMEOUT` is longer than 0s, it first lets running tasks finish. While it waits, the HTTP API, health checks, metrics and task heartbeats keep running. When no task runs any more, or the wait ends, Lakekeeper stops the workers and exits with code 0. A task that did not finish may be tried again later, depending on its retry limit.
 
@@ -171,7 +171,7 @@ These two wait for running tasks without a time limit. A stop signal during this
 
 Use these two settings only for workers that run as Jobs, for example from a KEDA ScaledJob. Kubernetes restarts the container of a Deployment even when it exits with code 0, so a Deployment would restart the worker again and again. The idle time counts the tasks of every queue the worker runs. Each built-in queue runs 2 workers by default, so on autoscaled workers set the `LAKEKEEPER__TASK_*_WORKERS` of all other queues to 0.
 
-### Optimize Settings { #optimize-settings .lkp }
+## Optimize Settings { #optimize-settings .lkp }
 
 These settings control [optimize](./optimize.md) in Lakekeeper Plus. The memory, CPU and spill disk limits are totals for all optimize workers of one process. See [Optimize Workers](./optimize-workers.md).
 
@@ -186,13 +186,13 @@ These settings control [optimize](./optimize.md) in Lakekeeper Plus. The memory,
 
 A variable that starts with `LAKEKEEPER__OPTIMIZE__` and that Lakekeeper does not know stops the process at startup, so that a typo does not go unnoticed.
 
-#### Turning Optimize On and Off
+### Turning Optimize On and Off
 
 Optimize is off until `LAKEKEEPER__OPTIMIZE__AVAILABLE` is `true` on the API pods and on every optimize worker. To remove optimize from a deployment, remove the setting or set it to `false`, and do the same for [`LAKEKEEPER__MAINTENANCE__OPTIMIZE__ENABLED`](#table-maintenance-defaults). The server then runs no optimize task, and no warehouse setting or table property can turn it on. The management API answers that the `optimize` queue does not exist. Expire snapshots and remove orphan files keep working. A process with `LAKEKEEPER__TASK_OPTIMIZE_WORKERS` above 0 does not start unless `LAKEKEEPER__OPTIMIZE__AVAILABLE` is `true`.
 
 Optimize tasks that were scheduled before stay in the queue, and a warehouse with such tasks cannot be deleted. Cancel them with the task endpoints of the management API. When you set `LAKEKEEPER__OPTIMIZE__AVAILABLE` to `true` again, the optimize settings of each warehouse apply again.
 
-### Table Maintenance Defaults { #table-maintenance-defaults .lkp }
+## Table Maintenance Defaults { #table-maintenance-defaults .lkp }
 
 Set to `true`, these settings turn table maintenance on for every warehouse that does not set the switch named in the row. These warehouses follow later changes of the setting. A warehouse that sets the switch keeps its choice, and table properties override both. Lakekeeper checks each table at its next commit.
 
@@ -204,7 +204,7 @@ Set to `true`, these settings turn table maintenance on for every warehouse that
 
 Set the same values on the API pods and on every worker. An unknown `LAKEKEEPER__MAINTENANCE__` variable stops the process at startup.
 
-### NATS
+## NATS
 
 Lakekeeper can publish change events to NATS. The following configuration options are available:
 
@@ -217,7 +217,7 @@ Lakekeeper can publish change events to NATS. The following configuration option
 | `LAKEKEEPER__NATS_CREDS_FILE` | `/path/to/file.creds` | — | Path to a file containing NATS credentials |
 | `LAKEKEEPER__NATS_TOKEN` | `xyz` | — | NATS token to use for authentication |
 
-### Kafka
+## Kafka
 
 Lakekeeper uses [rust-rdkafka](https://github.com/fede1024/rust-rdkafka) to enable publishing events to Kafka.
 
@@ -247,7 +247,7 @@ To publish events to Kafka, set the following environment variables:
 | `LAKEKEEPER__KAFKA_CONFIG` | `{"bootstrap.servers"="host1:port,host2:port","security.protocol"="SSL"}` | — | [librdkafka Configuration](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md) as "Dictionary". Note that you cannot use "JSON-Style-Syntax". Also see notes below |
 | `LAKEKEEPER__KAFKA_CONFIG_FILE` | `/path/to/config_file` | — | [librdkafka Configuration](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md) to be loaded from a file. Also see notes below |
 
-#### Notes
+### Notes
 
 `LAKEKEEPER__KAFKA_CONFIG` and `LAKEKEEPER__KAFKA_CONFIG_FILE` are mutually exclusive and the values are not merged, if both variables are set. In case that both are set, `LAKEKEEPER__KAFKA_CONFIG` is used.
 
@@ -263,13 +263,13 @@ A `LAKEKEEPER__KAFKA_CONFIG_FILE` could look like this:
 
 Checking configuration parameters is deferred to `rdkafka`
 
-### Logging Cloudevents
+## Logging Cloudevents
 
 Cloudevents can also be logged, if you do not have Nats or Kafka up and running. This feature can be enabled by setting
 
 `LAKEKEEPER__LOG_CLOUDEVENTS=true`
 
-### Authentication
+## Authentication
 
 To prohibit unwanted access to data, we recommend to enable Authentication.
 
@@ -328,7 +328,7 @@ Please check the [Authentication Guide](./authentication.md) for more details.
 | `LAKEKEEPER__INSECURE_ALLOW_UNAUTHENTICATED`<span class="lkp"></span> | `false` | — | Lakekeeper Plus only. If `false` (default), the server refuses to start unless an Authenticator is configured, preventing accidental anonymous exposure of the catalog. Set to `true` to permit starting without Authentication (e.g. local development). |
 | `LAKEKEEPER__KUBERNETES_AUTHENTICATION_SUBJECT_SOURCE` | `uid` | — | Which `TokenReview` field becomes the user's subject in the user ID (`kubernetes~<subject>`). `uid` (default) uses the service account's Kubernetes UID, which differs per cluster. `username` uses `system:serviceaccount:<namespace>:<name>`, which is stable across clusters and suitable for pre-provisioning users and roles. Changing this after users exist changes their IDs and orphans existing role assignments — choose it at initial setup. One-of: [`uid`, `username`]. |
 
-#### Multiple OIDC Providers
+### Multiple OIDC Providers
 
 For advanced scenarios requiring multiple OIDC providers (e.g., Okta for users + EKS OIDC for Kubernetes workloads), configure providers under `LAKEKEEPER__OPENID_PROVIDERS__<IDP_ID>__`. These providers are added in addition to `LAKEKEEPER__OPENID_PROVIDER_URI` (the primary provider, `idp_id = "oidc"`).
 
@@ -369,7 +369,7 @@ LAKEKEEPER__OPENID_PROVIDERS__EKSPROD__REQUIRE_CONNECTED_ON_STARTUP=false
 !!! note
     Providers fail startup by default if their OIDC endpoint cannot be loaded. Set `REQUIRE_CONNECTED_ON_STARTUP=false` for providers that should be skipped while Lakekeeper continues starting.
 
-#### Required Claims
+### Required Claims
 
 Audience validation proves a token was issued _for_ Lakekeeper, not that the caller belongs to your tenant — a shared identity provider mints the right `aud` for every user it knows. Required-claim rules add a check Lakekeeper enforces itself: after signature, issuer and audience are verified, every rule must hold, or the request gets a generic `401 AuthenticationFailed` that reveals nothing about the rule.
 
@@ -439,7 +439,7 @@ error.source=["Token rejected: required-claim rule `corp/org` failed", ...]
 
 Rule evaluation logs rule names only, never the claim values it compared. Each provider also logs its rule count at startup — `Requiring 2 claim rule(s) for OIDC provider corp: ["corp/org", "corp/scopes"]` — so check that line first if rules appear not to apply. A count of zero is how a misspelled primary-provider container shows up: `LAKEKEEPER__OPENID_REQUIRED_CLAMIS__…` reaches no field and is dropped silently, while the same typo under `LAKEKEEPER__OPENID_PROVIDERS__<IDP_ID>__` aborts startup. `RUST_LOG=limes=debug` adds the configured audiences and issuers.
 
-### Authorization
+## Authorization
 
 Authorization is only effective if [Authentication](#authentication) is enabled.
 
@@ -450,7 +450,7 @@ We strongly recommend bootstrapping new deployments with authorization already e
 | `LAKEKEEPER__AUTHZ_BACKEND` | `allowall` | `allowall` | The authorization backend to use. If `openfga` or `cedar` is chosen, additional parameters are required (see below). The `allowall` backend disables authorization - authenticated users can access all endpoints. Default: `allowall`, one-of: [`openfga`, `allowall`, `cedar`] |
 | `LAKEKEEPER__INSTANCE_ADMINS` | `["kubernetes~eb952f26-3a1a-4020-bcb4-3f7d43049284","oidc~alice"]` | `[]` | TOML inline array of user IDs (`<idp_id>~<subject>`) that are granted instance-admin privileges via deployment config. For Kubernetes the subject is the service account's `uid`. Even a single admin must be wrapped in brackets. See [Instance Admins](./instance-admins.md) for scope and rationale. |
 
-#### OpenFGA
+### OpenFGA
 
 | Variable | Example | Default | Description |
 |---|---|---|---|
@@ -468,7 +468,7 @@ We strongly recommend bootstrapping new deployments with authorization already e
 | `LAKEKEEPER__OPENFGA__AUTHORIZATION_MODEL_VERSION` | `<major>.<minor>` | — | Version of the OpenFGA authorization model that the server uses. If it is not set, the server uses the model version that `lakekeeper migrate` of the same release installs. If it is set, `lakekeeper migrate` does not change OpenFGA, and the server uses the model with this version. With the default model prefix `collaboration`, this is one of Lakekeeper's own models, and the version must be the one that your Lakekeeper release installs. To use a model that you manage outside of Lakekeeper, also set `LAKEKEEPER__OPENFGA__AUTHORIZATION_MODEL_PREFIX`. Such a model must contain every type and relation that the server checks or writes, with the names of the model version that your release installs. It can contain more. The server compares only the names, not the definitions. The model must already exist in the store. If any of this is not true, the server does not start, and the error says what is wrong. |
 | `LAKEKEEPER__OPENFGA__MAX_BATCH_CHECK_SIZE` | `50` | — | The maximum number of checks than can be handled by a batch check request. This is a [configuration option](https://openfga.dev/docs/getting-started/setup-openfga/configuration#OPENFGA_MAX_CHECKS_PER_BATCH_CHECK) of the `OpenFGA` server with default value 50. |
 
-#### Cedar { .lkp }
+### Cedar { .lkp }
 
 Please check the [Authorization User Guide](./authorization-cedar.md#authorization-with-cedar) for more information on Cedar.
 
@@ -495,7 +495,7 @@ Please check the [Authorization User Guide](./authorization-cedar.md#authorizati
 |---|---|---|---|
 | `LAKEKEEPER__CEDAR__DEBUG__LOG_ENTITIES` | `false` | `false` | If `true`, logs all internal entities (excluding externally managed entities) for each authorization request at debug level. This is useful for debugging authorization issues but can be verbose and impacts performance. Logging only occurs when both this flag is `true` AND debug logging is enabled (`RUST_LOG=debug`). |
 
-### UI
+## UI
 
 When using the built-in UI which is hosted as part of the Lakekeeper binary, most values are pre-set with the corresponding values of Lakekeeper itself. Customization is typically required if Authentication is enabled. Please check the [Authentication guide](./authentication.md) for more information.
 
@@ -518,7 +518,7 @@ When using the built-in UI which is hosted as part of the Lakekeeper binary, mos
 | `LAKEKEEPER__UI__SUPPORT_ISSUE_URL`<span class="lkp"></span> | `https://support.example.com/new-ticket` | — | Target of the **Create an Issue** entry in the UI's support menu. Same rules as `LAKEKEEPER__UI__SUPPORT_DOCS_URL`. Lakekeeper Plus only. |
 | `LAKEKEEPER__UI__SUPPORT_CONTACT_URL`<span class="lkp"></span> | `https://support.example.com` | — | Target of the **Contact Support** entry in the UI's support menu. Same rules as `LAKEKEEPER__UI__SUPPORT_DOCS_URL`. Lakekeeper Plus only. |
 
-### Caching
+## Caching
 
 Lakekeeper uses in-memory caches to speed up certain operations.
 
@@ -727,7 +727,7 @@ _Metrics_: The Authentication cache exposes Prometheus metrics for monitoring. L
 - `lakekeeper_cache_misses_total{cache_type="authentication"}`: Total number of requests whose token was not found in the cache
 - `lakekeeper_cache_evictions_total{cache_type="authentication"}`: Total number of entries of tokens in repeated use that were removed to make room before they expired. If it keeps rising, raise `LAKEKEEPER__CACHE__AUTHENTICATION__MEMORY_LIMIT_BYTES`.
 
-### Endpoint Statistics
+## Endpoint Statistics
 
 Lakekeeper collects statistics about the usage of its endpoints. Every Lakekeeper instance accumulates endpoint calls for a certain duration in memory before writing them into the database. The following configuration options are available:
 
@@ -735,7 +735,7 @@ Lakekeeper collects statistics about the usage of its endpoints. Every Lakekeepe
 |--------------------------------------------------------|---------|-----------|
 | `LAKEKEEPER__ENDPOINT_STAT_FLUSH_INTERVAL` | 30s     | Interval in seconds to write endpoint statistics into the database. Default: 30s, valid units are (s\|ms) |
 
-### SSL Dependencies
+## SSL Dependencies
 
 Lakekeeper validates outbound TLS connections against two root stores combined:
 
@@ -752,7 +752,7 @@ These code paths do _not_ use the bundled webpki roots and therefore require a s
 
 The official `distroless` and `ubi` images ship a CA bundle, so these work without extra configuration. If you roll your own minimal image and use Google Cloud Storage, Vault or Kafka, install `ca-certificates` or copy a bundle to `/etc/ssl/certs/ca-certificates.crt`.
 
-### Request Limits
+## Request Limits
 
 Lakekeeper allows you to configure limits on incoming requests to protect against resource exhaustion and denial-of-service attacks.
 
@@ -761,7 +761,7 @@ Lakekeeper allows you to configure limits on incoming requests to protect agains
 | `LAKEKEEPER__MAX_REQUEST_BODY_SIZE` | `33554432` | Maximum request body size in bytes. Default: `33554432` (32 MB) |
 | `LAKEKEEPER__MAX_REQUEST_TIME`      | `30s`     | Maximum time allowed for a request to complete. Accepts format `{number}{ms\|s}`. Default: `30s` |
 
-### Roles
+## Roles
 
 Limits applied to the role model.
 
@@ -773,7 +773,7 @@ This bound is enforced on the catalog (Postgres) write path. When using the Open
 |---|---|---|---|
 | `LAKEKEEPER__ROLE__MAX_NESTING_DEPTH` | `10` | `10` | Maximum number of role→role edges in any nesting chain. |
 
-### Referenced-By Chains
+## Referenced-By Chains
 
 Bounds the view chain a client may declare on a load request.
 
@@ -785,7 +785,7 @@ The bound is applied to the raw list the client sent, before Lakekeeper decides 
 |-------------------------------------------------------------|---------|-------------|
 | `LAKEKEEPER__REFERENCED_BY__MAX_NESTING_DEPTH` | `10`    | Maximum number of views accepted in a `referenced-by` chain. Default: `10` |
 
-### Maintenance Mode
+## Maintenance Mode
 
 `LAKEKEEPER__MAINTENANCE_MODE` sets the mode when Lakekeeper starts. An instance admin can also switch a running Lakekeeper process into or out of read-only with `POST /management/v1/server/maintenance-mode` and a body of `{"mode": "read-only"}` or `{"mode": "off"}`. Switching back to `off` works only when `LAKEKEEPER__MAINTENANCE_MODE` is not `read-only` at startup. The call changes only the process that serves it, so call each pod on its own address, not through the Service. When the host name of the process is known, the response includes it in `hostname`; on Kubernetes this is usually the pod name. A restarted process starts in the mode the variable sets again. Pods that serve no API (`LAKEKEEPER__SERVE_HTTP_API=false`) cannot be switched this way: scale them down or restart them with `LAKEKEEPER__MAINTENANCE_MODE=read-only`.
 
@@ -801,7 +801,7 @@ While `read-only`:
 |---|---|---|---|
 | `LAKEKEEPER__MAINTENANCE_MODE` | `read-only` | `off` | `off` or `read-only`. Applies from startup. |
 
-### Idempotency
+## Idempotency
 
 Lakekeeper supports the [Iceberg REST Catalog Idempotency](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) specification. When enabled, clients can send an `Idempotency-Key` header on mutation requests to guarantee at-most-once execution. The server advertises support via the `idempotency-key-lifetime` field in the `GET /v1/config` response.
 
@@ -816,7 +816,7 @@ Any UUID version is accepted, though the specification asks for UUIDv7.
 | `LAKEKEEPER__IDEMPOTENCY__GRACE_PERIOD` | `PT5M` | `PT5M` (5 minutes) | Grace period added on top of lifetime for clock skew and transit delays, in ISO-8601 duration format. |
 | `LAKEKEEPER__IDEMPOTENCY__CLEANUP_TIMEOUT` | `PT30S` | `PT30S` (30 seconds) | Maximum time a background cleanup task may run before being considered dead. If exceeded, the next attempt takes over. |
 
-### Audit Logging
+## Audit Logging
 
 Lakekeeper can generate detailed audit logs for all authorization events. Audit logs are written to the standard logging output and can be filtered by the `event_source = "audit"` field. For more information, see the [Logging Guide](./logging.md).
 
@@ -826,7 +826,7 @@ Lakekeeper can generate detailed audit logs for all authorization events. Audit 
 | `LAKEKEEPER__AUDIT__TRACING__INCLUDE_USER_EMAIL` | `true` | `false` | Put the email of the users an audit record names on it: the actor, the subjects of its checks, the recipients of its grants. Best-effort, from the token or the [user cache](#caching); absent when not known. See [User Emails on Audit Records](./logging.md#audit-user-emails), including the note on personal data. |
 | `LAKEKEEPER__AUDIT__TRACING__INCLUDE_ROLE_SOURCE_ID` | `false` | `true` | Put a role's `source_id` next to its id and `provider_id` on audit records, read through the [role cache](#caching). Some providers let a source id be a free-form name, so it might hold personal data. See [Role Sources on Audit Records](./logging.md#audit-role-sources). |
 
-### Trusted Engines
+## Trusted Engines
 
 Trusted engines enable Lakekeeper to make context-aware authorization decisions for views with delegated execution (DEFINER security model). A trusted engine:
 
@@ -839,7 +839,7 @@ For a detailed explanation of DEFINER vs INVOKER views, see the [View Security](
 
 Trusted engines are configured as a map under `LAKEKEEPER__TRUSTED_ENGINES`. Each entry has a logical name (the map key), a type, the owner property name, and one or more identities that define which tokens are trusted.
 
-#### Configuration
+### Configuration
 
 | Variable | Example | Default | Description |
 |---|---|---|---|
@@ -880,7 +880,7 @@ LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__IDENTITIES__OIDC__CLAIMS__ROLE__CLAIM=ro
 LAKEKEEPER__TRUSTED_ENGINES__MY_ENGINE__IDENTITIES__OIDC__CLAIMS__ROLE__ANY_OF='[lakekeeper-engine]'
 ```
 
-### Role Provider { .lkp }
+## Role Provider { .lkp }
 
 Authorizers such as `Cedar` support pluggable role providers that resolve a user's group memberships from an external directory (e.g. LDAP / Active Directory). Multiple providers can be configured in parallel, each with a unique identifier. `OpenFGA` does not use role providers — roles are stored directly in OpenFGA.
 
@@ -888,7 +888,7 @@ Roles in a provider's namespace are the provider's to manage — see [Provider-m
 
 Role providers that resolve groups over HTTPS — the Microsoft Graph (Entra ID) provider — honor the standard `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` environment variables for outbound requests. There is no per-provider proxy setting.
 
-#### Chain settings
+### Chain settings
 
 | Variable                                                             | Default | Description |
 |----------------------------------------------------------------------|---------|-----|
@@ -896,7 +896,7 @@ Role providers that resolve groups over HTTPS — the Microsoft Graph (Entra ID)
 | `LAKEKEEPER__ROLE_PROVIDER_CHAIN__LOG_ROLE_ASSIGNMENTS` | `false` | When `true`, an audit event listing every resolved role name is emitted after each successful role resolution. Very noisy — intended for debugging role-provider configuration only. See [Logging — Operational Audit Events](./logging.md) for the event schema. |
 | `LAKEKEEPER__ROLE_PROVIDER_CHAIN__PERSIST_TOKEN_ROLES`  | `false` | When `true`, roles extracted from OIDC tokens are persisted to the catalog database so they can be reused when the user is not the live caller — see [Token role provider](#token-role-provider) below. |
 
-#### Token role provider
+### Token role provider
 
 When `LAKEKEEPER__OPENID_ROLES_CLAIM` is set, Lakekeeper extracts roles directly from the authenticated user's JWT. A built-in token role provider is added to the chain **automatically** — no additional configuration is required.
 
@@ -912,7 +912,7 @@ Stored token roles are a snapshot of the user's last token in a project, and the
 
 On each request, Lakekeeper compares the caller's token roles with the stored set and writes them when they differ. Each Lakekeeper instance writes an unchanged set again at most every 120 seconds. A token without roles clears the caller's stored roles in the request's project; most identity providers leave the roles claim out when a user has none. Entra ID also leaves out the `groups` claim for users in more than 200 groups, so those users have no token roles; resolve their groups with the Entra ID role provider.
 
-#### Caching for LDAP, Entra ID and Okta
+### Caching for LDAP, Entra ID and Okta
 
 The LDAP, Entra ID and Okta providers share one two-layer cache, so a request rarely waits for the directory:
 
@@ -921,7 +921,7 @@ The LDAP, Entra ID and Okta providers share one two-layer cache, so a request ra
 
 Groups do not depend on the project, so a fresh record in any project answers every project. If the request's project lacks one of the groups in that record, for example after the role was deleted there, Lakekeeper asks the directory and stores the answer in that project. When no project holds a record younger than `SYNC_INTERVAL_SECS`, Lakekeeper asks the directory and writes the answer to the request's project and the in-memory cache. Only a user's own requests store anything: when Lakekeeper looks up someone else's groups, such as a grantee in a grant check, the subject of a permission check or the owner of a DEFINER view, it uses a fresh stored record or asks the directory, keeps the answer in memory for `SYNC_INTERVAL_SECS`, and writes nothing. A server action, such as creating a project or listing users, uses a fresh record from any project or asks the directory, and stores nothing. A user that the directory does not know, such as a deleted user, gets none of its groups. Lakekeeper caches this answer like any other answer. If the directory is unreachable or answers with an error, Lakekeeper serves the newest stored record from any project and emits an audit warning. A user with no stored record for the provider in any project, such as a user the directory has not been asked about yet, gets errors until the directory is reachable again.
 
-#### LDAP role provider
+### LDAP role provider
 
 Each LDAP provider is configured under a unique `<ID>` of your choosing. All variables below use the prefix `LAKEKEEPER__ROLE_PROVIDER__<ID>__`.
 
@@ -1074,7 +1074,7 @@ LAKEKEEPER__ROLE_PROVIDER__MY_LDAP__BIND_DN=cn=svc-lakekeeper,ou=service-account
 LAKEKEEPER__ROLE_PROVIDER__MY_LDAP__BIND_PASSWORD_FILE=/run/secrets/ldap-password
 ```
 
-#### Microsoft Graph (Entra ID) role provider
+### Microsoft Graph (Entra ID) role provider
 
 _Available since Lakekeeper Plus 0.13.0_
 
@@ -1167,7 +1167,7 @@ LAKEKEEPER__ROLE_PROVIDER__ENTRA__CREDENTIAL__CLIENT_SECRET=<app-client-secret>
 LAKEKEEPER__ROLE_PROVIDER__ENTRA__IDP_IDS=["oidc"]
 ```
 
-#### Okta role provider
+### Okta role provider
 
 _Available since Lakekeeper Plus 0.13.1_
 
@@ -1253,7 +1253,7 @@ LAKEKEEPER__ROLE_PROVIDER__OKTA__PRIVATE_KEY_FILE=/run/secrets/okta-key.pem
 LAKEKEEPER__ROLE_PROVIDER__OKTA__KEY_ID=<public-key-id>
 ```
 
-#### File-based configuration
+### File-based configuration
 
 All providers can alternatively be configured through a single TOML file. This is convenient when secrets management or config management tools produce a single artefact (e.g. Vault agent, Kubernetes projected volumes, Ansible templates).
 
@@ -1305,7 +1305,7 @@ LAKEKEEPER__ROLE_PROVIDER_FILE=/etc/lakekeeper/role-providers.toml
 > LAKEKEEPER__ROLE_PROVIDER__CORPORATE__BIND_PASSWORD=s3cr3t
 > ```
 
-### Tokio Runtime Metrics
+## Tokio Runtime Metrics
 
 Lakekeeper emits [Tokio Runtime Metrics](https://github.com/tokio-rs/tokio-metrics?tab=readme-ov-file#runtime-metrics) with a default report interval of 30 seconds. If necessary, this interval can be fine-tuned.
 
@@ -1313,7 +1313,7 @@ Lakekeeper emits [Tokio Runtime Metrics](https://github.com/tokio-rs/tokio-metri
 |---|---|---|---|
 | `LAKEKEEPER__METRICS__TOKIO__REPORT_INTERVAL` | `30s` | `30s` | Length of interval for which Tokio Runtime Metrics are collected and emitted. |
 
-### Debug
+## Debug
 
 Lakekeeper provides debugging options to help troubleshoot issues during development. These options should **not** be enabled in production environments as they can expose sensitive data and impact performance.
 
@@ -1327,13 +1327,13 @@ Lakekeeper provides debugging options to help troubleshoot issues during develop
 
 **Warning**: Debug options can expose sensitive information in logs and should only be used in secure development environments.
 
-### Test Configurations
+## Test Configurations
 
 | Variable | Example | Default | Description |
 |---|---|---|---|
 | `LAKEKEEPER__SKIP_STORAGE_VALIDATION` | true | false | If set to true, Lakekeeper does not validate the provided storage configuration & credentials when creating or updating Warehouses. This is not suitable for production. |
 
-### License Configuration
+## License Configuration
 
 Lakekeeper Plus<span class="lkp"></span> requires a License to operate. The license can be provided via either of the following environment variables. If both are set, `LAKEKEEPER__LICENSE__KEY` takes precedence.
 

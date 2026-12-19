@@ -148,4 +148,4 @@ For production workloads, we recommend running remove orphan files workers in de
 
 ## Compaction
 
-Lakekeeper does not run compaction. To merge small data files and rewrite delete files into full data files, use an external compaction tool that connects to Lakekeeper as a REST catalog.
+Lakekeeper Plus compacts tables with [Optimize](#optimize). Open-source Lakekeeper does not run compaction: to merge small data files and rewrite delete files into full data files, use an external compaction tool that connects to Lakekeeper as a REST catalog.
