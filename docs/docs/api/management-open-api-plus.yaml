@@ -5395,6 +5395,875 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup:
+    get:
+      tags:
+        - backup
+      summary: Get a Warehouse's Backup Configuration [Preview]
+      description: |-
+        Returns the warehouse's backup selections. Where backups are stored is included only if the
+        caller has `UpdateWarehouseBackupStorageCredential`. It also lists the kinds of the warehouse's
+        backup work that have waited a long time for a worker. Needs `GetWarehouseBackupConfiguration`.
+      operationId: get_backup_configuration
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The backup configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupConfiguration'
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`), or backups are not set up for it (`BackupNotConfigured`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+    put:
+      tags:
+        - backup
+      summary: Set a Warehouse's Backup Storage [Preview]
+      description: |-
+        Sets where the warehouse's backups are stored and the credential used to reach that storage.
+        Needs `ManageWarehouseBackups`, `UpdateWarehouseBackupStorage` and
+        `UpdateWarehouseBackupStorageCredential`.
+
+        The first call sets the location (bucket and prefix). After that the location cannot change;
+        later calls may change only the other storage settings, such as the endpoint. When the endpoint
+        changes, the location is checked as if it were new; Lakekeeper then lists and restores the
+        restore points in the bucket that the new endpoint reaches. The location must not overlap the
+        storage of any warehouse in the project, or another warehouse's backup location. When it is
+        first set, and when its endpoint changes, it must also be in a bucket that holds the storage of
+        no warehouse in the project, because the setup recipe's bucket policy and lifecycle rules cover
+        the whole bucket.
+
+        Every call must include the credential; the stored one is never reused. To use the server's own
+        identity, send a system-identity credential, such as `aws-system-identity`.
+
+        Every call first checks the location for grave mistakes in its setup, such as a storage that
+        keeps no versions, a credential that may delete old versions on S3 and S3-compatible storage,
+        or a GCS bucket whose soft delete is off. The checks write one small object into the location,
+        `lease/probes/versions-check`, and write over it on every run. A location that fails a check is
+        refused with the reason and the fix of each failed check. The response lists every check.
+
+        Do not delete objects in the backup location, by hand or with a lifecycle rule that expires
+        objects by age: restore points share the copies of files that did not change, so a deleted copy
+        breaks every restore point that uses it, newer ones included, once its old versions expire.
+
+        The call that sets up backups for a warehouse without a backup selection creates one named
+        `warehouse` that covers the whole warehouse, and returns it. That selection is enabled and
+        captured once a day, the first time right away. Later calls leave the selections as they are.
+
+        Setting up backups does not change how the warehouse deletes dropped tables.
+      operationId: set_backup_configuration
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetBackupConfigurationRequest'
+        required: true
+      responses:
+        '200':
+          description: The backup configuration as saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetBackupConfigurationResponse'
+        '400':
+          description: 'The location failed a check (`BackupValidationFailed`): the message gives the reason and the fix of the first failed check, the stack those of every further one. Or the storage has no setup recipe (`BackupNoSetupRecipe`). Or backups are already set up and the request names a different location or storage type (`UpdateError`).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: The location overlaps the storage of a warehouse in the project or another warehouse's backup location (`BackupLocationOverlap`), or a new location is in a bucket that holds the storage of a warehouse in the project (`BackupBucketShared`), or another request changed the backup configuration at the same time (`BackupConfigurationChanged` or `CatalogBackendError`). In the last case nothing was changed, and the request can be retried.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/credential:
+    post:
+      tags:
+        - backup
+      summary: Replace a Warehouse's Backup Credential [Preview]
+      description: |-
+        Replaces the credential used to reach the warehouse's backup storage. The backup location must
+        pass its checks with the new credential, as when backups are set up; otherwise the old
+        credential stays. The credential can be replaced but not removed. Needs
+        `UpdateWarehouseBackupStorageCredential`.
+      operationId: set_backup_credential
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetBackupCredentialRequest'
+        required: true
+      responses:
+        '204':
+          description: The credential was replaced
+        '400':
+          description: 'The backup location failed a check with the new credential (`BackupValidationFailed`): the message gives the reason and the fix of the first failed check, the stack those of every further one.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '404':
+          description: The warehouse does not exist, is deactivated or the caller cannot see it (`NoSuchWarehouseException`), or backups are not set up for it (`BackupNotConfigured`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: The backup configuration changed while the request was being checked (`BackupConfigurationChanged`), or another request changed it at the same time (`CatalogBackendError`). Nothing was changed; retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/restore:
+    post:
+      tags:
+        - backup
+      summary: Restore Tables from Backup [Preview]
+      description: |-
+        Restores up to 100 tables in place from their restore points. A dry run changes nothing,
+        answers `200`, and shows what the restore would do for each table. Otherwise the request
+        answers `202` and queues a restore task for each table to restore, named in its item's
+        `task-id`. Each task commits its table on its own, so one table can fail to restore while the
+        others succeed.
+
+        A restored table takes its restore point's state and loses every change made since: rows deleted
+        since then come back, and snapshots committed since then are removed, as are branches and tags
+        the restore point does not hold, including those its selection does not back up. Of each branch
+        and tag only the snapshot it points to is restored, so older snapshots can no longer be read.
+        The table's format version never goes down. The restore changes no restore point: to be able to
+        go back, trigger a capture before you restore, and restore to it. The table keeps its current
+        settings for snapshot expiry and file cleanup, its `lakekeeper.` properties and the governance
+        tags on the table itself. A governance tag removed from the table itself does not come back.
+        Every column the table still has after the restore keeps its current governance tags, also a
+        dropped column that an older schema of the table still holds. A column that no schema of the
+        table held any more comes back with the governance tags it had in the backup. Each tag comes
+        back only if the project still has a tag definition with the tag's id or name, and that
+        definition allows columns and accepts the tag's value. This needs only the permissions to
+        restore, not `ManageTableTags` or `ApplyTag`. The table keeps its current state until its task
+        commits. A restore that changes the table or copies files back is recorded in the audit log, not
+        published to the configured event stream.
+
+        A table changed after `unmodified-since` is skipped. A task fails and leaves the table's state
+        unchanged if the table or its backup changes after this request read it. A file the restore
+        needs that is missing from the table's location is copied back from its backup copy. The task
+        fails if a file it needs was overwritten, or if a missing file's backup copy is gone or damaged.
+        A task stopped or cancelled before it commits leaves the table's state unchanged and is not
+        retried. A stopped, cancelled or failed task leaves the files it copied back in the table's
+        location; orphan file removal deletes those the table does not use. Permissions are checked only
+        when you send the request.
+
+        While a table's restore is queued or running, and for an hour after it ends, Lakekeeper's
+        snapshot expiry, orphan file removal and optimize skip the table. The restore waits for a run
+        that started earlier. Stop such jobs in other tools until the restore tasks have ended: if they
+        delete a file after a task checked it, the restored table lacks that file.
+
+        Needs `GetTableMetadata` on every table in `tables`. Each table to restore also needs
+        `CommitTable` and `GetTableTasks` on it, and either `RestoreTableFromBackup` on the table or
+        `RestoreFromBackupInWarehouse` on the warehouse. If you lack one for any table to restore,
+        nothing is queued and the request answers `403`. A dry run lists what you lack in each table's
+        `denied-actions`.
+      operationId: restore_from_backup
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BackupRestoreRequest'
+        required: true
+      responses:
+        '200':
+          description: 'Dry run: what the restore would do for each table in `tables`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupRestoreResponse'
+        '202':
+          description: 'Not a dry run: the result for each table in `tables`, also when none is restored. Each `replace` item names its queued task in `task-id`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupRestoreResponse'
+              example:
+                server-time: 2026-12-06T09:12:00Z
+                items:
+                  - table:
+                      id: 01939a4e-58c2-7d10-9a2f-4b6c1d2e3f40
+                      namespace:
+                        - sales
+                      name: orders
+                    action: replace
+                    restore-point:
+                      capture-id: 01939a3c-1f00-7a55-8d1e-2b3c4d5e6f70
+                      captured-at: 2026-12-06T03:00:00Z
+                      selection-id: 0193800a-77b1-7c3e-b2d4-5e6f708192a3
+                      namespace:
+                        - sales
+                      name: orders
+                      refs:
+                        - name: main
+                          type: branch
+                          snapshot-id: 4512398781234567890
+                          committed-at: 2026-12-06T02:41:17Z
+                      file-count: 214
+                      size-bytes: 9812334201
+                    task-id: 01939a8b-02e4-7f19-a6c3-91d2e3f4a5b6
+                  - table:
+                      id: 01939a4e-58c2-7d10-9a2f-4b6c1d2e3f41
+                      namespace:
+                        - sales
+                      name: returns
+                    action: skip
+                    skip-reason: restore-pending
+                    restore-point:
+                      capture-id: 01939a3c-1f00-7a55-8d1e-2b3c4d5e6f70
+                      captured-at: 2026-12-06T03:00:00Z
+                      selection-id: 0193800a-77b1-7c3e-b2d4-5e6f708192a3
+                      namespace:
+                        - sales
+                      name: returns
+                      refs:
+                        - name: main
+                          type: branch
+                          snapshot-id: 7720951134087123456
+                          committed-at: 2026-12-05T22:10:03Z
+                      file-count: 38
+                      size-bytes: 1204551872
+                    task-id: 01939a71-6c0d-7b2e-8f3a-0a1b2c3d4e5f
+                  - table:
+                      id: 01939a4e-58c2-7d10-9a2f-4b6c1d2e3f43
+                      namespace:
+                        - sales
+                      name: invoices
+                    action: skip
+                    skip-reason: not-in-backup
+        '400':
+          description: The request is invalid (`BackupRequestInvalid`); the message says what to fix.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '403':
+          description: Not a dry run, and you lack a permission needed to restore at least one table (`TableActionForbidden`). Nothing is queued. A dry run lists what is missing for each table.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '404':
+          description: The warehouse does not exist or is deactivated (`NoSuchWarehouseException`); a table does not exist or the caller lacks `GetTableMetadata` on it (`NoSuchTableException`); backups are not set up for the warehouse (`BackupNotConfigured`); or the capture is not in the backup location (`BackupCaptureNotFound`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '424':
+          description: The backup location could not be read (`BackupLocationUnreadable`); a capture or restore point it holds is damaged (`BackupCaptureUnreadable`, `BackupRestorePointUnreadable`); or it holds what a newer server wrote, which this server does not read (`BackupFormatUnsupported`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/selection:
+    post:
+      tags:
+        - backup
+      summary: Create a Backup Selection [Preview]
+      description: |-
+        A selection is a set of tables that are backed up together. It covers either the whole
+        warehouse, or a list of namespaces, tables and views, limited to the kinds it lists. A
+        namespace covers everything in it, including child namespaces and anything created there later.
+        Of each table it backs up the branches and tags `refs` holds, all of them by default. Selections
+        may overlap: a table in several selections is backed up by each of them. Generic tables cannot
+        be backed up, and views are backed up but cannot be restored. Needs `ManageWarehouseBackups`.
+
+        An enabled selection is captured every `capture-interval-seconds`, the first time right after
+        it is created. A new selection is disabled unless the request enables it.
+      operationId: create_backup_selection
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetBackupSelectionRequest'
+        required: true
+      responses:
+        '201':
+          description: The selection as created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetBackupSelectionResponse'
+        '400':
+          description: The name, the member list, the kinds, the refs or the capture interval is invalid (`BackupRequestInvalid`). The message says what to fix.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`), backups are not set up for it (`BackupNotConfigured`), or a listed namespace or table does not exist (`BackupSelectionMemberNotFound`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: Another selection of the warehouse has this name, ignoring case (`BackupSelectionNameTaken`), or another request changed the backup configuration at the same time (`CatalogBackendError`). In the second case nothing was changed, and the request can be retried.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/selection/{selection_id}:
+    post:
+      tags:
+        - backup
+      summary: Update a Backup Selection [Preview]
+      description: |-
+        Sets the selection's name and what it covers, and whether and how often it is captured. Left
+        out, `kinds`, `refs`, `enabled` and `capture-interval-seconds` stay as they are. A selection
+        enabled here is captured at its next scheduled time; capture it now to capture it at once.
+        Changed `refs` apply from the next capture, which backs up every table again. Needs
+        `ManageWarehouseBackups`.
+      operationId: update_backup_selection
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: selection_id
+          in: path
+          description: Backup selection ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetBackupSelectionRequest'
+        required: true
+      responses:
+        '200':
+          description: The selection as saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetBackupSelectionResponse'
+        '400':
+          description: The name, the member list, the kinds, the refs or the capture interval is invalid (`BackupRequestInvalid`). The message says what to fix.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`), backups are not set up for it (`BackupNotConfigured`), the warehouse has no selection with this id (`BackupSelectionNotFound`), or a listed namespace or table does not exist (`BackupSelectionMemberNotFound`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: Another selection of the warehouse has this name, ignoring case (`BackupSelectionNameTaken`), or another request changed the backup configuration at the same time (`CatalogBackendError`). In the second case nothing was changed, and the request can be retried.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+    delete:
+      tags:
+        - backup
+      summary: Delete a Backup Selection [Preview]
+      description: |-
+        Deletes the selection, which is not captured any more. A capture already running finishes;
+        one that has not read the selection yet ends without capturing. Needs `ManageWarehouseBackups`.
+      operationId: delete_backup_selection
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: selection_id
+          in: path
+          description: Backup selection ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: The selection was deleted
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`), or the warehouse has no selection with this id (`BackupSelectionNotFound`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: Another request changed the backup configuration at the same time (`CatalogBackendError`). Nothing was changed; retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/selection/{selection_id}/capture:
+    post:
+      tags:
+        - backup
+      summary: Capture a Backup Selection Now [Preview]
+      description: |-
+        Starts a capture of the selection now. Its scheduled captures stay as they are. A disabled
+        selection is not captured: enable it first. If a capture of the selection is waiting to
+        start, that one is returned. If one is running, it is returned and no other starts. It may
+        have read the selection already: to capture a change you just made, request a capture again
+        once it has finished. Needs `ManageWarehouseBackups`.
+      operationId: trigger_backup_capture
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: selection_id
+          in: path
+          description: Backup selection ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '202':
+          description: The capture that was started or found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerBackupCaptureResponse'
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`), backups are not set up for it (`BackupNotConfigured`), or the warehouse has no selection with this id (`BackupSelectionNotFound`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: The selection is disabled (`BackupSelectionDisabled`). Enable it to capture it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/setup-recipe:
+    post:
+      tags:
+        - backup
+      summary: Get the Storage Settings for a Backup Location [Preview]
+      description: |-
+        Writes out the storage settings that make a bucket a backup location, filled in for the
+        location and the backup credential: versioning, the bucket policy and the lifecycle
+        configuration on S3 and STACKIT, and versioning, soft delete, lifecycle and roles on GCS.
+        Apply them with an administrator's credential, then set the location with `PUT …/backup`.
+        The bucket policy and lifecycle rules cover the whole bucket, so the bucket must not hold the
+        storage of a warehouse in the project.
+
+        Lakekeeper does not read the bucket's lifecycle rules: a rule that removes current objects, or
+        old versions sooner than the guard window, breaks backups. Restore points share the copies of
+        files that did not change, so a deleted copy breaks every restore point that uses it, newer
+        ones included, once its old versions expire.
+
+        On S3 and STACKIT the bucket policy only denies. It denies every identity but the backup
+        credential and the administrator all actions on the bucket and on the objects of the location,
+        and it denies the backup credential deleting old versions and changing the bucket's versioning,
+        lifecycle rules or policy. The backup credential's own permissions must let it read, write and
+        delete objects in the location. Needs `ManageWarehouseBackups` and
+        `UpdateWarehouseBackupStorage`.
+      operationId: get_backup_setup_recipe
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BackupSetupRecipeRequest'
+        required: true
+      responses:
+        '200':
+          description: The storage settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupSetupRecipe'
+        '400':
+          description: A value is out of bounds (`BackupRequestInvalid`), or the storage cannot hold backups (`BackupNoSetupRecipe`), or the warehouse's backups already use another location (`BackupLocationMismatch`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: The location is in a bucket that holds the storage of a warehouse in the project (`BackupBucketShared`), or the location overlaps another warehouse's backup location (`BackupLocationOverlap`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/take-over:
+    post:
+      tags:
+        - backup
+      summary: Take Over a Backup Location [Preview]
+      description: |-
+        A backup location holds a lease, `lease/holder.json`, which records which server writes into
+        it. Backups into the location stop when a server finds itself named in the lease, but its
+        database never recorded that. This happens after Lakekeeper's database was restored from a
+        database backup, or when a server with the same server id runs on a copy of it. The server that
+        stops them writes `lease/conflict.json`, which stays after a takeover and is ignored from then
+        on. Lakekeeper notices a server on a copy of the database only when one of the two renews the
+        lease, which a capture does once the lease is an hour old. Until then both write into the
+        location.
+
+        This call writes a new lease for this server where backups stopped, or where the lease names
+        this server but this server's database never recorded it. Backups resume at each selection's
+        next scheduled capture; capture a selection now to resume at once. A location whose lease names
+        another warehouse, or a server with a different server id, is refused. Any other location is
+        left as it is.
+
+        Before you use it, stop every other server that runs on a copy of this server's database, or
+        disable the warehouse's backup selections on it and let their backup tasks finish or cancel
+        them. If a backup task still runs there after the takeover, backups stop on both servers at its
+        next check. Needs `TakeOverWarehouseBackupLocation`.
+      operationId: take_over_backup_location
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: The location was taken over, or its backups had not stopped
+        '404':
+          description: The warehouse does not exist, is deactivated or the caller cannot see it (`NoSuchWarehouseException`), or backups are not set up for it (`BackupNotConfigured`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '409':
+          description: Another warehouse, or a server with a different server id, writes into the location (`BackupLocationHeldElsewhere`). A server that runs on a copy of this server's database wrote into it during the takeover (`BackupLocationHeldByCopy`). The lease changed while this call ran, or after its write the call still read the old lease or none (`BackupLeaseChanged`). Retry the request in that case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '424':
+          description: The backup location could not be read (`BackupLocationUnreadable`) or written (`BackupLocationUnwritable`), it holds a lease object this server cannot use, which the message names (`BackupLeaseObjectUnusable`), or a newer server writes into it (`BackupFormatUnsupported`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/uncovered:
+    get:
+      tags:
+        - backup
+      summary: List Tables Not in Any Enabled Backup Selection [Preview]
+      description: |-
+        Lists the warehouse's tables, views and generic tables that no enabled backup selection covers.
+        Dropped tables are not listed. Needs `ManageWarehouseBackups` and `ListEverythingInWarehouse`,
+        because the list shows every such table, whatever the caller's access to each one.
+      operationId: list_backup_uncovered
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: pageSize
+          in: query
+          description: |-
+            The most entries to return. Defaults to the server's page size; a value below 1 or above the
+            server's maximum is adjusted to fit.
+          required: false
+          schema:
+            type:
+              - integer
+              - 'null'
+            format: int64
+        - name: pageToken
+          in: query
+          description: The `next-page-token` of the previous page. Leave out or empty for the first page.
+          required: false
+          schema:
+            type:
+              - string
+              - 'null'
+      responses:
+        '200':
+          description: One page of tables not in any enabled backup selection
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListBackupUncoveredResponse'
+        '403':
+          description: The caller lacks `ManageWarehouseBackups` or `ListEverythingInWarehouse` (`WarehouseActionForbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`), or backups are not set up for it (`BackupNotConfigured`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/backup/validate:
+    post:
+      tags:
+        - backup
+      summary: Check a Backup Location [Preview]
+      description: |-
+        Runs the checks of `PUT …/backup` on a location and its credential, without setting them, and
+        reports each check: whether it passed, and if not, why and how to fix it. A location that
+        `PUT …/backup` would refuse as a storage without a setup recipe or another location than the
+        stored one, or as overlapping other storage or in a bucket with a warehouse's storage, fails
+        `profile-compatible` or `location-exclusive`. The checks write the same objects into the
+        location as `PUT …/backup` does. Needs `ManageWarehouseBackups`, `UpdateWarehouseBackupStorage`
+        and `UpdateWarehouseBackupStorageCredential`.
+      operationId: validate_backup_configuration
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetBackupConfigurationRequest'
+        required: true
+      responses:
+        '200':
+          description: Every check and its outcome
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupValidationReport'
+        '400':
+          description: The location or the credential is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '404':
+          description: The warehouse does not exist or the caller cannot see it (`NoSuchWarehouseException`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
   /management/v1/warehouse/{warehouse_id}/deactivate:
     post:
       tags:
@@ -8179,6 +9048,82 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/warehouse/{warehouse_id}/table/{table_id}/restore-points:
+    get:
+      tags:
+        - backup
+      summary: List a Table's Restore Points [Preview]
+      description: |-
+        Lists the table's restore points, newest first: each holds the table as one capture recorded
+        it, with the files its branches and tags need. A restore point is listed once its files are
+        copied. A soft-deleted table's restore points are listed too; those of an earlier table that
+        had the same id are not. Needs `GetTableMetadata` on the table, in an active warehouse.
+      operationId: list_backup_table_restore_points
+      parameters:
+        - name: warehouse_id
+          in: path
+          description: Warehouse ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: table_id
+          in: path
+          description: Table ID
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: pageSize
+          in: query
+          description: |-
+            The most entries to return. Defaults to the server's page size; a value below 1 or above the
+            server's maximum is adjusted to fit.
+          required: false
+          schema:
+            type:
+              - integer
+              - 'null'
+            format: int64
+        - name: pageToken
+          in: query
+          description: The `next-page-token` of the previous page. Leave out or empty for the first page.
+          required: false
+          schema:
+            type:
+              - string
+              - 'null'
+      responses:
+        '200':
+          description: One page of the table's restore points
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListBackupTableRestorePointsResponse'
+        '404':
+          description: The warehouse does not exist or is deactivated (`NoSuchWarehouseException`); the table does not exist or the caller lacks `GetTableMetadata` on it (`NoSuchTableException`); or backups are not set up for the warehouse (`BackupNotConfigured`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '424':
+          description: The backup location could not be read (`BackupLocationUnreadable`); one of the table's restore points is damaged or belongs to another restore point (`BackupRestorePointUnreadable`); or the backup location holds what a newer server wrote, which this server does not read (`BackupFormatUnsupported`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
+        '501':
+          description: The backup API is not available under the OpenFGA authorizer (`BackupNotImplemented`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/tags:
     get:
       tags:
@@ -9862,6 +10807,771 @@ components:
         - client-credentials
         - shared-access-key
         - azure-system-identity
+    BackupCaptureState:
+      type: string
+      description: Whether the capture-now request started a capture or found one running.
+      enum:
+        - scheduled
+        - running
+    BackupCheck:
+      type: object
+      description: One check of a backup location, and its outcome.
+      required:
+        - name
+        - status
+      properties:
+        duration-ms:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: How long the check took. Absent for skipped checks.
+          minimum: 0
+        error:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/ErrorModel'
+              description: What is wrong, and how to fix it. Only set for `failed`.
+        name:
+          type: string
+          description: |-
+            The check. Each name states what holds when the check passes. Other values may be added.
+
+            - `profile-compatible`: the profile names a storage there is a setup recipe for. On a
+              configured warehouse it also keeps the stored profile's storage type and location, which
+              are fixed once set.
+            - `location-exclusive`: the location overlaps neither the storage of a warehouse of the
+              project nor another warehouse's backup location. A new location is also in a bucket that
+              holds the storage of no warehouse of the project.
+            - `storage-client-initialized`: a storage client can be built from the location and its
+              credential.
+            - `location-unshared`: the location is empty, or holds only what Lakekeeper wrote there for
+              this warehouse of this server and the objects whose names end in `/`, which storage
+              consoles make for folders. The stored location passes also without a lease holder.
+            - `versions-readable`: the storage keeps versions: the check writes
+              `lease/probes/versions-check` twice, and the first version reads back under its own id,
+              with its own content. On GCS the second write replaces an object in `lease/`, as renewing
+              the lease does.
+            - `version-delete-refused`: the backup credential may not delete old versions of objects.
+              The check tries to delete the first version of `lease/probes/versions-check`, once alone
+              and once in a batch. Checked on S3, STACKIT and other S3-compatible storage. On GCS the
+              credential may delete old versions, and only the bucket's soft delete can bring them back:
+              `soft-delete-on` checks it.
+            - `soft-delete-on`: the bucket's soft delete is on. The check lists the soft-deleted objects
+              in the location, which GCS refuses for a bucket with soft delete off. Checked on GCS.
+            - `backup-isolated`: the warehouse's storage credential cannot write into the backup
+              location, and on other S3-compatible services, such as MinIO, cannot delete object
+              versions there either.
+        reason:
+          type:
+            - string
+            - 'null'
+          description: Why the check was skipped. Only set for `skipped`.
+        status:
+          $ref: '#/components/schemas/ValidationCheckStatus'
+    BackupConfiguration:
+      type: object
+      description: |-
+        A warehouse's backup configuration, with the warehouse's backup work that waits for workers.
+        Deleting the warehouse deletes the configuration, and the objects in the backup location stay.
+      required:
+        - selections
+        - waiting-for-workers
+      properties:
+        location:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/BackupLocation'
+              description: |-
+                Where backups are stored. Included only if the caller has
+                `UpdateWarehouseBackupStorageCredential`.
+        selections:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupSelection'
+          description: The backup selections, sorted by name.
+        waiting-for-workers:
+          type: array
+          items:
+            type: string
+          description: |-
+            Kinds of this warehouse's backup work that have waited a long time for a worker: `capture`,
+            `copy` or `restore`. Other values may be added. A kind is listed when one of its tasks has
+            waited for more than 10 minutes and no Lakekeeper process was running work of that kind when
+            this was read. Such work starts only once whoever runs Lakekeeper starts workers for it. A
+            kind can also be listed while its workers are paused, or for a moment while a worker moves
+            from one task to the next.
+    BackupIamBinding:
+      type: object
+      description: A role the backup credential holds on a GCS bucket.
+      required:
+        - role
+        - member
+      properties:
+        managed-folder:
+          type:
+            - string
+            - 'null'
+          description: |-
+            The managed folder the role is granted on. Absent where the role is granted on the whole
+            bucket.
+        member:
+          type: string
+          description: 'Who holds it: the backup credential''s service account.'
+        role:
+          type: string
+          description: The role, such as `roles/storage.objectUser`.
+    BackupLocation:
+      type: object
+      description: Where a warehouse's backups are stored. The credential is never returned.
+      required:
+        - storage-profile
+      properties:
+        storage-profile:
+          $ref: '#/components/schemas/StorageProfile'
+    BackupObjectKind:
+      type: string
+      description: |-
+        A kind of object a selection's `kinds` name. Selections cover tables and views; generic tables
+        cannot be backed up, so a selection write that names `generic-table` is refused.
+
+        These are stable wire identifiers. Adding a value is a breaking change for generated clients,
+        which reject unknown enum values.
+      enum:
+        - table
+        - view
+        - generic-table
+    BackupRestoreAsOf:
+      oneOf:
+        - $ref: '#/components/schemas/BackupRestoreAsOfCapture'
+        - $ref: '#/components/schemas/BackupRestoreAsOfTime'
+      description: A capture, or a point in time.
+      discriminator:
+        propertyName: type
+        mapping:
+          capture: '#/components/schemas/BackupRestoreAsOfCapture'
+          time: '#/components/schemas/BackupRestoreAsOfTime'
+    BackupRestoreAsOfCapture:
+      type: object
+      description: |-
+        The tables as one capture recorded them, all at the same moment. Take `selection-id` and
+        `capture-id` from the table's restore points (`GET …/table/{table_id}/restore-points`). A
+        table the capture does not hold is skipped.
+      required:
+        - selection-id
+        - capture-id
+        - type
+      properties:
+        capture-id:
+          type: string
+          format: uuid
+        selection-id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum:
+            - capture
+    BackupRestoreAsOfTime:
+      type: object
+      description: |-
+        A point in time. Each table is restored from its newest restore point captured at or before
+        it, which can be hours older: `restore-point.captured-at` says when. If the newest capture
+        of its selection at or before the time could not back the table up, or is still copying it,
+        the table is skipped: no older restore point of that selection takes its place. Tables
+        backed up by different selections can come back to different moments. Must not be in the
+        future.
+      required:
+        - time
+        - type
+      properties:
+        time:
+          type: string
+          format: date-time
+          example: 2026-12-06T03:09:00+01:00
+        type:
+          type: string
+          enum:
+            - time
+    BackupRestoreItem:
+      type: object
+      description: The result for one table.
+      required:
+        - table
+        - action
+      properties:
+        action:
+          type: string
+          description: |-
+            Whether the table is restored. Other values may be added.
+
+            - `replace`: the table is to be restored. If the request is not a dry run, its restore task
+              is queued and named in `task-id`, and the task's status says whether the restore
+              succeeded.
+            - `skip`: the table is left unchanged. `skip-reason` says why.
+        denied-actions:
+          type:
+            - array
+            - 'null'
+          items:
+            type: string
+          description: |-
+            The permissions you lack to restore the table. Only when `permission` is `denied`. Other
+            values may be added.
+
+            - `RestoreTableFromBackup`: restore the table. `RestoreFromBackupInWarehouse` includes it.
+            - `CommitTable`: commit to the table.
+            - `GetTableTasks`: see the table's tasks.
+        permission:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/BackupRestorePermission'
+              description: Whether you may restore the table. Only in a dry run, when `action` is `replace`.
+        restore-point:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/BackupTableRestorePoint'
+              description: |-
+                The restore point the table is restored from. It can be from an earlier capture than the
+                requested one, if the table did not change in between. Absent when the table has none at
+                the requested capture or time, so always for `not-in-backup`, `still-copying` and
+                `backup-failed`. For `earlier-table`, the earlier table's restore point, if it can be read.
+        skip-reason:
+          type:
+            - string
+            - 'null'
+          description: |-
+            Why the table is not restored. Only when `action` is `skip`. Other values may be added.
+
+            - `not-in-backup`: the table has no restore point at the requested capture or time.
+            - `earlier-table`: the restore point at the requested capture or time belongs to an
+              earlier table with the same id. A table dropped for good frees its id, and a table
+              registered later can take it. Only shown with `RestoreFromBackupInWarehouse`; without
+              it, the table is `not-in-backup`.
+            - `still-copying`: the table's restore point at the requested capture or time is still
+              being copied. Try again later, or restore as of a capture listed in the table's restore
+              points (`GET …/table/{table_id}/restore-points`), which lists only restore points whose
+              files are copied.
+            - `backup-failed`: the table could not be backed up at the requested capture or time. To
+              restore an earlier state, restore as of a capture listed in the table's restore points.
+            - `soft-deleted`: the table is soft-deleted. Undrop it first.
+            - `location-changed`: the table's storage location is not the one it had when it was
+              backed up. Restoring to a new location is not supported.
+            - `modified-since`: the table changed after `unmodified-since`, less than 5 seconds before
+              it, or while this request ran. Restoring it would discard that change. To restore it
+              anyway, wait until the change is more than 5 seconds old, then run a new dry run and send
+              its `server-time`.
+            - `encrypted`: the table is encrypted. Encrypted tables cannot be backed up or restored.
+            - `restore-pending`: a restore of the table is queued or running. `task-id` names its
+              task.
+        table:
+          $ref: '#/components/schemas/BackupRestoreTable'
+          description: The table.
+        task-id:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: |-
+            The restore task this request queued, or for `restore-pending` the one already queued or
+            running. A failed attempt's message starts with a reason code and a colon, such as
+            `table-changed:`. Other codes may be added. Messages Lakekeeper writes when it ends an
+            attempt itself, such as on a timeout, carry no code.
+    BackupRestorePermission:
+      type: string
+      description: |-
+        Whether you may restore a table.
+
+        - `allowed`: you have every permission the restore needs.
+        - `denied`: you lack at least one of them. `denied-actions` names them.
+      enum:
+        - allowed
+        - denied
+    BackupRestoreRequest:
+      type: object
+      description: Which tables to restore, and to which capture or time. Unknown keys are refused.
+      required:
+        - tables
+        - as-of
+      properties:
+        as-of:
+          $ref: '#/components/schemas/BackupRestoreAsOf'
+          description: The capture or time to restore the tables to.
+        dry-run:
+          type: boolean
+          description: Return what the request would do, and change nothing. Defaults to `false`.
+        tables:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupRestoreRequestTable'
+          description: 'The tables to restore: 1 to 100.'
+          maxItems: 100
+          minItems: 1
+        unmodified-since:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: |-
+            Tables changed after this time, or less than 5 seconds before it, are skipped: a commit can
+            take that long to become visible. Send the `server-time` of your dry run, not the time you
+            restore to, so that no table changed since then is overwritten. Required unless
+            `dry-run` is `true`. A dry run without it checks against its own `server-time`. Must not be
+            in the future.
+      additionalProperties: false
+    BackupRestoreRequestTable:
+      type: object
+      description: A table to restore, by id.
+      required:
+        - id
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The table's id.
+      additionalProperties: false
+    BackupRestoreResponse:
+      type: object
+      description: The result of a restore request or its dry run.
+      required:
+        - server-time
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupRestoreItem'
+          description: The result for each table in `tables`, in the order of the request.
+        server-time:
+          type: string
+          format: date-time
+          description: |-
+            The server's time when it received the request. Send a dry run's `server-time` as
+            `unmodified-since` to skip tables changed since then.
+    BackupRestoreTable:
+      type: object
+      description: The table a result is for, as it is now.
+      required:
+        - id
+        - namespace
+        - name
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The table's id, as the request names it.
+        name:
+          type: string
+          description: The table's current name.
+        namespace:
+          type: array
+          items:
+            type: string
+          description: The table's current namespace.
+    BackupSelection:
+      type: object
+      description: 'A backup selection: tables of a warehouse that are backed up together.'
+      required:
+        - selection-id
+        - name
+        - scope
+        - kinds
+        - refs
+        - enabled
+        - capture-interval-seconds
+      properties:
+        capture-interval-seconds:
+          type: integer
+          format: int64
+        enabled:
+          type: boolean
+          description: Whether the selection is captured every `capture-interval-seconds`.
+        kinds:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupObjectKind'
+          description: The kinds of objects the selection covers, in the order `table`, `view`.
+        name:
+          type: string
+        refs:
+          $ref: '#/components/schemas/BackupSelectionRefs'
+          description: The branches and tags of each table the selection backs up.
+        scope:
+          $ref: '#/components/schemas/BackupSelectionScope'
+        selection-id:
+          type: string
+          format: uuid
+    BackupSelectionRefs:
+      type: object
+      description: |-
+        Which branches and tags of each table a selection backs up, by name. A pattern matches a whole
+        name. `*` matches any run of characters, also none; every other character matches only itself.
+        A ref is backed up when its name matches an `include` pattern and no `exclude` pattern. The
+        branch `main` is always backed up. Views have no refs. Each list is saved
+        sorted and without duplicates. A request with a key not listed here is refused.
+      properties:
+        exclude:
+          type: array
+          items:
+            type: string
+          description: |-
+            Patterns of the names not to back up, even where an `include` pattern matches. Left out:
+            none.
+        include:
+          type: array
+          items:
+            type: string
+          description: 'Patterns of the names to back up. Left out: `["*"]`, every ref.'
+    BackupSelectionScope:
+      oneOf:
+        - $ref: '#/components/schemas/BackupSelectionScopeWarehouse'
+        - $ref: '#/components/schemas/BackupSelectionScopeMembers'
+      description: Which tables a selection covers. A request with a key its type does not list is refused.
+      discriminator:
+        propertyName: type
+        mapping:
+          members: '#/components/schemas/BackupSelectionScopeMembers'
+          warehouse: '#/components/schemas/BackupSelectionScopeWarehouse'
+    BackupSelectionScopeMembers:
+      type: object
+      description: |-
+        These namespaces, with everything in them now or later, and these tables and views, of the
+        selection's kinds. Lists 1 to 10,000 ids in all, `namespace-ids` and `tabular-ids` together.
+      required:
+        - type
+      properties:
+        namespace-ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        tabular-ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        type:
+          type: string
+          enum:
+            - members
+    BackupSelectionScopeWarehouse:
+      type: object
+      description: |-
+        Every table and view in the warehouse, including those created later, of the selection's
+        kinds. Must not list namespaces or tables.
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum:
+            - warehouse
+    BackupSelectionWarning:
+      oneOf:
+        - $ref: '#/components/schemas/BackupSelectionWarningOverCeiling'
+      description: A warning about a selection that was saved.
+      discriminator:
+        propertyName: type
+        mapping:
+          over-ceiling: '#/components/schemas/BackupSelectionWarningOverCeiling'
+    BackupSelectionWarningOverCeiling:
+      type: object
+      description: |-
+        The selection covers more tables and views than recommended for one selection. Each
+        capture holds all of them in the memory of the server that runs it, and takes longer to
+        save their metadata, so it can miss a table that commits very often. Split it into several
+        selections by namespace.
+      required:
+        - object-count
+        - ceiling
+        - type
+      properties:
+        ceiling:
+          type: integer
+          format: int64
+        object-count:
+          type: integer
+          format: int64
+        type:
+          type: string
+          enum:
+            - over-ceiling
+    BackupSetupRecipe:
+      oneOf:
+        - $ref: '#/components/schemas/BackupSetupRecipeS3'
+        - $ref: '#/components/schemas/BackupSetupRecipeS3Compatible'
+        - $ref: '#/components/schemas/BackupSetupRecipeGcs'
+      description: |-
+        The storage settings that make a bucket a backup location, filled in. Apply them with an
+        administrator's credential, never with the backup credential. The checks of `PUT …/backup`
+        then pass.
+      discriminator:
+        propertyName: type
+        mapping:
+          gcs: '#/components/schemas/BackupSetupRecipeGcs'
+          s3: '#/components/schemas/BackupSetupRecipeS3'
+          s3-compatible: '#/components/schemas/BackupSetupRecipeS3Compatible'
+    BackupSetupRecipeGcs:
+      type: object
+      description: |-
+        A GCS bucket. Managed folders need uniform bucket-level access, and a role can be granted
+        on a managed folder only once the folder exists.
+      required:
+        - versioning-enabled
+        - soft-delete-retention-days
+        - lifecycle
+        - iam-bindings
+        - type
+      properties:
+        iam-bindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupIamBinding'
+          description: |-
+            The roles the backup credential holds: `roles/storage.objectUser` on the location's
+            managed folder, or on the bucket for a location without a key prefix. It lets the
+            credential add, read, list, replace and delete objects, old versions included. What the
+            credential deletes or replaces stays as an old version, which the lifecycle rule keeps
+            for the guard window.
+        lifecycle:
+          type: object
+          description: |-
+            The bucket's lifecycle configuration. It covers the whole bucket and replaces the
+            current one: use the same guard window for every location in the bucket.
+        soft-delete-retention-days:
+          type: integer
+          format: int32
+          description: |-
+            The bucket's soft-delete retention. Turn soft delete on with at least the guard window
+            as its retention, and leave it on: only soft delete can bring back an old version that
+            the backup credential deleted. The checks of `PUT …/backup` refuse a bucket whose soft
+            delete is off.
+        type:
+          type: string
+          enum:
+            - gcs
+        versioning-enabled:
+          type: boolean
+          description: Object versioning is on.
+    BackupSetupRecipeRequest:
+      type: object
+      description: A backup location to write the storage settings for.
+      required:
+        - storage-profile
+        - backup-identity
+        - guard-window-days
+      properties:
+        admin-identity:
+          type:
+            - string
+            - 'null'
+          description: |-
+            Who administers the backup bucket, spared by the bucket policy that keeps everyone else
+            out: on AWS S3 a principal's ARN, on STACKIT the URN of a credentials group. Required on
+            AWS S3 and STACKIT. One per bucket: name the same one for every location in it.
+        backup-identity:
+          type: string
+          description: |-
+            Who the backup credential is: on S3 the principal's ARN, on STACKIT the URN of its
+            credentials group, on an S3-compatible service the user, on GCS the service account's
+            email.
+        guard-window-days:
+          type: integer
+          format: int32
+          description: |-
+            How many days a deleted or overwritten object stays recoverable before the storage removes
+            it for good: the time to notice that something broke the backups. At least 7; at most 90
+            on GCS, the longest soft delete there. One per bucket, the same for every location in it.
+        storage-profile:
+          $ref: '#/components/schemas/StorageProfile'
+          description: |-
+            The backup location: the bucket and key prefix the settings are for. A bucket may hold
+            the backup locations of several warehouses of one project, each under its own key prefix
+            and with its own backup identity. Keep the backups of another project in a bucket of its
+            own.
+      additionalProperties: false
+    BackupSetupRecipeS3:
+      type: object
+      description: A bucket on AWS S3 or STACKIT.
+      required:
+        - versioning-configuration
+        - bucket-policy
+        - lifecycle-configuration
+        - type
+      properties:
+        bucket-policy:
+          type: object
+          description: |-
+            The backup bucket's policy. Where the bucket already holds other backup locations,
+            merge it into the bucket's policy: add the backup identity to the principals of the
+            statement `LakekeeperBackupIsolation`, add or replace the statements whose `Sid` ends
+            in this warehouse's id, and keep every other statement. Replacing the policy cuts the
+            other locations' backup credentials off the bucket.
+        lifecycle-configuration:
+          type: object
+          description: |-
+            The lifecycle configuration, as the AWS CLI's `put-bucket-lifecycle-configuration`
+            takes it. It covers the whole bucket and replaces the bucket's current one: use the same
+            guard window for every location in the bucket.
+        type:
+          type: string
+          enum:
+            - s3
+        versioning-configuration:
+          type: object
+          description: The versioning configuration, as the AWS CLI's `put-bucket-versioning` takes it.
+    BackupSetupRecipeS3Compatible:
+      type: object
+      description: |-
+        A bucket of another S3-compatible service, such as MinIO or Ceph, whose bucket policies
+        need not bind the service's own users.
+      required:
+        - versioning-configuration
+        - identity-policy
+        - lifecycle-configuration
+        - type
+      properties:
+        identity-policy:
+          type: object
+          description: |-
+            The backup identity's own policy, its only one: it reaches the backup location and
+            nothing else. It may delete objects, but neither delete old versions nor change the
+            bucket's settings.
+        lifecycle-configuration:
+          type: object
+          description: |-
+            The lifecycle configuration, as the AWS CLI's `put-bucket-lifecycle-configuration`
+            takes it. It covers the whole bucket and replaces the bucket's current one: use the same
+            guard window for every location in the bucket.
+        type:
+          type: string
+          enum:
+            - s3-compatible
+        versioning-configuration:
+          type: object
+          description: The versioning configuration, as the AWS CLI's `put-bucket-versioning` takes it.
+    BackupTableRefType:
+      type: string
+      description: Whether a ref is a branch or a tag.
+      enum:
+        - branch
+        - tag
+    BackupTableRestorePoint:
+      type: object
+      description: |-
+        The table as one capture recorded it, with the files its branches and tags need, copied into
+        the backup location.
+      required:
+        - capture-id
+        - captured-at
+        - selection-id
+        - namespace
+        - name
+        - refs
+        - file-count
+        - size-bytes
+      properties:
+        capture-id:
+          type: string
+          format: uuid
+          description: |-
+            The capture that recorded the restore point. To restore the table to it, send it with
+            `selection-id` as a restore's `as-of`.
+        captured-at:
+          type: string
+          format: date-time
+          description: When the capture read the catalog.
+        file-count:
+          type: integer
+          format: int64
+          description: How many files the restore point holds.
+          minimum: 0
+        name:
+          type: string
+          description: The table's name at capture.
+        namespace:
+          type: array
+          items:
+            type: string
+          description: The table's namespace at capture.
+        refs:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupTableRestorePointRef'
+          description: |-
+            The branches and tags the restore point holds, sorted by name, each with the snapshot it
+            named at capture.
+        selection-id:
+          type: string
+          format: uuid
+          description: The backup selection the capture belongs to.
+        size-bytes:
+          type: integer
+          format: int64
+          description: |-
+            The total size of the restore point's files, in bytes. A file several restore points share
+            counts in each, so these sizes do not add up to the storage the backup location uses.
+          minimum: 0
+    BackupTableRestorePointRef:
+      type: object
+      description: A branch or tag a restore point holds.
+      required:
+        - name
+        - type
+        - snapshot-id
+      properties:
+        committed-at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: |-
+            When that snapshot was committed, by the clock of the writer that committed it. Absent if
+            no date can hold the time the snapshot records.
+        name:
+          type: string
+        snapshot-id:
+          type: integer
+          format: int64
+        type:
+          $ref: '#/components/schemas/BackupTableRefType'
+    BackupUncoveredTabular:
+      type: object
+      description: A table, view or generic table that no enabled backup selection covers.
+      required:
+        - tabular-id
+        - tabular-type
+        - namespace
+        - name
+      properties:
+        name:
+          type: string
+        namespace:
+          type: array
+          items:
+            type: string
+        tabular-id:
+          type: string
+          format: uuid
+        tabular-type:
+          $ref: '#/components/schemas/TabularType'
+    BackupValidationReport:
+      type: object
+      description: The checks of a backup location.
+      required:
+        - valid
+        - checks
+      properties:
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupCheck'
+          description: Every check, in the order they ran.
+        valid:
+          type: boolean
+          description: |-
+            Whether no check failed. A location is refused when a check fails. Skipped checks do not
+            fail it, so read why each was skipped.
     BootstrapRequest:
       type: object
       required:
@@ -11287,14 +12997,13 @@ components:
             change table values; a table uses its own `lakekeeper.history.expire.disable-min-age-check`.
           default: false
         enable-expire-snapshots:
-          type:
-            - boolean
-            - 'null'
+          type: boolean
           description: |-
             Enable or disable automatic expiration of snapshots for all tables in this warehouse.
+            Unset follows the server's default, `LAKEKEEPER__MAINTENANCE__EXPIRE_SNAPSHOTS__ENABLED`,
+            which is off unless the operator turns it on.
             Can be overridden on a per-table level with the table property `lakekeeper.history.expire.enabled`.
             Tables with the `gc.enabled` flag set to false, are also excluded from automatic expiration.
-          default: 'false'
         max-ref-age-ms:
           type:
             - integer
@@ -11691,6 +13400,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/ExpireSnapshotsQueueConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -11902,6 +13619,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/OptimizeQueueConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -11978,6 +13703,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/PurgeQueueConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -11990,6 +13723,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/RemoveOrphanFilesQueueConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -12038,6 +13779,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/SoftDeletionQueueConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -12107,6 +13856,14 @@ components:
       required:
         - queue-config
       properties:
+        effective-config:
+          $ref: '#/components/schemas/TaskLogCleanupConfig'
+          description: |-
+            The config in force: the values the queue runs with. Each value the saved config leaves
+            out is filled in, and a saved value the queue does not accept is replaced by the one it
+            uses. `queue-config` holds what was saved. Left out when the queue cannot read the saved
+            config. Do not save it as the config: that would save every filled-in value, and later
+            changes to the defaults would not apply.
         max-seconds-since-last-heartbeat:
           type:
             - integer
@@ -15611,6 +17368,36 @@ components:
         valid:
           type: boolean
           description: If the license is valid and active
+    ListBackupTableRestorePointsResponse:
+      type: object
+      description: A table's restore points, newest first.
+      required:
+        - restore-points
+      properties:
+        next-page-token:
+          type:
+            - string
+            - 'null'
+          description: Present when more entries may follow.
+        restore-points:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupTableRestorePoint'
+    ListBackupUncoveredResponse:
+      type: object
+      description: Tables, views and generic tables that no enabled backup selection covers, sorted by id.
+      required:
+        - tabulars
+      properties:
+        next-page-token:
+          type:
+            - string
+            - 'null'
+          description: Present when more entries may follow.
+        tabulars:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupUncoveredTabular'
     ListCedarEntitySourcesResponse:
       type: object
       required:
@@ -16490,8 +18277,9 @@ components:
           description: |-
             Optimizes every table of the warehouse: compaction, then position-delete rewrite and
             dangling-delete removal where compaction needs them, then manifest rewrite. A table can
-            turn optimize on or off with the property `lakekeeper.optimize.enabled`. Default: false.
-          default: false
+            turn optimize on or off with the property `lakekeeper.optimize.enabled`. Unset follows the
+            server's default, `LAKEKEEPER__MAINTENANCE__OPTIMIZE__ENABLED`, which is off unless the
+            operator turns it on.
         enable-rewrite-manifests:
           type:
             - boolean
@@ -17008,10 +18796,11 @@ components:
           type: boolean
           description: |-
             Master switch for adaptive scheduling on this warehouse. When
-            `false` (the default), no tables are scheduled for the orphan-
-            files queue unless they have
-            `lakekeeper.remove-orphan-files.enabled=true` set explicitly.
-          default: false
+            off, no tables are scheduled for the orphan-files queue unless
+            they have `lakekeeper.remove-orphan-files.enabled=true` set
+            explicitly. Unset follows the server's default,
+            `LAKEKEEPER__MAINTENANCE__REMOVE_ORPHAN_FILES__ENABLED`, which is off
+            unless the operator turns it on.
         max-run-time-seconds:
           type: integer
           format: int64
@@ -17670,6 +19459,15 @@ components:
             This is disabled by default. We do not recommend to use this setting
             except for migration of old hadoop-based tables via the register endpoint.
             Tables with `s3a` paths are not accessible outside the Java ecosystem.
+        allow-object-tagging:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Let clients that can write to a table also read and set the tags of its objects, with
+            vended credentials and with remote signing. Iceberg needs this for `s3.write.tags.*`
+            and `s3.delete.tags.*`. The identities that Lakekeeper uses for the bucket must allow
+            tagging too. Cloudflare R2 does not support object tags. Defaults to false.
         assume-role-arn:
           type:
             - string
@@ -18225,6 +20023,7 @@ components:
         - lakekeeper-version
         - bootstrapped
         - server-id
+        - single-project
         - authz-backend
         - aws-system-identities-enabled
         - azure-system-identities-enabled
@@ -18329,6 +20128,13 @@ components:
           description: |-
             ID of the server.
             Returns null if the catalog has not been bootstrapped.
+        single-project:
+          type: boolean
+          description: |-
+            If true, the server creates no project other than the default project
+            and refuses to delete the default project. Clients should hide project
+            selection. Other projects that exist keep working and can be reached by
+            their ID.
         version:
           type: string
           description: |-
@@ -18341,6 +20147,122 @@ components:
       enum:
         - admin
         - operator
+    SetBackupConfigurationRequest:
+      type: object
+      description: Where a warehouse's backups are stored, and the credential used to reach that storage.
+      required:
+        - storage-profile
+        - storage-credential
+      properties:
+        storage-credential:
+          $ref: '#/components/schemas/StorageCredential'
+          description: |-
+            The credential used to reach the backup storage. Required on every call, so that only a
+            caller who holds a working credential can point backups at a location. To use the server's
+            own identity, send a system-identity credential, such as `aws-system-identity`.
+        storage-profile:
+          $ref: '#/components/schemas/StorageProfile'
+          description: |-
+            Where backups are stored. The location (bucket and prefix) must not hold data of any
+            warehouse in the project. Once set, the location cannot change; the other settings can.
+      additionalProperties: false
+    SetBackupConfigurationResponse:
+      type: object
+      description: The result of setting a warehouse's backup storage.
+      required:
+        - configuration
+        - validation
+      properties:
+        configuration:
+          $ref: '#/components/schemas/BackupConfiguration'
+          description: The configuration as `GET …/backup` returns it after this call.
+        created-selection:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/BackupSelection'
+              description: |-
+                The selection covering the whole warehouse that this call created, because it set up backups
+                for a warehouse without a selection. Absent otherwise.
+        validation:
+          $ref: '#/components/schemas/BackupValidationReport'
+          description: The checks the backup location passed.
+    SetBackupCredentialRequest:
+      type: object
+      description: Replace the credential used to reach a warehouse's backup storage.
+      required:
+        - new-storage-credential
+      properties:
+        new-storage-credential:
+          $ref: '#/components/schemas/StorageCredential'
+          description: The new credential.
+      additionalProperties: false
+    SetBackupSelectionRequest:
+      type: object
+      description: A backup selection's name, the tables it covers, and when it is captured.
+      required:
+        - name
+        - scope
+      properties:
+        capture-interval-seconds:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          description: |-
+            How often the selection is captured, in seconds: 3600 (one hour) to 3153600000 (100
+            years), counted from when the selection was created. Left out: one day for a new
+            selection, unchanged otherwise.
+        enabled:
+          type:
+            - boolean
+            - 'null'
+          description: |-
+            Whether the selection is captured every `capture-interval-seconds`. A selection created
+            enabled is captured right away; one enabled later, at its next scheduled time. A disabled
+            selection is not captured, not even on request, and a capture of it that is still waiting
+            captures nothing. Left out: off for a new selection, unchanged otherwise.
+        kinds:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/BackupObjectKind'
+          description: |-
+            The kinds it covers; at least one, and not `generic-table`. Named members must be of these
+            kinds. Left out: `table` and `view` for a new selection, unchanged otherwise.
+        name:
+          type: string
+          description: Unique in the warehouse, ignoring case.
+        refs:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/BackupSelectionRefs'
+              description: |-
+                The branches and tags of each table to back up: at most 100 patterns, each 1 to 256
+                characters, without NUL characters. Left out: every ref for a new selection, unchanged
+                otherwise. Given, it replaces the stored one whole. A change applies from the next capture,
+                which backs up every table again; files the backup holds already are not copied again.
+        scope:
+          $ref: '#/components/schemas/BackupSelectionScope'
+      additionalProperties: false
+    SetBackupSelectionResponse:
+      type: object
+      description: The result of creating or updating a selection.
+      required:
+        - selection
+        - object-count
+        - warnings
+      properties:
+        object-count:
+          type: integer
+          format: int64
+          description: How many tables and views the selection covers now. Dropped tables are not counted.
+        selection:
+          $ref: '#/components/schemas/BackupSelection'
+        warnings:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupSelectionWarning'
     SetExpireSnapshotsQueueConfig:
       type: object
       required:
@@ -19928,6 +21850,12 @@ components:
             - object
             - 'null'
           description: Execution details for this attempt
+        last-heartbeat-at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When this attempt last sent a heartbeat. Its start counts as one.
         message:
           type:
             - string
@@ -20054,6 +21982,19 @@ components:
       enum:
         - Files
         - Tables
+    TriggerBackupCaptureResponse:
+      type: object
+      description: The capture a capture-now request started or found.
+      required:
+        - task-id
+        - state
+      properties:
+        state:
+          $ref: '#/components/schemas/BackupCaptureState'
+        task-id:
+          type: string
+          format: uuid
+          description: The capture's task, in the task API.
     UndropTabularsRequest:
       type: object
       required:
@@ -21151,5 +23092,7 @@ tags:
     description: 'Manage grants: which principal holds which privilege on which resource.'
   - name: permissions-openfga
     description: Authorization and permissions management using OpenFGA
+  - name: backup
+    description: '**[Preview]** Table backups: where a warehouse''s backups are stored, which tables they cover, and their restore points. The API is not available under the OpenFGA authorizer.'
   - name: permissions-cedar
     description: Cedar Authorization Management. Only available if Cedar authorization is enabled.
