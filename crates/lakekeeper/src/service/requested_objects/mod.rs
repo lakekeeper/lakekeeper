@@ -3,9 +3,10 @@
 //! The `resolve_…` functions load what a round of a request names, with the parents of each
 //! object, and return it as an [`AwaitingAuthorization`] that only the decision methods
 //! open. A missing object is a fact that the decision answers; only a failing store is an
-//! error. They never ask for a decision. The for-user is the exception: no decision is about
-//! it, so [`resolve_for_user`] and [`resolve_for_user_roles`] answer an unknown role
-//! themselves.
+//! error. They never ask for a decision. The for-user and the grantees are the exception: no
+//! decision is about them, so [`resolve_for_user`] and [`resolve_for_user_roles`] answer an
+//! unknown role themselves, and a grant write answers after the decision for a written role
+//! [`resolve_grantee_roles`] leaves out.
 //!
 //! The loading rules:
 //!
@@ -25,6 +26,7 @@ mod batch;
 mod checked_objects;
 mod decision_scope;
 mod for_user;
+mod grantees;
 mod in_project;
 mod load_chain;
 mod tags;
@@ -51,6 +53,7 @@ pub use self::{
         ViewDecisionScope, WarehouseDecisionScope,
     },
     for_user::{ResolveForUserError, resolve_for_user, resolve_for_user_roles},
+    grantees::resolve_grantee_roles,
     in_project::{
         resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
         resolve_table_by_id_in_project, resolve_view_by_id_in_project,

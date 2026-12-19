@@ -1210,12 +1210,92 @@ async fn an_oversized_diff_is_rejected(pool: PgPool) {
 }
 
 /// Role ids are global while roles are project-scoped, so a grant to a role from
-/// another project must be refused rather than silently stored.
+/// another project is refused after the decision, like a grant to a missing role.
 #[lakekeeper_storage_postgres::db_test]
 async fn a_role_outside_the_project_cannot_be_granted(pool: PgPool) {
     let f = setup(pool).await;
-    let err = Server::apply_warehouse_grants(
-        f.warehouse_id,
+    let role_id = create_role_in_project(&f.ctx, &f.metadata).await;
+    let other_project = RequestMetadataTestBuilder::builder()
+        .project_id(Some(std::sync::Arc::new(ProjectId::new_random())))
+        .build();
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let err = Server::apply_project_grants(
+        f.ctx.clone(),
+        other_project,
+        writes(vec![GrantEntry {
+            privilege: "get_metadata".to_string(),
+            principal: UserOrRole::Role(role_id.into_api_assignee()),
+        }]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            400,
+            "GrantRoleNotInProject".to_string(),
+            format!("Role `{role_id}` does not exist in this project")
+        )
+    );
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+}
+
+/// An unknown grantee answers 400 after the decision: the record allows the write.
+#[lakekeeper_storage_postgres::db_test]
+async fn an_unknown_grantee_answers_400_after_the_decision(pool: PgPool) {
+    let f = setup(pool).await;
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let role_id = RoleId::new_random();
+    let err = Server::apply_project_grants(
+        f.ctx.clone(),
+        f.metadata.clone(),
+        writes(vec![GrantEntry {
+            privilege: "get_metadata".to_string(),
+            principal: UserOrRole::Role(role_id.into_api_assignee()),
+        }]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type, err.error.message),
+        (
+            400,
+            "GrantRoleNotInProject".to_string(),
+            format!("Role `{role_id}` does not exist in this project")
+        )
+    );
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+}
+
+/// A failing read of the grantee roles answers 503 `CatalogBackendError`, recorded as
+/// `internal_catalog_error`.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_grantee_read_is_recorded(pool: PgPool) {
+    let f = setup(pool.clone()).await;
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    pool.close().await;
+
+    let err = Server::apply_project_grants(
         f.ctx.clone(),
         f.metadata.clone(),
         writes(vec![GrantEntry {
@@ -1225,8 +1305,15 @@ async fn a_role_outside_the_project_cannot_be_granted(pool: PgPool) {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.error.code, 400);
-    assert_eq!(err.error.r#type, "GrantRoleNotInProject");
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (503, "CatalogBackendError")
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [lakekeeper::service::events::AuthorizationFailureReason::InternalCatalogError]
+    );
 }
 
 /// A grant write finds every grantee role it names, however many pages they span.

@@ -84,7 +84,7 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_for_user, resolve_generic_table_by_id_in_project,
+            resolve_for_user, resolve_generic_table_by_id_in_project, resolve_grantee_roles,
             resolve_namespace_by_id_in_project, resolve_table_by_id_in_project,
             resolve_view_by_id_in_project, resolve_warehouse_in_project,
         },
@@ -878,33 +878,16 @@ fn validate_write_privileges<A: Authorizer>(
     Err(model.into())
 }
 
-/// Every role named as a grantee anywhere in the diff, resolved to the role itself.
-///
-/// The authority check carries resolved grantees, so an authorizer can read a grantee
-/// role's identity and attributes instead of a `RoleId` it has no way to look up. One
-/// load covers both sides of the diff.
-///
-/// Across projects, not within the request's: the server level has no project to scope to,
-/// and scoping here would make a cross-project role indistinguishable from a missing one,
-/// which is [`validate_write_principals`]'s distinction to draw. Nothing is refused here —
-/// a role that does not resolve is simply absent, and the check then asks without a
-/// grantee, which narrows nothing.
-///
-/// Runs before the authority gate, which is safe only because it cannot fail: the
-/// project-membership *judgement* stays after the gate, so an unauthorized caller still
-/// cannot use it to learn which roles exist.
-async fn resolve_grantee_roles<C: CatalogRoleOps>(
-    request: &ApplyGrantsRequest,
-    catalog_state: C::State,
-) -> Result<HashMap<RoleId, ArcRole>> {
-    let role_ids: Vec<_> = request
+/// The roles a grant write names as grantees, on both sides of the diff: the authority
+/// check asks about each written and each deleted grant with its resolved grantee.
+fn grantee_role_ids(request: &ApplyGrantsRequest) -> Vec<RoleId> {
+    request
         .entries()
         .filter_map(|entry| match &entry.principal {
             UserOrRole::Role(assignee) => Some(assignee.role_id()),
             UserOrRole::User(_) => None,
         })
-        .collect();
-    Ok(C::get_roles_by_ids_across_projects(&role_ids, catalog_state).await?)
+        .collect()
 }
 
 /// Roles are project-scoped while their ids are global, so a caller could otherwise
@@ -2240,17 +2223,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request_metadata: RequestMetadata,
         request: ApplyGrantsRequest,
     ) -> Result<()> {
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = &context.v1_state.authz;
         let events = context.v1_state.events.clone();
         let resource = GrantResource::Server;
 
         validate_request_shape(&request)?;
-        validate_write_privileges(&authorizer, ResourceType::Server, &request)?;
-        validate_server_write_principals(&authorizer, &request)?;
-        // Before the gate, and deliberately cannot fail: the authority check carries
-        // resolved grantees. See `resolve_grantee_roles`.
-        let grantee_roles = resolve_grantee_roles::<C>(&request, catalog_state.clone()).await?;
+        validate_write_privileges(authorizer, ResourceType::Server, &request)?;
+        validate_server_write_principals(authorizer, &request)?;
 
         let event_ctx = APIEventContext::for_server(
             request_metadata.into(),
@@ -2258,20 +2237,25 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
             authorizer.server_id(),
         );
-        let authz_result = require_grant_authority(
-            &authorizer,
-            event_ctx.request_metadata(),
-            RequestedGrantTarget::Server,
-            &resource,
-            &request,
-            &grantee_roles,
-        )
+        let authz_result = async {
+            let grantee_roles =
+                resolve_grantee_roles(&context.v1_state, &grantee_role_ids(&request)).await?;
+            require_grant_authority(
+                authorizer,
+                event_ctx.request_metadata(),
+                RequestedGrantTarget::Server,
+                &resource,
+                &request,
+                &grantee_roles,
+            )
+            .await
+        }
         .await;
         let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         apply_and_emit::<A, C>(
-            &authorizer,
-            catalog_state,
+            authorizer,
+            context.v1_state.catalog,
             &events,
             event_ctx.request_metadata_arc(),
             &resource,
@@ -2329,41 +2313,42 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: ApplyGrantsRequest,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = &context.v1_state.authz;
         let events = context.v1_state.events.clone();
         let resource = GrantResource::Project((*project_id).clone());
 
         validate_request_shape(&request)?;
-        validate_write_privileges(&authorizer, ResourceType::Project, &request)?;
-        // Before the gate, and deliberately cannot fail: the authority check carries
-        // resolved grantees. See `resolve_grantee_roles`.
-        let grantee_roles = resolve_grantee_roles::<C>(&request, catalog_state.clone()).await?;
+        validate_write_privileges(authorizer, ResourceType::Project, &request)?;
         let event_ctx = APIEventContext::for_project(
             request_metadata.into(),
             events.clone(),
             (*project_id).clone(),
             ApplyGrants::of(&request),
         );
-        let authz_result = require_grant_authority(
-            &authorizer,
-            event_ctx.request_metadata(),
-            RequestedGrantTarget::Project(&project_id),
-            &resource,
-            &request,
-            &grantee_roles,
-        )
+        let authz_result = async {
+            let grantee_roles =
+                resolve_grantee_roles(&context.v1_state, &grantee_role_ids(&request)).await?;
+            require_grant_authority(
+                authorizer,
+                event_ctx.request_metadata(),
+                RequestedGrantTarget::Project(&project_id),
+                &resource,
+                &request,
+                &grantee_roles,
+            )
+            .await?;
+            Ok::<_, AuthZError>(grantee_roles)
+        }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, grantee_roles) = event_ctx.record_authorization_result(authz_result)?;
 
-        // After the gate: before it, the role lookup let an unauthorized caller probe
-        // which roles exist in a project, and a catalog failure swallowed the
-        // authorization event entirely. Still a 400, not an authorization failure.
+        // After the decision, so that a caller without grant authority cannot probe which
+        // roles a project holds. Still a 400, not an authorization failure.
         validate_write_principals(&request, &project_id, &grantee_roles)?;
 
         apply_and_emit::<A, C>(
-            &authorizer,
-            catalog_state,
+            authorizer,
+            context.v1_state.catalog,
             &events,
             event_ctx.request_metadata_arc(),
             &resource,
@@ -2453,9 +2438,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         validate_request_shape(&request)?;
         validate_write_privileges(&authorizer, ResourceType::Namespace, &request)?;
-        // Before the gate, and deliberately cannot fail: the authority check carries
-        // resolved grantees. See `resolve_grantee_roles`.
-        let grantee_roles = resolve_grantee_roles::<C>(&request, catalog_state.clone()).await?;
         let event_ctx = APIEventContext::for_namespace(
             request_metadata.into(),
             events.clone(),
@@ -2464,6 +2446,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
         );
         let authz_result = async {
+            let grantee_roles =
+                resolve_grantee_roles(&context.v1_state, &grantee_role_ids(&request)).await?;
             // Presence only, as at every other level.
             let namespace = resolve_namespace_by_id_in_project(
                 &context.v1_state,
@@ -2481,14 +2465,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &request,
                 &grantee_roles,
             )
-            .await
+            .await?;
+            Ok::<_, AuthZError>(grantee_roles)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, grantee_roles) = event_ctx.record_authorization_result(authz_result)?;
 
-        // After the gate: before it, the role lookup let an unauthorized caller probe
-        // which roles exist in a project, and a catalog failure swallowed the
-        // authorization event entirely. Still a 400, not an authorization failure.
+        // After the decision, so that a caller without grant authority cannot probe which
+        // roles a project holds. Still a 400, not an authorization failure.
         validate_write_principals(&request, &project_id, &grantee_roles)?;
 
         apply_and_emit::<A, C>(
@@ -2589,16 +2573,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         request: ApplyGrantsRequest,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
-        let authorizer = context.v1_state.authz;
-        let catalog_state = context.v1_state.catalog;
+        let authorizer = &context.v1_state.authz;
         let events = context.v1_state.events.clone();
         let resource = GrantResource::Tag(tag_definition_id);
 
         validate_request_shape(&request)?;
-        validate_write_privileges(&authorizer, ResourceType::Tag, &request)?;
-        // Before the gate, and deliberately cannot fail: the authority check carries
-        // resolved grantees. See `resolve_grantee_roles`.
-        let grantee_roles = resolve_grantee_roles::<C>(&request, catalog_state.clone()).await?;
+        validate_write_privileges(authorizer, ResourceType::Tag, &request)?;
         let event_ctx = APIEventContext::for_tag(
             request_metadata.into(),
             events.clone(),
@@ -2606,30 +2586,36 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
         );
         let authz_result = async {
-            let definition =
-                C::get_tag_definition(&project_id, tag_definition_id, catalog_state.clone()).await;
+            let grantee_roles =
+                resolve_grantee_roles(&context.v1_state, &grantee_role_ids(&request)).await?;
+            let definition = C::get_tag_definition(
+                &project_id,
+                tag_definition_id,
+                context.v1_state.catalog.clone(),
+            )
+            .await;
             let definition = authorizer.require_tag_presence(tag_definition_id, definition)?;
             require_grant_authority(
-                &authorizer,
+                authorizer,
                 event_ctx.request_metadata(),
                 RequestedGrantTarget::Tag(&definition),
                 &resource,
                 &request,
                 &grantee_roles,
             )
-            .await
+            .await?;
+            Ok::<_, AuthZError>(grantee_roles)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, grantee_roles) = event_ctx.record_authorization_result(authz_result)?;
 
-        // After the gate: before it, the role lookup let an unauthorized caller probe
-        // which roles exist in a project, and a catalog failure swallowed the
-        // authorization event entirely. Still a 400, not an authorization failure.
+        // After the decision, so that a caller without grant authority cannot probe which
+        // roles a project holds. Still a 400, not an authorization failure.
         validate_write_principals(&request, &project_id, &grantee_roles)?;
 
         apply_and_emit::<A, C>(
-            &authorizer,
-            catalog_state,
+            authorizer,
+            context.v1_state.catalog,
             &events,
             event_ctx.request_metadata_arc(),
             &resource,
@@ -2720,9 +2706,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         validate_request_shape(&request)?;
         validate_write_privileges(&authorizer, ResourceType::Table, &request)?;
-        // Before the gate, and deliberately cannot fail: the authority check carries
-        // resolved grantees. See `resolve_grantee_roles`.
-        let grantee_roles = resolve_grantee_roles::<C>(&request, catalog_state.clone()).await?;
         let event_ctx = APIEventContext::for_table(
             request_metadata.into(),
             events.clone(),
@@ -2731,6 +2714,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
         );
         let authz_result = async {
+            let grantee_roles =
+                resolve_grantee_roles(&context.v1_state, &grantee_role_ids(&request)).await?;
             // Presence only, as at every other level: grant authority is its own
             // right, so requiring a table action too would be a second, wrong gate.
             let table = resolve_table_by_id_in_project(
@@ -2750,14 +2735,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &request,
                 &grantee_roles,
             )
-            .await
+            .await?;
+            Ok::<_, AuthZError>(grantee_roles)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, grantee_roles) = event_ctx.record_authorization_result(authz_result)?;
 
-        // After the gate: before it, the role lookup let an unauthorized caller probe
-        // which roles exist in a project, and a catalog failure swallowed the
-        // authorization event entirely. Still a 400, not an authorization failure.
+        // After the decision, so that a caller without grant authority cannot probe which
+        // roles a project holds. Still a 400, not an authorization failure.
         validate_write_principals(&request, &project_id, &grantee_roles)?;
 
         apply_and_emit::<A, C>(
@@ -2853,9 +2838,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         validate_request_shape(&request)?;
         validate_write_privileges(&authorizer, ResourceType::View, &request)?;
-        // Before the gate, and deliberately cannot fail: the authority check carries
-        // resolved grantees. See `resolve_grantee_roles`.
-        let grantee_roles = resolve_grantee_roles::<C>(&request, catalog_state.clone()).await?;
         let event_ctx = APIEventContext::for_view(
             request_metadata.into(),
             events.clone(),
@@ -2864,6 +2846,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
         );
         let authz_result = async {
+            let grantee_roles =
+                resolve_grantee_roles(&context.v1_state, &grantee_role_ids(&request)).await?;
             let view = resolve_view_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -2881,14 +2865,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &request,
                 &grantee_roles,
             )
-            .await
+            .await?;
+            Ok::<_, AuthZError>(grantee_roles)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, grantee_roles) = event_ctx.record_authorization_result(authz_result)?;
 
-        // After the gate: before it, the role lookup let an unauthorized caller probe
-        // which roles exist in a project, and a catalog failure swallowed the
-        // authorization event entirely. Still a 400, not an authorization failure.
+        // After the decision, so that a caller without grant authority cannot probe which
+        // roles a project holds. Still a 400, not an authorization failure.
         validate_write_principals(&request, &project_id, &grantee_roles)?;
 
         apply_and_emit::<A, C>(
@@ -2984,9 +2968,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         validate_request_shape(&request)?;
         validate_write_privileges(&authorizer, ResourceType::GenericTable, &request)?;
-        // Before the gate, and deliberately cannot fail: the authority check carries
-        // resolved grantees. See `resolve_grantee_roles`.
-        let grantee_roles = resolve_grantee_roles::<C>(&request, catalog_state.clone()).await?;
         let event_ctx = APIEventContext::for_generic_table(
             request_metadata.into(),
             events.clone(),
@@ -2995,6 +2976,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
         );
         let authz_result = async {
+            let grantee_roles =
+                resolve_grantee_roles(&context.v1_state, &grantee_role_ids(&request)).await?;
             let generic_table = resolve_generic_table_by_id_in_project(
                 &context.v1_state,
                 CachePolicy::Use,
@@ -3012,14 +2995,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &request,
                 &grantee_roles,
             )
-            .await
+            .await?;
+            Ok::<_, AuthZError>(grantee_roles)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, grantee_roles) = event_ctx.record_authorization_result(authz_result)?;
 
-        // After the gate: before it, the role lookup let an unauthorized caller probe
-        // which roles exist in a project, and a catalog failure swallowed the
-        // authorization event entirely. Still a 400, not an authorization failure.
+        // After the decision, so that a caller without grant authority cannot probe which
+        // roles a project holds. Still a 400, not an authorization failure.
         validate_write_principals(&request, &project_id, &grantee_roles)?;
 
         apply_and_emit::<A, C>(
@@ -3049,9 +3032,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // (1) Request validation: a malformed diff is a 400, never a denial.
         validate_request_shape(&request)?;
         validate_write_privileges(&authorizer, ResourceType::Warehouse, &request)?;
-        // Before the gate, and deliberately cannot fail: the authority check carries
-        // resolved grantees. See `resolve_grantee_roles`.
-        let grantee_roles = resolve_grantee_roles::<C>(&request, catalog_state.clone()).await?;
         // (2) Authorization, folded into one result so the audit event is faithful.
         let event_ctx = APIEventContext::for_warehouse(
             request_metadata.into(),
@@ -3060,6 +3040,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             ApplyGrants::of(&request),
         );
         let authz_result = async {
+            let grantee_roles =
+                resolve_grantee_roles(&context.v1_state, &grantee_role_ids(&request)).await?;
             // Presence only, deliberately: grant authority is independent of visibility.
             // `security_admin` holds `manage_grants` on every warehouse in its project
             // without holding `describe`, so requiring a can-see action here would lock
@@ -3082,14 +3064,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &request,
                 &grantee_roles,
             )
-            .await
+            .await?;
+            Ok::<_, AuthZError>(grantee_roles)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, grantee_roles) = event_ctx.record_authorization_result(authz_result)?;
 
-        // After the gate: before it, the role lookup let an unauthorized caller probe
-        // which roles exist in a project, and a catalog failure swallowed the
-        // authorization event entirely. Still a 400, not an authorization failure.
+        // After the decision, so that a caller without grant authority cannot probe which
+        // roles a project holds. Still a 400, not an authorization failure.
         validate_write_principals(&request, &project_id, &grantee_roles)?;
 
         // (3)+(4) Write, then emit — after the authorization event, so a storage
