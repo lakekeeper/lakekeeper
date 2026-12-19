@@ -66,7 +66,7 @@ Optimize does not run on these tables:
 Compaction skips these tables, but manifest rewrite still runs on them:
 
 - Tables whose default write format is not Parquet.
-- Tables stored on Azure Data Lake Storage (ADLS).
+- Tables whose default format for delete files (`write.delete.format.default`) is not Parquet.
 - Tables with a column that compaction cannot write back unchanged. The task log names the column.
 - Tables whose data location (`write.data.path`) is outside the table location.
 
