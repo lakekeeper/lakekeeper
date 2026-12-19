@@ -18,7 +18,7 @@ use lakekeeper::{
     server::CatalogServer,
     service::{
         CatalogRoleAssignmentOps as _, CatalogRoleForAssignment, CatalogUserRoleAssignmentUser,
-        RoleIdent, RoleProviderId, SyncFor, UserId,
+        CreateOrUpdateUserResponse, RoleIdent, RoleProviderId, SyncFor, UserId,
         authz::AllowAllAuthorizer,
         events::{EventListener, UserCreatedEvent, UserDeletedEvent, UserUpdatedEvent},
     },
@@ -113,13 +113,7 @@ impl Fixture {
         Api::create_user(
             self.ctx.clone(),
             admin(),
-            CreateUserRequest {
-                update_if_exists,
-                name: Some(name.to_string()),
-                email: email.map(ToString::to_string),
-                user_type: Some(UserType::Human),
-                id: Some(id.clone()),
-            },
+            create_request(id, name, email, update_if_exists),
         )
         .await
         .unwrap();
@@ -159,6 +153,21 @@ impl Fixture {
 
 fn admin() -> RequestMetadata {
     RequestMetadata::test_user(UserId::new_unchecked("oidc", "admin"))
+}
+
+fn create_request(
+    id: &UserId,
+    name: &str,
+    email: Option<&str>,
+    update_if_exists: bool,
+) -> CreateUserRequest {
+    CreateUserRequest {
+        update_if_exists,
+        name: Some(name.to_string()),
+        email: email.map(ToString::to_string),
+        user_type: Some(UserType::Human),
+        id: Some(id.clone()),
+    }
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -230,6 +239,64 @@ async fn writes_that_change_nothing_or_fail_fire_nothing(pool: PgPool) {
         .await
         .unwrap_err();
     f.none().await;
+}
+
+/// Deleting a user hides it from the read and update endpoints. Creating it again
+/// with the same id succeeds even with `update-if-exists: false`, and fires a
+/// created event.
+#[lakekeeper_storage_postgres::db_test]
+async fn recreating_a_deleted_user_is_a_creation(pool: PgPool) {
+    let mut f = Fixture::new(pool).await;
+    let bob = UserId::new_unchecked("oidc", "bob");
+
+    let created = Api::create_user(
+        f.ctx.clone(),
+        admin(),
+        create_request(&bob, "Bob", Some("bob@example.com"), false),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(created, CreateOrUpdateUserResponse::Created(_)));
+    let _ = f.next().await;
+
+    Api::delete_user(f.ctx.clone(), admin(), bob.clone())
+        .await
+        .unwrap();
+    assert!(matches!(f.next().await, Seen::Deleted(_)));
+
+    let err = f.update(&bob, "Bob", None).await.unwrap_err();
+    assert_eq!(err.error.r#type, "UserNotFound");
+    f.none().await;
+
+    let recreated = Api::create_user(
+        f.ctx.clone(),
+        admin(),
+        create_request(&bob, "Bob", Some("bob@example.com"), false),
+    )
+    .await
+    .unwrap();
+    let CreateOrUpdateUserResponse::Created(user) = recreated else {
+        panic!("expected the created response, got {recreated:?}");
+    };
+    assert_eq!(user.id, bob);
+    assert_eq!(user.name, "Bob");
+    assert_eq!(user.email.as_deref(), Some("bob@example.com"));
+
+    let Seen::Created(event) = f.next().await else {
+        panic!("expected a created event")
+    };
+    assert_eq!(event.user.id, bob);
+    assert_eq!(event.user.name, "Bob");
+    assert_eq!(event.user.email.as_deref(), Some("bob@example.com"));
+    assert!(event.request_metadata.is_some());
+    f.none().await;
+
+    let fetched = Api::get_user(f.ctx.clone(), admin(), bob.clone())
+        .await
+        .unwrap();
+    assert_eq!(fetched.id, bob);
+    assert_eq!(fetched.name, "Bob");
+    assert_eq!(fetched.created_at, user.created_at);
 }
 
 #[lakekeeper_storage_postgres::db_test]
