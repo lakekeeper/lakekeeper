@@ -23,7 +23,11 @@ use lakekeeper::{
         },
     },
     server::CatalogServer,
-    service::{CatalogStore, SecretStore, State, authz::Authorizer},
+    service::{
+        ArcProjectId, CatalogStore, CatalogTaskOps as _, SecretStore, State, Transaction as _,
+        authz::Authorizer,
+        tasks::{ScheduleTaskMetadata, TaskEntity, TaskId, TaskInput, TaskQueueName},
+    },
 };
 use lakekeeper_io::LakekeeperStorage as _;
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
@@ -148,6 +152,51 @@ pub async fn drop_namespace<A: Authorizer, C: CatalogStore, S: SecretStore>(
     .await
 }
 
+/// The input of a task for `entity` with an empty payload, due at `scheduled_for`, or now if it
+/// is `None`.
+#[must_use]
+pub fn task_input(
+    project_id: &ArcProjectId,
+    entity: TaskEntity,
+    scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
+) -> TaskInput {
+    TaskInput {
+        task_metadata: ScheduleTaskMetadata {
+            resource_demand: None,
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            entity,
+            scheduled_for,
+        },
+        payload: json!({}),
+    }
+}
+
+/// Enqueues a task built by [`task_input`] in `queue_name` and returns its id.
+pub async fn enqueue_task<A: Authorizer>(
+    api_context: ApiContext<State<A, PostgresBackend, SecretsState>>,
+    queue_name: &'static TaskQueueName,
+    project_id: &ArcProjectId,
+    entity: TaskEntity,
+    scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
+) -> TaskId {
+    let mut transaction =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(api_context.v1_state.catalog)
+            .await
+            .unwrap();
+    let task_id = PostgresBackend::enqueue_task(
+        queue_name,
+        task_input(project_id, entity, scheduled_for),
+        transaction.transaction(),
+    )
+    .await
+    .unwrap()
+    .inserted()
+    .unwrap();
+    transaction.commit().await.unwrap();
+    task_id
+}
+
 /// Names that Lakekeeper refuses for a new table, view or generic table, and as the new name
 /// in a rename, with the error type `InvalidTableName`.
 pub const REFUSED_NEW_TABULAR_NAMES: [&str; 4] = [
@@ -161,6 +210,12 @@ pub const REFUSED_NEW_TABULAR_NAMES: [&str; 4] = [
 pub async fn put_memory_file(path: &str) {
     let io = memory_io_profile().file_io(None).await.unwrap();
     io.write(path, "data".into()).await.unwrap();
+}
+
+/// Length in bytes of the file at `path` in the in-memory storage of the test's thread.
+pub async fn memory_file_length(path: &str) -> i64 {
+    let io = memory_io_profile().file_io(None).await.unwrap();
+    io.read(path).await.unwrap().bytes.len().try_into().unwrap()
 }
 
 /// The files under `location` in the in-memory storage of the test's thread, sorted.

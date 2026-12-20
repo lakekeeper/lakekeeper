@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb\n                         FROM task_config\n                         WHERE warehouse_id = $1 AND queue_name = $3), false) AS \"warehouse_enabled!\",\n               (SELECT value FROM table_properties\n                WHERE warehouse_id = $1 AND table_id = $2 AND key = $4) AS \"property?\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "warehouse_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "property?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "8c2375536d437f637ba182b060f2fe276abaf6d85e8f8d643be2c8f652f8a0c6"
+}

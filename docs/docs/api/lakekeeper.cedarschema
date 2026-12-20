@@ -1048,7 +1048,8 @@ namespace Lakekeeper {
   //     table and view search, soft-deleted tabulars and tasks. Listings inside a
   //     namespace ask `ListEverythingInNamespace`.
   action ListDeletedTabulars, GetTaskQueueConfig, GetAllTasks,
-         ListEverythingInWarehouse, GetWarehouseEndpointStatistics in ["WarehouseDescribeActions"]
+         ListEverythingInWarehouse, GetWarehouseEndpointStatistics,
+         ListWarehouseTableHealth, GetWarehouseTableHealthTotals in ["WarehouseDescribeActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Warehouse]
@@ -1356,7 +1357,7 @@ namespace Lakekeeper {
   // on this group keeps a principal away from the data itself while leaving
   // their metadata access untouched.
   action "DataPlaneActions";
-  action GetTableMetadata, IncludeTableInList, GetTableTasks in ["TableDescribeActions"]
+  action GetTableMetadata, IncludeTableInList, GetTableTasks, GetTableHealth in ["TableDescribeActions"]
     appliesTo {
       principal: [User, Role],
       resource: [Table]

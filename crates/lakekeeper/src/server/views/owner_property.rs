@@ -5,6 +5,11 @@
 //! engine whose owner property is that exact key. When that engine changes the query without
 //! writing the property, the commit removes it, so the new query runs as the caller.
 //!
+//! A register refuses a metadata file with an owner property from every client, trusted engines
+//! included. The engine exception fits a create, where the engine authenticated the user, checked
+//! the query as that user and wrote that user into the request. A register only passes on the
+//! location of a file: the owner and the query come from storage, and no engine checked them.
+//!
 //! The rules apply on a server that authenticates requests ([`State::authentication`]), to every
 //! request, in-process calls included. Only the authentication middleware matches a request to a
 //! trusted engine. A server without authentication sees every client as the same anonymous user
@@ -36,33 +41,70 @@ pub(super) fn protected_properties(
         .then_some(&CONFIG.protected_properties)
 }
 
-/// A request wrote an engine owner property without being a trusted engine that owns it.
-// `Display` by hand: the Trino advice depends on the key, and thiserror's `fmt =` serves enums
-// only.
+/// Where a refused engine owner property came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropertyOrigin {
+    /// The request set or removed it: a create or a commit.
+    Request,
+    /// The metadata file of a register holds it.
+    RegisteredFile,
+}
+
+/// A request wrote an engine owner property it may not write: from a request without being a
+/// trusted engine that owns it, or from a registered metadata file.
+// `Display` by hand: the message depends on the origin and the key, and thiserror's `fmt =`
+// serves enums only.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) struct ProtectedPropertyModification {
-    /// The key as the request sent it.
+    /// The key as the request or the file holds it.
     pub(crate) key: String,
     /// The protected key it matches, ignoring upper and lower case.
     pub(crate) protected: String,
+    /// Where the property came from: it selects the message.
+    pub(crate) origin: PropertyOrigin,
 }
 
 impl std::fmt::Display for ProtectedPropertyModification {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { key, protected } = self;
-        write!(
-            f,
-            "View property '{key}' names the user that query engines run this view as. Only a \
-             trusted engine whose owner property is exactly '{protected}' may set, change or \
-             remove it. Send the request without this property."
-        )?;
-        if protected == TRINO_OWNER_PROPERTY {
-            write!(
-                f,
-                " Trino writes it for SECURITY DEFINER views: to create them, configure Trino as \
-                 a trusted engine in Lakekeeper (see \"Trusted Engines\" in the configuration \
-                 documentation), or create the view with SECURITY INVOKER."
-            )?;
+        let Self {
+            key,
+            protected,
+            origin,
+        } = self;
+        match origin {
+            PropertyOrigin::Request => {
+                write!(
+                    f,
+                    "View property '{key}' names the user that query engines run this view as. \
+                     Only a trusted engine whose owner property is exactly '{protected}' may set, \
+                     change or remove it. Send the request without this property."
+                )?;
+                if protected == TRINO_OWNER_PROPERTY {
+                    write!(
+                        f,
+                        " Trino writes it for SECURITY DEFINER views: to create them, configure \
+                         Trino as a trusted engine in Lakekeeper (see \"Trusted Engines\" in the \
+                         configuration documentation), or create the view with SECURITY INVOKER."
+                    )?;
+                }
+            }
+            PropertyOrigin::RegisteredFile => {
+                write!(
+                    f,
+                    "View property '{key}' in the registered metadata file names the user that \
+                     query engines run this view as. A register cannot set it, also not from a \
+                     trusted engine. Register the view from a metadata file without this \
+                     property, then set the owner from the trusted engine whose owner property \
+                     is '{protected}'."
+                )?;
+                if protected == TRINO_OWNER_PROPERTY {
+                    write!(
+                        f,
+                        " In Trino, run CREATE OR REPLACE VIEW ... SECURITY DEFINER as the user \
+                         who should own the view."
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -132,26 +174,57 @@ pub(super) fn check_property_writes<'a>(
     protected_properties: Option<&HashSet<String>>,
     matched_engines: &MatchedEngines,
 ) -> Result<(), ProtectedPropertyModification> {
+    // A key that matches a protected property ignoring upper and lower case is refused too, also
+    // for the owning engine: engines read the exact key, so a variant would only mislead readers.
+    refuse_protected_keys(
+        property_keys,
+        protected_properties,
+        PropertyOrigin::Request,
+        |key| matched_engines.owns_property(key),
+    )
+}
+
+/// Checks that a registered metadata file holds no engine owner property. `property_keys` are
+/// the keys in the file; `protected_properties` is `None` if the rules are off.
+///
+/// No engine is exempt: a trusted engine that registers a file only passes on its location, so
+/// it vouches neither for the owner nor for the query, which both come from storage.
+pub(super) fn check_registered_properties<'a>(
+    property_keys: impl Iterator<Item = &'a str>,
+    protected_properties: Option<&HashSet<String>>,
+) -> Result<(), ProtectedPropertyModification> {
+    refuse_protected_keys(
+        property_keys,
+        protected_properties,
+        PropertyOrigin::RegisteredFile,
+        |_| false,
+    )
+}
+
+/// Refuses the first key that matches a protected property, unless `is_exempt` allows that exact
+/// key. `protected_properties` is `None` if the rules are off.
+fn refuse_protected_keys<'a>(
+    mut property_keys: impl Iterator<Item = &'a str>,
+    protected_properties: Option<&HashSet<String>>,
+    origin: PropertyOrigin,
+    is_exempt: impl Fn(&str) -> bool,
+) -> Result<(), ProtectedPropertyModification> {
     let Some(protected_properties) = protected_properties else {
         return Ok(());
     };
-    for key in property_keys {
-        // A key that matches a protected property ignoring upper and lower case is refused too,
-        // also for the owning engine: engines read the exact key, so a variant would only
-        // mislead readers.
-        let Some(protected) = matching_protected_property(key, protected_properties) else {
-            continue;
-        };
-
-        if !matched_engines.owns_property(key) {
-            return Err(ProtectedPropertyModification {
-                key: key.to_string(),
-                protected: protected.to_string(),
-            });
-        }
+    let refused = property_keys.find_map(|key| {
+        matching_protected_property(key, protected_properties)
+            .filter(|_| !is_exempt(key))
+            .map(|protected| (key, protected))
+    });
+    match refused {
+        Some((key, protected)) => Err(ProtectedPropertyModification {
+            key: key.to_string(),
+            protected: protected.to_string(),
+            origin,
+        }),
+        None => Ok(()),
     }
-
-    Ok(())
 }
 
 /// The protected property `key` matches, ignoring upper and lower case: the exact key if it is
@@ -283,7 +356,9 @@ mod tests {
         use super::{CUSTOM_OWNER, OWNER, engine, protected, protected_with, trino};
         use crate::{
             config::{MatchedEngines, protected_properties},
-            server::views::owner_property::{ProtectedPropertyModification, check_property_writes},
+            server::views::owner_property::{
+                PropertyOrigin, ProtectedPropertyModification, check_property_writes,
+            },
             service::events::AuthorizationFailureSource as _,
         };
 
@@ -437,6 +512,7 @@ mod tests {
             let error = ProtectedPropertyModification {
                 key: CUSTOM_OWNER.to_string(),
                 protected: CUSTOM_OWNER.to_string(),
+                origin: PropertyOrigin::Request,
             }
             .into_error_model();
             assert_eq!(
@@ -467,6 +543,7 @@ mod tests {
                     Err(ProtectedPropertyModification {
                         key: "TRINO.RUN-AS-OWNER".to_string(),
                         protected: "Trino.Run-As-Owner".to_string(),
+                        origin: PropertyOrigin::Request,
                     })
                 );
                 let refused = check_property_writes(
@@ -479,9 +556,114 @@ mod tests {
                     Err(ProtectedPropertyModification {
                         key: OWNER.to_string(),
                         protected: OWNER.to_string(),
+                        origin: PropertyOrigin::Request,
                     })
                 );
             }
+        }
+    }
+
+    mod registered_properties {
+        use std::collections::HashMap;
+
+        use super::{CUSTOM_OWNER, OWNER, engine, protected};
+        use crate::{
+            config::protected_properties,
+            server::views::owner_property::{
+                PropertyOrigin, ProtectedPropertyModification, check_registered_properties,
+            },
+            service::events::AuthorizationFailureSource as _,
+        };
+
+        #[test]
+        fn refuses_trino_owner_with_the_register_message() {
+            let refused = check_registered_properties([OWNER].into_iter(), Some(&protected()))
+                .expect_err("the protected property must be refused");
+            assert_eq!(
+                refused,
+                ProtectedPropertyModification {
+                    key: OWNER.to_string(),
+                    protected: OWNER.to_string(),
+                    origin: PropertyOrigin::RegisteredFile,
+                }
+            );
+            let error = refused.into_error_model();
+            assert_eq!(error.code, 403);
+            assert_eq!(error.r#type, "ProtectedPropertyModification");
+            assert_eq!(
+                error.message,
+                "View property 'trino.run-as-owner' in the registered metadata file names the \
+                 user that query engines run this view as. A register cannot set it, also not \
+                 from a trusted engine. Register the view from a metadata file without this \
+                 property, then set the owner from the trusted engine whose owner property is \
+                 'trino.run-as-owner'. In Trino, run CREATE OR REPLACE VIEW ... SECURITY \
+                 DEFINER as the user who should own the view."
+            );
+        }
+
+        /// The refusal of `key` in a registered file, matching `protected`.
+        fn refused_as(key: &str, protected: &str) -> Result<(), ProtectedPropertyModification> {
+            Err(ProtectedPropertyModification {
+                key: key.to_string(),
+                protected: protected.to_string(),
+                origin: PropertyOrigin::RegisteredFile,
+            })
+        }
+
+        #[test]
+        fn refuses_case_variant_of_trino_owner() {
+            assert_eq!(
+                check_registered_properties(
+                    ["comment", "TRINO.Run-As-Owner"].into_iter(),
+                    Some(&protected()),
+                ),
+                refused_as("TRINO.Run-As-Owner", OWNER),
+            );
+        }
+
+        #[test]
+        fn refuses_owner_property_of_a_configured_engine() {
+            let protected = protected_properties(&HashMap::from([(
+                "custom".to_string(),
+                engine(CUSTOM_OWNER),
+            )]));
+            assert_eq!(
+                check_registered_properties([CUSTOM_OWNER].into_iter(), Some(&protected)),
+                refused_as(CUSTOM_OWNER, CUSTOM_OWNER),
+            );
+        }
+
+        #[test]
+        fn allows_unrelated_properties() {
+            let result = check_registered_properties(
+                ["comment", "spark.query-column-names"].into_iter(),
+                Some(&protected()),
+            );
+            assert_eq!(result, Ok(()));
+        }
+
+        #[test]
+        fn allows_everything_when_the_rules_are_off() {
+            let result = check_registered_properties([OWNER, CUSTOM_OWNER].into_iter(), None);
+            assert_eq!(result, Ok(()));
+        }
+
+        #[test]
+        fn refusal_of_another_owner_property_gives_no_trino_step() {
+            let error = ProtectedPropertyModification {
+                key: CUSTOM_OWNER.to_string(),
+                protected: CUSTOM_OWNER.to_string(),
+                origin: PropertyOrigin::RegisteredFile,
+            }
+            .into_error_model();
+            assert_eq!(
+                error.message,
+                "View property 'custom.run-as-owner' in the registered metadata file names the \
+                 user that query engines run this view as. A register cannot set it, also not \
+                 from a trusted engine. Register the view from a metadata file without this \
+                 property, then set the owner from the trusted engine whose owner property is \
+                 'custom.run-as-owner'."
+            );
         }
     }
 

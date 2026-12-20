@@ -3332,7 +3332,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=a5dc21d651048f75fe248d497ad30ca3c3dd14b9#a5dc21d651048f75fe248d497ad30ca3c3dd14b9"
+source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=8392f78b80e176b8c557d4dd8cd0a3ad8574f795#8392f78b80e176b8c557d4dd8cd0a3ad8574f795"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3419,7 +3419,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.10.1"
-source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=a5dc21d651048f75fe248d497ad30ca3c3dd14b9#a5dc21d651048f75fe248d497ad30ca3c3dd14b9"
+source = "git+https://github.com/lakekeeper/iceberg-rust.git?rev=8392f78b80e176b8c557d4dd8cd0a3ad8574f795#8392f78b80e176b8c557d4dd8cd0a3ad8574f795"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3954,6 +3954,8 @@ dependencies = [
  "lakekeeper",
  "lakekeeper-audit-macros",
  "lakekeeper-io",
+ "lakekeeper-maintenance-rules",
+ "lakekeeper-manifest",
  "lazy-regex",
  "limes",
  "maplit",
@@ -4229,6 +4231,32 @@ dependencies = [
  "uuid",
  "veil 0.2.0",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "lakekeeper-maintenance-rules"
+version = "0.15.0"
+dependencies = [
+ "iceberg",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "lakekeeper-manifest"
+version = "0.15.0"
+dependencies = [
+ "apache-avro",
+ "fastrand",
+ "futures",
+ "iceberg",
+ "lakekeeper-io",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tryhard",
 ]
 
 [[package]]

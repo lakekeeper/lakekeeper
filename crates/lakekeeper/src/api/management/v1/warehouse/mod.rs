@@ -42,7 +42,8 @@ use crate::{
         CachePolicy, CatalogStore, CatalogTabularOps, CatalogTaskOps, CatalogWarehouseOps,
         EnsureWarehouseSpecMutableError, NamespaceId, State, TabularId, TabularListFlags,
         Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
-        WarehouseFormatVersionPolicy, WarehouseSpecLocked, WriteTransaction,
+        WarehouseFormatVersionPolicy, WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked,
+        WriteTransaction,
         authz::{
             AuthZCannotSeeNamespace, AuthZCannotUseWarehouseId, AuthZError, AuthZProjectOps,
             AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
@@ -68,7 +69,7 @@ use crate::{
         },
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, RegisteredTaskQueues, TaskQueueName,
+            CancelTasksFilter, RegisteredTaskQueues, TaskQueueName, table_health_queue,
             tabular_expiration_queue::TabularExpirationTask,
         },
     },
@@ -682,6 +683,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     .managed_by(managed_by)
                     .build(),
                 &mut transaction,
+            )
+            .await?;
+            table_health_queue::enable_for_new_warehouse::<C>(
+                Arc::new(project_id.clone()),
+                resolved_warehouse.warehouse_id,
+                transaction.transaction(),
             )
             .await?;
             authorizer
@@ -1316,6 +1323,28 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         // ------------------- Business Logic -------------------
         let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        // Fail a non-empty warehouse before cancelling its tasks, which the failed delete would
+        // roll back. A managed warehouse still reports its lock first, then protection. Locking the
+        // warehouse row here is safe: this path returns without touching a task row.
+        if C::warehouse_has_namespaces(warehouse_id, transaction.transaction())
+            .await
+            .map_err(ErrorModel::from)?
+        {
+            C::ensure_warehouse_spec_mutable(
+                warehouse_id,
+                event_ctx.action(),
+                event_ctx
+                    .request_metadata()
+                    .bypasses_control_plane_authz(None),
+                transaction.transaction(),
+            )
+            .await
+            .map_err(|e| spec_lock_to_error(&event_ctx, e))?;
+            if event_ctx.resolved().protected && !query.force {
+                return Err(ErrorModel::from(WarehouseProtected::new()).into());
+            }
+            return Err(ErrorModel::from(WarehouseNotEmpty::new()).into());
+        }
         // Delete schedules before the warehouse row is locked: the materializer holds a schedule
         // row while its task insert waits for the warehouse row.
         C::delete_warehouse_task_schedules(warehouse_id, transaction.transaction()).await?;
