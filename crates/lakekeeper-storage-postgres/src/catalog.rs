@@ -78,7 +78,7 @@ use lakekeeper::{
         },
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, MaterializedTick, PickTaskRequest,
+            CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
             ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
             TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
             TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
@@ -1675,7 +1675,7 @@ impl CatalogStore for super::PostgresBackend {
         task_ids: &[TaskId],
         scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> Result<()> {
+    ) -> Result<HashMap<TaskId, MovedTask>> {
         reschedule_tasks_for(&mut *transaction, task_ids, scheduled_for).await
     }
 
