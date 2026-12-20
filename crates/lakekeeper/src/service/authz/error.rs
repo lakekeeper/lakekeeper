@@ -576,6 +576,7 @@ pub enum AuthZError {
     ApplyGrantsStoreError(crate::service::ApplyGrantsStoreError),
     ListGrantsStoreError(crate::service::ListGrantsStoreError),
     ResolveRequestedObjectsError(crate::service::requested_objects::ResolveRequestedObjectsError),
+    ResolveForUserError(crate::service::requested_objects::ResolveForUserError),
     RefusalAnsweredAsNotFound(RefusalAnsweredAsNotFound),
     AuthZCannotCancelTask(AuthZCannotCancelTask),
 }
@@ -686,6 +687,7 @@ delegate_authorization_failure_source!(AuthZError => {
     ApplyGrantsStoreError,
     ListGrantsStoreError,
     ResolveRequestedObjectsError,
+    ResolveForUserError,
     RefusalAnsweredAsNotFound,
     AuthZCannotCancelTask
 });

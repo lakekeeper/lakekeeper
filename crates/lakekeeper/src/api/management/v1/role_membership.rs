@@ -15,7 +15,8 @@
 //!
 //! **Backend divergence (cold reads).** The two arms return the same membership
 //! *set* but are not otherwise identical: the authorizer arm hydrates role
-//! identity through the role cache (see [`fetch_roles_by_ids`]), so a just-renamed
+//! identity through the role cache (see
+//! [`CatalogRoleOps::get_roles_by_ids_across_projects`]), so a just-renamed
 //! role may render a stale display name until the cache TTL elapses (display only
 //! — never the authorization decision); and the two arms order results
 //! differently, emit mutually-opaque page tokens, and may cap page size
@@ -50,10 +51,11 @@
 //! `RoleIdNotFoundInProject`) and its readers are project-scoped. An
 //! assignment-managing authorizer (OpenFGA) writes id-only edges with no such
 //! check, so a cross-project edge can exist there; the authorizer-arm readers
-//! therefore hydrate identity **across projects** (see [`fetch_roles_by_ids`])
-//! and faithfully return cross-project members, dropping only ids with no catalog
-//! row anywhere (a truly dangling tuple). The listing reflects the authorizer's
-//! actual graph rather than re-imposing the catalog's project scoping.
+//! therefore hydrate identity **across projects** (see
+//! [`CatalogRoleOps::get_roles_by_ids_across_projects`]) and faithfully return
+//! cross-project members, dropping only ids with no catalog row anywhere (a truly
+//! dangling tuple). The listing reflects the authorizer's actual graph; it does not
+//! re-impose the catalog's project scoping.
 //!
 //! Error/emit shape follows `user.rs::get_user`: emit the authorization decision,
 //! then run business logic with `?`.
@@ -74,11 +76,11 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     service::{
-        ArcProjectId, ArcRole, ArcRoleIdent, CachePolicy, CatalogListRolesByIdFilter,
-        CatalogRoleAssignmentOps, CatalogRoleMember, CatalogRoleOps, CatalogStore,
-        ManagedRoleImmutable, ProjectId, Result, RoleId, RoleMemberKind, RoleMembershipEntry,
-        SecretStore, State, SystemRoleMemberRolesNotSupported,
-        SystemRoleMembershipRequiresInstanceAdmin, UserId, UserMembershipEntry,
+        ArcProjectId, ArcRole, ArcRoleIdent, CachePolicy, CatalogRoleAssignmentOps,
+        CatalogRoleMember, CatalogRoleOps, CatalogStore, ManagedRoleImmutable, ProjectId, Result,
+        RoleId, RoleMemberKind, RoleMembershipEntry, SecretStore, State,
+        SystemRoleMemberRolesNotSupported, SystemRoleMembershipRequiresInstanceAdmin, UserId,
+        UserMembershipEntry,
         authz::{
             AuthZError, AuthZProjectOps, AuthZRoleOps, AuthZUserOps, Authorizer,
             CatalogProjectAction, CatalogRoleAction, CatalogUserAction, ManagesRoleAssignments,
@@ -443,52 +445,6 @@ pub fn reject_system_role_membership(
     Ok(())
 }
 
-/// Resolve `role_ids` to their catalog rows, keyed by id, **across all projects**.
-///
-/// An id absent from the result has no catalog row anywhere — a truly dangling
-/// authorizer tuple (e.g. a since-deleted role) — and the caller drops it.
-/// Cross-project member roles ARE resolved and returned: an assignment-managing
-/// authorizer (OpenFGA) permits role-in-role membership across projects, whereas
-/// the catalog forbids it at write time (`RoleIdNotFoundInProject`). The listing
-/// therefore faithfully reflects the authorizer's graph rather than re-imposing
-/// the catalog's project scoping. Role ids are globally-unique UUIDs, so the
-/// id-keyed lookup is unambiguous.
-///
-/// Drains every catalog page: `list_roles` clamps the page size to
-/// `pagination_size_max` (default 1000), so a large id set spans several pages —
-/// a single sized request would silently truncate.
-async fn fetch_roles_by_ids<C: CatalogStore>(
-    role_ids: &[RoleId],
-    catalog: C::State,
-) -> Result<HashMap<RoleId, ArcRole>> {
-    let mut roles = HashMap::with_capacity(role_ids.len());
-    if role_ids.is_empty() {
-        return Ok(roles);
-    }
-    let mut page_token = PageToken::Empty;
-    loop {
-        let response = C::list_roles_across_projects(
-            CatalogListRolesByIdFilter::builder()
-                .role_ids(Some(role_ids))
-                .build(),
-            PaginationQuery {
-                page_token,
-                page_size: None,
-            },
-            catalog.clone(),
-        )
-        .await
-        .map_err(ErrorModel::from)?;
-        for role in response.roles {
-            roles.insert(role.id, role);
-        }
-        match response.next_page_token {
-            Some(token) if !token.is_empty() => page_token = PageToken::Present(token),
-            _ => return Ok(roles),
-        }
-    }
-}
-
 /// Resolve `user_ids` to raw membership identity (nullable name/email + type),
 /// keyed by id. An id absent from the result is an assigned-but-unprovisioned
 /// user (no catalog row); the caller surfaces it as id-only. The id set is one
@@ -511,7 +467,7 @@ async fn fetch_users_by_ids<C: CatalogStore>(
 ///
 /// The authorizer returns id-only rows. `collect_role_ids` / `collect_user_ids`
 /// name the role / user ids on a page that need catalog identity; both are
-/// resolved **concurrently** ([`fetch_roles_by_ids`] across projects,
+/// resolved **concurrently** ([`CatalogRoleOps::get_roles_by_ids_across_projects`],
 /// [`fetch_users_by_ids`] by id), and `build` turns the raw rows + resolved maps
 /// into output items. A role with no catalog row anywhere (a dangling tuple) is
 /// dropped; a user with no catalog row is kept id-only (legitimately
@@ -558,17 +514,15 @@ where
             .await
             .map_err(ErrorModel::from)?;
 
-        let mut role_ids = collect_role_ids(&page.assignments);
-        role_ids.sort_unstable();
-        role_ids.dedup();
+        let role_ids = collect_role_ids(&page.assignments);
         // User ids on one page are unique (a user is a member at most once), so no
         // dedup is needed before the bounded `id = ANY(...)` lookup.
         let user_ids = collect_user_ids(&page.assignments);
 
-        // Roles and users hydrate from independent catalog reads — run them
-        // concurrently rather than serializing two round-trips.
+        // Roles and users load from independent catalog reads, so they run at the same
+        // time. A role id with no catalog row is a dangling tuple, which `build` drops.
         let (roles, users) = tokio::join!(
-            fetch_roles_by_ids::<C>(&role_ids, catalog.clone()),
+            C::get_roles_by_ids_across_projects(&role_ids, catalog.clone()),
             fetch_users_by_ids::<C>(&user_ids, catalog.clone()),
         );
         let (roles, users) = (roles?, users?);

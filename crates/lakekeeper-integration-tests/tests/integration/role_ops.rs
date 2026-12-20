@@ -2590,3 +2590,69 @@ async fn a_failing_role_read_is_recorded_as_internal_catalog_error(pool: PgPool)
         [AuthorizationFailureReason::InternalCatalogError]
     );
 }
+
+/// Several roles by id load in chunks of at most `pagination_size_max` (default 1000): 1001
+/// roles in two projects are each found once, keyed by id. A repeated id counts once, and an
+/// unknown id is left out.
+#[lakekeeper_storage_postgres::db_test]
+async fn the_role_helper_finds_every_role_past_one_page(pool: PgPool) {
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let other_project = ProjectId::new_random();
+    let provider_id = make_provider();
+    let mut tx =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    PostgresBackend::create_project(&other_project, "Other".to_string(), tx.transaction())
+        .await
+        .unwrap();
+    let mut created = Vec::new();
+    let project_id: &ProjectId = &warehouse_resp.project_id;
+    for (project_id, count) in [(project_id, 600), (&other_project, 401)] {
+        let names: Vec<String> = (0..count).map(|i| format!("role-{i}")).collect();
+        let source_ids: Vec<RoleSourceId> = names.iter().map(|name| make_source_id(name)).collect();
+        let requests = names
+            .iter()
+            .zip(&source_ids)
+            .map(|(name, source_id)| {
+                CatalogCreateRoleRequest::builder()
+                    .role_id(RoleId::new_random())
+                    .role_name(name)
+                    .source_id(source_id)
+                    .provider_id(&provider_id)
+                    .build()
+            })
+            .collect();
+        let roles = PostgresBackend::create_roles(project_id, requests, tx.transaction())
+            .await
+            .unwrap();
+        created.extend(roles.iter().map(|role| role.id));
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(created.len(), 1001);
+
+    let unknown = RoleId::new_random();
+    let mut asked = created.clone();
+    asked.extend([created[0], created[600], created[1000], unknown]);
+    let found =
+        PostgresBackend::get_roles_by_ids_across_projects(&asked, ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+
+    assert_eq!(found.len(), created.len());
+    assert_eq!(
+        found
+            .keys()
+            .copied()
+            .collect::<std::collections::HashSet<_>>(),
+        created.iter().copied().collect()
+    );
+    assert!(found.iter().all(|(id, role)| role.id == *id));
+}
