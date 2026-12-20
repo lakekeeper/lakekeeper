@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use super::{ArcTagsOfRequestedObjects, ObjectBatchDecisionScope};
+use super::{ArcTagsOfRequestedObjects, MissingObject, ObjectBatchDecisionScope};
 #[cfg(feature = "test-utils")]
 use super::{TagsOfRequestedObjects, namespace_tag_targets, tabular_tag_targets};
 #[cfg(feature = "test-utils")]
@@ -28,6 +28,8 @@ use crate::{
 pub trait DecisionScope {
     /// How the request named the object of the decision.
     type Requested: Clone + std::fmt::Debug + Send + Sync;
+    /// A missing object of the decision, with what its "not found" answer needs.
+    type Missing: Clone + std::fmt::Debug + Send + Sync;
 }
 
 /// A warehouse, for a decision on it.
@@ -90,6 +92,7 @@ impl WarehouseDecisionScope {
 
 impl DecisionScope for WarehouseDecisionScope {
     type Requested = WarehouseId;
+    type Missing = MissingObject<Self::Requested>;
 }
 
 /// A namespace with its parents and its warehouse, for a decision on the namespace.
@@ -204,6 +207,7 @@ impl NamespaceDecisionScope {
 
 impl DecisionScope for NamespaceDecisionScope {
     type Requested = NamespaceIdentOrId;
+    type Missing = MissingObject<Self::Requested>;
 }
 
 /// A table, view or generic table with its namespace, the namespace's parents and its
@@ -330,6 +334,7 @@ impl<T: BasicTabularInfo, I> TabularDecisionScope<T, I> {
 
 impl<T, I: Clone + std::fmt::Debug + Send + Sync> DecisionScope for TabularDecisionScope<T, I> {
     type Requested = I;
+    type Missing = MissingObject<Self::Requested>;
 }
 
 /// The warehouses a listing returned, for a decision on each.
