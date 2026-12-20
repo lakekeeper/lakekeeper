@@ -25,8 +25,11 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogStore, CatalogWarehouseOps as _, SecretStore,
-        State, WarehouseStatus, authz::Authorizer, storage::StorageCredential,
+        ArcProjectId, ArcResolvedWarehouse, CachePolicy, CatalogStore, CatalogTaskOps as _,
+        CatalogWarehouseOps as _, SecretStore, State, Transaction as _, WarehouseStatus,
+        authz::Authorizer,
+        storage::StorageCredential,
+        tasks::{ScheduleTaskMetadata, TaskEntity, TaskId, TaskInput, TaskQueueName},
     },
 };
 use lakekeeper_io::LakekeeperStorage as _;
@@ -150,6 +153,51 @@ pub async fn drop_namespace<A: Authorizer, C: CatalogStore, S: SecretStore>(
         random_request_metadata(),
     )
     .await
+}
+
+/// The input of a task for `entity` with an empty payload, due at `scheduled_for`, or now if it
+/// is `None`.
+#[must_use]
+pub fn task_input(
+    project_id: &ArcProjectId,
+    entity: TaskEntity,
+    scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
+) -> TaskInput {
+    TaskInput {
+        task_metadata: ScheduleTaskMetadata {
+            resource_demand: None,
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            entity,
+            scheduled_for,
+        },
+        payload: json!({}),
+    }
+}
+
+/// Enqueues a task built by [`task_input`] in `queue_name` and returns its id.
+pub async fn enqueue_task<A: Authorizer>(
+    api_context: ApiContext<State<A, PostgresBackend, SecretsState>>,
+    queue_name: &'static TaskQueueName,
+    project_id: &ArcProjectId,
+    entity: TaskEntity,
+    scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
+) -> TaskId {
+    let mut transaction =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(api_context.v1_state.catalog)
+            .await
+            .unwrap();
+    let task_id = PostgresBackend::enqueue_task(
+        queue_name,
+        task_input(project_id, entity, scheduled_for),
+        transaction.transaction(),
+    )
+    .await
+    .unwrap()
+    .inserted()
+    .unwrap();
+    transaction.commit().await.unwrap();
+    task_id
 }
 
 /// Names that Lakekeeper refuses for a new table, view or generic table, and as the new name

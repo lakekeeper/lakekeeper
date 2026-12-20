@@ -116,7 +116,7 @@ hyper-util = { version = "0.1.20", features = [
     "service",
     "tokio",
 ] }
-iceberg = { git = "https://github.com/lakekeeper/iceberg-rust.git", rev = "a5dc21d651048f75fe248d497ad30ca3c3dd14b9" }
+iceberg = { git = "https://github.com/lakekeeper/iceberg-rust.git", rev = "8392f78b80e176b8c557d4dd8cd0a3ad8574f795" }
 inventory = "0.3.24"
 iso8601 = "0.6.2"
 itertools = "0.14.0"

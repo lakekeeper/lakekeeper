@@ -2330,6 +2330,63 @@ async fn test_create_namespace_under_case_variant_parent_reports_stored_path(poo
     );
 }
 
+/// A new namespace's location is built from the stored names of its ancestors, so it lies under
+/// its parent's location whatever spelling the request uses for them.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_namespace_under_case_variant_parent_uses_stored_names_in_location(
+    pool: PgPool,
+) {
+    use lakekeeper::service::storage::{
+        MemoryProfile, StorageProfile, storage_layout::StorageLayout,
+    };
+
+    let mut profile = MemoryProfile::default();
+    profile.settings.storage_layout =
+        Some(StorageLayout::try_new_full("{name}".to_string(), "{uuid}".to_string()).unwrap());
+    let storage_profile: StorageProfile = profile.into();
+    let base = storage_profile.base_location().unwrap();
+
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(storage_profile)
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let prefix = lakekeeper::api::iceberg::types::Prefix(warehouse_resp.warehouse_id.to_string());
+
+    let mut locations = Vec::new();
+    for path in [&["Sales"][..], &["sales", "EU"], &["SALES", "eu", "Berlin"]] {
+        let created = CatalogServer::create_namespace(
+            Some(prefix.clone()),
+            CreateNamespaceRequest {
+                namespace: ns_ident(path),
+                properties: None,
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        locations.push(created.properties.unwrap()["location"].clone());
+    }
+
+    let under_base = |segments: &[&str]| {
+        let mut location = base.clone();
+        location.extend(segments);
+        location.as_str().to_string()
+    };
+    assert_eq!(
+        locations,
+        vec![
+            under_base(&["Sales"]),
+            under_base(&["Sales", "EU"]),
+            under_base(&["Sales", "EU", "Berlin"]),
+        ]
+    );
+}
+
 // Concurrent `update_namespace_properties` calls through the handler. Each call changes only
 // the keys it names, and its response describes the properties it replaced.
 
