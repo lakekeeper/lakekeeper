@@ -7287,17 +7287,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ValidateWarehouseResponse'
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
         4XX:
           description: ''
           content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/IcebergErrorResponse'
             text/plain:
               schema:
                 type: string
-        5XX:
-          $ref: '#/components/responses/IcebergServerError'
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/actions:
     get:
       tags:
@@ -7808,17 +7808,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ResourceGrantablePrivilegesResponse'
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
         4XX:
           description: ''
           content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/IcebergErrorResponse'
             text/plain:
               schema:
                 type: string
-        5XX:
-          $ref: '#/components/responses/IcebergServerError'
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/protection:
     get:
       tags:
@@ -8286,17 +8286,17 @@ paths:
       responses:
         '204':
           description: Task queue config set successfully
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
         4XX:
           description: ''
           content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/IcebergErrorResponse'
             text/plain:
               schema:
                 type: string
-        5XX:
-          $ref: '#/components/responses/IcebergServerError'
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
   /management/v1/warehouse/{warehouse_id}/task-queue/tabular_purge/config:
     get:
       tags:
