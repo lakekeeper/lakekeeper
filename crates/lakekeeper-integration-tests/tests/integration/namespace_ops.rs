@@ -1966,6 +1966,86 @@ async fn test_move_namespace_conflicts_when_the_parent_changes_while_decided(poo
     assert_eq!(reloaded.namespace.parent_namespaces_id(), None);
 }
 
+/// A move whose destination parent is renamed in upper and lower case only while the move is
+/// decided fails with a conflict: it would land on a path the move was not decided on.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_namespace_conflicts_when_the_parent_changes_case_while_decided(pool: PgPool) {
+    use std::sync::Mutex;
+
+    use futures::future::BoxFuture;
+    use lakekeeper::service::authz::tests::HidingAuthorizer;
+
+    let rename_parent: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
+    let hook = rename_parent.clone();
+    let authz = HidingAuthorizer::new().with_check_hook(move || {
+        let rename = hook.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(rename) = rename {
+                rename.await;
+            }
+        })
+    });
+    let (ctx, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        authz,
+        lakekeeper::api::management::v1::warehouse::TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let source = create_ns(&ctx, warehouse_id, &["src"]).await;
+    let parent = create_ns(&ctx, warehouse_id, &["dst"]).await;
+
+    // During the first check, rename the parent in upper and lower case only.
+    let renaming = ctx.clone();
+    *rename_parent.lock().unwrap() = Some(Box::pin(async move {
+        ApiServer::move_namespace(
+            parent,
+            warehouse_id,
+            MoveNamespaceRequest {
+                destination: ns_ident(&["DST"]),
+                force: false,
+            },
+            renaming,
+            RequestMetadata::new_unauthenticated(),
+        )
+        .await
+        .unwrap();
+    }));
+
+    let err = ApiServer::move_namespace(
+        source,
+        warehouse_id,
+        MoveNamespaceRequest {
+            destination: ns_ident(&["dst", "src"]),
+            force: false,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (409, "DestinationNamespaceChanged"),
+        "{err:?}"
+    );
+
+    let reloaded = PostgresBackend::get_namespace_cache_aware(
+        warehouse_id,
+        source,
+        CachePolicy::Skip,
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reloaded.requested_namespace_ident(), &ns_ident(&["src"]));
+    assert_eq!(reloaded.namespace.parent_namespaces_id(), None);
+}
+
 /// A move whose namespace another request moves while the move is decided fails with a
 /// conflict, and the namespace stays where the other request put it.
 #[lakekeeper_storage_postgres::db_test]

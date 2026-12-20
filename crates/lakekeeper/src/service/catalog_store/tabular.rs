@@ -480,10 +480,6 @@ pub struct GenericTableNamed {
 }
 pub trait AuthZTableInfo: Send + Sync {
     fn warehouse_id(&self) -> WarehouseId;
-    /// The ident as the request named it, for answers back to the caller. A request that
-    /// names the table by id gets it as stored. An authorizer decides on
-    /// [`Self::canonical_table_ident`].
-    fn requested_table_ident(&self) -> &TableIdent;
     /// The ident as stored, the one an authorizer decides on. A request may name the same
     /// table in other upper and lower case.
     fn canonical_table_ident(&self) -> &TableIdent;
@@ -494,10 +490,6 @@ pub trait AuthZTableInfo: Send + Sync {
 }
 pub trait AuthZViewInfo: Send + Sync {
     fn warehouse_id(&self) -> WarehouseId;
-    /// The ident as the request named it, for answers back to the caller. A request that
-    /// names the view by id gets it as stored. An authorizer decides on
-    /// [`Self::canonical_view_ident`].
-    fn requested_view_ident(&self) -> &TableIdent;
     /// The ident as stored, the one an authorizer decides on. A request may name the same
     /// view in other upper and lower case.
     fn canonical_view_ident(&self) -> &TableIdent;
@@ -508,10 +500,6 @@ pub trait AuthZViewInfo: Send + Sync {
 }
 pub trait AuthZGenericTableInfo: Send + Sync {
     fn warehouse_id(&self) -> WarehouseId;
-    /// The ident as the request named it, for answers back to the caller. A request that
-    /// names the generic table by id gets it as stored. An authorizer decides on
-    /// [`Self::canonical_generic_table_ident`].
-    fn requested_generic_table_ident(&self) -> &TableIdent;
     /// The ident as stored, the one an authorizer decides on. A request may name the same
     /// generic table in other upper and lower case.
     fn canonical_generic_table_ident(&self) -> &TableIdent;
@@ -524,9 +512,6 @@ pub trait AuthZGenericTableInfo: Send + Sync {
 impl AuthZTableInfo for TableInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
-    }
-    fn requested_table_ident(&self) -> &TableIdent {
-        &self.requested_ident
     }
     fn canonical_table_ident(&self) -> &TableIdent {
         &self.canonical_ident
@@ -549,9 +534,6 @@ impl AuthZTableInfo for TableDeletionInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.tabular.warehouse_id
     }
-    fn requested_table_ident(&self) -> &TableIdent {
-        &self.tabular.requested_ident
-    }
     fn canonical_table_ident(&self) -> &TableIdent {
         &self.tabular.canonical_ident
     }
@@ -572,9 +554,6 @@ impl AuthZTableInfo for TableDeletionInfo {
 impl AuthZViewInfo for ViewInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
-    }
-    fn requested_view_ident(&self) -> &TableIdent {
-        &self.requested_ident
     }
     fn canonical_view_ident(&self) -> &TableIdent {
         &self.canonical_ident
@@ -597,9 +576,6 @@ impl AuthZGenericTableInfo for GenericTabularInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.warehouse_id
     }
-    fn requested_generic_table_ident(&self) -> &TableIdent {
-        &self.requested_ident
-    }
     fn canonical_generic_table_ident(&self) -> &TableIdent {
         &self.canonical_ident
     }
@@ -621,9 +597,6 @@ impl AuthZGenericTableInfo for GenericTableDeletionInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.tabular.warehouse_id
     }
-    fn requested_generic_table_ident(&self) -> &TableIdent {
-        &self.tabular.requested_ident
-    }
     fn canonical_generic_table_ident(&self) -> &TableIdent {
         &self.tabular.canonical_ident
     }
@@ -644,9 +617,6 @@ impl AuthZGenericTableInfo for GenericTableDeletionInfo {
 impl AuthZViewInfo for ViewDeletionInfo {
     fn warehouse_id(&self) -> WarehouseId {
         self.tabular.warehouse_id
-    }
-    fn requested_view_ident(&self) -> &TableIdent {
-        &self.tabular.requested_ident
     }
     fn canonical_view_ident(&self) -> &TableIdent {
         &self.tabular.canonical_ident

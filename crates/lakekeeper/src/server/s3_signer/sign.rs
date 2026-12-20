@@ -24,9 +24,9 @@ use crate::{
     request_metadata::RequestMetadata,
     server::require_warehouse_id,
     service::{
-        AuthZTableInfo, CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId,
-        GenericTabularInfo, GetTabularInfoByLocationError, State, TableIdentOrId, TableInfo,
-        TabularListFlags, ViewOrTableInfo, WarehouseStatus,
+        CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId, GenericTabularInfo,
+        GetTabularInfoByLocationError, State, TableIdentOrId, TableInfo, TabularListFlags,
+        ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
             Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
@@ -835,7 +835,7 @@ async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: Secr
     };
 
     // We also need to check later if the path matches the table location.
-    let requested = TableIdentOrId::from(table_info.requested_table_ident().clone());
+    let requested = TableIdentOrId::from(table_info.requested_ident.clone());
     let table = resolve_found_tabular_in_warehouse(state, warehouse, requested, table_info).await?;
     let table = state
         .authz

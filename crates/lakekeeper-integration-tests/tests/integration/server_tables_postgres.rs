@@ -3462,6 +3462,33 @@ async fn test_move_table_is_checked_on_the_stored_destination(pool: sqlx::PgPool
     );
 }
 
+/// A move into another namespace asks `accept_moved_tabular` with the source namespace as
+/// stored, however the request spells it.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_table_is_accepted_from_the_stored_source(pool: sqlx::PgPool) {
+    let (ctx, authz, warehouse_id) = move_table_setup(pool).await;
+    let prefix = warehouse_id.to_string();
+    create_ns(ctx.clone(), prefix.clone(), "Staging".to_string()).await;
+    create_table_helper(ctx.clone(), prefix, "Staging", "tbl", false)
+        .await
+        .unwrap();
+    // Prefix match on the checked action: only an acceptance from the stored path is refused.
+    authz.block_action("namespace:AcceptMovedTabular { source: [\"Staging\"]");
+
+    let err = rename_table_between(&ctx, warehouse_id, ("STAGING", "tbl"), ("to_ns", "tbl"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::FORBIDDEN, "{err:?}");
+    assert_eq!(err.error.r#type, "NamespaceActionForbidden");
+    assert!(table_exists(&ctx, warehouse_id, "Staging", "tbl").await);
+
+    authz.unblock_action("namespace:AcceptMovedTabular { source: [\"Staging\"]");
+    rename_table_between(&ctx, warehouse_id, ("STAGING", "tbl"), ("to_ns", "tbl"))
+        .await
+        .unwrap();
+    assert!(table_exists(&ctx, warehouse_id, "to_ns", "tbl").await);
+}
+
 /// With both move permissions a table moves; a rename within one namespace asks neither.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_move_table_with_move_permissions_and_in_place_rename_without(pool: sqlx::PgPool) {

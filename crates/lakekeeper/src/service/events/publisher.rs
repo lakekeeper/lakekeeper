@@ -126,7 +126,7 @@ impl EventListener for CloudEventsPublisher {
         let mut event_table_ids: Vec<(TableIdent, TableId)> = Vec::with_capacity(estimated);
         let commit_map = commits
             .iter()
-            .map(|commit| (commit.table_info.requested_table_ident(), commit))
+            .map(|commit| (&commit.table_info.requested_ident, commit))
             .collect::<std::collections::HashMap<_, _>>();
         for commit_table_request in &request.table_changes {
             if let Some(ident) = &commit_table_request.identifier
@@ -355,8 +355,8 @@ impl EventListener for CloudEventsPublisher {
             EventMetadata {
                 tabular_id: TabularId::View(metadata.new_metadata.uuid().into()),
                 warehouse_id: warehouse.warehouse_id,
-                name: view.requested_view_ident().name.clone(),
-                namespace: view.requested_view_ident().namespace.to_string(),
+                name: view.requested_ident.name.clone(),
+                namespace: view.requested_ident.namespace.to_string(),
                 prefix: warehouse.warehouse_id.to_string(),
                 num_events: 1,
                 sequence_number: 0,
@@ -382,8 +382,8 @@ impl EventListener for CloudEventsPublisher {
             EventMetadata {
                 tabular_id: TabularId::View(view.view.view_id()),
                 warehouse_id: view.warehouse.warehouse_id,
-                name: view.view.requested_view_ident().name.clone(),
-                namespace: view.view.requested_view_ident().namespace.to_string(),
+                name: view.view.requested_ident.name.clone(),
+                namespace: view.view.requested_ident.namespace.to_string(),
                 prefix: view.warehouse.warehouse_id.to_string(),
                 num_events: 1,
                 sequence_number: 0,

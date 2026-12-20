@@ -566,8 +566,7 @@ pub(crate) async fn may_list_everything_in<A: Authorizer>(
 /// answers first. Neither decides on a `Move`: the `Err` is recorded under the action the
 /// request named.
 ///
-/// Returns the namespace, and the id of the destination's parent, `None` for the warehouse
-/// root.
+/// Returns the namespace, and the destination the move was decided on.
 pub(crate) async fn require_namespace_move<A: Authorizer>(
     authorizer: &A,
     metadata: &RequestMetadata,
@@ -578,7 +577,7 @@ pub(crate) async fn require_namespace_move<A: Authorizer>(
 ) -> Result<
     DecidedAuthorization<
         CatalogNamespaceAction,
-        (NamespaceDecisionScope, Option<NamespaceId>),
+        (NamespaceDecisionScope, DecidedNamespaceDestination),
         AuthZError,
     >,
     AuthZError,
@@ -608,10 +607,12 @@ pub(crate) async fn require_namespace_move<A: Authorizer>(
         parent.namespace().canonical_ident().as_ref().clone()
     });
     destination.push(name.to_string());
-    let action = CatalogNamespaceAction::Move {
-        destination: Arc::new(destination),
-        force,
+    let destination = Arc::new(destination);
+    let decided_destination = DecidedNamespaceDestination {
+        parent_id,
+        path: Arc::clone(&destination),
     };
+    let action = CatalogNamespaceAction::Move { destination, force };
     let source = Arc::new(namespace.namespace().canonical_ident().as_ref().clone());
 
     let arrival = async {
@@ -646,8 +647,17 @@ pub(crate) async fn require_namespace_move<A: Authorizer>(
         arrival,
     );
     let result = decided_together(moved.map_err(AuthZError::from), arrived)
-        .map(|(namespace, ())| (namespace, parent_id));
+        .map(|(namespace, ())| (namespace, decided_destination));
     Ok(DecidedAuthorization::new(action, result))
+}
+
+/// The destination a namespace move was decided on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecidedNamespaceDestination {
+    /// The destination's parent, `None` for the warehouse root.
+    pub(crate) parent_id: Option<NamespaceId>,
+    /// The destination's path: the parent's stored path and the new name.
+    pub(crate) path: Arc<Vec<String>>,
 }
 
 #[cfg(test)]

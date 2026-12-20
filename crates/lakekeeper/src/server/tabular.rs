@@ -195,17 +195,19 @@ pub(crate) async fn claim_no_content_idempotency_key<C: CatalogStore>(
 /// evaluated against.
 ///
 /// A backstop, not the defence. The destination namespace is resolved once, before the
-/// transaction, and `rename_tabular` pins the row to that id rather than resolving the
-/// destination name a second time — so this holds by construction and should never fire.
+/// transaction, and `rename_tabular` pins the row to that id, so this holds by construction
+/// and should never fire.
 /// It stays because the alternative is silent: were the statement to resolve the
 /// destination itself again, authorization would have been checked against one namespace
 /// while the row moved into another, and the authorizer would be re-pointed at the wrong
 /// one — or, when the two happen to coincide with the source, not re-pointed at all.
 /// Nothing about that reaches the caller or shows up in an assignment listing.
 ///
-/// A rename of the source or destination namespace, or of a namespace above them, between
-/// the decision and the write passes: the ids stay, and the row lands where it would if that
-/// rename came right after this one.
+/// Between the decision and the write, the source namespace of a move may be renamed, and the
+/// destination namespace may be renamed in upper and lower case only: the ids stay, and the row
+/// lands where it would if that rename came right after this one. `rename_tabular` also
+/// requires the destination namespace to still carry the requested name, ignoring upper and
+/// lower case, so a destination namespace renamed to another name fails the rename with 404.
 ///
 /// Called before the commit, so returning here rolls the rename back.
 pub(crate) fn ensure_authorized_destination(
@@ -222,11 +224,13 @@ pub(crate) fn ensure_authorized_destination(
     Err(destination_namespace_changed().into())
 }
 
-/// The conflict that answers a rename or a move whose destination namespace changed while it
-/// was decided. The caller may retry.
+/// The conflict that answers a rename or a move whose destination differs from the one it was
+/// decided on: the namespace a tabular moves into, or the parent a namespace moves under. The
+/// caller may retry.
 pub(crate) fn destination_namespace_changed() -> ErrorModel {
     ErrorModel::conflict(
-        "The destination namespace changed while the request was in flight. Please retry.",
+        "The destination namespace or its path differs from the one this request was checked \
+         against. Please retry.",
         "DestinationNamespaceChanged",
         None,
     )

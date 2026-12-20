@@ -136,7 +136,7 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
                 .await?;
                 tracing::debug!(
                     "Queued purge task for dropped view '{}' in warehouse {warehouse_id}.",
-                    event_ctx.resolved().view.requested_view_ident()
+                    event_ctx.resolved().view.requested_ident
                 );
             }
             // authorizer cleanup happens after commit (below)
@@ -174,7 +174,7 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
 
             tracing::debug!(
                 "Queued expiration task for dropped view '{}' with id '{view_id}' in warehouse {warehouse_id}.",
-                event_ctx.resolved().view.requested_view_ident()
+                event_ctx.resolved().view.requested_ident
             );
         }
     }

@@ -1419,7 +1419,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `SetWarehouseProtection` | `set_protection` | `WarehouseManageActions` | Enable or disable deletion protection |
 | `SetWarehouseFormatVersionPolicy` | `set_format_version_policy` | `WarehouseManageActions` | Change the warehouse's Iceberg format-version policy |
 | `ManageWarehouseTags` | `manage_tags` | `WarehouseActions` | Attach or detach tags on the warehouse |
-| `AcceptMovedNamespaceInWarehouse` | `accept_moved_namespace` | none | Accept a namespace moved in at the warehouse root. Asked together with `CreateNamespaceInWarehouse` |
+| `AcceptMovedNamespaceInWarehouse` | `accept_moved_namespace` | none | Accept a namespace moved in at the warehouse root. Asked together with `MoveNamespace` on the moved namespace and `CreateNamespaceInWarehouse` |
 
 ### Namespace Actions
 
@@ -1440,8 +1440,8 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `SetNamespaceProtection` | `set_protection` | `NamespaceManageActions` | Enable or disable deletion protection |
 | `ManageNamespaceTags` | `manage_tags` | `NamespaceActions` | Attach or detach tags on the namespace |
 | `UpdateNamespaceProperties` | `update_properties` | `NamespaceManageActions` | Modify namespace properties |
-| `MoveNamespace` | `move` | none | Move the namespace to a new path: the source half of a move |
-| `AcceptMovedNamespaceInNamespace` | `accept_moved_namespace` | none | Accept a namespace moved in as a child. Asked together with `CreateNamespaceInNamespace` |
+| `MoveNamespace` | `move` | none | Move the namespace to a new path: the source half of a move. Asked together with `CreateNamespaceInNamespace` and `AcceptMovedNamespaceInNamespace` on the parent of the new path, or with `CreateNamespaceInWarehouse` and `AcceptMovedNamespaceInWarehouse` when the new path is at the warehouse root. A rename that keeps the parent asks the same checks |
+| `AcceptMovedNamespaceInNamespace` | `accept_moved_namespace` | none | Accept a namespace moved in as a child. Asked together with `MoveNamespace` on the moved namespace and `CreateNamespaceInNamespace` |
 | `AcceptMovedTabularInNamespace` | `accept_moved_tabular` | none | Accept a table, view or generic table moved in from another namespace. Asked together with `MoveTable`, `MoveView` or `MoveGenericTable` on the moved object, after the matching create action |
 
 A move changes which grants apply to what is moved, so `MoveNamespace`, `MoveTable`, `MoveView`, `MoveGenericTable` and the `AcceptMoved…` actions are in no group. Name them to allow a move. Moving out and moving in are decided separately. The predefined policies allow moving an object out with `manage` together with `manage_grants` on it, and moving something in with `create` or `manage` on the destination.

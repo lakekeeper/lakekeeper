@@ -204,7 +204,7 @@ pub(crate) async fn load_table_with_flags<
     } = load_table_inner::<C>(
         warehouse_id,
         event_ctx.resolved().table.table_id(),
-        event_ctx.resolved().table.requested_table_ident(),
+        &event_ctx.resolved().table.requested_ident,
         false,
         list_flags.include_staged,
         &filters,

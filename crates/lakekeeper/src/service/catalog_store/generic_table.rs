@@ -134,10 +134,6 @@ impl AuthZGenericTableInfo for GenericTableInfo {
         self.warehouse_id
     }
 
-    /// As stored, whatever spelling the request used: this info keeps only the stored ident.
-    fn requested_generic_table_ident(&self) -> &TableIdent {
-        &self.canonical_ident
-    }
     fn canonical_generic_table_ident(&self) -> &TableIdent {
         &self.canonical_ident
     }
@@ -192,11 +188,6 @@ impl AuthZGenericTableInfo for GenericTableListEntry {
         self.warehouse_id
     }
 
-    /// As stored, whatever spelling the request used: a list entry keeps only the stored
-    /// ident.
-    fn requested_generic_table_ident(&self) -> &TableIdent {
-        &self.canonical_ident
-    }
     fn canonical_generic_table_ident(&self) -> &TableIdent {
         &self.canonical_ident
     }
