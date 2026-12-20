@@ -7292,17 +7292,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ValidateWarehouseResponse'
-        5XX:
-          $ref: '#/components/responses/IcebergServerError'
         4XX:
           description: ''
           content:
-            text/plain:
-              schema:
-                type: string
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table-health:
     get:
       tags:
@@ -7366,6 +7366,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table-health/totals:
     get:
       tags:
@@ -7396,6 +7401,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/actions:
     get:
       tags:
@@ -7906,17 +7916,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ResourceGrantablePrivilegesResponse'
-        5XX:
-          $ref: '#/components/responses/IcebergServerError'
         4XX:
           description: ''
           content:
-            text/plain:
-              schema:
-                type: string
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/health:
     get:
       tags:
@@ -7953,6 +7963,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/table/{table_id}/protection:
     get:
       tags:
@@ -8420,17 +8435,17 @@ paths:
       responses:
         '204':
           description: Task queue config set successfully
-        5XX:
-          $ref: '#/components/responses/IcebergServerError'
         4XX:
           description: ''
           content:
-            text/plain:
-              schema:
-                type: string
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/task-queue/table_health/config:
     get:
       tags:
@@ -8469,6 +8484,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
     post:
       tags:
         - tasks
@@ -8497,6 +8517,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/task-queue/table_health/schedule:
     post:
       tags:
@@ -8558,6 +8583,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+            text/plain:
+              schema:
+                type: string
+        5XX:
+          $ref: '#/components/responses/IcebergServerError'
   /management/v1/warehouse/{warehouse_id}/task-queue/tabular_purge/config:
     get:
       tags:
