@@ -1,9 +1,11 @@
 //! `GET .../actions` lists the actions a principal may take on one object. A missing object,
 //! and one the principal cannot see, answer "not found".
 
+use std::sync::Arc;
+
 use lakekeeper::{
     ProjectId, WarehouseId,
-    api::{ApiContext, RequestMetadata, management::v1::ApiServer},
+    api::{ApiContext, RequestMetadata, RequestMetadataTestBuilder, management::v1::ApiServer},
     axum::{
         Router,
         body::Body,
@@ -14,12 +16,16 @@ use lakekeeper::{
         CachePolicy, CatalogCreateRoleRequest, CatalogRoleOps as _, CatalogStore,
         CatalogTabularOps as _, RoleId, RoleProviderId, RoleSourceId, State, TabularListFlags,
         Transaction as _, UserId,
-        authz::{RoleAssignee, UserOrRole, tests::HidingAuthorizer},
+        authz::{
+            CatalogRoleAction, CatalogRoleActionKind, RoleAssignee, UserOrRole,
+            tests::HidingAuthorizer,
+        },
+        events::{AuthorizationFailureReason, EventListener},
     },
 };
 use lakekeeper_integration_tests::{
-    create_generic_table, create_ns, create_table, create_view, memory_io_profile,
-    random_request_metadata, setup,
+    CapturingAuthzListener, create_generic_table, create_ns, create_table, create_view,
+    memory_io_profile, random_request_metadata, setup,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -112,8 +118,8 @@ impl Fixture {
         }
     }
 
-    /// A new role of the fixture's project, loaded as the server loads a `principalRole`.
-    async fn role(&self, name: &str) -> Principal {
+    /// A new role of the fixture's project.
+    async fn create_role(&self, name: &str) -> RoleId {
         let mut tx = <PostgresBackend as CatalogStore>::Transaction::begin_write(
             self.ctx.v1_state.catalog.clone(),
         )
@@ -133,6 +139,12 @@ impl Fixture {
         .unwrap()
         .id();
         tx.commit().await.unwrap();
+        role_id
+    }
+
+    /// A new role of the fixture's project, loaded as the server loads a `principalRole`.
+    async fn role(&self, name: &str) -> Principal {
+        let role_id = self.create_role(name).await;
         let role = PostgresBackend::get_role_by_id_across_projects_cache_aware(
             role_id,
             CachePolicy::Use,
@@ -458,6 +470,88 @@ async fn the_actions_of_another_principal_need_the_inspect_permission(pool: PgPo
             );
         }
     }
+}
+
+/// The actions on a role: a missing role and a role of another project answer
+/// `RoleNotFoundInProject`, recorded as `resource_not_found`. A role the caller may not read
+/// answers the same, recorded as `cannot_see_resource`.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_missing_or_foreign_role_answers_role_not_found_in_project(pool: PgPool) {
+    let f = fixture(pool, HidingAuthorizer::new()).await;
+    let role_id = f.create_role("analysts").await;
+    let uri = |role_id: RoleId| format!("/management/v1/role/{role_id}/actions");
+    let every_role_action = names(
+        CatalogRoleAction::variants()
+            .iter()
+            .map(CatalogRoleActionKind::from),
+    );
+    assert_eq!(f.actions(uri(role_id)).await.unwrap(), every_role_action);
+
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    let other_project = RequestMetadataTestBuilder::builder()
+        .project_id(Some(Arc::new(ProjectId::new_random())))
+        .build();
+    let not_found = Err((StatusCode::NOT_FOUND, "RoleNotFoundInProject".to_string()));
+
+    let missing = f.actions(uri(RoleId::new_random())).await;
+    assert_eq!(missing, not_found, "missing");
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+
+    let foreign = actions(&f.ctx, other_project, uri(role_id)).await;
+    assert_eq!(foreign, not_found, "of another project");
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+
+    f.authz.hide(&format!("role:{role_id}"));
+    let hidden = f.actions(uri(role_id)).await;
+    assert_eq!(hidden, not_found, "hidden");
+    assert_eq!(listener.settled_counts(0, 3).await, (0, 3));
+
+    assert_eq!(
+        listener.failure_reasons(),
+        [
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::ResourceNotFound,
+            AuthorizationFailureReason::CannotSeeResource,
+        ]
+    );
+}
+
+/// The actions on a role for that role itself, as `principalRole`: every action while the
+/// role is visible, and `RoleNotFoundInProject` once it is hidden, recorded as
+/// `cannot_see_resource`.
+#[lakekeeper_storage_postgres::db_test]
+async fn the_actions_on_a_role_can_be_asked_for_the_role_itself(pool: PgPool) {
+    let f = fixture(pool, HidingAuthorizer::new()).await;
+    let role_id = f.create_role("analysts").await;
+    let uri = format!("/management/v1/role/{role_id}/actions?principalRole={role_id}");
+    let every_role_action = names(
+        CatalogRoleAction::variants()
+            .iter()
+            .map(CatalogRoleActionKind::from),
+    );
+    assert_eq!(f.actions(uri.clone()).await.unwrap(), every_role_action);
+
+    let listener = Arc::new(CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    f.authz.hide(&format!("role:{role_id}"));
+    assert_eq!(
+        f.actions(uri).await,
+        Err((StatusCode::NOT_FOUND, "RoleNotFoundInProject".to_string()))
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [AuthorizationFailureReason::CannotSeeResource]
+    );
 }
 
 /// A role that does not exist answers "not found" for the role, before the object is

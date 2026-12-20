@@ -9,6 +9,10 @@ use lakekeeper::{
                 CreateRoleRequest, DeleteRoleQuery, Service as _, UpdateRoleRequest,
                 UpdateRoleSourceSystemRequest,
             },
+            role_membership::{
+                AddRoleMembersRequest, ListMembersQuery, ListRolesPageQuery, RoleMemberRef,
+                RoleMemberType, Service as _,
+            },
             user::{UserLastUpdatedWith, UserType},
         },
     },
@@ -19,7 +23,7 @@ use lakekeeper::{
         Transaction, UserId, UserUpsertMode, WriteTransaction,
         authz::{AllowAllAuthorizer, GrantResource, GrantSpec, UserOrRoleId},
         cache_invalidation::CacheKey,
-        events::EventListener,
+        events::{AuthorizationFailureReason, EventListener},
         role_cache::ROLE_CACHE,
     },
 };
@@ -2293,5 +2297,296 @@ async fn test_create_role_hook_error_passes_through(pool: PgPool) {
     assert!(
         roles.roles.iter().all(|r| r.name != "rejected"),
         "the role is rolled back"
+    );
+}
+
+// ==================== Missing, foreign and forbidden roles ====================
+
+/// A route that decides on one role of the request's project.
+#[derive(Debug, Clone, Copy)]
+enum RoleRoute {
+    Get,
+    Update,
+    Delete,
+    UpdateSourceSystem,
+    ListMembers,
+    AddMembers,
+    RemoveMember,
+    ListMemberOf,
+    ListTransitiveMembers,
+    ListTransitiveMemberOf,
+}
+
+impl RoleRoute {
+    const ALL: [Self; 10] = [
+        Self::Get,
+        Self::Update,
+        Self::Delete,
+        Self::UpdateSourceSystem,
+        Self::ListMembers,
+        Self::AddMembers,
+        Self::RemoveMember,
+        Self::ListMemberOf,
+        Self::ListTransitiveMembers,
+        Self::ListTransitiveMemberOf,
+    ];
+
+    /// Calls the route on `role_id`, and returns its error.
+    async fn error(
+        self,
+        ctx: &TestCtx<AllowAllAuthorizer>,
+        metadata: RequestMetadata,
+        role_id: RoleId,
+    ) -> iceberg_ext::catalog::rest::ErrorModel {
+        let ctx = ctx.clone();
+        let members = ListMembersQuery {
+            r#type: None,
+            page_token: None,
+            page_size: None,
+        };
+        let roles = ListRolesPageQuery {
+            page_token: None,
+            page_size: None,
+        };
+        let result = match self {
+            Self::Get => ApiServer::get_role(ctx, metadata, role_id).await.map(drop),
+            Self::Update => {
+                let request = UpdateRoleRequest {
+                    name: "renamed".to_string(),
+                    description: None,
+                };
+                ApiServer::update_role(ctx, metadata, role_id, request)
+                    .await
+                    .map(drop)
+            }
+            Self::Delete => {
+                ApiServer::delete_role(ctx, metadata, role_id, DeleteRoleQuery::default()).await
+            }
+            Self::UpdateSourceSystem => {
+                let request = UpdateRoleSourceSystemRequest {
+                    provider_id: make_provider(),
+                    source_id: make_source_id("rebound"),
+                };
+                ApiServer::update_role_source_system(ctx, metadata, role_id, request)
+                    .await
+                    .map(drop)
+            }
+            Self::ListMembers => ApiServer::list_role_members(ctx, metadata, role_id, members)
+                .await
+                .map(drop),
+            Self::AddMembers => {
+                let request = AddRoleMembersRequest {
+                    members: vec![RoleMemberRef::User {
+                        id: UserId::new_unchecked("oidc", "alice"),
+                    }],
+                };
+                ApiServer::add_role_members(ctx, metadata, role_id, request)
+                    .await
+                    .map(drop)
+            }
+            Self::RemoveMember => {
+                let member = "oidc~alice".to_string();
+                ApiServer::remove_role_member(ctx, metadata, role_id, RoleMemberType::User, member)
+                    .await
+            }
+            Self::ListMemberOf => ApiServer::list_role_member_of(ctx, metadata, role_id, roles)
+                .await
+                .map(drop),
+            Self::ListTransitiveMembers => {
+                ApiServer::list_role_transitive_members(ctx, metadata, role_id, members)
+                    .await
+                    .map(drop)
+            }
+            Self::ListTransitiveMemberOf => {
+                ApiServer::list_role_transitive_member_of(ctx, metadata, role_id, roles)
+                    .await
+                    .map(drop)
+            }
+        };
+        result.expect_err("the route must refuse").error
+    }
+}
+
+/// A role that does not exist, and a role of another project, answer 404
+/// `RoleNotFoundInProject` on every route that decides on one role of the request's
+/// project, recorded as `resource_not_found`.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_missing_or_foreign_role_answers_not_found_on_every_role_route(pool: PgPool) {
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let project_id = &warehouse_resp.project_id;
+    let role = db_create_role(&ctx, project_id, "analysts", "src-analysts").await;
+    let other_project = ProjectId::new_random();
+
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let mut denials = 0;
+    for route in RoleRoute::ALL {
+        let cases: [(&str, &ProjectId, RoleId); 2] = [
+            ("missing", project_id, RoleId::new_random()),
+            ("of another project", &other_project, role.id),
+        ];
+        for (case, request_project, role_id) in cases {
+            let metadata = request_metadata_with_project(request_project);
+            let error = route.error(&ctx, metadata, role_id).await;
+            assert_eq!(
+                (error.code, error.r#type.as_str()),
+                (404, "RoleNotFoundInProject"),
+                "{route:?}, {case}"
+            );
+            denials += 1;
+            assert_eq!(
+                listener.settled_counts(0, denials).await,
+                (0, denials),
+                "{route:?}, {case}"
+            );
+        }
+    }
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::ResourceNotFound; 20]
+    );
+}
+
+/// A caller who may neither see nor update a role gets 403 `RoleActionForbidden` for
+/// the update, recorded as `action_forbidden`: a role the caller cannot see answers as
+/// one that exists.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_caller_who_may_neither_see_nor_update_a_role_gets_403(pool: PgPool) {
+    use lakekeeper::service::authz::tests::HidingAuthorizer;
+
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(memory_io_profile())
+        .authorizer(authz.clone())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let project_id = &warehouse_resp.project_id;
+    let role_id = seed_role(&ctx, project_id, &make_provider(), "src-hidden", "hidden").await;
+    authz.hide(&format!("role:{role_id}"));
+
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let request = UpdateRoleRequest {
+        name: "renamed".to_string(),
+        description: None,
+    };
+    let error = ApiServer::update_role(
+        ctx.clone(),
+        request_metadata_with_project(project_id),
+        role_id,
+        request,
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert_eq!(
+        (error.code, error.r#type.as_str()),
+        (403, "RoleActionForbidden")
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [AuthorizationFailureReason::ActionForbidden]
+    );
+}
+
+/// A role that does not exist answers 404 `RoleIdNotFound` on the metadata route, which
+/// reads a role of any project, recorded as `resource_not_found`.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_missing_role_on_the_metadata_route_is_recorded_as_not_found(pool: PgPool) {
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let project_id = &warehouse_resp.project_id;
+
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let error = ApiServer::get_role_metadata(
+        ctx.clone(),
+        request_metadata_with_project(project_id),
+        RoleId::new_random(),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert_eq!((error.code, error.r#type.as_str()), (404, "RoleIdNotFound"));
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [AuthorizationFailureReason::ResourceNotFound]
+    );
+}
+
+/// A failing read of the role answers 503 `CatalogBackendError`, recorded once as
+/// `internal_catalog_error`, with each line of the catalog store's stack once.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_role_read_is_recorded_as_internal_catalog_error(pool: PgPool) {
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let project_id = &warehouse_resp.project_id;
+
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    pool.close().await;
+
+    let error = ApiServer::get_role(
+        ctx.clone(),
+        request_metadata_with_project(project_id),
+        RoleId::new_random(),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert_eq!(
+        (error.code, error.r#type.as_str()),
+        (503, "CatalogBackendError")
+    );
+    assert_eq!(
+        error.stack,
+        [
+            "Error listing Roles catalog",
+            "Error getting Role from catalog"
+        ]
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        [AuthorizationFailureReason::InternalCatalogError]
     );
 }

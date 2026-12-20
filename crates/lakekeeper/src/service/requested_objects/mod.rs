@@ -43,9 +43,9 @@ pub use self::{
     },
     checked_objects::{CheckedObjectsDecisionScope, resolve_checked_objects},
     decision_scope::{
-        DecisionScope, GenericTableDecisionScope, ListedWarehousesDecisionScope,
-        NamespaceDecisionScope, TableDecisionScope, TabularDecisionScope, ViewDecisionScope,
-        WarehouseDecisionScope,
+        DecisionScope, GenericTableDecisionScope, ListedWarehousesDecisionScope, MissingRole,
+        NamespaceDecisionScope, RoleDecisionScope, TableDecisionScope, TabularDecisionScope,
+        ViewDecisionScope, WarehouseDecisionScope,
     },
     in_project::{
         resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
@@ -65,13 +65,14 @@ pub(in crate::service) use self::{
 use crate::{
     WarehouseId,
     service::{
-        ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogBackendError,
-        CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps, CatalogStore,
-        CatalogTabularOps, CatalogWarehouseOps, GenericTableId, GenericTableIdentOrId,
-        GetTabularInfoError, NamespaceHierarchy, NamespaceId, NamespaceIdent, NamespaceIdentOrId,
-        NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId,
-        TableIdent, TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, ViewId,
-        ViewIdentOrId, WarehouseStatus, WarehouseVersion,
+        ArcProjectId, ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogBackendError,
+        CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps,
+        CatalogRoleOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
+        GenericTableIdentOrId, GetRoleAcrossProjectsError, GetRoleInProjectError,
+        GetTabularInfoError, ListRolesError, NamespaceHierarchy, NamespaceId, NamespaceIdent,
+        NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, RoleId,
+        SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo, TabularId,
+        TabularListFlags, TagTarget, ViewId, ViewIdentOrId, WarehouseStatus, WarehouseVersion,
         authz::Authorizer,
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
@@ -85,6 +86,7 @@ pub enum ResolveRequestedObjectsError {
     GetNamespace(CatalogGetNamespaceError),
     GetTabular(GetTabularInfoError),
     ReadTags(CatalogBackendError),
+    GetRoles(ListRolesError),
 }
 
 impl From<ResolveRequestedObjectsError> for ErrorModel {
@@ -94,6 +96,7 @@ impl From<ResolveRequestedObjectsError> for ErrorModel {
             ResolveRequestedObjectsError::GetNamespace(e) => e.into(),
             ResolveRequestedObjectsError::GetTabular(e) => e.into(),
             ResolveRequestedObjectsError::ReadTags(e) => e.into(),
+            ResolveRequestedObjectsError::GetRoles(e) => e.into(),
         }
     }
 }
@@ -128,6 +131,69 @@ pub async fn resolve_warehouse_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     Ok(WarehouseDecisionScope::new(warehouse)
         .with_tags(tags)
         .into())
+}
+
+/// The role `role_id` of the request's project `project_id`. A role of another project is
+/// missing.
+///
+/// # Errors
+/// The store's error if it cannot read the role.
+pub async fn resolve_role_in_project<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    project_id: &ArcProjectId,
+    role_id: RoleId,
+) -> Resolved<RoleDecisionScope> {
+    let role =
+        C::get_role_by_id_cache_aware(project_id, role_id, cache_policy, state.catalog.clone())
+            .await;
+    match role {
+        Ok(role) => Ok(RoleDecisionScope::new(role).into()),
+        Err(GetRoleInProjectError::RoleIdNotFoundInProject(_)) => Ok(
+            AwaitingAuthorization::from_missing(MissingRole::InProject {
+                project_id: project_id.clone(),
+                role_id,
+            }),
+        ),
+        // The variants, not `From`: it would add a stack line the store's error holds already.
+        Err(GetRoleInProjectError::CatalogBackendError(e)) => {
+            Err(ListRolesError::CatalogBackendError(e).into())
+        }
+        Err(GetRoleInProjectError::InvalidPaginationToken(e)) => {
+            Err(ListRolesError::InvalidPaginationToken(e).into())
+        }
+    }
+}
+
+/// The role `role_id` of any project.
+///
+/// # Errors
+/// The store's error if it cannot read the role.
+pub async fn resolve_role_across_projects<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    role_id: RoleId,
+) -> Resolved<RoleDecisionScope> {
+    let role =
+        C::get_role_by_id_across_projects_cache_aware(role_id, cache_policy, state.catalog.clone())
+            .await;
+    match role {
+        Ok(role) => Ok(RoleDecisionScope::new(role).into()),
+        Err(GetRoleAcrossProjectsError::RoleIdNotFound(_)) => Ok(
+            AwaitingAuthorization::from_missing(MissingRole::AcrossProjects { role_id }),
+        ),
+        // The variants, not `From`: it would add a stack line the store's error holds already.
+        Err(GetRoleAcrossProjectsError::CatalogBackendError(e)) => {
+            Err(ListRolesError::CatalogBackendError(e).into())
+        }
+        Err(GetRoleAcrossProjectsError::InvalidPaginationToken(e)) => {
+            Err(ListRolesError::InvalidPaginationToken(e).into())
+        }
+    }
 }
 
 /// The namespace `namespace` of the active warehouse `warehouse_id`, with its parents. The

@@ -1,8 +1,8 @@
 //! Action introspection: the actions a principal may take on one object.
 //!
 //! [`allowed_actions`] is written once. What differs per kind of object is in
-//! [`IntrospectedScope`], implemented by the decision scope of each kind that a decision
-//! takes tags for: a warehouse, a namespace, a table, a view and a generic table.
+//! [`IntrospectedScope`], implemented by the decision scope of each kind: a warehouse, a
+//! namespace, a table, a view, a generic table and a role.
 
 use std::future::Future;
 
@@ -12,18 +12,19 @@ use crate::{
         GenericTableIdentOrId, GenericTabularInfo, NamespaceIdentOrId, TableIdentOrId, TableInfo,
         ViewIdentOrId, ViewInfo, WarehouseId,
         authz::{
-            AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeTable,
-            AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError, Authorizer,
-            AuthzWarehouseOps, CatalogGenericTableAction, CatalogNamespaceAction,
-            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, IsAllowedActionError,
-            UserOrRole,
+            AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace, AuthZCannotSeeRole,
+            AuthZCannotSeeTable, AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZError,
+            AuthZRoleOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
+            CatalogNamespaceAction, CatalogRoleAction, CatalogTableAction, CatalogViewAction,
+            CatalogWarehouseAction, IsAllowedActionError, RequireRoleActionError, UserOrRole,
             access_check::ActingPrincipal,
             namespace::are_allowed_actions_on_namespaces,
             tabular::{GenericTableKind, TableKind, ViewKind, are_allowed_actions_on_scope},
         },
         requested_objects::{
             AwaitingAuthorization, DecisionScope, GenericTableDecisionScope, MissingObject,
-            NamespaceDecisionScope, TableDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
+            MissingRole, NamespaceDecisionScope, RoleDecisionScope, TableDecisionScope,
+            ViewDecisionScope, WarehouseDecisionScope,
         },
     },
 };
@@ -302,5 +303,47 @@ impl IntrospectedScope for GenericTableDecisionScope {
             authorizer, metadata, self, &principal, &actions,
         )
         .await
+    }
+}
+
+impl IntrospectedScope for RoleDecisionScope {
+    type Action = CatalogRoleAction;
+
+    fn actions<A: Authorizer>(_authorizer: &A) -> Vec<CatalogRoleAction> {
+        CatalogRoleAction::variants().to_vec()
+    }
+
+    fn can_see() -> CatalogRoleAction {
+        CatalogRoleAction::Read
+    }
+
+    fn missing(missing: MissingRole) -> AuthZError {
+        RequireRoleActionError::from(AuthZCannotSeeRole::new_missing(missing)).into()
+    }
+
+    fn hidden(&self) -> AuthZError {
+        let role = self.role();
+        RequireRoleActionError::from(AuthZCannotSeeRole::new_hidden(
+            role.project_id_arc(),
+            role.id,
+        ))
+        .into()
+    }
+
+    async fn decide<'a, A: Authorizer>(
+        &'a self,
+        authorizer: &'a A,
+        metadata: &'a RequestMetadata,
+        principal: Option<&'a UserOrRole>,
+        actions: &'a [CatalogRoleAction],
+    ) -> Result<Vec<bool>, IsAllowedActionError> {
+        let checks: Vec<_> = actions
+            .iter()
+            .map(|action| (self, action.clone()))
+            .collect();
+        Ok(authorizer
+            .are_allowed_role_actions_vec(metadata, principal, &checks)
+            .await?
+            .into_allowed())
     }
 }
