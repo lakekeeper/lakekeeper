@@ -1,5 +1,4 @@
-//! What a resolve returns: the objects of one decision, which only the decision methods
-//! open.
+//! What a resolve returns: the objects of one decision, which a handler cannot open.
 
 use super::DecisionScope;
 use crate::{WarehouseId, service::events::context::EntityType};
@@ -92,8 +91,8 @@ impl<R> MissingObject<R> {
     }
 }
 
-/// The objects of one decision, which only the decision methods open, or the fact that one
-/// of them is missing.
+/// The objects of one decision, which a handler cannot open, or the fact that one of them is
+/// missing.
 ///
 /// Only code in `service` can open it, and the handlers live outside it, so a handler
 /// cannot use what was loaded without a decision. A decision scope from an earlier decision
@@ -119,7 +118,8 @@ impl<S: DecisionScope> AwaitingAuthorization<S> {
         }
     }
 
-    /// Opens it for a decision. The decision methods call this.
+    /// Opens it for a decision. The decision methods call this, and a resolve that wraps the
+    /// objects in an [`AwaitingAuthorization`] of another scope.
     pub(in crate::service) fn open_for_decision(self) -> FoundOrMissing<S> {
         self.found_or_missing
     }
