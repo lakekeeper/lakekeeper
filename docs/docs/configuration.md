@@ -119,14 +119,20 @@ Do not set `search_path` through the `options` parameter of the connection URL. 
 
 ### Vault KV Version 2
 
-Configuration parameters if a Vault KV version 2 (i.e. Hashicorp Vault) compatible storage is used as a backend. Currently, we only support the `userpass` authentication method. Configuration may be passed as single values like `LAKEKEEPER__KV2__URL=http://vault.local` or as a compound value:
+Configuration parameters if a Vault KV version 2 (i.e. Hashicorp Vault) compatible storage is used as a backend. Lakekeeper authenticates to Vault with `userpass` by default, or with [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) when `LAKEKEEPER__KV2__AUTH_METHOD=approle`. Set only the credentials for the selected method; credentials for the other method are rejected at startup. Configuration may be passed as single values like `LAKEKEEPER__KV2__URL=http://vault.local` or as a compound value:
 `LAKEKEEPER__KV2='{url="http://localhost:1234", user="test", password="test", secret_mount="secret"}'`
+For AppRole, set the credentials for that method, for example:
+`LAKEKEEPER__KV2='{url="http://localhost:1234", auth_method="approle", role_id="role-id", secret_id="secret-id", secret_mount="secret"}'`
 
 | Variable | Example | Default | Description |
 |---|---|---|---|
 | `LAKEKEEPER__KV2__URL` | `https://vault.local` | — | URL of the KV2 backend |
-| `LAKEKEEPER__KV2__USER` | `admin` | — | Username to authenticate against the KV2 backend |
-| `LAKEKEEPER__KV2__PASSWORD` | `password` | — | Password to authenticate against the KV2 backend |
+| `LAKEKEEPER__KV2__AUTH_METHOD` | `approle` | `userpass` | Authentication method: `userpass` or `approle` |
+| `LAKEKEEPER__KV2__AUTH_MOUNT` | `custom-userpass` | `userpass` for `userpass`, `approle` for `approle` | Path of the Vault authentication mount |
+| `LAKEKEEPER__KV2__USER` | `admin` | — | Username to authenticate against the KV2 backend. Required with `userpass` |
+| `LAKEKEEPER__KV2__PASSWORD` | `password` | — | Password to authenticate against the KV2 backend. Required with `userpass` |
+| `LAKEKEEPER__KV2__ROLE_ID` | `role-id` | — | AppRole role ID to authenticate against the KV2 backend. Required with `approle` |
+| `LAKEKEEPER__KV2__SECRET_ID` | `secret-id` | — | AppRole secret ID to authenticate against the KV2 backend. Required with `approle` |
 | `LAKEKEEPER__KV2__SECRET_MOUNT` | `kv/data/iceberg` | — | Path to the secret mount in the KV2 backend |
 
 ### Task Queues
