@@ -17,6 +17,8 @@ For query engines shared by multiple users, Lakekeeper supports two architecture
 
 Shared query engines must use the same Identity Provider as Lakekeeper in both scenarios unless user-ids are mapped, for example in OPA.
 
+The [PostgreSQL access control example](https://github.com/lakekeeper/lakekeeper/tree/main/examples/pg-vexec-access-control) shows how to use a separate Keycloak token for each login on a shared PostgreSQL 19 server. You can grant and revoke access to an Iceberg namespace in Lakekeeper, then match each catalog decision to the SQL query and the snapshot that pg_vexec read.
+
 We are tracking open issues and missing features in query engines in a [Tracking Issue on GitHub](https://github.com/lakekeeper/lakekeeper/issues/399).
 
 ## Generic Iceberg REST Clients

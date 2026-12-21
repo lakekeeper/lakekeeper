@@ -114,6 +114,47 @@ jobs:
         if: failure()
         uses: jwalton/gh-docker-logs@2741064ab9d7af54b0b1ffb6076cf64c16f0220e # v2.2.2
 
+  test-example-pg-vexec-access-control:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Login to Docker Hub
+        if: ${{ env.HAS_DOCKERHUB_LOGIN == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: lakekeeper-image
+          path: artifacts
+
+      - name: Restore Docker image
+        run: docker load -i artifacts/lakekeeper-local-amd64.tar
+
+      - name: Test PostgreSQL access control and lineage
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4
+        env:
+          LAKEKEEPER_TEST__SERVER_IMAGE: localhost/lakekeeper-local:amd64
+        with:
+          max_attempts: 3
+          timeout_minutes: 15
+          retry_wait_seconds: 30
+          command: |
+            cd examples/pg-vexec-access-control
+            docker compose down -v
+            docker compose up --build -d --wait
+            docker compose exec -T jupyter jupyter execute AccessControl.ipynb
+            ./check-logs.sh
+
+      - name: Dump docker logs on failure
+        if: failure()
+        uses: jwalton/gh-docker-logs@2741064ab9d7af54b0b1ffb6076cf64c16f0220e # v2.2.2
+
   test-example-access-control-advanced:
     runs-on: ubuntu-24.04
     steps:
