@@ -1796,6 +1796,232 @@ async fn a_role_principal_filter_matches_only_that_role(pool: PgPool) {
     );
 }
 
+/// A role principal the request's project does not hold answers 404 on all four routes,
+/// whether no project holds it or another project does, and the record calls it the
+/// request's own data.
+#[lakekeeper_storage_postgres::db_test]
+async fn an_unknown_or_foreign_role_principal_answers_not_found(pool: PgPool) {
+    let f = setup(pool).await;
+    let tree = build_tree(&f).await;
+    let project_id = f.metadata.require_project_id(None).unwrap();
+    let other_project = lakekeeper::ProjectId::new_random();
+    let mut tx =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(f.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    PostgresBackend::create_project(&other_project, "Other".to_string(), tx.transaction())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let foreign = make_role(&f.ctx, &other_project, "analysts", "analysts-src").await;
+    let unknown = RoleId::new_random();
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let mut answers = Vec::new();
+    for role in [unknown, foreign] {
+        let query = ListSubtreeGrantsQuery {
+            principal_role: Some(role),
+            ..ListSubtreeGrantsQuery::default()
+        };
+        let request = RevokeSubtreeGrantsRequest {
+            principal: Some(UserOrRole::Role(
+                lakekeeper::api::management::v1::check::RoleAssignee::from_role(role),
+            )),
+            ..revoke_all()
+        };
+        let errors = [
+            Server::list_namespace_subtree_grants(
+                f.warehouse_id,
+                tree.parent,
+                f.ctx.clone(),
+                f.metadata.clone(),
+                query.clone(),
+                no_pagination(),
+            )
+            .await
+            .unwrap_err(),
+            Server::list_warehouse_subtree_grants(
+                f.warehouse_id,
+                f.ctx.clone(),
+                f.metadata.clone(),
+                query,
+                no_pagination(),
+            )
+            .await
+            .unwrap_err(),
+            Server::revoke_namespace_subtree_grants(
+                f.warehouse_id,
+                tree.parent,
+                f.ctx.clone(),
+                f.metadata.clone(),
+                request.clone(),
+            )
+            .await
+            .unwrap_err(),
+            Server::revoke_warehouse_subtree_grants(
+                f.warehouse_id,
+                f.ctx.clone(),
+                f.metadata.clone(),
+                request,
+            )
+            .await
+            .unwrap_err(),
+        ];
+        answers.extend(errors.map(|err| {
+            (
+                err.error.code,
+                err.error.r#type,
+                err.error.message,
+                err.error.stack,
+            )
+        }));
+    }
+
+    let not_found = |role: RoleId| {
+        (
+            404,
+            "RoleNotFoundInProject".to_string(),
+            format!("A role with id '{role}' does not exist in project with id '{project_id}'"),
+            vec!["Error getting Role from catalog".to_string()],
+        )
+    };
+    let mut expected = vec![not_found(unknown); 4];
+    expected.extend(vec![not_found(foreign); 4]);
+    assert_eq!(answers, expected);
+    assert_eq!(listener.settled_counts(0, 8).await, (0, 8));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::InvalidRequestData; 8]
+    );
+}
+
+/// The role principal is checked after the decision on the root: a caller who may not read
+/// the subtree gets the root's refusal for an unknown role, so the answer says nothing about
+/// which role ids the project holds.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_caller_refused_at_the_root_learns_nothing_about_the_role_principal(pool: PgPool) {
+    let (ctx, metadata, warehouse_id, parent, _child) =
+        denying_tree(pool, &[GrantOp::Grant, GrantOp::Revoke]).await;
+    ctx.v1_state
+        .authz
+        .block_action("namespace:ReadSubtreeGrants");
+    ctx.v1_state
+        .authz
+        .block_action("warehouse:ReadSubtreeGrants");
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    let unknown = RoleId::new_random();
+    let query = ListSubtreeGrantsQuery {
+        principal_role: Some(unknown),
+        ..ListSubtreeGrantsQuery::default()
+    };
+    let request = RevokeSubtreeGrantsRequest {
+        principal: Some(UserOrRole::Role(
+            lakekeeper::api::management::v1::check::RoleAssignee::from_role(unknown),
+        )),
+        ..revoke_all()
+    };
+
+    let errors = [
+        DenyServer::list_namespace_subtree_grants(
+            warehouse_id,
+            parent,
+            ctx.clone(),
+            metadata.clone(),
+            query.clone(),
+            no_pagination(),
+        )
+        .await
+        .unwrap_err(),
+        DenyServer::list_warehouse_subtree_grants(
+            warehouse_id,
+            ctx.clone(),
+            metadata.clone(),
+            query,
+            no_pagination(),
+        )
+        .await
+        .unwrap_err(),
+        DenyServer::revoke_namespace_subtree_grants(
+            warehouse_id,
+            parent,
+            ctx.clone(),
+            metadata.clone(),
+            request.clone(),
+        )
+        .await
+        .unwrap_err(),
+        DenyServer::revoke_warehouse_subtree_grants(warehouse_id, ctx.clone(), metadata, request)
+            .await
+            .unwrap_err(),
+    ];
+    assert_eq!(
+        errors.map(|err| (err.error.code, err.error.r#type)),
+        [
+            (403, "NamespaceActionForbidden".to_string()),
+            (403, "WarehouseActionForbidden".to_string()),
+            (404, "NoSuchNamespaceException".to_string()),
+            (404, "NoSuchWarehouseException".to_string()),
+        ]
+    );
+    assert_eq!(listener.settled_counts(0, 4).await, (0, 4));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::ActionForbidden; 4]
+    );
+}
+
+/// The role principal is read without the cache: a role this server's cache still holds, but
+/// the project no longer does, answers 404.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_role_principal_only_the_cache_holds_answers_not_found(pool: PgPool) {
+    let f = setup(pool).await;
+    let project_id = f.metadata.require_project_id(None).unwrap();
+    let role = make_role(&f.ctx, &project_id, "analysts", "analysts-src").await;
+    let role = PostgresBackend::get_role_by_id_cache_aware(
+        &project_id,
+        role,
+        lakekeeper::service::CachePolicy::Skip,
+        f.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    let cached_only = lakekeeper::service::Role {
+        id: RoleId::new_random(),
+        ..(*role).clone()
+    };
+    lakekeeper::service::role_cache::ROLE_CACHE
+        .insert(cached_only.id, Arc::new(cached_only.clone()))
+        .await;
+
+    let err = Server::list_warehouse_subtree_grants(
+        f.warehouse_id,
+        f.ctx.clone(),
+        f.metadata.clone(),
+        ListSubtreeGrantsQuery {
+            principal_role: Some(cached_only.id),
+            ..ListSubtreeGrantsQuery::default()
+        },
+        no_pagination(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (404, "RoleNotFoundInProject")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Subtree membership below depth one
 // ---------------------------------------------------------------------------

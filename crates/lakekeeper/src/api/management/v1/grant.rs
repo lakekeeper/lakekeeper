@@ -55,10 +55,11 @@ use crate::{
         management::v1::{ApiServer, check::UserOrRole, lakekeeper_actions::set_for_user},
     },
     service::{
-        ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogRoleOps, CatalogStore,
-        CatalogTagOps, GenericTableId, GrantRevokeBatchTooLarge, ListGrantsStoreError, NamespaceId,
-        ProjectId, RoleId, SecretStore, State, SubtreeGrantTooLarge, TableId, TabularListFlags,
-        TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
+        ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogStore, CatalogTagOps,
+        GenericTableId, GetRoleInProjectError, GrantRevokeBatchTooLarge, ListGrantsStoreError,
+        NamespaceId, ProjectId, RoleId, RoleIdNotFoundInProject, SecretStore, State,
+        SubtreeGrantTooLarge, TableId, TabularListFlags, TagDefinitionId, ViewId, WarehouseId,
+        WarehouseStatus,
         authn::UserId,
         authz::{
             ActionDescriptor, AuthZCannotSeeTag, AuthZError, AuthZGenericTableOps,
@@ -84,9 +85,10 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_for_user, resolve_generic_table_by_id_in_project, resolve_grantee_roles,
-            resolve_namespace_by_id_in_project, resolve_table_by_id_in_project,
-            resolve_view_by_id_in_project, resolve_warehouse_in_project,
+            resolve_for_user, resolve_generic_table_by_id_in_project, resolve_grantee_in_project,
+            resolve_grantee_roles, resolve_namespace_by_id_in_project,
+            resolve_table_by_id_in_project, resolve_view_by_id_in_project,
+            resolve_warehouse_in_project,
         },
     },
 };
@@ -1184,28 +1186,32 @@ fn subtree_listing_filter(
 
 /// Refuses a subtree call that names a role this project has no record of.
 ///
-/// These four routes filter by principal id in SQL, so they run without resolving it,
-/// and a role id that names nothing would report a clean "nothing matched". Reading the
-/// role answers `404` instead, which is what a caller who misspelled an id needs to
-/// hear.
+/// These four routes filter by principal id in SQL, and a role id that names nothing
+/// would report a clean "nothing matched". They answer `404` instead, which is what a
+/// caller who misspelled an id needs to hear.
 ///
 /// Called after the gate, so the answer reaches only a caller who already holds
 /// authority over the root: which role ids exist is not something a refusal should
-/// report. Project-scoped for the same reason, and because a role in another project
-/// holds no grant in this subtree. Uncached, because the answer decides the call.
+/// report. A role of another project gets the same answer, for the same reason.
 ///
 /// Roles only. A `principalUser` names an id that needs no catalog record to hold a
 /// grant, so there is nothing to read it against.
-async fn require_known_principal<C: CatalogStore>(
+async fn require_known_principal<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     project_id: &ArcProjectId,
     principal: Option<&UserOrRoleId>,
-    catalog_state: C::State,
 ) -> std::result::Result<(), AuthZError> {
     let Some(UserOrRoleId::Role(role_id)) = principal else {
         return Ok(());
     };
-    C::get_role_by_id_cache_aware(project_id, *role_id, CachePolicy::Skip, catalog_state).await?;
-    Ok(())
+    match resolve_grantee_in_project(state, project_id, *role_id).await? {
+        Some(_) => Ok(()),
+        None => Err(GetRoleInProjectError::from(RoleIdNotFoundInProject::new(
+            *role_id,
+            project_id.clone(),
+        ))
+        .into()),
+    }
 }
 
 /// The scope the four subtree actions are asked with: what this call will actually do.
@@ -1857,12 +1863,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             authorizer
                 .require_namespace_action(event_ctx.request_metadata(), namespace, required)
                 .await?;
-            require_known_principal::<C>(
-                &project_id,
-                filter.principal.as_ref(),
-                catalog_state.clone(),
-            )
-            .await?;
+            require_known_principal(&context.v1_state, &project_id, filter.principal.as_ref())
+                .await?;
             Ok::<_, AuthZError>(())
         }
         .await;
@@ -1916,12 +1918,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             authorizer
                 .require_warehouse_action(event_ctx.request_metadata(), warehouse, required)
                 .await?;
-            require_known_principal::<C>(
-                &project_id,
-                filter.principal.as_ref(),
-                catalog_state.clone(),
-            )
-            .await?;
+            require_known_principal(&context.v1_state, &project_id, filter.principal.as_ref())
+                .await?;
             Ok::<_, AuthZError>(())
         }
         .await;
@@ -1979,12 +1977,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     &scope,
                 )
                 .await?;
-            require_known_principal::<C>(
-                &project_id,
-                filter.principal.as_ref(),
-                catalog_state.clone(),
-            )
-            .await?;
+            require_known_principal(&context.v1_state, &project_id, filter.principal.as_ref())
+                .await?;
             // Inside this one result, so a store failure is recorded and reported rather
             // than escaping the gate it happened under.
             require_bounded_subtree::<C>(warehouse_id, namespace_id, catalog_state.clone()).await?;
@@ -2062,12 +2056,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     &scope,
                 )
                 .await?;
-            require_known_principal::<C>(
-                &project_id,
-                filter.principal.as_ref(),
-                catalog_state.clone(),
-            )
-            .await?;
+            require_known_principal(&context.v1_state, &project_id, filter.principal.as_ref())
+                .await?;
             let candidates = C::select_subtree_grant_candidates_impl(
                 root,
                 &filter,

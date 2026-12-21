@@ -5,8 +5,9 @@
 //! open. A missing object is a fact that the decision answers; only a failing store is an
 //! error. They never ask for a decision. The for-user and the grantees are the exception: no
 //! decision is about them, so [`resolve_for_user`] and [`resolve_for_user_roles`] answer an
-//! unknown role themselves, and a grant write answers after the decision for a written role
-//! [`resolve_grantee_roles`] leaves out.
+//! unknown role themselves, a grant write answers after the decision for a written role
+//! [`resolve_grantee_roles`] leaves out, and a subtree listing or revoke answers after the
+//! decision for a role principal [`resolve_grantee_in_project`] does not find.
 //!
 //! The loading rules:
 //!
@@ -53,7 +54,7 @@ pub use self::{
         ViewDecisionScope, WarehouseDecisionScope,
     },
     for_user::{ResolveForUserError, resolve_for_user, resolve_for_user_roles},
-    grantees::resolve_grantee_roles,
+    grantees::{resolve_grantee_in_project, resolve_grantee_roles},
     in_project::{
         resolve_generic_table_by_id_in_project, resolve_namespace_by_id_in_project,
         resolve_table_by_id_in_project, resolve_view_by_id_in_project,
@@ -72,10 +73,10 @@ pub(in crate::service) use self::{
 use crate::{
     WarehouseId,
     service::{
-        ArcProjectId, ArcResolvedWarehouse, BasicTabularInfo, CachePolicy, CatalogBackendError,
-        CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps,
-        CatalogRoleOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId,
-        GenericTableIdentOrId, GetRoleAcrossProjectsError, GetRoleInProjectError,
+        ArcProjectId, ArcResolvedWarehouse, ArcRole, BasicTabularInfo, CachePolicy,
+        CatalogBackendError, CatalogGetNamespaceError, CatalogGetWarehouseByIdError,
+        CatalogNamespaceOps, CatalogRoleOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
+        GenericTableId, GenericTableIdentOrId, GetRoleAcrossProjectsError, GetRoleInProjectError,
         GetTabularInfoError, ListRolesError, NamespaceHierarchy, NamespaceId, NamespaceIdent,
         NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, RoleId,
         SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo, TabularId,
@@ -151,17 +152,31 @@ pub async fn resolve_role_in_project<A: Authorizer + Clone, C: CatalogStore, S: 
     project_id: &ArcProjectId,
     role_id: RoleId,
 ) -> Resolved<RoleDecisionScope> {
+    match read_role_in_project(state, cache_policy, project_id, role_id).await? {
+        Some(role) => Ok(RoleDecisionScope::new(role).into()),
+        None => Ok(AwaitingAuthorization::from_missing(
+            MissingRole::InProject {
+                project_id: project_id.clone(),
+                role_id,
+            },
+        )),
+    }
+}
+
+/// The role `role_id` of the project `project_id`. `None` if the project holds no such role,
+/// a role of another project included.
+async fn read_role_in_project<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    project_id: &ArcProjectId,
+    role_id: RoleId,
+) -> Result<Option<ArcRole>, ResolveRequestedObjectsError> {
     let role =
         C::get_role_by_id_cache_aware(project_id, role_id, cache_policy, state.catalog.clone())
             .await;
     match role {
-        Ok(role) => Ok(RoleDecisionScope::new(role).into()),
-        Err(GetRoleInProjectError::RoleIdNotFoundInProject(_)) => Ok(
-            AwaitingAuthorization::from_missing(MissingRole::InProject {
-                project_id: project_id.clone(),
-                role_id,
-            }),
-        ),
+        Ok(role) => Ok(Some(role)),
+        Err(GetRoleInProjectError::RoleIdNotFoundInProject(_)) => Ok(None),
         // The variants, not `From`: it would add a stack line the store's error holds already.
         Err(GetRoleInProjectError::CatalogBackendError(e)) => {
             Err(ListRolesError::CatalogBackendError(e).into())
