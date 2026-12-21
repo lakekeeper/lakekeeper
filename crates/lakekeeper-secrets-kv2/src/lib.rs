@@ -7,6 +7,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::RwLock, time::Sleep};
 use uuid::Uuid;
 use vaultrs::{
+    api::AuthInfo,
     client::{Client, VaultClient},
     error::ClientError,
 };
@@ -129,6 +130,37 @@ impl SecretStore for SecretsState {
     }
 }
 
+enum VaultLogin {
+    Userpass(UserpassLogin),
+}
+
+impl VaultLogin {
+    fn userpass(user: &str, password: &str) -> Self {
+        Self::Userpass(UserpassLogin::new(user, password))
+    }
+}
+
+#[async_trait]
+impl LoginMethod for VaultLogin {
+    async fn login(&self, client: &impl Client, mount: &str) -> Result<AuthInfo, ClientError> {
+        match self {
+            Self::Userpass(login) => login.login(client, mount).await,
+        }
+    }
+}
+
+impl std::fmt::Debug for VaultLogin {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Userpass(login) => f
+                .debug_struct("UserpassLogin")
+                .field("user", &login.username)
+                .field("password", &"<REDACTED>")
+                .finish(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SecretsState {
     // vaultrs doesn't have a Clone impl for Client, so we need to wrap it in an Arc
@@ -136,8 +168,7 @@ pub struct SecretsState {
     // bad since we only need to read the client for most operations.
     vault_client: Arc<RwLock<VaultClient>>,
     secret_mount: String,
-    vault_user: String,
-    vault_password: String,
+    vault_auth: Arc<VaultLogin>,
     health: Arc<RwLock<Vec<Health>>>,
 }
 
@@ -163,8 +194,7 @@ impl SecretsState {
                     .build()?,
             )?)),
             secret_mount: secret_mount.clone(),
-            vault_user: user.clone(),
-            vault_password: password.clone(),
+            vault_auth: Arc::new(VaultLogin::userpass(user, password)),
             health: Arc::default(),
         };
         slf.login_task().await?;
@@ -172,9 +202,9 @@ impl SecretsState {
     }
 
     async fn login_task(&self) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-        let login = UserpassLogin::new(self.vault_user.as_str(), self.vault_password.as_str());
+        let login = self.vault_auth.clone();
         let client_handle = self.vault_client.clone();
-        let mut sleep = Self::refresh_login(&login, client_handle.clone())
+        let mut sleep = refresh_login(login.as_ref(), "userpass", client_handle.clone())
             .await
             .context("Failed to get initial login")?;
 
@@ -182,7 +212,7 @@ impl SecretsState {
             loop {
                 tracing::debug!("Refreshing token");
                 sleep.await;
-                sleep = Self::refresh_login(&login, client_handle.clone())
+                sleep = refresh_login(login.as_ref(), "userpass", client_handle.clone())
                     .await
                     .unwrap_or_else(|e| {
                         tracing::error!(?e, "Failed to refresh token: {:?}", e);
@@ -192,32 +222,33 @@ impl SecretsState {
             }
         }))
     }
+}
 
-    async fn refresh_login(
-        login: &UserpassLogin,
-        client_handle: Arc<RwLock<VaultClient>>,
-    ) -> anyhow::Result<Sleep> {
-        tracing::debug!("Refreshing token");
+async fn refresh_login(
+    login: &impl LoginMethod,
+    mount: &str,
+    client_handle: Arc<RwLock<VaultClient>>,
+) -> anyhow::Result<Sleep> {
+    tracing::debug!("Refreshing token");
 
-        let login_result = {
-            let handle = client_handle.read().await;
-            login.login(&*handle, "userpass").await
-        };
+    let login_result = {
+        let handle = client_handle.read().await;
+        login.login(&*handle, mount).await
+    };
 
-        match login_result {
-            Ok(token) => {
-                let sleep_duration =
-                    std::time::Duration::from_secs(token.lease_duration.saturating_sub(10));
-                let sleep = tokio::time::sleep(sleep_duration);
-                let mut handle = client_handle.write().await;
-                handle.set_token(token.client_token.as_str());
-                tracing::debug!("Token refreshed");
-                Ok(sleep)
-            }
-            Err(e) => {
-                tracing::error!("Failed to refresh token: {:?}", e);
-                Err(e.into())
-            }
+    match login_result {
+        Ok(token) => {
+            let sleep_duration =
+                std::time::Duration::from_secs(token.lease_duration.saturating_sub(10));
+            let sleep = tokio::time::sleep(sleep_duration);
+            let mut handle = client_handle.write().await;
+            handle.set_token(token.client_token.as_str());
+            tracing::debug!("Token refreshed");
+            Ok(sleep)
+        }
+        Err(e) => {
+            tracing::error!("Failed to refresh token: {:?}", e);
+            Err(e.into())
         }
     }
 }
@@ -255,8 +286,7 @@ impl std::fmt::Debug for SecretsState {
         f.debug_struct("SecretsState")
             .field("vault_client", &"VaultClient")
             .field("secret_mount", &self.secret_mount)
-            .field("vault_user", &self.vault_user)
-            .field("vault_password", &"<REDACTED>")
+            .field("vault_auth", &self.vault_auth)
             .field("health", &self.health)
             .finish()
     }
@@ -268,7 +298,80 @@ fn secret_ident_to_key(secret_id: SecretId) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use vaultrs::api::AuthInfo;
+
     use super::*;
+
+    struct RecordingLogin(Arc<Mutex<Option<String>>>);
+
+    #[async_trait]
+    impl LoginMethod for RecordingLogin {
+        async fn login(&self, _client: &impl Client, mount: &str) -> Result<AuthInfo, ClientError> {
+            *self.0.lock().unwrap() = Some(mount.to_string());
+            Ok(AuthInfo {
+                client_token: "test-token".into(),
+                accessor: String::new(),
+                policies: vec![],
+                token_policies: vec![],
+                metadata: None,
+                lease_duration: 60,
+                renewable: false,
+                entity_id: String::new(),
+                token_type: "service".into(),
+                orphan: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_refresh_login_passes_mount_and_sets_token() {
+        let recorded = Arc::new(Mutex::new(None));
+        let client = Arc::new(RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address("http://127.0.0.1:8200")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let _sleep = refresh_login(
+            &RecordingLogin(recorded.clone()),
+            "custom-userpass",
+            client.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            Some("custom-userpass".to_string())
+        );
+        assert_eq!(client.read().await.settings().token, "test-token");
+    }
+
+    #[test]
+    fn test_secrets_state_debug_redacts_userpass_password() {
+        let state = SecretsState {
+            vault_client: Arc::new(RwLock::new(
+                VaultClient::new(
+                    vaultrs::client::VaultClientSettingsBuilder::default()
+                        .address("http://127.0.0.1:8200")
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )),
+            secret_mount: "secret".into(),
+            vault_auth: Arc::new(VaultLogin::userpass("test-user", "test-password")),
+            health: Arc::default(),
+        };
+        let debug = format!("{state:?}");
+        assert!(debug.contains("user: \"test-user\""));
+        assert!(debug.contains("password: \"<REDACTED>\""));
+        assert!(!debug.contains("test-password"));
+    }
 
     #[tokio::test]
     async fn test_set_vault_health_replaces_previous_entry() {
