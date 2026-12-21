@@ -110,9 +110,9 @@ The [SQL page](engines.md#sql) needs a [CORS policy](storage.md#cors) on the sto
 
 ## Path Restrictions
 
-Azure drops a dot at the end of a path segment, so `abfss://…/sales.` and `abfss://…/sales` name the same folder. Lakekeeper therefore refuses a location with a path segment that ends with a dot, also when spaces follow the dot. This applies to the `key-prefix`, to the `location` of a namespace, and to the location of a table, view or generic table, in ADLS and OneLake warehouses. A dot inside a segment, as in `v1.2` or `.hidden`, is allowed.
+Azure drops a dot at the end of a path segment, so `abfss://…/sales.` and `abfss://…/sales` name the same folder. Lakekeeper therefore refuses a location with a path segment that ends with a dot, also when the dot is written as `%2E` or spaces follow it. This applies to the `key-prefix` (the `directory-rel-path` on OneLake), to the `location` of a namespace, and to the location of a table, view or generic table, in ADLS and OneLake warehouses. A dot inside a segment, as in `v1.2` or `.hidden`, is allowed.
 
-Earlier releases accepted such locations. On ADLS, SAS tokens never worked for them, so only clients with credentials of their own could write data files there, and Azure stored those files in the folder without the dot. After the upgrade Lakekeeper does not write metadata files there: commits fail, and so do loads when the warehouse vends SAS tokens. A namespace with such a `location` keeps working, but a table created in it needs a location of its own.
+Earlier releases accepted such locations. On ADLS, SAS tokens never worked for them, so only clients with credentials of their own could write data files there, and Azure stored those files in the folder without the dot. After the upgrade Lakekeeper does not write metadata files there: commits fail, and so do loads when the warehouse vends SAS tokens. A drop with purge removes such a table from Lakekeeper, but the purge fails and leaves its files. A namespace with such a `location` keeps working, but a table created in it needs a location of its own.
 
 To keep a table at such a location, move it to the location without the dot, before or after the upgrade:
 
@@ -121,7 +121,15 @@ To keep a table at such a location, move it to the location without the dot, bef
 3. Copy the rewritten files from the staging location to their targets. The data files are in place already.
 4. Register the table in Lakekeeper again under its name, from the rewritten metadata file, with `overwrite` set. This replaces the old entry without deleting any file.
 
-Never drop the old table with purge before the upgrade: purging the location with the dot deletes the folder without it, which now holds the moved table. A drop purges unless it sets `purgeRequested=false`, and Spark's `DROP TABLE` sets nothing. To move the tables of such a namespace, create a new namespace and rename the tables into it. A warehouse with such a `key-prefix` has to be created again: move its tables to the prefix without the dot, drop them with `purgeRequested=false` and `force=true`, so that no soft-deletion task blocks the warehouse deletion, delete the warehouse, create it at the prefix without the dot, and register the tables.
+Never drop the old table with purge before the upgrade: purging the location with the dot deletes the folder without it, which now holds the moved table. A drop purges unless it sets `purgeRequested=false`, and Spark's `DROP TABLE` sets nothing. To move the tables of such a namespace, create a new namespace, rename the tables into it, and move each of them as above: a rename keeps the location.
+
+A warehouse with such a `key-prefix` has to be created again, and it is unavailable meanwhile:
+
+1. Move every table to the prefix without the dot, up to step 3 above, and note its rewritten metadata file.
+2. Note the namespaces with their properties, the definitions of views and generic tables, and the grants.
+3. Drop every table, view and generic table with `purgeRequested=false` and `force=true`, so that no soft-deletion task blocks the warehouse deletion. Then drop the namespaces and delete the warehouse. A warehouse that still has namespaces cannot be deleted.
+4. Create the warehouse at the prefix without the dot. Lakekeeper refuses it while the old warehouse exists in the same project, because both name the same folder.
+5. Create the namespaces again, register the tables, create the views and generic tables again, and grant again.
 
 ## Updating the Storage Profile
 
