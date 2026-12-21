@@ -18,6 +18,7 @@ figment = { workspace = true }
 iceberg-ext = { path = "../iceberg-ext", features = ["axum"] }
 lakekeeper = { path = "../lakekeeper" }
 serde = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true, features = ["attributes", "valuable"] }
 url = { workspace = true }
@@ -25,3 +26,7 @@ uuid = { workspace = true }
 vaultrs = "0.8"
 vaultrs-login = "0.2.4"
 veil = { workspace = true }
+
+[dev-dependencies]
+figment = { workspace = true, features = ["test"] }
+tokio = { workspace = true, features = ["net", "io-util"] }

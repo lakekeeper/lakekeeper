@@ -11,7 +11,10 @@ use vaultrs::{
     client::{Client, VaultClient},
     error::ClientError,
 };
-use vaultrs_login::{LoginMethod, engines::userpass::UserpassLogin};
+use vaultrs_login::{
+    LoginMethod,
+    engines::{approle::AppRoleLogin, userpass::UserpassLogin},
+};
 
 pub mod config;
 
@@ -23,7 +26,7 @@ use lakekeeper::{
     },
 };
 
-use crate::config::KV2Config;
+use crate::config::{KV2Config, KV2Credentials};
 
 #[async_trait::async_trait]
 impl SecretStore for SecretsState {
@@ -132,11 +135,19 @@ impl SecretStore for SecretsState {
 
 enum VaultLogin {
     Userpass(UserpassLogin),
+    AppRole(AppRoleLogin),
 }
 
 impl VaultLogin {
-    fn userpass(user: &str, password: &str) -> Self {
-        Self::Userpass(UserpassLogin::new(user, password))
+    fn from_credentials(credentials: KV2Credentials) -> Self {
+        match credentials {
+            KV2Credentials::Userpass { user, password } => {
+                Self::Userpass(UserpassLogin::new(&user, &password))
+            }
+            KV2Credentials::AppRole { role_id, secret_id } => {
+                Self::AppRole(AppRoleLogin::new(&role_id, &secret_id))
+            }
+        }
     }
 }
 
@@ -145,6 +156,7 @@ impl LoginMethod for VaultLogin {
     async fn login(&self, client: &impl Client, mount: &str) -> Result<AuthInfo, ClientError> {
         match self {
             Self::Userpass(login) => login.login(client, mount).await,
+            Self::AppRole(login) => login.login(client, mount).await,
         }
     }
 }
@@ -157,6 +169,11 @@ impl std::fmt::Debug for VaultLogin {
                 .field("user", &login.username)
                 .field("password", &"<REDACTED>")
                 .finish(),
+            Self::AppRole(login) => f
+                .debug_struct("AppRoleLogin")
+                .field("role_id", &login.role_id)
+                .field("secret_id", &"<REDACTED>")
+                .finish(),
         }
     }
 }
@@ -168,6 +185,7 @@ pub struct SecretsState {
     // bad since we only need to read the client for most operations.
     vault_client: Arc<RwLock<VaultClient>>,
     secret_mount: String,
+    auth_mount: String,
     vault_auth: Arc<VaultLogin>,
     health: Arc<RwLock<Vec<Health>>>,
 }
@@ -179,22 +197,16 @@ impl SecretsState {
     ///
     /// # Errors
     /// Fails if the initial login fails
-    pub async fn from_config(
-        KV2Config {
-            url,
-            user,
-            password,
-            secret_mount,
-        }: &KV2Config,
-    ) -> anyhow::Result<Self> {
+    pub async fn from_config(config: &KV2Config) -> anyhow::Result<Self> {
         let slf = Self {
             vault_client: Arc::new(RwLock::new(VaultClient::new(
                 vaultrs::client::VaultClientSettingsBuilder::default()
-                    .address(url.clone())
+                    .address(config.url.clone())
                     .build()?,
             )?)),
-            secret_mount: secret_mount.clone(),
-            vault_auth: Arc::new(VaultLogin::userpass(user, password)),
+            secret_mount: config.secret_mount.clone(),
+            auth_mount: config.resolved_auth_mount().to_string(),
+            vault_auth: Arc::new(VaultLogin::from_credentials(config.credentials()?)),
             health: Arc::default(),
         };
         slf.login_task().await?;
@@ -203,8 +215,9 @@ impl SecretsState {
 
     async fn login_task(&self) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         let login = self.vault_auth.clone();
+        let auth_mount = self.auth_mount.clone();
         let client_handle = self.vault_client.clone();
-        let mut sleep = refresh_login(login.as_ref(), "userpass", client_handle.clone())
+        let mut sleep = refresh_login(login.as_ref(), &auth_mount, client_handle.clone())
             .await
             .context("Failed to get initial login")?;
 
@@ -212,7 +225,7 @@ impl SecretsState {
             loop {
                 tracing::debug!("Refreshing token");
                 sleep.await;
-                sleep = refresh_login(login.as_ref(), "userpass", client_handle.clone())
+                sleep = refresh_login(login.as_ref(), &auth_mount, client_handle.clone())
                     .await
                     .unwrap_or_else(|e| {
                         tracing::error!(?e, "Failed to refresh token: {:?}", e);
@@ -286,6 +299,7 @@ impl std::fmt::Debug for SecretsState {
         f.debug_struct("SecretsState")
             .field("vault_client", &"VaultClient")
             .field("secret_mount", &self.secret_mount)
+            .field("auth_mount", &self.auth_mount)
             .field("vault_auth", &self.vault_auth)
             .field("health", &self.health)
             .finish()
@@ -300,9 +314,58 @@ fn secret_ident_to_key(secret_id: SecretId) -> String {
 mod tests {
     use std::sync::Mutex;
 
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::oneshot,
+    };
+    use url::Url;
     use vaultrs::api::AuthInfo;
 
     use super::*;
+    use crate::config::{KV2AuthMethod, KV2Config, KV2Credentials};
+
+    async fn spawn_vault_login_server()
+    -> (Url, oneshot::Receiver<String>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (tx, rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length: ")
+                                .or_else(|| line.strip_prefix("Content-Length: "))
+                        })
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if body.len() >= content_length {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"auth":{"client_token":"test-token","accessor":"test-accessor","policies":[],"token_policies":[],"metadata":null,"lease_duration":60,"renewable":false,"entity_id":"","token_type":"service","orphan":false},"lease_id":"","lease_duration":0,"renewable":false,"request_id":""}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&request).to_string());
+        });
+        (url, rx, handle)
+    }
 
     struct RecordingLogin(Arc<Mutex<Option<String>>>);
 
@@ -364,13 +427,175 @@ mod tests {
                 .unwrap(),
             )),
             secret_mount: "secret".into(),
-            vault_auth: Arc::new(VaultLogin::userpass("test-user", "test-password")),
+            vault_auth: Arc::new(VaultLogin::from_credentials(KV2Credentials::Userpass {
+                user: "test-user".into(),
+                password: "test-password".into(),
+            })),
+            auth_mount: "userpass".into(),
             health: Arc::default(),
         };
         let debug = format!("{state:?}");
         assert!(debug.contains("user: \"test-user\""));
         assert!(debug.contains("password: \"<REDACTED>\""));
         assert!(!debug.contains("test-password"));
+    }
+
+    #[test]
+    fn test_vault_login_from_credentials_builds_expected_variant() {
+        match VaultLogin::from_credentials(KV2Credentials::Userpass {
+            user: "test-user".into(),
+            password: "test-password".into(),
+        }) {
+            VaultLogin::Userpass(login) => {
+                assert_eq!(login.username, "test-user");
+                assert_eq!(login.password, "test-password");
+            }
+            VaultLogin::AppRole(_) => panic!("expected userpass login"),
+        }
+
+        match VaultLogin::from_credentials(KV2Credentials::AppRole {
+            role_id: "role-id".into(),
+            secret_id: "secret-id".into(),
+        }) {
+            VaultLogin::AppRole(login) => {
+                assert_eq!(login.role_id, "role-id");
+                assert_eq!(login.secret_id, "secret-id");
+            }
+            VaultLogin::Userpass(_) => panic!("expected approle login"),
+        }
+    }
+
+    #[test]
+    fn test_secrets_state_debug_redacts_approle_secret_id() {
+        let state = SecretsState {
+            vault_client: Arc::new(RwLock::new(
+                VaultClient::new(
+                    vaultrs::client::VaultClientSettingsBuilder::default()
+                        .address("http://127.0.0.1:8200")
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )),
+            secret_mount: "secret".into(),
+            vault_auth: Arc::new(VaultLogin::from_credentials(KV2Credentials::AppRole {
+                role_id: "role-id".into(),
+                secret_id: "topsecret".into(),
+            })),
+            auth_mount: "approle".into(),
+            health: Arc::default(),
+        };
+        let debug = format!("{state:?}");
+        assert!(debug.contains("role_id: \"role-id\""));
+        assert!(debug.contains("secret_id: \"<REDACTED>\""));
+        assert!(debug.contains("auth_mount: \"approle\""));
+        assert!(!debug.contains("topsecret"));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_login_approle_uses_custom_mount_and_sets_token() {
+        let (url, rx, handle) = spawn_vault_login_server().await;
+        let client = Arc::new(RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address(url)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let login = VaultLogin::from_credentials(KV2Credentials::AppRole {
+            role_id: "role-id".into(),
+            secret_id: "secret-id".into(),
+        });
+
+        let _sleep = refresh_login(&login, "custom-approle", client.clone())
+            .await
+            .unwrap();
+
+        let request = rx.await.unwrap();
+        assert!(request.starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+        assert!(request.contains("\"role_id\":\"role-id\""));
+        assert!(request.contains("\"secret_id\":\"secret-id\""));
+        assert_eq!(client.read().await.settings().token, "test-token");
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_from_config_uses_selected_method_and_auth_mount() {
+        let cases = [
+            (
+                KV2Credentials::Userpass {
+                    user: "test-user".into(),
+                    password: "test-password".into(),
+                },
+                None,
+                "/v1/auth/userpass/login/test-user",
+            ),
+            (
+                KV2Credentials::AppRole {
+                    role_id: "role-id".into(),
+                    secret_id: "secret-id".into(),
+                },
+                None,
+                "/v1/auth/approle/login",
+            ),
+            (
+                KV2Credentials::AppRole {
+                    role_id: "role-id".into(),
+                    secret_id: "secret-id".into(),
+                },
+                Some("custom-approle".to_string()),
+                "/v1/auth/custom-approle/login",
+            ),
+        ];
+
+        for (credentials, auth_mount, expected_path) in cases {
+            let (url, rx, handle) = spawn_vault_login_server().await;
+            let (auth_method, user, password, role_id, secret_id) = match &credentials {
+                KV2Credentials::Userpass { user, password } => (
+                    KV2AuthMethod::Userpass,
+                    Some(user.clone()),
+                    Some(password.clone()),
+                    None,
+                    None,
+                ),
+                KV2Credentials::AppRole { role_id, secret_id } => (
+                    KV2AuthMethod::AppRole,
+                    None,
+                    None,
+                    Some(role_id.clone()),
+                    Some(secret_id.clone()),
+                ),
+            };
+            let config = KV2Config {
+                url,
+                auth_method,
+                auth_mount,
+                user,
+                password,
+                role_id,
+                secret_id,
+                secret_mount: "secret".into(),
+            };
+
+            let state = SecretsState::from_config(&config).await.unwrap();
+            let request = rx.await.unwrap();
+            assert!(request.starts_with(&format!("POST {expected_path} HTTP/1.1")));
+            match &credentials {
+                KV2Credentials::Userpass { .. } => {
+                    assert!(request.contains("\"password\":\"test-password\""));
+                }
+                KV2Credentials::AppRole { .. } => {
+                    assert!(request.contains("\"role_id\":\"role-id\""));
+                    assert!(request.contains("\"secret_id\":\"secret-id\""));
+                }
+            }
+            let expected_mount = expected_path.split('/').nth(3).unwrap();
+            assert!(format!("{state:?}").contains(&format!("auth_mount: \"{expected_mount}\"")));
+            drop(state);
+            handle.await.unwrap();
+        }
     }
 
     #[tokio::test]
