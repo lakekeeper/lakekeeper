@@ -439,6 +439,9 @@ const AZURE_STORAGE_DNS_SUFFIXES: &[&str] = &[
 
 /// The folder an ADLS storage profile writes to, keyed so that two spellings
 /// of one folder overlap.
+///
+/// The key prefix drops the trailing dots of each path segment, because Azure
+/// does: `a./b` names the folder `a/b`.
 #[derive(Debug)]
 pub(super) struct AdlsStorageRoot {
     /// Where `account_name` is unique: the cloud's DNS suffix
@@ -476,7 +479,7 @@ impl AdlsStorageRoot {
             account_namespace,
             account_name: account_name.to_string(),
             filesystem: filesystem.to_string(),
-            key_prefix: key_prefix.map(ToString::to_string),
+            key_prefix: key_prefix.map(drop_trailing_dots),
         }
     }
 
@@ -488,11 +491,26 @@ impl AdlsStorageRoot {
     }
 }
 
+/// The key prefix as Azure stores it: without the trailing dots of each path
+/// segment. A segment of dots only stays as written.
+fn drop_trailing_dots(key_prefix: &str) -> String {
+    key_prefix
+        .split('/')
+        .map(|segment| match segment.trim_end_matches('.') {
+            "" => segment,
+            name => name,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Prefix-overlap predicate of [`AdlsStorageRoot::overlaps`].
 ///
 /// `None` is treated as the filesystem root — any path overlaps root. Two
 /// `Some` values overlap iff one is a directory prefix of the other (with `/`
 /// boundary handling, so `prefix` does not overlap `prefix-extra`).
+/// Both come without trailing dots in their segments, so `wh.` overlaps `wh`:
+/// Azure stores both in one folder.
 fn key_prefix_overlaps(a: Option<&str>, b: Option<&str>) -> bool {
     if a == b {
         return true;
@@ -1351,5 +1369,66 @@ mod is_overlapping_location_tests {
         let profile4 = create_profile("filesystem", "account", None, None, Some("prefix/sub"));
 
         assert!(profile3.is_overlapping_location(&profile4));
+    }
+
+    #[test]
+    fn test_overlapping_key_prefixes_that_differ_by_trailing_dots() {
+        // Azure drops the trailing dots of every path segment.
+        for (prefix1, prefix2) in [
+            ("wh.", "wh"),
+            ("wh..", "wh"),
+            ("a./b", "a/b/c"),
+            ("a/b.", "a/b"),
+        ] {
+            let profile1 = create_profile("filesystem", "account", None, None, Some(prefix1));
+            let profile2 = create_profile("filesystem", "account", None, None, Some(prefix2));
+
+            assert!(
+                profile1.is_overlapping_location(&profile2),
+                "{prefix1:?} and {prefix2:?}"
+            );
+            assert!(
+                profile2.is_overlapping_location(&profile1),
+                "{prefix2:?} and {prefix1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_non_overlapping_key_prefixes_with_kept_dots() {
+        // A dot inside or at the start of a segment stays. `%2E` reaches Azure as
+        // written, so `wh%2E` is a folder of that name.
+        for (prefix1, prefix2) in [("wh.x", "wh"), (".hidden", "hidden"), ("wh%2E", "wh")] {
+            let profile1 = create_profile("filesystem", "account", None, None, Some(prefix1));
+            let profile2 = create_profile("filesystem", "account", None, None, Some(prefix2));
+
+            assert!(
+                !profile1.is_overlapping_location(&profile2),
+                "{prefix1:?} and {prefix2:?}"
+            );
+            assert!(
+                !profile2.is_overlapping_location(&profile1),
+                "{prefix2:?} and {prefix1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_key_prefix_segments_of_dots_only_stay_as_written() {
+        // `Location` refuses `.` and `..` segments since v0.12.2, so only a warehouse
+        // created before holds one. `...` passes validation.
+        for (prefix1, prefix2) in [(".", ".."), ("...", "...."), ("wh/...", "wh/....")] {
+            let profile1 = create_profile("filesystem", "account", None, None, Some(prefix1));
+            let profile2 = create_profile("filesystem", "account", None, None, Some(prefix2));
+
+            assert!(
+                !profile1.is_overlapping_location(&profile2),
+                "{prefix1:?} and {prefix2:?}"
+            );
+            assert!(
+                !profile2.is_overlapping_location(&profile1),
+                "{prefix2:?} and {prefix1:?}"
+            );
+        }
     }
 }

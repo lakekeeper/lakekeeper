@@ -571,7 +571,8 @@ impl OneLakeProfile {
 
     /// Two `OneLake` profiles overlap if they reference the same workspace +
     /// lakehouse + top-level folder, and one `directory_rel_path` is a
-    /// (directory-bounded) prefix of the other.
+    /// (directory-bounded) prefix of the other once the trailing dots of each
+    /// segment are dropped, as Azure drops them.
     ///
     /// `endpoint_mode` and `authority_host` are intentionally NOT part of the
     /// overlap check: they pick the DNS hostname / AAD authority used to
@@ -1184,6 +1185,17 @@ mod tests {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
         p2.directory_rel_path = Some("my_warehouse/sub".to_string());
+        assert!(p1.is_overlapping_location(&p2));
+        assert!(p2.is_overlapping_location(&p1));
+    }
+
+    #[test]
+    fn test_is_overlapping_rel_path_with_trailing_dot() {
+        // Azure drops the trailing dots of every path segment.
+        let mut p1 = sample_profile();
+        p1.directory_rel_path = Some("x.".to_string());
+        let mut p2 = sample_profile();
+        p2.directory_rel_path = Some("x".to_string());
         assert!(p1.is_overlapping_location(&p2));
         assert!(p2.is_overlapping_location(&p1));
     }
