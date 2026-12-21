@@ -23,6 +23,8 @@ Each run replaces the data in `sales.transactions` in the example's `demo` wareh
 
 The `pg-vexec` service runs the analytics database. The separate `db` service stores Lakekeeper's catalog. Both PyIceberg and PostgreSQL use temporary S3 credentials from Lakekeeper to access the files in Silo. Importing the Iceberg schema creates a read-only PostgreSQL table and leaves the files in Silo.
 
+PostgreSQL shares Lakekeeper's network namespace so it can reach the catalog over HTTP on `127.0.0.1:8181`. Jupyter connects to PostgreSQL through the `pg-vexec` alias on port `5432`. To verify that both names resolve to the same IP address from Jupyter, run `docker compose exec jupyter getent hosts pg-vexec lakekeeper`.
+
 The easiest way to enable automatic vectorization for every connection is to start PostgreSQL with `-c vexec.mode=auto`, as in [docker-compose.yaml](docker-compose.yaml). Applications can use ordinary SQL without running `SET`. The notebook compares the automatic plan with a plan that disables vectorization for one transaction. Look for operations with `Vec` in their names.
 
 The notebook adds a sale while a PostgreSQL transaction is reading the report. Germany's order count stays at 250,000 in that transaction. The next transaction sees 250,001 orders and 1,250 more cents in revenue.

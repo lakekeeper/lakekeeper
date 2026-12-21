@@ -34,6 +34,8 @@ services:
       - "127.0.0.1:8181:8181"
     networks:
       iceberg_net:
+        # PostgreSQL shares Lakekeeper's network namespace. This alias lets
+        # Jupyter reach PostgreSQL at pg-vexec:5432 on the same address.
         aliases: [pg-vexec]
 
   bootstrap:
