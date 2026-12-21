@@ -340,8 +340,9 @@ impl TryFrom<&NamespaceWithParent> for NamespaceNameContext {
 
     fn try_from(value: &NamespaceWithParent) -> Result<Self, Self::Error> {
         Ok(Self {
+            // The stored name, so that a location does not depend on how a request spelled it.
             name: value
-                .requested_namespace_ident()
+                .canonical_ident()
                 .last()
                 .ok_or_else(|| {
                     ErrorModel::internal("Namespace must have a name", "NamespaceNameMissing", None)

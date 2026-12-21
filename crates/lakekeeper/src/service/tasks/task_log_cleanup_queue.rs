@@ -38,6 +38,10 @@ pub(crate) static API_CONFIG: LazyLock<QueueApiConfig> = LazyLock::new(|| QueueA
 
 const DEFAULT_CLEANUP_PERIOD_DAYS: Duration = Duration::days(1);
 const DEFAULT_RETENTION_PERIOD_DAYS: Duration = Duration::days(90);
+/// An ended task's log is kept at least this long.
+const MIN_RETENTION_PERIOD: Duration = Duration::days(1);
+/// An ended task's log is kept at most this long: 100 years.
+const MAX_RETENTION_PERIOD: Duration = Duration::days(36_500);
 const MAX_CLEANUP_PERIOD: Duration = super::MAX_TASK_SCHEDULE_INTERVAL;
 
 pub type TaskLogCleanupTask =
@@ -82,14 +86,15 @@ impl TaskLogCleanupPayload {
 pub struct TaskLogCleanupConfig {
     /// How often to run the cleanup task in ISO8601 duration format. Defaults to once a day (P1D).
     /// Values below 1 day are raised to 1 day; values above 100 years are lowered to 100 years.
-    #[cfg_attr(feature = "open-api", schema(example = "PT1H30M45.5S"))]
+    #[cfg_attr(feature = "open-api", schema(example = "P1D"))]
     #[serde(
         default,
         with = "crate::utils::time_conversion::iso8601_option_duration_serde"
     )]
     cleanup_period: Option<Duration>,
     /// How long to retain task logs before deletion in ISO8601 duration format. Defaults to 90 days.
-    #[cfg_attr(feature = "open-api", schema(example = "PT1H30M45.5S"))]
+    /// Values below 1 day are raised to 1 day; values above 100 years are lowered to 100 years.
+    #[cfg_attr(feature = "open-api", schema(example = "P30D"))]
     #[serde(
         default,
         with = "crate::utils::time_conversion::iso8601_option_duration_serde"
@@ -119,8 +124,22 @@ impl TaskLogCleanupConfig {
 
     #[must_use]
     pub fn retention_period(&self) -> Duration {
-        self.retention_period
-            .unwrap_or(DEFAULT_RETENTION_PERIOD_DAYS)
+        match self.retention_period {
+            Some(period) if period < MIN_RETENTION_PERIOD => {
+                tracing::warn!(
+                    "Specified retention_period {period} is below minimum of {MIN_RETENTION_PERIOD}, using the minimum instead",
+                );
+                MIN_RETENTION_PERIOD
+            }
+            Some(period) if period > MAX_RETENTION_PERIOD => {
+                tracing::warn!(
+                    "Specified retention_period {period} is above maximum of {MAX_RETENTION_PERIOD}, using the maximum instead",
+                );
+                MAX_RETENTION_PERIOD
+            }
+            Some(period) => period,
+            None => DEFAULT_RETENTION_PERIOD_DAYS,
+        }
     }
 }
 impl TaskConfig for TaskLogCleanupConfig {
@@ -437,6 +456,32 @@ mod test {
         "#;
         let config: TaskLogCleanupConfig = from_str(config_json).unwrap();
         assert_eq!(config.cleanup_period(), Duration::days(1));
+    }
+
+    #[test]
+    fn retention_period_below_one_day_is_raised_to_one_day() {
+        let config_json = r#"
+        {"cleanup-period":"P1D","retention-period":"PT23H59M59S"}
+        "#;
+        let config: TaskLogCleanupConfig = from_str(config_json).unwrap();
+        assert_eq!(config.retention_period(), Duration::days(1));
+        assert_eq!(
+            serde_json::to_value(config.effective()).unwrap(),
+            serde_json::json!({"cleanup-period": "P1D", "retention-period": "P1D"})
+        );
+    }
+
+    #[test]
+    fn retention_period_above_100_years_is_lowered_to_100_years() {
+        let config_json = r#"
+        {"cleanup-period":"P1D","retention-period":"P99999999D"}
+        "#;
+        let config: TaskLogCleanupConfig = from_str(config_json).unwrap();
+        assert_eq!(config.retention_period(), Duration::days(36_500));
+        assert_eq!(
+            serde_json::to_value(config.effective()).unwrap(),
+            serde_json::json!({"cleanup-period": "P1D", "retention-period": "P36500D"})
+        );
     }
 
     #[test]

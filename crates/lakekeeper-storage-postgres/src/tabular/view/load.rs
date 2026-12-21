@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    str::FromStr as _,
-    sync::{Arc, LazyLock},
-};
+use std::{collections::HashMap, str::FromStr as _, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use iceberg::{
@@ -382,19 +378,13 @@ fn prepare_version_log(
     }
 }
 
-// Default Namespace is a required field. Yet, some query engines (e.g. Spark) may not send
-// any value for it. In this case, we should return an empty `NamespaceIdent`.
-// `NamespaceIdent` does not allow empty vecs, hence this workaround.
-static EMPTY_NAMESPACE_IDENT: LazyLock<NamespaceIdent> =
-    LazyLock::new(|| serde_json::from_value(serde_json::Value::Array(vec![])).unwrap());
-
 async fn get_default_namespace_ident(
     warehouse_id: WarehouseId,
     default_namespace: Option<NamespaceId>,
     conn: PostgresTransactionType<'_>,
 ) -> Result<NamespaceIdent, CatalogGetNamespaceError> {
     let Some(default_namespace) = default_namespace else {
-        return Ok(EMPTY_NAMESPACE_IDENT.clone());
+        return Ok(NamespaceIdent::empty());
     };
 
     let namespace = PostgresBackend::get_namespace(warehouse_id, default_namespace, conn).await?;
@@ -403,7 +393,7 @@ async fn get_default_namespace_ident(
             tracing::warn!(
                 "Default namespace id '{default_namespace}' not found; returning empty default namespace."
             );
-            EMPTY_NAMESPACE_IDENT.clone()
+            NamespaceIdent::empty()
         },
         |n| n.canonical_ident().clone(),
     );
