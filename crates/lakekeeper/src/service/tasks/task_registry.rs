@@ -17,8 +17,9 @@ use crate::{
 
 pub type ValidatorFn = Arc<dyn Fn(serde_json::Value) -> serde_json::Result<()> + Send + Sync>;
 
-/// Whether a queue is exposed via the schedule endpoint, and (under
-/// `open-api`) what payload schema its request body uses.
+/// Whether a queue is exposed via the schedule endpoint, and whether the task control endpoints
+/// can move its tasks to a later time in the future. Under `open-api`, also what payload schema
+/// the schedule request body uses.
 ///
 /// Folds two coupled fields into one decision so a reader can't end up
 /// with `Disabled` + a meaningless payload schema, or `Enabled` while
@@ -27,10 +28,12 @@ pub type ValidatorFn = Arc<dyn Fn(serde_json::Value) -> serde_json::Result<()> +
 #[derive(Clone)]
 pub enum UserScheduling {
     /// Not exposed via the schedule endpoint. The `OpenAPI` patcher omits
-    /// the queue's path; the endpoint rejects manual scheduling for this
-    /// queue with `400 QueueNotUserSchedulable`. Destructive or
-    /// lifecycle-managed queues (e.g. `tabular_purge`, `tabular_expiration`)
-    /// must use this so they can't be enqueued out-of-band.
+    /// the queue's path, and the endpoint refuses to enqueue a task of this
+    /// queue with `400 QueueNotUserSchedulable`. The task control endpoints
+    /// refuse a `run-at` that moves a task of this queue to a later time in
+    /// the future, with `400 TaskCannotBeMovedLater`. Destructive or
+    /// lifecycle-managed queues (e.g. `tabular_purge`, `soft_deletion`) must
+    /// use this.
     Disabled,
     /// Exposed via the schedule endpoint. `payload_schema` shapes the
     /// per-queue request body: `None` strips the `payload` field;
@@ -48,7 +51,8 @@ pub enum UserScheduling {
 }
 
 impl UserScheduling {
-    /// Whether the queue is exposed via the schedule endpoint.
+    /// Whether the queue is exposed via the schedule endpoint, and whether the task control
+    /// endpoints can move its tasks to a later time in the future.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         !matches!(self, Self::Disabled)
@@ -330,8 +334,9 @@ impl RegisteredTaskQueues {
     }
 
     /// Whether a registered queue accepts manual scheduling via the
-    /// `task-queue/{name}/schedule` endpoint. Returns `None` if the queue is
-    /// not registered.
+    /// `task-queue/{name}/schedule` endpoint, and so whether the task control
+    /// endpoints may move its tasks to a later time in the future. Returns
+    /// `None` if the queue is not registered.
     #[must_use]
     pub async fn is_user_schedulable(&self, queue_name: &TaskQueueName) -> Option<bool> {
         self.queues

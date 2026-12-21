@@ -111,6 +111,8 @@ Behind a connection pooler in transaction or statement pooling mode a session-le
 ALTER ROLE lakekeeper SET search_path = lakekeeper, public;
 ```
 
+A role setting applies only to new connections. Connections the pooler already holds keep the old path, so restart the pooler after the change.
+
 `lakekeeper migrate` refuses to run against the wrong schema, so a misconfigured `search_path` is caught before any data is written. If queries instead start failing with `relation ... does not exist` after a migration that succeeded, the pooler stopped applying the `search_path`: switch it to session pooling, or set the path on the role as above.
 
 Do not set `search_path` through the `options` parameter of the connection URL. It has to be percent-encoded inside the URL, and poolers reject or ignore the parameter, so it fails silently.
