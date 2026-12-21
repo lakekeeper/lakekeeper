@@ -22,7 +22,8 @@ use crate::{
             context::{WarehouseActionSearchTabulars, authz_to_error_no_audit},
         },
         requested_objects::{
-            WarehouseDecisionScope, resolve_parents_of_tabulars, resolve_warehouse_by_id,
+            WarehouseDecisionScope, read_tabular_at_location, resolve_parents_of_tabulars,
+            resolve_warehouse_by_id,
         },
     },
 };
@@ -72,8 +73,7 @@ where
                 .storage_profile
                 .is_allowed_location(&location)
         {
-            search_tabular_by_location::<C>(warehouse_id, location, &context.v1_state.catalog)
-                .await?
+            search_tabular_by_location(&context.v1_state, warehouse_id, &location).await?
         } else {
             search_tabular_by_string::<C>(warehouse_id, request.search, &context.v1_state.catalog)
                 .await?
@@ -138,22 +138,17 @@ where
     }
 }
 
-async fn search_tabular_by_location<C: CatalogStore>(
+async fn search_tabular_by_location<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
     warehouse_id: WarehouseId,
-    location: Location,
-    state: &C::State,
+    location: &Location,
 ) -> Result<Vec<CatalogSearchTabularInfo>> {
-    let info = C::get_tabular_infos_by_s3_location(
-        warehouse_id,
-        &location,
-        TabularListFlags::active(),
-        state.clone(),
-    )
-    .await?
-    .map(|tabular| CatalogSearchTabularInfo {
-        tabular,
-        distance: None,
-    });
+    let info = read_tabular_at_location(state, warehouse_id, location, TabularListFlags::active())
+        .await?
+        .map(|tabular| CatalogSearchTabularInfo {
+            tabular,
+            distance: None,
+        });
     Ok(info.into_iter().collect())
 }
 

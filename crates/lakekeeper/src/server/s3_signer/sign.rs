@@ -34,7 +34,8 @@ use crate::{
             context::authz_to_error_no_audit,
         },
         requested_objects::{
-            WarehouseDecisionScope, resolve_found_tabular_in_warehouse, resolve_warehouse_by_id,
+            WarehouseDecisionScope, read_tabular_at_location, resolve_found_tabular_in_warehouse,
+            resolve_warehouse_by_id,
         },
         secrets::SecretStore,
         storage::{S3Credential, S3Profile, StorageProfile, ValidationError},
@@ -739,14 +740,14 @@ async fn resolve_signable_by_location<C: CatalogStore, A: Authorizer + Clone, S:
     first_location: &S3Location,
     state: &ApiContext<State<A, C, S>>,
 ) -> std::result::Result<Option<SignableTabular>, GetTabularInfoByLocationError> {
-    C::get_tabular_infos_by_s3_location(
+    read_tabular_at_location(
+        &state.v1_state,
         warehouse_id,
         first_location.location(),
         // spark iceberg drops the table and then checks for existence of metadata files
         // which in turn needs to sign HEAD requests for files reachable from the
         // dropped table.
         TabularListFlags::all(),
-        state.v1_state.catalog.clone(),
     )
     .await
     .map(|opt| opt.and_then(SignableTabular::from_view_or_table))
