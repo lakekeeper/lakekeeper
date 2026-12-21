@@ -162,20 +162,19 @@ impl AdlsLocation {
         self.location.scheme()
     }
 
+    /// The path for the request URLs of the `azure_storage_datalake` SDK, percent-encoded
+    /// so that the SDK sends the stored path.
+    ///
+    /// The SDK builds the URL with `Url::join`, which parses the path: it takes `%XX` triplets
+    /// as already encoded (a stored `%41bc` would reach the server as `Abc`), ends the path at
+    /// `?` or `#`, and strips trailing spaces (a stored `t ` would address `t`). So `%`, `?`,
+    /// `#`, spaces and controls are encoded here, for the one decode pass of the server.
+    /// Query parameters take [`Self::path`]: the SDK encodes those itself.
     #[must_use]
     pub fn blob_name(&self) -> String {
-        // The azure_storage_datalake SDK constructs the wire URL via
-        // `Url::join`, which interprets `%XX` triplets in the blob name as
-        // already percent-encoded — so a stored blob name `%41bc` would go
-        // out on the wire as `%41bc` and the server would URL-decode it to
-        // `Abc`, aliasing two distinct keys. To keep the byte-literal model,
-        // pre-encode `%` (and the other URL-syntactic chars `?`/`#`) here so
-        // the SDK's join produces the right wire bytes for one server-side
-        // decode pass to land on our intended key.
         use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-        const SDK_ESCAPE: &AsciiSet = &CONTROLS.add(b'%').add(b'?').add(b'#');
-        let path = self.location.path().unwrap_or_default();
-        utf8_percent_encode(path, SDK_ESCAPE).to_string()
+        const SDK_ESCAPE: &AsciiSet = &CONTROLS.add(b'%').add(b'?').add(b'#').add(b' ');
+        utf8_percent_encode(self.path(), SDK_ESCAPE).to_string()
     }
 
     /// The path within the filesystem as stored, not encoded.
