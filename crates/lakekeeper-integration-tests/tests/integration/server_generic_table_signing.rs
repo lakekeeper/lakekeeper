@@ -37,7 +37,7 @@ use lakekeeper::{
             AllowAllAuthorizer, Authorizer, CatalogGenericTableAction, CatalogTableAction,
             tests::HidingAuthorizer,
         },
-        events::{AuthorizationFailureReason, EventListener},
+        events::{AuthorizationFailureReason, EventListener, context::EntityType},
         storage::{
             S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
             s3::S3AccessKeyCredential,
@@ -47,7 +47,7 @@ use lakekeeper::{
 };
 use lakekeeper_integration_tests::{
     CapturingAuthzListener, assert_view_response_without_storage_access, create_table_request,
-    get_api_context, random_request_metadata,
+    drop_table, get_api_context, random_request_metadata,
 };
 use lakekeeper_io::Location;
 use lakekeeper_storage_postgres::{
@@ -867,11 +867,17 @@ async fn test_sign_iceberg_table_is_unaffected(pool: PgPool) {
     assert_eq!(err.error.r#type, "TableActionForbidden", "{err:?}");
 }
 
-/// A URI that is not under any tabular's location must still be rejected.
+/// A URI that is not under any tabular's location must still be rejected. The record is a
+/// denial under the table location, for a resource that was not found.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_sign_generic_table_rejects_foreign_location(pool: PgPool) {
     let (ctx, namespace_name, warehouse_id) = setup(pool, AllowAllAuthorizer::default()).await;
     create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
 
     let foreign: url::Url = format!("{ENDPOINT}/{BUCKET}/not-a-table/file.bin")
         .parse()
@@ -883,6 +889,16 @@ async fn test_sign_generic_table_rejects_foreign_location(pool: PgPool) {
 
     assert_eq!(err.error.code, StatusCode::BAD_REQUEST, "{err:?}");
     assert_eq!(err.error.r#type, "NoSuchTableLocationException", "{err:?}");
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::ResourceNotFound]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::Table]]
+    );
+    assert_eq!(listener.failure_entity_types(), vec![None]);
 }
 
 /// Views are not signable — including through the table-scoped route, which now
@@ -1439,4 +1455,131 @@ async fn signer_refreshes_parents_to_the_table_versions(pool: PgPool) {
         assert_eq!(refreshed.version, renamed.version, "{new_name}");
         assert_eq!(refreshed.name, new_name);
     }
+}
+
+/// An Iceberg table the caller cannot see answers like no table at the location, by location,
+/// by id and by name. Each request writes one denial under the table location, and the record
+/// keeps the reason.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_hidden_iceberg_table_answers_like_no_table_at_the_location(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, namespace_name, warehouse_id) = setup(pool, authz.clone()).await;
+    let (table_id, location) =
+        create_catalog_table(&ctx, &namespace_name, warehouse_id, "hidden").await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    authz.hide(&format!("table:{warehouse_id}/{table_id}"));
+
+    let by_name = TableIdent::new(namespace(&namespace_name), "hidden".to_string());
+    let targets = [
+        SignTarget::FromRequestUri,
+        SignTarget::TabularId(*table_id),
+        SignTarget::Table(Box::new(by_name)),
+    ];
+    let mut answers = Vec::new();
+    for target in targets {
+        let err = CatalogServer::sign(
+            Some(Prefix(warehouse_id.to_string())),
+            target,
+            sign_request(Method::GET, sign_url(location.as_ref(), "data/file.bin")),
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .expect_err("a hidden table must not be signable");
+        answers.push((err.error.code, err.error.r#type, err.error.message));
+    }
+
+    let message = format!(
+        "Table does not exist or user does not have permission to view it at location `{location}/data/file.bin` in warehouse `{warehouse_id}`"
+    );
+    assert_eq!(
+        answers,
+        vec![
+            (
+                StatusCode::BAD_REQUEST.as_u16(),
+                "NoSuchTableLocationException".to_string(),
+                message
+            );
+            3
+        ]
+    );
+    assert_eq!(listener.settled_counts(0, 3).await, (0, 3));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::CannotSeeResource; 3]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::Table]; 3]
+    );
+    assert_eq!(listener.failure_entity_types(), vec![None; 3]);
+}
+
+/// A failing read of the tabular at the location answers with the store's error and writes
+/// one denial under the table location. The authorizer reads no tags, and the first request
+/// puts the warehouse in the cache, so the read of the tabular is the first one that needs the
+/// closed pool.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_tabular_read_is_recorded_under_the_table_location(pool: PgPool) {
+    let (ctx, namespace_name, warehouse_id) =
+        setup(pool.clone(), AllowAllAuthorizer::default()).await;
+    let (_, location) = create_catalog_table(&ctx, &namespace_name, warehouse_id, "orders").await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, location.as_ref(), Method::GET)
+        .await
+        .expect("the table signs while the pool is open");
+    assert_signed(&response);
+
+    pool.close().await;
+    let err = sign_warehouse_scoped(&ctx, warehouse_id, location.as_ref(), Method::GET)
+        .await
+        .expect_err("a failing read must not sign");
+
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            "CatalogBackendError"
+        )
+    );
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::InternalCatalogError]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::Table]]
+    );
+}
+
+/// Spark drops a table and then checks that its files are gone, with HEAD requests that the
+/// signer signs by location: a soft-dropped table still signs.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_soft_dropped_table_signs_by_location(pool: PgPool) {
+    let (ctx, namespace_name, warehouse_id) = setup(pool, AllowAllAuthorizer::default()).await;
+    let (_, location) = create_catalog_table(&ctx, &namespace_name, warehouse_id, "dropped").await;
+    drop_table(
+        ctx.clone(),
+        &warehouse_id.to_string(),
+        &namespace_name,
+        "dropped",
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let (_, response) = sign_warehouse_scoped(&ctx, warehouse_id, location.as_ref(), Method::HEAD)
+        .await
+        .expect("a soft-dropped table signs by location");
+    assert_signed(&response);
 }

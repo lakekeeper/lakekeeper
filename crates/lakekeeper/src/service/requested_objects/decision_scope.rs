@@ -8,7 +8,9 @@
 //! `test-utils` feature: `new_for_tests` reads the tags of the scope's objects as a resolve
 //! does, with no tag on any of them, and `with_tags_for_tests` puts tags on them.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+
+use lakekeeper_io::s3::S3Location;
 
 use super::{ArcTagsOfRequestedObjects, MissingObject, ObjectBatchDecisionScope};
 #[cfg(feature = "test-utils")]
@@ -334,6 +336,37 @@ impl<T: BasicTabularInfo, I> TabularDecisionScope<T, I> {
 
 impl<T, I: Clone + std::fmt::Debug + Send + Sync> DecisionScope for TabularDecisionScope<T, I> {
     type Requested = I;
+    type Missing = MissingObject<Self::Requested>;
+}
+
+/// A table or generic table that a sign request found at `location`, for a decision on it.
+/// The request named the location, so a missing or hidden tabular answers like no tabular at
+/// the location.
+#[derive(Debug, Clone)]
+pub struct TabularAtLocationDecisionScope<S> {
+    tabular: S,
+    location: Arc<S3Location>,
+}
+
+/// The decision scope of a table a sign request found at a location.
+pub type TableAtLocationDecisionScope = TabularAtLocationDecisionScope<TableDecisionScope>;
+/// The decision scope of a generic table a sign request found at a location.
+pub type GenericTableAtLocationDecisionScope =
+    TabularAtLocationDecisionScope<GenericTableDecisionScope>;
+
+impl<S> TabularAtLocationDecisionScope<S> {
+    pub(in crate::service) fn new(tabular: S, location: Arc<S3Location>) -> Self {
+        Self { tabular, location }
+    }
+
+    /// The scope of the tabular, and the location the request named.
+    pub(in crate::service) fn into_parts(self) -> (S, Arc<S3Location>) {
+        (self.tabular, self.location)
+    }
+}
+
+impl<S> DecisionScope for TabularAtLocationDecisionScope<S> {
+    type Requested = Arc<S3Location>;
     type Missing = MissingObject<Self::Requested>;
 }
 

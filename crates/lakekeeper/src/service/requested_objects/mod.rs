@@ -20,7 +20,8 @@
 //! - The `CachePolicy` of a resolve that names a namespace is the namespace's. The warehouse
 //!   above that namespace loads through the cache.
 //! - They run inside the block whose result the record call records, so a failing store is
-//!   recorded.
+//!   recorded. [`resolve_signable_tabular`] picks the record by what it finds, so it runs
+//!   before the record and carries a failing read into the record it picks.
 //! - They never run inside an open transaction.
 
 mod awaiting_authorization;
@@ -31,6 +32,7 @@ mod for_user;
 mod grantees;
 mod in_project;
 mod load_chain;
+mod signable;
 mod tags;
 
 use std::collections::{HashMap, HashSet};
@@ -51,9 +53,10 @@ pub use self::{
     },
     checked_objects::{CheckedObjectsDecisionScope, resolve_checked_objects},
     decision_scope::{
-        DecisionScope, GenericTableDecisionScope, ListedWarehousesDecisionScope, MissingRole,
-        NamespaceDecisionScope, RoleDecisionScope, TableDecisionScope, TabularDecisionScope,
-        ViewDecisionScope, WarehouseDecisionScope,
+        DecisionScope, GenericTableAtLocationDecisionScope, GenericTableDecisionScope,
+        ListedWarehousesDecisionScope, MissingRole, NamespaceDecisionScope, RoleDecisionScope,
+        TableAtLocationDecisionScope, TableDecisionScope, TabularAtLocationDecisionScope,
+        TabularDecisionScope, ViewDecisionScope, WarehouseDecisionScope,
     },
     for_user::{ResolveForUserError, resolve_for_user, resolve_for_user_roles},
     grantees::{resolve_grantee_in_project, resolve_grantee_roles},
@@ -63,6 +66,7 @@ pub use self::{
         resolve_warehouse_in_project,
     },
     load_chain::{LoadChain, RequestedLoadChain, TargetTags, resolve_load_chain},
+    signable::{SignableTabular, resolve_signable_tabular},
     tags::{ArcTagsOfRequestedObjects, TagTargetNotRead, TagsOfRequestedObjects, tag_ancestors},
 };
 pub(in crate::service) use self::{
@@ -96,6 +100,7 @@ pub enum ResolveRequestedObjectsError {
     GetWarehouse(CatalogGetWarehouseByIdError),
     GetNamespace(CatalogGetNamespaceError),
     GetTabular(GetTabularInfoError),
+    GetTabularAtLocation(GetTabularInfoByLocationError),
     ReadTags(CatalogBackendError),
     GetRoles(ListRolesError),
 }
@@ -106,6 +111,7 @@ impl From<ResolveRequestedObjectsError> for ErrorModel {
             ResolveRequestedObjectsError::GetWarehouse(e) => e.into(),
             ResolveRequestedObjectsError::GetNamespace(e) => e.into(),
             ResolveRequestedObjectsError::GetTabular(e) => e.into(),
+            ResolveRequestedObjectsError::GetTabularAtLocation(e) => e.into(),
             ResolveRequestedObjectsError::ReadTags(e) => e.into(),
             ResolveRequestedObjectsError::GetRoles(e) => e.into(),
         }

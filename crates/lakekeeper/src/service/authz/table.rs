@@ -23,7 +23,8 @@ use crate::{
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
             CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
+            CatalogWarehouseAction, IsAllowedActionError, MustUse, ReadsGrants,
+            RefusalAnsweredAsNotFound, UserOrRole,
             access_check::ActingPrincipal,
             answer_for_cancelled_task, answer_for_task,
             hiding_rules::Refusal,
@@ -42,7 +43,8 @@ use crate::{
         },
         requested_objects::{
             AwaitingAuthorization, FoundOrMissing, LoadChain, MissingObject, NamedTabular,
-            ObjectBatchDecisionScope, TableDecisionScope, WarehouseDecisionScope,
+            ObjectBatchDecisionScope, TableAtLocationDecisionScope, TableDecisionScope,
+            WarehouseDecisionScope,
         },
         storage::StoragePermissions,
         tasks::TaskId,
@@ -221,6 +223,8 @@ pub struct AuthZCannotSeeTableLocation {
     warehouse_id: WarehouseId,
     table_location: Arc<S3Location>,
     is_not_found: bool,
+    /// The type of the missing parent, if the tabular at the location was not reached.
+    failure_entity_type: Option<EntityType>,
 }
 impl AuthZCannotSeeTableLocation {
     #[must_use]
@@ -233,6 +237,23 @@ impl AuthZCannotSeeTableLocation {
             warehouse_id,
             table_location,
             is_not_found,
+            failure_entity_type: None,
+        }
+    }
+
+    /// "No table at the location" for a sign request whose tabular is missing, or whose
+    /// warehouse or namespace is missing. The record names the missing parent.
+    #[must_use]
+    pub fn new_missing(missing: MissingObject<Arc<S3Location>>) -> Self {
+        let failure_entity_type = missing.missing_parent();
+        let is_not_found = !missing.is_hidden();
+        Self {
+            failure_entity_type,
+            ..Self::new(
+                missing.warehouse_id(),
+                missing.into_requested(),
+                is_not_found,
+            )
         }
     }
 
@@ -252,6 +273,7 @@ impl AuthorizationFailureSource for AuthZCannotSeeTableLocation {
             warehouse_id,
             table_location,
             is_not_found: _,
+            failure_entity_type: _,
         } = self;
         ErrorModel::bad_request(
             format!(
@@ -261,12 +283,33 @@ impl AuthorizationFailureSource for AuthZCannotSeeTableLocation {
             None,
         )
     }
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        self.failure_entity_type
+    }
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         if self.is_not_found {
             AuthorizationFailureReason::ResourceNotFound
         } else {
             AuthorizationFailureReason::CannotSeeResource
         }
+    }
+}
+
+/// `refusal` of a tabular that a sign request found at `location`, answered like no tabular
+/// at the location when the tabular is missing or hidden from the caller, so that the answer
+/// does not tell that one is there. The record keeps the reason.
+pub(super) fn answer_at_location(
+    warehouse_id: WarehouseId,
+    location: Arc<S3Location>,
+    refusal: AuthZError,
+) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let answer = AuthZCannotSeeTableLocation::new_not_found(warehouse_id, location);
+            RefusalAnsweredAsNotFound::new(answer, reason, refusal.failure_entity_type()).into()
+        }
+        _ => refusal,
     }
 }
 // ------------------ Action Forbidden Error ------------------
@@ -431,6 +474,24 @@ pub trait AuthZTableOps: Authorizer {
             &[action.into()],
         )
         .await
+    }
+
+    /// Requires `action` on the table that a sign request found at a location, as
+    /// [`Self::require_table_action`] does. A missing table, or one the caller cannot see,
+    /// answers like no table at the location; the record keeps the reason.
+    async fn require_table_action_at_location(
+        &self,
+        metadata: &RequestMetadata,
+        table: AwaitingAuthorization<TableAtLocationDecisionScope>,
+        action: impl Into<Self::TableAction> + Send,
+    ) -> Result<TableDecisionScope, AuthZError> {
+        let (table, location) = table
+            .open_or(AuthZCannotSeeTableLocation::new_missing)?
+            .into_parts();
+        let warehouse_id = table.warehouse().warehouse_id;
+        self.require_table_action(metadata, table.into(), action)
+            .await
+            .map_err(|refusal| answer_at_location(warehouse_id, location, refusal.into()))
     }
 
     /// Decides each of `actions` on the table for `for_user`, or for the caller if `None`,
@@ -860,5 +921,75 @@ impl<I: AuthZGenericTableInfo, A> std::fmt::Debug for ActionOnGenericTable<'_, I
             .field("info", &format!("<{}>", std::any::type_name::<I>()))
             .field("action", &std::any::type_name::<A>())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use AuthorizationFailureReason::{CannotSeeResource, ResourceNotFound};
+
+    use super::*;
+    use crate::service::{UserId, authz::tests::HidingAuthorizer};
+
+    /// A sign request with no table at its location, or with a table below a missing or
+    /// unreachable parent, answers like no table at the location. The record keeps the reason
+    /// and names the missing parent.
+    #[tokio::test]
+    async fn test_a_missing_table_at_a_location_answers_like_no_table_there() {
+        let caller = RequestMetadata::test_user(UserId::new_unchecked("test", "caller"));
+        let warehouse_id = WarehouseId::new_random();
+        let location = Arc::new(
+            S3Location::try_from_str("s3://bucket/ns/orders/data/a.parquet", false).unwrap(),
+        );
+        let message = format!(
+            "Table does not exist or user does not have permission to view it at location `{location}` in warehouse `{warehouse_id}`"
+        );
+
+        // (case, the table, the reason, the missing parent)
+        let cases = [
+            (
+                "no table at the location",
+                AwaitingAuthorization::missing(warehouse_id, location.clone()),
+                ResourceNotFound,
+                None,
+            ),
+            (
+                "the namespace of the table is missing",
+                AwaitingAuthorization::missing_parent(
+                    EntityType::Namespace,
+                    warehouse_id,
+                    location.clone(),
+                ),
+                ResourceNotFound,
+                Some(EntityType::Namespace),
+            ),
+            (
+                "the warehouse of the table is out of reach",
+                AwaitingAuthorization::hidden(
+                    Some(EntityType::Warehouse),
+                    warehouse_id,
+                    location.clone(),
+                ),
+                CannotSeeResource,
+                Some(EntityType::Warehouse),
+            ),
+        ];
+        for (case, table, reason, missing_parent) in cases {
+            let refusal = HidingAuthorizer::new()
+                .require_table_action_at_location(&caller, table, CatalogTableAction::ReadData)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refusal.to_failure_reason(), refusal.failure_entity_type()),
+                (reason, missing_parent),
+                "{case}"
+            );
+            let model = refusal.into_error_model();
+            assert_eq!(
+                (model.code, model.r#type.as_str(), model.message.as_str()),
+                (400, "NoSuchTableLocationException", message.as_str()),
+                "{case}"
+            );
+        }
     }
 }

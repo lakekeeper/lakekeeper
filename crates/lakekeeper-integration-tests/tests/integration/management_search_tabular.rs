@@ -12,7 +12,7 @@ use lakekeeper::{
     service::{State, authz::AllowAllAuthorizer},
 };
 use lakekeeper_integration_tests::{
-    create_ns, create_table, memory_io_profile, random_request_metadata, setup,
+    create_ns, create_table, drop_table, memory_io_profile, random_request_metadata, setup,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use sqlx::PgPool;
@@ -21,12 +21,20 @@ type TestApiContext = ApiContext<State<AllowAllAuthorizer, PostgresBackend, Secr
 
 /// A warehouse with the namespace `sales`, returning the context and the warehouse id.
 async fn sales_warehouse(pool: PgPool) -> (TestApiContext, WarehouseId) {
+    sales_warehouse_with(pool, TabularDeleteProfile::Hard {}).await
+}
+
+/// A warehouse with the namespace `sales` and the delete profile `delete_profile`.
+async fn sales_warehouse_with(
+    pool: PgPool,
+    delete_profile: TabularDeleteProfile,
+) -> (TestApiContext, WarehouseId) {
     let (ctx, warehouse) = setup(
         pool,
         memory_io_profile(),
         None,
         AllowAllAuthorizer::default(),
-        TabularDeleteProfile::Hard {},
+        delete_profile,
         None,
         1,
         None,
@@ -128,4 +136,25 @@ async fn test_search_tabular_by_name_that_looks_like_a_url(pool: PgPool) {
     assert_eq!(names, vec![(vec!["sales".to_string()], "http://feed")]);
     // Found by the name search, which ranks by distance; a location match carries none.
     assert!(found[0].2.is_some(), "{found:?}");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn a_search_by_location_skips_a_soft_dropped_table(pool: PgPool) {
+    let soft = TabularDeleteProfile::Soft {
+        expiration_seconds: chrono::Duration::seconds(3600),
+    };
+    let (ctx, warehouse_id) = sales_warehouse_with(pool, soft).await;
+    let prefix = warehouse_id.to_string();
+    let orders = create_table(ctx.clone(), &prefix, "sales", "orders", false)
+        .await
+        .unwrap();
+    drop_table(ctx.clone(), &prefix, "sales", "orders", None, false)
+        .await
+        .unwrap();
+
+    let data_file = format!(
+        "{}/data/00000-0-0195f1c2-7a4e-7c3b-9d1f-2b6c8e4a0f13-00001.parquet",
+        orders.metadata.location().trim_end_matches('/')
+    );
+    assert_eq!(search(ctx, warehouse_id, &data_file).await, vec![]);
 }
