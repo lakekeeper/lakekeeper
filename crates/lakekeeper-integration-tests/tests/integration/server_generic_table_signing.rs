@@ -1561,6 +1561,53 @@ async fn a_failing_tabular_read_is_recorded_under_the_table_location(pool: PgPoo
     );
 }
 
+/// A read that fails after a generic table was found is recorded under the generic table, by
+/// location and by id. The namespace row no longer decodes, and its new version makes a cached
+/// namespace stale, so the read of the namespace fails.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_read_after_a_generic_table_was_found_is_recorded_under_it(pool: PgPool) {
+    let (ctx, namespace_name, warehouse_id) =
+        setup(pool.clone(), AllowAllAuthorizer::default()).await;
+    let location = create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+    let tabular_id = generic_table_id(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    sqlx::query(
+        "UPDATE namespace SET namespace_properties = '[1]'::jsonb, version = version + 1 WHERE warehouse_id = $1",
+    )
+    .bind(*warehouse_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let by_location = sign_warehouse_scoped(&ctx, warehouse_id, &location, Method::GET).await;
+    let by_id = sign_table_scoped(&ctx, warehouse_id, tabular_id, &location, Method::GET).await;
+
+    for (case, result) in [("by location", by_location), ("by id", by_id)] {
+        let err = result.expect_err("a failing read must not sign");
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                "CatalogBackendError"
+            ),
+            "{case}"
+        );
+    }
+    assert_eq!(listener.settled_counts(0, 2).await, (0, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::InternalCatalogError; 2]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::GenericTable]; 2]
+    );
+}
+
 /// Spark drops a table and then checks that its files are gone, with HEAD requests that the
 /// signer signs by location: a soft-dropped table still signs.
 #[lakekeeper_storage_postgres::db_test]
