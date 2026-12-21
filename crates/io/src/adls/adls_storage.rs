@@ -129,7 +129,9 @@ impl AdlsStorage {
 
         let client = self.get_filesystem_client(&adls_location)?;
 
-        let mut list_op = client.list_paths().directory(adls_location.blob_name());
+        let mut list_op = client
+            .list_paths()
+            .directory(adls_location.path().to_string());
 
         // Set maximum results per page if requested.
         // By default, ADLS returns 5000 items per page.
@@ -2009,13 +2011,59 @@ mod tests {
         );
     }
 
+    /// The URI of each request an endpoint received.
+    type RequestUris = Arc<std::sync::Mutex<Vec<axum::http::Uri>>>;
+
+    /// Storage of account `account` whose endpoint answers every request with `status` and
+    /// records its URI.
+    async fn uri_recording_storage(status: axum::http::StatusCode) -> (AdlsStorage, RequestUris) {
+        let uris = RequestUris::default();
+        let app = axum::Router::new().fallback({
+            let uris = uris.clone();
+            move |uri: axum::http::Uri| {
+                uris.lock().unwrap().push(uri);
+                std::future::ready(status)
+            }
+        });
+        (storage_serving("account", app).await.0, uris)
+    }
+
+    /// A listing names its directory in a query parameter, which the SDK encodes itself.
+    #[tokio::test]
+    async fn list_asks_for_the_directory_it_was_given() {
+        let (storage, uris) = uri_recording_storage(axum::http::StatusCode::NOT_FOUND).await;
+
+        let pages: Vec<_> = storage
+            .list(
+                "abfss://filesystem@account.dfs.core.windows.net/p/x y%41",
+                None,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        assert!(pages.iter().all(Result::is_ok), "{pages:?}");
+        let directories: Vec<_> = uris
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|uri| {
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .find(|(name, _)| name == "directory")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect();
+        assert_eq!(directories, vec![Some("p/x y%41/".to_string())]);
+    }
+
     /// Tests against the ADLS account configured via `LAKEKEEPER_TEST__AZURE_*`.
     mod azure_integration_tests {
         use super::*;
         use crate::{adls::AzureClientCredentialsAuth, error::read_error_kind};
 
-        /// Storage of the test account and a fresh path in its test filesystem.
-        async fn storage_and_path() -> (AdlsStorage, String) {
+        /// Storage of the test account and a fresh folder in its test filesystem.
+        async fn storage_and_folder() -> (AdlsStorage, String) {
             let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} not set"));
             let account = var("LAKEKEEPER_TEST__AZURE_STORAGE_ACCOUNT_NAME");
             let filesystem = var("LAKEKEEPER_TEST__AZURE_STORAGE_FILESYSTEM");
@@ -2032,11 +2080,42 @@ mod tests {
             }))
             .await
             .unwrap();
-            let path = format!(
-                "abfss://{filesystem}@{account}.dfs.core.windows.net/lakekeeper-io-unit-tests/{}/file",
+            let folder = format!(
+                "abfss://{filesystem}@{account}.dfs.core.windows.net/lakekeeper-io-unit-tests/{}",
                 uuid::Uuid::new_v4()
             );
-            (storage, path)
+            (storage, folder)
+        }
+
+        /// A listing finds the files of a directory whose name holds a `%` escape: the
+        /// directory goes into the query as written.
+        #[tokio::test]
+        async fn list_finds_the_files_of_a_directory_with_an_escape_in_its_name() {
+            let (storage, folder) = storage_and_folder().await;
+            let file = format!("{folder}/a%41/file");
+            storage
+                .write(&file, Bytes::from_static(b"content"))
+                .await
+                .unwrap();
+
+            let listed = match storage.list(&format!("{folder}/a%41"), None).await {
+                Ok(pages) => pages
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map(|pages| {
+                        pages
+                            .into_iter()
+                            .flatten()
+                            .map(|info| info.location().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let cleanup = storage.remove_all(&folder).await;
+
+            assert_eq!(listed, Ok(vec![file]));
+            cleanup.unwrap();
         }
 
         /// The chunks after the first window are pinned to the window's `ETag`,
@@ -2044,7 +2123,8 @@ mod tests {
         /// return the new bytes.
         #[tokio::test]
         async fn a_chunk_pinned_to_an_overwritten_etag_fails() {
-            let (storage, path) = storage_and_path().await;
+            let (storage, folder) = storage_and_folder().await;
+            let path = format!("{folder}/file");
             let location = AdlsLocation::try_from_str(&path, true).unwrap();
             let client = storage.get_file_client(&location).unwrap();
 

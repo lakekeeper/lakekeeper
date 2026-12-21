@@ -178,6 +178,12 @@ impl AdlsLocation {
         utf8_percent_encode(path, SDK_ESCAPE).to_string()
     }
 
+    /// The path within the filesystem as stored, not encoded.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        self.location.path().unwrap_or_default()
+    }
+
     /// Create a new `AdlsLocation` from a Location.
     ///
     /// If `allow_variants` is set to true, `wasbs://` schemes are allowed.
