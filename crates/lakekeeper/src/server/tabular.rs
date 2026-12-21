@@ -484,12 +484,13 @@ pub(super) fn determine_tabular_location(
             let namespace_path = NamespacePath::new(namespace_name_contexts);
             storage_profile
                 .default_namespace_location(&namespace_path)
-                .map_err(|e| {
-                    ErrorModel::internal(
+                .map_err(|e| match e {
+                    ValidationError::InvalidLocation(_) => ErrorModel::from(e),
+                    e => ErrorModel::internal(
                         "Failed to generate default namespace location",
                         "InvalidDefaultNamespaceLocation",
                         Some(Box::new(e)),
-                    )
+                    ),
                 })?
         };
 
@@ -691,6 +692,63 @@ mod tests {
         assert_eq!(code(ErrorKind::RateLimited), 503);
         assert_eq!(code(ErrorKind::PermissionDenied), 400);
         assert_eq!(code(ErrorKind::Unexpected), 400);
+    }
+
+    #[test]
+    fn a_derived_namespace_location_that_ends_with_a_dot_is_a_bad_request() {
+        use crate::service::{
+            Namespace, NamespaceWithParent, TableId,
+            storage::{GenericAdlsProfile, storage_layout::StorageLayout},
+        };
+
+        let storage_profile = StorageProfile::Adls(GenericAdlsProfile {
+            filesystem: "filesystem".to_string(),
+            key_prefix: Some("test_prefix".to_string()),
+            account_name: "account".to_string(),
+            authority_host: None,
+            host: None,
+            sas_token_validity_seconds: None,
+            allow_alternative_protocols: false,
+            sas_enabled: true,
+            storage_layout: Some(
+                StorageLayout::try_new_full("{name}.".to_string(), "{uuid}".to_string()).unwrap(),
+            ),
+        });
+        let namespace_hierarchy = NamespaceHierarchy {
+            namespace: NamespaceWithParent {
+                namespace: Arc::new(Namespace {
+                    namespace_ident: NamespaceIdent::new("sales".to_string()),
+                    namespace_id: NamespaceId::new_random(),
+                    warehouse_id: WarehouseId::new_random(),
+                    protected: false,
+                    properties: None,
+                    created_at: chrono::Utc::now(),
+                    updated_at: None,
+                    version: 0.into(),
+                }),
+                parent: None,
+                requested_ident: None,
+            },
+            parents: vec![],
+        };
+        let table_ident =
+            TableIdent::new(NamespaceIdent::new("sales".to_string()), "t".to_string());
+        let error = determine_tabular_location(
+            &namespace_hierarchy,
+            None,
+            TabularId::Table(TableId::new_random()),
+            &table_ident,
+            &storage_profile,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (error.code, error.r#type.as_str(), error.message.as_str()),
+            (
+                400,
+                "InvalidLocation",
+                "Invalid location `abfss://filesystem@account.dfs.core.windows.net/test_prefix/sales.`. Context: []. Source: ADLS path segment `sales.` must not end with a dot: Azure drops trailing dots, so the path would address another directory."
+            )
+        );
     }
 
     /// The whole point is to fail closed, so the two directions are pinned separately.
