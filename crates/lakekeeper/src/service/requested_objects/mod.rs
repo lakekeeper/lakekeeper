@@ -5,8 +5,8 @@
 //! open. A missing object is a fact that the decision answers; only a failing store is an
 //! error. They never ask for a decision. The for-user and the grantees are the exception: no
 //! decision is about them, so [`resolve_for_user`] and [`resolve_for_user_roles`] answer an
-//! unknown role themselves, a grant write below the server answers after the decision for a
-//! written role that [`resolve_grantee_roles`] leaves out or that belongs to another project,
+//! unknown role themselves, a grant write answers after the decision for a written role that
+//! [`resolve_grantee_roles`] leaves out, and below the server also for one of another project,
 //! and a subtree listing or revoke answers after the decision for a role principal
 //! [`resolve_grantee_in_project`] does not find.
 //!

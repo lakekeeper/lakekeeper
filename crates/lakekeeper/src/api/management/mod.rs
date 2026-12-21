@@ -1413,7 +1413,8 @@ pub mod v1 {
     ///
     /// Where grants are stored in the catalog, server grants go to users only and a
     /// write naming a role is refused with `400 ServerGrantToRole`. An authorizer that
-    /// keeps its own grants (OpenFGA) accepts roles.
+    /// keeps its own grants (OpenFGA) accepts a role of any project, and a role that does not
+    /// exist is refused with `400 GrantRoleNotFound`.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "grant",

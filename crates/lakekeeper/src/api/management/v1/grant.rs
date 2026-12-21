@@ -928,10 +928,38 @@ fn validate_write_principals(
     Ok(())
 }
 
+/// Refuses a server grant to a role that does not exist. A server grant names no project,
+/// so a role of any project may hold one. Checked on writes only, like
+/// [`validate_write_principals`], and from the same resolution.
+fn validate_server_write_roles(
+    request: &ApplyGrantsRequest,
+    grantee_roles: &HashMap<RoleId, ArcRole>,
+) -> Result<()> {
+    let unknown = request
+        .writes
+        .iter()
+        .find_map(|entry| match &entry.principal {
+            UserOrRole::Role(assignee) => {
+                let role_id = assignee.role_id();
+                (!grantee_roles.contains_key(&role_id)).then_some(role_id)
+            }
+            UserOrRole::User(_) => None,
+        });
+    if let Some(unknown) = unknown {
+        return Err(bad_request(
+            format!("Role `{unknown}` does not exist"),
+            "GrantRoleNotFound",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Refuses a server grant to a role where grants are stored in the catalog. Roles belong
 /// to a project, so a role holding a server grant would hand server-wide authority to
 /// whoever manages that project's role members. An authorizer that keeps its own grants
-/// follows its own model, so its two grant surfaces agree. Deletes stay allowed.
+/// follows its own model and accepts roles at the server, as its own assignment routes do.
+/// Deletes stay allowed.
 fn validate_server_write_principals<A: Authorizer>(
     authorizer: &A,
     request: &ApplyGrantsRequest,
@@ -2238,10 +2266,15 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 &request,
                 &grantee_roles,
             )
-            .await
+            .await?;
+            Ok::<_, AuthZError>(grantee_roles)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, grantee_roles) = event_ctx.record_authorization_result(authz_result)?;
+
+        // After the decision, as below the server. Reached only where an authorizer keeps
+        // its own grants: elsewhere a role write was refused before the decision.
+        validate_server_write_roles(&request, &grantee_roles)?;
 
         apply_and_emit::<A, C>(
             authorizer,
