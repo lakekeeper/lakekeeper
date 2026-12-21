@@ -129,7 +129,7 @@ A warehouse with such a `key-prefix` has to be created again, and it is unavaila
 2. Note the namespaces with their properties, the definitions of views and generic tables, and the grants.
 3. Drop every table, view and generic table with `purgeRequested=false` and `force=true`, so that no soft-deletion task blocks the warehouse deletion. Then drop the namespaces and delete the warehouse. A warehouse that still has namespaces cannot be deleted.
 4. Create the warehouse at the prefix without the dot. Lakekeeper refuses it while the old warehouse exists in the same project, because both name the same folder.
-5. Create the namespaces again, register the tables, create the views and generic tables again, and grant again.
+5. Create the namespaces again without their old `location` property, so that Lakekeeper derives it from the new prefix. A location that you give a namespace, a view or a generic table must lie below the new prefix. Then register the tables, create the views and generic tables again, and grant again.
 
 ## Updating the Storage Profile
 
