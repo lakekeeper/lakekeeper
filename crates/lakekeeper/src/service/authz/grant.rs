@@ -1014,7 +1014,7 @@ pub struct GrantAuthorityCheck<'a> {
     ///   alone;
     /// - a revoke whose role the catalog could not resolve. Grants cascade with their
     ///   role, so the revoke is already a no-op; the gate runs before that is known, and
-    ///   the resolution ahead of it deliberately cannot fail, because refusing there
+    ///   the resolution ahead of it refuses no unknown role, because refusing there
     ///   would let an unauthorized caller probe which roles exist. A write naming such a
     ///   role is still rejected, just after the gate.
     ///

@@ -37,8 +37,9 @@ use lakekeeper::{
     server::CatalogServer,
     service::{
         CatalogGrantOps as _, CatalogNamespaceOps as _, CatalogStore, CatalogWarehouseOps as _,
-        RoleId, State, TagScope, TagValueKind, Transaction, UserId, UserUpsertMode,
-        WarehouseStatus, WriteTransaction,
+        GenericTableId, NamespaceId, RoleId, State, TableId, TagDefinitionId, TagScope,
+        TagValueKind, Transaction, UserId, UserUpsertMode, ViewId, WarehouseStatus,
+        WriteTransaction,
         authn::Actor,
         authz::{
             AllowAllAuthorizer, GrantFilter, GrantResource, GrantSpec, ResourceType, UserOrRoleId,
@@ -1209,24 +1210,244 @@ async fn an_oversized_diff_is_rejected(pool: PgPool) {
     assert_eq!(err.error.r#type, "GrantDiffTooLarge");
 }
 
-/// Role ids are global while roles are project-scoped, so a grant to a role from
-/// another project must be refused rather than silently stored.
-#[lakekeeper_storage_postgres::db_test]
-async fn a_role_outside_the_project_cannot_be_granted(pool: PgPool) {
-    let f = setup(pool).await;
-    let err = Server::apply_warehouse_grants(
-        f.warehouse_id,
-        f.ctx.clone(),
-        f.metadata.clone(),
+/// One grant target of each kind below the project.
+struct GrantTargets {
+    namespace_id: NamespaceId,
+    table_id: TableId,
+    view_id: ViewId,
+    generic_table_id: GenericTableId,
+    tag_definition_id: TagDefinitionId,
+}
+
+impl GrantTargets {
+    /// Ids no target holds, for a write that fails before it loads its target.
+    fn absent() -> Self {
+        Self {
+            namespace_id: NamespaceId::new_random(),
+            table_id: TableId::new_random(),
+            view_id: ViewId::new_random(),
+            generic_table_id: GenericTableId::new_random(),
+            tag_definition_id: TagDefinitionId::new_random(),
+        }
+    }
+
+    /// A namespace in the fixture's warehouse, a table, a view and a generic table in it,
+    /// and a tag definition.
+    async fn create(f: &Fixture) -> Self {
+        let table_id = create_table_returning_id(&f.ctx, f.warehouse_id, "grantees", "t1").await;
+        let namespace = NamespaceIdent::new("grantees".to_string());
+        let namespace_id = PostgresBackend::get_namespace(
+            f.warehouse_id,
+            namespace.clone(),
+            f.ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .namespace_id();
+        let view = create_view(
+            f.ctx.clone(),
+            &f.warehouse_id.to_string(),
+            "grantees",
+            "v1",
+            None,
+        )
+        .await
+        .unwrap();
+        create_generic_table(f.ctx.clone(), f.warehouse_id.to_string(), "grantees", "gt1")
+            .await
+            .unwrap();
+        let generic_tables = CatalogServer::list_generic_tables(
+            NamespaceParameters {
+                prefix: Some(f.warehouse_id.to_string().into()),
+                namespace,
+            },
+            ListGenericTablesQuery::default(),
+            f.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        let tag_definition = Server::create_tag_definition(
+            CreateTagDefinitionRequest::builder()
+                .name("grantees".to_string())
+                .scope(vec![TagScope::Table])
+                .value_kind(TagValueKind::Marker)
+                .allowed_values(None)
+                .build(),
+            f.ctx.clone(),
+            f.metadata.clone(),
+        )
+        .await
+        .unwrap();
+        Self {
+            namespace_id,
+            table_id,
+            view_id: view.metadata.uuid().into(),
+            generic_table_id: generic_tables.identifiers[0].id.unwrap(),
+            tag_definition_id: tag_definition.id,
+        }
+    }
+}
+
+/// A write of one grant to `role_id` on the project, the warehouse and each of `targets`,
+/// in that order: the seven grant writes below the server.
+async fn grant_below_the_server(
+    f: &Fixture,
+    targets: &GrantTargets,
+    role_id: RoleId,
+) -> Vec<lakekeeper::api::Result<()>> {
+    let grant = |privilege: &str| {
         writes(vec![GrantEntry {
-            privilege: "get_metadata".to_string(),
-            principal: UserOrRole::Role(RoleId::new_random().into_api_assignee()),
-        }]),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.error.code, 400);
-    assert_eq!(err.error.r#type, "GrantRoleNotInProject");
+            privilege: privilege.to_string(),
+            principal: UserOrRole::Role(role_id.into_api_assignee()),
+        }])
+    };
+    let (ctx, metadata, warehouse_id) = (&f.ctx, &f.metadata, f.warehouse_id);
+    vec![
+        Server::apply_project_grants(ctx.clone(), metadata.clone(), grant("get_metadata")).await,
+        Server::apply_warehouse_grants(
+            warehouse_id,
+            ctx.clone(),
+            metadata.clone(),
+            grant("get_metadata"),
+        )
+        .await,
+        Server::apply_namespace_grants(
+            warehouse_id,
+            targets.namespace_id,
+            ctx.clone(),
+            metadata.clone(),
+            grant("get_metadata"),
+        )
+        .await,
+        Server::apply_table_grants(
+            warehouse_id,
+            targets.table_id,
+            ctx.clone(),
+            metadata.clone(),
+            grant("get_metadata"),
+        )
+        .await,
+        Server::apply_view_grants(
+            warehouse_id,
+            targets.view_id,
+            ctx.clone(),
+            metadata.clone(),
+            grant("get_metadata"),
+        )
+        .await,
+        Server::apply_generic_table_grants(
+            warehouse_id,
+            targets.generic_table_id,
+            ctx.clone(),
+            metadata.clone(),
+            grant("get_metadata"),
+        )
+        .await,
+        Server::apply_tag_grants(
+            targets.tag_definition_id,
+            ctx.clone(),
+            metadata.clone(),
+            grant("apply"),
+        )
+        .await,
+    ]
+}
+
+/// An unknown grantee answers 400 after the decision on every grant write below the
+/// server, and so does a role of another project: role ids are global while roles are
+/// project-scoped. The record allows the write.
+#[lakekeeper_storage_postgres::db_test]
+async fn an_unknown_or_foreign_grantee_answers_400_after_the_decision(pool: PgPool) {
+    let f = setup(pool).await;
+    let targets = GrantTargets::create(&f).await;
+    let other_project = ProjectId::new_random();
+    let mut tx =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(f.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    PostgresBackend::create_project(&other_project, "Other".to_string(), tx.transaction())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let other_metadata = RequestMetadataTestBuilder::builder()
+        .project_id(Some(std::sync::Arc::new(other_project)))
+        .build();
+    let foreign = create_role_in_project(&f.ctx, &other_metadata).await;
+    let unknown = RoleId::new_random();
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+
+    let mut answers = Vec::new();
+    let mut expected = Vec::new();
+    for role_id in [unknown, foreign] {
+        answers.extend(
+            grant_below_the_server(&f, &targets, role_id)
+                .await
+                .into_iter()
+                .map(|result| {
+                    let err = result.unwrap_err();
+                    (err.error.code, err.error.r#type, err.error.message)
+                }),
+        );
+        let refusal = (
+            400,
+            "GrantRoleNotInProject".to_string(),
+            format!("Role `{role_id}` does not exist in this project"),
+        );
+        expected.extend(vec![refusal; 7]);
+    }
+    assert_eq!(answers, expected);
+    assert_eq!(listener.settled_counts(14, 0).await, (14, 0));
+}
+
+/// A failing read of the grantee roles answers 503 `CatalogBackendError` on every grant
+/// write, recorded as `internal_catalog_error`.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_grantee_read_is_recorded(pool: PgPool) {
+    let f = setup(pool.clone()).await;
+    let listener =
+        std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
+    f.ctx
+        .v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    pool.close().await;
+
+    let role_id = RoleId::new_random();
+    // A delete: the built-in grant store refuses a role's server grant before the decision.
+    let mut results = vec![
+        Server::apply_server_grants(
+            f.ctx.clone(),
+            f.metadata.clone(),
+            deletes(vec![GrantEntry {
+                privilege: "list_users".to_string(),
+                principal: UserOrRole::Role(role_id.into_api_assignee()),
+            }]),
+        )
+        .await,
+    ];
+    results.extend(grant_below_the_server(&f, &GrantTargets::absent(), role_id).await);
+    let answers: Vec<_> = results
+        .into_iter()
+        .map(|result| {
+            let err = result.unwrap_err();
+            (err.error.code, err.error.r#type)
+        })
+        .collect();
+    assert_eq!(answers, vec![(503, "CatalogBackendError".to_string()); 8]);
+    assert_eq!(listener.settled_counts(0, 8).await, (0, 8));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![lakekeeper::service::events::AuthorizationFailureReason::InternalCatalogError; 8]
+    );
 }
 
 /// A grant write finds every grantee role it names, however many pages they span.

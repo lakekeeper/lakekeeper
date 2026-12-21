@@ -27,17 +27,19 @@ mod grant {
                 },
                 management::v1::{
                     ApiServer,
-                    check::UserOrRole,
+                    check::{RoleAssignee, UserOrRole},
                     grant::{
                         ApplyGrantsRequest, GrantEntry, GrantResourceResponse, ListGrantsQuery,
                         Service as _,
                     },
+                    project::{CreateProjectRequest, Service as _},
+                    role::{CreateRoleRequest, Service as _},
                 },
             },
             server::CatalogServer,
             service::{
                 ArcProjectId, CatalogNamespaceOps as _, CatalogWarehouseOps as _, NamespaceId,
-                State, UserId,
+                RoleId, State, UserId,
                 authn::Actor,
                 authz::{
                     AuthZGrantOps as _, Authorizer as _, GrantAuthorityCheck, GrantOp,
@@ -756,6 +758,118 @@ mod grant {
             .unwrap_err();
             assert_eq!(err.error.code, 403);
             assert_eq!(err.error.r#type, "ProjectActionForbidden");
+        }
+
+        /// A server grant names no project, so a role of any project may hold one, but a role
+        /// that does not exist is refused and nothing is stored. The refusal comes after the
+        /// decision, so a caller without grant authority learns nothing about which roles
+        /// exist.
+        #[lakekeeper_storage_postgres::db_test]
+        async fn a_server_grant_to_an_unknown_role_answers_400_after_the_decision(pool: PgPool) {
+            let (ctx, admin, project_id, _warehouse_id) = setup(pool).await;
+            let as_admin = metadata(&admin, &project_id);
+            // The known role lives in another project than the one the requests name.
+            let management = Server::create_project(
+                CreateProjectRequest {
+                    project_name: "management".to_string(),
+                    project_id: None,
+                },
+                ctx.clone(),
+                as_admin.clone(),
+            )
+            .await
+            .unwrap();
+            let role = Server::create_role(
+                CreateRoleRequest {
+                    name: "server-admins".to_string(),
+                    description: None,
+                    project_id: Some((*management.project_id).clone()),
+                    provider_id: None,
+                    source_id: None,
+                },
+                ctx.clone(),
+                as_admin.clone(),
+            )
+            .await
+            .unwrap();
+            let listener = std::sync::Arc::new(
+                lakekeeper_integration_tests::CapturingAuthzListener::default(),
+            );
+            ctx.v1_state
+                .events
+                .append(listener.clone()
+                    as std::sync::Arc<dyn lakekeeper::service::events::EventListener>)
+                .await;
+            let unknown = RoleId::new_random();
+            let admin_to = |role_id: RoleId| GrantEntry {
+                privilege: "admin".to_string(),
+                principal: UserOrRole::Role(RoleAssignee::from_role(role_id)),
+            };
+
+            let nobody = UserId::new_unchecked("oidc", "nobody");
+            let refused = Server::apply_server_grants(
+                ctx.clone(),
+                metadata(&nobody, &project_id),
+                writes(vec![admin_to(unknown)]),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (refused.error.code, refused.error.r#type.as_str()),
+                (403, "GrantActionForbidden")
+            );
+
+            // The known role first, so the check must look past it.
+            let err = Server::apply_server_grants(
+                ctx.clone(),
+                as_admin.clone(),
+                writes(vec![admin_to(role.id), admin_to(unknown)]),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (err.error.code, err.error.r#type.as_str(), err.error.message),
+                (
+                    400,
+                    "GrantRoleNotFound",
+                    format!("Role `{unknown}` does not exist")
+                )
+            );
+            // One denial for the caller without authority; the 400 follows an allowed decision.
+            assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+
+            let role_grants =
+                |grants: &[lakekeeper::api::management::v1::grant::GrantResponse]| {
+                    grants
+                        .iter()
+                        .filter(|grant| matches!(grant.principal, UserOrRole::Role(_)))
+                        .map(|grant| (grant.principal.clone(), grant.privilege.clone()))
+                        .collect::<Vec<_>>()
+                };
+            let server_grants = || {
+                Server::list_server_grants(
+                    ctx.clone(),
+                    as_admin.clone(),
+                    ListGrantsQuery::default(),
+                    no_pagination(),
+                )
+            };
+            assert_eq!(role_grants(&server_grants().await.unwrap().grants), vec![]);
+
+            Server::apply_server_grants(
+                ctx.clone(),
+                as_admin.clone(),
+                writes(vec![admin_to(role.id)]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                role_grants(&server_grants().await.unwrap().grants),
+                vec![(
+                    UserOrRole::Role(RoleAssignee::from_role(role.id)),
+                    "admin".to_string()
+                )]
+            );
         }
 
         /// A grant written through `/grants` is visible through the older
