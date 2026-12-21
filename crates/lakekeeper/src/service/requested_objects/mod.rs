@@ -1,7 +1,7 @@
 //! The objects a request names, loaded before the authorizer decides on them.
 //!
 //! The `resolve_…` functions load what a round of a request names, with the parents of each
-//! object, and return it as an [`AwaitingAuthorization`] that only the decision methods
+//! object, and return it as an [`AwaitingAuthorization`] that a handler cannot
 //! open. A missing object is a fact that the decision answers; only a failing store is an
 //! error. They never ask for a decision. The for-user and the grantees are the exception: no
 //! decision is about them, so [`resolve_for_user`] and [`resolve_for_user_roles`] answer an
