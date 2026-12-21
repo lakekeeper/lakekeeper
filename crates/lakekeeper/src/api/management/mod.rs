@@ -4110,6 +4110,15 @@ pub mod v1 {
     ///
     /// A destination equal to the namespace's current path is a no-op and returns 200, so a
     /// retried request cannot fail with a spurious conflict.
+    ///
+    /// If another namespace of the same name replaces the destination parent, or the parent's
+    /// name changes only in upper and lower case, while the move is checked, the move fails
+    /// with 409 `DestinationNamespaceChanged` and the namespace stays where it was. If another
+    /// request moves or renames the namespace while the move is checked, the move fails with
+    /// 409 `NamespacePathChanged` and the namespace stays where that request put it. Both can
+    /// be retried. If that request moved the namespace to exactly this destination, this move
+    /// changes nothing and returns 200. Either conflict can also happen when such a change was
+    /// made shortly before this request and the server does not see it yet.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "warehouse",
@@ -4554,8 +4563,22 @@ pub mod v1 {
     /// - Mixing different resource types in a single batch
     /// - Optional error-on-not-found behavior (default: treat missing resources as denied)
     ///
+    /// Some actions name a namespace in a path: the destination of a table, view or
+    /// generic-table move, and the `source` of `accept_moved_namespace` and
+    /// `accept_moved_tabular`. A namespace move's destination is the new path of the moved
+    /// namespace; for it, the parent of that path is looked up, and a destination at the
+    /// warehouse root names no namespace. When the namespace that a path names does not
+    /// exist, the check answers `false`. With `error-on-not-found`, the whole batch fails with
+    /// 404, as it does for a missing object of a check. When the namespace exists but the
+    /// caller may not see it, the check answers `false`, with or without `error-on-not-found`.
+    /// So without `error-on-not-found`, a check does not tell the caller whether a namespace
+    /// it may not see exists. Whether the namespace may be seen is decided for the caller, not
+    /// for the identity the check is for: the caller needs no right to inspect that identity's
+    /// permissions on the namespace, and the answer does not depend on whether that identity
+    /// may see the namespace.
+    ///
     /// Each check in the request can optionally override the identity being checked.
-    /// If no identity is specified, the current user's identity is used.
+    /// If no identity is specified, the caller's identity is used.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "authorization",

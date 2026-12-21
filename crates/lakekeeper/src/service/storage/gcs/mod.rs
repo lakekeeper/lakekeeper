@@ -375,7 +375,7 @@ impl GcsProfile {
         table_properties.insert(&gcs::RefreshCredentialsEndpoint(
             request_metadata.refresh_client_credentials_endpoint_for_table(
                 tabular_info.warehouse_id(),
-                tabular_info.tabular_ident(),
+                tabular_info.requested_tabular_ident(),
             ),
         ));
 

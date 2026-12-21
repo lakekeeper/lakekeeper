@@ -257,7 +257,7 @@ async fn test_expiration_queue_drops_generic_table(pool: PgPool) {
     )
     .await
     .unwrap();
-    let table_ident = info.tabular_ident.clone();
+    let table_ident = info.canonical_ident.clone();
 
     TabularExpirationTask::schedule_task::<PostgresBackend>(
         ScheduleTaskMetadata {

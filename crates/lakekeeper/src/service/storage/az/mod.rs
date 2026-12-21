@@ -507,7 +507,7 @@ pub(super) async fn generate_adls_table_config<T: BasicTabularInfo>(
         ctx.request_metadata
             .refresh_client_credentials_endpoint_for_table(
                 ctx.tabular_info.warehouse_id(),
-                ctx.tabular_info.tabular_ident(),
+                ctx.tabular_info.requested_tabular_ident(),
             ),
     ));
 

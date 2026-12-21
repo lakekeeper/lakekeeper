@@ -1016,7 +1016,11 @@ impl StorageProfile {
             namespace_id: NamespaceId::new_random(),
             namespace_version: NamespaceVersion::new(0),
             warehouse_version: WarehouseVersion::new(0),
-            tabular_ident: TableIdent::new(
+            requested_ident: TableIdent::new(
+                NamespaceIdent::new("vended-test".to_string()),
+                "tbl".to_string(),
+            ),
+            canonical_ident: TableIdent::new(
                 NamespaceIdent::new("vended-test".to_string()),
                 "tbl".to_string(),
             ),

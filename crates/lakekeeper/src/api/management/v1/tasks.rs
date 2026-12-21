@@ -932,7 +932,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // -------------------- Business Logic --------------------
-        let entity_name = tabular_info.tabular_ident().clone().into_name_parts();
+        let entity_name = tabular_info
+            .canonical_tabular_ident()
+            .clone()
+            .into_name_parts();
         let entity_id = match &tabular_info {
             ViewOrTableInfo::Table(t) => WarehouseTaskEntityId::Table {
                 table_id: t.tabular_id,

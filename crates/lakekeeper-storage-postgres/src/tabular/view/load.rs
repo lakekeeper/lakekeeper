@@ -395,7 +395,7 @@ async fn get_default_namespace_ident(
             );
             NamespaceIdent::empty()
         },
-        |n| n.namespace_ident().clone(),
+        |n| n.canonical_ident().clone(),
     );
     Ok(namespace_ident)
 }

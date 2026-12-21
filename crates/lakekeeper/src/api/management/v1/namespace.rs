@@ -7,16 +7,18 @@ use super::{ApiServer, ProtectionResponse};
 use crate::{
     WarehouseId,
     api::{ApiContext, RequestMetadata, Result},
-    server::namespace::validate_namespace_ident_creation,
+    server::{
+        namespace::validate_namespace_ident_creation, tabular::destination_namespace_changed,
+    },
     service::{
         ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogNamespaceOps,
-        CatalogStore, NamespaceHierarchy, NamespaceId, NamespaceIdent, ResolvedWarehouse,
-        SecretStore, State, WriteTransaction,
+        CatalogStore, MovedNamespace, NamespaceHierarchy, NamespaceId, NamespaceIdent,
+        ResolvedWarehouse, SecretStore, State, WriteTransaction,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, NamespaceParent,
+            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            DecidedNamespaceDestination, NamespaceParent, require_namespace_move,
         },
-        events::{APIEventContext, context::ResolvedNamespace},
+        events::{APIEventContext, DecidedAuthorization, context::ResolvedNamespace},
         is_same_namespace_path_ignoring_ascii_case,
         requested_objects::{resolve_namespace_by_id, resolve_namespace_by_name},
     },
@@ -27,28 +29,11 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore> NamespaceManagement
 {
 }
 
-/// The action a move requests on the namespace being moved.
+/// Loads the namespace to move and the parent of `destination`, uncached as on every
+/// management route, and decides the move with [`require_namespace_move`]. When both loads
+/// fail, the namespace's error answers.
 ///
-/// Single definition, used both to build the request's [`APIEventContext`] and to perform the
-/// authorization check, so the audited action and the checked action cannot diverge — and the
-/// `destination` carried in the action is necessarily the one being authorized.
-fn move_namespace_action(destination: &NamespaceIdent, force: bool) -> CatalogNamespaceAction {
-    CatalogNamespaceAction::Move {
-        destination: Arc::new(destination.as_ref().clone()),
-        force,
-    }
-}
-
-/// Authorize a namespace move: `Move` on the namespace, plus `CreateNamespace` **and**
-/// `AcceptMovedNamespace` on the destination parent.
-///
-/// Both checks live in one function so a single `record_authorization_result` covers them — the
-/// destination decision is as much a part of the audit trail as the source one.
-///
-/// Deliberately does not accept the action as a parameter: it derives it from `destination`
-/// and `force` via [`move_namespace_action`], so a caller cannot authorize a move against
-/// some other namespace action, nor pass an action whose `destination` disagrees with the
-/// destination actually being checked.
+/// Returns the warehouse, the namespace, and the destination the move was decided on.
 async fn authorize_namespace_move<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
     request_metadata: &RequestMetadata,
@@ -57,70 +42,107 @@ async fn authorize_namespace_move<A: Authorizer + Clone, C: CatalogStore, S: Sec
     destination: &NamespaceIdent,
     force: bool,
 ) -> std::result::Result<
-    (ArcResolvedWarehouse, NamespaceHierarchy),
-    crate::service::authz::AuthZError,
+    DecidedAuthorization<
+        CatalogNamespaceAction,
+        (
+            ArcResolvedWarehouse,
+            NamespaceHierarchy,
+            DecidedNamespaceDestination,
+        ),
+        AuthZError,
+    >,
+    AuthZError,
 > {
-    let authorizer = &state.authz;
-    let action = move_namespace_action(destination, force);
+    let resolve_parent = async {
+        let Some(parent) = destination.parent() else {
+            return Ok(None);
+        };
+        resolve_namespace_by_name(state, CachePolicy::Skip, warehouse_id, &parent)
+            .await
+            .map(Some)
+    };
+    let (namespace, parent) = tokio::join!(
+        resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id),
+        resolve_parent,
+    );
+    // Not empty: the request's validation refuses an empty destination.
+    let name = destination.as_ref().last().cloned().unwrap_or_default();
+    let decided = require_namespace_move(
+        &state.authz,
+        request_metadata,
+        namespace?,
+        parent?,
+        &name,
+        force,
+    )
+    .await?;
+    Ok(decided.map(|(namespace, destination)| {
+        let (warehouse, namespace) = namespace.into_parts();
+        (warehouse, namespace, destination)
+    }))
+}
 
-    // Cold path: read authoritative state rather than a possibly-lagging cached copy.
-    let namespace =
-        resolve_namespace_by_id(state, CachePolicy::Skip, warehouse_id, namespace_id).await?;
-    let namespace = authorizer
-        .require_namespace_action(request_metadata, namespace, action)
-        .await?;
-
-    // Two checks at the destination, not one.
-    //
-    // `CreateNamespace` answers "may a child be added here" — the structural question, and
-    // the same one `create_namespace` asks. `AcceptMovedNamespace` answers "may a namespace
-    // arrive here with its contents and their direct grants". An authorizer may require grant
-    // authority for it; otherwise a namespace could be populated and granted under a
-    // permissive parent and then moved into a `managed_access` subtree.
-    //
-    // `None` parent means the warehouse root, mirroring `authorize_namespace_create`. The
-    // root needs the same treatment: a `managed_access` warehouse is equally a destination
-    // whose grants are meant to be centrally controlled.
-    let destination_name = destination.as_ref().last().cloned().unwrap_or_default();
-    let source_path = Arc::new(namespace.namespace().namespace_ident().as_ref().clone());
-    if let Some(destination_parent) = destination.parent() {
-        let parent_namespace =
-            resolve_namespace_by_name(state, CachePolicy::Skip, warehouse_id, &destination_parent)
-                .await?;
-        authorizer
-            .require_namespace_actions(
-                request_metadata,
-                parent_namespace,
-                &[
-                    CatalogNamespaceAction::CreateNamespace {
-                        name: Some(destination_name),
-                        properties: Arc::new(std::collections::BTreeMap::new()),
-                    },
-                    CatalogNamespaceAction::AcceptMovedNamespace {
-                        source: source_path,
-                    },
-                ],
-            )
-            .await?;
-    } else {
-        authorizer
-            .require_warehouse_actions(
-                request_metadata,
-                namespace.to_warehouse_scope().into(),
-                &[
-                    CatalogWarehouseAction::CreateNamespace {
-                        name: Some(destination_name),
-                        properties: Arc::new(std::collections::BTreeMap::new()),
-                    },
-                    CatalogWarehouseAction::AcceptMovedNamespace {
-                        source: source_path,
-                    },
-                ],
-            )
-            .await?;
+/// Fail a move that the store carried out from or into another place than the one it was
+/// decided on, comparing the destination's parent by id and both paths exactly. A move that
+/// changes nothing succeeds.
+///
+/// The namespace's path differs when another request moved or renamed it. The destination
+/// differs when its parent was replaced, or renamed in upper and lower case only. Either also
+/// happens when the decision read from a read replica that lags behind. The store finds the
+/// parent again by the request's path, ignoring upper and lower case, so a parent renamed to
+/// another name fails the move with 404 before this check.
+///
+/// Unlike a table move (see
+/// [`ensure_authorized_destination`](crate::server::tabular::ensure_authorized_destination)),
+/// a parent renamed in upper and lower case only fails the move: that rename could not come
+/// right after the move, because the parent then has a child namespace, and a namespace with
+/// child namespaces cannot be renamed.
+///
+/// `decided_path` is the namespace's stored path that the move was decided on. Called before
+/// the commit, so returning here rolls the move back.
+fn ensure_moved_as_decided(
+    moved: &MovedNamespace,
+    decided_path: &NamespaceIdent,
+    decided_destination: &DecidedNamespaceDestination,
+) -> Result<()> {
+    if moved.is_noop() {
+        return Ok(());
     }
+    if moved.previous_ident != *decided_path {
+        tracing::warn!(
+            decided_path = ?decided_path,
+            found_path = ?moved.previous_ident,
+            "The namespace's stored path differs from the one its move was checked against. \
+             Refusing the move."
+        );
+        return Err(namespace_path_changed().into());
+    }
+    let landed_parent = moved.namespace.parent_namespaces_id();
+    let landed_path = moved.namespace.canonical_ident().as_ref();
+    if landed_parent != decided_destination.parent_id
+        || landed_path != decided_destination.path.as_ref()
+    {
+        tracing::warn!(
+            decided_parent = ?decided_destination.parent_id,
+            landed_parent = ?landed_parent,
+            decided_path = ?decided_destination.path,
+            landed_path = ?landed_path,
+            "The destination's parent or its path differs from the one the move was checked \
+             against. Refusing the move."
+        );
+        return Err(destination_namespace_changed().into());
+    }
+    Ok(())
+}
 
-    Ok(namespace.into_parts())
+/// The conflict that answers a namespace move whose namespace's stored path differs from the
+/// one the move was decided on. The caller may retry.
+fn namespace_path_changed() -> ErrorModel {
+    ErrorModel::conflict(
+        "The namespace's path differs from the one this move was checked against. Please retry.",
+        "NamespacePathChanged",
+        None,
+    )
 }
 
 /// Refuse the move when the warehouse's storage layout would end up disagreeing with the
@@ -367,12 +389,15 @@ where
             state.v1_state.events.clone(),
             warehouse_id,
             namespace_id,
-            move_namespace_action(&destination, force),
+            CatalogNamespaceAction::Move {
+                destination: Arc::new(destination.as_ref().clone()),
+                force,
+            },
         );
 
         // Both decisions are produced before emitting, so a denial at *either* end is
-        // recorded by the single `record_authorization_result` below.
-        let authz_result = authorize_namespace_move(
+        // recorded by the single `record_decided_authorization` below.
+        let decided = authorize_namespace_move(
             &state.v1_state,
             event_ctx.request_metadata(),
             warehouse_id,
@@ -381,14 +406,14 @@ where
             force,
         )
         .await;
-        let (event_ctx, (warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, namespace, decided_destination)) =
+            event_ctx.record_decided_authorization(decided)?;
 
         // ------------------- STORAGE LAYOUT -------------------
-        // `canonical_ident`, not `namespace_ident`: the latter carries the casing of whichever
-        // request produced this hierarchy. It is the stored casing today because this endpoint
-        // resolves the namespace by id, but comparing against it would make the guard depend on
-        // that fact.
+        // `canonical_ident`, not `requested_namespace_ident`: the latter carries the casing of
+        // whichever request produced this hierarchy. It is the stored casing today because this
+        // endpoint resolves the namespace by id, but comparing against it would make the guard
+        // depend on that fact.
         ensure_storage_layout_permits_move(&warehouse, namespace.canonical_ident(), &destination)?;
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
@@ -401,6 +426,7 @@ where
         let mut t = WriteTransaction::<C>::begin(state_catalog).await?;
         let moved =
             C::move_namespace(warehouse_id, namespace_id, &destination, force, &mut t).await?;
+        ensure_moved_as_decided(&moved, namespace.canonical_ident(), &decided_destination)?;
 
         let reparented = moved.changed_parent();
         let old_parent = moved
@@ -523,5 +549,69 @@ where
             protected: namespace.is_protected(),
             updated_at: namespace.updated_at(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::StatusCode;
+
+    use super::*;
+    use crate::service::{Namespace, NamespaceWithParent};
+
+    fn moved(previous: &[&str], landed: &[&str], parent: Option<NamespaceId>) -> MovedNamespace {
+        let warehouse_id = WarehouseId::new_random();
+        let path = |names: &[&str]| NamespaceIdent::from_strs(names).unwrap();
+        MovedNamespace {
+            namespace: NamespaceWithParent {
+                namespace: Arc::new(Namespace {
+                    namespace_ident: path(landed),
+                    protected: false,
+                    namespace_id: NamespaceId::new_random(),
+                    warehouse_id,
+                    properties: None,
+                    created_at: chrono::Utc::now(),
+                    updated_at: None,
+                    version: 0.into(),
+                }),
+                parent: parent.map(|id| (id, 0.into())),
+                requested_ident: None,
+            },
+            previous_ident: path(previous),
+            previous_parent: None,
+        }
+    }
+
+    /// A move lands where it was decided, compared exactly; the decided destination is the
+    /// parent `p` and the path `p.x`.
+    #[test]
+    fn a_move_must_land_where_it_was_decided() {
+        let parent = NamespaceId::new_random();
+        let decided_path = NamespaceIdent::new("x".to_string());
+        let decided = DecidedNamespaceDestination {
+            parent_id: Some(parent),
+            path: Arc::new(vec!["p".to_string(), "x".to_string()]),
+        };
+        let conflict = |moved: &MovedNamespace| {
+            let err = ensure_moved_as_decided(moved, &decided_path, &decided)
+                .expect_err("a move that landed elsewhere must fail");
+            assert_eq!(err.error.code, StatusCode::CONFLICT.as_u16());
+            err.error.r#type
+        };
+
+        let as_decided = moved(&["x"], &["p", "x"], Some(parent));
+        assert!(ensure_moved_as_decided(&as_decided, &decided_path, &decided).is_ok());
+
+        let source_renamed = moved(&["y"], &["p", "x"], Some(parent));
+        assert_eq!(conflict(&source_renamed), "NamespacePathChanged");
+
+        let parent_replaced = moved(&["x"], &["p", "x"], Some(NamespaceId::new_random()));
+        assert_eq!(conflict(&parent_replaced), "DestinationNamespaceChanged");
+
+        let parent_case_renamed = moved(&["x"], &["P", "x"], Some(parent));
+        assert_eq!(
+            conflict(&parent_case_renamed),
+            "DestinationNamespaceChanged"
+        );
     }
 }
