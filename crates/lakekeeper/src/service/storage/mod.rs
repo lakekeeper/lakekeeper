@@ -2739,23 +2739,24 @@ mod tests {
     }
 
     #[test]
-    fn test_default_namespace_location_refuses_a_name_that_ends_with_a_dot() {
-        let profile = with_layout(adls_test_profile(), "{name}", "{uuid}");
+    fn test_default_namespace_location_refuses_a_template_that_ends_with_a_dot() {
+        let dotted = with_layout(adls_test_profile(), "{name}.", "{uuid}");
+        let plain = with_layout(adls_test_profile(), "{name}", "{uuid}");
         let namespace_path = |name: &str| {
             NamespacePath::new(vec![NamespaceNameContext {
                 name: name.to_string(),
                 uuid: Uuid::now_v7(),
             }])
         };
-        let error = profile
-            .default_namespace_location(&namespace_path("sales."))
+        let error = dotted
+            .default_namespace_location(&namespace_path("sales"))
             .unwrap_err();
         assert_eq!(
             invalid_location_reason(error),
             trailing_dot_reason("sales.")
         );
         assert_eq!(
-            profile
+            plain
                 .default_namespace_location(&namespace_path("sales"))
                 .unwrap()
                 .to_string(),

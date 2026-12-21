@@ -711,13 +711,13 @@ mod tests {
             allow_alternative_protocols: false,
             sas_enabled: true,
             storage_layout: Some(
-                StorageLayout::try_new_full("{name}".to_string(), "{uuid}".to_string()).unwrap(),
+                StorageLayout::try_new_full("{name}.".to_string(), "{uuid}".to_string()).unwrap(),
             ),
         });
         let namespace_hierarchy = NamespaceHierarchy {
             namespace: NamespaceWithParent {
                 namespace: Arc::new(Namespace {
-                    namespace_ident: NamespaceIdent::new("sales.".to_string()),
+                    namespace_ident: NamespaceIdent::new("sales".to_string()),
                     namespace_id: NamespaceId::new_random(),
                     warehouse_id: WarehouseId::new_random(),
                     protected: false,
@@ -732,7 +732,7 @@ mod tests {
             parents: vec![],
         };
         let table_ident =
-            TableIdent::new(NamespaceIdent::new("sales.".to_string()), "t".to_string());
+            TableIdent::new(NamespaceIdent::new("sales".to_string()), "t".to_string());
         let error = determine_tabular_location(
             &namespace_hierarchy,
             None,
