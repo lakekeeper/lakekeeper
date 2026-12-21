@@ -1374,17 +1374,28 @@ impl StorageProfile {
     ///
     /// Allowed locations are sublocation of the base location.
     pub fn is_allowed_location(&self, other: &Location) -> bool {
-        let Some(mut base_location) = self.base_location().ok() else {
-            return false;
-        };
+        self.require_allowed_location(other).is_ok()
+    }
+
+    /// Require that the location is allowed for the storage profile: below its base location,
+    /// with a scheme the profile accepts and a path its storage can address.
+    ///
+    /// # Errors
+    /// Fails with `InvalidLocation`, naming the reason, if the location is not allowed.
+    pub fn require_allowed_location(&self, other: &Location) -> Result<(), ErrorModel> {
+        let invalid = |message: String| ErrorModel::bad_request(message, "InvalidLocation", None);
+        let mut base_location = self
+            .base_location()
+            .map_err(|e| ErrorModel::from(ValidationError::from(e)))?;
 
         if let StorageProfile::S3(profile) = self {
             // For s3 locations we allow optionally in addition to s3:// prefixes
             // also s3a:// and other custom variants.
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
-                tracing::debug!("Scheme {other_scheme} is not allowed for S3 profile.",);
-                return false;
+                return Err(invalid(format!(
+                    "Provided location {other} uses the scheme `{other_scheme}`, which the S3 storage profile does not allow."
+                )));
             }
             if other_scheme != base_location.scheme() {
                 base_location.set_scheme_unchecked_mut(other_scheme);
@@ -1394,8 +1405,9 @@ impl StorageProfile {
         if let StorageProfile::Adls(profile) = self {
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
-                tracing::debug!("Scheme {other_scheme} is not allowed for ADLS profile.",);
-                return false;
+                return Err(invalid(format!(
+                    "Provided location {other} uses the scheme `{other_scheme}`, which the ADLS storage profile does not allow."
+                )));
             }
             if other_scheme != base_location.scheme() {
                 base_location.set_scheme_unchecked_mut(other_scheme);
@@ -1405,8 +1417,9 @@ impl StorageProfile {
         if let StorageProfile::OneLake(profile) = self {
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
-                tracing::debug!("Scheme {other_scheme} is not allowed for `OneLake` profile.",);
-                return false;
+                return Err(invalid(format!(
+                    "Provided location {other} uses the scheme `{other_scheme}`, which the `OneLake` storage profile does not allow."
+                )));
             }
             // OneLake collapses any `%XX` escape in the blob path to its
             // decoded character somewhere in its request-handling pipeline.
@@ -1414,51 +1427,24 @@ impl StorageProfile {
             // collapsed form, so vended SAS for such paths fails with
             // `401 Access token validation failed`. Reject up-front rather
             // than create unreachable tables.
-            for seg in other.path_segments() {
-                if seg.contains('%') {
-                    tracing::debug!(
-                        "OneLake path segment `{seg}` contains `%` which OneLake \
-                         silently collapses, breaking vended-credentials access. \
-                         Reject up-front."
-                    );
-                    return false;
-                }
+            if let Some(segment) = other.path_segments().into_iter().find(|s| s.contains('%')) {
+                return Err(invalid(format!(
+                    "Provided location {other} has the path segment `{segment}` with a `%`: `OneLake` decodes `%XX` escapes, so vended credentials would not work for it."
+                )));
             }
             // Base location is always `abfss://` for OneLake; no scheme rewrite needed.
         }
 
-        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_))
-            && let Err(e) = AdlsLocation::try_from_location(other, true)
-        {
-            tracing::debug!("Location {other} is not usable on ADLS: {e}");
-            return false;
+        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_)) {
+            AdlsLocation::try_from_location(other, true)
+                .map_err(|e| ErrorModel::from(ValidationError::from(e)))?;
         }
 
         base_location.with_trailing_slash();
-        if other == &base_location {
-            return false;
-        }
-
-        other.is_sublocation_of(&base_location)
-    }
-
-    /// Require that the location is allowed for the storage profile.
-    ///
-    /// # Errors
-    /// Fails if the provided location is not a sublocation of the base location.
-    pub fn require_allowed_location(&self, other: &Location) -> Result<(), ErrorModel> {
-        if !self.is_allowed_location(other) {
-            let base_location = self
-                .base_location()
-                .ok()
-                .map_or(String::new(), |l| l.to_string());
-            return Err(ErrorModel::bad_request(
-                format!(
-                    "Provided location {other} is not a valid sublocation of the storage profile {base_location}."
-                ),
-                "InvalidLocation",
-                None,
-            ));
+        if other == &base_location || !other.is_sublocation_of(&base_location) {
+            return Err(invalid(format!(
+                "Provided location {other} is not a valid sublocation of the storage profile {base_location}."
+            )));
         }
         Ok(())
     }
@@ -2593,6 +2579,35 @@ mod tests {
                 "sublocation={sublocation}",
             );
         }
+    }
+
+    #[test]
+    fn test_require_allowed_location_adls_names_the_trailing_dot() {
+        let profile = StorageProfile::Adls(GenericAdlsProfile {
+            filesystem: "filesystem".to_string(),
+            key_prefix: Some("test_prefix".to_string()),
+            account_name: "account".to_string(),
+            authority_host: None,
+            host: None,
+            sas_token_validity_seconds: None,
+            allow_alternative_protocols: false,
+            sas_enabled: true,
+            storage_layout: None,
+        });
+        let location =
+            Location::from_str("abfss://filesystem@account.dfs.core.windows.net/test_prefix/ns/t.")
+                .unwrap();
+
+        let error = profile.require_allowed_location(&location).unwrap_err();
+
+        assert_eq!(error.code, 400);
+        assert_eq!(error.r#type, "InvalidLocation");
+        assert_eq!(
+            error.message,
+            "Invalid location `abfss://filesystem@account.dfs.core.windows.net/test_prefix/ns/t.`. \
+             Context: []. Source: ADLS path segment `t.` must not end with a dot: Azure drops \
+             trailing dots, so the path would address another directory."
+        );
     }
 
     #[test]
