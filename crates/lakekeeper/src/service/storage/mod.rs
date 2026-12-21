@@ -632,7 +632,14 @@ impl StorageProfile {
             }
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => Ok(()),
+        }?;
+
+        // Every location below the base must pass the ADLS path checks, so the
+        // base must pass them too.
+        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_)) {
+            AdlsLocation::try_from_location(&self.base_location()?, true)?;
         }
+        Ok(())
     }
 
     /// Checks the server's rules for `credential` with this profile, without contacting storage.
@@ -2674,6 +2681,32 @@ mod tests {
             authority_host: None,
             storage_layout: None,
         })
+    }
+
+    #[test]
+    fn test_normalize_refuses_a_base_segment_that_ends_with_a_dot() {
+        let mut adls = adls_test_profile();
+        if let StorageProfile::Adls(profile) = &mut adls {
+            profile.key_prefix = Some("wh./data".to_string());
+        }
+        let mut onelake = onelake_test_profile();
+        if let StorageProfile::OneLake(profile) = &mut onelake {
+            profile.directory_rel_path = Some("dir. /data".to_string());
+        }
+        for (mut profile, segment) in [(adls, "wh."), (onelake, "dir. ")] {
+            let base = profile.base_location().unwrap();
+            let error = ErrorModel::from(profile.normalize(None).unwrap_err());
+            assert_eq!(
+                (error.code, error.r#type.as_str(), error.message),
+                (
+                    400,
+                    "InvalidLocation",
+                    format!(
+                        "Invalid location `{base}`. Context: []. Source: ADLS path segment `{segment}` must not end with a dot: Azure drops trailing dots, so the path would address another directory."
+                    )
+                )
+            );
+        }
     }
 
     #[test]
