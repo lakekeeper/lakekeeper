@@ -1,0 +1,95 @@
+services:
+  # Reuse the demo warehouse, its Silo bucket and the catalog database.
+  db:
+    extends:
+      file: ../minimal/docker-compose.yaml
+      service: db
+
+  silo:
+    extends:
+      file: ../minimal/docker-compose.yaml
+      service: silo
+    ports: !reset []
+
+  create-bucket:
+    extends:
+      file: ../minimal/docker-compose.yaml
+      service: create-bucket
+
+  migrate:
+    extends:
+      file: ../minimal/docker-compose.yaml
+      service: migrate
+    pull_policy: missing
+
+  lakekeeper:
+    extends:
+      file: ../minimal/docker-compose.yaml
+      service: lakekeeper
+    pull_policy: missing
+    environment:
+      RUST_LOG: info
+      LAKEKEEPER__DEBUG__LOG_REQUEST_BODIES: "false"
+    ports: !override
+      - "127.0.0.1:8181:8181"
+    networks:
+      iceberg_net:
+        aliases: [pg-vexec]
+
+  bootstrap:
+    extends:
+      file: ../minimal/docker-compose.yaml
+      service: bootstrap
+
+  initialwarehouse:
+    extends:
+      file: ../minimal/docker-compose.yaml
+      service: initialwarehouse
+
+  pg-vexec:
+    image: ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-parquet
+    # The Iceberg REST client accepts plain HTTP only on 127.0.0.1.
+    network_mode: service:lakekeeper
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: analytics
+    command:
+      - postgres
+      - -c
+      - vexec.mode=auto
+      - -c
+      - vexec_parquet.iceberg_catalog_url=http://127.0.0.1:8181/catalog/v1
+      - -c
+      - vexec_parquet.iceberg_catalog_name=demo
+      - -c
+      - vexec_parquet.iceberg_warehouse=s3://examples/initial-warehouse
+      - -c
+      - vexec_parquet.iceberg_vending=on
+      - -c
+      - vexec_parquet.s3_endpoint=http://silo:9000
+      - -c
+      - vexec_parquet.s3_region=local-01
+      - -c
+      - compute_query_id=on
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "analytics"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  jupyter:
+    build: .
+    depends_on:
+      initialwarehouse:
+        condition: service_completed_successfully
+      pg-vexec:
+        condition: service_healthy
+    networks: [iceberg_net]
+    ports:
+      - "127.0.0.1:8888:8888"
+
+networks:
+  iceberg_net:
