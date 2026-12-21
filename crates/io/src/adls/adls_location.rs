@@ -92,17 +92,24 @@ impl AdlsLocation {
             // path-divergence bugs. Our `Location` stores the raw URL input,
             // but `url::Url::parse` (used by the SDK during request-URL
             // construction) normalises encoded dot-segments and may decode
-            // `%2F`. The result is a Lakekeeper-side path that disagrees with
-            // what Azure actually receives. Reject up-front rather than let
-            // it surface as InvalidUri / silent 403 / wrong-path writes.
-            //   - `%20` (and other whitespace) → Azure rejects InvalidUri
-            //   - `%2E` / `%2E%2E` → `url::Url` strips, path silently shrinks
+            // `%2F`, and Azure drops trailing dots. The result is a
+            // Lakekeeper-side path that disagrees with what Azure stores.
+            //   - trailing dot → Azure drops it from every segment, so `t.`
+            //     addresses `t`. A dot before trailing whitespace is refused
+            //     too. Covers `.` and `..`, which `url::Url` strips.
+            //   - `%20` (and other whitespace) only → Azure rejects InvalidUri
             //   - `%2F` (or any encoded slash) → ambiguous nesting
             let decoded = percent_decode_str(path_segment).decode_utf8_lossy();
-            let invalid = decoded.contains('/')
-                || decoded == "."
-                || decoded == ".."
-                || (!decoded.is_empty() && decoded.trim().is_empty());
+            if decoded.trim_end().ends_with('.') {
+                return Err(InvalidLocationError::new(
+                    location_dbg.clone(),
+                    format!(
+                        "ADLS path segment `{path_segment}` must not end with a dot: Azure drops trailing dots, so the path would address another directory."
+                    ),
+                ));
+            }
+            let invalid =
+                decoded.contains('/') || (!decoded.is_empty() && decoded.trim().is_empty());
             if invalid {
                 return Err(InvalidLocationError::new(
                     location_dbg.clone(),
@@ -699,6 +706,12 @@ mod test {
             // dot-segments — `url::Url` normalises these, path silently shrinks
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/%2E/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/%2e%2e/bar",
+            // trailing dot — Azure drops it, `t.` addresses `t`
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t.",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo./bar",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t..",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t%2E",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t.%20",
             // encoded slash — ambiguous nesting once decoded
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/%2F/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%2Fy/bar",
@@ -716,6 +729,7 @@ mod test {
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%20y/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%2Ey/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%5Cy/bar",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/.hidden/x.y",
         ] {
             let loc = Location::from_str(ok).unwrap();
             AdlsLocation::try_from_location(&loc, false)

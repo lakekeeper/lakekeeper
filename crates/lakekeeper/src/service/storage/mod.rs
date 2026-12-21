@@ -2582,6 +2582,9 @@ mod tests {
             (format!(r"{base}/ns/..\test_prefix"), false),
             (format!(r"{base}/ns\t"), false),
             (format!("{base}/ns/%2E%2E/t"), false),
+            (format!("{base}/ns/t."), false),
+            (format!("{base}/ns./t"), false),
+            (format!("{base}/ns/t.v2"), true),
         ] {
             let loc = Location::from_str(&sublocation).unwrap();
             assert_eq!(

@@ -108,6 +108,21 @@ The [SQL page](engines.md#sql) needs a [CORS policy](storage.md#cors) on the sto
 | Exposed headers | `*` |
 | Max age | `3600` |
 
+## Path Restrictions
+
+Azure drops a dot at the end of a path segment, so `abfss://…/sales.` and `abfss://…/sales` name the same folder. Lakekeeper therefore refuses a location with a path segment that ends with a dot, also when spaces follow the dot. This applies to the `key-prefix`, to the `location` of a namespace, and to the location of a table, view or generic table, in ADLS and OneLake warehouses. A dot inside a segment, as in `v1.2` or `.hidden`, is allowed.
+
+Earlier releases accepted such locations. On ADLS, SAS tokens never worked for them, so only clients with credentials of their own could write data files there, and Azure stored those files in the folder without the dot. After the upgrade Lakekeeper does not write metadata files there: commits fail, and so do loads when the warehouse vends SAS tokens. A namespace with such a `location` keeps working, but a table created in it needs a location of its own.
+
+To keep a table at such a location, move it to the location without the dot, before or after the upgrade:
+
+1. Stop all writers to the table.
+2. Register the table's current metadata file in an Iceberg catalog of your own that reaches the storage account with its own credentials, and run the Spark procedure [`rewrite_table_path`](https://iceberg.apache.org/docs/latest/spark-procedures/#rewrite_table_path) there, with the location without the dot as the target prefix.
+3. Copy the rewritten files from the staging location to their targets. The data files are in place already.
+4. Register the table in Lakekeeper again under its name, from the rewritten metadata file, with `overwrite` set. This replaces the old entry without deleting any file.
+
+Never drop the old table with purge before the upgrade: purging the location with the dot deletes the folder without it, which now holds the moved table. A drop purges unless it sets `purgeRequested=false`, and Spark's `DROP TABLE` sets nothing. To move the tables of such a namespace, create a new namespace and rename the tables into it. A warehouse with such a `key-prefix` has to be created again: move its tables to the prefix without the dot, drop them with `purgeRequested=false` and `force=true`, so that no soft-deletion task blocks the warehouse deletion, delete the warehouse, create it at the prefix without the dot, and register the tables.
+
 ## Updating the Storage Profile
 
 `filesystem`, `account-name`, `key-prefix`, `host` and `authority-host` cannot change on `update-storage-profile`. An update that omits `storage-layout` keeps the current layout.
