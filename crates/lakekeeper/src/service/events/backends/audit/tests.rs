@@ -1170,8 +1170,9 @@ fn fixture_authz_failed_with_context() {
     assert_matches_fixture("authz_failed_context", &contract_fields(record));
 }
 
-/// A refused rename of a table into another namespace: recorded as `move` with the
-/// destination namespace, built as the rename handler builds it.
+/// A rename of a table into another namespace whose `move` is refused. The record names
+/// `move` with the destination namespace's stored path; the fixture builds that action by
+/// hand, as the move checks build it.
 #[test]
 fn fixture_authz_failed_tabular_move() {
     let uuid = |s: &str| s.parse::<uuid::Uuid>().expect("fixed test uuid");
@@ -1179,13 +1180,10 @@ fn fixture_authz_failed_tabular_move() {
         namespace: NamespaceIdent::new("sales".to_string()),
         name: "orders".to_string(),
     };
-    let destination_namespace = NamespaceIdent::new("archive".to_string());
-    let action = crate::server::tabular::rename_or_move(
-        crate::server::tabular::tabular_move_destination(&source.namespace, &destination_namespace)
-            .as_ref(),
-        CatalogTableAction::Rename,
-        |destination| CatalogTableAction::Move { destination },
-    );
+    let stored_destination = Arc::new(vec!["archive".to_string()]);
+    let action = CatalogTableAction::Move {
+        destination: stored_destination,
+    };
     let entities = Arc::new(
         UserProvidedTable {
             warehouse_id: crate::service::WarehouseId::new(uuid(FIXTURE_WAREHOUSE_ID)),

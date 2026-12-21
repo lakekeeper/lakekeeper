@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            t.tabular_id as generic_table_id,\n            t.warehouse_id,\n            t.namespace_id,\n            t.name,\n            gt.format,\n            t.protected,\n            t.created_at\n        FROM tabular t\n        INNER JOIN generic_table gt ON gt.warehouse_id = t.warehouse_id AND gt.generic_table_id = t.tabular_id\n        INNER JOIN warehouse w ON w.warehouse_id = t.warehouse_id AND w.status = 'active'\n        WHERE t.warehouse_id = $1\n          AND t.namespace_id = $2\n          AND t.typ = 'generic-table'\n          AND t.deleted_at IS NULL\n          AND (\n            ($3::timestamptz IS NULL)\n            OR (t.created_at, t.tabular_id) > ($3, $4)\n          )\n        ORDER BY t.created_at ASC, t.tabular_id ASC\n        LIMIT $5\n        ",
+  "query": "\n        SELECT\n            t.tabular_id as generic_table_id,\n            t.warehouse_id,\n            t.namespace_id,\n            t.tabular_namespace_name as \"namespace_name!\",\n            t.name,\n            gt.format,\n            t.protected,\n            t.created_at\n        FROM tabular t\n        INNER JOIN generic_table gt ON gt.warehouse_id = t.warehouse_id AND gt.generic_table_id = t.tabular_id\n        INNER JOIN warehouse w ON w.warehouse_id = t.warehouse_id AND w.status = 'active'\n        WHERE t.warehouse_id = $1\n          AND t.namespace_id = $2\n          AND t.typ = 'generic-table'\n          AND t.deleted_at IS NULL\n          AND (\n            ($3::timestamptz IS NULL)\n            OR (t.created_at, t.tabular_id) > ($3, $4)\n          )\n        ORDER BY t.created_at ASC, t.tabular_id ASC\n        LIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -38,6 +38,17 @@
       },
       {
         "ordinal": 3,
+        "name": "namespace_name!",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "tabular",
+            "name": "tabular_namespace_name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "name",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "format",
         "type_info": "Text",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "protected",
         "type_info": "Bool",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -97,8 +108,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "e632121642fe029f9e4d4e4b18ca4bb05e9c3a56c988772502492c4fce1e71a4"
+  "hash": "584375a01a7fc4a474b9e1d05da46391123f9dc0101756993b27984feddb1e4b"
 }

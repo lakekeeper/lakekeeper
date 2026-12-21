@@ -192,7 +192,7 @@ pub(super) async fn namespace_cache_insert(namespace: NamespaceWithParent) {
         // (case-insensitive via ICU collation) → new cache entry for that case.
         // The canonical-ident entry is also inserted so that looking up a namespace
         // by its canonical case (e.g. after creation) hits the cache.
-        let user_key = namespace_ident_to_cache_key(namespace.namespace_ident());
+        let user_key = namespace_ident_to_cache_key(namespace.requested_namespace_ident());
         let canonical_key = namespace_ident_to_cache_key(&namespace.namespace.namespace_ident);
         if user_key == canonical_key {
             tokio::join!(
@@ -287,7 +287,7 @@ pub(super) async fn namespace_cache_get_by_ident(
         // `NAMESPACE_CACHE` stores canonical-case entries with no `requested_ident`, so this is
         // the canonical path.
         if !is_same_namespace_path_ignoring_ascii_case(
-            hierarchy.namespace_ident().as_ref(),
+            hierarchy.canonical_ident().as_ref(),
             namespace_ident.as_ref(),
         ) {
             tracing::debug!(
@@ -307,7 +307,7 @@ pub(super) async fn namespace_cache_get_by_ident(
 fn leaf_namespace_id(chain: &[NamespaceWithParent]) -> Option<NamespaceId> {
     chain
         .iter()
-        .max_by_key(|n| n.namespace_ident().len())
+        .max_by_key(|n| n.canonical_ident().len())
         .map(NamespaceWithParent::namespace_id)
 }
 
@@ -444,7 +444,7 @@ async fn build_hierarchy_from_cache(namespace: &NamespaceWithParent) -> Option<N
         if parent_cached.namespace.version < expected_parent_version {
             tracing::debug!(
                 "Parent version mismatch for namespace {}: expected version {expected_parent_version}, got {}. Skipping cache use.",
-                current_namespace.namespace_ident(),
+                current_namespace.canonical_ident(),
                 parent_cached.namespace.version
             );
             namespace_cache_invalidate(namespace.namespace_id()).await;
@@ -453,8 +453,8 @@ async fn build_hierarchy_from_cache(namespace: &NamespaceWithParent) -> Option<N
 
         // Verify parent ident matches expected (shortened namespace)
         if !is_parent_ident(
-            current_namespace.namespace_ident(),
-            parent_cached.namespace_ident(),
+            current_namespace.canonical_ident(),
+            parent_cached.canonical_ident(),
         ) {
             // `warn!`, not `debug!`: both write paths now guarantee the prefix matches, so this
             // fires either after a parent rename (expected, self-healing) or because a write path
@@ -462,8 +462,8 @@ async fn build_hierarchy_from_cache(namespace: &NamespaceWithParent) -> Option<N
             // affected subtree, with no metric to notice it by.
             tracing::warn!(
                 "Detected parent ident mismatch for namespace {}: Parent namespace has name `{}`, which is not the parent. Invalidating Cache.",
-                current_namespace.namespace_ident(),
-                parent_cached.namespace_ident()
+                current_namespace.canonical_ident(),
+                parent_cached.canonical_ident()
             );
             namespace_cache_invalidate(namespace.namespace_id()).await;
             return None;
@@ -630,7 +630,7 @@ mod tests {
         assert!(cached.is_some());
         let cached = cached.unwrap();
         assert_eq!(cached.namespace_id(), namespace_id);
-        assert_eq!(cached.namespace_ident(), &namespace_ident);
+        assert_eq!(cached.requested_namespace_ident(), &namespace_ident);
         assert_eq!(cached.warehouse_id(), warehouse_id);
     }
 
@@ -657,7 +657,7 @@ mod tests {
         assert!(cached.is_some());
         let cached = cached.unwrap();
         assert_eq!(cached.namespace_id(), namespace_id);
-        assert_eq!(cached.namespace_ident(), &namespace_ident);
+        assert_eq!(cached.requested_namespace_ident(), &namespace_ident);
     }
 
     #[tokio::test]
@@ -986,7 +986,7 @@ mod tests {
         assert_eq!(
             namespace_cache_get_by_id(namespace_id)
                 .await
-                .map(|h| h.namespace_ident().clone()),
+                .map(|h| h.requested_namespace_ident().clone()),
             Some(new_ident),
             "the by-id entry must carry the new canonical path"
         );

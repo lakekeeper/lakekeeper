@@ -91,7 +91,8 @@ pub struct GenericTableInfo {
     pub namespace_version: NamespaceVersion,
     pub namespace_ident: NamespaceIdent,
     pub name: String,
-    pub tabular_ident: TableIdent,
+    /// The ident as stored.
+    pub canonical_ident: TableIdent,
     pub location: Location,
     pub properties: HashMap<String, String>,
     pub protected: bool,
@@ -110,8 +111,9 @@ impl BasicTabularInfo for GenericTableInfo {
         self.warehouse_version
     }
 
-    fn tabular_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    /// As stored, whatever spelling the request used: this info keeps only the stored ident.
+    fn requested_tabular_ident(&self) -> &TableIdent {
+        &self.canonical_ident
     }
 
     fn tabular_id(&self) -> TabularId {
@@ -132,8 +134,8 @@ impl AuthZGenericTableInfo for GenericTableInfo {
         self.warehouse_id
     }
 
-    fn generic_table_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    fn canonical_generic_table_ident(&self) -> &TableIdent {
+        &self.canonical_ident
     }
 
     fn generic_table_id(&self) -> GenericTableId {
@@ -173,7 +175,8 @@ pub struct GenericTableListEntry {
     pub warehouse_id: WarehouseId,
     pub namespace_id: NamespaceId,
     pub name: String,
-    pub tabular_ident: TableIdent,
+    /// The ident as stored.
+    pub canonical_ident: TableIdent,
     pub format: GenericTableFormat,
     pub namespace_ident: NamespaceIdent,
     pub protected: bool,
@@ -185,8 +188,8 @@ impl AuthZGenericTableInfo for GenericTableListEntry {
         self.warehouse_id
     }
 
-    fn generic_table_ident(&self) -> &TableIdent {
-        &self.tabular_ident
+    fn canonical_generic_table_ident(&self) -> &TableIdent {
+        &self.canonical_ident
     }
 
     fn generic_table_id(&self) -> GenericTableId {
@@ -315,7 +318,6 @@ where
     async fn list_generic_tables<'a>(
         warehouse_id: WarehouseId,
         namespace_id: NamespaceId,
-        namespace_ident: &iceberg::NamespaceIdent,
         page_size: Option<i64>,
         page_token: Option<&str>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
@@ -326,7 +328,6 @@ where
         Self::list_generic_tables_impl(
             warehouse_id,
             namespace_id,
-            namespace_ident,
             page_size,
             page_token,
             transaction,

@@ -363,7 +363,7 @@ async fn schedule_measurements<C: CatalogStore>(
                     entity_id: WarehouseTaskEntityId::Table {
                         table_id: table.tabular_id,
                     },
-                    entity_name: table.tabular_ident.clone().into_name_parts(),
+                    entity_name: table.canonical_ident.clone().into_name_parts(),
                 },
                 resource_demand: None,
             },

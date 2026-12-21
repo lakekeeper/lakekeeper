@@ -116,7 +116,7 @@ async fn storage_permissions_on_registered_table<A: Authorizer>(
             table.request_metadata,
             table.dispatcher,
             scope.warehouse().warehouse_id,
-            &scope.tabular().tabular_ident,
+            &scope.tabular().requested_ident,
             refusal,
         )
         .into()

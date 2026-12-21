@@ -259,8 +259,8 @@ impl GetTableHealthResponse {
     fn not_measured(table: &TableInfo) -> Self {
         Self {
             table_id: table.tabular_id,
-            namespace: table.tabular_ident.namespace.clone().inner(),
-            name: table.tabular_ident.name.clone(),
+            namespace: table.canonical_ident.namespace.clone().inner(),
+            name: table.canonical_ident.name.clone(),
             status: TableHealthStatus::NotMeasured,
             not_measurable_reason: None,
             max_severity: None,

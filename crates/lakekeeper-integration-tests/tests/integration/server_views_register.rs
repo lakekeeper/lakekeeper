@@ -1110,7 +1110,10 @@ async fn test_register_view_emits_view_registered_only_on_success(pool: PgPool) 
     assert_eq!(event.request.metadata_location, metadata_location);
     assert_eq!(event.metadata_location.to_string(), metadata_location);
     assert_eq!(event.metadata.as_ref(), registered.metadata.as_ref());
-    assert_eq!(event.namespace.namespace.namespace_ident(), &namespace);
+    assert_eq!(
+        event.namespace.namespace.requested_namespace_ident(),
+        &namespace
+    );
     assert_eq!(event.namespace.warehouse.warehouse_id, warehouse_id);
     assert_eq!(
         *listener.created.lock().unwrap(),
