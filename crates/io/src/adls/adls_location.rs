@@ -88,19 +88,21 @@ impl AdlsLocation {
                     format!("ADLS path segment `{path_segment}` must not contain backslashes."),
                 ));
             }
-            // Reject segments whose decoded form would create silent
-            // path-divergence bugs. Our `Location` stores the raw URL input,
-            // but `url::Url::parse` (used by the SDK during request-URL
-            // construction) normalises encoded dot-segments and may decode
-            // `%2F`, and Azure drops trailing dots. The result is a
-            // Lakekeeper-side path that disagrees with what Azure stores.
-            //   - trailing dot → Azure drops it from every segment, so `t.`
-            //     addresses `t`. A dot before trailing whitespace is refused
-            //     too. Covers `.` and `..`, which `url::Url` strips.
+            // Reject segments that would create silent path-divergence bugs.
+            // Our `Location` stores the raw URL input, but `url::Url::parse`
+            // (used by the SDK during request-URL construction) normalises
+            // encoded dot-segments and may decode `%2F`, and Azure drops
+            // trailing dots. The result is a Lakekeeper-side path that
+            // disagrees with what Azure stores.
+            //   - a segment that ends with a dot as stored, also before
+            //     trailing whitespace → Azure drops the dot, so `t.` addresses
+            //     `t`. `blob_name` escapes `%`, so `t%2E` reaches Azure as a
+            //     name that ends with `%2E`, and nothing is dropped.
+            //   - `%2E` / `%2E%2E` as the whole segment → `url::Url` strips,
+            //     path silently shrinks
             //   - `%20` (and other whitespace) only → Azure rejects InvalidUri
             //   - `%2F` (or any encoded slash) → ambiguous nesting
-            let decoded = percent_decode_str(path_segment).decode_utf8_lossy();
-            if decoded.trim_end().ends_with('.') {
+            if path_segment.trim_end().ends_with('.') {
                 return Err(InvalidLocationError::new(
                     location_dbg.clone(),
                     format!(
@@ -108,8 +110,11 @@ impl AdlsLocation {
                     ),
                 ));
             }
-            let invalid =
-                decoded.contains('/') || (!decoded.is_empty() && decoded.trim().is_empty());
+            let decoded = percent_decode_str(path_segment).decode_utf8_lossy();
+            let invalid = decoded.contains('/')
+                || decoded == "."
+                || decoded == ".."
+                || (!decoded.is_empty() && decoded.trim().is_empty());
             if invalid {
                 return Err(InvalidLocationError::new(
                     location_dbg.clone(),
@@ -710,8 +715,7 @@ mod test {
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/t.",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo./bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/t..",
-            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t%2E",
-            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t.%20",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t. /bar",
             // encoded slash — ambiguous nesting once decoded
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/%2F/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%2Fy/bar",
@@ -730,6 +734,10 @@ mod test {
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%2Ey/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/x%5Cy/bar",
             "abfss://filesystem@account0name.dfs.core.windows.net/foo/.hidden/x.y",
+            // an encoded dot or space is part of the name, as stored
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t%2E",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t%2e/bar",
+            "abfss://filesystem@account0name.dfs.core.windows.net/foo/t.%20",
         ] {
             let loc = Location::from_str(ok).unwrap();
             AdlsLocation::try_from_location(&loc, false)
