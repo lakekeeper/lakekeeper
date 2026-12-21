@@ -72,11 +72,12 @@ const SCHEDULE_TASK_PERMISSION_GENERIC_TABLE: CatalogGenericTableAction =
     CatalogGenericTableAction::ControlTasks;
 const SCHEDULE_TASK_WAREHOUSE_PERMISSION: CatalogWarehouseAction =
     CatalogWarehouseAction::ControlAllTasks;
-/// Maximum number of days ahead that `scheduled-for` accepts, on the
-/// `task-queue/{name}/schedule` endpoint and in a `run-at` of the task control
-/// endpoints. A task that waits for a time far ahead holds its slot for its entity
-/// and queue, so no other run of that queue for the entity can be enqueued until
-/// the task runs or someone cancels it. Such a time is usually a typo.
+/// Maximum number of days ahead that `scheduled-for` accepts on the
+/// `task-queue/{name}/schedule` endpoint. A `run-at` on the task control endpoints
+/// can move a task to a later time at most this many days from now. A task that
+/// waits for a time far ahead holds its slot for its entity and queue, so no other
+/// run of that queue for the entity can be enqueued until the task runs or someone
+/// cancels it. Such a time is usually a typo.
 const MAX_SCHEDULE_HORIZON_DAYS: i64 = 365;
 const CAN_GET_ALL_TASKS_DETAILS_WAREHOUSE_PERMISSION: CatalogWarehouseAction =
     CatalogWarehouseAction::GetAllTasks;
@@ -671,8 +672,11 @@ pub enum ControlTaskAction {
     /// Run the task at the specified time, moving the `scheduled_for` time to the provided timestamp.
     /// Affects only tasks in `Scheduled` or `Stopping` state.
     /// Timestamps must be in RFC 3339 format.
-    /// Fails if it would move a task to a later time in the future and the task's queue has no
-    /// schedule endpoint or is not known to this server. No task of the request moves then.
+    /// A `run-at` that would move a task to a later time in the future fails with
+    /// `400 TaskCannotBeMovedLater` if the task's queue has no schedule endpoint or is not known to
+    /// this server, and otherwise with `400 ScheduledForTooFarInFuture` if the time is more than
+    /// 365 days in the future. No task of the request moves then. If several tasks are refused,
+    /// the error names the first of them in `task-ids`.
     #[serde(rename_all = "kebab-case")]
     RunAt {
         /// The time to run the task at
@@ -932,7 +936,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // -------------------- Business Logic --------------------
-        let entity_name = tabular_info.tabular_ident().clone().into_name_parts();
+        let entity_name = tabular_info
+            .canonical_tabular_ident()
+            .clone()
+            .into_name_parts();
         let entity_id = match &tabular_info {
             ViewOrTableInfo::Table(t) => WarehouseTaskEntityId::Table {
                 table_id: t.tabular_id,
@@ -1496,28 +1503,27 @@ fn validate_control_tasks_request(query: &ControlTasksRequest) -> Result<()> {
         )
         .into());
     }
-
-    if let ControlTaskAction::RunAt { scheduled_for } = query.action {
-        require_within_schedule_horizon(scheduled_for, chrono::Utc::now())?;
-    }
     Ok(())
 }
 
-/// Returns `TaskCannotBeMovedLater` if a `run-at` to `scheduled_for` moved a task to a time in
-/// the future later than the one it was scheduled for, and the task's queue is registered with
-/// [`UserScheduling::Disabled`](crate::service::tasks::UserScheduling::Disabled) or this server
-/// does not register the queue. The caller must not commit then, so that no task of the request
-/// moves. The server decides when a task of such a registered queue runs:
-/// a caller can run it sooner, but cannot hold it back. For a queue it does not register, the
-/// server cannot tell whether the queue allows the move, so it refuses. The error names the first
-/// such task in the order of `task_ids`.
+/// Refuses a `run-at` to `scheduled_for` that moved a task to a later time in the future that is
+/// not allowed. The caller must not commit after an error, so that no task of the request moves.
+/// The error names the first refused task in the order of `task_ids`.
+///
+/// The server decides when a task of a queue registered with
+/// [`UserScheduling::Disabled`](crate::service::tasks::UserScheduling::Disabled) runs: a caller
+/// can run it sooner, but cannot hold it back. For a queue it does not register, the server cannot
+/// tell whether the queue allows the move. Both get `TaskCannotBeMovedLater`. A task of any other
+/// queue can move to a later time at most [`MAX_SCHEDULE_HORIZON_DAYS`] days from now; a time
+/// further ahead gets `ScheduledForTooFarInFuture`.
 async fn refuse_moving_tasks_later(
     task_queues: &RegisteredTaskQueues,
     task_ids: &[TaskId],
     scheduled_for: chrono::DateTime<chrono::Utc>,
     moved: &HashMap<TaskId, MovedTask>,
 ) -> Result<()> {
-    if scheduled_for <= chrono::Utc::now() {
+    let now = chrono::Utc::now();
+    if scheduled_for <= now {
         return Ok(());
     }
     for task_id in task_ids {
@@ -1529,23 +1535,40 @@ async fn refuse_moving_tasks_later(
         if scheduled_for <= before {
             continue;
         }
-        let message = match task_queues.resolve_queue_name(&task.queue_name).await {
+        let (message, error_type) = match task_queues.resolve_queue_name(&task.queue_name).await {
             Some(queue_name) => {
-                if task_queues.is_user_schedulable(queue_name).await == Some(true) {
+                if task_queues.is_user_schedulable(queue_name).await != Some(true) {
+                    (
+                        format!(
+                            "Task '{task_id}' of queue '{queue_name}' is scheduled for {before}. A \
+                             task of this queue cannot be moved to a later time in the future."
+                        ),
+                        "TaskCannotBeMovedLater",
+                    )
+                } else if beyond_schedule_horizon(scheduled_for, now) {
+                    (
+                        format!(
+                            "Task '{task_id}' of queue '{queue_name}' is scheduled for {before}. \
+                             It cannot be moved to a later time more than \
+                             {MAX_SCHEDULE_HORIZON_DAYS} days in the future (got {scheduled_for})."
+                        ),
+                        "ScheduledForTooFarInFuture",
+                    )
+                } else {
                     continue;
                 }
-                format!(
-                    "Task '{task_id}' of queue '{queue_name}' is scheduled for {before}. A task of \
-                     this queue cannot be moved to a later time in the future."
-                )
             }
-            None => format!(
-                "Task '{task_id}' of queue '{}' is scheduled for {before}. This server does not \
-                 know the queue, so the task cannot be moved to a later time in the future.",
-                task.queue_name
+            None => (
+                format!(
+                    "Task '{task_id}' of queue '{}' is scheduled for {before}. This server does \
+                     not know the queue, so the task cannot be moved to a later time in the \
+                     future.",
+                    task.queue_name
+                ),
+                "TaskCannotBeMovedLater",
             ),
         };
-        return Err(ErrorModel::bad_request(message, "TaskCannotBeMovedLater", None).into());
+        return Err(ErrorModel::bad_request(message, error_type, None).into());
     }
     Ok(())
 }
@@ -1595,12 +1618,20 @@ fn validate_schedule_request_static_checks(
     Ok(())
 }
 
+/// Whether `scheduled_for` is more than [`MAX_SCHEDULE_HORIZON_DAYS`] after `now`.
+fn beyond_schedule_horizon(
+    scheduled_for: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    scheduled_for > now + chrono::Duration::days(MAX_SCHEDULE_HORIZON_DAYS)
+}
+
 /// Refuses a `scheduled-for` more than [`MAX_SCHEDULE_HORIZON_DAYS`] after `now`.
 fn require_within_schedule_horizon(
     scheduled_for: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    if scheduled_for > now + chrono::Duration::days(MAX_SCHEDULE_HORIZON_DAYS) {
+    if beyond_schedule_horizon(scheduled_for, now) {
         return Err(ErrorModel::bad_request(
             format!(
                 "`scheduled-for` cannot be more than {MAX_SCHEDULE_HORIZON_DAYS} days in the \

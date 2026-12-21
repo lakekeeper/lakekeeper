@@ -300,6 +300,17 @@ impl StorageConnectionBorrowed<'_> {
                 StorageConnectionBorrowed::OneLake(this),
                 StorageConnectionBorrowed::OneLake(other),
             ) => this.is_overlapping_location(other),
+            // An ADLS connection can name a `OneLake` lakehouse folder.
+            // shortcut: an ADLS connection that names the workspace or lakehouse by name, not by
+            // ID, is not matched; matching it needs the Fabric API.
+            (
+                StorageConnectionBorrowed::Adls(adls),
+                StorageConnectionBorrowed::OneLake(onelake),
+            )
+            | (
+                StorageConnectionBorrowed::OneLake(onelake),
+                StorageConnectionBorrowed::Adls(adls),
+            ) => adls.storage_root().overlaps(&onelake.storage_root()),
             (StorageConnectionBorrowed::Gcs(this), StorageConnectionBorrowed::Gcs(other)) => {
                 this.is_overlapping_location(other)
             }

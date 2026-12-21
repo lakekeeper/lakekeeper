@@ -11,9 +11,9 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    AdlsTableConfigContext, AzCredential, MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS, SasMintContext,
-    adls_catalog_config, adls_lakekeeper_io, generate_adls_table_config,
-    iceberg_expiration_property_key, iceberg_sas_property_key, key_prefix_overlaps,
+    AdlsStorageRoot, AdlsTableConfigContext, AzCredential, MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS,
+    SasMintContext, adls_catalog_config, adls_lakekeeper_io, generate_adls_table_config,
+    iceberg_expiration_property_key, iceberg_sas_property_key,
     lakekeeper_io_from_vended_adls_table_config, validate_sas_token_validity_seconds,
 };
 use crate::{
@@ -487,7 +487,8 @@ impl OneLakeConnection {
 
     /// Two `OneLake` connections overlap if they reference the same workspace +
     /// lakehouse + top-level folder, and one `directory_rel_path` is a
-    /// (directory-bounded) prefix of the other.
+    /// (directory-bounded) prefix of the other once the trailing dots of each
+    /// segment are dropped, as Azure drops them.
     ///
     /// `endpoint_mode` and `authority_host` are intentionally NOT part of the
     /// overlap check: they pick the DNS hostname / AAD authority used to
@@ -497,15 +498,17 @@ impl OneLakeConnection {
     /// path through different endpoints overlap.
     #[must_use]
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
-        if self.workspace_id != other.workspace_id
-            || self.lakehouse_id != other.lakehouse_id
-            || self.top_level_folder != other.top_level_folder
-        {
-            return false;
-        }
-        key_prefix_overlaps(
-            self.directory_rel_path.as_deref(),
-            other.directory_rel_path.as_deref(),
+        self.storage_root().overlaps(&other.storage_root())
+    }
+
+    /// The lakehouse folder as a generic ADLS profile on `OneLake` names it:
+    /// account `onelake`, whatever host the endpoint mode picks.
+    pub(in crate::service::storage) fn storage_root(&self) -> AdlsStorageRoot {
+        AdlsStorageRoot::new(
+            &self.endpoint_suffix(),
+            self.sas_account(),
+            &self.filesystem(),
+            Some(&self.key_prefix()),
         )
     }
 }
@@ -1278,6 +1281,17 @@ mod tests {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
         p2.connection.directory_rel_path = Some("my_warehouse/sub".to_string());
+        assert!(p1.is_overlapping_location(&p2));
+        assert!(p2.is_overlapping_location(&p1));
+    }
+
+    #[test]
+    fn test_is_overlapping_rel_path_with_trailing_dot() {
+        // Azure drops the trailing dots of every path segment.
+        let mut p1 = sample_profile();
+        p1.connection.directory_rel_path = Some("x.".to_string());
+        let mut p2 = sample_profile();
+        p2.connection.directory_rel_path = Some("x".to_string());
         assert!(p1.is_overlapping_location(&p2));
         assert!(p2.is_overlapping_location(&p1));
     }

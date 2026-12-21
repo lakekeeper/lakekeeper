@@ -141,7 +141,8 @@ pub(crate) async fn get_tabular_infos_by_s3_location(
     let view_or_table_info = match row.typ {
         TabularType::View => ViewInfo {
             namespace_id: row.namespace_id.into(),
-            tabular_ident,
+            canonical_ident: tabular_ident.clone(),
+            requested_ident: tabular_ident,
             warehouse_id,
             tabular_id: row.tabular_id.into(),
             protected: row.protected,
@@ -155,7 +156,8 @@ pub(crate) async fn get_tabular_infos_by_s3_location(
         .into(),
         TabularType::Table => TableInfo {
             namespace_id: row.namespace_id.into(),
-            tabular_ident,
+            canonical_ident: tabular_ident.clone(),
+            requested_ident: tabular_ident,
             warehouse_id,
             tabular_id: row.tabular_id.into(),
             protected: row.protected,
@@ -169,7 +171,8 @@ pub(crate) async fn get_tabular_infos_by_s3_location(
         .into(),
         TabularType::GenericTable => GenericTabularInfo {
             namespace_id: row.namespace_id.into(),
-            tabular_ident,
+            canonical_ident: tabular_ident.clone(),
+            requested_ident: tabular_ident,
             warehouse_id,
             tabular_id: row.tabular_id.into(),
             protected: row.protected,

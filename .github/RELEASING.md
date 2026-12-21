@@ -64,7 +64,9 @@ If the release pull request is missing or wrong:
 
 ### At release
 
-Merge the release pull request. release-please tags `vX.Y.0` and creates a draft GitHub Release. The `publish-binary` job publishes it once the binaries are built, with release-please's text as the body; step 6 below replaces it.
+Merge the release pull request. release-please tags `vX.Y.0` and publishes the GitHub Release, with release-please's text as the body; step 6 below replaces it. Once the images pass their tests, the jobs `Publish Binary` and `Publish Binary (macOS)` add the binaries to it.
+
+GitHub often has no macOS runner free and then cancels the macOS build. When the `Release` run of the merge commit `chore(main): release X.Y.0 (#…)` has finished, look at its job `Build Binary (aarch64-apple-darwin, …)`. If GitHub cancelled it, re-run only that job, and repeat until GitHub gives it a runner. `Publish Binary (macOS)` then runs after it. Do not re-run all jobs: `Release Please` then finds no new release, and `Publish Binary (macOS)` is skipped.
 
 Write the release notes on a branch from `main`:
 
@@ -209,7 +211,7 @@ If it is missing or wrong:
 
 ### At release
 
-Merge the release pull request. release-please tags `vX.Y.Z` and creates a draft GitHub Release. The `publish-binary` job publishes it once the binaries are built, with release-please's text as the body; step 5 below replaces it.
+Merge the release pull request. release-please tags `vX.Y.Z` and publishes the GitHub Release, with release-please's text as the body; step 5 below replaces it. The binaries and images follow as for a minor release, and a cancelled macOS build is re-run the same way. The run is titled `chore(rel-X-Y): release X.Y.Z (#…)`. If the run has no `Publish Binary (macOS)` job, the macOS build is one entry of `Build Binary`. When GitHub cancels it there, the release gets no binaries and no images. Re-run only that job: the image and binary jobs then run after it.
 
 The release notes live on `main`. Write them on a branch from `main`:
 

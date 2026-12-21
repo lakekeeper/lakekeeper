@@ -53,8 +53,8 @@ pub struct NamespaceWithParent {
     /// but the response should carry the caller's case. This field stores the caller's
     /// case for the leaf AND for any parent levels that were derived from the request.
     ///
-    /// When `None`, `namespace_ident()` returns the canonical case. Caches always store
-    /// canonical (this field is stripped before insert) so that ID-based lookups
+    /// When `None`, `requested_namespace_ident()` returns the canonical case. Caches always
+    /// store canonical (this field is stripped before insert) so that ID-based lookups
     /// return deterministic case independent of which earlier caller populated the cache.
     pub requested_ident: Option<NamespaceIdent>,
 }
@@ -104,9 +104,11 @@ impl NamespaceWithParent {
         self.namespace.namespace_id
     }
 
-    /// Returns the user-requested ident if set; otherwise the canonical (stored) ident.
+    /// The ident as the request named it, for answers back to the caller. A request that
+    /// names the namespace by id gets it as stored. An authorizer decides on
+    /// [`Self::canonical_ident`].
     #[must_use]
-    pub fn namespace_ident(&self) -> &NamespaceIdent {
+    pub fn requested_namespace_ident(&self) -> &NamespaceIdent {
         self.requested_ident
             .as_ref()
             .unwrap_or(&self.namespace.namespace_ident)
@@ -232,17 +234,19 @@ impl NamespaceHierarchy {
             .collect()
     }
 
+    /// The ident of the namespace as the request named it, for answers back to the caller. A
+    /// request that names the namespace by id gets it as stored. An authorizer decides on
+    /// [`Self::canonical_ident`].
     #[must_use]
-    pub fn namespace_ident(&self) -> &NamespaceIdent {
-        self.namespace.namespace_ident()
+    pub fn requested_namespace_ident(&self) -> &NamespaceIdent {
+        self.namespace.requested_namespace_ident()
     }
 
     /// Returns the canonical (stored) ident, ignoring any user-requested case overlay.
     ///
-    /// Prefer this over [`Self::namespace_ident`] whenever the ident is compared against
-    /// something else, rather than echoed back to the caller: `namespace_ident` may carry the
-    /// casing of whichever request produced this hierarchy, so comparisons against it silently
-    /// depend on how the namespace was looked up.
+    /// Use this one whenever the ident is compared against something else:
+    /// [`Self::requested_namespace_ident`] carries the case of whichever request produced
+    /// this hierarchy.
     #[must_use]
     pub fn canonical_ident(&self) -> &NamespaceIdent {
         self.namespace.canonical_ident()
@@ -843,7 +847,7 @@ fn build_namespace_hierarchy_from_vec(
     // namespace with longest ident
     let target_namespace = namespaces
         .iter()
-        .max_by_key(|ns| ns.namespace_ident().len())?;
+        .max_by_key(|ns| ns.canonical_ident().len())?;
     Some(build_namespace_hierarchy(target_namespace, &parent_lookup))
 }
 
@@ -920,10 +924,10 @@ pub(crate) fn build_namespace_hierarchy(
     #[cfg(debug_assertions)]
     {
         debug_assert!(
-            hierarchy.root().namespace_ident().len() == 1,
+            hierarchy.root().canonical_ident().len() == 1,
             "Root namespace should have ident length 1, got {} as root for namespace {}",
-            hierarchy.root().namespace_ident(),
-            namespace.namespace_ident()
+            hierarchy.root().canonical_ident(),
+            namespace.canonical_ident()
         );
     }
 
@@ -960,12 +964,12 @@ fn check_namespace_version_conflicts(
     for db_namespace in db_namespaces {
         if let Some(ns_cached) = namespaces_from_cache.get(&db_namespace.namespace_id()) {
             // Check if namespace ident matches
-            if db_namespace.namespace_ident() != ns_cached.namespace_ident() {
+            if db_namespace.canonical_ident() != ns_cached.canonical_ident() {
                 tracing::debug!(
                     "Cached Namespace ident mismatch for namespace ID {} in warehouse {warehouse_id}: cached='{}', db='{}'. Refetching all namespaces.",
                     db_namespace.namespace_id(),
-                    ns_cached.namespace_ident(),
-                    db_namespace.namespace_ident()
+                    ns_cached.canonical_ident(),
+                    db_namespace.canonical_ident()
                 );
                 return true;
             }
@@ -974,7 +978,7 @@ fn check_namespace_version_conflicts(
             if db_namespace.version() < ns_cached.version() {
                 tracing::debug!(
                     "Cached Namespace version is newer than DB for namespace {} in warehouse {warehouse_id}: cached={:?}, db={:?}. Refetching all namespaces.",
-                    db_namespace.namespace_ident(),
+                    db_namespace.canonical_ident(),
                     ns_cached.version(),
                     db_namespace.version()
                 );
@@ -996,12 +1000,90 @@ fn add_hierarchy_to_cache_map(
     });
 }
 
+/// Namespaces with their parents, by id, and the id that each requested name found.
+#[derive(Debug, Clone, Default)]
+pub struct FoundNamespaces {
+    /// The namespaces found and their parents, by id. A namespace that several names found
+    /// carries one of them as its requested ident.
+    pub namespaces: HashMap<NamespaceId, NamespaceWithParent>,
+    /// The id of the namespace that each name found. A name that found no namespace is absent.
+    pub ids: HashMap<NamespaceIdent, NamespaceId>,
+}
+
+impl FoundNamespaces {
+    /// The namespace `namespace` names, if it was found.
+    #[must_use]
+    pub(crate) fn get(&self, namespace: &NamespaceIdentOrId) -> Option<&NamespaceWithParent> {
+        match namespace {
+            NamespaceIdentOrId::Id(id) => self.namespaces.get(id),
+            NamespaceIdentOrId::Name(name) => {
+                self.ids.get(name).and_then(|id| self.namespaces.get(id))
+            }
+        }
+    }
+
+    /// Adds `namespace`, in the place of the copy held of it. If the stored path did not
+    /// change, `namespace` keeps the requested name of the copy it replaces. If it did, the
+    /// names that found the namespace find nothing.
+    pub(crate) fn insert(&mut self, namespace: NamespaceWithParent) {
+        let namespace_id = namespace.namespace_id();
+        let namespace = match self.namespaces.get(&namespace_id) {
+            Some(earlier) if earlier.canonical_ident() == namespace.canonical_ident() => {
+                namespace.with_requested_ident(earlier.requested_namespace_ident().clone())
+            }
+            Some(_) => {
+                self.ids.retain(|_, found| *found != namespace_id);
+                namespace
+            }
+            None => namespace,
+        };
+        self.namespaces.insert(namespace_id, namespace);
+    }
+
+    /// Adds `other` with [`Self::insert`]. Of two copies of one namespace, the newer one stays:
+    /// two reads can see a namespace at different versions, and a cached parent can be older.
+    pub(crate) fn merge_keeping_newer(&mut self, other: HashMap<NamespaceId, NamespaceWithParent>) {
+        for namespace in other.into_values() {
+            let is_older = self
+                .namespaces
+                .get(&namespace.namespace_id())
+                .is_some_and(|held| held.version() > namespace.version());
+            if !is_older {
+                self.insert(namespace);
+            }
+        }
+    }
+}
+
+/// Adds `found` to `namespaces`. A namespace that `key_of` gives one of `keys` for is added to
+/// `ids` under that key.
+fn add_found<K: Eq + std::hash::Hash>(
+    found: impl IntoIterator<Item = NamespaceWithParent>,
+    keys: &HashSet<K>,
+    key_of: impl Fn(&NamespaceWithParent) -> K,
+    namespaces: &mut HashMap<NamespaceId, NamespaceWithParent>,
+    ids: &mut HashMap<K, NamespaceId>,
+) {
+    for namespace in found {
+        let key = key_of(&namespace);
+        if keys.contains(&key) {
+            ids.insert(key, namespace.namespace_id());
+        }
+        namespaces.insert(namespace.namespace_id(), namespace);
+    }
+}
+
 /// Generic helper to get namespaces with caching, conflict detection, and optional refetch.
 ///
 /// `apply_user_case_on_cache_hit` overlays the caller's case onto a cache-hit hierarchy
 /// using the lookup key. For by-ident lookups it applies the caller's case; for by-id
 /// lookups it is the identity function (no case to apply). This keeps cache semantics
 /// consistent with the DB path (which sets `requested_ident` via the SQL COALESCE).
+///
+/// Returns the namespaces found and their parents, by id, and the id that each key found.
+/// A cache hit is found under its key. `key_of` gives the key that a namespace read from the
+/// store answers to; the store returns a namespace once for each key that found it, so every
+/// key keeps its id.
 async fn get_namespaces_with_cache<'a, SOT, S, K, F, Apply>(
     warehouse_id: WarehouseId,
     keys: &[K],
@@ -1019,8 +1101,15 @@ async fn get_namespaces_with_cache<'a, SOT, S, K, F, Apply>(
         >,
     >,
     apply_user_case_on_cache_hit: Apply,
+    key_of: impl Fn(&NamespaceWithParent) -> K,
     state_or_transaction: &mut SOT,
-) -> Result<HashMap<NamespaceId, NamespaceWithParent>, CatalogGetNamespaceError>
+) -> Result<
+    (
+        HashMap<NamespaceId, NamespaceWithParent>,
+        HashMap<K, NamespaceId>,
+    ),
+    CatalogGetNamespaceError,
+>
 where
     S: CatalogStore,
     K: Clone + Eq + std::hash::Hash,
@@ -1031,14 +1120,10 @@ where
     let update_cache = state_or_transaction.reads_committed_only();
 
     // Step 1: Deduplicate and get from cache
-    let keys = keys
-        .iter()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
+    let keys = keys.iter().cloned().collect::<HashSet<_>>();
 
     let mut namespaces_from_cache = HashMap::new();
+    let mut ids = HashMap::new();
     let mut missing_keys = Vec::new();
 
     for key in &keys {
@@ -1046,6 +1131,7 @@ where
             Some(hierarchy) => {
                 // Overlay caller's case onto the canonical cache entry.
                 let hierarchy = apply_user_case_on_cache_hit(key, hierarchy);
+                ids.insert(key.clone(), hierarchy.namespace_id());
                 add_hierarchy_to_cache_map(hierarchy, &mut namespaces_from_cache);
             }
             None => missing_keys.push(key.clone()),
@@ -1068,22 +1154,26 @@ where
         check_namespace_version_conflicts(&namespaces_from_cache, &db_namespaces, warehouse_id);
 
     // Step 4: If conflicts detected, refetch everything from DB
-    let final_namespaces = if version_conflicts {
-        let refetched = fetch_from_db(warehouse_id, keys, state_or_transaction).await?;
+    if version_conflicts {
+        let all_keys = keys.iter().cloned().collect();
+        let refetched = fetch_from_db(warehouse_id, all_keys, state_or_transaction).await?;
         if update_cache {
             namespace_cache_insert_multiple(refetched.clone()).await;
         }
-        refetched
-            .into_iter()
-            .map(|ns| (ns.namespace_id(), ns))
-            .collect()
+        let (mut namespaces, mut ids) = (HashMap::new(), HashMap::new());
+        add_found(refetched, &keys, key_of, &mut namespaces, &mut ids);
+        Ok((namespaces, ids))
     } else {
         // Merge cached and DB hierarchies, preferring DB versions on conflict
-        namespaces_from_cache.extend(db_namespaces.into_iter().map(|ns| (ns.namespace_id(), ns)));
-        namespaces_from_cache
-    };
-
-    Ok(final_namespaces)
+        add_found(
+            db_namespaces,
+            &keys,
+            key_of,
+            &mut namespaces_from_cache,
+            &mut ids,
+        );
+        Ok((namespaces_from_cache, ids))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1210,30 +1300,36 @@ where
             },
             // By-id: no user-provided case; return canonical as-is.
             |_, hierarchy| hierarchy,
+            NamespaceWithParent::namespace_id,
             &mut state_or_transaction,
         )
         .await
+        .map(|(namespaces, _)| namespaces)
     }
 
-    /// Get all namespaces including their parents.
-    /// If a namespace is not found, it is not in the returned Vec.
+    /// The namespaces `namespaces` names, with their parents, and the id each name found. A
+    /// name that finds no namespace has no id. Several names may find one namespace, such as
+    /// `Sales` and `sales`.
     async fn get_namespaces_by_ident<'a, SOT>(
         warehouse_id: WarehouseId,
         namespaces: &[&NamespaceIdent],
         mut state_or_transaction: SOT,
-    ) -> Result<HashMap<NamespaceId, NamespaceWithParent>, CatalogGetNamespaceError>
+    ) -> Result<FoundNamespaces, CatalogGetNamespaceError>
     where
         SOT: StateOrTransaction<
                 Self::State,
                 <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
             >,
     {
+        let namespaces: Vec<NamespaceIdent> = namespaces.iter().map(|ns| (*ns).clone()).collect();
         get_namespaces_with_cache::<SOT, Self, _, _, _>(
             warehouse_id,
-            namespaces,
-            |namespace_ident| namespace_cache_get_by_ident(namespace_ident, warehouse_id),
+            &namespaces,
+            |namespace_ident| {
+                let namespace_ident = namespace_ident.clone();
+                async move { namespace_cache_get_by_ident(&namespace_ident, warehouse_id).await }
+            },
             |wh_id, ns_ids, state| {
-                let ns_ids = ns_ids.iter().map(|ns| (*ns).clone()).collect::<Vec<_>>();
                 Box::pin(async move {
                     let ns_ids_refs = ns_ids.iter().collect::<Vec<_>>();
                     Self::get_namespaces_by_ident_impl(wh_id, &ns_ids_refs, state).await
@@ -1243,9 +1339,12 @@ where
             // cached canonical hierarchy. This ensures cache-hit responses carry
             // the same case as DB-fetched responses.
             |user_ident, hierarchy| hierarchy.with_user_ident(user_ident),
+            // The store returns a namespace once for each spelling that found it.
+            |namespace| namespace.requested_namespace_ident().clone(),
             &mut state_or_transaction,
         )
         .await
+        .map(|(namespaces, ids)| FoundNamespaces { namespaces, ids })
     }
 
     /// The namespaces `needed` names by id, with their parents. A cached namespace is used
@@ -1282,9 +1381,11 @@ where
             },
             // By-id: no user-provided case; return canonical as-is.
             |_, hierarchy| hierarchy,
+            NamespaceWithParent::namespace_id,
             &mut state_or_transaction,
         )
         .await
+        .map(|(namespaces, _)| namespaces)
     }
 
     /// Get a namespace; `cache_policy` decides how the cache is used. Fills the cache only

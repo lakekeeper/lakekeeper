@@ -513,7 +513,7 @@ pub async fn tabular_test_multi_warehouse_setup(
         .unwrap();
         let ns_params = NamespaceParameters {
             prefix: Some(Prefix(wh_id.to_string())),
-            namespace: namespace_hierarchy.namespace_ident().clone(),
+            namespace: namespace_hierarchy.requested_namespace_ident().clone(),
         };
         wh_ns_data.push((wh_id, namespace_hierarchy.namespace.clone(), ns_params));
     }

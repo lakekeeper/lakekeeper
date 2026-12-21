@@ -28,12 +28,12 @@ use crate::{
         events::{
             APIEventContext, Authorization,
             context::{
-                ENTITY_TYPE_GENERIC_TABLE, ENTITY_TYPE_NAMESPACE, ENTITY_TYPE_PROJECT,
-                ENTITY_TYPE_SERVER, ENTITY_TYPE_TABLE, ENTITY_TYPE_VIEW, ENTITY_TYPE_WAREHOUSE,
-                EntityDescriptor, FIELD_NAME_GENERIC_TABLE, FIELD_NAME_GENERIC_TABLE_ID,
-                FIELD_NAME_NAMESPACE, FIELD_NAME_NAMESPACE_ID, FIELD_NAME_PROJECT_ID,
-                FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_VIEW, FIELD_NAME_VIEW_ID,
-                FIELD_NAME_WAREHOUSE_ID, IntrospectPermissions,
+                ActionContextKey, ENTITY_TYPE_GENERIC_TABLE, ENTITY_TYPE_NAMESPACE,
+                ENTITY_TYPE_PROJECT, ENTITY_TYPE_SERVER, ENTITY_TYPE_TABLE, ENTITY_TYPE_VIEW,
+                ENTITY_TYPE_WAREHOUSE, EntityDescriptor, FIELD_NAME_GENERIC_TABLE,
+                FIELD_NAME_GENERIC_TABLE_ID, FIELD_NAME_NAMESPACE, FIELD_NAME_NAMESPACE_ID,
+                FIELD_NAME_PROJECT_ID, FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_VIEW,
+                FIELD_NAME_VIEW_ID, FIELD_NAME_WAREHOUSE_ID, IntrospectPermissions,
             },
         },
         requested_objects::resolve_checked_objects,
@@ -520,14 +520,26 @@ fn view_audit_entity(view: &TabularIdentOrUuid) -> EntityDescriptor {
 /// the API response's index-as-id convention so every audit entry can be
 /// correlated 1:1 with the corresponding response entry, and so individual
 /// decisions can be pinpointed in the logs even when no client id was set.
+///
+/// `stored_path` is the path in the check's action, with the namespace it names spelled as
+/// stored. The action records it as its `source` or `destination`, in place of the path as
+/// the check gives it.
 fn check_to_authorization(
     item: &CatalogActionCheckItem,
     index: usize,
     ambient_project_id: Option<&ProjectId>,
     allowed: Option<bool>,
     determined_by: Vec<DeterminingFactor>,
+    stored_path: Option<&[String]>,
 ) -> Authorization {
-    let (entity, action) = item.operation.to_audit_entity_action(ambient_project_id);
+    let (entity, mut action) = item.operation.to_audit_entity_action(ambient_project_id);
+    if let Some(stored_path) = stored_path {
+        for key in &mut action.context {
+            if let ActionContextKey::Source(path) | ActionContextKey::Destination(path) = key {
+                *path = stored_path.to_vec();
+            }
+        }
+    }
     Authorization {
         id: Some(item.id.clone().unwrap_or_else(|| index.to_string())),
         for_principal: item.identity.as_ref().map(principal_for_audit),
@@ -893,36 +905,68 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    // Build one structured `Authorization` per input tuple. Each entry carries
-    // its own `id`, `for-principal`, `entity`, `action` and (when the batch
-    // produced decisions) the `allowed` flag — so the single
-    // `introspect_permissions` audit event records both *what was asked* and
-    // *what was answered*, in the same shape as every other audit event, with
-    // no index-zipping required by log consumers. Order matches the input.
-    let audit_decisions: Option<&[CatalogActionsBatchCheckResult]> =
-        authz_result.as_ref().ok().map(Vec::as_slice);
     // Resolve the ambient project once so `Project` checks that omit
     // `project_id` in the request body still record a fully-populated
     // entity (matching what the authorizer actually evaluated).
     let ambient_project_id = event_ctx.request_metadata().preferred_project_id();
-    let ambient_project_id_ref = ambient_project_id.as_deref();
-    let authorizations: Vec<Authorization> = checks_for_audit
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let result = audit_decisions.and_then(|r| r.get(i));
-            let allowed = result.map(|r| r.allowed);
-            let determined_by = result.map(|r| r.determined_by.clone()).unwrap_or_default();
-            check_to_authorization(c, i, ambient_project_id_ref, allowed, determined_by)
-        })
-        .collect();
+    let authorizations = audit_authorizations(
+        &checks_for_audit,
+        authz_result.as_ref().ok(),
+        ambient_project_id.as_deref(),
+    );
     // An empty batch (`POST {"checks": []}`) records an empty list: the call
     // succeeded and checked nothing.
     event_ctx.set_authorizations(authorizations);
 
-    let (_event_ctx, results) = event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, BatchCheckResults { results, .. }) =
+        event_ctx.record_authorization_result(authz_result)?;
 
     Ok(CatalogActionsBatchCheckResponse { results })
+}
+
+/// One structured `Authorization` per input tuple. Each entry carries its own `id`,
+/// `for-principal`, `entity`, `action` and, when the batch produced decisions, the `allowed`
+/// flag and `determined-by`. So the single `introspect_permissions` audit event records each
+/// check and its answer in the same shape as every other audit event, with no index-zipping
+/// required by log consumers. Order matches the input.
+///
+/// An entry's `action` is the check's action. When a path in it names a namespace that was
+/// found and that the caller may see, the action spells that namespace as stored.
+fn audit_authorizations(
+    checks: &[CatalogActionCheckItem],
+    answered: Option<&BatchCheckResults>,
+    ambient_project_id: Option<&ProjectId>,
+) -> Vec<Authorization> {
+    checks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let result = answered.and_then(|answered| answered.results.get(i));
+            let allowed = result.map(|r| r.allowed);
+            let determined_by = result.map(|r| r.determined_by.clone()).unwrap_or_default();
+            let stored_path = answered
+                .and_then(|answered| answered.stored_paths.get(&i))
+                .map(Vec::as_slice);
+            check_to_authorization(
+                c,
+                i,
+                ambient_project_id,
+                allowed,
+                determined_by,
+                stored_path,
+            )
+        })
+        .collect()
+}
+
+/// The final result of each check of a batch check, server and project checks included, and
+/// what its audit record takes from them.
+struct BatchCheckResults {
+    /// The result of each check, in request order.
+    results: Vec<CatalogActionsBatchCheckResult>,
+    /// The paths that the audit record names in place of those of the request, as
+    /// [`answer_checks`] returns them.
+    stored_paths: HashMap<usize, Vec<String>>,
 }
 
 async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: SecretStore>(
@@ -930,7 +974,7 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
     state: &State<A, C, S>,
     metadata: &RequestMetadata,
     error_on_not_found: bool,
-) -> Result<Vec<CatalogActionsBatchCheckResult>, AuthZError> {
+) -> Result<BatchCheckResults, AuthZError> {
     // The roles the checks name, in one catalog call; an unknown role fails the batch. Must
     // run before `group_checks` consumes `checks`.
     let roles = fetch_identity_roles::<C>(&checks, state.catalog.clone()).await?;
@@ -977,12 +1021,15 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
         },
     ))
     .await?;
-    let decisions = answer_checks(&state.authz, metadata, warehouses, error_on_not_found).await?;
-    record_decisions(&mut results, &mut HashSet::new(), decisions);
+    let answers = answer_checks(&state.authz, metadata, warehouses, error_on_not_found).await?;
+    record_decisions(&mut results, &mut HashSet::new(), answers.decisions);
 
     collect_authz_results(&mut authz_tasks, &mut results).await?;
 
-    Ok(results)
+    Ok(BatchCheckResults {
+        results,
+        stored_paths: answers.stored_paths,
+    })
 }
 
 #[cfg(test)]
