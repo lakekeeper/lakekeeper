@@ -588,22 +588,6 @@ impl StorageProfile {
         &mut self,
         credential: Option<&StorageCredential>,
     ) -> Result<(), ValidationError> {
-        // ------------- Common validations -------------
-        // Test if we can generate a default namespace and tabular location
-        let namespace_path = NamespacePath::new(vec![NamespaceNameContext {
-            name: "test_namespace".to_string(),
-            uuid: Uuid::now_v7(),
-        }]);
-        let ns_location = self.default_namespace_location(&namespace_path)?;
-        let tabular_name_context = TabularNameContext {
-            name: "test_tabular".to_string(),
-            uuid: Uuid::now_v7(),
-        };
-        let tabular_location = self.default_tabular_location(&ns_location, &tabular_name_context);
-        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_)) {
-            AdlsLocation::try_from_location(&tabular_location, true)?;
-        }
-
         // ------------- Profile specific validations -------------
         match self {
             StorageProfile::S3(profile) => profile.normalize(
@@ -640,7 +624,25 @@ impl StorageProfile {
             }
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => Ok(()),
+        }?;
+
+        // ------------- Common validations -------------
+        // Test if we can generate a default namespace and tabular location from
+        // the normalized profile
+        let namespace_path = NamespacePath::new(vec![NamespaceNameContext {
+            name: "test_namespace".to_string(),
+            uuid: Uuid::now_v7(),
+        }]);
+        let ns_location = self.default_namespace_location(&namespace_path)?;
+        let tabular_name_context = TabularNameContext {
+            name: "test_tabular".to_string(),
+            uuid: Uuid::now_v7(),
+        };
+        let tabular_location = self.default_tabular_location(&ns_location, &tabular_name_context);
+        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_)) {
+            AdlsLocation::try_from_location(&tabular_location, true)?;
         }
+        Ok(())
     }
 
     /// Checks the server's rules for `credential` with this profile, without contacting storage.
@@ -2736,6 +2738,26 @@ mod tests {
         }
         let mut profile = with_layout(adls_test_profile(), "{name}-{uuid}", "{name}.{uuid}");
         profile.normalize(None).unwrap();
+    }
+
+    #[test]
+    fn test_normalize_lowercases_the_onelake_region_before_the_path_checks() {
+        let mut profile = onelake_test_profile();
+        if let StorageProfile::OneLake(profile) = &mut profile {
+            profile.endpoint_mode = az::EndpointMode::Regional {
+                region: "WestUS".to_string(),
+            };
+        }
+        profile.normalize(None).unwrap();
+        let StorageProfile::OneLake(profile) = &profile else {
+            unreachable!("the profile stays a OneLake profile");
+        };
+        assert_eq!(
+            profile.endpoint_mode,
+            az::EndpointMode::Regional {
+                region: "westus".to_string()
+            }
+        );
     }
 
     #[test]
