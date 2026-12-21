@@ -89,7 +89,7 @@ use crate::{
         },
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
-            APIEventCommitContext, APIEventContext, CommitTransactionEvent,
+            APIEventCommitContext, APIEventContext, CommitTransactionEvent, DecidedAuthorization,
             context::{ResolvedNamespace, ResolvedTable, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
@@ -293,7 +293,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let mut identifiers = Vec::with_capacity(table_infos.len());
         let mut protection_status = Vec::with_capacity(table_infos.len());
         for table_info in table_infos {
-            identifiers.push(table_info.tabular.tabular_ident);
+            identifiers.push(table_info.tabular.requested_ident);
             protection_status.push(table_info.tabular.protected);
         }
 
@@ -419,13 +419,15 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             ),
         };
 
-        let mut event_ctx = event_ctx;
-        event_ctx.override_action(action.clone());
-
         let authz_result = authorizer
-            .require_namespace_action(event_ctx.request_metadata(), namespace.into(), action)
+            .require_namespace_action(
+                event_ctx.request_metadata(),
+                namespace.into(),
+                action.clone(),
+            )
             .await;
-        let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, namespace_scope) = event_ctx
+            .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
         let warehouse_scope = namespace_scope.to_warehouse_scope();
         let namespace = namespace_scope.namespace();
 
@@ -603,7 +605,13 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             bootstrap_grants,
         );
 
-        let table = resolve_created_table(&state.v1_state, &namespace_scope, table_info).await;
+        let table = resolve_created_table(
+            &state.v1_state,
+            &namespace_scope,
+            table_info,
+            table_ident.clone(),
+        )
+        .await;
         let table = table.map_err(|error| {
             let refusal = AuthZError::from(error);
             register_table::record_refused_load(
