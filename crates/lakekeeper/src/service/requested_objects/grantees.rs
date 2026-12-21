@@ -14,8 +14,8 @@ use crate::service::{
 
 /// The grantee roles of a grant write, keyed by id. They load across projects, through the
 /// role cache, because a server grant has no project to scope to. An id no project holds is
-/// absent, and the decision asks about that grant without a grantee. A write refuses a
-/// written role that is absent or belongs to another project after the decision.
+/// absent, and the decision asks about that grant without a grantee. A write below the server
+/// refuses a written role that is absent or belongs to another project after the decision.
 ///
 /// # Errors
 /// The store's error if it cannot read the roles.
