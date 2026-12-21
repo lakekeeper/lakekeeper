@@ -2621,18 +2621,8 @@ mod tests {
 
     #[test]
     fn test_is_allowed_location_adls_rejects_unparseable_paths() {
-        let profile = StorageProfile::Adls(GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
-        });
-        let base = "abfss://filesystem@account.dfs.core.windows.net/test_prefix";
+        let profile = adls_test_profile();
+        let base = ADLS_TEST_BASE;
         for (sublocation, expected_result) in [
             (format!("{base}/ns/a%5Cb"), true),
             (format!(r"{base}/ns/..\test_prefix"), false),
@@ -2651,9 +2641,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_require_allowed_location_adls_names_the_trailing_dot() {
-        let profile = StorageProfile::Adls(GenericAdlsProfile {
+    const ADLS_TEST_BASE: &str = "abfss://filesystem@account.dfs.core.windows.net/test_prefix";
+    const ONELAKE_TEST_BASE: &str = "abfss://0388d6cb-27fd-4dc5-948b-32ab7aab9577@onelake.dfs.fabric.microsoft.com/eb2b7644-2ae4-43ed-ad08-8cc295ffa7ac/Files/test_prefix";
+
+    /// The ADLS profile whose base is [`ADLS_TEST_BASE`].
+    fn adls_test_profile() -> StorageProfile {
+        StorageProfile::Adls(GenericAdlsProfile {
             filesystem: "filesystem".to_string(),
             key_prefix: Some("test_prefix".to_string()),
             account_name: "account".to_string(),
@@ -2663,28 +2656,14 @@ mod tests {
             allow_alternative_protocols: false,
             sas_enabled: true,
             storage_layout: None,
-        });
-        let location =
-            Location::from_str("abfss://filesystem@account.dfs.core.windows.net/test_prefix/ns/t.")
-                .unwrap();
-
-        let error = profile.require_allowed_location(&location).unwrap_err();
-
-        assert_eq!(error.code, 400);
-        assert_eq!(error.r#type, "InvalidLocation");
-        assert_eq!(
-            error.message,
-            "Invalid location `abfss://filesystem@account.dfs.core.windows.net/test_prefix/ns/t.`. \
-             Context: []. Source: ADLS path segment `t.` must not end with a dot: Azure drops \
-             trailing dots, so the path would address another directory."
-        );
+        })
     }
 
-    #[test]
-    fn test_is_allowed_location_onelake_rejects_percent_in_segments() {
+    /// The `OneLake` profile whose base is [`ONELAKE_TEST_BASE`].
+    fn onelake_test_profile() -> StorageProfile {
         use az::{EndpointMode, OneLakeProfile, TopLevelFolder};
         use uuid::Uuid;
-        let profile = StorageProfile::OneLake(OneLakeProfile {
+        StorageProfile::OneLake(OneLakeProfile {
             workspace_id: Uuid::parse_str("0388d6cb-27fd-4dc5-948b-32ab7aab9577").unwrap(),
             lakehouse_id: Uuid::parse_str("eb2b7644-2ae4-43ed-ad08-8cc295ffa7ac").unwrap(),
             directory_rel_path: Some("test_prefix".to_string()),
@@ -2694,8 +2673,65 @@ mod tests {
             sas_enabled: true,
             authority_host: None,
             storage_layout: None,
-        });
-        let base = "abfss://0388d6cb-27fd-4dc5-948b-32ab7aab9577@onelake.dfs.fabric.microsoft.com/eb2b7644-2ae4-43ed-ad08-8cc295ffa7ac/Files/test_prefix";
+        })
+    }
+
+    #[test]
+    fn test_require_allowed_location_names_the_reason() {
+        let dot = format!("{ADLS_TEST_BASE}/ns/t.");
+        let wasbs = "wasbs://filesystem@account.blob.core.windows.net/test_prefix/ns/t";
+        let outside = "abfss://filesystem@account.dfs.core.windows.net/other_prefix/t";
+        let percent = format!("{ONELAKE_TEST_BASE}/ns/%41bc");
+        for (profile, location, message) in [
+            (
+                adls_test_profile(),
+                dot.clone(),
+                format!(
+                    "Invalid location `{dot}`. Context: []. Source: ADLS path segment `t.` must \
+                     not end with a dot: Azure drops trailing dots, so the path would address \
+                     another directory."
+                ),
+            ),
+            (
+                adls_test_profile(),
+                wasbs.to_string(),
+                format!(
+                    "Provided location {wasbs} uses the scheme `wasbs`, which the ADLS storage \
+                     profile does not allow."
+                ),
+            ),
+            (
+                adls_test_profile(),
+                outside.to_string(),
+                format!(
+                    "Provided location {outside} is not a valid sublocation of the storage \
+                     profile {ADLS_TEST_BASE}/."
+                ),
+            ),
+            (
+                onelake_test_profile(),
+                percent.clone(),
+                format!(
+                    "Provided location {percent} has the path segment `%41bc` with a `%`: \
+                     `OneLake` decodes `%XX` escapes, so vended credentials would not work for it."
+                ),
+            ),
+        ] {
+            let error = profile
+                .require_allowed_location(&Location::from_str(&location).unwrap())
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.r#type.as_str(), error.message.as_str()),
+                (400, "InvalidLocation", message.as_str()),
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_allowed_location_onelake_rejects_percent_in_segments() {
+        let profile = onelake_test_profile();
+        let base = ONELAKE_TEST_BASE;
         let cases = vec![
             // Vanilla sub-locations are allowed.
             (format!("{base}/ns/t"), true),
@@ -2705,6 +2741,8 @@ mod tests {
             (format!("{base}/ns/%22/data"), false),
             (format!("{base}/ns/%41bc/data"), false),
             (format!("{base}/ns/has%percent/data"), false),
+            // A segment that ends with a dot is rejected, as on ADLS.
+            (format!("{base}/ns/t./data"), false),
             // Raw URL-safe special chars are NOT blocked (they don't go
             // through a `%` encoding on the wire).
             (format!("{base}/ns/star*name/data"), true),
