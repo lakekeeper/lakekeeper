@@ -1641,10 +1641,12 @@ async fn run_at_later_in_the_past_moves_overdue_task_of_queue_without_user_sched
     );
 }
 
-/// A `run-at` more than 365 days in the future is refused on a queue with user scheduling, and
-/// the task does not move.
+/// A `run-at` that moves a task of a queue with user scheduling to a later time more than 365 days
+/// in the future is refused, and the task does not move.
 #[lakekeeper_storage_postgres::db_test]
-async fn run_at_beyond_the_schedule_horizon_is_refused(pool: PgPool) {
+async fn run_at_later_beyond_the_schedule_horizon_is_refused_for_queue_with_user_scheduling(
+    pool: PgPool,
+) {
     use chrono::SubsecRound as _;
 
     let (ctx, warehouse, registry) = setup_with_registry(
@@ -1687,12 +1689,77 @@ async fn run_at_beyond_the_schedule_horizon_is_refused(pool: PgPool) {
             400,
             "ScheduledForTooFarInFuture".to_string(),
             format!(
-                "`scheduled-for` cannot be more than 365 days in the future (got {too_late}). \
-                 Use a closer timestamp."
+                "Task '{task_id}' of queue 'test_schedulable_lifecycle' is scheduled for {due}. It \
+                 cannot be moved to a later time more than 365 days in the future (got \
+                 {too_late})."
             )
         )
     );
     assert_eq!(scheduled_for(&ctx, warehouse_id, task_id).await, due);
+}
+
+/// A `run-at` moves tasks to an earlier time more than 365 days in the future, on queues with and
+/// without user scheduling.
+#[lakekeeper_storage_postgres::db_test]
+async fn run_at_earlier_beyond_the_schedule_horizon_moves_tasks(pool: PgPool) {
+    use chrono::SubsecRound as _;
+
+    let (ctx, warehouse, registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    register_schedulable_test_queue(&registry).await;
+    register_warehouse_queue::<NotUserSchedulableConfig>(
+        &registry,
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+    )
+    .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let entity = TaskEntity::Warehouse { warehouse_id };
+    let due = (chrono::Utc::now() + chrono::Duration::days(730)).trunc_subsecs(0);
+    let user_schedulable = enqueue_task(
+        ctx.clone(),
+        &TEST_QUEUE_NAME,
+        &warehouse.project_id,
+        entity.clone(),
+        Some(due),
+    )
+    .await;
+    let not_user_schedulable = enqueue_task(
+        ctx.clone(),
+        &NOT_USER_SCHEDULABLE_QUEUE_NAME,
+        &warehouse.project_id,
+        entity,
+        Some(due),
+    )
+    .await;
+
+    let earlier = due - chrono::Duration::days(230);
+    control_tasks(
+        &ctx,
+        warehouse_id,
+        ControlTaskAction::RunAt {
+            scheduled_for: earlier,
+        },
+        vec![user_schedulable, not_user_schedulable],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scheduled_for(&ctx, warehouse_id, user_schedulable).await,
+        earlier
+    );
+    assert_eq!(
+        scheduled_for(&ctx, warehouse_id, not_user_schedulable).await,
+        earlier
+    );
 }
 
 /// A task stored under the legacy name of a queue without user scheduling cannot be moved to a
@@ -1965,10 +2032,13 @@ async fn project_run_at_later_than_due_is_refused_for_queue_without_user_schedul
     );
 }
 
-/// The project route refuses a `run-at` more than 365 days in the future, and the task does not
-/// move.
+/// On the project route, a `run-at` that moves a task of a queue without user scheduling to a later
+/// time more than 365 days in the future fails with `TaskCannotBeMovedLater`, which takes
+/// precedence over the 365-day limit, and the task does not move.
 #[lakekeeper_storage_postgres::db_test]
-async fn project_run_at_beyond_the_schedule_horizon_is_refused(pool: PgPool) {
+async fn project_run_at_later_beyond_the_schedule_horizon_is_refused_for_queue_without_user_scheduling(
+    pool: PgPool,
+) {
     use chrono::SubsecRound as _;
 
     let (ctx, warehouse, registry) = setup_with_registry(
@@ -2009,10 +2079,10 @@ async fn project_run_at_beyond_the_schedule_horizon_is_refused(pool: PgPool) {
         (err.error.code, err.error.r#type, err.error.message),
         (
             400,
-            "ScheduledForTooFarInFuture".to_string(),
+            "TaskCannotBeMovedLater".to_string(),
             format!(
-                "`scheduled-for` cannot be more than 365 days in the future (got {too_late}). \
-                 Use a closer timestamp."
+                "Task '{task_id}' of queue 'test_unconfigurable_project' is scheduled for {due}. \
+                 A task of this queue cannot be moved to a later time in the future."
             )
         )
     );
