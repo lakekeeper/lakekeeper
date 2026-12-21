@@ -36,6 +36,7 @@ mod tags;
 use std::collections::{HashMap, HashSet};
 
 use iceberg_ext::catalog::rest::ErrorModel;
+use lakekeeper_io::Location;
 
 #[cfg(test)]
 pub(crate) use self::decision_scope::test_objects;
@@ -78,10 +79,11 @@ use crate::{
         CatalogBackendError, CatalogGetNamespaceError, CatalogGetWarehouseByIdError,
         CatalogNamespaceOps, CatalogRoleOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
         GenericTableId, GenericTableIdentOrId, GetRoleAcrossProjectsError, GetRoleInProjectError,
-        GetTabularInfoError, ListRolesError, NamespaceHierarchy, NamespaceId, NamespaceIdent,
-        NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, RoleId,
-        SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo, TabularId,
-        TabularListFlags, TagTarget, ViewId, ViewIdentOrId, WarehouseStatus, WarehouseVersion,
+        GetTabularInfoByLocationError, GetTabularInfoError, ListRolesError, NamespaceHierarchy,
+        NamespaceId, NamespaceIdent, NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent,
+        ResolvedWarehouse, RoleId, SecretStore, State, TableId, TableIdent, TableIdentOrId,
+        TableInfo, TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId, ViewOrTableInfo,
+        WarehouseStatus, WarehouseVersion,
         authz::Authorizer,
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
@@ -457,6 +459,21 @@ where
     let earlier = Some(warehouse.tags());
     let warehouse = warehouse.warehouse().clone();
     resolve_parents_of_tabular(state, warehouse, requested, tabular, earlier).await
+}
+
+/// The tabular whose location holds `location` in the active warehouse `warehouse_id`.
+/// `flags` decide whether a staged or a soft-deleted tabular counts; an active one always
+/// does.
+///
+/// # Errors
+/// The store's error if it cannot read the tabular.
+pub async fn read_tabular_at_location<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse_id: WarehouseId,
+    location: &Location,
+    flags: TabularListFlags,
+) -> Result<Option<ViewOrTableInfo>, GetTabularInfoByLocationError> {
+    C::get_tabular_infos_by_s3_location(warehouse_id, location, flags, state.catalog.clone()).await
 }
 
 /// A tabular named by name: its warehouse, its namespace and the tabular load at the same
