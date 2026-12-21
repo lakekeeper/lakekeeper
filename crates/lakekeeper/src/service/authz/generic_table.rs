@@ -10,11 +10,13 @@ use crate::{
         GetTabularInfoError, InternalParseLocationError, InvalidNamespaceIdentifier,
         SerializationError, TabularNotFound, UnexpectedTabularInResponse,
         authz::{
-            AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
-            AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
-            BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogGenericTableAction,
-            IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
+            AuthZCannotSeeTableLocation, AuthZError, AuthorizationBackendUnavailable,
+            AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
+            Authorizer, AuthzBadRequest, BackendUnavailableOrCountMismatch,
+            CannotInspectPermissions, CatalogGenericTableAction, IsAllowedActionError, MustUse,
+            ReadsGrants, UserOrRole,
             load_chain::decide_load_chain,
+            table::answer_at_location,
             tabular::{
                 GenericTableKind, are_allowed_actions_in_batch, are_allowed_actions_on_scope_arr,
                 require_actions_on_tabular,
@@ -25,8 +27,8 @@ use crate::{
             delegate_authorization_failure_source,
         },
         requested_objects::{
-            AwaitingAuthorization, GenericTableDecisionScope, LoadChain, MissingObject,
-            ObjectBatchDecisionScope,
+            AwaitingAuthorization, GenericTableAtLocationDecisionScope, GenericTableDecisionScope,
+            LoadChain, MissingObject, ObjectBatchDecisionScope,
         },
         storage::StoragePermissions,
     },
@@ -314,6 +316,25 @@ pub trait AuthZGenericTableOps: Authorizer {
             &[action.into()],
         )
         .await
+    }
+
+    /// Requires `action` on the generic table that a sign request found at a location, as
+    /// [`Self::require_generic_table_action`] does. A missing generic table, or one the
+    /// caller cannot see, answers like no table at the location; the record keeps the
+    /// reason.
+    async fn require_generic_table_action_at_location(
+        &self,
+        metadata: &RequestMetadata,
+        generic_table: AwaitingAuthorization<GenericTableAtLocationDecisionScope>,
+        action: impl Into<Self::GenericTableAction> + Send,
+    ) -> Result<GenericTableDecisionScope, AuthZError> {
+        let (generic_table, location) = generic_table
+            .open_or(AuthZCannotSeeTableLocation::new_missing)?
+            .into_parts();
+        let warehouse_id = generic_table.warehouse().warehouse_id;
+        self.require_generic_table_action(metadata, generic_table.into(), action)
+            .await
+            .map_err(|refusal| answer_at_location(warehouse_id, location, refusal.into()))
     }
 
     /// Decides each of `actions` on the generic table for `for_user`, or for the caller if

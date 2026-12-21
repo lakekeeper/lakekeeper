@@ -10,32 +10,20 @@ use lakekeeper_io::{Location, s3::S3Location};
 
 use super::{super::CatalogServer, error::SignError, policy};
 use crate::{
-    WarehouseId,
     api::{
         ApiContext, ErrorModel, IcebergErrorResponse, Result, S3SignRequest, S3SignResponse,
-        iceberg::{
-            types::Prefix,
-            v1::{TableIdent, s3_signer::SignTarget},
-        },
+        iceberg::{types::Prefix, v1::s3_signer::SignTarget},
     },
     request_metadata::RequestMetadata,
     server::require_warehouse_id,
     service::{
-        AuthZTableInfo, CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId,
-        GenericTabularInfo, GetTabularInfoByLocationError, State, TableIdentOrId, TableInfo,
-        TabularListFlags, ViewOrTableInfo, WarehouseStatus,
+        CachePolicy, CatalogStore, State, WarehouseStatus,
         authz::{
-            AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
-            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
-            CatalogWarehouseAction, RefusalAnsweredAsNotFound, RequireTableActionError,
+            AuthZError, AuthZGenericTableOps, AuthZTableOps, Authorizer, AuthzWarehouseOps,
+            CatalogGenericTableAction, CatalogTableAction, CatalogWarehouseAction,
         },
-        events::{
-            APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource as _,
-            context::authz_to_error_no_audit,
-        },
-        requested_objects::{
-            WarehouseDecisionScope, resolve_found_tabular_in_warehouse, resolve_warehouse_by_id,
-        },
+        events::{APIEventContext, context::authz_to_error_no_audit},
+        requested_objects::{SignableTabular, resolve_signable_tabular, resolve_warehouse_by_id},
         secrets::SecretStore,
         storage::{S3Credential, S3Profile, StorageProfile, ValidationError},
     },
@@ -85,62 +73,6 @@ enum Operation {
     Read,
     Write,
     Delete,
-}
-
-/// A tabular the signer can sign requests for. Views are not signable.
-enum SignableTabular {
-    Table(TableInfo),
-    GenericTable(GenericTabularInfo),
-}
-
-impl SignableTabular {
-    fn from_view_or_table(info: ViewOrTableInfo) -> Option<Self> {
-        match info {
-            ViewOrTableInfo::Table(info) => Some(Self::Table(info)),
-            ViewOrTableInfo::GenericTable(info) => Some(Self::GenericTable(info)),
-            ViewOrTableInfo::View(info) => {
-                tracing::warn!(
-                    "Signer resolved view {} at location {}, but views are not supported for signing",
-                    info.tabular_id,
-                    info.location
-                );
-                None
-            }
-        }
-    }
-
-    fn location(&self) -> &Location {
-        match self {
-            Self::Table(info) => &info.location,
-            Self::GenericTable(info) => &info.location,
-        }
-    }
-
-    fn tabular_id(&self) -> uuid::Uuid {
-        match self {
-            Self::Table(info) => *info.tabular_id,
-            Self::GenericTable(info) => *info.tabular_id,
-        }
-    }
-}
-
-/// The resolution outcome, split by the authorization path that has to handle it.
-enum ResolvedSignable {
-    GenericTable(GenericTabularInfo),
-    /// Also carries the not-found and lookup-error cases: both are reported as
-    /// `NoSuchTableLocationException` by the table-location authorization path.
-    Iceberg(Result<Option<TableInfo>, RequireTableActionError>),
-}
-
-impl From<Result<Option<SignableTabular>, RequireTableActionError>> for ResolvedSignable {
-    fn from(resolved: Result<Option<SignableTabular>, RequireTableActionError>) -> Self {
-        match resolved {
-            Ok(Some(SignableTabular::GenericTable(info))) => Self::GenericTable(info),
-            Ok(Some(SignableTabular::Table(info))) => Self::Iceberg(Ok(Some(info))),
-            Ok(None) => Self::Iceberg(Ok(None)),
-            Err(e) => Self::Iceberg(Err(e)),
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -244,39 +176,22 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             )
         })?;
 
-        let resolved = match target {
-            SignTarget::TabularId(tabular_id) => {
-                tracing::debug!(
-                    "Got S3 sign request for tabular {tabular_id} with URL {request_url}"
-                );
-                resolve_signable_by_id(
-                    warehouse_id,
-                    tabular_id,
-                    Addressing::TabularId,
-                    &parsed_url,
-                    first_location,
-                    &state,
-                )
-                .await
-            }
-            SignTarget::Table(ident) => {
-                tracing::debug!("Got S3 sign request for table {ident:?} with URL {request_url}");
-                resolve_signable_by_name(warehouse_id, *ident, &parsed_url, first_location, &state)
-                    .await
-            }
-            SignTarget::FromRequestUri => {
-                tracing::debug!(
-                    "Got S3 sign request for URL {request_url} without tabular id. Searching for tabular by location"
-                );
-                resolve_signable_by_location(warehouse_id, first_location, &state)
-                    .await
-                    .map_err(RequireTableActionError::from)
-            }
-        };
-        // Can't fail here before AuthZ!
+        tracing::debug!("Got S3 sign request for {target:?} with URL {request_url}");
+        let table_location = Arc::new(first_location.clone());
+        let signable = resolve_signable_tabular(
+            &state.v1_state,
+            &warehouse,
+            target,
+            &table_location,
+            |location| validate_uri(&parsed_url, location).is_ok(),
+        )
+        .await;
 
-        let (location, table_id) = match ResolvedSignable::from(resolved) {
-            ResolvedSignable::GenericTable(gt_info) => {
+        let (location, table_id) = match signable {
+            SignableTabular::GenericTable {
+                ident,
+                generic_table,
+            } => {
                 let action = match operation {
                     Operation::Read => CatalogGenericTableAction::ReadData,
                     Operation::Write | Operation::Delete => CatalogGenericTableAction::WriteData,
@@ -285,22 +200,25 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     request_metadata,
                     state.v1_state.events.clone(),
                     warehouse_id,
-                    gt_info.tabular_ident.clone(),
+                    ident,
                     action,
                 );
-                let authz_result = authorize_generic_table_action_for_sign(
-                    &state.v1_state,
-                    &warehouse,
-                    gt_info,
-                    Arc::new(first_location.clone()),
-                    event_ctx.request_metadata(),
-                    event_ctx.action().clone(),
-                )
+                let authz_result = async {
+                    authorizer
+                        .require_generic_table_action_at_location(
+                            event_ctx.request_metadata(),
+                            generic_table?,
+                            event_ctx.action().clone(),
+                        )
+                        .await
+                }
                 .await;
-                let (_event_ctx, gt_info) = event_ctx.record_authorization_result(authz_result)?;
+                let (_event_ctx, generic_table) =
+                    event_ctx.record_authorization_result(authz_result)?;
+                let (_, _, gt_info) = generic_table.into_parts();
                 (gt_info.location, gt_info.tabular_id.to_string())
             }
-            ResolvedSignable::Iceberg(table_info) => {
+            SignableTabular::Table(table) => {
                 let action = match operation {
                     Operation::Read => CatalogTableAction::ReadData,
                     Operation::Write | Operation::Delete => CatalogTableAction::WriteData,
@@ -309,20 +227,21 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     request_metadata,
                     state.v1_state.events.clone(),
                     warehouse_id,
-                    Arc::new(first_location.clone()),
+                    table_location,
                     action,
                 );
-                let authz_result = authorize_table_action_for_sign(
-                    &state.v1_state,
-                    &warehouse,
-                    table_info,
-                    event_ctx.user_provided_entity().table_location.clone(),
-                    event_ctx.request_metadata(),
-                    event_ctx.action().clone(),
-                )
+                let authz_result = async {
+                    authorizer
+                        .require_table_action_at_location(
+                            event_ctx.request_metadata(),
+                            table?,
+                            event_ctx.action().clone(),
+                        )
+                        .await
+                }
                 .await;
-                let (_event_ctx, table_info) =
-                    event_ctx.record_authorization_result(authz_result)?;
+                let (_event_ctx, table) = event_ctx.record_authorization_result(authz_result)?;
+                let (_, _, table_info) = table.into_parts();
                 (table_info.location, table_info.tabular_id.to_string())
             }
         };
@@ -603,219 +522,6 @@ fn validate_region(region: &str, storage_profile: &S3Profile) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// How the request named the tabular. Only affects how a location mismatch is reported.
-#[derive(Clone, Copy)]
-enum Addressing {
-    /// Lakekeeper's `tabular-id` route, where a mismatch has one known cause.
-    TabularId,
-    /// The spec's per-table route.
-    TableName,
-}
-
-impl Addressing {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::TabularId => "tabular-id",
-            Self::TableName => "table-name",
-        }
-    }
-}
-
-/// Accept a tabular the request named directly, or fall back to a location based
-/// lookup when its location does not cover the request URI.
-///
-/// Shared by both named routes so neither grows its own cross-check.
-async fn cross_check_or_fall_back<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
-    warehouse_id: WarehouseId,
-    named: Option<SignableTabular>,
-    addressing: Addressing,
-    parsed_url: &s3_utils::ParsedSignRequest,
-    first_location: &S3Location,
-    state: &ApiContext<State<A, C, S>>,
-) -> std::result::Result<Option<SignableTabular>, RequireTableActionError> {
-    if let Some(signable) = named {
-        if validate_uri(parsed_url, signable.location()).is_ok() {
-            return Ok(Some(signable));
-        }
-
-        // The name resolved, but its location does not cover the request URI. Fall back to a
-        // location based lookup; the request may still be legitimate for another tabular.
-        //
-        // Up to version 0.9.1 pyiceberg had a bug that did not allow table specific signer URIs.
-        // Instead the first URI of the first sign call would be used for subsequent calls in the
-        // same runtime too. This is fixed in 0.9.2 onward:
-        // https://github.com/apache/iceberg-python/pull/2005
-        // The fallback exists for that bug and will be removed in a future version of Lakekeeper,
-        // so only the route that bug hits names it — the per-table route reaches this line for
-        // other reasons and must not accuse the client of it.
-        let hint = match addressing {
-            Addressing::TabularId => {
-                " This is a bug in the query engine. When using PyIceberg, please update to versions > 0.9.1"
-            }
-            Addressing::TableName => "",
-        };
-        tracing::warn!(
-            addressing = addressing.as_str(),
-            "Received a tabular specific sign request for tabular {} with a location {} that does not match the request URI {}. Falling back to location based lookup.{hint}",
-            signable.tabular_id(),
-            signable.location(),
-            parsed_url.uri.received()
-        );
-    }
-
-    resolve_signable_by_location(warehouse_id, first_location, state)
-        .await
-        .map_err(RequireTableActionError::from)
-}
-
-/// Resolve the tabular addressed by the table-scoped signer route
-/// (`/v1/signer/{warehouse-id}/tabular-id/{uuid}/v1/aws/s3/sign`). That route carries a
-/// bare UUID, so the id is resolved across all tabular types.
-async fn resolve_signable_by_id<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
-    warehouse_id: WarehouseId,
-    tabular_id: uuid::Uuid,
-    addressing: Addressing,
-    parsed_url: &s3_utils::ParsedSignRequest,
-    first_location: &S3Location,
-    state: &ApiContext<State<A, C, S>>,
-) -> std::result::Result<Option<SignableTabular>, RequireTableActionError> {
-    let info_by_id = C::get_tabular_info_by_uuid(
-        warehouse_id,
-        tabular_id,
-        // we were able to resolve the tabular to an id so we know it is not deleted
-        TabularListFlags::active_and_staged(),
-        state.v1_state.catalog.clone(),
-    )
-    .await
-    .map_err(RequireTableActionError::from)?;
-
-    cross_check_or_fall_back(
-        warehouse_id,
-        info_by_id.and_then(SignableTabular::from_view_or_table),
-        addressing,
-        parsed_url,
-        first_location,
-        state,
-    )
-    .await
-}
-
-/// Resolve the table the spec's per-table `/sign` route names.
-///
-/// The looked-up table is used as resolved rather than re-fetched by id, so the
-/// ident keeps the caller's case like every other by-name route. Only the id and
-/// the location travel onward, and both are case-independent.
-async fn resolve_signable_by_name<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
-    warehouse_id: WarehouseId,
-    table: TableIdent,
-    parsed_url: &s3_utils::ParsedSignRequest,
-    first_location: &S3Location,
-    state: &ApiContext<State<A, C, S>>,
-) -> std::result::Result<Option<SignableTabular>, RequireTableActionError> {
-    let table_info = C::get_table_info(
-        warehouse_id,
-        table,
-        TabularListFlags::active_and_staged(),
-        state.v1_state.catalog.clone(),
-    )
-    .await
-    .map_err(RequireTableActionError::from)?;
-
-    cross_check_or_fall_back(
-        warehouse_id,
-        table_info.map(SignableTabular::Table),
-        Addressing::TableName,
-        parsed_url,
-        first_location,
-        state,
-    )
-    .await
-}
-
-async fn resolve_signable_by_location<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
-    warehouse_id: WarehouseId,
-    first_location: &S3Location,
-    state: &ApiContext<State<A, C, S>>,
-) -> std::result::Result<Option<SignableTabular>, GetTabularInfoByLocationError> {
-    C::get_tabular_infos_by_s3_location(
-        warehouse_id,
-        first_location.location(),
-        // spark iceberg drops the table and then checks for existence of metadata files
-        // which in turn needs to sign HEAD requests for files reachable from the
-        // dropped table.
-        TabularListFlags::all(),
-        state.v1_state.catalog.clone(),
-    )
-    .await
-    .map(|opt| opt.and_then(SignableTabular::from_view_or_table))
-}
-
-async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
-    state: &State<A, C, S>,
-    warehouse: &WarehouseDecisionScope,
-    table_info: Result<Option<TableInfo>, RequireTableActionError>,
-    table_location: Arc<S3Location>,
-    request_metadata: &RequestMetadata,
-    action: CatalogTableAction,
-) -> Result<TableInfo, AuthZError> {
-    let Some(table_info) = table_info? else {
-        let warehouse_id = warehouse.warehouse().warehouse_id;
-        return Err(
-            AuthZCannotSeeTableLocation::new_not_found(warehouse_id, table_location).into(),
-        );
-    };
-
-    // We also need to check later if the path matches the table location.
-    let requested = TableIdentOrId::from(table_info.table_ident().clone());
-    let table = resolve_found_tabular_in_warehouse(state, warehouse, requested, table_info).await?;
-    let table = state
-        .authz
-        .require_table_action(request_metadata, table, action)
-        .await
-        .map_err(|refusal| hidden_at_location(warehouse, table_location, refusal.into()))?;
-    let (_, _, table_info) = table.into_parts();
-    Ok(table_info)
-}
-
-async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore, S: SecretStore>(
-    state: &State<A, C, S>,
-    warehouse: &WarehouseDecisionScope,
-    gt_info: GenericTabularInfo,
-    location: Arc<S3Location>,
-    request_metadata: &RequestMetadata,
-    action: CatalogGenericTableAction,
-) -> Result<GenericTabularInfo, AuthZError> {
-    let requested = GenericTableIdentOrId::from(gt_info.tabular_ident.clone());
-    let generic_table =
-        resolve_found_tabular_in_warehouse(state, warehouse, requested, gt_info).await?;
-    let generic_table = state
-        .authz
-        .require_generic_table_action(request_metadata, generic_table, action)
-        .await
-        .map_err(|refusal| hidden_at_location(warehouse, location, refusal.into()))?;
-    let (_, _, gt_info) = generic_table.into_parts();
-    Ok(gt_info)
-}
-
-/// `refusal` of a tabular found at `location`, answered like no tabular at the location when
-/// the tabular is missing or hidden from the caller, so that the answer does not tell that one
-/// is there. The record keeps the reason.
-fn hidden_at_location(
-    warehouse: &WarehouseDecisionScope,
-    location: Arc<S3Location>,
-    refusal: AuthZError,
-) -> AuthZError {
-    match refusal.to_failure_reason() {
-        reason @ (AuthorizationFailureReason::ResourceNotFound
-        | AuthorizationFailureReason::CannotSeeResource) => {
-            let warehouse_id = warehouse.warehouse().warehouse_id;
-            let answer = AuthZCannotSeeTableLocation::new_not_found(warehouse_id, location);
-            RefusalAnsweredAsNotFound::new(answer, reason, refusal.failure_entity_type()).into()
-        }
-        _ => refusal,
-    }
 }
 
 fn validate_uri(
