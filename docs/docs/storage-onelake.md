@@ -63,7 +63,7 @@ Use `regional` when data residency requires the request to stay within a specifi
 
 OneLake's request pipeline silently collapses any `%XX` percent-escape in a blob path to its decoded character before SAS validation, so a path that stores the *literal* three-character sequence `%3F` is indistinguishable from one that stores the single character `?`. Lakekeeper otherwise treats every byte in a path literally (`%41bc` is a different blob from `Abc`). On OneLake that guarantee cannot hold, which has two consequences:
 
-- The OneLake profile **rejects any table location whose path segments contain a literal `%`** at create time. Use a different character or strip the `%` before submitting the location.
+- The OneLake profile **rejects any table location whose path segments contain a literal `%`** at create time, and a `directory-rel-path` with a `%` at warehouse creation. Use a different character or strip the `%` before submitting the location.
 - Like the ADLS profile, the OneLake profile **rejects a path segment that ends with a dot**, because Azure drops that dot ([Path Restrictions](storage-adls.md#path-restrictions)).
 - The OneLake profile **supports only the `default` [storage layout](storage-layout.md)** and rejects `tabular-only` and `full-hierarchy` at warehouse-creation time. Those layouts can embed namespace and table names through `{name}` templates, which Lakekeeper percent-encodes, so two names whose encoded forms differ only by a `%XX` would land at the same blob and overwrite each other. Set `storage-layout` to `{"type": "default"}` or omit it.
 
