@@ -26,7 +26,9 @@ mod queue_metrics;
 pub(crate) mod task_drain;
 #[cfg(feature = "test-utils")]
 pub use task_drain::TestTaskRunner;
-pub use task_drain::drain_token;
+pub use task_drain::{ArcTaskRunnerControl, TaskRunnerControl, drain_token};
+#[cfg(feature = "router")]
+pub use task_drain::{DrainSettings, StopReason, wait_for_stop_and_drain};
 mod task_queues_runner;
 mod task_registry;
 pub use queue_demand::{TaskDemandClass, TaskQueueDemand, TaskQueueDemandRequest};

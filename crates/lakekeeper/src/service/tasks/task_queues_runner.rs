@@ -58,7 +58,7 @@ impl TaskQueuesRunner {
     /// Lets a drain of `control` stop these workers from picking.
     #[cfg(feature = "router")]
     #[must_use]
-    pub(crate) fn with_control(self, control: ArcTaskRunnerControl) -> Self {
+    pub fn with_control(self, control: ArcTaskRunnerControl) -> Self {
         Self { control, ..self }
     }
 
