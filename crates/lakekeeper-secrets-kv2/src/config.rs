@@ -633,10 +633,8 @@ mod tests {
     fn test_kv2_config_malformed_compound_error_hides_contents() {
         with_jail(|jail| {
             jail.clear_env();
-            jail.set_env(
-                "LAKEKEEPER_TEST__KV2",
-                r#"{url="http://localhost:8200", password="topsecret""#,
-            );
+            let compound = "{url=\"http://localhost:8200\", password=\"topsecret\"";
+            jail.set_env("LAKEKEEPER_TEST__KV2", compound);
             let panic = std::panic::catch_unwind(get_config).unwrap_err();
             let message = panic.downcast_ref::<String>().unwrap();
             assert!(!message.contains("topsecret"));
