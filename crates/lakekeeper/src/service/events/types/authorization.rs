@@ -5,7 +5,7 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use crate::{
     api::ArcRequestMetadata,
     service::{
-        authz::{ActionDescriptor, DeterminingFactor, UserOrRoleId},
+        authz::{ActionDescriptor, DeterminingFactor, PolicyEvaluationError, UserOrRoleId},
         events::context::{EntityDescriptor, EntityType, EventEntities},
     },
 };
@@ -39,6 +39,9 @@ pub struct Authorization {
     /// for a default-deny where no policy matched, or for synthesised entries
     /// whose call site did not capture a trace.
     pub determined_by: Vec<DeterminingFactor>,
+    /// Policies the authorizer skipped for this decision, because evaluating them failed.
+    /// Empty when the authorizer reports none, and for synthesised entries.
+    pub evaluation_errors: Vec<PolicyEvaluationError>,
 }
 
 /// Trait for extracting failure reason from authorization errors

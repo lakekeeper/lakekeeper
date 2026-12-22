@@ -1658,6 +1658,7 @@ pub(crate) fn synthesise_authorizations(
                 entity: entity.clone(),
                 allowed,
                 determined_by: Vec::new(),
+                evaluation_errors: Vec::new(),
             });
         }
     }

@@ -260,6 +260,7 @@ pub(crate) fn decision<'a>(
         entity: entity(&authorization.entity),
         allowed: authorization.allowed,
         determined_by: &authorization.determined_by,
+        evaluation_errors: &authorization.evaluation_errors,
     }
 }
 

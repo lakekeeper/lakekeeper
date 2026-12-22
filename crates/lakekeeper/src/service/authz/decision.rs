@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
 /// admission gate that would refuse the user.
 /// `determined_by` is empty when the authorizer produces no per-decision
 /// diagnostics (`AllowAll`, OpenFGA) or for a default-deny where no policy
-/// matched.
+/// matched. `evaluation_errors` lists the policies the authorizer skipped
+/// because evaluating them failed; it is empty for an authorizer that reports
+/// none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationDecision {
     pub allowed: bool,
     pub determined_by: Vec<DeterminingFactor>,
+    pub evaluation_errors: Vec<PolicyEvaluationError>,
 }
 
 impl AuthorizationDecision {
@@ -28,6 +31,7 @@ impl AuthorizationDecision {
         Self {
             allowed: true,
             determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
         }
     }
 
@@ -37,15 +41,17 @@ impl AuthorizationDecision {
         Self {
             allowed: false,
             determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
         }
     }
 
-    /// A decision carrying the factors that determined it.
+    /// A decision carrying the factors that determined it, and no evaluation errors.
     #[must_use]
     pub fn new(allowed: bool, determined_by: Vec<DeterminingFactor>) -> Self {
         Self {
             allowed,
             determined_by,
+            evaluation_errors: Vec::new(),
         }
     }
 }
@@ -67,6 +73,7 @@ impl From<bool> for AuthorizationDecision {
         Self {
             allowed,
             determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
         }
     }
 }
@@ -176,4 +183,63 @@ pub enum PolicyEffect {
     Permit,
     /// The policy denies the action.
     Forbid,
+}
+
+/// A policy the authorizer skipped for one decision, because evaluating it failed.
+///
+/// A skipped `forbid` policy can let a request through, so a decision lists them beside its
+/// determining factors. It names the policy as a `policy` determining factor does, and what
+/// failed. It carries no error message: a message can hold entity ids, attribute and tag
+/// names, and raw values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct PolicyEvaluationError {
+    /// Stable, authorizer-assigned identifier of the policy. Always present.
+    pub policy_id: String,
+    /// Human-facing name the author gave the policy. Absent when the author provided none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether the policy permits or forbids.
+    pub effect: PolicyEffect,
+    /// Opaque origin of the policy. Absent when the authorizer cannot attribute a source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// What failed while the policy was evaluated.
+    pub kind: PolicyEvaluationErrorKind,
+}
+
+/// What failed while a policy was evaluated.
+///
+/// The values follow the spelling of the determining factors in the management API, hyphens
+/// included, so they are marked `external_values`. The set is open: a later release may add a
+/// kind.
+#[crate::audit::audit_part(field = "kind", external_values)]
+#[audit(rename_all = "kebab-case")]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    strum_macros::VariantArray,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyEvaluationErrorKind {
+    /// The policy referred to an entity that does not exist.
+    EntityDoesNotExist,
+    /// The policy read an attribute that an entity or a record does not have.
+    AttributeDoesNotExist,
+    /// An operation in the policy got a value of the wrong type.
+    TypeError,
+    /// An arithmetic operation in the policy overflowed.
+    IntegerOverflow,
+    /// An extension function the policy called could not be found, or failed.
+    ExtensionFunctionFailed,
+    /// Evaluating the policy reached the authorizer's recursion limit.
+    RecursionLimit,
+    /// Any other failure.
+    Other,
 }

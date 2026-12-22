@@ -31,8 +31,9 @@ use crate::{
             ActionDescriptor, AuthZWarehouseActionForbidden, CatalogNamespaceAction,
             CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
             CatalogWarehouseAction, DeterminingFactor, EventAction as _, GrantResource,
-            PolicyEffect, ResourceType, RoleSourceSystem, RootLevelGrants, SubtreeGrantPrincipal,
-            SubtreeGrantPrivileges, SubtreeGrantScope, SubtreeResourceTypes, UserOrRoleId,
+            PolicyEffect, PolicyEvaluationError, PolicyEvaluationErrorKind, ResourceType,
+            RoleSourceSystem, RootLevelGrants, SubtreeGrantPrincipal, SubtreeGrantPrivileges,
+            SubtreeGrantScope, SubtreeResourceTypes, UserOrRoleId,
         },
         events::{
             Authorization, EventDispatcher,
@@ -442,8 +443,8 @@ fn fixture_succeeded_event(
     }
 }
 
-/// The simplest per-decision entry: no id, no `for_principal`, no `determined_by`. Pins
-/// which fields are omitted, not emitted as null.
+/// The simplest per-decision entry: no id, no `for_principal`, no `determined_by` and no
+/// `evaluation_errors`. Pins which fields are omitted, not emitted as null.
 ///
 /// Takes the pair it describes, so a fixture supplying its own list still draws them from
 /// its own `actions` and `entities`. A definitive denial must carry `allowed: false`; the
@@ -460,11 +461,13 @@ fn fixture_decision(
         entity,
         allowed: Some(allowed),
         determined_by: Vec::new(),
+        evaluation_errors: Vec::new(),
     }
 }
 
 /// A fully-populated entry, so the fixtures pin the optional fields in their present form as
-/// well as their absent one, and `DeterminingFactor` including its own `None` fields.
+/// well as their absent one, `DeterminingFactor` including its own `None` fields, and a
+/// `PolicyEvaluationError`.
 ///
 /// This is the batch-check shape: a client that names its own checks gets an `id` back per
 /// entry, and a policy authorizer reports what decided each one.
@@ -482,6 +485,13 @@ fn fixture_detailed_decision(action: ActionDescriptor, entity: EntityDescriptor)
             name: Some("deny-stale-namespaces".to_string()),
             effect: PolicyEffect::Forbid,
             source: Some("cedar".to_string()),
+        }],
+        evaluation_errors: vec![PolicyEvaluationError {
+            policy_id: "policy-7".to_string(),
+            name: None,
+            effect: PolicyEffect::Forbid,
+            source: Some("cedar".to_string()),
+            kind: PolicyEvaluationErrorKind::AttributeDoesNotExist,
         }],
     }
 }
@@ -1601,6 +1611,7 @@ fn fixture_authz_failed_admission_gate() {
                         gate: "gate-a".to_string(),
                         check: Some("check-a".to_string()),
                     }],
+                    evaluation_errors: Vec::new(),
                 },
                 Authorization {
                     id: Some("check-1".to_string()),
@@ -1612,6 +1623,7 @@ fn fixture_authz_failed_admission_gate() {
                         gate: "gate-a".to_string(),
                         check: None,
                     }],
+                    evaluation_errors: Vec::new(),
                 },
             ]),
         })
@@ -2689,6 +2701,49 @@ fn sample(determined_by: Vec<DeterminingFactor>) -> Authorization {
         entity: EntityDescriptor::new(EntityType::Table),
         allowed: Some(true),
         determined_by,
+        evaluation_errors: Vec::new(),
+    }
+}
+
+/// An evaluation error reaches an entry as the policy it names and what failed, spelled as a
+/// determining factor is, and with no message.
+#[test]
+fn an_evaluation_error_names_its_policy_and_kind_and_nothing_else() {
+    let mut authorization = sample(Vec::new());
+    authorization.evaluation_errors = vec![PolicyEvaluationError {
+        policy_id: "policy-7".to_string(),
+        name: Some("owner-may-read".to_string()),
+        effect: PolicyEffect::Forbid,
+        source: Some("policy-store".to_string()),
+        kind: PolicyEvaluationErrorKind::AttributeDoesNotExist,
+    }];
+    let mut event = succeeded_event(fixture_metadata());
+    event.authorizations = Arc::new(vec![authorization]);
+
+    let record = emit_and_capture_one(|| LISTENER.authorization_succeeded(event));
+
+    assert_eq!(
+        record["authorizations"][0]["evaluation_errors"],
+        serde_json::json!([{
+            "policy-id": "policy-7",
+            "name": "owner-may-read",
+            "effect": "forbid",
+            "source": "policy-store",
+            "kind": "attribute-does-not-exist",
+        }])
+    );
+}
+
+/// An entry writes each kind through `serde`, and the schema lists the kinds the attribute
+/// names. Pin the two spellings to each other for every kind.
+#[test]
+fn every_evaluation_error_kind_is_written_as_the_schema_names_it() {
+    for kind in <PolicyEvaluationErrorKind as strum::VariantArray>::VARIANTS {
+        assert_eq!(
+            serde_json::to_value(kind).expect("a kind serializes"),
+            kind.as_str(),
+            "`{kind:?}` is written as one name and listed in the schema as another"
+        );
     }
 }
 

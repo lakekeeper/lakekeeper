@@ -51,7 +51,8 @@
         "namespace": "sales"
       },
       "allowed": true,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     },
     {
       "action": {
@@ -67,7 +68,8 @@
         "namespace": "sales"
       },
       "allowed": true,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ],
   "decision": "allowed"
