@@ -1277,14 +1277,22 @@
       "type": "string",
       "description": "Values of `credential_type`. A later release may add a value without a format change.",
       "x-audit-values": [
+        "adls_service_sas",
+        "adls_user_delegation_sas",
         "aliyun_sts",
+        "gcs_downscoped_token",
+        "onelake_user_delegation_sas",
         "r2_temporary_credentials",
         "s3_sts"
       ],
       "x-audit-kind": "enum",
       "x-audit-field": "credential_type",
       "x-audit-descriptions": {
+        "adls_service_sas": "A service SAS for ADLS, signed with the storage account's shared key.",
+        "adls_user_delegation_sas": "A user delegation SAS for ADLS, signed with a key Azure delegates to an Entra ID\nidentity.",
         "aliyun_sts": "Temporary credentials from Alibaba Cloud STS `AssumeRole`.",
+        "gcs_downscoped_token": "A downscoped OAuth access token for GCS, from Google STS.",
+        "onelake_user_delegation_sas": "A user delegation SAS for Microsoft Fabric `OneLake`.",
         "r2_temporary_credentials": "Temporary credentials from the Cloudflare R2 temporary credentials API.",
         "s3_sts": "Temporary credentials from STS `AssumeRole`: AWS, or an S3-compatible store with STS\nsuch as MinIO or STACKIT."
       }

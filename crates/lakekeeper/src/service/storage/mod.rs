@@ -576,6 +576,11 @@ impl StorageProfile {
                 tabular_info,
             )
             .await?;
+        debug_assert_eq!(
+            table_config.creds.inner().is_empty(),
+            table_config.vend_source.is_none(),
+            "a backend reports what it vended exactly when it vended a credential"
+        );
         let vend = VendRecordDraft::build(
             vend_recording(),
             &table_config,
@@ -3050,19 +3055,20 @@ mod tests {
 
         #[tokio::test]
         async fn test_vended_az() {
-            for (cred, _typ) in [
+            for (cred, credential_type) in [
                 (
                     super::az::test::azure_integration_tests::client_creds(),
-                    "client-credentials",
+                    CredentialType::AdlsUserDelegationSas,
                 ),
                 (
                     super::az::test::azure_integration_tests::shared_key(),
-                    "shared-key",
+                    CredentialType::AdlsServiceSas,
                 ),
             ] {
                 let mut profile: StorageProfile =
                     az::test::azure_integration_tests::azure_profile().into();
                 let cred: StorageCredential = cred.into();
+                assert_vended_credential_type(&cred, &mut profile, credential_type).await;
                 test_profile_vended_creds(&cred, &mut profile).await;
                 test_profile_io(&cred, &mut profile).await;
             }
@@ -3080,6 +3086,12 @@ mod tests {
                 super::az::test::onelake_integration_tests::client_creds().into();
             let mut profile: StorageProfile =
                 az::test::onelake_integration_tests::onelake_profile().into();
+            assert_vended_credential_type(
+                &cred,
+                &mut profile,
+                CredentialType::OnelakeUserDelegationSas,
+            )
+            .await;
             test_profile_vended_creds(&cred, &mut profile).await;
             test_profile_io(&cred, &mut profile).await;
         }
@@ -3111,6 +3123,8 @@ mod tests {
             }
             .into();
 
+            assert_vended_credential_type(&cred, &mut profile, CredentialType::GcsDownscopedToken)
+                .await;
             test_profile_vended_creds(&cred, &mut profile).await;
             test_profile_io(&cred, &mut profile).await;
         }
@@ -3153,6 +3167,7 @@ mod tests {
                         .build()
                         .into();
 
+                    assert_vended_credential_type(&cred, &mut profile, CredentialType::S3Sts).await;
                     test_profile_vended_creds(&cred, &mut profile).await;
                     test_profile_io(&cred, &mut profile).await;
                 },
@@ -3192,8 +3207,73 @@ mod tests {
                     let mut profile: StorageProfile = profile.into();
                     let cred: StorageCredential = cred.into();
 
+                    assert_vended_credential_type(&cred, &mut profile, CredentialType::S3Sts).await;
                     test_profile_vended_creds(&cred, &mut profile).await;
                     test_profile_io(&cred, &mut profile).await;
+                },
+                true,
+            );
+        }
+    }
+
+    mod r2_integration_tests {
+        use super::*;
+
+        #[test]
+        fn test_vended_r2_reports_its_credential_type() {
+            test_block_on(
+                async {
+                    let (profile, cred) = s3::test::r2_integration_tests::get_storage_profile();
+                    assert_vended_credential_type(
+                        &cred.into(),
+                        &mut profile.into(),
+                        CredentialType::R2TemporaryCredentials,
+                    )
+                    .await;
+                },
+                true,
+            );
+        }
+    }
+
+    mod oss_integration_tests {
+        use super::*;
+
+        #[test]
+        fn test_vended_oss_reports_its_credential_type() {
+            test_block_on(
+                async {
+                    let (profile, cred) = s3::test::oss_integration_tests::get_storage_profile();
+                    assert_vended_credential_type(
+                        &cred.into(),
+                        &mut profile.into(),
+                        CredentialType::AliyunSts,
+                    )
+                    .await;
+                },
+                true,
+            );
+        }
+    }
+
+    mod stackit_integration_tests {
+        use super::*;
+
+        #[test]
+        fn test_vended_stackit_reports_its_credential_type() {
+            test_block_on(
+                async {
+                    let (profile, cred) =
+                        stackit::tests::stackit_integration_tests::storage_profile(&format!(
+                            "vend-record-{}",
+                            uuid::Uuid::now_v7()
+                        ));
+                    assert_vended_credential_type(
+                        &StorageCredential::Stackit(cred),
+                        &mut StorageProfile::Stackit(profile),
+                        CredentialType::S3Sts,
+                    )
+                    .await;
                 },
                 true,
             );
@@ -3308,6 +3388,68 @@ mod tests {
             .await
             .unwrap()
             .into_unrecorded()
+    }
+
+    /// Vend a credential for a table below `profile`'s base location, and assert that the
+    /// backend reports `credential_type`, and that the vend record names the access key ID the
+    /// response carries exactly for the STS types.
+    async fn assert_vended_credential_type(
+        cred: &StorageCredential,
+        profile: &mut StorageProfile,
+        credential_type: CredentialType,
+    ) {
+        profile
+            .normalize(Some(cred))
+            .expect("Failed to normalize profile");
+        let mut table_location = profile
+            .base_location()
+            .expect("Failed to get base location");
+        table_location.without_trailing_slash().push("vend-record");
+        let tabular_info = TableInfo::new_random(WarehouseId::new_random());
+        let request_metadata = RequestMetadata::new_unauthenticated();
+        let table_config = profile
+            .generate_table_config(
+                DataAccess {
+                    vended_credentials: true,
+                    remote_signing: false,
+                }
+                .into(),
+                Some(cred),
+                &table_location,
+                StoragePermissions::Read,
+                &request_metadata,
+                &tabular_info,
+            )
+            .await
+            .expect("generate_table_config failed")
+            .into_unrecorded();
+
+        assert_eq!(
+            table_config
+                .vend_source
+                .map(|source| source.credential_type),
+            Some(credential_type)
+        );
+        let draft = VendRecordDraft::build(
+            true,
+            &table_config,
+            &table_location,
+            StoragePermissions::Read,
+            &request_metadata,
+            &tabular_info,
+        )
+        .expect("a vended credential gives a draft");
+        let expected_credential_id = matches!(
+            credential_type,
+            CredentialType::S3Sts | CredentialType::AliyunSts
+        )
+        .then(|| {
+            table_config
+                .creds
+                .get_prop_opt::<iceberg_ext::configs::table::s3::AccessKeyId>()
+                .expect("an STS credential carries its access key ID")
+        });
+        assert_eq!(draft.credential_id, expected_credential_id);
     }
 
     #[allow(clippy::too_many_lines)]

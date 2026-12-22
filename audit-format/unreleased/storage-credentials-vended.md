@@ -13,7 +13,7 @@ credential_type, credential_id (optional), expires_at (optional), from_cache, en
 
 New value sets:
 
-- `credential_type`: `s3_sts`, `r2_temporary_credentials`, `aliyun_sts`.
+- `credential_type`: `s3_sts`, `r2_temporary_credentials`, `aliyun_sts`, `adls_service_sas`, `adls_user_delegation_sas`, `onelake_user_delegation_sas`, `gcs_downscoped_token`.
 - `storage_permissions`: `read`, `read_write`, `read_write_delete`.
 - `endpoint`: `load_table`, `load_table_credentials`, `create_table`, `register_table`, `load_generic_table`, `load_generic_table_credentials`.
 

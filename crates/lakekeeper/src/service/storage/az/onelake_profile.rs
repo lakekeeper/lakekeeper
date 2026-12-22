@@ -22,7 +22,7 @@ use crate::{
     service::{
         BasicTabularInfo,
         storage::{
-            ShortTermCredentialsRequest, TableConfig,
+            CredentialType, ShortTermCredentialsRequest, TableConfig,
             cache::STCCacheKey,
             error::{
                 CredentialsError, InvalidProfileError, TableConfigError, UpdateError,
@@ -670,6 +670,7 @@ impl OneLakeProfile {
             sas_expires_at_property_key: self.connection.iceberg_sas_expires_at_property_key(),
             tabular_info,
             request_metadata,
+            credential_type: CredentialType::OnelakeUserDelegationSas,
             extra_config: vec![("adls.account-host".to_string(), self.connection.blob_host())],
         })
         .await

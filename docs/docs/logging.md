@@ -848,7 +848,7 @@ A response without credentials writes no record. This includes client-managed ac
 | `namespace`, `name` | The table as the request named it. `namespace` is written as on authorization records (`"sales"`) |
 | `location` | The location the credentials cover: the table's location |
 | `storage_permissions` | What the credentials allow below `location`: `read`, `read_write` or `read_write_delete` |
-| `credential_type` | The kind of credential: `s3_sts` (AWS STS, or the STS of an S3-compatible store such as MinIO or STACKIT), `r2_temporary_credentials` (Cloudflare R2) or `aliyun_sts` (Alibaba Cloud STS) |
+| `credential_type` | The kind of credential: `s3_sts` (AWS STS, or the STS of an S3-compatible store such as MinIO or STACKIT), `r2_temporary_credentials` (Cloudflare R2), `aliyun_sts` (Alibaba Cloud STS), `adls_service_sas` (an ADLS SAS signed with the storage account's shared key), `adls_user_delegation_sas` (an ADLS SAS signed with a key delegated to an Entra ID identity), `onelake_user_delegation_sas` (a SAS for Microsoft Fabric OneLake) or `gcs_downscoped_token` (a GCS access token downscoped by Google STS) |
 | `credential_id` | The temporary access key ID, for `s3_sts` and `aliyun_sts` only. It is an identifier, not a secret |
 | `expires_at` | When the credentials expire, in the format of `time`. Absent when the expiry is not known |
 | `from_cache` | `true` when the response reuses credentials that another request fetched. `false` when this request fetched them, or when the credential cache is off |

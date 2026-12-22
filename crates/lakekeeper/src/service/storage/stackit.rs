@@ -817,7 +817,7 @@ impl From<StackitCredential> for S3Credential {
 
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Live tests against STACKIT. Skipped unless `LAKEKEEPER_TEST__STACKIT_*`

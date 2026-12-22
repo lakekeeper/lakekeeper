@@ -27,7 +27,7 @@ use crate::{
     service::{
         BasicTabularInfo,
         storage::{
-            ShortTermCredentialsRequest, TableConfig,
+            CredentialType, ShortTermCredentialsRequest, TableConfig, VendSource,
             cache::{CachedStc, CredentialCacheType, GCS_STC_CACHE, STCCacheKey, get_or_load_stc},
             error::{
                 CredentialsError, InvalidProfileError, TableConfigError, UpdateError,
@@ -402,7 +402,7 @@ impl GcsProfile {
         // Single-flight read-through: concurrent identical requests coalesce onto
         // one STS downscope (the most expensive miss in the system) per cache key.
         // The typed cache returns the `CachedSTSResponse` directly — no variant check.
-        let (response, _from_cache) = get_or_load_stc(
+        let (response, from_cache) = get_or_load_stc(
             &GCS_STC_CACHE,
             CredentialCacheType::ShortTermCredentials,
             cache_key,
@@ -482,7 +482,10 @@ impl GcsProfile {
             creds: table_properties,
             credentials_expiration_ms,
             remote_signing: None,
-            vend_source: None,
+            vend_source: Some(VendSource {
+                credential_type: CredentialType::GcsDownscopedToken,
+                from_cache,
+            }),
         })
     }
 
@@ -983,6 +986,114 @@ mod stored_credential_tests {
         assert_eq!(
             credential,
             StorageCredential::Gcs(GcsCredential::GcpSystemIdentity {})
+        );
+    }
+}
+
+#[cfg(test)]
+mod vend_tests {
+    use super::*;
+    use crate::{
+        api::iceberg::v1::tables::DataAccess,
+        audit::RecordTime,
+        service::{
+            TableInfo,
+            storage::{
+                CredentialType, StorageCredential, StoragePermissions, StorageProfile,
+                VendRecordDraft, VendSource,
+            },
+        },
+    };
+
+    const SEEDED_TOKEN_EXPIRES_AT_MS: u64 = 1_900_000_000_000;
+
+    /// A vend served from the cache reports a downscoped token and that it came from the
+    /// cache. Its draft names no key ID, and the seeded expiry.
+    #[tokio::test]
+    async fn a_cached_gcs_vend_reports_a_downscoped_token() {
+        let gcs = GcsProfile {
+            connection: GcsConnection {
+                bucket: "bucket".to_string(),
+                key_prefix: Some("prefix".to_string()),
+            },
+            settings: GcsStorageSettings {
+                sts_enabled: true,
+                storage_layout: None,
+            },
+        };
+        let credential = GcsCredential::GcpSystemIdentity {};
+        // A random table keeps the key unique in the process-wide cache.
+        let tabular_info = TableInfo::new_random(WarehouseId::new_random());
+        let stc_request = ShortTermCredentialsRequest {
+            table_location: tabular_info.location.clone(),
+            storage_permissions: StoragePermissions::Read,
+            warehouse_id: tabular_info.warehouse_id(),
+            tabular_id: tabular_info.tabular_id(),
+        };
+        let seeded_token = serde_json::from_value(serde_json::json!({
+            "access_token": "seeded-token",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        }))
+        .expect("a token response");
+        GCS_STC_CACHE
+            .insert(
+                STCCacheKey::new(stc_request, (&gcs).into(), Some((&credential).into())),
+                CachedStc::new(
+                    CachedSTSResponse {
+                        token: seeded_token,
+                        project_id: None,
+                        expires_at_system_time: std::time::UNIX_EPOCH
+                            .checked_add(Duration::from_millis(SEEDED_TOKEN_EXPIRES_AT_MS)),
+                    },
+                    Instant::now().checked_add(Duration::from_hours(1)),
+                ),
+            )
+            .await;
+
+        let request_metadata = RequestMetadata::new_unauthenticated();
+        let table_config = StorageProfile::Gcs(gcs)
+            .generate_table_config(
+                DataAccess {
+                    vended_credentials: true,
+                    remote_signing: false,
+                }
+                .into(),
+                Some(&StorageCredential::Gcs(credential)),
+                &tabular_info.location,
+                StoragePermissions::Read,
+                &request_metadata,
+                &tabular_info,
+            )
+            .await
+            .expect("generate_table_config failed")
+            .into_unrecorded();
+
+        assert_eq!(
+            table_config.vend_source,
+            Some(VendSource {
+                credential_type: CredentialType::GcsDownscopedToken,
+                from_cache: true,
+            })
+        );
+        let draft = VendRecordDraft::build(
+            true,
+            &table_config,
+            &tabular_info.location,
+            StoragePermissions::Read,
+            &request_metadata,
+            &tabular_info,
+        )
+        .expect("a vended token gives a draft");
+        assert_eq!(draft.credential_id, None);
+        assert_eq!(
+            draft.expires_at,
+            Some(RecordTime::from(
+                chrono::DateTime::from_timestamp_millis(
+                    i64::try_from(SEEDED_TOKEN_EXPIRES_AT_MS).expect("fits an i64")
+                )
+                .expect("a valid timestamp")
+            ))
         );
     }
 }

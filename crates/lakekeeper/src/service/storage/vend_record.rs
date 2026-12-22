@@ -36,6 +36,15 @@ pub(crate) enum CredentialType {
     R2TemporaryCredentials,
     /// Temporary credentials from Alibaba Cloud STS `AssumeRole`.
     AliyunSts,
+    /// A service SAS for ADLS, signed with the storage account's shared key.
+    AdlsServiceSas,
+    /// A user delegation SAS for ADLS, signed with a key Azure delegates to an Entra ID
+    /// identity.
+    AdlsUserDelegationSas,
+    /// A user delegation SAS for Microsoft Fabric `OneLake`.
+    OnelakeUserDelegationSas,
+    /// A downscoped OAuth access token for GCS, from Google STS.
+    GcsDownscopedToken,
 }
 
 impl CredentialType {
@@ -44,8 +53,13 @@ impl CredentialType {
     fn has_own_key_id(self) -> bool {
         match self {
             Self::S3Sts | Self::AliyunSts => true,
-            // R2's temporary key ID is the parent key's, so it names no single vend.
-            Self::R2TemporaryCredentials => false,
+            // R2's temporary key ID is the parent key's, so it names no single vend. A SAS
+            // and a token carry no key ID.
+            Self::R2TemporaryCredentials
+            | Self::AdlsServiceSas
+            | Self::AdlsUserDelegationSas
+            | Self::OnelakeUserDelegationSas
+            | Self::GcsDownscopedToken => false,
         }
     }
 }

@@ -25,7 +25,7 @@ use crate::{
     service::{
         BasicTabularInfo,
         storage::{
-            ShortTermCredentialsRequest, TableConfig,
+            CredentialType, ShortTermCredentialsRequest, TableConfig,
             cache::STCCacheKey,
             error::{
                 CredentialsError, InvalidProfileError, TableConfigError, UpdateError,
@@ -404,6 +404,12 @@ impl GenericAdlsProfile {
             sas_expires_at_property_key: self.connection.iceberg_sas_expires_at_property_key(),
             tabular_info,
             request_metadata,
+            credential_type: match credential {
+                AzCredential::SharedAccessKey { .. } => CredentialType::AdlsServiceSas,
+                AzCredential::ClientCredentials { .. } | AzCredential::AzureSystemIdentity {} => {
+                    CredentialType::AdlsUserDelegationSas
+                }
+            },
             extra_config: vec![],
         })
         .await
