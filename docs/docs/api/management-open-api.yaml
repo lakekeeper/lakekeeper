@@ -8963,10 +8963,17 @@ components:
           description: |-
             What determined this decision: the policies that matched, each with its
             identifier, optional name and source, a system-authority override, or an
-            admission gate that would refuse the user.
-
-            Absent when the configured authorizer produces no per-decision
-            diagnostics.
+            admission gate that would refuse the user. Each identical factor is
+            listed once. Empty when the authorizer reports none.
+        evaluation-errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyEvaluationError'
+          description: |-
+            The policies the authorizer skipped for this decision, because evaluating
+            them failed: each names the policy and what failed. A skipped `forbid`
+            policy can let a request through. Each identical error is listed once.
+            Empty when the authorizer reports none.
         id:
           type:
             - string
@@ -15083,6 +15090,42 @@ components:
       enum:
         - permit
         - forbid
+    PolicyEvaluationError:
+      type: object
+      description: |-
+        A policy the authorizer skipped for one decision, because evaluating it failed.
+
+        A skipped `forbid` policy can let a request through, so a decision lists them beside its
+        determining factors. It names the policy as a `policy` determining factor does, and what
+        failed. It carries no error message: a message can hold entity ids, attribute and tag
+        names, and raw values.
+      required:
+        - policy-id
+        - effect
+        - kind
+      properties:
+        effect:
+          $ref: '#/components/schemas/PolicyEffect'
+          description: Whether the policy permits or forbids.
+        kind:
+          type: string
+          description: |-
+            What failed while the policy was evaluated: `entity-does-not-exist`,
+            `attribute-does-not-exist`, `type-error`, `integer-overflow`, `extension-function-failed`,
+            `recursion-limit` or `other`. A later release may add a kind.
+        name:
+          type:
+            - string
+            - 'null'
+          description: Human-facing name the author gave the policy. Absent when the author provided none.
+        policy-id:
+          type: string
+          description: Stable, authorizer-assigned identifier of the policy. Always present.
+        source:
+          type:
+            - string
+            - 'null'
+          description: Opaque origin of the policy. Absent when the authorizer cannot attribute a source.
     PrivilegeDescriptor:
       type: object
       description: One grantable privilege, as published by an authorizer for discovery.

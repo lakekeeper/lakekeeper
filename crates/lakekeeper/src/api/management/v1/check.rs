@@ -21,9 +21,9 @@ use crate::{
             Authorizer, CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogServerAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
             CheckedAction, ChecksInWarehouse, DeterminingFactor, EventAction, MustUse,
-            PrincipalChecks, RequireWarehouseActionError, RoleAssignee as AuthZRoleAssignee,
-            UserOrRole as AuthzUserOrRole, UserOrRoleId, ViewCheck, answer_checks,
-            objects_of_checks, view_commit,
+            PolicyEvaluationError, PrincipalChecks, RequireWarehouseActionError,
+            RoleAssignee as AuthZRoleAssignee, UserOrRole as AuthzUserOrRole, UserOrRoleId,
+            ViewCheck, answer_checks, objects_of_checks, view_commit,
         },
         events::{
             APIEventContext, Authorization,
@@ -366,12 +366,16 @@ pub struct CatalogActionsBatchCheckResult {
     pub allowed: bool,
     /// What determined this decision: the policies that matched, each with its
     /// identifier, optional name and source, a system-authority override, or an
-    /// admission gate that would refuse the user.
-    ///
-    /// Absent when the configured authorizer produces no per-decision
-    /// diagnostics.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// admission gate that would refuse the user. Each identical factor is
+    /// listed once. Empty when the authorizer reports none.
+    #[serde(default)]
     pub determined_by: Vec<DeterminingFactor>,
+    /// The policies the authorizer skipped for this decision, because evaluating
+    /// them failed: each names the policy and what failed. A skipped `forbid`
+    /// policy can let a request through. Each identical error is listed once.
+    /// Empty when the authorizer reports none.
+    #[serde(default)]
+    pub evaluation_errors: Vec<PolicyEvaluationError>,
 }
 
 /// Convert a request-side `UserOrRole` (which only carries identifiers) to
@@ -513,7 +517,8 @@ fn view_audit_entity(view: &TabularIdentOrUuid) -> EntityDescriptor {
 
 /// Convert a single batch-check tuple into an [`Authorization`] suitable for
 /// the audit `authorizations` array. Self-contained: each entry carries its
-/// own id, principal, entity, action, and decision.
+/// own id, principal, entity, action, and decision. `result` is the check's
+/// answer, `None` when the batch failed before it.
 ///
 /// `index` is the position of this tuple in the request array; it's used as
 /// a stable fallback `id` when the client did not supply one. This mirrors
@@ -528,8 +533,7 @@ fn check_to_authorization(
     item: &CatalogActionCheckItem,
     index: usize,
     ambient_project_id: Option<&ProjectId>,
-    allowed: Option<bool>,
-    determined_by: Vec<DeterminingFactor>,
+    result: Option<&CatalogActionsBatchCheckResult>,
     stored_path: Option<&[String]>,
 ) -> Authorization {
     let (entity, mut action) = item.operation.to_audit_entity_action(ambient_project_id);
@@ -545,9 +549,13 @@ fn check_to_authorization(
         for_principal: item.identity.as_ref().map(principal_for_audit),
         action,
         entity,
-        allowed,
-        determined_by,
-        evaluation_errors: Vec::new(),
+        allowed: result.map(|result| result.allowed),
+        determined_by: result
+            .map(|result| result.determined_by.clone())
+            .unwrap_or_default(),
+        evaluation_errors: result
+            .map(|result| result.evaluation_errors.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -582,6 +590,7 @@ fn group_checks(
             id: check.id,
             allowed: false,
             determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
         });
         let for_user = check.identity;
 
@@ -834,8 +843,9 @@ async fn collect_authz_results(
 }
 
 /// Puts each decision on the result of its check. A check that asks several actions is
-/// allowed only if each is, and is decided by what decided its outcome. `decided` holds the
-/// checks that have a decision already.
+/// allowed only if each is, and is decided by what decided its outcome: the decisions that
+/// denied it, or every decision when all allow. Each identical factor and error is listed once.
+/// `decided` holds the checks that have a decision already.
 fn record_decisions(
     results: &mut [CatalogActionsBatchCheckResult],
     decided: &mut HashSet<usize>,
@@ -843,20 +853,24 @@ fn record_decisions(
 ) {
     for (i, decision) in decisions {
         let result = &mut results[i];
-        if decided.insert(i) {
+        if decided.insert(i) || (result.allowed && !decision.allowed) {
             result.allowed = decision.allowed;
-            result.determined_by = decision.determined_by;
+            result.determined_by.clear();
+            result.evaluation_errors.clear();
+        } else if result.allowed != decision.allowed {
+            // An allow after a denial changes nothing.
             continue;
         }
-        match (result.allowed, decision.allowed) {
-            (true, false) => {
-                result.allowed = false;
-                result.determined_by = decision.determined_by;
-            }
-            (true, true) | (false, false) => {
-                result.determined_by.extend(decision.determined_by);
-            }
-            (false, true) => {}
+        push_missing(&mut result.determined_by, decision.determined_by);
+        push_missing(&mut result.evaluation_errors, decision.evaluation_errors);
+    }
+}
+
+/// Appends each of `items` that `list` does not hold yet.
+fn push_missing<T: PartialEq>(list: &mut Vec<T>, items: Vec<T>) {
+    for item in items {
+        if !list.contains(&item) {
+            list.push(item);
         }
     }
 }
@@ -927,7 +941,7 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
 
 /// One structured `Authorization` per input tuple. Each entry carries its own `id`,
 /// `for-principal`, `entity`, `action` and, when the batch produced decisions, the `allowed`
-/// flag and `determined-by`. So the single `introspect_permissions` audit event records each
+/// flag, `determined-by` and `evaluation-errors`. So the single `introspect_permissions` audit event records each
 /// check and its answer in the same shape as every other audit event, with no index-zipping
 /// required by log consumers. Order matches the input.
 ///
@@ -943,19 +957,10 @@ fn audit_authorizations(
         .enumerate()
         .map(|(i, c)| {
             let result = answered.and_then(|answered| answered.results.get(i));
-            let allowed = result.map(|r| r.allowed);
-            let determined_by = result.map(|r| r.determined_by.clone()).unwrap_or_default();
             let stored_path = answered
                 .and_then(|answered| answered.stored_paths.get(&i))
                 .map(Vec::as_slice);
-            check_to_authorization(
-                c,
-                i,
-                ambient_project_id,
-                allowed,
-                determined_by,
-                stored_path,
-            )
+            check_to_authorization(c, i, ambient_project_id, result, stored_path)
         })
         .collect()
 }
@@ -1035,11 +1040,34 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use super::{
-        AuthorizationDecision, AuthzTaskJoinSet, CatalogActionsBatchCheckResult, DeterminingFactor,
-        MustUse, UserOrRole, collect_authz_results,
+        AuthorizationDecision, AuthzTaskJoinSet, BatchCheckResults, CatalogActionCheckItem,
+        CatalogActionCheckOperation, CatalogActionsBatchCheckResult, CatalogServerAction,
+        DeterminingFactor, MustUse, UserOrRole, audit_authorizations, collect_authz_results,
+        record_decisions,
     };
-    use crate::service::authz::PolicyEffect;
+    use crate::service::authz::{PolicyEffect, PolicyEvaluationError, PolicyEvaluationErrorKind};
+
+    fn policy(policy_id: &str) -> DeterminingFactor {
+        DeterminingFactor::Policy {
+            policy_id: policy_id.to_string(),
+            name: None,
+            effect: PolicyEffect::Permit,
+            source: None,
+        }
+    }
+
+    fn evaluation_error(policy_id: &str) -> PolicyEvaluationError {
+        PolicyEvaluationError {
+            policy_id: policy_id.to_string(),
+            name: None,
+            effect: PolicyEffect::Forbid,
+            source: None,
+            kind: PolicyEvaluationErrorKind::AttributeDoesNotExist,
+        }
+    }
 
     /// `UserOrRole` is externally tagged, so exactly one key is a user *or* a role.
     /// Serde is the only thing enforcing that: the published schema makes both properties
@@ -1059,9 +1087,10 @@ mod tests {
     }
 
     /// The response wire shape of `determined-by`: a tagged union, one entry
-    /// per factor, so a generated client can dispatch on `type`.
+    /// per factor, so a generated client can dispatch on `type`. And of
+    /// `evaluation-errors`: the policy and what failed, no message.
     #[test]
-    fn a_result_serialises_the_factors_that_decided_it() {
+    fn a_result_serialises_the_factors_and_errors_of_its_decision() {
         let result = CatalogActionsBatchCheckResult {
             id: Some("check-1".to_string()),
             allowed: true,
@@ -1077,6 +1106,13 @@ mod tests {
                     reason: None,
                 },
             ],
+            evaluation_errors: vec![PolicyEvaluationError {
+                policy_id: "policy1".to_string(),
+                name: Some("forbid-untagged".to_string()),
+                effect: PolicyEffect::Forbid,
+                source: Some("warehouse".to_string()),
+                kind: PolicyEvaluationErrorKind::EntityDoesNotExist,
+            }],
         };
 
         let json = serde_json::to_value(&result).expect("the result must serialise");
@@ -1096,6 +1132,15 @@ mod tests {
                     {
                         "type": "system-authority",
                         "source": "instance-admin",
+                    },
+                ],
+                "evaluation-errors": [
+                    {
+                        "policy-id": "policy1",
+                        "name": "forbid-untagged",
+                        "effect": "forbid",
+                        "source": "warehouse",
+                        "kind": "entity-does-not-exist",
                     },
                 ],
             })
@@ -1140,20 +1185,127 @@ mod tests {
         );
     }
 
-    /// Authorizers that produce no per-decision diagnostics (`allow-all`,
-    /// OpenFGA) must leave the response exactly as it was before the field
-    /// existed.
+    /// An authorizer that reports no factors and no errors (`allow-all`,
+    /// OpenFGA) gets both lists written, empty.
     #[test]
-    fn determined_by_is_absent_when_no_factor_was_reported() {
+    fn both_lists_are_written_when_the_authorizer_reports_nothing() {
         let result = CatalogActionsBatchCheckResult {
             id: None,
             allowed: false,
             determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
         };
 
         assert_eq!(
             serde_json::to_value(&result).expect("the result must serialise"),
-            serde_json::json!({"allowed": false})
+            serde_json::json!({"allowed": false, "determined-by": [], "evaluation-errors": []})
+        );
+    }
+
+    /// A check that asks two actions, both allowed, is explained by both decisions. A factor
+    /// and an error that both decisions report appear once.
+    #[test]
+    fn two_decisions_of_one_check_list_a_shared_factor_and_error_once() {
+        let decision = |own: &str| AuthorizationDecision {
+            allowed: true,
+            determined_by: vec![policy("shared"), policy(own)],
+            evaluation_errors: vec![evaluation_error("skipped"), evaluation_error(own)],
+        };
+        let mut results = vec![CatalogActionsBatchCheckResult {
+            id: None,
+            allowed: false,
+            determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
+        }];
+
+        record_decisions(
+            &mut results,
+            &mut HashSet::new(),
+            [(0, decision("first")), (0, decision("second"))],
+        );
+
+        assert!(results[0].allowed);
+        assert_eq!(
+            results[0].determined_by,
+            vec![policy("shared"), policy("first"), policy("second")]
+        );
+        assert_eq!(
+            results[0].evaluation_errors,
+            vec![
+                evaluation_error("skipped"),
+                evaluation_error("first"),
+                evaluation_error("second"),
+            ]
+        );
+    }
+
+    /// A check denied by one of its decisions is explained by its denials alone: what the
+    /// decisions that allowed reported, before or after, is not on it.
+    #[test]
+    fn a_denied_check_lists_only_what_its_denials_reported() {
+        let decision = |allowed: bool, own: &str| AuthorizationDecision {
+            allowed,
+            determined_by: vec![policy(own)],
+            evaluation_errors: vec![evaluation_error(own)],
+        };
+        let mut results = vec![CatalogActionsBatchCheckResult {
+            id: None,
+            allowed: false,
+            determined_by: Vec::new(),
+            evaluation_errors: Vec::new(),
+        }];
+
+        record_decisions(
+            &mut results,
+            &mut HashSet::new(),
+            [
+                (0, decision(true, "allow-before")),
+                (0, decision(false, "deny-first")),
+                (0, decision(true, "allow-after")),
+                (0, decision(false, "deny-second")),
+            ],
+        );
+
+        assert!(!results[0].allowed);
+        assert_eq!(
+            results[0].determined_by,
+            vec![policy("deny-first"), policy("deny-second")]
+        );
+        assert_eq!(
+            results[0].evaluation_errors,
+            vec![
+                evaluation_error("deny-first"),
+                evaluation_error("deny-second")
+            ]
+        );
+    }
+
+    /// The audit entry of a check carries the errors of its result, as it carries the factors.
+    #[test]
+    fn the_audit_entry_of_a_check_carries_its_evaluation_errors() {
+        let check = CatalogActionCheckItem {
+            id: None,
+            identity: None,
+            operation: CatalogActionCheckOperation::Server {
+                action: CatalogServerAction::ListUsers,
+            },
+        };
+        let answered = BatchCheckResults {
+            results: vec![CatalogActionsBatchCheckResult {
+                id: None,
+                allowed: true,
+                determined_by: vec![policy("allow-listing")],
+                evaluation_errors: vec![evaluation_error("skipped")],
+            }],
+            stored_paths: HashMap::new(),
+        };
+
+        let entries = audit_authorizations(&[check], Some(&answered), None);
+
+        assert_eq!(entries[0].determined_by, vec![policy("allow-listing")]);
+        assert_eq!(
+            entries[0].evaluation_errors,
+            vec![evaluation_error("skipped")]
         );
     }
 
@@ -1182,11 +1334,13 @@ mod tests {
                 id: None,
                 allowed: true,
                 determined_by: Vec::new(),
+                evaluation_errors: Vec::new(),
             },
             CatalogActionsBatchCheckResult {
                 id: None,
                 allowed: true,
                 determined_by: Vec::new(),
+                evaluation_errors: Vec::new(),
             },
         ];
 
