@@ -241,10 +241,16 @@ impl TableConfig {
 
 /// What [`StorageProfile::generate_table_config`] returns: a [`TableConfig`] that reaches a
 /// response only through `release`.
-#[derive(Debug)]
 #[must_use = "credentials reach a response only through `release`"]
 pub struct TableConfigHandoff {
     table_config: TableConfig,
+}
+
+/// Prints no field, so the vended credentials inside never reach a log or a formatted string.
+impl std::fmt::Debug for TableConfigHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableConfigHandoff").finish_non_exhaustive()
+    }
 }
 
 impl TableConfigHandoff {
@@ -2198,6 +2204,23 @@ mod tests {
             },
         },
     };
+
+    #[test]
+    fn the_debug_text_of_a_table_config_handoff_holds_no_credential() {
+        let mut creds = TableProperties::default();
+        creds.insert(&iceberg_ext::configs::table::s3::SecretAccessKey(
+            "handoff-secret-key".to_string(),
+        ));
+        let handoff = TableConfigHandoff {
+            table_config: TableConfig {
+                creds: creds.clone(),
+                config: creds,
+                credentials_expiration_ms: None,
+                remote_signing: None,
+            },
+        };
+        assert_eq!(format!("{handoff:?}"), "TableConfigHandoff { .. }");
+    }
 
     #[test]
     fn an_s3_and_a_stackit_profile_of_one_bucket_overlap() {
