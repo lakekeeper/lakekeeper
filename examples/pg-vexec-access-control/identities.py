@@ -1,5 +1,6 @@
 """Keep a private Keycloak token for each of the two PostgreSQL logins."""
 
+import logging
 import os
 import tempfile
 import time
@@ -16,6 +17,7 @@ def connect(login, application_name="provider"):
         user=login,
         password=f"{login}-demo",
         application_name=application_name,
+        connect_timeout=5,
         autocommit=True,
     )
 
@@ -50,6 +52,10 @@ def publish(login):
 
 if __name__ == "__main__":
     while True:
-        lifetime = min(publish("peter"), publish("anna"))
-        Path("/tmp/ready").touch()
-        time.sleep(lifetime / 2)
+        try:
+            lifetime = min(publish("peter"), publish("anna"))
+            Path("/tmp/ready").touch()
+            time.sleep(lifetime / 2)
+        except Exception:
+            logging.exception("Token renewal failed. Retrying in 5 seconds.")
+            time.sleep(5)

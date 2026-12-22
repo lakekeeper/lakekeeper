@@ -1,6 +1,7 @@
 name: Examples Test [auth]
 
-# Called by integration.yml, which builds the `lakekeeper-image` artifact.
+# In integration.yml, the examples job uses `needs: docker` so every job here
+# starts after the docker job uploads `lakekeeper-image`.
 on:
   workflow_call:
 

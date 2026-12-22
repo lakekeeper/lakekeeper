@@ -1,6 +1,7 @@
 """Prepare the example warehouse and change Anna's namespace grants."""
 
 import json
+import time
 from pathlib import Path
 
 import pyarrow as pa
@@ -68,4 +69,12 @@ def assign(peter, namespace, user, privilege, grant):
 
 
 def set_sales_access(namespace, anna, *, grant):
-    assign(sign_in("peter")["access_token"], namespace, anna, "select", grant)
+    for attempt in range(3):
+        try:
+            # Each attempt checks the assignment in case only the response was lost.
+            assign(sign_in("peter")["access_token"], namespace, anna, "select", grant)
+            return
+        except requests.RequestException:
+            if grant or attempt == 2:
+                raise
+            time.sleep(1)

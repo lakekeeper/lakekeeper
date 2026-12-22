@@ -22,6 +22,14 @@ docker compose exec -T jupyter jupyter execute AccessControl.ipynb
 
 Use this setup only for local testing. The notebook controls both demo accounts. Jupyter has no authentication, and the local Keycloak client uses the password grant with the example users `peter` and `anna` and password `iceberg`.
 
+## Recover from an interrupted run
+
+Anna's Lakekeeper grant survives a closed PostgreSQL connection. If the notebook stops during step 4 or revocation fails, check access before reusing the stack.
+
+1. Restart the Jupyter kernel and run only steps 1–3. Step 1 removes any existing `select` grant for Anna on `sales`. Step 2 opens fresh PostgreSQL connections.
+2. Confirm that step 3 returns Peter's report and shows HTTP 404 for Anna. Step 4 grants access again.
+3. If you cannot verify the denial, run `docker compose down -v` to remove the stack and its data. Start the example again with a fresh stack.
+
 ## What changes when Peter grants access
 
 The report joins `customers` in PostgreSQL with `sales.transactions` in Iceberg. Both logins keep PostgreSQL `SELECT` on both tables throughout the example. Anna can describe the empty `shared` namespace so she can discover the warehouse. Peter changes only her `select` grant on the `sales` namespace.
@@ -39,7 +47,7 @@ The first read in a transaction selects the Iceberg snapshot and obtains tempora
 
 The simplest way to enable [pg_vexec v0.7.0](https://github.com/igor-suhorukov/pg_vexec/releases/tag/v0.7.0) for every connection is to start PostgreSQL with `-c vexec.mode=auto`, as this example does. You do not need to set it in SQL.
 
-The [token provider](identities.py) signs each demo user in to Keycloak and refreshes their token halfway through its lifetime. It writes a private file named after the PostgreSQL login's role OID in a memory-backed volume. PostgreSQL mounts that volume read-only.
+The [token provider](identities.py) signs each demo user in to Keycloak and refreshes their token halfway through its lifetime. It writes a private file named after the PostgreSQL login's role OID in a memory-backed volume. If renewal fails, the provider keeps the last token for that login and retries after five seconds. PostgreSQL mounts the volume read-only.
 
 The [Iceberg client](https://github.com/igor-suhorukov/pg_vexec/blob/v0.7.0/modules/vexec_parquet/README.md?plain=1#L225-L239) uses the session login's token even inside the function that imports the table schema. Each user needs a separate database login. Switching roles with `SET ROLE` keeps the original login's identity.
 
