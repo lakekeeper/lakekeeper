@@ -68,7 +68,7 @@ It is off by default. When on, an `email` key appears next to the user it belong
 
 The email comes from the caller's token when the token is that user's and carries an email claim (`email`, or `upn` or `preferred_username` when they hold an address). Otherwise it comes from the user's record in the catalog, through the [user cache](./configuration.md#caching), so a user named on every request costs one database read per cache lifetime.
 
-On `admission_decided` records, which are written while the request is still being admitted, the actor's email comes from the token only.
+On `admission_decided` records, which are written while the request is still being admitted, and on `storage_credentials_vended` records, the actor's email comes from the token only.
 
 The email is best-effort. It is absent, never `null`, when it is not known: the user has no record or no email, was deleted, or the lookup failed. A lookup never fails or delays a request or a record. On the records written when a user is deleted, for that user's revoked grants, the email is absent: the deletion has already removed it.
 
@@ -743,7 +743,7 @@ Replay records appear only in the audit log. Like grant records, they are never 
 
 #### Operational Audit Events
 
-Written for things the system does for a user that involve no authorization decision: role resolution through LDAP or other providers, the grants actually written, and admission decisions. Use them to see *what the system did for a user*, not *whether the user was allowed to do something*. `record_type` is `"operation"`. Several carry user identities (PII); each section below says which.
+Written for things the system does for a user that involve no authorization decision: role resolution through LDAP or other providers, the grants actually written, admission decisions, and storage credentials handed out. Use them to see *what the system did for a user*, not *whether the user was allowed to do something*. `record_type` is `"operation"`. Several carry user identities (PII); each section below says which.
 
 **Structure:**
 
@@ -752,7 +752,7 @@ Written for things the system does for a user that involve no authorization deci
 | `event_source` | String | Always `"audit"`                                   |
 | `audit_format` | String | Version of the record's shape, `MAJOR.MINOR`       |
 | `record_type`  | String | Always `"operation"` for this shape                |
-| `emitters`     | Object | The product that wrote the record, with the version of its contribution. `{"lakekeeper": "1.2"}` for grant and `admission_decided` records; `{"lakekeeper_plus": "1.0"}` for records written by Lakekeeper+, such as role resolution |
+| `emitters`     | Object | The product that wrote the record, with the version of its contribution. `{"lakekeeper": "1.2"}` for grant, `admission_decided` and `storage_credentials_vended` records; `{"lakekeeper_plus": "1.0"}` for records written by Lakekeeper+, such as role resolution |
 | `event_id`     | String | This record's id, unique to it. Every copy of the line carries the same `event_id`, so you can use it to remove duplicates. It is a UUIDv7, so ids sort roughly by time. |
 | `request_id`   | String | The request the operation belongs to, as on authorization records. Absent when no request caused the operation, such as a background role sync |
 | `time`         | String | When the operation happened, in UTC, as on authorization records |
@@ -763,7 +763,7 @@ Written for things the system does for a user that involve no authorization deci
 
 **Outcomes are not allow/deny.** They describe the result of a system operation. There is no `decision` field.
 
-**Which actor shapes appear.** `admission_decided`, `grant_created` and `grant_revoked` use the request's actor, so any of the four shapes can appear. On grant records, the `assumed_role` of an assumed-role caller is the role that holds the grant. On `admission_decided`, which is written before the `x-assume-role` check, `assumed_role` is the role the request *asked* to assume, not yet authorized. For a caller acting as a role, the acting identity is in `assumed_role`; `principal` alone does not show it. Operations that name a user directly, not taken from the request, always use `principal`.
+**Which actor shapes appear.** `admission_decided`, `grant_created`, `grant_revoked` and `storage_credentials_vended` use the request's actor, so any of the four shapes can appear. On grant records, the `assumed_role` of an assumed-role caller is the role that holds the grant. On `admission_decided`, which is written before the `x-assume-role` check, `assumed_role` is the role the request *asked* to assume, not yet authorized. For a caller acting as a role, the acting identity is in `assumed_role`; `principal` alone does not show it. Operations that name a user directly, not taken from the request, always use `principal`.
 
 **Grant changes (`operation = "grant_created"` / `"grant_revoked"`):**
 
@@ -825,6 +825,83 @@ Written by the external-enforce gate when the control plane refuses one role but
 There is one record per answer from the control plane, not per request. The gate caches each answer, and requests served from the cache write no record. `cache_ttl_secs` tells you how long later requests may have used that answer. For the per-request rate, use the `lakekeeper_admission_enforce_decisions_total` metric.
 
 `actor` has the same shape here as in `admission_decided`, including the assumed role, so the two records can be joined on it.
+
+**Vended storage credentials (`operation = "storage_credentials_vended"`):**
+
+Written when a response hands out temporary storage credentials for a table or a generic table: when a client loads a table or a generic table, loads their credentials, or creates or registers a table. A retry of a create or a register that the server answers with new credentials writes one too. The record is off by default. To turn it on, set:
+
+```bash
+LAKEKEEPER__AUDIT__TRACING__RECORD_VENDED_CREDENTIALS=true
+```
+
+Lakekeeper 0.16.0 and later write this record. There is one record for each response with credentials. Loading a table is the most frequent request, so this can be many records.
+
+`outcome` is always `success`. The record means that credentials were prepared for a response. It does not mean that the client received them or used them. Lakekeeper does not see what a client reads or writes with the credentials; only the storage provider's own logs show that.
+
+A response without credentials writes no record. This includes client-managed access, a caller who may not read or write the table's data, a request that fails, and a response that offers only remote signing. With remote signing, each signed request writes its own `read_data` or `write_data` authorization record.
+
+| Context field | Description |
+|---------------|-------------|
+| `warehouse_id` | The warehouse of the table |
+| `resource_type` | `table` or `generic-table`, as on grant records |
+| `resource_id` | The id of the table |
+| `namespace`, `name` | The table as the request named it. `namespace` is written as on authorization records (`"sales"`) |
+| `location` | The location the credentials cover: the table's location |
+| `storage_permissions` | What the credentials allow below `location`: `read`, `read_write` or `read_write_delete` |
+| `credential_type` | The kind of credential: `s3_sts` (AWS STS, or the STS of an S3-compatible store such as MinIO or STACKIT), `r2_temporary_credentials` (Cloudflare R2) or `aliyun_sts` (Alibaba Cloud STS) |
+| `credential_id` | The temporary access key ID, for `s3_sts` and `aliyun_sts` only. It is an identifier, not a secret |
+| `expires_at` | When the credentials expire, in the format of `time`. Absent when the expiry is not known |
+| `from_cache` | `true` when the response reuses credentials that another request fetched. `false` when this request fetched them, or when the credential cache is off |
+| `endpoint` | The request that handed out the credentials: `load_table`, `load_table_credentials`, `create_table`, `register_table`, `load_generic_table` or `load_generic_table_credentials`. A retry names the request it retries |
+
+The record never holds a secret: no secret key, no session token, no SAS token and no OAuth token.
+
+**Callers can share credentials.** Lakekeeper caches vended credentials. Callers with the same storage permissions on the same table get the same credentials while they are in the cache. So a storage request made with these credentials can come from any caller whose record has the same `credential_id`. `from_cache` shows which responses reused cached credentials.
+
+**Matching with AWS CloudTrail.** For `s3_sts` on AWS, `credential_id` is the `userIdentity.accessKeyId` that CloudTrail records for every request made with these credentials. CloudTrail records data events, such as object reads, only when you turn them on. The STS `AssumeRole` event that created the credentials also carries the key ID.
+
+<details>
+<summary>Storage credentials vended for a table load</summary>
+
+```json
+{
+  "timestamp": "2026-03-05T09:12:34.000000Z",
+  "level": "INFO",
+  "message": "Storage credentials vended",
+  "target": "lakekeeper::audit",
+  "event_source": "audit",
+  "audit_format": "1.2",
+  "record_type": "operation",
+  "emitters": {
+    "lakekeeper": "1.2"
+  },
+  "event_id": "019cbd45-2fd0-7b3e-9a51-0c6f3f1d2e44",
+  "request_id": "019cbd45-2fc8-7d21-8f3a-5b9e2c7a1d60",
+  "time": "2026-03-05T09:12:34.000000Z",
+  "operation": "storage_credentials_vended",
+  "actor": {
+    "actor_type": "principal",
+    "principal": "oidc~alice"
+  },
+  "outcome": "success",
+  "context": {
+    "warehouse_id": "019684ff-0000-7000-8000-000000000001",
+    "resource_type": "table",
+    "resource_id": "019684ff-0000-7000-8000-000000000002",
+    "namespace": "sales",
+    "name": "orders",
+    "location": "s3://bucket/sales/orders",
+    "storage_permissions": "read",
+    "credential_type": "s3_sts",
+    "credential_id": "ASIAQ3EGTRSDEXAMPLE7",
+    "expires_at": "2026-03-05T10:12:34.000000Z",
+    "from_cache": false,
+    "endpoint": "load_table"
+  }
+}
+```
+
+</details>
 
 **LDAP role resolution (`operation = "ldap_resolve_roles"`):**
 

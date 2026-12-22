@@ -113,6 +113,7 @@ pub mod audit {
     #[cfg(any(test, feature = "test-utils"))]
     pub use crate::service::events::backends::audit::parts::{
         include_user_email_in_tests, omit_role_source_id_in_tests,
+        record_vended_credentials_in_tests,
     };
     // Only what an emitting crate needs. Lakekeeper's own record parts (`EntityRecord`,
     // `DecisionRecord`, the subject records) stay at `service::events::backends::audit`:

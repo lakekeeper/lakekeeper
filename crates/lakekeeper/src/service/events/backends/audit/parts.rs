@@ -161,6 +161,33 @@ pub fn include_user_email_in_tests() {
     let _ = INCLUDE_USER_EMAIL_IN_TESTS.set(());
 }
 
+/// Whether the operator enabled records of vended storage credentials.
+fn record_vended_credentials() -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    if RECORD_VENDED_CREDENTIALS_IN_TESTS.get().is_some() {
+        return true;
+    }
+    crate::CONFIG.audit.tracing.record_vended_credentials
+}
+
+/// Whether a vend builds its audit record: records of vended credentials are enabled, and the
+/// audit trail reaches a sink. The switch is asked first, so a vend with the switch off does
+/// not ask the `tracing` filter.
+pub(crate) fn vend_recording() -> bool {
+    record_vended_credentials() && crate::audit::enabled()
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+static RECORD_VENDED_CREDENTIALS_IN_TESTS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Make every response in this process that carries vended credentials write its audit record,
+/// whatever the configuration says. For a test binary of its own: it cannot be undone, and it
+/// reaches every test in the process.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn record_vended_credentials_in_tests() {
+    let _ = RECORD_VENDED_CREDENTIALS_IN_TESTS.set(());
+}
+
 /// The email in the caller's token, with emails enabled. It belongs to the token's
 /// principal, `request_metadata.user_id()`.
 pub(crate) fn claims_email(request_metadata: &RequestMetadata) -> Option<&str> {

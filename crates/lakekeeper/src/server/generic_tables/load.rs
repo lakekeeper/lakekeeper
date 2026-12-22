@@ -98,7 +98,7 @@ pub(super) async fn load_generic_table<C: CatalogStore, A: Authorizer + Clone, S
                 &info.location,
                 storage_permissions,
                 &request_metadata,
-                &info,
+                &gt_tabular,
             )
             .await?
             .release(VendEndpoint::LoadGenericTable, &state.v1_state.events);

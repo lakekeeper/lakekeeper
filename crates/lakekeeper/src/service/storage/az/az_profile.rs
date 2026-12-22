@@ -384,6 +384,7 @@ impl GenericAdlsProfile {
                 config: TableProperties::default(),
                 credentials_expiration_ms: None,
                 remote_signing: None,
+                vend_source: None,
             });
         }
 

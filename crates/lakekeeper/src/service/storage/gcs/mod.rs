@@ -393,6 +393,7 @@ impl GcsProfile {
                 config: table_properties,
                 credentials_expiration_ms: None,
                 remote_signing: None,
+                vend_source: None,
             });
         }
 
@@ -481,6 +482,7 @@ impl GcsProfile {
             creds: table_properties,
             credentials_expiration_ms,
             remote_signing: None,
+            vend_source: None,
         })
     }
 

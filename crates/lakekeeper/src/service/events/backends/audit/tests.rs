@@ -45,6 +45,10 @@ use crate::{
             },
         },
         idempotency::IdempotencyKey,
+        storage::{
+            CredentialType, StoragePermissions, TableConfig, TableConfigHandoff, VendEndpoint,
+            VendSource,
+        },
     },
 };
 
@@ -600,6 +604,8 @@ const FIXTURE_NAMES: &[&str] = &[
     "idempotent_replay",
     "admission_forbidden",
     "admission_unavailable",
+    "storage_credentials_vended_s3_sts",
+    "storage_credentials_vended_r2",
 ];
 
 fn read_fixture(name: &str) -> serde_json::Value {
@@ -2268,6 +2274,202 @@ fn fixture_admission_unavailable() {
         .with_error_id(FIXTURE_ERROR_ID.parse().expect("fixed test uuid"))
     });
     assert_matches_fixture("admission_unavailable", &record);
+}
+
+const FIXTURE_TEMPORARY_KEY_ID: &str = "ASIAFIXTURETEMPKEY";
+const FIXTURE_SECRET_ACCESS_KEY: &str = "fixture-secret-access-key";
+const FIXTURE_SESSION_TOKEN: &str = "fixture-session-token";
+const FIXTURE_CREDENTIALS_EXPIRE_AT_MS: i64 = 1_767_229_200_000;
+
+/// The table `sales.orders` of the fixture warehouse, as the request named it.
+fn fixture_vend_table() -> crate::service::TableInfo {
+    let ident = TableIdent::new(
+        NamespaceIdent::new("sales".to_string()),
+        "orders".to_string(),
+    );
+    crate::service::TableInfo {
+        warehouse_id: crate::service::WarehouseId::new(
+            FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+        ),
+        namespace_id: crate::service::NamespaceId::new(
+            FIXTURE_NAMESPACE_ID.parse().expect("fixed test uuid"),
+        ),
+        namespace_version: 0.into(),
+        warehouse_version: 0.into(),
+        requested_ident: ident.clone(),
+        canonical_ident: ident,
+        tabular_id: crate::service::TableId::new(
+            FIXTURE_TABLE_ID.parse().expect("fixed test uuid"),
+        ),
+        location: "s3://bucket/sales/orders"
+            .parse()
+            .expect("valid fixture location"),
+        metadata_location: None,
+        protected: false,
+        properties: std::collections::HashMap::new(),
+        updated_at: None,
+    }
+}
+
+/// A response's table config with an S3-family credential, as the S3 backend builds it.
+fn fixture_vended_config(credential_type: CredentialType, from_cache: bool) -> TableConfig {
+    use iceberg_ext::configs::table::{TableProperties, creds, s3};
+
+    let mut creds = TableProperties::default();
+    creds.insert(&s3::AccessKeyId(FIXTURE_TEMPORARY_KEY_ID.to_string()));
+    creds.insert(&s3::SecretAccessKey(FIXTURE_SECRET_ACCESS_KEY.to_string()));
+    creds.insert(&s3::SessionToken(FIXTURE_SESSION_TOKEN.to_string()));
+    creds.insert(&creds::ExpirationTimeMs(FIXTURE_CREDENTIALS_EXPIRE_AT_MS));
+    TableConfig {
+        config: creds.clone(),
+        creds,
+        credentials_expiration_ms: Some(FIXTURE_CREDENTIALS_EXPIRE_AT_MS),
+        remote_signing: None,
+        vend_source: Some(VendSource {
+            credential_type,
+            from_cache,
+        }),
+    }
+}
+
+/// Release `table_config` for `endpoint` as `generate_table_config` hands it out while vend
+/// records are recorded, and return every record that reaches the log.
+fn release_vended_config(
+    table_config: TableConfig,
+    storage_permissions: StoragePermissions,
+    endpoint: VendEndpoint,
+    dispatcher: &EventDispatcher,
+) -> Vec<serde_json::Value> {
+    let table = fixture_vend_table();
+    let handoff = TableConfigHandoff::recording(
+        table_config,
+        &table.location,
+        storage_permissions,
+        &fixture_metadata(),
+        &table,
+    );
+    emit_and_capture(|| async {
+        handoff.release(endpoint, dispatcher);
+        Ok(())
+    })
+}
+
+fn emit_vend_record(
+    table_config: TableConfig,
+    storage_permissions: StoragePermissions,
+    endpoint: VendEndpoint,
+) -> serde_json::Value {
+    let dispatcher = EventDispatcher::new(vec![Arc::new(AuditEventListener::new())]);
+    let mut records =
+        release_vended_config(table_config, storage_permissions, endpoint, &dispatcher);
+    assert_eq!(records.len(), 1, "expected one vend record: {records:#?}");
+    contract_fields(records.pop().expect("length asserted above"))
+}
+
+/// An STS credential, freshly fetched: the record names its temporary access key ID.
+#[test]
+fn fixture_storage_credentials_vended_s3_sts() {
+    let record = emit_vend_record(
+        fixture_vended_config(CredentialType::S3Sts, false),
+        StoragePermissions::ReadWriteDelete,
+        VendEndpoint::LoadTable,
+    );
+    assert_matches_fixture("storage_credentials_vended_s3_sts", &record);
+}
+
+/// An R2 credential from the cache: the record names no key ID, since R2's temporary key ID
+/// is the parent key's. Pins that `credential_id` is optional.
+#[test]
+fn fixture_storage_credentials_vended_r2() {
+    let record = emit_vend_record(
+        fixture_vended_config(CredentialType::R2TemporaryCredentials, true),
+        StoragePermissions::Read,
+        VendEndpoint::CreateTable,
+    );
+    assert_matches_fixture("storage_credentials_vended_r2", &record);
+}
+
+/// The record reaches a listener other than the audit listener with every field of its
+/// context, linked to its request.
+#[test]
+fn a_vend_record_reaches_every_listener_with_every_field() {
+    let capture = Arc::new(CapturingListener::default());
+    let dispatcher = EventDispatcher::new(vec![capture.clone()]);
+    release_vended_config(
+        fixture_vended_config(CredentialType::AliyunSts, true),
+        StoragePermissions::ReadWrite,
+        VendEndpoint::LoadGenericTableCredentials,
+        &dispatcher,
+    );
+
+    let operations = capture.operations.lock().expect("capture poisoned");
+    let [event] = operations.as_slice() else {
+        panic!("expected exactly one operation record, got {operations:?}");
+    };
+    assert_eq!(event.record.operation, "storage_credentials_vended");
+    assert_eq!(event.record.outcome, "success");
+    assert_eq!(event.record.message, "Storage credentials vended");
+    assert_eq!(
+        event.record.request_id.as_ref().map(ToString::to_string),
+        Some(FIXTURE_REQUEST_ID.to_string())
+    );
+    assert_eq!(
+        serde_json::to_value(&event.record.context).expect("a context serializes"),
+        serde_json::json!({
+            "warehouse_id": FIXTURE_WAREHOUSE_ID,
+            "resource_type": "table",
+            "resource_id": FIXTURE_TABLE_ID,
+            "namespace": "sales",
+            "name": "orders",
+            "location": "s3://bucket/sales/orders",
+            "storage_permissions": "read_write",
+            "credential_type": "aliyun_sts",
+            "credential_id": FIXTURE_TEMPORARY_KEY_ID,
+            "expires_at": "2026-01-01T01:00:00.000000Z",
+            "from_cache": true,
+            "endpoint": "load_generic_table_credentials",
+        })
+    );
+}
+
+/// A response without a vended credential gets no draft, so its release dispatches nothing.
+#[test]
+fn a_release_without_a_vended_credential_dispatches_nothing() {
+    let capture = Arc::new(CapturingListener::default());
+    let dispatcher = EventDispatcher::new(vec![capture.clone()]);
+    let mut table_config = fixture_vended_config(CredentialType::S3Sts, false);
+    table_config.creds = iceberg_ext::configs::table::TableProperties::default();
+    release_vended_config(
+        table_config,
+        StoragePermissions::Read,
+        VendEndpoint::LoadTable,
+        &dispatcher,
+    );
+
+    let operations = capture.operations.lock().expect("capture poisoned");
+    assert!(
+        operations.is_empty(),
+        "expected no operation record, got {operations:?}"
+    );
+}
+
+/// The record names the temporary access key ID, an identifier, and none of the secrets
+/// the response carries.
+#[test]
+fn a_vend_record_holds_no_secret() {
+    let record = emit_vend_record(
+        fixture_vended_config(CredentialType::S3Sts, false),
+        StoragePermissions::ReadWriteDelete,
+        VendEndpoint::LoadTable,
+    )
+    .to_string();
+    assert!(record.contains(FIXTURE_TEMPORARY_KEY_ID), "{record}");
+    for secret in [FIXTURE_SECRET_ACCESS_KEY, FIXTURE_SESSION_TOKEN] {
+        assert!(
+            !record.contains(secret),
+            "the record holds `{secret}`: {record}"
+        );
+    }
 }
 
 /// The envelope fields are outside the format contract, so no fixture records

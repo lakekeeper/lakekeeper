@@ -138,6 +138,7 @@ pub enum AuditOperation {
     AdmissionDecided,
     GrantCreated,
     GrantRevoked,
+    StorageCredentialsVended,
 }
 
 /// The `outcome` value on the operational records this crate emits. Open to other crates in

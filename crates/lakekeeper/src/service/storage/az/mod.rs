@@ -616,6 +616,7 @@ pub(super) async fn generate_adls_table_config<T: BasicTabularInfo>(
         creds,
         credentials_expiration_ms: Some(expiration_ms),
         remote_signing: None,
+        vend_source: None,
     })
 }
 

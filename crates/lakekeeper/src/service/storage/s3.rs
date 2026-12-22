@@ -45,7 +45,7 @@ use crate::{
     service::{
         BasicTabularInfo,
         storage::{
-            StoragePermissions, TableConfig,
+            CredentialType, StoragePermissions, TableConfig, VendSource,
             cache::{
                 CachedStc, CredentialCacheType, S3_SIGNING_IDENTITY_CACHE, S3_STC_CACHE,
                 STCCacheKey, StorageContextKey, get_or_load_stc,
@@ -645,16 +645,10 @@ impl S3Profile {
         // `storage-credentials` entry scoped to the table prefix, and a client honouring an entry
         // that holds no credential builds a key-less secret for that prefix and then sends
         // unsigned requests for every file below it, which the storage rejects with 403.
-        let creds = if vended_credentials {
+        let (creds, vend_source) = if vended_credentials {
             let mut creds = credential_qualifiers;
-            let cache_key = STCCacheKey::new(
-                stc_request.clone(),
-                self.into(),
-                s3_credential.map(Into::into),
-            );
-
-            let (temporary_credential, _from_cache) = self
-                .get_or_fetch_temporary_credentials(&stc_request, s3_credential, cache_key)
+            let (temporary_credential, vend_source) = self
+                .get_or_fetch_temporary_credentials(&stc_request, s3_credential)
                 .await?;
 
             let aws_sdk_sts::types::Credentials {
@@ -692,9 +686,9 @@ impl S3Profile {
                     ),
                 ));
             }
-            creds
+            (creds, Some(vend_source))
         } else {
-            TableProperties::default()
+            (TableProperties::default(), None)
         };
 
         let remote_signing_config = if remote_signing {
@@ -730,19 +724,25 @@ impl S3Profile {
             config,
             credentials_expiration_ms,
             remote_signing: remote_signing_config,
+            vend_source,
         })
     }
 
+    /// The temporary credential for `sts_request`, and what was vended.
     async fn get_or_fetch_temporary_credentials(
         &self,
         sts_request: &ShortTermCredentialsRequest,
         s3_credential: Option<&S3Credential>,
-        cache_key: STCCacheKey,
-    ) -> Result<(aws_sdk_sts::types::Credentials, bool), TableConfigError> {
+    ) -> Result<(aws_sdk_sts::types::Credentials, VendSource), TableConfigError> {
+        let cache_key = STCCacheKey::new(
+            sts_request.clone(),
+            self.into(),
+            s3_credential.map(Into::into),
+        );
         // Single-flight read-through: concurrent identical requests coalesce onto
         // one STS fetch (the most expensive miss in the system) per cache key. The
         // typed cache returns the S3 credential directly — no variant check.
-        get_or_load_stc(
+        let (temporary_credential, from_cache) = get_or_load_stc(
             &S3_STC_CACHE,
             CredentialCacheType::ShortTermCredentials,
             cache_key,
@@ -757,7 +757,12 @@ impl S3Profile {
                 Ok::<_, TableConfigError>(CachedStc::new(temporary_credential, valid_until))
             },
         )
-        .await
+        .await?;
+        let vend_source = VendSource {
+            credential_type: credential_type(s3_credential),
+            from_cache,
+        };
+        Ok((temporary_credential, vend_source))
     }
 
     async fn get_temporary_credentials(
@@ -1926,6 +1931,17 @@ impl S3Connection {
     }
 }
 
+/// The kind of temporary credential `get_temporary_credentials` fetches with `s3_credential`.
+fn credential_type(s3_credential: Option<&S3Credential>) -> CredentialType {
+    match s3_credential {
+        Some(S3Credential::CloudflareR2(_)) => CredentialType::R2TemporaryCredentials,
+        Some(S3Credential::AliyunOss(_)) => CredentialType::AliyunSts,
+        Some(S3Credential::AccessKey(_) | S3Credential::AwsSystemIdentity(_)) | None => {
+            CredentialType::S3Sts
+        }
+    }
+}
+
 /// Escape characters that IAM policy strings treat as pattern metacharacters
 /// so the input is matched literally inside `Resource` ARNs and `StringLike`
 /// condition values.
@@ -2645,9 +2661,12 @@ pub(crate) mod test {
     use tokio::runtime::Runtime;
 
     use super::*;
-    use crate::service::storage::{
-        StorageCredential, StorageProfile,
-        storage_layout::{NamespaceNameContext, NamespacePath, TabularNameContext},
+    use crate::{
+        audit::RecordTime,
+        service::storage::{
+            StorageCredential, StorageProfile, VendRecordDraft,
+            storage_layout::{NamespaceNameContext, NamespacePath, TabularNameContext},
+        },
     };
 
     static COMMON_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
@@ -5228,6 +5247,146 @@ pub(crate) mod test {
                 .map(|c| c.len()),
             Some(1)
         );
+    }
+
+    /// The table config and the draft of a vend with `s3_credential` that the STC cache serves,
+    /// seeded with a temporary credential `ASIASEEDEDKEY` expiring at `expires_at_ms`.
+    fn vend_from_seeded_cache(
+        profile: &S3Profile,
+        s3_credential: Option<&S3Credential>,
+        expires_at_ms: i64,
+    ) -> (TableConfig, Option<VendRecordDraft>) {
+        assert!(
+            CONFIG.cache.stc.enabled,
+            "test seeds the STC cache to keep STS out of a unit test"
+        );
+        let warehouse_id = WarehouseId::new_random();
+        // A random table keeps the key unique in the process-wide cache.
+        let tabular_info = crate::service::TableInfo::new_random(warehouse_id);
+        let stc_request = ShortTermCredentialsRequest {
+            table_location: tabular_info.location.clone(),
+            storage_permissions: StoragePermissions::Read,
+            warehouse_id,
+            tabular_id: tabular_info.tabular_id(),
+        };
+        let request_metadata = RequestMetadata::new_unauthenticated();
+        let seeded = aws_sdk_sts::types::Credentials::builder()
+            .access_key_id("ASIASEEDEDKEY")
+            .secret_access_key("secret")
+            .session_token("token")
+            .expiration(aws_sdk_sts::primitives::DateTime::from_millis(
+                expires_at_ms,
+            ))
+            .build()
+            .unwrap();
+
+        let table_config = test_block_on(
+            async {
+                S3_STC_CACHE
+                    .insert(
+                        STCCacheKey::new(
+                            stc_request.clone(),
+                            profile.into(),
+                            s3_credential.map(Into::into),
+                        ),
+                        CachedStc::new(seeded, Instant::now().checked_add(Duration::from_hours(1))),
+                    )
+                    .await;
+                profile
+                    .generate_table_config(
+                        DataAccessMode::ServerDelegated(DataAccess {
+                            vended_credentials: true,
+                            remote_signing: false,
+                        }),
+                        s3_credential,
+                        stc_request,
+                        &tabular_info,
+                        &request_metadata,
+                    )
+                    .await
+                    .expect("generate_table_config failed")
+            },
+            false,
+        );
+        let draft = VendRecordDraft::build(
+            true,
+            &table_config,
+            &tabular_info.location,
+            StoragePermissions::Read,
+            &request_metadata,
+            &tabular_info,
+        );
+        (table_config, draft)
+    }
+
+    /// A vend served from the cache reports the credential type its secret selects and that it
+    /// came from the cache. Its draft names the cached key ID where the type has one of its own,
+    /// and the cached expiry.
+    #[test]
+    fn a_cached_vend_reports_its_source_for_each_s3_credential() {
+        let profile = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .region("us-east-1".to_string())
+                    .endpoint("http://s3-compatible:8333".parse().unwrap())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .sts_role_arn("arn:aws:iam::123456789012:role/lakekeeper".to_string())
+            .settings(
+                S3StorageSettings::builder()
+                    .sts_enabled(true)
+                    .remote_signing_enabled(false)
+                    .build(),
+            )
+            .build();
+        let aliyun = S3Credential::AliyunOss(S3AccessKeyCredential {
+            access_key_id: "LTAIPARENTKEY".to_string(),
+            secret_access_key: "parent-secret".to_string(),
+            external_id: None,
+        });
+        let r2 = S3Credential::CloudflareR2(S3CloudflareR2Credential {
+            access_key_id: "r2-parent-key".to_string(),
+            secret_access_key: "r2-parent-secret".to_string(),
+            token: "r2-token".to_string(),
+            account_id: "r2-account".to_string(),
+        });
+        let expires_at_ms = 1_900_000_000_000_i64;
+
+        for (s3_credential, credential_type, credential_id) in [
+            (None, CredentialType::S3Sts, Some("ASIASEEDEDKEY")),
+            (Some(&r2), CredentialType::R2TemporaryCredentials, None),
+            (
+                Some(&aliyun),
+                CredentialType::AliyunSts,
+                Some("ASIASEEDEDKEY"),
+            ),
+        ] {
+            let (table_config, draft) =
+                vend_from_seeded_cache(&profile, s3_credential, expires_at_ms);
+            assert_eq!(
+                table_config.vend_source,
+                Some(VendSource {
+                    credential_type,
+                    from_cache: true,
+                }),
+                "({credential_type:?})"
+            );
+            let draft = draft.expect("a vended credential gives a draft");
+            assert_eq!(
+                draft.credential_id.as_deref(),
+                credential_id,
+                "({credential_type:?})"
+            );
+            assert_eq!(
+                draft.expires_at,
+                Some(RecordTime::from(
+                    chrono::DateTime::from_timestamp_millis(expires_at_ms).unwrap()
+                )),
+                "({credential_type:?})"
+            );
+        }
     }
 
     #[test]

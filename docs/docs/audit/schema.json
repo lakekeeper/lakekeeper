@@ -748,7 +748,8 @@
       "x-audit-values": [
         "admission_decided",
         "grant_created",
-        "grant_revoked"
+        "grant_revoked",
+        "storage_credentials_vended"
       ],
       "x-audit-kind": "enum",
       "x-audit-field": "operation"
@@ -1270,6 +1271,22 @@
         "revoke_subtree_grants": "Can revoke any grant in the warehouse, asked once at the warehouse for the whole\nbatch. An authorizer must answer it as authority over everything beneath — or\nrefuse the subtree routes.\n\n`scope` states what the revoke covers, on the same terms as `read_subtree_grants`.",
         "update_storage": "Change the warehouse's storage profile, or validate the storage the warehouse uses. A\nchange either sets settings of the profile and keeps the credential, or replaces the whole\nprofile. Replacing the profile, or validating a replacement, also requires\n`update_storage_credential`, because replacing the profile replaces or clears the\ncredential.",
         "update_storage_credential": "Replace or clear the warehouse's storage credential, or validate a replacement, leaving\nthe storage profile as it is."
+      }
+    },
+    "CredentialType": {
+      "type": "string",
+      "description": "Values of `credential_type`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "aliyun_sts",
+        "r2_temporary_credentials",
+        "s3_sts"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "credential_type",
+      "x-audit-descriptions": {
+        "aliyun_sts": "Temporary credentials from Alibaba Cloud STS `AssumeRole`.",
+        "r2_temporary_credentials": "Temporary credentials from the Cloudflare R2 temporary credentials API.",
+        "s3_sts": "Temporary credentials from STS `AssumeRole`: AWS, or an S3-compatible store with STS\nsuch as MinIO or STACKIT."
       }
     },
     "Decision": {
@@ -1945,6 +1962,22 @@
         "included": "The request's range extends to the addressed resource itself. The kinds it\nactually reaches are in `resource_types`; a kind filter can still exclude the\nroot's own kind."
       }
     },
+    "StoragePermissions": {
+      "type": "string",
+      "description": "Values of `storage_permissions`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "read",
+        "read_write",
+        "read_write_delete"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "storage_permissions",
+      "x-audit-descriptions": {
+        "read": "Read objects.",
+        "read_write": "Read and write objects.",
+        "read_write_delete": "Read, write and delete objects."
+      }
+    },
     "SubjectRecord": {
       "anyOf": [
         {
@@ -2007,6 +2040,96 @@
       ],
       "description": "A user named as a target.",
       "x-audit-kind": "part"
+    },
+    "VendContextRecord": {
+      "type": "object",
+      "properties": {
+        "warehouse_id": {
+          "type": "string",
+          "description": "The warehouse of the table."
+        },
+        "resource_type": {
+          "$ref": "#/$defs/ResourceType",
+          "description": "The kind of table: `table` or `generic-table`."
+        },
+        "resource_id": {
+          "type": "string",
+          "description": "The table's id."
+        },
+        "namespace": {
+          "type": "string",
+          "description": "The table's namespace, as the request named it."
+        },
+        "name": {
+          "type": "string",
+          "description": "The table's name, as the request named it."
+        },
+        "location": {
+          "type": "string",
+          "description": "The storage location the credentials cover: the table's location."
+        },
+        "storage_permissions": {
+          "$ref": "#/$defs/StoragePermissions",
+          "description": "What the credentials allow below `location`."
+        },
+        "credential_type": {
+          "$ref": "#/$defs/CredentialType",
+          "description": "The kind of credential."
+        },
+        "credential_id": {
+          "type": "string",
+          "description": "The temporary access key ID, which the storage provider's logs name. Only for\n`s3_sts` and `aliyun_sts`. Records of one cached credential carry the same ID."
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When the credentials expire. Absent when no expiry is known."
+        },
+        "from_cache": {
+          "type": "boolean",
+          "description": "Whether the response reuses credentials another request fetched. Callers with the\nsame storage permissions on the same table share a cached credential."
+        },
+        "endpoint": {
+          "$ref": "#/$defs/VendEndpoint",
+          "description": "The route whose response carries the credentials. A retry names the route it retries."
+        }
+      },
+      "required": [
+        "warehouse_id",
+        "resource_type",
+        "resource_id",
+        "namespace",
+        "name",
+        "location",
+        "storage_permissions",
+        "credential_type",
+        "from_cache",
+        "endpoint"
+      ],
+      "description": "The `context` of a vend record: the storage credentials one response carries, and the\naccess they give.",
+      "x-audit-kind": "context"
+    },
+    "VendEndpoint": {
+      "type": "string",
+      "description": "Values of `endpoint`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "create_table",
+        "load_generic_table",
+        "load_generic_table_credentials",
+        "load_table",
+        "load_table_credentials",
+        "register_table"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "endpoint",
+      "x-audit-descriptions": {
+        "create_table": "Create a table.",
+        "load_generic_table": "Load a generic table.",
+        "load_generic_table_credentials": "Load the credentials of a generic table.",
+        "load_table": "Load a table.",
+        "load_table_credentials": "Load the credentials of a table.",
+        "register_table": "Register a table."
+      }
     }
   }
 }

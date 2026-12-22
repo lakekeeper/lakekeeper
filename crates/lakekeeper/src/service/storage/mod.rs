@@ -12,6 +12,7 @@ mod settings;
 pub mod stackit;
 pub mod storage_layout;
 pub mod validation;
+mod vend_record;
 #[cfg(test)]
 mod wire_format_tests;
 
@@ -51,6 +52,8 @@ pub use stackit::{
     StackitStorageService, StackitStorageSettings,
 };
 use uuid::Uuid;
+use vend_record::VendRecordDraft;
+pub(crate) use vend_record::{CredentialType, VendEndpoint, VendSource};
 
 use super::{NamespaceId, TableId, secrets::SecretInStorage};
 use crate::{
@@ -64,7 +67,7 @@ use crate::{
     server::{compression_codec::CompressionCodec, io::IOErrorExt},
     service::{
         BasicTabularInfo, NamespaceVersion, TabularId, TabularInfo, WarehouseVersion,
-        events::EventDispatcher,
+        events::{EventDispatcher, backends::audit::parts::vend_recording},
         storage::{
             error::UnexpectedStorageType,
             storage_layout::{
@@ -178,10 +181,15 @@ pub struct MemoryStorageSettings {
     pub storage_layout: Option<StorageLayout>,
 }
 
+/// What vended storage credentials allow below the location they cover.
+#[crate::audit::audit_part(field = "storage_permissions")]
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Copy, strum_macros::Display)]
 pub enum StoragePermissions {
+    /// Read objects.
     Read,
+    /// Read and write objects.
     ReadWrite,
+    /// Read, write and delete objects.
     ReadWriteDelete,
 }
 
@@ -216,6 +224,8 @@ pub struct TableConfig {
     /// remote signing. Emitting it tells the client to sign against the table's
     /// standard `/sign` path rather than the deprecated `signer.*` config keys.
     pub(crate) remote_signing: Option<RemoteSigningConfig>,
+    /// What the backend vended into [`Self::creds`], or `None` when it vended nothing.
+    pub(crate) vend_source: Option<VendSource>,
 }
 
 impl TableConfig {
@@ -244,6 +254,9 @@ impl TableConfig {
 #[must_use = "credentials reach a response only through `release`"]
 pub struct TableConfigHandoff {
     table_config: TableConfig,
+    /// The vend record, built only while vend records are recorded and a credential was
+    /// vended.
+    vend: Option<VendRecordDraft>,
 }
 
 /// Prints no field, so the vended credentials inside never reach a log or a formatted string.
@@ -255,7 +268,11 @@ impl std::fmt::Debug for TableConfigHandoff {
 
 impl TableConfigHandoff {
     /// The config and credentials for the response of `endpoint`, once that response is final.
-    pub(crate) fn release(self, _endpoint: VendEndpoint, _events: &EventDispatcher) -> TableConfig {
+    /// Dispatches the vend record to `events` first, when there is one.
+    pub(crate) fn release(self, endpoint: VendEndpoint, events: &EventDispatcher) -> TableConfig {
+        if let Some(vend) = self.vend {
+            vend.dispatch(endpoint, events);
+        }
         self.table_config
     }
 
@@ -265,15 +282,26 @@ impl TableConfigHandoff {
     }
 }
 
-/// A route whose response can carry vended credentials.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum VendEndpoint {
-    LoadTable,
-    LoadTableCredentials,
-    CreateTable,
-    RegisterTable,
-    LoadGenericTable,
-    LoadGenericTableCredentials,
+#[cfg(test)]
+impl TableConfigHandoff {
+    /// The handoff `generate_table_config` returns while vend records are recorded.
+    pub(crate) fn recording(
+        table_config: TableConfig,
+        location: &Location,
+        storage_permissions: StoragePermissions,
+        request_metadata: &RequestMetadata,
+        tabular_info: &impl BasicTabularInfo,
+    ) -> Self {
+        let vend = VendRecordDraft::build(
+            true,
+            &table_config,
+            location,
+            storage_permissions,
+            request_metadata,
+            tabular_info,
+        );
+        Self { table_config, vend }
+    }
 }
 
 /// Half of a credential's remaining lifetime, capped at 1h — the window during
@@ -539,7 +567,36 @@ impl StorageProfile {
             tabular_id: tabular_info.tabular_id(),
         };
 
-        let table_config = match self {
+        let table_config = self
+            .generate_backend_table_config(
+                data_access,
+                secret,
+                stc_request,
+                request_metadata,
+                tabular_info,
+            )
+            .await?;
+        let vend = VendRecordDraft::build(
+            vend_recording(),
+            &table_config,
+            table_location,
+            storage_permissions,
+            request_metadata,
+            tabular_info,
+        );
+        Ok(TableConfigHandoff { table_config, vend })
+    }
+
+    /// The table config of the profile's backend, with the credentials it vended.
+    async fn generate_backend_table_config(
+        &self,
+        data_access: DataAccessMode,
+        secret: Option<&StorageCredential>,
+        stc_request: ShortTermCredentialsRequest,
+        request_metadata: &RequestMetadata,
+        tabular_info: &impl BasicTabularInfo,
+    ) -> Result<TableConfig, TableConfigError> {
+        match self {
             StorageProfile::Stackit(profile) => {
                 profile
                     .generate_table_config(
@@ -601,9 +658,9 @@ impl StorageProfile {
                 config: TableProperties::default(),
                 credentials_expiration_ms: None,
                 remote_signing: None,
+                vend_source: None,
             }),
-        }?;
-        Ok(TableConfigHandoff { table_config })
+        }
     }
 
     /// Try to normalize the storage profile.
@@ -2217,7 +2274,9 @@ mod tests {
                 config: creds,
                 credentials_expiration_ms: None,
                 remote_signing: None,
+                vend_source: None,
             },
+            vend: None,
         };
         assert_eq!(format!("{handoff:?}"), "TableConfigHandoff { .. }");
     }
