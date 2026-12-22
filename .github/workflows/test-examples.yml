@@ -95,6 +95,7 @@ jobs:
           timeout_minutes: 15
           retry_wait_seconds: 30
           command: |
+            set -e
             cd examples/pg-vexec
             docker compose down -v
             docker compose up --build -d
