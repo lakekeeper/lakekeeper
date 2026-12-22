@@ -8,7 +8,10 @@ use lakekeeper::{
             ErrorModel,
             config::{GetConfigQueryParams, Service as _},
         },
-        management::v1::warehouse::TabularDeleteProfile,
+        management::v1::{
+            ApiServer,
+            warehouse::{Service as _, TabularDeleteProfile},
+        },
     },
     server::CatalogServer,
     service::{
@@ -148,6 +151,7 @@ async fn test_get_config_hidden_warehouse_indistinguishable_from_missing(pool: P
     assert_eq!(hidden_err.code, 404);
     assert_eq!(hidden_err.r#type, canonical_missing.r#type);
     assert_eq!(hidden_err.message, canonical_missing.message);
+    assert_eq!(hidden_err.stack, canonical_missing.stack);
     // The resolved warehouse UUID must never appear in the masked response.
     assert!(
         !hidden_err
@@ -344,6 +348,7 @@ async fn an_unknown_warehouse_name_is_recorded_by_project_and_name(pool: PgPool)
         (err.code, err.r#type.as_str(), err.message.as_str()),
         (404, missing.r#type.as_str(), missing.message.as_str())
     );
+    assert_eq!(err.stack, missing.stack);
     assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
     assert_eq!(
         listener.failure_reasons(),
@@ -408,6 +413,63 @@ async fn a_failing_read_of_the_name_is_recorded(pool: PgPool) {
         fields: vec![
             (EntityField::ProjectId, warehouse.project_id.to_string()),
             (EntityField::WarehouseName, name.to_string()),
+        ],
+    }];
+    assert_eq!(listener.recorded_entities(), (vec![], vec![by_name]));
+}
+
+/// A config request for an inactive warehouse answers like a name no warehouse has and is
+/// recorded under the warehouse by project and name: only an active warehouse serves its config.
+#[lakekeeper_storage_postgres::db_test]
+async fn an_inactive_warehouse_answers_and_is_recorded_like_an_unknown_name(pool: PgPool) {
+    let (ctx, warehouse) = setup(
+        pool,
+        memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    ApiServer::deactivate_warehouse(
+        warehouse.warehouse_id,
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .expect("deactivating the warehouse");
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let err = CatalogServer::get_config(
+        config_query(&warehouse.project_id, &warehouse.warehouse_name),
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .expect_err("an inactive warehouse must not answer a config")
+    .error;
+
+    let missing = ErrorModel::from(WarehouseNameNotFound::new(warehouse.warehouse_name.clone()));
+    assert_eq!(
+        (err.code, err.r#type.as_str(), err.message.as_str()),
+        (404, missing.r#type.as_str(), missing.message.as_str())
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::ResourceNotFound]
+    );
+    let by_name = vec![RecordedEntity {
+        entity_type: EntityType::Warehouse,
+        fields: vec![
+            (EntityField::ProjectId, warehouse.project_id.to_string()),
+            (EntityField::WarehouseName, warehouse.warehouse_name.clone()),
         ],
     }];
     assert_eq!(listener.recorded_entities(), (vec![], vec![by_name]));
