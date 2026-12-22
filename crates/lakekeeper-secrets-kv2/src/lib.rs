@@ -206,6 +206,7 @@ impl SecretsState {
             vault_client: Arc::new(RwLock::new(VaultClient::new(
                 vaultrs::client::VaultClientSettingsBuilder::default()
                     .address(config.url.clone())
+                    .timeout(Some(VAULT_REQUEST_TIMEOUT))
                     .build()?,
             )?)),
             secret_mount: config.secret_mount.clone(),
@@ -268,10 +269,17 @@ fn clamped_lease_duration(lease_duration: u64) -> Duration {
     Duration::from_secs(lease_duration).min(MAX_LEASE_DURATION)
 }
 
-/// Upper bound for one Vault login request, covering waiting for the client
-/// lock and the HTTP round trip. It applies to initial, direct and fallback
-/// logins. When it elapses the login returns an error and the refresh loop
-/// retries after 1s.
+/// Timeout applied to every Vault HTTP request made by the client. It bounds
+/// how long secret operations hold the shared client read guard, so waiting for
+/// the write guard to install a new token is bounded too. Ten seconds stays
+/// well below typical token leases.
+const VAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound for one Vault login or zero-lease token renewal, covering
+/// waiting for the client read lock and the HTTP round trip. It applies to
+/// initial, direct and fallback logins. The HTTP round trip itself is capped
+/// at [`VAULT_REQUEST_TIMEOUT`] by the Vault client timeout. When it elapses
+/// the operation returns an error and the refresh loop retries after 1s.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
@@ -358,13 +366,19 @@ async fn renew_token(
     client_handle: &RwLock<VaultClient>,
     expires_at: Option<Instant>,
 ) -> Result<AuthInfo, RenewalError> {
-    let Some(budget) = remaining_budget(expires_at, Instant::now()) else {
-        let handle = client_handle.read().await;
-        return handle.renew(None).await.map_err(RenewalError::Request);
+    renew_token_with_timeout(client_handle, expires_at, LOGIN_TIMEOUT).await
+}
+
+async fn renew_token_with_timeout(
+    client_handle: &RwLock<VaultClient>,
+    expires_at: Option<Instant>,
+    zero_lease_timeout: Duration,
+) -> Result<AuthInfo, RenewalError> {
+    let budget = match remaining_budget(expires_at, Instant::now()) {
+        Some(budget) if budget.is_zero() => return Err(RenewalError::Expired),
+        Some(budget) => budget,
+        None => zero_lease_timeout,
     };
-    if budget.is_zero() {
-        return Err(RenewalError::Expired);
-    }
 
     let renew_result = tokio::time::timeout(budget, async {
         let handle = client_handle.read().await;
@@ -941,7 +955,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_zero_duration_lease_renews_without_timeout() {
+    async fn test_zero_duration_lease_renews_within_timeout() {
         let (url, mut rx, handle) =
             spawn_delayed_auth_server(Duration::from_millis(100), "renewed-token", true, 0).await;
         let client = RwLock::new(
@@ -962,6 +976,65 @@ mod tests {
         assert!(request.starts_with("POST /v1/auth/token/renew-self HTTP/1.1"));
         assert_eq!(token.client_token, "renewed-token");
         assert_eq!(token.lease_duration, 0);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_zero_duration_lease_renewal_times_out() {
+        let (url, _rx, handle) =
+            spawn_delayed_auth_server(Duration::from_secs(5), "renewed-token", true, 0).await;
+        let client = RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address(url)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let renewal_timeout = Duration::from_millis(50);
+
+        let result = timeout(
+            Duration::from_secs(1),
+            renew_token_with_timeout(&client, None, renewal_timeout),
+        )
+        .await
+        .expect("zero duration lease renewal must enforce its timeout");
+        assert!(
+            matches!(result, Err(RenewalError::Timeout(timeout)) if timeout == renewal_timeout)
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_zero_duration_lease_renewal_timeout_covers_client_lock() {
+        let client = unreachable_client();
+        let guard = client.write().await;
+        let renewal_timeout = Duration::from_millis(50);
+
+        let result = timeout(
+            Duration::from_secs(1),
+            renew_token_with_timeout(&client, None, renewal_timeout),
+        )
+        .await
+        .expect("zero duration lease renewal must time out while waiting for the client lock");
+        assert!(
+            matches!(result, Err(RenewalError::Timeout(timeout)) if timeout == renewal_timeout)
+        );
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn test_from_config_sets_vault_request_timeout() {
+        let (url, _rx, handle) = spawn_vault_login_server().await;
+        let config = approle_config(url, None);
+
+        let state = SecretsState::from_config(&config).await.unwrap();
+        assert_eq!(
+            state.vault_client.read().await.settings().timeout,
+            Some(VAULT_REQUEST_TIMEOUT)
+        );
+        drop(state);
         handle.await.unwrap();
     }
 
