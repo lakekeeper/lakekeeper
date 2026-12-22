@@ -74,38 +74,46 @@ where
     struct ScalarStringVisitor;
 
     impl<'de> serde::de::Visitor<'de> for ScalarStringVisitor {
-        type Value = String;
+        type Value = Option<String>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a string or scalar value")
         }
 
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
         fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            Ok(value.to_owned())
+            Ok(Some(value.to_owned()))
         }
 
         fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-            Ok(value)
+            Ok(Some(value))
         }
 
         fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
-            Ok(value.to_string())
+            Ok(Some(value.to_string()))
         }
 
         fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            Ok(value.to_string())
+            Ok(Some(value.to_string()))
         }
 
         fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            Ok(value.to_string())
+            Ok(Some(value.to_string()))
         }
 
         fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-            Ok(value.to_string())
+            Ok(Some(value.to_string()))
         }
     }
 
-    deserializer.deserialize_any(ScalarStringVisitor).map(Some)
+    deserializer.deserialize_any(ScalarStringVisitor)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -243,6 +251,40 @@ fn format_extract_error(error: figment::Error) -> String {
         .join("\n")
 }
 
+/// Reads the configured text of Vault credentials directly from the
+/// environment. Figment parses unprefixed values before they reach the
+/// deserializer, which would rewrite numeric values such as `00123` or `1.50`.
+struct RawKV2SecretEnv {
+    prefix: &'static str,
+}
+
+impl figment::Provider for RawKV2SecretEnv {
+    fn metadata(&self) -> figment::Metadata {
+        figment::providers::Env::prefixed(self.prefix).metadata()
+    }
+
+    fn data(
+        &self,
+    ) -> Result<figment::value::Map<figment::Profile, figment::value::Dict>, figment::Error> {
+        let env = figment::providers::Env::prefixed(self.prefix).split("__");
+        let mut kv2 = figment::value::Dict::new();
+        for (key, value) in env.iter() {
+            if let Some(field) = key
+                .as_str()
+                .strip_prefix("kv2.")
+                .filter(|field| matches!(*field, "password" | "secret_id"))
+            {
+                kv2.insert(field.to_string(), figment::value::Value::from(value));
+            }
+        }
+        let mut dict = figment::value::Dict::new();
+        if !kv2.is_empty() {
+            dict.insert("kv2".to_string(), kv2.into());
+        }
+        Ok(figment::Profile::Default.collect(dict))
+    }
+}
+
 fn get_config() -> DynAppConfig {
     let defaults = figment::providers::Serialized::defaults(DynAppConfig::default());
 
@@ -254,7 +296,7 @@ fn get_config() -> DynAppConfig {
     let mut config = figment::Figment::from(defaults);
     for prefix in prefixes {
         let env = figment::providers::Env::prefixed(prefix).split("__");
-        config = config.merge(env);
+        config = config.merge(env).merge(RawKV2SecretEnv { prefix });
     }
 
     match config.extract::<DynAppConfig>() {
@@ -592,16 +634,59 @@ mod tests {
     }
 
     #[test]
-    fn test_kv2_config_container_secret_error_hides_contents() {
+    fn test_kv2_config_preserves_numeric_text_of_password_and_secret_id() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
+            jail.set_env("LAKEKEEPER_TEST__KV2__PASSWORD", "00123");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.password, Some("00123".to_string()));
+            assert_eq!(
+                config.credentials(),
+                Ok(KV2Credentials::Userpass {
+                    user: "test-user".into(),
+                    password: "00123".into(),
+                })
+            );
+            Ok(())
+        });
+
         with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
             jail.set_env("LAKEKEEPER_TEST__KV2__AUTH_METHOD", "approle");
             jail.set_env("LAKEKEEPER_TEST__KV2__ROLE_ID", "role-id");
-            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_ID", "[topsecret]");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_ID", "1.50");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.secret_id, Some("1.50".to_string()));
+            assert_eq!(
+                config.credentials(),
+                Ok(KV2Credentials::AppRole {
+                    role_id: "role-id".into(),
+                    secret_id: "1.50".into(),
+                })
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_container_secret_error_hides_contents() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env(
+                "LAKEKEEPER_TEST__KV2",
+                "{url=\"http://localhost:8200\", secret_mount=\"secret\", \
+                 auth_method=\"approle\", role_id=\"role-id\", secret_id=[\"topsecret\"]}",
+            );
             let panic = std::panic::catch_unwind(get_config).unwrap_err();
             let message = panic.downcast_ref::<String>().unwrap();
+            assert!(!message.contains("topsecret"));
             assert_eq!(
                 message,
                 "Failed to extract KV2 config: invalid type: found sequence, expected a string \
@@ -613,12 +698,14 @@ mod tests {
 
         with_jail(|jail| {
             jail.clear_env();
-            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
-            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
-            jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
-            jail.set_env("LAKEKEEPER_TEST__KV2__PASSWORD", "[topsecret]");
+            jail.set_env(
+                "LAKEKEEPER_TEST__KV2",
+                "{url=\"http://localhost:8200\", secret_mount=\"secret\", \
+                 user=\"test-user\", password=[\"topsecret\"]}",
+            );
             let panic = std::panic::catch_unwind(get_config).unwrap_err();
             let message = panic.downcast_ref::<String>().unwrap();
+            assert!(!message.contains("topsecret"));
             assert_eq!(
                 message,
                 "Failed to extract KV2 config: invalid type: found sequence, expected a string \
@@ -627,6 +714,43 @@ mod tests {
             );
             Ok(())
         });
+    }
+
+    #[test]
+    fn test_kv2_config_round_trips_with_null_optional_credentials() {
+        let userpass = KV2Config {
+            url: Url::parse("http://localhost:8200").unwrap(),
+            auth_method: KV2AuthMethod::Userpass,
+            auth_mount: Some("custom-userpass".to_string()),
+            user: Some("test-user".to_string()),
+            password: Some("00123".to_string()),
+            role_id: None,
+            secret_id: None,
+            secret_mount: "secret".to_string(),
+        };
+        let serialized = serde_json::to_string(&userpass).unwrap();
+        assert!(serialized.contains("\"secret_id\":null"));
+        assert_eq!(
+            serde_json::from_str::<KV2Config>(&serialized).unwrap(),
+            userpass
+        );
+
+        let approle = KV2Config {
+            url: Url::parse("http://localhost:8200").unwrap(),
+            auth_method: KV2AuthMethod::AppRole,
+            auth_mount: None,
+            user: None,
+            password: None,
+            role_id: Some("role-id".to_string()),
+            secret_id: Some("1.50".to_string()),
+            secret_mount: "secret".to_string(),
+        };
+        let serialized = serde_json::to_string(&approle).unwrap();
+        assert!(serialized.contains("\"password\":null"));
+        assert_eq!(
+            serde_json::from_str::<KV2Config>(&serialized).unwrap(),
+            approle
+        );
     }
 
     #[test]
