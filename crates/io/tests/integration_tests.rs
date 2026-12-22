@@ -1612,17 +1612,30 @@ async fn test_remove_empty_directory_impl(
     storage.write(&plain_file, Bytes::from("plain")).await?;
 
     if hierarchical {
-        // Paths the request URL would resolve to `empty_dir` are rejected.
-        let empty_dir_name = empty_dir.trim_end_matches('/');
-        for path in [
-            format!("{empty_dir_name} /"),
-            format!("{parent_dir}x/..\\empty"),
-        ] {
-            assert!(
-                storage.remove_empty_directory(&path).await.is_err(),
-                "{path}"
-            );
-        }
+        // A trailing space is part of the directory name: `empty /` is another directory
+        // than `empty/`, which the checks below find unchanged.
+        let spaced_dir = format!("{} /", empty_dir.trim_end_matches('/'));
+        assert_eq!(
+            storage.remove_empty_directory(&spaced_dir).await?,
+            RemoveEmptyDirectoryOutcome::NotFound
+        );
+        let spaced_marker = format!("{spaced_dir}marker.txt");
+        storage.write(&spaced_marker, Bytes::from("marker")).await?;
+        storage.delete(&spaced_marker).await?;
+        assert_eq!(
+            storage.remove_empty_directory(&spaced_dir).await?,
+            RemoveEmptyDirectoryOutcome::Removed
+        );
+
+        // A path the request URL would resolve to `empty_dir` is rejected.
+        let backslash_path = format!("{parent_dir}x/..\\empty");
+        assert!(
+            storage
+                .remove_empty_directory(&backslash_path)
+                .await
+                .is_err(),
+            "{backslash_path}"
+        );
 
         assert_eq!(
             storage.remove_empty_directory(&empty_dir).await?,
