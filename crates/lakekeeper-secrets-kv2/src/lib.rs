@@ -1,4 +1,8 @@
-use std::{fmt::Formatter, sync::Arc};
+use std::{
+    fmt::Formatter,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -256,14 +260,21 @@ impl SecretsState {
 #[derive(Clone, Copy)]
 struct TokenLease {
     renewable: bool,
-    lease_duration: u64,
+    expires_at: Option<Instant>,
 }
 
 impl TokenLease {
     const INITIAL: Self = Self {
         renewable: false,
-        lease_duration: 0,
+        expires_at: None,
     };
+
+    fn from_auth_info(token: &AuthInfo, now: Instant) -> Self {
+        Self {
+            renewable: token.renewable,
+            expires_at: lease_expiry(token.lease_duration, now),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -271,7 +282,9 @@ enum RenewalError {
     #[error("token renewal request failed")]
     Request(#[source] ClientError),
     #[error("token renewal timed out after {0:?}")]
-    Timeout(std::time::Duration),
+    Timeout(Duration),
+    #[error("token lease expired before renewal")]
+    Expired,
 }
 
 async fn refresh_login(
@@ -283,7 +296,7 @@ async fn refresh_login(
     tracing::debug!("Refreshing token");
 
     let token = if current_lease.renewable {
-        match renew_token(&client_handle, current_lease.lease_duration).await {
+        match renew_token(&client_handle, current_lease.expires_at).await {
             Ok(token) => token,
             Err(err) => {
                 tracing::warn!(?err, "Failed to renew token, logging in again");
@@ -294,11 +307,8 @@ async fn refresh_login(
         login_once(login, mount, &client_handle).await?
     };
 
-    let next_lease = TokenLease {
-        renewable: token.renewable,
-        lease_duration: token.lease_duration,
-    };
-    let sleep = tokio::time::sleep(refresh_delay(next_lease.lease_duration));
+    let next_lease = TokenLease::from_auth_info(&token, Instant::now());
+    let sleep = tokio::time::sleep(refresh_delay(token.lease_duration));
     let mut handle = client_handle.write().await;
     handle.set_token(token.client_token.as_str());
     tracing::debug!("Token refreshed");
@@ -307,44 +317,50 @@ async fn refresh_login(
 
 async fn renew_token(
     client_handle: &RwLock<VaultClient>,
-    lease_duration: u64,
+    expires_at: Option<Instant>,
 ) -> Result<AuthInfo, RenewalError> {
-    let Some(deadline) = renewal_deadline(lease_duration) else {
+    let Some(budget) = remaining_budget(expires_at, Instant::now()) else {
         let handle = client_handle.read().await;
         return handle.renew(None).await.map_err(RenewalError::Request);
     };
+    if budget.is_zero() {
+        tracing::warn!("Token lease expired before renewal, logging in again");
+        return Err(RenewalError::Expired);
+    }
 
-    let renew_result = {
+    let renew_result = tokio::time::timeout(budget, async {
         let handle = client_handle.read().await;
-        tokio::time::timeout(deadline, handle.renew(None)).await
-    };
+        handle.renew(None).await
+    })
+    .await;
     match renew_result {
         Ok(result) => result.map_err(RenewalError::Request),
         Err(_) => {
-            tracing::warn!(?deadline, "Timed out renewing token, logging in again");
-            Err(RenewalError::Timeout(deadline))
+            tracing::warn!(?budget, "Timed out renewing token, logging in again");
+            Err(RenewalError::Timeout(budget))
         }
     }
 }
 
-fn renewal_deadline(lease_duration: u64) -> Option<std::time::Duration> {
+fn lease_expiry(lease_duration: u64, now: Instant) -> Option<Instant> {
     if lease_duration == 0 {
         return None;
     }
 
-    Some(
-        std::time::Duration::from_secs(lease_duration)
-            .saturating_sub(refresh_delay(lease_duration)),
-    )
+    Some(now + Duration::from_secs(lease_duration))
 }
 
-fn refresh_delay(lease_duration: u64) -> std::time::Duration {
+fn remaining_budget(expires_at: Option<Instant>, now: Instant) -> Option<Duration> {
+    expires_at.map(|expires_at| expires_at.saturating_duration_since(now))
+}
+
+fn refresh_delay(lease_duration: u64) -> Duration {
     if lease_duration == 0 {
-        return std::time::Duration::from_secs(1);
+        return Duration::from_secs(1);
     }
 
-    let half_lease = std::time::Duration::from_millis(lease_duration.saturating_mul(500));
-    let ten_second_margin = std::time::Duration::from_secs(lease_duration.saturating_sub(10));
+    let half_lease = Duration::from_millis(lease_duration.saturating_mul(500));
+    let ten_second_margin = Duration::from_secs(lease_duration.saturating_sub(10));
 
     half_lease.max(ten_second_margin)
 }
@@ -571,6 +587,7 @@ mod tests {
             )
             .unwrap(),
         ));
+        let before = Instant::now();
         let (_sleep, lease) = refresh_login(
             &RecordingLogin(recorded.clone()),
             "custom-userpass",
@@ -579,7 +596,11 @@ mod tests {
         )
         .await
         .unwrap();
+        let after = Instant::now();
         assert!(!lease.renewable);
+        let expires_at = lease.expires_at.expect("positive lease has expiry");
+        assert!(expires_at >= before + Duration::from_secs(60));
+        assert!(expires_at <= after + Duration::from_secs(60));
         assert_eq!(
             *recorded.lock().unwrap(),
             Some("custom-userpass".to_string())
@@ -601,32 +622,173 @@ mod tests {
     }
 
     #[test]
-    fn test_renewal_deadline() {
-        assert_eq!(renewal_deadline(0), None);
+    fn test_lease_expiry() {
+        let now = Instant::now();
+        assert_eq!(lease_expiry(0, now), None);
         assert_eq!(
-            renewal_deadline(1),
-            Some(std::time::Duration::from_millis(500))
+            lease_expiry(1, now),
+            Some(now + Duration::from_millis(1000))
+        );
+        assert_eq!(lease_expiry(60, now), Some(now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn test_remaining_budget() {
+        let now = Instant::now();
+        assert_eq!(remaining_budget(None, now), None);
+        assert_eq!(
+            remaining_budget(Some(now + Duration::from_secs(60)), now),
+            Some(Duration::from_secs(60))
         );
         assert_eq!(
-            renewal_deadline(10),
-            Some(std::time::Duration::from_secs(5))
+            remaining_budget(
+                Some(now + Duration::from_secs(10)),
+                now + Duration::from_secs(4)
+            ),
+            Some(Duration::from_secs(6))
         );
         assert_eq!(
-            renewal_deadline(11),
-            Some(std::time::Duration::from_millis(5500))
+            remaining_budget(
+                Some(now + Duration::from_secs(10)),
+                now + Duration::from_secs(10)
+            ),
+            Some(Duration::ZERO)
         );
         assert_eq!(
-            renewal_deadline(20),
-            Some(std::time::Duration::from_secs(10))
+            remaining_budget(
+                Some(now + Duration::from_secs(10)),
+                now + Duration::from_secs(15)
+            ),
+            Some(Duration::ZERO)
         );
-        assert_eq!(
-            renewal_deadline(21),
-            Some(std::time::Duration::from_secs(10))
+    }
+
+    #[tokio::test]
+    async fn test_expired_lease_skips_renewal_and_logs_in_again() {
+        let (url, mut rx, handle) = spawn_mock_vault_server(1, |request, _| {
+            if request.starts_with("POST /v1/auth/custom-approle/login HTTP/1.1") {
+                (200, auth_response("fallback-token", false, 60))
+            } else {
+                (400, r#"{"errors":["unexpected request"]}"#.to_string())
+            }
+        })
+        .await;
+        let login = VaultLogin::from_credentials(KV2Credentials::AppRole {
+            role_id: "role-id".into(),
+            secret_id: "secret-id".into(),
+        });
+        let client = Arc::new(RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address(url)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let expired_lease = TokenLease {
+            renewable: true,
+            expires_at: Some(Instant::now()),
+        };
+
+        let (_sleep, lease) =
+            refresh_login(&login, "custom-approle", client.clone(), expired_lease)
+                .await
+                .unwrap();
+        let request = rx.recv().await.unwrap();
+        assert!(request.starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+        assert!(!lease.renewable);
+        assert_eq!(client.read().await.settings().token, "fallback-token");
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_successful_renewal_updates_lease_expiry() {
+        let (url, _rx, handle) = spawn_mock_vault_server(1, |request, _| {
+            if request.starts_with("POST /v1/auth/token/renew-self HTTP/1.1") {
+                (200, auth_response("renewed-token", true, 30))
+            } else {
+                (400, r#"{"errors":["unexpected request"]}"#.to_string())
+            }
+        })
+        .await;
+        let login = VaultLogin::from_credentials(KV2Credentials::AppRole {
+            role_id: "role-id".into(),
+            secret_id: "secret-id".into(),
+        });
+        let client = Arc::new(RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address(url)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let current_lease = TokenLease {
+            renewable: true,
+            expires_at: Some(Instant::now() + Duration::from_secs(10)),
+        };
+
+        let before = Instant::now();
+        let (_sleep, lease) =
+            refresh_login(&login, "custom-approle", client.clone(), current_lease)
+                .await
+                .unwrap();
+        let after = Instant::now();
+        assert!(lease.renewable);
+        let expires_at = lease.expires_at.expect("positive lease has expiry");
+        assert!(expires_at >= before + Duration::from_secs(30));
+        assert!(expires_at <= after + Duration::from_secs(30));
+        assert_eq!(client.read().await.settings().token, "renewed-token");
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_renewal_timeout_covers_waiting_for_client_lock() {
+        let client = RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address("http://127.0.0.1:8200")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
         );
-        assert_eq!(
-            renewal_deadline(60),
-            Some(std::time::Duration::from_secs(10))
+        let guard = client.write().await;
+        let expires_at = Some(Instant::now() + Duration::from_millis(50));
+
+        let result = timeout(Duration::from_secs(1), renew_token(&client, expires_at))
+            .await
+            .expect("renew_token must time out while waiting for the client lock");
+        assert!(matches!(result, Err(RenewalError::Timeout(_))));
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn test_zero_duration_lease_renews_without_timeout() {
+        let (url, _rx, handle) = spawn_mock_vault_server(1, |request, _| {
+            if request.starts_with("POST /v1/auth/token/renew-self HTTP/1.1") {
+                (200, auth_response("renewed-token", true, 0))
+            } else {
+                (400, r#"{"errors":["unexpected request"]}"#.to_string())
+            }
+        })
+        .await;
+        let client = RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address(url)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
         );
+
+        let token = renew_token(&client, None).await.unwrap();
+        assert_eq!(token.client_token, "renewed-token");
+        assert_eq!(token.lease_duration, 0);
+        handle.await.unwrap();
     }
 
     #[test]
