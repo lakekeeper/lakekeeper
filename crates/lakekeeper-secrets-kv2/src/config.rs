@@ -58,13 +58,54 @@ struct KV2ConfigRaw {
     auth_mount: Option<String>,
     #[serde(default)]
     user: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string")]
     password: Option<String>,
     #[serde(default)]
     role_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string")]
     secret_id: Option<String>,
     secret_mount: String,
+}
+
+fn deserialize_scalar_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ScalarStringVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ScalarStringVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or scalar value")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(value.to_owned())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(value)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+    }
+
+    deserializer.deserialize_any(ScalarStringVisitor).map(Some)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -468,6 +509,86 @@ mod tests {
             assert!(debug.contains("secret_id: Some(\"*********\")"));
             assert!(debug.contains("role_id: Some(\"role-id\")"));
             assert!(!debug.contains("topsecret"));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_parses_numeric_password_and_secret_id() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
+            jail.set_env("LAKEKEEPER_TEST__KV2__PASSWORD", "12345");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.password, Some("12345".to_string()));
+            assert_eq!(
+                config.credentials(),
+                Ok(KV2Credentials::Userpass {
+                    user: "test-user".into(),
+                    password: "12345".into(),
+                })
+            );
+            Ok(())
+        });
+
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+            jail.set_env("LAKEKEEPER_TEST__KV2__AUTH_METHOD", "approle");
+            jail.set_env("LAKEKEEPER_TEST__KV2__ROLE_ID", "role-id");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_ID", "12345");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.secret_id, Some("12345".to_string()));
+            assert_eq!(
+                config.credentials(),
+                Ok(KV2Credentials::AppRole {
+                    role_id: "role-id".into(),
+                    secret_id: "12345".into(),
+                })
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_container_secret_error_hides_contents() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+            jail.set_env("LAKEKEEPER_TEST__KV2__AUTH_METHOD", "approle");
+            jail.set_env("LAKEKEEPER_TEST__KV2__ROLE_ID", "role-id");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_ID", "[topsecret]");
+            let panic = std::panic::catch_unwind(get_config).unwrap_err();
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert_eq!(
+                message,
+                "Failed to extract KV2 config: invalid type: found sequence, expected a string \
+                 or scalar value for key \"KV2.SECRET_ID\" in `LAKEKEEPER_TEST__` environment \
+                 variable(s)"
+            );
+            Ok(())
+        });
+
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+            jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
+            jail.set_env("LAKEKEEPER_TEST__KV2__PASSWORD", "[topsecret]");
+            let panic = std::panic::catch_unwind(get_config).unwrap_err();
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert_eq!(
+                message,
+                "Failed to extract KV2 config: invalid type: found sequence, expected a string \
+                 or scalar value for key \"KV2.PASSWORD\" in `LAKEKEEPER_TEST__` environment \
+                 variable(s)"
+            );
             Ok(())
         });
     }
