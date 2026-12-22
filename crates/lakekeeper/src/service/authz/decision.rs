@@ -245,5 +245,7 @@ pub enum PolicyEvaluationErrorKind {
     /// Evaluating the policy reached the authorizer's recursion limit.
     RecursionLimit,
     /// Any other failure.
+    // A kind that a later release adds is read as this one.
+    #[serde(other)]
     Other,
 }

@@ -1185,6 +1185,36 @@ mod tests {
         );
     }
 
+    /// `kind` is an open list: the API schema publishes it as a plain string, and a later
+    /// release may add a kind. A result from a newer server that names a kind this version
+    /// does not know is read, with the kind as `other`.
+    #[test]
+    fn a_result_naming_a_kind_from_a_later_release_reads_it_as_other() {
+        let from_newer_server = serde_json::json!({
+            "allowed": true,
+            "determined-by": [],
+            "evaluation-errors": [{
+                "policy-id": "policy1",
+                "effect": "forbid",
+                "kind": "a-kind-from-a-later-release",
+            }],
+        });
+
+        let result = serde_json::from_value::<CatalogActionsBatchCheckResult>(from_newer_server)
+            .expect("a result with an unknown kind must be read");
+
+        assert_eq!(
+            result.evaluation_errors,
+            vec![PolicyEvaluationError {
+                policy_id: "policy1".to_string(),
+                name: None,
+                effect: PolicyEffect::Forbid,
+                source: None,
+                kind: PolicyEvaluationErrorKind::Other,
+            }]
+        );
+    }
+
     /// An authorizer that reports no factors and no errors (`allow-all`,
     /// OpenFGA) gets both lists written, empty.
     #[test]
