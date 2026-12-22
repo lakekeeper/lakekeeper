@@ -273,12 +273,15 @@ async fn refresh_login(
         login_once(login, mount, &client_handle).await?
     };
 
-    let sleep_duration = std::time::Duration::from_secs(token.lease_duration.saturating_sub(10));
-    let sleep = tokio::time::sleep(sleep_duration);
+    let sleep = tokio::time::sleep(refresh_delay(token.lease_duration));
     let mut handle = client_handle.write().await;
     handle.set_token(token.client_token.as_str());
     tracing::debug!("Token refreshed");
     Ok((sleep, token.renewable))
+}
+
+fn refresh_delay(lease_duration: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(lease_duration.saturating_sub(10).max(1))
 }
 
 async fn login_once(
@@ -517,6 +520,14 @@ mod tests {
             Some("custom-userpass".to_string())
         );
         assert_eq!(client.read().await.settings().token, "test-token");
+    }
+
+    #[test]
+    fn test_refresh_delay() {
+        assert_eq!(refresh_delay(60), std::time::Duration::from_secs(50));
+        assert_eq!(refresh_delay(11), std::time::Duration::from_secs(1));
+        assert_eq!(refresh_delay(10), std::time::Duration::from_secs(1));
+        assert_eq!(refresh_delay(0), std::time::Duration::from_secs(1));
     }
 
     #[test]
