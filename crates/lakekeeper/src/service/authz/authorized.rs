@@ -129,3 +129,91 @@ pub struct RefusingDecisions {
     /// In a batch, the request position of the refused object.
     pub object_position: Option<usize>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::authz::{DeterminingFactor, PolicyEffect};
+
+    /// An allowing decision whose one factor is the policy `policy`.
+    fn decision(policy: &str) -> AuthorizationDecision {
+        AuthorizationDecision::new(
+            true,
+            vec![DeterminingFactor::Policy {
+                policy_id: policy.to_string(),
+                name: None,
+                effect: PolicyEffect::Permit,
+                source: None,
+            }],
+        )
+    }
+
+    /// An allowed value with decisions by object: one group per policy of `objects`.
+    fn batch(decisions: &[&str], objects: &[&str]) -> Authorized<&'static str> {
+        Authorized {
+            allowed_value: "batch",
+            decisions: decisions.iter().map(|policy| decision(policy)).collect(),
+            decisions_by_object: objects
+                .iter()
+                .map(|policy| vec![decision(policy)])
+                .collect(),
+        }
+    }
+
+    /// The decisions that `authorized` hands to the entries of its record: those for every
+    /// entry, and those by object.
+    fn carried<T>(
+        authorized: &Authorized<T>,
+    ) -> (Vec<AuthorizationDecision>, Vec<Vec<AuthorizationDecision>>) {
+        match authorized.decisions_for_entries() {
+            DecisionsForEntries::Allowed {
+                decisions,
+                decisions_by_object,
+            } => (decisions.to_vec(), decisions_by_object.to_vec()),
+            DecisionsForEntries::Refused(_) => panic!("an allowed value carries no refusal"),
+        }
+    }
+
+    #[test]
+    fn test_and_carries_the_decisions_of_both_values_with_the_decisions_by_object_of_either() {
+        let by_object_first = batch(&["warehouse-use"], &["table-0", "table-1"])
+            .and(Authorized::new("namespace", vec![decision("namespace")]));
+        let by_object_second = Authorized::new("namespace", vec![decision("namespace")])
+            .and(batch(&["warehouse-use"], &["table-0", "table-1"]));
+
+        let by_object = vec![vec![decision("table-0")], vec![decision("table-1")]];
+        assert_eq!(by_object_first.allowed_value(), &("batch", "namespace"));
+        assert_eq!(
+            carried(&by_object_first),
+            (
+                vec![decision("warehouse-use"), decision("namespace")],
+                by_object.clone()
+            )
+        );
+        assert_eq!(by_object_second.allowed_value(), &("namespace", "batch"));
+        assert_eq!(
+            carried(&by_object_second),
+            (
+                vec![decision("namespace"), decision("warehouse-use")],
+                by_object
+            )
+        );
+    }
+
+    #[test]
+    fn test_a_mapped_value_split_and_joined_back_carries_each_decision_once() {
+        let authorized = batch(&["a", "b"], &["table-0", "table-1"]).map(str::len);
+
+        let (length, decisions) = authorized.split();
+        let joined = decisions.and(Authorized::new(length, vec![decision("c")]));
+
+        assert_eq!(joined.allowed_value(), &((), 5));
+        assert_eq!(
+            carried(&joined),
+            (
+                vec![decision("a"), decision("b"), decision("c")],
+                vec![vec![decision("table-0")], vec![decision("table-1")]]
+            )
+        );
+    }
+}
