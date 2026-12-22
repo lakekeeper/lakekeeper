@@ -1,14 +1,15 @@
 use std::{collections::HashMap, sync::Arc};
 
 use http::StatusCode;
-use iceberg_ext::catalog::rest::{ETag, ErrorModel};
+use iceberg::spec::{TableMetadata, TableMetadataRef};
+use iceberg_ext::catalog::rest::{ETag, ErrorModel, Labels};
 use lakekeeper_io::Location;
 
 use crate::{
     WarehouseId,
     api::iceberg::v1::{
-        ApiContext, LoadTableResult, LoadTableResultOrNotModified, Result, TableIdent,
-        TableParameters,
+        ApiContext, LoadTableResult, LoadTableResultOrNotModified, ReferencingView, Result,
+        TableIdent, TableParameters,
         tables::{DataAccessMode, LoadTableFilters, LoadTableRequest},
     },
     request_metadata::RequestMetadata,
@@ -28,7 +29,9 @@ use crate::{
         authz::{AuthZTableOps as _, Authorizer, AuthzWarehouseOps, CatalogTableAction},
         events::{
             APIEventContext,
-            context::{ResolvedTable, authz_to_error_no_audit},
+            context::{
+                AuthzChecked, Resolved, ResolvedTable, UserProvidedTable, authz_to_error_no_audit,
+            },
         },
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
         secrets::SecretStore,
@@ -62,11 +65,6 @@ pub async fn load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
 /// [`LoadTableResult`], and replaying that key has to reproduce it rather than
 /// 404. Staged-ness is gated twice — once when resolving the table for authz and
 /// once on the loaded row — so both have to agree.
-///
-/// # Panics
-/// May panic if internal invariants are violated (e.g., an entry expected to
-/// exist in a pre-resolved map is missing).
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn load_table_with_flags<
     C: CatalogStore,
     A: Authorizer + Clone,
@@ -85,7 +83,147 @@ pub(crate) async fn load_table_with_flags<
         etags,
         referenced_by,
     } = request;
+    let authorized = authorize_table_load(
+        parameters,
+        referenced_by.as_deref(),
+        &state.v1_state,
+        request_metadata,
+        list_flags,
+        target_tags,
+    )
+    .await?;
 
+    // ------------------- ETAG CHECK -------------------
+    let resolved = authorized.event_ctx.resolved();
+    // The 304 decision rides on the client-echoed ETag's revalidation point; this
+    // flag only governs the cases where the ETag carries none (metadata-only /
+    // wildcard). Not the raw `vended-credentials` flag, since backends vend
+    // expiring credentials even for the default request (S3 auto-promotes;
+    // GCS/Azure vend for any delegated access).
+    let vends_credentials = resolved.storage_permissions.is_some()
+        && resolved
+            .warehouse
+            .storage_profile
+            .vends_expiring_credentials(data_access);
+    if let Some(etag) = match_not_modified(
+        &etags,
+        resolved.warehouse.warehouse_id,
+        resolved
+            .table
+            .metadata_location
+            .as_ref()
+            .map(Location::as_str),
+        authorized.response_shape(&filters, data_access),
+        now_epoch_ms(),
+        vends_credentials,
+    ) {
+        return Ok(LoadTableResultOrNotModified::NotModifiedResponse(etag));
+    }
+
+    let read = read_table_metadata::<C>(
+        authorized,
+        state.v1_state.catalog.clone(),
+        &filters,
+        list_flags.include_staged,
+    )
+    .await?;
+    let load_table_result =
+        build_load_table_result(read, &state.v1_state, data_access, &filters).await?;
+    Ok(LoadTableResultOrNotModified::LoadTableResult(
+        load_table_result,
+    ))
+}
+
+/// The current metadata of an active table and its location, for a caller who may load the
+/// table.
+///
+/// Authorization runs and is recorded as for [`load_table`], but no load answer is built: no
+/// storage credentials are vended and no `table_loaded` event is emitted.
+pub(super) async fn read_authorized_table_metadata<
+    C: CatalogStore,
+    A: Authorizer + Clone,
+    S: SecretStore,
+>(
+    parameters: TableParameters,
+    state: ApiContext<State<A, C, S>>,
+    request_metadata: RequestMetadata,
+) -> Result<(Option<Location>, TableMetadataRef)> {
+    let list_flags = TabularListFlags::active();
+    let authorized = authorize_table_load(
+        parameters,
+        None,
+        &state.v1_state,
+        request_metadata,
+        list_flags,
+        TargetTags::Skip,
+    )
+    .await?;
+    let read = read_table_metadata::<C>(
+        authorized,
+        state.v1_state.catalog.clone(),
+        &LoadTableFilters::default(),
+        list_flags.include_staged,
+    )
+    .await?;
+    Ok((read.metadata_location, Arc::new(read.metadata)))
+}
+
+/// A table load whose authorization is decided and recorded. Only [`authorize_table_load`]
+/// creates one.
+struct AuthorizedTableLoad {
+    /// Its resolved table carries the caller's storage permissions.
+    event_ctx: APIEventContext<
+        UserProvidedTable,
+        Resolved<ResolvedTable>,
+        CatalogTableAction,
+        AuthzChecked,
+    >,
+    /// Read with the decision, so the 304 check covers them: a tag change on the table, a
+    /// column or an ancestor changes the body while the metadata stays.
+    labels: Option<Labels>,
+}
+
+impl AuthorizedTableLoad {
+    /// The shape of the load answer that this caller gets from the resolved warehouse.
+    fn response_shape(
+        &self,
+        filters: &LoadTableFilters,
+        data_access: DataAccessMode,
+    ) -> TableResponseShape {
+        let resolved = self.event_ctx.resolved();
+        TableResponseShape::for_load(
+            filters,
+            storage_access_for(
+                resolved.storage_permissions,
+                data_access,
+                resolved.warehouse.version,
+            ),
+            self.labels.as_ref(),
+        )
+    }
+}
+
+/// The metadata of an authorized table load, as the catalog stores it. Only
+/// [`read_table_metadata`] creates one.
+struct ReadTableMetadata {
+    authorized: AuthorizedTableLoad,
+    metadata: TableMetadata,
+    metadata_location: Option<Location>,
+    /// The warehouse version the table row names; it may be newer than the version of the
+    /// warehouse that authorization resolved.
+    warehouse_version: WarehouseVersion,
+}
+
+/// Validate the request, resolve the table and decide whether the caller may load it. The
+/// decision is recorded.
+async fn authorize_table_load<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+    parameters: TableParameters,
+    referenced_by: Option<&[ReferencingView]>,
+    state: &State<A, C, S>,
+    request_metadata: RequestMetadata,
+    list_flags: TabularListFlags,
+    target_tags: TargetTags,
+) -> Result<AuthorizedTableLoad> {
     // ------------------- VALIDATIONS -------------------
     let TableParameters { prefix, table } = parameters;
     let warehouse_id = require_warehouse_id(prefix.as_ref())?;
@@ -102,30 +240,22 @@ pub(crate) async fn load_table_with_flags<
         &request_metadata,
         warehouse_id,
         TabularIdentBorrowed::Table(&table),
-        referenced_by.as_deref(),
+        referenced_by,
     )?;
 
     // ------------------- AUTHZ -------------------
     let request_metadata = Arc::new(request_metadata);
     let event_ctx = APIEventContext::for_table(
         Arc::clone(&request_metadata),
-        state.v1_state.events.clone(),
+        state.events.clone(),
         warehouse_id,
         table.clone(),
         CatalogTableAction::GetMetadata,
     );
     let authz_result = async {
-        let flags = list_flags;
-        let chain = resolve_load_chain(
-            &state.v1_state,
-            CachePolicy::Use,
-            &chain,
-            flags,
-            target_tags,
-        )
-        .await?;
+        let chain =
+            resolve_load_chain(state, CachePolicy::Use, &chain, list_flags, target_tags).await?;
         state
-            .v1_state
             .authz
             .require_table_load(&request_metadata, chain)
             .await
@@ -133,8 +263,6 @@ pub(crate) async fn load_table_with_flags<
     .await;
     let (event_ctx, (table_scope, storage_permissions)) =
         event_ctx.record_authorization_result(authz_result)?;
-    // Read with the decision, so the 304 check below covers them: a tag change on the table, a
-    // column or an ancestor changes the body while the metadata stays.
     let labels = match target_tags {
         TargetTags::Read => {
             let table_id = TabularId::Table(table_scope.tabular().table_id());
@@ -144,57 +272,23 @@ pub(crate) async fn load_table_with_flags<
         TargetTags::Skip => None,
     };
     let (warehouse, _, table_info) = table_scope.into_parts();
-    let authorizer = state.v1_state.authz;
-    let catalog_state = state.v1_state.catalog;
-
-    let mut event_ctx = event_ctx.resolve(ResolvedTable {
+    let event_ctx = event_ctx.resolve(ResolvedTable {
         warehouse,
         table: Arc::new(table_info),
         storage_permissions,
     });
+    Ok(AuthorizedTableLoad { event_ctx, labels })
+}
 
-    // ------------------- ETAG CHECK -------------------
-    // The 304 decision rides on the client-echoed ETag's revalidation point; this
-    // flag only governs the cases where the ETag carries none (metadata-only /
-    // wildcard). Not the raw `vended-credentials` flag, since backends vend
-    // expiring credentials even for the default request (S3 auto-promotes;
-    // GCS/Azure vend for any delegated access).
-    let vends_credentials = storage_permissions.is_some()
-        && event_ctx
-            .resolved()
-            .warehouse
-            .storage_profile
-            .vends_expiring_credentials(data_access);
-    // The warehouse version is a parameter rather than read from `event_ctx`,
-    // because the two call sites see different versions: the 304 check below
-    // runs before the table is loaded, while the response tag must name the
-    // version the body was actually generated from — which the refetch further
-    // down may have advanced.
-    let shape_at = |warehouse_version| {
-        TableResponseShape::for_load(
-            &filters,
-            storage_access_for(storage_permissions, data_access, warehouse_version),
-            labels.as_ref(),
-        )
-    };
-    if let Some(etag) = match_not_modified(
-        &etags,
-        warehouse_id,
-        event_ctx
-            .resolved()
-            .table
-            .metadata_location
-            .as_ref()
-            .map(lakekeeper_io::Location::as_str),
-        shape_at(event_ctx.resolved().warehouse.version),
-        now_epoch_ms(),
-        vends_credentials,
-    ) {
-        return Ok(LoadTableResultOrNotModified::NotModifiedResponse(etag));
-    }
-
-    // ------------------- BUSINESS LOGIC -------------------
-    let mut t = C::Transaction::begin_read(catalog_state.clone()).await?;
+/// Read the metadata of an authorized table load from the catalog.
+async fn read_table_metadata<C: CatalogStore>(
+    authorized: AuthorizedTableLoad,
+    catalog_state: C::State,
+    filters: &LoadTableFilters,
+    include_staged: bool,
+) -> Result<ReadTableMetadata> {
+    let resolved = authorized.event_ctx.resolved();
+    let mut t = C::Transaction::begin_read(catalog_state).await?;
     let CatalogLoadTableResult {
         table_id: _,
         namespace_id: _,
@@ -202,43 +296,64 @@ pub(crate) async fn load_table_with_flags<
         metadata_location,
         warehouse_version,
     } = load_table_inner::<C>(
-        warehouse_id,
-        event_ctx.resolved().table.table_id(),
-        &event_ctx.resolved().table.requested_ident,
+        resolved.warehouse.warehouse_id,
+        resolved.table.table_id(),
+        &resolved.table.requested_ident,
         false,
-        list_flags.include_staged,
-        &filters,
+        include_staged,
+        filters,
         &mut t,
     )
     .await?;
     t.commit().await?;
+    Ok(ReadTableMetadata {
+        authorized,
+        metadata: table_metadata,
+        metadata_location,
+        warehouse_version,
+    })
+}
 
-    if event_ctx.resolved().warehouse.version < warehouse_version {
-        event_ctx.resolved_mut().warehouse = refetch_warehouse::<C, A>(
-            &authorizer,
+/// Build the load answer: the storage config, with credentials for a caller with storage
+/// access, the labels and the `ETag`. Emits the `table_loaded` event.
+async fn build_load_table_result<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+    read: ReadTableMetadata,
+    state: &State<A, C, S>,
+    data_access: DataAccessMode,
+    filters: &LoadTableFilters,
+) -> Result<LoadTableResult> {
+    let ReadTableMetadata {
+        mut authorized,
+        metadata,
+        metadata_location,
+        warehouse_version,
+    } = read;
+    let warehouse_id = authorized.event_ctx.resolved().warehouse.warehouse_id;
+    if authorized.event_ctx.resolved().warehouse.version < warehouse_version {
+        authorized.event_ctx.resolved_mut().warehouse = refetch_warehouse::<C, A>(
+            &state.authz,
             warehouse_id,
             warehouse_version,
-            catalog_state.clone(),
+            state.catalog.clone(),
         )
         .await?;
     }
-    let warehouse = &event_ctx.resolved().warehouse;
     // Bound to the version `generate_table_config` below reads the profile from,
     // which the refetch above may have advanced past the one the 304 check used.
     // Reusing that earlier shape would let one tag stand for two different bodies.
-    let response_shape = shape_at(warehouse.version);
+    let response_shape = authorized.response_shape(filters, data_access);
+    let AuthorizedTableLoad { event_ctx, labels } = authorized;
+    let resolved = event_ctx.resolved();
 
-    let table_location =
-        parse_location(table_metadata.location(), StatusCode::INTERNAL_SERVER_ERROR)?;
-
+    let table_location = parse_location(metadata.location(), StatusCode::INTERNAL_SERVER_ERROR)?;
     let storage_config = storage_config_for(
-        warehouse,
-        &state.v1_state.secrets,
+        &resolved.warehouse,
+        &state.secrets,
         data_access,
         &table_location,
-        storage_permissions,
-        &request_metadata,
-        &*event_ctx.resolved().table,
+        resolved.storage_permissions,
+        event_ctx.request_metadata(),
+        &*resolved.table,
     )
     .await?;
 
@@ -250,8 +365,8 @@ pub(crate) async fn load_table_with_flags<
         .and_then(|c| c.credentials_expiration_ms)
         .map(credential_revalidate_after_ms);
 
-    let labels = retain_schema_fields(labels, &table_metadata);
-    let metadata_ref = Arc::new(table_metadata);
+    let labels = retain_schema_fields(labels, &metadata);
+    let metadata_ref = Arc::new(metadata);
     let metadata_location_ref = metadata_location.map(Arc::new);
 
     event_ctx.emit_table_loaded_async(metadata_ref.clone(), metadata_location_ref.clone());
@@ -259,7 +374,7 @@ pub(crate) async fn load_table_with_flags<
     let remote_signing_config = storage_config
         .as_ref()
         .and_then(|c| c.remote_signing.clone());
-    let load_table_result = LoadTableResult {
+    Ok(LoadTableResult {
         metadata_location: metadata_location_ref.as_ref().map(ToString::to_string),
         metadata: metadata_ref,
         config: Some(load_response_config(storage_config.map(|c| c.config))),
@@ -275,11 +390,7 @@ pub(crate) async fn load_table_with_flags<
             )
             .into_etag()
         }),
-    };
-
-    Ok(LoadTableResultOrNotModified::LoadTableResult(
-        load_table_result,
-    ))
+    })
 }
 
 /// The storage config of a load by a caller with storage access; `None` without.

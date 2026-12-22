@@ -13,7 +13,7 @@ use iceberg::{
     },
 };
 use iceberg_ext::{
-    catalog::rest::LoadCredentialsResponse,
+    catalog::rest::{IcebergErrorResponse, LoadCredentialsResponse},
     configs::{
         ParseFromStr,
         table::{TableProperties as TableConfigProperties, general},
@@ -150,17 +150,7 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
         TargetTags::Skip,
     )
     .await
-    // Keep the load's own status. Wrapping everything as internal turned the two
-    // outcomes a client can legitimately hit on a retry — the table was dropped
-    // or renamed since (404), the caller's read access was revoked (403) — into
-    // 500s, which reads as a server fault rather than "this key can no longer be
-    // replayed". The namespace and view replay paths already propagate.
-    .map_err(|mut e| {
-        e.error
-            .stack
-            .push(format!("Failed to replay idempotent {operation_name}"));
-        e
-    })?;
+    .map_err(|e| replay_error(e, operation_name))?;
     match load_result {
         LoadTableResultOrNotModified::LoadTableResult(r) => Ok(r),
         LoadTableResultOrNotModified::NotModifiedResponse(_) => {
@@ -176,36 +166,47 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     }
 }
 
+/// Mark an error of an idempotency replay with the operation it replays, keeping its status.
+///
+/// A retry can meet a table dropped or renamed since (404), or a caller whose read
+/// access was revoked (403). As a 500, either would read as a server fault, not as
+/// "this key can no longer be replayed".
+fn replay_error(mut error: IcebergErrorResponse, operation_name: &str) -> IcebergErrorResponse {
+    error
+        .error
+        .stack
+        .push(format!("Failed to replay idempotent {operation_name}"));
+    error
+}
+
 /// Replay a commit-table operation for idempotency.
 ///
-/// Used when an idempotency check detects a replay for `updateTable`.
+/// Used when an idempotency check detects a replay for `updateTable`. Answers
+/// with the table's current metadata: it builds no load answer, so it vends no
+/// storage credentials.
 async fn replay_commit_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     parameters: TableParameters,
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
 ) -> Result<CommitTableResponse> {
     let warehouse_id = require_warehouse_id(parameters.prefix.as_ref())?;
-    // CommitTableResponse doesn't include storage credentials, so default access mode is fine.
-    let r = replay_load_table::<C, A, S>(
-        parameters,
-        DataAccessMode::default(),
-        state,
-        request_metadata,
-        "updateTable",
-        TabularListFlags::active(),
-    )
-    .await?;
-    let metadata_location = r.metadata_location.ok_or_else(|| {
-        ErrorModel::internal(
-            "Missing metadata_location during idempotency replay",
-            "IdempotencyReplayFailed",
-            None,
-        )
-    })?;
+    let (metadata_location, metadata) =
+        load_table::read_authorized_table_metadata::<C, A, S>(parameters, state, request_metadata)
+            .await
+            .map_err(|e| replay_error(e, "updateTable"))?;
+    let metadata_location = metadata_location
+        .ok_or_else(|| {
+            ErrorModel::internal(
+                "Missing metadata_location during idempotency replay",
+                "IdempotencyReplayFailed",
+                None,
+            )
+        })?
+        .to_string();
     Ok(CommitTableResponse {
         etag: Some(etag::commit_etag(warehouse_id, &metadata_location)),
         metadata_location,
-        metadata: r.metadata,
+        metadata,
         config: None,
     })
 }

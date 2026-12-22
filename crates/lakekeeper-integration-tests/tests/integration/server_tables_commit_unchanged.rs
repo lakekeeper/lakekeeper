@@ -39,7 +39,7 @@ use lakekeeper::{
         contract_verification::{
             ContractVerification, ContractVerificationOutcome, ContractVerifiers,
         },
-        events::{CommitTransactionEvent, EventListener},
+        events::{CommitTransactionEvent, EventListener, LoadTableEvent},
         idempotency::IdempotencyKey,
     },
 };
@@ -686,6 +686,72 @@ async fn test_retry_of_an_unchanged_commit_is_replayed(pool: PgPool) {
             (EndpointFlat::CatalogV1UpdateTable.name().to_string(), 200),
         ]
     );
+}
+
+/// Records the idempotency key of the request behind every `table_loaded` event.
+#[derive(Debug, Default)]
+struct LoadRecorder(Mutex<Vec<Option<uuid::Uuid>>>);
+
+impl LoadRecorder {
+    fn recorded(&self) -> Vec<Option<uuid::Uuid>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl std::fmt::Display for LoadRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoadRecorder")
+    }
+}
+
+#[async_trait::async_trait]
+impl EventListener for LoadRecorder {
+    async fn table_loaded(&self, event: LoadTableEvent) -> anyhow::Result<()> {
+        let key = event
+            .request_metadata
+            .idempotency_key()
+            .map(IdempotencyKey::as_uuid);
+        self.0.lock().unwrap().push(key);
+        Ok(())
+    }
+}
+
+/// A retry of an `updateTable` answers with the first commit's metadata location, metadata and
+/// ETag, and loads no table: it emits no `table_loaded` event.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_retry_of_a_commit_emits_no_table_loaded_event(pool: PgPool) {
+    let (ctx, ns_params) = setup(pool).await;
+    create_table(&ctx, &ns_params, "t", false).await;
+    let loads = Arc::new(LoadRecorder::default());
+    ctx.v1_state.events.append(loads.clone()).await;
+    let key = new_key();
+    let change = || {
+        commit_as(
+            &ctx,
+            table_params(&ns_params, "t"),
+            vec![],
+            vec![set_property("v")],
+            with_key(key),
+        )
+    };
+
+    let first = change().await.unwrap();
+    let replayed = change().await.unwrap();
+    assert_eq!(replayed.metadata_location, first.metadata_location);
+    assert_eq!(replayed.etag, first.etag);
+    assert_eq!(replayed.metadata, first.metadata);
+
+    // This load carries no idempotency key. The runtime is single-threaded and runs spawned
+    // tasks in order, so once its event is recorded, so is any event the retry spawned.
+    load(&ctx, &ns_params, "t").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !loads.recorded().contains(&None) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the load emits a table_loaded event");
+    assert_eq!(loads.recorded(), vec![None]);
 }
 
 /// Records the tables of every committed transaction.
