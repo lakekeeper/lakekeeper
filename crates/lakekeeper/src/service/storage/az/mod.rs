@@ -355,13 +355,14 @@ pub(super) struct SasMintContext<'a> {
 ///
 /// Concurrent identical requests are coalesced onto one mint per cache key
 /// (see [`get_or_load_stc`]); the closure constructs a `BlobServiceClient` only
-/// on a miss. The cache stores the `(sas, expiration)` pair directly.
+/// on a miss. The cache stores the `(sas, expiration)` pair directly; it is returned
+/// with whether it came from the cache, as [`get_or_load_stc`] reports it.
 pub(super) async fn get_or_mint_sas(
     cache_key: STCCacheKey,
     ctx: SasMintContext<'_>,
     credential: &AzCredential,
     stc_request: &ShortTermCredentialsRequest,
-) -> Result<(String, OffsetDateTime), CredentialsError> {
+) -> Result<((String, OffsetDateTime), bool), CredentialsError> {
     let effective = effective_ttl_seconds(ctx.user_ttl);
     let valid_until = cache_valid_until(effective);
 
@@ -571,7 +572,7 @@ pub(super) struct AdlsTableConfigContext<'a, T: BasicTabularInfo> {
 pub(super) async fn generate_adls_table_config<T: BasicTabularInfo>(
     ctx: AdlsTableConfigContext<'_, T>,
 ) -> Result<TableConfig, TableConfigError> {
-    let (sas, expiration) = get_or_mint_sas(
+    let ((sas, expiration), _from_cache) = get_or_mint_sas(
         ctx.cache_key,
         ctx.sas_mint,
         ctx.credential,

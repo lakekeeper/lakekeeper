@@ -401,7 +401,7 @@ impl GcsProfile {
         // Single-flight read-through: concurrent identical requests coalesce onto
         // one STS downscope (the most expensive miss in the system) per cache key.
         // The typed cache returns the `CachedSTSResponse` directly — no variant check.
-        let response = get_or_load_stc(
+        let (response, _from_cache) = get_or_load_stc(
             &GCS_STC_CACHE,
             CredentialCacheType::ShortTermCredentials,
             cache_key,

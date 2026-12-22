@@ -653,7 +653,7 @@ impl S3Profile {
                 s3_credential.map(Into::into),
             );
 
-            let temporary_credential = self
+            let (temporary_credential, _from_cache) = self
                 .get_or_fetch_temporary_credentials(&stc_request, s3_credential, cache_key)
                 .await?;
 
@@ -738,7 +738,7 @@ impl S3Profile {
         sts_request: &ShortTermCredentialsRequest,
         s3_credential: Option<&S3Credential>,
         cache_key: STCCacheKey,
-    ) -> Result<aws_sdk_sts::types::Credentials, TableConfigError> {
+    ) -> Result<(aws_sdk_sts::types::Credentials, bool), TableConfigError> {
         // Single-flight read-through: concurrent identical requests coalesce onto
         // one STS fetch (the most expensive miss in the system) per cache key. The
         // typed cache returns the S3 credential directly — no variant check.
@@ -1317,6 +1317,7 @@ impl S3Profile {
             },
         )
         .await
+        .map(|(identity, _from_cache)| identity)
     }
 
     async fn load_signing_identity(
