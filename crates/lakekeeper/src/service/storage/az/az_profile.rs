@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{
-    AdlsTableConfigContext, AzCredential, DEFAULT_GENERIC_ADLS_HOST,
+    AdlsStorageRoot, AdlsTableConfigContext, AzCredential, DEFAULT_GENERIC_ADLS_HOST,
     MAX_GENERIC_ADLS_SAS_TOKEN_VALIDITY_SECONDS, SasMintContext, adls_catalog_config,
     adls_lakekeeper_io, generate_adls_table_config, iceberg_expiration_property_key,
-    iceberg_sas_property_key, key_prefix_overlaps, lakekeeper_io_from_vended_adls_table_config,
+    iceberg_sas_property_key, lakekeeper_io_from_vended_adls_table_config,
     validate_sas_token_validity_seconds,
 };
 use crate::{
@@ -322,16 +322,23 @@ impl GenericAdlsProfile {
 
     /// Check whether the location of this storage profile is overlapping
     /// with the given storage profile.
+    ///
+    /// An empty `host` is the default host. Within a known Azure cloud an
+    /// account name is unique, so the `dfs`, `blob` and `privatelink.dfs`
+    /// hosts of one account overlap. `authority_host` names where credentials
+    /// come from, not where the files are, so it is not compared.
     #[must_use]
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
-        if self.filesystem != other.filesystem
-            || self.account_name != other.account_name
-            || self.host != other.host
-            || self.authority_host != other.authority_host
-        {
-            return false;
-        }
-        key_prefix_overlaps(self.key_prefix.as_deref(), other.key_prefix.as_deref())
+        self.storage_root().overlaps(&other.storage_root())
+    }
+
+    pub(in crate::service::storage) fn storage_root(&self) -> AdlsStorageRoot {
+        AdlsStorageRoot::new(
+            self.endpoint_host(),
+            &self.account_name,
+            &self.filesystem,
+            self.key_prefix.as_deref(),
+        )
     }
 }
 

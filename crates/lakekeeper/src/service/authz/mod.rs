@@ -45,6 +45,7 @@ mod grant;
 pub use grant::*;
 mod hiding_rules;
 pub use hiding_rules::ReadsGrants;
+pub(crate) use hiding_rules::decided_together;
 mod instance_admin;
 mod introspection;
 pub(crate) use introspection::allowed_actions;
@@ -1830,6 +1831,11 @@ impl CatalogTableAction {
         &TABLE_ACTION_VARIANTS
     }
 
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
+    }
+
     /// Whether this is a commit that only changes the table's data; see
     /// [`TableUpdateKind::changes_only_data`]. A commit request without updates is one: it
     /// changes neither data nor structure. A commit check that names no update kinds asks
@@ -2102,6 +2108,11 @@ impl CatalogViewAction {
     pub fn variants() -> &'static [CatalogViewAction; 14] {
         &VIEW_ACTION_VARIANTS
     }
+
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
+    }
 }
 impl EventAction for CatalogViewAction {
     #[deny(clippy::wildcard_enum_match_arm)]
@@ -2223,6 +2234,11 @@ impl CatalogGenericTableAction {
     #[must_use]
     pub fn variants() -> &'static [CatalogGenericTableAction; 13] {
         &GENERIC_TABLE_ACTION_VARIANTS
+    }
+
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
     }
 }
 impl EventAction for CatalogGenericTableAction {
@@ -5862,7 +5878,7 @@ pub mod tests {
         namespace: &NamespaceHierarchy,
         tabular: &T,
     ) -> TabularDecisionScope<T, I> {
-        let requested = tabular.tabular_ident().clone().into();
+        let requested = tabular.requested_tabular_ident().clone().into();
         TabularDecisionScope::new(
             Arc::new(warehouse.clone()),
             namespace.clone(),

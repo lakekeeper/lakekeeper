@@ -76,14 +76,14 @@ pub(super) fn validate_namespace_hierarchy(
                 parent_version,
                 parent_ns.version()
             );
-            let expected_parent_ns = this_ns.namespace_ident().clone().parent().unwrap();
+            let expected_parent_ns = this_ns.canonical_ident().clone().parent().unwrap();
 
             assert!(
-                &expected_parent_ns == parent_ns.namespace_ident(),
+                &expected_parent_ns == parent_ns.canonical_ident(),
                 "Parent namespace identifier mismatch for namespace ID {}: expected {:?}, found {:?}",
                 this_ns.namespace_id(),
                 expected_parent_ns,
-                parent_ns.namespace_ident()
+                parent_ns.canonical_ident()
             );
 
             this_ns = parent_ns;
@@ -770,7 +770,7 @@ pub(crate) async fn storage_permissions_on_created_table<A: Authorizer>(
     let decided: Vec<_> = actions.into_iter().zip(decisions).collect();
     if !allowed(&decided, &CatalogTableAction::GetMetadata.into()) {
         let warehouse_id = table.warehouse().warehouse_id;
-        let table_ident = table.tabular().tabular_ident.clone();
+        let table_ident = table.tabular().requested_ident.clone();
         return Err(AuthZCannotSeeTable::new_forbidden(warehouse_id, table_ident).into());
     }
     Ok(<TableKind as LoadChainTarget<A, TableInfo>>::output(
