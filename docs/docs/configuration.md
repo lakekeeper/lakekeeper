@@ -124,6 +124,8 @@ Configuration parameters if a Vault KV version 2 (i.e. Hashicorp Vault) compatib
 For AppRole, set the credentials for that method, for example:
 `LAKEKEEPER__KV2='{url="http://localhost:1234", auth_method="approle", role_id="role-id", secret_id="secret-id", secret_mount="secret"}'`
 
+Lakekeeper logs in with the AppRole credentials at startup. When the Vault token is renewable, Lakekeeper renews it before it expires; when the token is not renewable or renewal fails, Lakekeeper logs in again with the configured `role_id` and `secret_id`. If that secret ID has reached its usage limit or expiry, restart Lakekeeper with a replacement secret ID.
+
 | Variable | Example | Default | Description |
 |---|---|---|---|
 | `LAKEKEEPER__KV2__URL` | `https://vault.local` | — | URL of the KV2 backend |
