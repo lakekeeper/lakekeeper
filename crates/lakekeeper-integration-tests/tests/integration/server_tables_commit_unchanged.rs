@@ -44,7 +44,7 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    create_ns, create_table_request, memory_io_profile, setup_simple,
+    CapturingAuthzListener, create_ns, create_table_request, memory_io_profile, setup_simple,
 };
 use lakekeeper_io::LakekeeperStorage as _;
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
@@ -752,6 +752,92 @@ async fn test_retry_of_a_commit_emits_no_table_loaded_event(pool: PgPool) {
     .await
     .expect("the load emits a table_loaded event");
     assert_eq!(loads.recorded(), vec![None]);
+}
+
+/// A retry of an `updateTable` vends no storage credentials. The warehouse names a storage
+/// secret that does not exist, so a vend fails: a load fails, and the retry still answers.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_retry_of_a_commit_vends_no_credentials(pool: PgPool) {
+    let (ctx, ns_params) = setup(pool.clone()).await;
+    create_table(&ctx, &ns_params, "t", false).await;
+    let key = new_key();
+    let change = || {
+        commit_as(
+            &ctx,
+            table_params(&ns_params, "t"),
+            vec![],
+            vec![set_property("v")],
+            with_key(key),
+        )
+    };
+    let first = change().await.unwrap();
+
+    let warehouse_id = ns_params.prefix.as_ref().unwrap().0.clone();
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query("UPDATE warehouse SET storage_secret_id = $1 WHERE warehouse_id = $2::uuid")
+        .bind(uuid::Uuid::now_v7())
+        .bind(&warehouse_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    sqlx::query("SELECT lakekeeper_record_cache_change('warehouse', ARRAY[$1])")
+        .bind(&warehouse_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    let Err(load_error) = CatalogServer::load_table(
+        table_params(&ns_params, "t"),
+        LoadTableRequest::builder().build(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    else {
+        panic!("a load vends, and the vend fails");
+    };
+    assert_eq!(
+        (load_error.error.code, load_error.error.r#type.as_str()),
+        (404, "SecretNotFound")
+    );
+
+    let replayed = change().await.unwrap();
+    assert_eq!(replayed.metadata_location, first.metadata_location);
+    assert_eq!(replayed.etag, first.etag);
+}
+
+/// A retry of an `updateTable` records the commit's authorization and then `get_metadata`, as
+/// a load does.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_retry_of_a_commit_records_get_metadata(pool: PgPool) {
+    let (ctx, ns_params) = setup(pool).await;
+    create_table(&ctx, &ns_params, "t", false).await;
+    let key = new_key();
+    let change = || {
+        commit_as(
+            &ctx,
+            table_params(&ns_params, "t"),
+            vec![],
+            vec![set_property("v")],
+            with_key(key),
+        )
+    };
+    change().await.unwrap();
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state.events.append(listener.clone()).await;
+
+    change().await.unwrap();
+
+    assert_eq!(listener.settled_counts(2, 0).await, (2, 0));
+    let (succeeded, _) = listener.recorded_actions();
+    let action_names: Vec<Vec<String>> = succeeded
+        .into_iter()
+        .map(|actions| actions.into_iter().map(|a| a.action_name).collect())
+        .collect();
+    assert_eq!(
+        action_names,
+        vec![vec!["commit".to_string()], vec!["get_metadata".to_string()]]
+    );
 }
 
 /// Records the tables of every committed transaction.
