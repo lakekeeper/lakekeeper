@@ -217,10 +217,14 @@ impl SecretsState {
         let login = self.vault_auth.clone();
         let auth_mount = self.auth_mount.clone();
         let client_handle = self.vault_client.clone();
-        let (mut sleep, mut renewable) =
-            refresh_login(login.as_ref(), &auth_mount, client_handle.clone(), false)
-                .await
-                .context("Failed to get initial login")?;
+        let (mut sleep, mut token_lease) = refresh_login(
+            login.as_ref(),
+            &auth_mount,
+            client_handle.clone(),
+            TokenLease::INITIAL,
+        )
+        .await
+        .context("Failed to get initial login")?;
 
         Ok(tokio::task::spawn(async move {
             loop {
@@ -230,13 +234,13 @@ impl SecretsState {
                     login.as_ref(),
                     &auth_mount,
                     client_handle.clone(),
-                    renewable,
+                    token_lease,
                 )
                 .await
                 {
-                    Ok((next_sleep, next_renewable)) => {
+                    Ok((next_sleep, next_token_lease)) => {
                         sleep = next_sleep;
-                        renewable = next_renewable;
+                        token_lease = next_token_lease;
                     }
                     Err(e) => {
                         tracing::error!(?e, "Failed to refresh token: {:?}", e);
@@ -249,20 +253,37 @@ impl SecretsState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TokenLease {
+    renewable: bool,
+    lease_duration: u64,
+}
+
+impl TokenLease {
+    const INITIAL: Self = Self {
+        renewable: false,
+        lease_duration: 0,
+    };
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RenewalError {
+    #[error("token renewal request failed")]
+    Request(#[source] ClientError),
+    #[error("token renewal timed out after {0:?}")]
+    Timeout(std::time::Duration),
+}
+
 async fn refresh_login(
     login: &impl LoginMethod,
     mount: &str,
     client_handle: Arc<RwLock<VaultClient>>,
-    renewable: bool,
-) -> anyhow::Result<(Sleep, bool)> {
+    current_lease: TokenLease,
+) -> anyhow::Result<(Sleep, TokenLease)> {
     tracing::debug!("Refreshing token");
 
-    let token = if renewable {
-        let renew_result = {
-            let handle = client_handle.read().await;
-            handle.renew(None).await
-        };
-        match renew_result {
+    let token = if current_lease.renewable {
+        match renew_token(&client_handle, current_lease.lease_duration).await {
             Ok(token) => token,
             Err(err) => {
                 tracing::warn!(?err, "Failed to renew token, logging in again");
@@ -273,11 +294,48 @@ async fn refresh_login(
         login_once(login, mount, &client_handle).await?
     };
 
-    let sleep = tokio::time::sleep(refresh_delay(token.lease_duration));
+    let next_lease = TokenLease {
+        renewable: token.renewable,
+        lease_duration: token.lease_duration,
+    };
+    let sleep = tokio::time::sleep(refresh_delay(next_lease.lease_duration));
     let mut handle = client_handle.write().await;
     handle.set_token(token.client_token.as_str());
     tracing::debug!("Token refreshed");
-    Ok((sleep, token.renewable))
+    Ok((sleep, next_lease))
+}
+
+async fn renew_token(
+    client_handle: &RwLock<VaultClient>,
+    lease_duration: u64,
+) -> Result<AuthInfo, RenewalError> {
+    let Some(deadline) = renewal_deadline(lease_duration) else {
+        let handle = client_handle.read().await;
+        return handle.renew(None).await.map_err(RenewalError::Request);
+    };
+
+    let renew_result = {
+        let handle = client_handle.read().await;
+        tokio::time::timeout(deadline, handle.renew(None)).await
+    };
+    match renew_result {
+        Ok(result) => result.map_err(RenewalError::Request),
+        Err(_) => {
+            tracing::warn!(?deadline, "Timed out renewing token, logging in again");
+            Err(RenewalError::Timeout(deadline))
+        }
+    }
+}
+
+fn renewal_deadline(lease_duration: u64) -> Option<std::time::Duration> {
+    if lease_duration == 0 {
+        return None;
+    }
+
+    Some(
+        std::time::Duration::from_secs(lease_duration)
+            .saturating_sub(refresh_delay(lease_duration)),
+    )
 }
 
 fn refresh_delay(lease_duration: u64) -> std::time::Duration {
@@ -513,15 +571,15 @@ mod tests {
             )
             .unwrap(),
         ));
-        let (_sleep, renewable) = refresh_login(
+        let (_sleep, lease) = refresh_login(
             &RecordingLogin(recorded.clone()),
             "custom-userpass",
             client.clone(),
-            false,
+            TokenLease::INITIAL,
         )
         .await
         .unwrap();
-        assert!(!renewable);
+        assert!(!lease.renewable);
         assert_eq!(
             *recorded.lock().unwrap(),
             Some("custom-userpass".to_string())
@@ -540,6 +598,35 @@ mod tests {
         assert_eq!(refresh_delay(20), std::time::Duration::from_secs(10));
         assert_eq!(refresh_delay(21), std::time::Duration::from_secs(11));
         assert_eq!(refresh_delay(60), std::time::Duration::from_secs(50));
+    }
+
+    #[test]
+    fn test_renewal_deadline() {
+        assert_eq!(renewal_deadline(0), None);
+        assert_eq!(
+            renewal_deadline(1),
+            Some(std::time::Duration::from_millis(500))
+        );
+        assert_eq!(
+            renewal_deadline(10),
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            renewal_deadline(11),
+            Some(std::time::Duration::from_millis(5500))
+        );
+        assert_eq!(
+            renewal_deadline(20),
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            renewal_deadline(21),
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            renewal_deadline(60),
+            Some(std::time::Duration::from_secs(10))
+        );
     }
 
     #[test]
@@ -637,10 +724,15 @@ mod tests {
             secret_id: "secret-id".into(),
         });
 
-        let (_sleep, renewable) = refresh_login(&login, "custom-approle", client.clone(), false)
-            .await
-            .unwrap();
-        assert!(!renewable);
+        let (_sleep, lease) = refresh_login(
+            &login,
+            "custom-approle",
+            client.clone(),
+            TokenLease::INITIAL,
+        )
+        .await
+        .unwrap();
+        assert!(!lease.renewable);
 
         let request = rx.recv().await.unwrap();
         assert!(request.starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
@@ -802,6 +894,69 @@ mod tests {
         assert!(requests[1].starts_with("POST /v1/auth/token/renew-self HTTP/1.1"));
         assert!(requests[2].starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
         wait_for_token(&state, "fallback-token").await;
+    }
+
+    #[tokio::test]
+    async fn test_slow_renewal_times_out_and_falls_back_to_login() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let _ = tx.send(request);
+            let body = auth_response("initial-token", true, 1);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+
+            let (mut renew_stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut renew_stream).await;
+            let _ = tx.send(request);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                drop(renew_stream);
+            });
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let _ = tx.send(request);
+            let body = auth_response("fallback-token", false, 60);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let config = approle_config(url, Some("custom-approle"));
+        let state = SecretsState::from_config(&config).await.unwrap();
+
+        let initial_request = timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(initial_request.starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+
+        let renew_request = timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(renew_request.starts_with("POST /v1/auth/token/renew-self HTTP/1.1"));
+
+        let login_request = timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(login_request.starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+
+        wait_for_token(&state, "fallback-token").await;
+        server.await.unwrap();
     }
 
     #[tokio::test]
