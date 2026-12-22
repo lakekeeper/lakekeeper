@@ -23,7 +23,9 @@ use crate::{
         authz::{Authorizer, CatalogTableAction, storage_permissions_on_created_table},
         events::{APIEventContext, AuthorizationFailureSource, EventDispatcher},
         requested_objects::TableDecisionScope,
-        storage::{StorageCredential, StoragePermissions, credential_revalidate_after_ms},
+        storage::{
+            StorageCredential, StoragePermissions, VendEndpoint, credential_revalidate_after_ms,
+        },
     },
 };
 
@@ -61,7 +63,8 @@ pub(super) async fn registered_table_result<A: Authorizer>(
                     table.request_metadata,
                     table.table.tabular(),
                 )
-                .await?,
+                .await?
+                .release(VendEndpoint::RegisterTable, table.dispatcher),
         ),
         None => None,
     };

@@ -35,7 +35,10 @@ use crate::{
         },
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
         secrets::SecretStore,
-        storage::{StoragePermissions, TableConfig, credential_revalidate_after_ms, now_epoch_ms},
+        storage::{
+            StoragePermissions, TableConfigHandoff, VendEndpoint, credential_revalidate_after_ms,
+            now_epoch_ms,
+        },
     },
 };
 
@@ -53,6 +56,7 @@ pub async fn load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
         request_metadata,
         TabularListFlags::active(),
         TargetTags::Read,
+        VendEndpoint::LoadTable,
     )
     .await
 }
@@ -76,6 +80,7 @@ pub(crate) async fn load_table_with_flags<
     request_metadata: RequestMetadata,
     list_flags: TabularListFlags,
     target_tags: TargetTags,
+    endpoint: VendEndpoint,
 ) -> Result<LoadTableResultOrNotModified> {
     let LoadTableRequest {
         data_access,
@@ -122,8 +127,15 @@ pub(crate) async fn load_table_with_flags<
 
     let loaded =
         read_table_metadata::<C>(&authorized, state.v1_state.catalog.clone(), &filters).await?;
-    let load_table_result =
-        build_load_table_result(authorized, loaded, &state.v1_state, data_access, &filters).await?;
+    let load_table_result = build_load_table_result(
+        authorized,
+        loaded,
+        &state.v1_state,
+        data_access,
+        &filters,
+        endpoint,
+    )
+    .await?;
     Ok(LoadTableResultOrNotModified::LoadTableResult(
         load_table_result,
     ))
@@ -319,6 +331,7 @@ async fn build_load_table_result<C: CatalogStore, A: Authorizer + Clone, S: Secr
     state: &State<A, C, S>,
     data_access: DataAccessMode,
     filters: &LoadTableFilters,
+    endpoint: VendEndpoint,
 ) -> Result<LoadTableResult> {
     let CatalogLoadTableResult {
         table_metadata: metadata,
@@ -357,7 +370,8 @@ async fn build_load_table_result<C: CatalogStore, A: Authorizer + Clone, S: Secr
         event_ctx.request_metadata(),
         &*resolved.table,
     )
-    .await?;
+    .await?
+    .map(|handoff| handoff.release(endpoint, &state.events));
 
     let storage_credentials = storage_config
         .as_ref()
@@ -404,7 +418,7 @@ async fn storage_config_for<S: SecretStore>(
     storage_permissions: Option<StoragePermissions>,
     request_metadata: &RequestMetadata,
     table: &impl BasicTabularInfo,
-) -> Result<Option<TableConfig>> {
+) -> Result<Option<TableConfigHandoff>> {
     let Some(storage_permissions) = storage_permissions else {
         return Ok(None);
     };

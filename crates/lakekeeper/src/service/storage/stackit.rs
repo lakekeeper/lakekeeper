@@ -562,7 +562,7 @@ impl StackitProfile {
     /// # Errors
     /// Fails if credentials cannot be vended. `StorageGRID`'s own errors are
     /// translated into STACKIT-specific advice by `explain_sts_failure`.
-    pub async fn generate_table_config(
+    pub(in crate::service::storage) async fn generate_table_config(
         &self,
         data_access: DataAccessMode,
         credential: Option<&StackitCredential>,

@@ -372,7 +372,7 @@ impl GcsProfile {
     }
 
     /// Generate the table configuration for GCS.
-    pub(crate) async fn generate_table_config(
+    pub(in crate::service::storage) async fn generate_table_config(
         &self,
         data_access: DataAccessMode,
         credential: &GcsCredential,

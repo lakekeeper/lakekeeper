@@ -618,7 +618,7 @@ impl OneLakeProfile {
     /// Fails if a SAS token cannot be generated, or if a `SharedAccessKey`
     /// credential reaches this path (defense-in-depth — `normalize` should
     /// have rejected it at warehouse creation time).
-    pub async fn generate_table_config(
+    pub(in crate::service::storage) async fn generate_table_config(
         &self,
         data_access: DataAccessMode,
         credential: &AzCredential,
