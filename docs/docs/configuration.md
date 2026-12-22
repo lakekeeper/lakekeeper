@@ -820,13 +820,18 @@ Any UUID version is accepted, though the specification asks for UUIDv7.
 
 ### Audit Logging
 
-Lakekeeper can generate detailed audit logs for all authorization events. Audit logs are written to the standard logging output and can be filtered by the `event_source = "audit"` field. For more information, see the [Logging Guide](./logging.md).
+Lakekeeper can generate detailed audit logs for all authorization events. Audit logs are written to the standard logging output and can be filtered by the `event_source = "audit"` field. Audit records can also be sent to an HTTP webhook. For more information, see the [Logging Guide](./logging.md).
 
 | Variable | Example | Default | Description |
 |---|---|---|---|
 | `LAKEKEEPER__AUDIT__TRACING__ENABLED` | `false` | `true` | Enable audit logging for authorization events. When enabled, all authorization checks (both successful and failed) are logged at the `INFO` level with `event_source = "audit"`. Audit logs include the actor, action, resource, and outcome. |
 | `LAKEKEEPER__AUDIT__TRACING__INCLUDE_USER_EMAIL` | `true` | `false` | Put the email of the users an audit record names on it: the actor, the subjects of its checks, the recipients of its grants. Best-effort, from the token or the [user cache](#caching); absent when not known. See [User Emails on Audit Records](./logging.md#audit-user-emails), including the note on personal data. |
 | `LAKEKEEPER__AUDIT__TRACING__INCLUDE_ROLE_SOURCE_ID` | `false` | `true` | Put a role's `source_id` next to its id and `provider_id` on audit records, read through the [role cache](#caching). Some providers let a source id be a free-form name, so it might hold personal data. See [Role Sources on Audit Records](./logging.md#audit-role-sources). |
+| `LAKEKEEPER__AUDIT__WEBHOOK__URL` | `http://fluent-bit:9880/` | — | Send each audit record as one JSON `POST` to this URL. Unset disables the webhook sink. The console log sink stays on. |
+| `LAKEKEEPER__AUDIT__WEBHOOK__HEADERS` | `{"Authorization":"Bearer secret"}` | `{}` | Static headers to send with every webhook request, as a JSON object. Header values are treated as secrets and are not logged. |
+| `LAKEKEEPER__AUDIT__WEBHOOK__TIMEOUT` | `5s` | `5s` | Connect and request timeout for each webhook delivery, as a duration such as `5s` or `500ms`. |
+| `LAKEKEEPER__AUDIT__WEBHOOK__MAX_RETRIES` | `2` | `2` | Number of retries after the first attempt for network errors, `408`, `429` and `5xx` responses. Other `4xx` responses are not retried. |
+| `LAKEKEEPER__AUDIT__WEBHOOK__QUEUE_SIZE` | `1024` | `1024` | Number of records that may wait in memory for delivery. Records that arrive while the queue is full are dropped and counted. |
 
 ### Trusted Engines
 
