@@ -395,6 +395,7 @@ pub async fn get_api_context_with_registry<T: Authorizer>(
             build_info: &DEFAULT_BUILD_INFO,
             // Tests send the requests an authenticated server receives.
             authentication: lakekeeper::service::ServerAuthentication::Enabled,
+            scim_config: None,
         },
     };
     (ctx, task_queues)

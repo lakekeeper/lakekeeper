@@ -166,6 +166,7 @@ async fn maintenance_mode_toggle_end_to_end(pool: PgPool) {
         ]))),
         admission_gates: AdmissionGates::default(),
         management_api_extensions: Vec::new(),
+        scim_config: None,
     })
     .await
     .unwrap();

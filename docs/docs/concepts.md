@@ -140,7 +140,7 @@ Users can be provisioned to Lakekeeper by either of the following endpoints:
 
 ### Roles
 
-Projects can contain multiple Roles, allowing Roles to be reused in all Warehouses within the Project. Roles can be nested arbitrarily, meaning that a role can contain other roles within it. Roles can be provisioned automatically using the `/management/v1/role` endpoint or manually created via the UI. We are looking into SCIM support to simplify role provisioning. Please consider upvoting the corresponding [GitHub Issue](https://github.com/lakekeeper/lakekeeper/issues/497) if this would be of interest to you.
+Projects can contain multiple Roles, allowing Roles to be reused in all Warehouses within the Project. Roles can be nested arbitrarily, meaning that a role can contain other roles within it. Roles can be provisioned automatically using the `/management/v1/role` endpoint, manually created via the UI, or synchronized from a SCIM-capable identity provider as described in [SCIM Provisioning](./scim.md).
 
 ## Conditional Table Loads
 

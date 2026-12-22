@@ -198,6 +198,7 @@ impl Harness {
             instance_admin_membership: Arc::new(ConfiguredInstanceAdmins::from_config()),
             admission_gates,
             management_api_extensions,
+            scim_config: None,
         })
         .await
     }

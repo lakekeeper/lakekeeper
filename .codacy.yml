@@ -1,0 +1,5 @@
+---
+engines:
+  tsqllint:
+    exclude_paths:
+      - "crates/lakekeeper-storage-postgres/migrations/**"

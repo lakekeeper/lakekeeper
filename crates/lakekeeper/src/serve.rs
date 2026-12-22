@@ -229,10 +229,18 @@ pub async fn serve<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authentica
     let cancellation_token = CancellationToken::new();
 
     // Validate Authenticators and propagate their IDP IDs to the authorizer
-    if let Some(authenticator) = &config.authenticator {
+    let authenticator_idp_ids = if let Some(authenticator) = &config.authenticator {
         let idp_ids = validate_authenticator_idp_ids(authenticator)?;
-        config.authorizer.set_registered_idp_ids(idp_ids);
-    }
+        config.authorizer.set_registered_idp_ids(idp_ids.clone());
+        Some(idp_ids)
+    } else {
+        None
+    };
+    validate_scim_startup_config(
+        &CONFIG.scim,
+        authenticator_idp_ids.as_deref(),
+        &config.authorizer,
+    )?;
     let config = config; // Make config immutable for our sanity
 
     log_instance_admins();
@@ -604,6 +612,7 @@ async fn serve_inner<
             license_status,
             build_info,
             authentication: ServerAuthentication::of(authenticator.as_ref()),
+            scim_config: None,
         },
     };
 
@@ -649,6 +658,9 @@ async fn serve_inner<
             instance_admin_membership: Arc::new(ConfiguredInstanceAdmins::from_config()),
             admission_gates,
             management_api_extensions,
+            scim_config: CONFIG
+                .scim
+                .resolve_runtime(crate::DEFAULT_PROJECT_ID.clone())?,
         })
         .await?;
         modify_router_fn.unwrap_or(std::convert::identity)(router)
@@ -906,6 +918,36 @@ fn log_instance_admins() {
     for admin in &CONFIG.instance_admins {
         tracing::debug!("Instance admin: {admin}");
     }
+}
+
+fn validate_scim_startup_config(
+    scim: &crate::config::ScimConfig,
+    registered_idp_ids: Option<&[RoleProviderId]>,
+    authorizer: &impl Authorizer,
+) -> anyhow::Result<()> {
+    let Some(runtime) = scim.resolve_runtime(crate::DEFAULT_PROJECT_ID.clone())? else {
+        return Ok(());
+    };
+    if let Some(ids) = registered_idp_ids {
+        let idp_id = RoleProviderId::try_new(runtime.idp_id.clone())
+            .map_err(|e| anyhow!("Invalid LAKEKEEPER__SCIM__IDP_ID '{}': {e}", runtime.idp_id))?;
+        if !ids.contains(&idp_id) {
+            anyhow::bail!(
+                "Invalid LAKEKEEPER__SCIM__IDP_ID '{}': not a configured identity provider ID",
+                runtime.idp_id
+            );
+        }
+    }
+    if authorizer
+        .managed_role_provider_ids()
+        .contains(&runtime.provider_id)
+    {
+        anyhow::bail!(
+            "Invalid LAKEKEEPER__SCIM__PROVIDER_ID '{}': already managed by a configured role provider",
+            runtime.provider_id
+        );
+    }
+    Ok(())
 }
 
 fn validate_authenticator_idp_ids(

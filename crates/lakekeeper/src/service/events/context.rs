@@ -756,6 +756,33 @@ pub enum ManagementAction {
     Bootstrap,
 }
 
+/// Actions named by inbound SCIM provisioning requests.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, strum_macros::EnumCount, strum_macros::VariantNames,
+)]
+#[audit_part(field = "action_name")]
+#[strum(serialize_all = "snake_case")]
+pub enum ScimAction {
+    CreateUser,
+    UpdateUser,
+    DeleteUser,
+    ListUsers,
+    GetUser,
+    CreateGroup,
+    UpdateGroup,
+    DeleteGroup,
+    ListGroups,
+    GetGroup,
+}
+
+impl EventAction for ScimAction {
+    fn action_descriptor(&self) -> ActionDescriptor {
+        ActionDescriptor::builder()
+            .action_name(self.as_wire())
+            .build()
+    }
+}
+
 /// The actions the authentication layer checks.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, strum_macros::EnumCount, strum_macros::VariantNames,

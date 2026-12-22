@@ -1095,6 +1095,21 @@ where
         )
     }
 
+    /// The role in `project_id` with the given `ident`, read inside `transaction`.
+    async fn get_role_by_ident_in_transaction(
+        project_id: &ProjectId,
+        ident: &RoleIdent,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<Option<ArcRole>, CatalogBackendError> {
+        Ok(Self::get_role_by_ident_in_transaction_impl(
+            project_id,
+            ident,
+            transaction.transaction(),
+        )
+        .await?
+        .map(Arc::new))
+    }
+
     /// Returns the single role in `project_id` with the given `ident`, or an error if not found.
     async fn get_role_by_ident(
         arc_project_id: ArcProjectId,

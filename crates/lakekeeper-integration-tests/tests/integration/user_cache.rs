@@ -17,6 +17,7 @@ use lakekeeper::{
     service::{
         CatalogStore, Transaction, UserId, UserUpsertMode,
         authz::AllowAllAuthorizer,
+        events::{EventListener, UserDeletedEvent, UserUpdatedEvent},
         user_cache::{UserCacheEventListener, UserEmail, user_emails},
     },
 };
@@ -56,11 +57,19 @@ async fn email_of(ctx: &Ctx, user_id: &UserId) -> UserEmail {
 /// Writes the row straight to the database, with no event: the cache cannot learn of it
 /// except by reading.
 async fn write_silently(ctx: &Ctx, user_id: &UserId, email: Option<&str>) {
+    let _ = write_silently_user(ctx, user_id, email).await;
+}
+
+async fn write_silently_user(
+    ctx: &Ctx,
+    user_id: &UserId,
+    email: Option<&str>,
+) -> lakekeeper::api::management::v1::user::User {
     let mut t =
         <PostgresBackend as CatalogStore>::Transaction::begin_write(ctx.v1_state.catalog.clone())
             .await
             .unwrap();
-    PostgresBackend::create_or_update_user(
+    let user = PostgresBackend::create_or_update_user(
         user_id,
         "Silent",
         email,
@@ -70,8 +79,10 @@ async fn write_silently(ctx: &Ctx, user_id: &UserId, email: Option<&str>) {
         t.transaction(),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .into_user();
     t.commit().await.unwrap();
+    user
 }
 
 fn admin() -> RequestMetadata {
@@ -154,6 +165,43 @@ async fn lifecycle_events_replace_the_cached_answer(pool: PgPool) {
         .await
         .unwrap();
     eventually(&ctx, &user, UserEmail::NoUser).await;
+}
+
+/// An older `user_deleted` event arriving after a newer reactivation/update must not
+/// overwrite the newer email with `NoUser`; it invalidates, and the next read loads the
+/// committed row.
+#[lakekeeper_storage_postgres::db_test]
+async fn older_user_deleted_event_does_not_clobber_newer_email(pool: PgPool) {
+    let ctx = setup(pool).await;
+    let user = UserId::new_unchecked("oidc", "cache-out-of-order-delete");
+    let old_user = Arc::new(write_silently_user(&ctx, &user, Some("old@example.com")).await);
+    let new_user = Arc::new(write_silently_user(&ctx, &user, Some("new@example.com")).await);
+
+    let listener = UserCacheEventListener;
+    listener
+        .user_updated(UserUpdatedEvent {
+            user: new_user,
+            previous: Some(old_user.clone()),
+            request_metadata: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        email_of(&ctx, &user).await,
+        UserEmail::Email(Arc::from("new@example.com"))
+    );
+
+    listener
+        .user_deleted(UserDeletedEvent {
+            user: old_user,
+            request_metadata: Arc::new(admin()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        email_of(&ctx, &user).await,
+        UserEmail::Email(Arc::from("new@example.com"))
+    );
 }
 
 /// Several ids resolve in one call, each to its own answer, and the answers are cached.

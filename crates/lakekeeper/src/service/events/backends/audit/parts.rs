@@ -90,6 +90,12 @@ impl ActorRecord {
                 assumed_role: None,
                 email: None,
             },
+            InternalActor::Scim => Self {
+                actor_type: ActorType::Scim.as_wire(),
+                principal: None,
+                assumed_role: None,
+                email: None,
+            },
             InternalActor::External(actor) => Self::from_actor(actor),
         }
     }

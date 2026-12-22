@@ -459,6 +459,7 @@ impl std::fmt::Debug for AdmissionTrigger<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let actor = match self.actor {
             InternalActor::LakekeeperInternal => "LakekeeperInternal",
+            InternalActor::Scim => "Scim",
             InternalActor::External(Actor::Anonymous) => "Anonymous",
             InternalActor::External(Actor::Principal(_)) => "Principal",
             InternalActor::External(Actor::Role { .. }) => "Role",
