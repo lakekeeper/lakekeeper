@@ -281,19 +281,50 @@ mod tests {
         )
         .unwrap();
 
-        let carried: Vec<(Vec<&str>, Vec<&str>)> = entries
+        // The table id names the entry's object, so a record that lists its entries action by
+        // action fails here too.
+        let carried: Vec<(&str, Vec<&str>, Vec<&str>)> = entries
             .iter()
-            .map(|entry| (policies(entry), errors(entry)))
+            .map(|entry| {
+                let table_id = entry.entity.fields[0].value.as_str();
+                (table_id, policies(entry), errors(entry))
+            })
             .collect();
         assert_eq!(
             carried,
             [
-                (vec!["w", "a"], vec!["a-skipped"]),
-                (vec!["w", "a"], vec!["a-skipped"]),
-                (vec!["w", "b"], vec!["b-skipped"]),
-                (vec!["w", "b"], vec!["b-skipped"]),
+                ("0", vec!["w", "a"], vec!["a-skipped"]),
+                ("0", vec!["w", "a"], vec!["a-skipped"]),
+                ("1", vec!["w", "b"], vec!["b-skipped"]),
+                ("1", vec!["w", "b"], vec!["b-skipped"]),
             ]
         );
+    }
+
+    /// The undrop shape: three objects and one action, so an object's entries are not as many
+    /// as the objects.
+    #[test]
+    fn test_each_object_entries_carry_its_own_group_with_one_action() {
+        let entities = EventEntities::many((0..3).map(|position| {
+            EntityDescriptor::new(EntityType::Table).field(EntityField::TableId, &position)
+        }));
+        let actions = [CatalogTableAction::Undrop.action_descriptor()];
+        let mut entries = synthesise_authorizations(&entities, &actions, None, Some(true));
+        let by_object = [
+            vec![decision(&["a"], &[])],
+            vec![decision(&["b"], &[])],
+            vec![decision(&["c"], &[])],
+        ];
+
+        add_decisions_to_entries(
+            &mut entries,
+            RecordEntries::PerObject { objects: 3 },
+            allowed(&[decision(&["w"], &[])], &by_object),
+        )
+        .unwrap();
+
+        let carried: Vec<Vec<&str>> = entries.iter().map(policies).collect();
+        assert_eq!(carried, [vec!["w", "a"], vec!["w", "b"], vec!["w", "c"]]);
     }
 
     #[test]
