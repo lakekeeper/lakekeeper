@@ -1353,7 +1353,9 @@ where
     /// per (entity, action) pair from the context's existing fields.
     ///
     /// The given entries keep their own factors and errors. The record call adds those of the
-    /// decisions it is handed that are about none of the record's objects, and a refusal's.
+    /// decisions it is handed for every entry, and a refusal's. A result with decisions by
+    /// object does not match given entries: the entries get none of its decisions, and a debug
+    /// build fails an assertion.
     pub fn set_authorizations(&mut self, authorizations: Vec<Authorization>) {
         self.authorizations_override = Some(authorizations);
     }

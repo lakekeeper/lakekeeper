@@ -11,7 +11,8 @@
 //!   object i, and every entry carries the decisions about none of them. A refusal of object
 //!   i is on object i's entries only.
 //! - Entries the handler gave keep their own factors and errors, and also carry the
-//!   decisions about none of the objects, and a refusal's.
+//!   decisions for every entry (an `Authorized`'s `decisions`) and a refusal's. Decisions by
+//!   object do not match given entries.
 //! - An entry lists each factor and each error once.
 
 use crate::service::{
