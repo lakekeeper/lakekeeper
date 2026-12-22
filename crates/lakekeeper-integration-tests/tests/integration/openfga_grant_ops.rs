@@ -38,8 +38,8 @@ mod grant {
             },
             server::CatalogServer,
             service::{
-                ArcProjectId, CatalogNamespaceOps as _, CatalogWarehouseOps as _, NamespaceId,
-                RoleId, State, UserId,
+                ArcProjectId, CatalogNamespaceOps as _, CatalogRoleOps as _,
+                CatalogWarehouseOps as _, NamespaceId, RoleId, State, UserId, WriteTransaction,
                 authn::Actor,
                 authz::{
                     AuthZGrantOps as _, Authorizer as _, GrantAuthorityCheck, GrantOp,
@@ -761,9 +761,10 @@ mod grant {
         }
 
         /// A server grant names no project, so a role of any project may hold one, but a role
-        /// that does not exist is refused and nothing is stored. The refusal comes after the
-        /// decision, so a caller without grant authority learns nothing about which roles
-        /// exist.
+        /// that does not exist is refused and nothing is stored. A role another instance
+        /// deleted counts as one that does not exist while this instance still caches it. The
+        /// refusal comes after the decision, so a caller without grant authority learns nothing
+        /// about which roles exist.
         #[lakekeeper_storage_postgres::db_test]
         async fn a_server_grant_to_an_unknown_role_answers_400_after_the_decision(pool: PgPool) {
             let (ctx, admin, project_id, _warehouse_id) = setup(pool).await;
@@ -792,6 +793,35 @@ mod grant {
             )
             .await
             .unwrap();
+            // A role of the requests' project that another instance deletes, while this one
+            // still caches it.
+            let deleted = Server::create_role(
+                CreateRoleRequest {
+                    name: "deleted-elsewhere".to_string(),
+                    description: None,
+                    project_id: None,
+                    provider_id: None,
+                    source_id: None,
+                },
+                ctx.clone(),
+                as_admin.clone(),
+            )
+            .await
+            .unwrap()
+            .id;
+            PostgresBackend::get_role_by_id(&project_id, deleted, ctx.v1_state.catalog.clone())
+                .await
+                .unwrap();
+            let mut tx = WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
+                .await
+                .unwrap();
+            PostgresBackend::delete_role(&project_id, deleted, &mut tx)
+                .await
+                .unwrap();
+            tx.commit_as_another_instance().await.unwrap();
+            PostgresBackend::get_role_by_id(&project_id, deleted, ctx.v1_state.catalog.clone())
+                .await
+                .expect("this instance still caches the deleted role");
             let listener = std::sync::Arc::new(
                 lakekeeper_integration_tests::CapturingAuthzListener::default(),
             );
@@ -835,8 +865,24 @@ mod grant {
                     format!("Role `{unknown}` does not exist")
                 )
             );
-            // One denial for the caller without authority; the 400 follows an allowed decision.
-            assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+
+            let err = Server::apply_server_grants(
+                ctx.clone(),
+                as_admin.clone(),
+                writes(vec![admin_to(deleted)]),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (err.error.code, err.error.r#type.as_str(), err.error.message),
+                (
+                    400,
+                    "GrantRoleNotFound",
+                    format!("Role `{deleted}` does not exist")
+                )
+            );
+            // One denial for the caller without authority; each 400 follows an allowed decision.
+            assert_eq!(listener.settled_counts(2, 1).await, (2, 1));
 
             let role_grants =
                 |grants: &[lakekeeper::api::management::v1::grant::GrantResponse]| {

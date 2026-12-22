@@ -36,10 +36,10 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        CatalogGrantOps as _, CatalogNamespaceOps as _, CatalogStore, CatalogWarehouseOps as _,
-        GenericTableId, NamespaceId, RoleId, State, TableId, TagDefinitionId, TagScope,
-        TagValueKind, Transaction, UserId, UserUpsertMode, ViewId, WarehouseStatus,
-        WriteTransaction,
+        CatalogGrantOps as _, CatalogNamespaceOps as _, CatalogRoleOps as _, CatalogStore,
+        CatalogWarehouseOps as _, GenericTableId, NamespaceId, RoleId, State, TableId,
+        TagDefinitionId, TagScope, TagValueKind, Transaction, UserId, UserUpsertMode, ViewId,
+        WarehouseStatus, WriteTransaction,
         authn::Actor,
         authz::{
             AllowAllAuthorizer, GrantFilter, GrantResource, GrantSpec, ResourceType, UserOrRoleId,
@@ -1355,9 +1355,30 @@ async fn grant_below_the_server(
     ]
 }
 
+/// A role of the fixture's project that another instance deletes, while this instance still
+/// caches it.
+async fn delete_role_on_another_instance(f: &Fixture, role_id: RoleId) {
+    let project_id = std::sync::Arc::new(f.project_id.clone());
+    let catalog = || f.ctx.v1_state.catalog.clone();
+    PostgresBackend::get_role_by_id(&project_id, role_id, catalog())
+        .await
+        .unwrap();
+    let mut tx = WriteTransaction::<PostgresBackend>::begin(catalog())
+        .await
+        .unwrap();
+    PostgresBackend::delete_role(&project_id, role_id, &mut tx)
+        .await
+        .unwrap();
+    tx.commit_as_another_instance().await.unwrap();
+    PostgresBackend::get_role_by_id(&project_id, role_id, catalog())
+        .await
+        .expect("this instance still caches the deleted role");
+}
+
 /// An unknown grantee answers 400 after the decision on every grant write below the
 /// server, and so does a role of another project: role ids are global while roles are
-/// project-scoped. The record allows the write.
+/// project-scoped. A role another instance deleted counts as unknown while this instance
+/// still caches it. The record allows the write.
 #[lakekeeper_storage_postgres::db_test]
 async fn an_unknown_or_foreign_grantee_answers_400_after_the_decision(pool: PgPool) {
     let f = setup(pool).await;
@@ -1376,6 +1397,8 @@ async fn an_unknown_or_foreign_grantee_answers_400_after_the_decision(pool: PgPo
         .build();
     let foreign = create_role_in_project(&f.ctx, &other_metadata).await;
     let unknown = RoleId::new_random();
+    let deleted = create_role_in_project(&f.ctx, &f.metadata).await;
+    delete_role_on_another_instance(&f, deleted).await;
     let listener =
         std::sync::Arc::new(lakekeeper_integration_tests::CapturingAuthzListener::default());
     f.ctx
@@ -1386,7 +1409,7 @@ async fn an_unknown_or_foreign_grantee_answers_400_after_the_decision(pool: PgPo
 
     let mut answers = Vec::new();
     let mut expected = Vec::new();
-    for role_id in [unknown, foreign] {
+    for role_id in [unknown, foreign, deleted] {
         answers.extend(
             grant_below_the_server(&f, &targets, role_id)
                 .await
@@ -1404,7 +1427,7 @@ async fn an_unknown_or_foreign_grantee_answers_400_after_the_decision(pool: PgPo
         expected.extend(vec![refusal; 7]);
     }
     assert_eq!(answers, expected);
-    assert_eq!(listener.settled_counts(14, 0).await, (14, 0));
+    assert_eq!(listener.settled_counts(21, 0).await, (21, 0));
 }
 
 /// A failing read of the grantee roles answers 503 `CatalogBackendError` on every grant

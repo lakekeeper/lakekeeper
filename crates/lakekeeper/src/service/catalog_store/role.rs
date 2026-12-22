@@ -763,6 +763,21 @@ async fn try_list_roles_from_cache(
     })
 }
 
+/// `role_ids` without repeats, in chunks of at most `pagination_size_max`. An id is the role's
+/// primary key, so a page sized to its chunk holds every role of the chunk.
+fn distinct_role_id_chunks(role_ids: &[RoleId]) -> Vec<Vec<RoleId>> {
+    let mut role_ids = role_ids.to_vec();
+    role_ids.sort_unstable();
+    role_ids.dedup();
+    let chunk_size = usize::try_from(CONFIG.pagination_size_max)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    role_ids
+        .chunks(chunk_size)
+        .map(<[RoleId]>::to_vec)
+        .collect()
+}
+
 #[async_trait::async_trait]
 pub trait CatalogRoleOps
 where
@@ -1029,23 +1044,43 @@ where
         role_ids: &[RoleId],
         catalog_state: Self::State,
     ) -> Result<HashMap<RoleId, ArcRole>, ListRolesError> {
-        let mut role_ids = role_ids.to_vec();
-        role_ids.sort_unstable();
-        role_ids.dedup();
-        let chunk_size = usize::try_from(CONFIG.pagination_size_max)
-            .unwrap_or(usize::MAX)
-            .max(1);
         let mut roles = HashMap::with_capacity(role_ids.len());
-        for chunk in role_ids.chunks(chunk_size) {
+        for chunk in distinct_role_id_chunks(role_ids) {
             let page = Self::list_roles_across_projects(
                 CatalogListRolesByIdFilter::builder()
-                    .role_ids(Some(chunk))
+                    .role_ids(Some(&chunk))
                     .build(),
                 PaginationQuery::new_with_page_size(i64::try_from(chunk.len()).unwrap_or(i64::MAX)),
                 catalog_state.clone(),
             )
             .await?;
             roles.extend(page.roles.into_iter().map(|role| (role.id, role)));
+        }
+        Ok(roles)
+    }
+
+    /// The roles of `role_ids` in any project, keyed by id, as the database holds them; an id
+    /// with no role is absent. Reads the same chunks as [`Self::get_roles_by_ids_across_projects`]
+    /// from the database, and puts the roles it read into the role cache.
+    async fn get_roles_by_ids_across_projects_skip_cache(
+        role_ids: &[RoleId],
+        catalog_state: Self::State,
+    ) -> Result<HashMap<RoleId, ArcRole>, ListRolesError> {
+        let mut roles = HashMap::with_capacity(role_ids.len());
+        for chunk in distinct_role_id_chunks(role_ids) {
+            let page = Self::list_roles_impl(
+                None,
+                CatalogListRolesByIdFilter::builder()
+                    .role_ids(Some(&chunk))
+                    .build(),
+                PaginationQuery::new_with_page_size(i64::try_from(chunk.len()).unwrap_or(i64::MAX)),
+                catalog_state.clone(),
+            )
+            .await?;
+            for role in page.roles {
+                role_cache_insert(role.clone()).await;
+                roles.insert(role.id, role);
+            }
         }
         Ok(roles)
     }

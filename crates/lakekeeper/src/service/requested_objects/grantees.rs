@@ -12,11 +12,12 @@ use crate::service::{
     State, authz::Authorizer,
 };
 
-/// The grantee roles of a grant write, keyed by id. They load across projects, through the
-/// role cache, because a server grant has no project to scope to. An id no project holds is
-/// absent, and the decision asks about that grant without a grantee. A grant write refuses a
-/// written role that is absent after the decision, and below the server one of another project
-/// too.
+/// The grantee roles of a grant write, keyed by id. They load across projects, because a
+/// server grant has no project to scope to, and without the cache, because the write stores a
+/// grant for each role found: another instance may have deleted a role this instance still
+/// caches. An id no project holds is absent, and the decision asks about that grant without a
+/// grantee. A grant write refuses a written role that is absent after the decision, and below
+/// the server one of another project too.
 ///
 /// # Errors
 /// The store's error if it cannot read the roles.
@@ -24,7 +25,7 @@ pub async fn resolve_grantee_roles<A: Authorizer + Clone, C: CatalogStore, S: Se
     state: &State<A, C, S>,
     role_ids: &[RoleId],
 ) -> Result<HashMap<RoleId, ArcRole>, ResolveRequestedObjectsError> {
-    Ok(C::get_roles_by_ids_across_projects(role_ids, state.catalog.clone()).await?)
+    Ok(C::get_roles_by_ids_across_projects_skip_cache(role_ids, state.catalog.clone()).await?)
 }
 
 /// The role principal of a subtree listing or revoke, in the request's project `project_id`.
