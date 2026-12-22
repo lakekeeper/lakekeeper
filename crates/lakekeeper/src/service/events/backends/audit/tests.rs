@@ -443,8 +443,9 @@ fn fixture_succeeded_event(
     }
 }
 
-/// The simplest per-decision entry: no id, no `for_principal`, no `determined_by` and no
-/// `evaluation_errors`. Pins which fields are omitted, not emitted as null.
+/// The simplest per-decision entry: no id, no `for_principal`, and empty `determined_by` and
+/// `evaluation_errors`. Pins that the first two are omitted, not emitted as null, and that the
+/// two lists are emitted as `[]`.
 ///
 /// Takes the pair it describes, so a fixture supplying its own list still draws them from
 /// its own `actions` and `entities`. A definitive denial must carry `allowed: false`; the
