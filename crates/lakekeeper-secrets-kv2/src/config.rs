@@ -254,29 +254,20 @@ fn format_extract_error(error: figment::Error) -> String {
 /// Reads the configured text of Vault credentials directly from the
 /// environment. Figment parses unprefixed values before they reach the
 /// deserializer, which would rewrite numeric values such as `00123` or `1.50`.
-/// Quoted strings and single-character literals keep Figment's decoding so
-/// existing quoted environment values continue to work, and unquoted values
-/// keep Figment's surrounding-whitespace trimming.
+/// Parsing the full untrimmed value keeps Figment's decoding of quoted strings
+/// and single-character literals, its trimming of ordinary unquoted text, and
+/// its untrimmed fallback when parsing fails. Numeric, boolean and container
+/// values keep their exact trimmed source text.
 struct RawKV2SecretEnv {
     prefix: &'static str,
 }
 
 fn raw_secret_env_value(value: String) -> figment::value::Value {
-    let trimmed = value.trim();
-    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        // Match Figment's `Value::from_str`: valid quoted text decodes, and
-        // unparseable quoted text falls back to the raw value without trimming.
-        return match value.parse::<figment::value::Value>() {
-            Ok(figment::value::Value::String(_, decoded)) => figment::value::Value::from(decoded),
-            Ok(figment::value::Value::Char(_, decoded)) => {
-                figment::value::Value::from(decoded.to_string())
-            }
-            _ => figment::value::Value::from(value),
-        };
+    match value.parse::<figment::value::Value>() {
+        Ok(figment::value::Value::String(_, text)) => figment::value::Value::from(text),
+        Ok(figment::value::Value::Char(_, ch)) => figment::value::Value::from(ch.to_string()),
+        _ => figment::value::Value::from(value.trim().to_string()),
     }
-    // Keep unquoted values (e.g. `00123`, `1.50`, `true`) as exact text after
-    // trimming surrounding whitespace.
-    figment::value::Value::from(trimmed.to_string())
 }
 
 impl figment::Provider for RawKV2SecretEnv {
@@ -879,6 +870,34 @@ mod tests {
 
             let config = get_config().kv2.unwrap();
             assert_eq!(config.password, Some("  \"unterminated  ".to_string()));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_preserves_whitespace_on_figment_parse_fallback() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
+            jail.set_env("LAKEKEEPER_TEST__KV2__PASSWORD", "  [unterminated  ");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.password, Some("  [unterminated  ".to_string()));
+            Ok(())
+        });
+
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+            jail.set_env("LAKEKEEPER_TEST__KV2__AUTH_METHOD", "approle");
+            jail.set_env("LAKEKEEPER_TEST__KV2__ROLE_ID", "role-id");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_ID", "  [unterminated  ");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.secret_id, Some("  [unterminated  ".to_string()));
             Ok(())
         });
     }
