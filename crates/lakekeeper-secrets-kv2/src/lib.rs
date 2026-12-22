@@ -217,20 +217,32 @@ impl SecretsState {
         let login = self.vault_auth.clone();
         let auth_mount = self.auth_mount.clone();
         let client_handle = self.vault_client.clone();
-        let mut sleep = refresh_login(login.as_ref(), &auth_mount, client_handle.clone())
-            .await
-            .context("Failed to get initial login")?;
+        let (mut sleep, mut renewable) =
+            refresh_login(login.as_ref(), &auth_mount, client_handle.clone(), false)
+                .await
+                .context("Failed to get initial login")?;
 
         Ok(tokio::task::spawn(async move {
             loop {
                 tracing::debug!("Refreshing token");
                 sleep.await;
-                sleep = refresh_login(login.as_ref(), &auth_mount, client_handle.clone())
-                    .await
-                    .unwrap_or_else(|e| {
+                match refresh_login(
+                    login.as_ref(),
+                    &auth_mount,
+                    client_handle.clone(),
+                    renewable,
+                )
+                .await
+                {
+                    Ok((next_sleep, next_renewable)) => {
+                        sleep = next_sleep;
+                        renewable = next_renewable;
+                    }
+                    Err(e) => {
                         tracing::error!(?e, "Failed to refresh token: {:?}", e);
-                        tokio::time::sleep(std::time::Duration::from_secs(1))
-                    });
+                        sleep = tokio::time::sleep(std::time::Duration::from_secs(1));
+                    }
+                }
                 tracing::debug!("Token refreshed");
             }
         }))
@@ -241,24 +253,46 @@ async fn refresh_login(
     login: &impl LoginMethod,
     mount: &str,
     client_handle: Arc<RwLock<VaultClient>>,
-) -> anyhow::Result<Sleep> {
+    renewable: bool,
+) -> anyhow::Result<(Sleep, bool)> {
     tracing::debug!("Refreshing token");
 
+    let token = if renewable {
+        let renew_result = {
+            let handle = client_handle.read().await;
+            handle.renew(None).await
+        };
+        match renew_result {
+            Ok(token) => token,
+            Err(err) => {
+                tracing::warn!(?err, "Failed to renew token, logging in again");
+                login_once(login, mount, &client_handle).await?
+            }
+        }
+    } else {
+        login_once(login, mount, &client_handle).await?
+    };
+
+    let sleep_duration = std::time::Duration::from_secs(token.lease_duration.saturating_sub(10));
+    let sleep = tokio::time::sleep(sleep_duration);
+    let mut handle = client_handle.write().await;
+    handle.set_token(token.client_token.as_str());
+    tracing::debug!("Token refreshed");
+    Ok((sleep, token.renewable))
+}
+
+async fn login_once(
+    login: &impl LoginMethod,
+    mount: &str,
+    client_handle: &RwLock<VaultClient>,
+) -> anyhow::Result<AuthInfo> {
     let login_result = {
         let handle = client_handle.read().await;
         login.login(&*handle, mount).await
     };
 
     match login_result {
-        Ok(token) => {
-            let sleep_duration =
-                std::time::Duration::from_secs(token.lease_duration.saturating_sub(10));
-            let sleep = tokio::time::sleep(sleep_duration);
-            let mut handle = client_handle.write().await;
-            handle.set_token(token.client_token.as_str());
-            tracing::debug!("Token refreshed");
-            Ok(sleep)
-        }
+        Ok(token) => Ok(token),
         Err(e) => {
             tracing::error!("Failed to refresh token: {:?}", e);
             Err(e.into())
@@ -316,8 +350,9 @@ mod tests {
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        sync::oneshot,
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+        time::timeout,
     };
     use url::Url;
     use vaultrs::api::AuthInfo;
@@ -325,46 +360,114 @@ mod tests {
     use super::*;
     use crate::config::{KV2AuthMethod, KV2Config, KV2Credentials};
 
-    async fn spawn_vault_login_server()
-    -> (Url, oneshot::Receiver<String>, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let (tx, rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 1024];
-            loop {
-                let n = stream.read(&mut buf).await.unwrap();
-                if n == 0 {
+    const LOGIN_TOKEN: &str = "test-token";
+
+    fn auth_response(token: &str, renewable: bool, lease_duration: u64) -> String {
+        format!(
+            r#"{{"auth":{{"client_token":"{token}","accessor":"test-accessor","policies":[],"token_policies":[],"metadata":null,"lease_duration":{lease_duration},"renewable":{renewable},"entity_id":"","token_type":"service","orphan":false}},"lease_id":"","lease_duration":0,"renewable":false,"request_id":""}}"#
+        )
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length: ")
+                            .or_else(|| line.strip_prefix("Content-Length: "))
+                    })
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if body.len() >= content_length {
                     break;
                 }
-                request.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&request);
-                if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                    let content_length = head
-                        .lines()
-                        .find_map(|line| {
-                            line.strip_prefix("content-length: ")
-                                .or_else(|| line.strip_prefix("Content-Length: "))
-                        })
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if body.len() >= content_length {
-                        break;
-                    }
-                }
             }
-            let body = r#"{"auth":{"client_token":"test-token","accessor":"test-accessor","policies":[],"token_policies":[],"metadata":null,"lease_duration":60,"renewable":false,"entity_id":"","token_type":"service","orphan":false},"lease_id":"","lease_duration":0,"renewable":false,"request_id":""}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
-            let _ = tx.send(String::from_utf8_lossy(&request).to_string());
+        }
+        String::from_utf8_lossy(&request).to_string()
+    }
+
+    async fn spawn_mock_vault_server(
+        request_count: usize,
+        responder: impl Fn(&str, usize) -> (u16, String) + Send + Sync + 'static,
+    ) -> (
+        Url,
+        mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            for request_index in 0..request_count {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut stream).await;
+                let _ = tx.send(request.clone());
+                let (status, body) = responder(&request, request_index);
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
         });
         (url, rx, handle)
+    }
+
+    async fn spawn_vault_login_server() -> (
+        Url,
+        mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_mock_vault_server(1, |_, _| (200, auth_response(LOGIN_TOKEN, false, 60))).await
+    }
+
+    fn approle_config(url: Url, auth_mount: Option<&str>) -> KV2Config {
+        KV2Config {
+            url,
+            auth_method: KV2AuthMethod::AppRole,
+            auth_mount: auth_mount.map(str::to_string),
+            user: None,
+            password: None,
+            role_id: Some("role-id".into()),
+            secret_id: Some("secret-id".into()),
+            secret_mount: "secret".into(),
+        }
+    }
+
+    async fn wait_for_token(state: &SecretsState, expected: &str) {
+        timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if state.vault_client.read().await.settings().token == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn collected_requests(mut rx: mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        let mut requests = Vec::new();
+        while let Ok(request) = rx.try_recv() {
+            requests.push(request);
+        }
+        requests
     }
 
     struct RecordingLogin(Arc<Mutex<Option<String>>>);
@@ -400,13 +503,15 @@ mod tests {
             )
             .unwrap(),
         ));
-        let _sleep = refresh_login(
+        let (_sleep, renewable) = refresh_login(
             &RecordingLogin(recorded.clone()),
             "custom-userpass",
             client.clone(),
+            false,
         )
         .await
         .unwrap();
+        assert!(!renewable);
         assert_eq!(
             *recorded.lock().unwrap(),
             Some("custom-userpass".to_string())
@@ -494,7 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_refresh_login_approle_uses_custom_mount_and_sets_token() {
-        let (url, rx, handle) = spawn_vault_login_server().await;
+        let (url, mut rx, handle) = spawn_vault_login_server().await;
         let client = Arc::new(RwLock::new(
             VaultClient::new(
                 vaultrs::client::VaultClientSettingsBuilder::default()
@@ -509,11 +614,12 @@ mod tests {
             secret_id: "secret-id".into(),
         });
 
-        let _sleep = refresh_login(&login, "custom-approle", client.clone())
+        let (_sleep, renewable) = refresh_login(&login, "custom-approle", client.clone(), false)
             .await
             .unwrap();
+        assert!(!renewable);
 
-        let request = rx.await.unwrap();
+        let request = rx.recv().await.unwrap();
         assert!(request.starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
         assert!(request.contains("\"role_id\":\"role-id\""));
         assert!(request.contains("\"secret_id\":\"secret-id\""));
@@ -551,7 +657,7 @@ mod tests {
         ];
 
         for (credentials, auth_mount, expected_path) in cases {
-            let (url, rx, handle) = spawn_vault_login_server().await;
+            let (url, mut rx, handle) = spawn_vault_login_server().await;
             let (auth_method, user, password, role_id, secret_id) = match &credentials {
                 KV2Credentials::Userpass { user, password } => (
                     KV2AuthMethod::Userpass,
@@ -580,7 +686,7 @@ mod tests {
             };
 
             let state = SecretsState::from_config(&config).await.unwrap();
-            let request = rx.await.unwrap();
+            let request = rx.recv().await.unwrap();
             assert!(request.starts_with(&format!("POST {expected_path} HTTP/1.1")));
             match &credentials {
                 KV2Credentials::Userpass { .. } => {
@@ -596,6 +702,83 @@ mod tests {
             drop(state);
             handle.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_renewable_token_is_renewed_without_logging_in_again() {
+        let (url, rx, handle) = spawn_mock_vault_server(2, |request, index| {
+            if index == 0 {
+                (200, auth_response("initial-token", true, 1))
+            } else if request.starts_with("POST /v1/auth/token/renew-self HTTP/1.1") {
+                (200, auth_response("renewed-token", true, 60))
+            } else {
+                (400, r#"{"errors":["secret_id already used"]}"#.to_string())
+            }
+        })
+        .await;
+        let config = approle_config(url, Some("custom-approle"));
+
+        let state = SecretsState::from_config(&config).await.unwrap();
+        handle.await.unwrap();
+        let requests = collected_requests(rx);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+        assert!(requests[1].starts_with("POST /v1/auth/token/renew-self HTTP/1.1"));
+        wait_for_token(&state, "renewed-token").await;
+    }
+
+    #[tokio::test]
+    async fn test_non_renewable_token_logs_in_again() {
+        let (url, rx, handle) = spawn_mock_vault_server(2, |request, index| {
+            if request.starts_with("POST /v1/auth/custom-approle/login HTTP/1.1") {
+                if index == 0 {
+                    (200, auth_response("initial-token", false, 1))
+                } else {
+                    (200, auth_response("second-token", false, 60))
+                }
+            } else {
+                (400, r#"{"errors":["unexpected request"]}"#.to_string())
+            }
+        })
+        .await;
+        let config = approle_config(url, Some("custom-approle"));
+
+        let state = SecretsState::from_config(&config).await.unwrap();
+        handle.await.unwrap();
+        let requests = collected_requests(rx);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+        assert!(requests[1].starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+        wait_for_token(&state, "second-token").await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_renewal_falls_back_to_login() {
+        let (url, rx, handle) = spawn_mock_vault_server(3, |request, index| {
+            if index == 0 {
+                (200, auth_response("initial-token", true, 1))
+            } else if request.starts_with("POST /v1/auth/token/renew-self HTTP/1.1") {
+                (400, r#"{"errors":["token not renewable"]}"#.to_string())
+            } else if index == 1 {
+                (
+                    400,
+                    r#"{"errors":["login must wait for renewal"]}"#.to_string(),
+                )
+            } else {
+                (200, auth_response("fallback-token", false, 60))
+            }
+        })
+        .await;
+        let config = approle_config(url, Some("custom-approle"));
+
+        let state = SecretsState::from_config(&config).await.unwrap();
+        handle.await.unwrap();
+        let requests = collected_requests(rx);
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+        assert!(requests[1].starts_with("POST /v1/auth/token/renew-self HTTP/1.1"));
+        assert!(requests[2].starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+        wait_for_token(&state, "fallback-token").await;
     }
 
     #[tokio::test]
