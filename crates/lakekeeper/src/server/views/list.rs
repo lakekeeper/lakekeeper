@@ -18,7 +18,8 @@ use crate::{
     service::{
         CachePolicy, CatalogStore, CatalogTabularOps, SecretStore, State,
         authz::{
-            AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogViewAction,
+            AuthZViewOps, Authorized, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            CatalogViewAction,
         },
         events::{
             APIEventContext,
@@ -63,7 +64,8 @@ pub(crate) async fn list_views<C: CatalogStore, A: Authorizer + Clone, S: Secret
     let v1_state = state.v1_state.clone();
     let authorizer = state.v1_state.authz;
 
-    let (event_ctx, (batch, namespace)) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (batch, namespace)) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
         warehouse: namespace.warehouse().clone(),

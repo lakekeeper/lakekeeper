@@ -24,8 +24,8 @@ use crate::{
         CatalogTaskOps, SecretStore, State, TableId, TableInfo, TabularId, TabularListFlags,
         Transaction, ViewOrTableInfo, WarehouseStatus,
         authz::{
-            AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogTableAction, CatalogWarehouseAction,
+            AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorized, Authorizer,
+            AuthzWarehouseOps, CatalogTableAction, CatalogWarehouseAction,
         },
         events::{APIEventContext, context::authz_to_error_no_audit},
         requested_objects::{
@@ -360,8 +360,8 @@ where
             WarehouseStatus::active(),
         )
         .await;
-        let (event_ctx, (warehouse, can_list_everything)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, can_list_everything)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let v1_state = &context.v1_state;
         let request_metadata = event_ctx.request_metadata().clone();
 
@@ -448,8 +448,8 @@ where
         );
         let authz_result =
             authorize_get_table_health(&context.v1_state, &event_ctx, warehouse_id, table_id).await;
-        let (_event_ctx, (warehouse, table, can_see_tasks)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, (warehouse, table, can_see_tasks)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let catalog = context.v1_state.catalog;
 
         // ------------------- Business Logic -------------------
@@ -512,7 +512,8 @@ where
             Ok::<_, AuthZError>(())
         }
         .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, ()) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // ------------------- Business Logic -------------------
         C::get_warehouse_health_totals(warehouse_id, context.v1_state.catalog).await

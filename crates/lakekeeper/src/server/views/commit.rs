@@ -44,7 +44,7 @@ use crate::{
         CatalogIdempotencyOps, CatalogStore, CatalogView, CatalogViewOps,
         InternalParseLocationError, ReadTransaction, State, TableIdent, Transaction, ViewCommit,
         ViewId, ViewInfo,
-        authz::{AuthZError, Authorizer, CatalogViewAction, RequireViewActionError},
+        authz::{AuthZError, Authorized, Authorizer, CatalogViewAction, RequireViewActionError},
         contract_verification::ContractVerification,
         events::{
             APIEventContext, ViewEventTransition,
@@ -201,7 +201,8 @@ async fn authorize_commit<A: Authorizer, C: CatalogStore, S: SecretStore>(
         Err(e) => Err(e),
     };
 
-    let (event_ctx, (view, switches)) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (view, switches)) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
     security_mode::authorize_security_mode_switches(
         &state.authz,
         SwitchRecords {

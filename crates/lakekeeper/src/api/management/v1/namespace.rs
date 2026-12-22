@@ -15,7 +15,7 @@ use crate::{
         CatalogStore, MovedNamespace, NamespaceHierarchy, NamespaceId, NamespaceIdent,
         ResolvedWarehouse, SecretStore, State, WriteTransaction,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            AuthZError, Authorized, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
             DecidedNamespaceDestination, NamespaceParent, require_namespace_move,
         },
         events::{APIEventContext, DecidedAuthorization, context::ResolvedNamespace},
@@ -295,8 +295,8 @@ where
             Ok::<_, AuthZError>(namespace.into_parts())
         }
         .await;
-        let (event_ctx, (warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,
@@ -406,8 +406,10 @@ where
             force,
         )
         .await;
-        let (event_ctx, (warehouse, namespace, decided_destination)) =
-            event_ctx.record_decided_authorization(decided)?;
+        let (event_ctx, (warehouse, namespace, decided_destination)) = event_ctx
+            .record_decided_authorization(
+                decided.map(|decided| decided.map(Authorized::decisions_not_carried)),
+            )?;
 
         // ------------------- STORAGE LAYOUT -------------------
         // `canonical_ident`, not `requested_namespace_ident`: the latter carries the casing of
@@ -542,8 +544,8 @@ where
             Ok::<_, AuthZError>(namespace.into_parts())
         }
         .await;
-        let (_event_ctx, (_warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, (_warehouse, namespace)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         Ok(ProtectionResponse {
             protected: namespace.is_protected(),

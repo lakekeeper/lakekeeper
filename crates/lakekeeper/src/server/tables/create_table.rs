@@ -30,7 +30,7 @@ use crate::{
     service::{
         AllowedFormatVersions, CachePolicy, CatalogIdempotencyOps, CatalogStore, InsertedTable,
         NewTable, State, TableFiles, TableId, TabularId, TabularListFlags,
-        authz::{Authorizer, CatalogNamespaceAction},
+        authz::{Authorized, Authorizer, CatalogNamespaceAction},
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedNamespace},
         idempotency::{IdempotencyInfo, IdempotencyKey},
@@ -159,7 +159,8 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
             action.clone(),
         )
         .await
-        .map(NamespaceDecisionScope::into_parts),
+        .map(NamespaceDecisionScope::into_parts)
+        .map(Authorized::decisions_not_carried),
     )?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {

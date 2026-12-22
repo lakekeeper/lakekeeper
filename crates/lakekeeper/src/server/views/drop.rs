@@ -15,7 +15,7 @@ use crate::{
     service::{
         AuthZViewInfo as _, CatalogIdempotencyOps, CatalogStore, CatalogTabularOps, NamedEntity,
         Result, SecretStore, State, TabularId, Transaction,
-        authz::{Authorizer, CatalogViewAction},
+        authz::{Authorized, Authorizer, CatalogViewAction},
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedView},
         tasks::{
@@ -80,7 +80,8 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     )
     .await;
     let authorizer = state.v1_state.authz;
-    let (event_ctx, view_scope) = event_ctx.record_authorization_result(authz_context)?;
+    let (event_ctx, view_scope) = event_ctx
+        .record_authorization_result(authz_context.map(Authorized::decisions_not_carried))?;
     if force && view_scope.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             &authorizer,

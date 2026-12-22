@@ -26,7 +26,7 @@ use crate::{
         UpdateTagDefinitionRequest as CatalogUpdateTagDefinitionRequest, ViewId, WarehouseStatus,
         authz::{
             AuthZError, AuthZGenericTableOps, AuthZProjectOps, AuthZTableOps, AuthZTagOps,
-            AuthZViewOps, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
+            AuthZViewOps, Authorized, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogTableAction, CatalogTagAction, CatalogViewAction, CatalogWarehouseAction,
             GrantResource, GrantSpec, RequireTagActionError, emit_bootstrap_grants_async,
@@ -618,7 +618,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 event_ctx.action().clone(),
             )
             .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let (tag_definition, bootstrap_grants) = apply_create_tag_definition::<A, C>(
@@ -668,7 +669,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authz_result =
             authorize_list_tag_definitions::<A, C>(authorizer, catalog_state, &event_ctx, query)
                 .await;
-        let (_event_ctx, tag_definitions) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, tag_definitions) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(tag_definitions.into())
     }
 
@@ -691,7 +693,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authz_result =
             authorize_get_tag_definition::<A, C>(authorizer, catalog_state, &event_ctx, project_id)
                 .await;
-        let (_event_ctx, tag_definition) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, tag_definition) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(tag_definition)
     }
 
@@ -720,7 +723,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             query,
         )
         .await;
-        let (_event_ctx, attachments) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, attachments) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(attachments.into())
     }
 
@@ -757,7 +761,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &project_id,
         )
         .await;
-        let (event_ctx, current) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, current) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let (tag_definition, allowed_values) =
@@ -794,7 +799,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &project_id,
         )
         .await;
-        let (event_ctx, current) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, current) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let tag_definition = apply_delete_tag_definition::<A, C>(
@@ -838,7 +844,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
         let catalog_state = context.v1_state.catalog;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let AppliedTagResult {
@@ -876,7 +883,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             authorize_delete_warehouse_tag(&context.v1_state, &event_ctx, &project_id, &tag_name)
                 .await;
         let catalog_state = context.v1_state.catalog;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let removed = apply_delete_tag_from_target::<C>(catalog_state, change)
@@ -911,7 +919,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             query.effective(),
         )
         .await;
-        let (_event_ctx, tags) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, tags) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(tags)
     }
 
@@ -945,7 +954,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
         let catalog_state = context.v1_state.catalog;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let AppliedTagResult {
@@ -990,7 +1000,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
         let catalog_state = context.v1_state.catalog;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let removed = apply_delete_tag_from_target::<C>(catalog_state, change)
@@ -1028,7 +1039,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             query.effective(),
         )
         .await;
-        let (_event_ctx, tags) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, tags) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(tags)
     }
 
@@ -1062,7 +1074,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             request.value.as_deref(),
         )
         .await;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let AppliedTagResult {
@@ -1107,7 +1120,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &tag_name,
         )
         .await;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let removed = apply_delete_tag_from_target::<C>(catalog_state, change)
@@ -1145,7 +1159,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             query.effective(),
         )
         .await;
-        let (_event_ctx, tags) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, tags) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(tags)
     }
 
@@ -1182,7 +1197,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             request.value.as_deref(),
         )
         .await;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let AppliedTagResult {
@@ -1229,7 +1245,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &tag_name,
         )
         .await;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let removed = apply_delete_tag_from_target::<C>(catalog_state, change)
@@ -1269,7 +1286,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             query.effective(),
         )
         .await;
-        let (_event_ctx, tags) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, tags) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(tags)
     }
 
@@ -1294,7 +1312,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
         let authz_result =
             authorize_list_column_tags(&context.v1_state, &event_ctx, table_id, &project_id).await;
-        let (_event_ctx, columns) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, columns) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(columns)
     }
 
@@ -1328,7 +1347,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             request.value.as_deref(),
         )
         .await;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let AppliedTagResult {
@@ -1373,7 +1393,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &tag_name,
         )
         .await;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let removed = apply_delete_tag_from_target::<C>(catalog_state, change)
@@ -1411,7 +1432,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             query.effective(),
         )
         .await;
-        let (_event_ctx, tags) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, tags) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(tags)
     }
 
@@ -1445,7 +1467,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             request.value.as_deref(),
         )
         .await;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let AppliedTagResult {
@@ -1490,7 +1513,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &tag_name,
         )
         .await;
-        let (event_ctx, change) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, change) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let removed = apply_delete_tag_from_target::<C>(catalog_state, change)
@@ -1528,7 +1552,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             query.effective(),
         )
         .await;
-        let (_event_ctx, tags) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, tags) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         Ok(tags)
     }
 }

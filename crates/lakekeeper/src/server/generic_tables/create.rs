@@ -29,7 +29,7 @@ use crate::{
         GenericTableCreation, GenericTableId, Result, SecretStore, State, TabularId,
         TabularIdentBorrowed, TabularListFlags, Transaction, WarehouseId,
         authz::{
-            Authorizer, CatalogNamespaceAction, CatalogWarehouseAction, GrantResource,
+            Authorized, Authorizer, CatalogNamespaceAction, CatalogWarehouseAction, GrantResource,
             emit_bootstrap_grants_async, require_file_takeover, write_bootstrap_grants,
         },
         events::{APIEventContext, EventDispatcher, context::ResolvedNamespace},
@@ -238,7 +238,9 @@ async fn authorize_location_with_files<C: CatalogStore, A: Authorizer, S: Secret
         warehouse_scope,
     )
     .await;
-    let Err(refusal) = event_ctx.record_authorization_result(authz_result) else {
+    let Err(refusal) =
+        event_ctx.record_authorization_result(authz_result.map(Authorized::decisions_not_carried))
+    else {
         return Ok(());
     };
     // The insert refuses a name in use with 409 whatever the decision, so a re-create gets that.
@@ -307,7 +309,8 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
             namespace,
             action,
         )
-        .await,
+        .await
+        .map(Authorized::decisions_not_carried),
     )?;
     let warehouse_scope = namespace_scope.to_warehouse_scope();
     let (warehouse, ns_hierarchy) = namespace_scope.into_parts();

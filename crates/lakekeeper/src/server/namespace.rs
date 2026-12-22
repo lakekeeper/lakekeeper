@@ -8,6 +8,8 @@ use itertools::Itertools;
 use lakekeeper_io::{LakekeeperStorage as _, Location, RemoveEmptyDirectoryOutcome};
 use serde::Deserialize as _;
 
+use crate::service::authz::Authorized;
+
 mod create;
 mod list;
 
@@ -104,8 +106,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let v1_state = state.v1_state.clone();
         let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (can_list_everything, warehouse)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (can_list_everything, warehouse)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let (idents, ids, next_page_token) = server::fetch_until_full_page::<_, _, _, C>(
@@ -300,8 +302,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
 
-        let (event_ctx, (warehouse, parent_namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, parent_namespace)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         let event_ctx = match (&parent_namespace, event_ctx) {
             (Some(parent_namespace), NamespaceOrWarehouseAPIContext::Namespace(ctx)) => NamespaceOrWarehouseAPIContext::Namespace(ctx
@@ -435,8 +437,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await
         .map(NamespaceDecisionScope::into_parts);
 
-        let (event_ctx, (warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
@@ -487,7 +489,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await
         .map(NamespaceDecisionScope::into_parts);
 
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         Ok(())
     }
@@ -557,7 +560,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             event_ctx.action().clone(),
         )
         .await;
-        let (event_ctx, namespace) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, namespace) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let authorizer = state.v1_state.authz;
         // Namespaces have no soft-deleted state, so a recursive delete hard-deletes every
         // tabular below, dropped ones included.
@@ -704,8 +708,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await
         .map(NamespaceDecisionScope::into_parts);
 
-        let (event_ctx, (warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,

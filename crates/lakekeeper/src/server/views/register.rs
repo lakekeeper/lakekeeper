@@ -25,8 +25,8 @@ use crate::{
         ArcResolvedWarehouse, CatalogIdempotencyOps, CatalogStore, CatalogViewOps,
         NamespaceHierarchy, NamespaceId, Result, SecretStore, State, Transaction, ViewId,
         authz::{
-            Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
-            GrantSpec, emit_bootstrap_grants_async,
+            Authorized, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
+            CatalogWarehouseAction, GrantSpec, emit_bootstrap_grants_async,
         },
         events::{
             APIEventContext, DecidedAuthorization,
@@ -286,8 +286,9 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
             action.clone(),
         )
         .await;
-    let (event_ctx, namespace) = event_ctx
-        .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
+    let (event_ctx, namespace) = event_ctx.record_decided_authorization(Ok(
+        DecidedAuthorization::new(action, authz_result.map(Authorized::decisions_not_carried)),
+    ))?;
     let (_, namespace) = namespace.into_parts();
 
     // Security: an engine owner property (e.g. `trino.run-as-owner`) names the user an engine

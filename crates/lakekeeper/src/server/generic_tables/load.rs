@@ -15,7 +15,7 @@ use crate::{
     service::{
         CachePolicy, CatalogGenericTableOps, CatalogStore, Result, SecretStore, State,
         TabularIdentBorrowed, TabularListFlags, Transaction,
-        authz::{AuthZGenericTableOps as _, Authorizer, CatalogGenericTableAction},
+        authz::{AuthZGenericTableOps as _, Authorized, Authorizer, CatalogGenericTableAction},
         events::{APIEventContext, context::ResolvedGenericTable},
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
         storage::VendEndpoint,
@@ -72,8 +72,8 @@ pub(super) async fn load_generic_table<C: CatalogStore, A: Authorizer + Clone, S
             .await
     }
     .await;
-    let (event_ctx, (generic_table, storage_permissions)) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (generic_table, storage_permissions)) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
     let (warehouse, _, gt_tabular) = generic_table.into_parts();
 
     // Load by the authz-resolved id, not by (namespace_id, name). Closes the

@@ -6,7 +6,7 @@ use crate::{
     server::{require_warehouse_id, tables::validate_table_or_view_ident},
     service::{
         CatalogStore, Result, SecretStore, State,
-        authz::{Authorizer, CatalogViewAction},
+        authz::{Authorized, Authorizer, CatalogViewAction},
         events::APIEventContext,
     },
 };
@@ -38,7 +38,7 @@ pub async fn view_exists<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         event_ctx.action().clone(),
     )
     .await;
-    event_ctx.record_authorization_result(authz_result)?;
+    event_ctx.record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     Ok(())
 }

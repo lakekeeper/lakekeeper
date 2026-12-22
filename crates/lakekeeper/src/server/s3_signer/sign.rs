@@ -29,8 +29,9 @@ use crate::{
         ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
-            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
-            CatalogWarehouseAction, RefusalAnsweredAsNotFound, RequireTableActionError,
+            Authorized, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
+            CatalogTableAction, CatalogWarehouseAction, RefusalAnsweredAsNotFound,
+            RequireTableActionError,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource as _,
@@ -300,7 +301,9 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     event_ctx.action().clone(),
                 )
                 .await;
-                let (_event_ctx, gt_info) = event_ctx.record_authorization_result(authz_result)?;
+                let (_event_ctx, gt_info) = event_ctx.record_authorization_result(
+                    authz_result.map(Authorized::decisions_not_carried),
+                )?;
                 (gt_info.location, gt_info.tabular_id.to_string())
             }
             ResolvedSignable::Iceberg(table_info) => {
@@ -324,8 +327,9 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     event_ctx.action().clone(),
                 )
                 .await;
-                let (_event_ctx, table_info) =
-                    event_ctx.record_authorization_result(authz_result)?;
+                let (_event_ctx, table_info) = event_ctx.record_authorization_result(
+                    authz_result.map(Authorized::decisions_not_carried),
+                )?;
                 (table_info.location, table_info.tabular_id.to_string())
             }
         };

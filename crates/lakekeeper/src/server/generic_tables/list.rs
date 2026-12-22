@@ -20,8 +20,8 @@ use crate::{
         CachePolicy, CatalogGenericTableOps, CatalogStore, GenericTableId, GenericTableListEntry,
         Result, SecretStore, State, TabularId,
         authz::{
-            AuthZGenericTableOps, Authorizer, AuthzNamespaceOps, CatalogGenericTableAction,
-            CatalogNamespaceAction,
+            AuthZGenericTableOps, Authorized, Authorizer, AuthzNamespaceOps,
+            CatalogGenericTableAction, CatalogNamespaceAction,
         },
         events::{
             APIEventContext,
@@ -60,7 +60,8 @@ pub(super) async fn list_generic_tables<C: CatalogStore, A: Authorizer + Clone, 
             namespace,
             CatalogNamespaceAction::ListGenericTables,
         )
-        .await,
+        .await
+        .map(Authorized::decisions_not_carried),
     )?;
     let batch = namespace_scope.to_batch();
 

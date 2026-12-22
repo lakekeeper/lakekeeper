@@ -24,7 +24,7 @@ use crate::{
         COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogStore, CatalogViewOps, Result,
         SecretStore, State, TabularId, Transaction, ViewId, WarehouseId,
         authz::{
-            Authorizer, CatalogNamespaceAction, GrantResource, GrantSpec,
+            Authorized, Authorizer, CatalogNamespaceAction, GrantResource, GrantSpec,
             emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
@@ -98,8 +98,8 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     .await
     .map(NamespaceDecisionScope::into_parts);
 
-    let (event_ctx, (warehouse, ns_hierarchy)) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),
