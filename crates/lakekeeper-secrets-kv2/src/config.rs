@@ -254,8 +254,24 @@ fn format_extract_error(error: figment::Error) -> String {
 /// Reads the configured text of Vault credentials directly from the
 /// environment. Figment parses unprefixed values before they reach the
 /// deserializer, which would rewrite numeric values such as `00123` or `1.50`.
+/// Quoted strings keep Figment's decoding so existing quoted environment
+/// values continue to work.
 struct RawKV2SecretEnv {
     prefix: &'static str,
+}
+
+fn raw_secret_env_value(value: String) -> figment::value::Value {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && let Ok(figment::value::Value::String(_, decoded)) =
+            value.parse::<figment::value::Value>()
+    {
+        return figment::value::Value::from(decoded);
+    }
+    // Keep unquoted values (e.g. `00123`, `1.50`, `true`) as exact text.
+    figment::value::Value::from(value)
 }
 
 impl figment::Provider for RawKV2SecretEnv {
@@ -274,7 +290,7 @@ impl figment::Provider for RawKV2SecretEnv {
                 .strip_prefix("kv2.")
                 .filter(|field| matches!(*field, "password" | "secret_id"))
             {
-                kv2.insert(field.to_string(), figment::value::Value::from(value));
+                kv2.insert(field.to_string(), raw_secret_env_value(value));
             }
         }
         let mut dict = figment::value::Dict::new();
@@ -671,6 +687,101 @@ mod tests {
                     secret_id: "1.50".into(),
                 })
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_decodes_quoted_password() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
+            jail.set_env("LAKEKEEPER_TEST__KV2__PASSWORD", "\"test-password\"");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.password, Some("test-password".to_string()));
+            assert_eq!(
+                config.credentials(),
+                Ok(KV2Credentials::Userpass {
+                    user: "test-user".into(),
+                    password: "test-password".into(),
+                })
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_decodes_quoted_numeric_secret_id() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+            jail.set_env("LAKEKEEPER_TEST__KV2__AUTH_METHOD", "approle");
+            jail.set_env("LAKEKEEPER_TEST__KV2__ROLE_ID", "role-id");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_ID", "\"00123\"");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.secret_id, Some("00123".to_string()));
+            assert_eq!(
+                config.credentials(),
+                Ok(KV2Credentials::AppRole {
+                    role_id: "role-id".into(),
+                    secret_id: "00123".into(),
+                })
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_decodes_escaped_quote_in_password() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
+            jail.set_env("LAKEKEEPER_TEST__KV2__PASSWORD", "\"pa\\\"ss\"");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.password, Some("pa\"ss".to_string()));
+            assert_eq!(
+                config.credentials(),
+                Ok(KV2Credentials::Userpass {
+                    user: "test-user".into(),
+                    password: "pa\"ss".into(),
+                })
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_preserves_boolean_and_negative_zero_text() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
+            jail.set_env("LAKEKEEPER_TEST__KV2__PASSWORD", "true");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.password, Some("true".to_string()));
+            Ok(())
+        });
+
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
+            jail.set_env("LAKEKEEPER_TEST__KV2__AUTH_METHOD", "approle");
+            jail.set_env("LAKEKEEPER_TEST__KV2__ROLE_ID", "role-id");
+            jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_ID", "-0");
+
+            let config = get_config().kv2.unwrap();
+            assert_eq!(config.secret_id, Some("-0".to_string()));
             Ok(())
         });
     }
