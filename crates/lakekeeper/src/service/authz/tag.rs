@@ -8,7 +8,7 @@ use crate::{
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogTagAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            IsAllowedActionError, MustUse, RefusingDecisions, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
@@ -66,6 +66,10 @@ impl AuthZCannotSeeTag {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeTag {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotSeeTag {
             tag_definition_id,
@@ -101,6 +105,10 @@ impl AuthZTagActionForbidden {
     }
 }
 impl AuthorizationFailureSource for AuthZTagActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZTagActionForbidden {
             tag_definition_id,

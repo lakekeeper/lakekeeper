@@ -22,7 +22,7 @@ use crate::{
             AuthZCannotSeeAnonymousNamespace, AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace,
             AuthZCannotSeeTable, AuthZCannotSeeTableLocation, AuthZCannotSeeView,
             AuthZCannotUseWarehouseId, AuthZTableActionForbidden, AuthZUserActionForbidden,
-            AuthZWarehouseActionForbidden, RequireGenericTableActionError,
+            AuthZWarehouseActionForbidden, RefusingDecisions, RequireGenericTableActionError,
             RequireNamespaceActionError, RequireProjectActionError, RequireRoleActionError,
             RequireServerActionError, RequireTableActionError, RequireTagActionError,
             RequireViewActionError, RequireWarehouseActionError,
@@ -69,6 +69,10 @@ impl AuthorizationCountMismatch {
     }
 }
 impl AuthorizationFailureSource for AuthorizationCountMismatch {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthorizationCountMismatch {
             expected_authorizations,
@@ -104,6 +108,10 @@ impl CannotInspectPermissions {
     }
 }
 impl AuthorizationFailureSource for CannotInspectPermissions {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::forbidden(self.to_string(), "CannotInspectPermissions", None)
     }
@@ -126,6 +134,10 @@ impl AuthzBadRequest {
     }
 }
 impl AuthorizationFailureSource for AuthzBadRequest {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::forbidden(self.to_string(), "AuthzBadRequest", None)
     }
@@ -235,6 +247,10 @@ impl MalformedRoleAssignment {
     }
 }
 impl AuthorizationFailureSource for MalformedRoleAssignment {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::internal(self.reason, "MalformedRoleAssignment", Some(self.source))
     }
@@ -315,6 +331,10 @@ impl Display for AuthorizationBackendUnavailable {
 }
 
 impl AuthorizationFailureSource for AuthorizationBackendUnavailable {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::builder()
             .r#type("AuthorizationBackendError")
@@ -364,6 +384,10 @@ impl AuthorizationInternalError {
 }
 
 impl AuthorizationFailureSource for AuthorizationInternalError {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::internal(
             "Authorization failed due to an internal error",
@@ -386,36 +410,41 @@ pub struct RefusalAnsweredAsNotFound {
     answer: Box<AuthZError>,
     reason: AuthorizationFailureReason,
     failure_entity_type: Option<EntityType>,
+    refused_by: Option<RefusingDecisions>,
 }
 
 impl RefusalAnsweredAsNotFound {
     /// A refusal for `reason` on an entity of type `failure_entity_type`, or on the entity
-    /// `answer` names if `None`, answered with what `answer` answers.
+    /// `answer` names if `None`, answered with what `answer` answers. `refused_by` holds the
+    /// decisions that refused, `None` for a missing object.
     pub(crate) fn new(
         answer: impl Into<AuthZError>,
         reason: AuthorizationFailureReason,
         failure_entity_type: Option<EntityType>,
+        refused_by: Option<RefusingDecisions>,
     ) -> Self {
         Self {
             answer: Box::new(answer.into()),
             reason,
             failure_entity_type,
+            refused_by,
         }
     }
 
     /// "Task not found" for the task `task_id`, refused for `reason` on an entity of type
     /// `failure_entity_type` that decides on the task: the task itself, its warehouse or its
-    /// tabular.
+    /// tabular. `refused_by` holds the decisions that refused, `None` for a missing task.
     pub(crate) fn task_not_found(
         task_id: TaskId,
         reason: AuthorizationFailureReason,
         failure_entity_type: EntityType,
+        refused_by: Option<RefusingDecisions>,
     ) -> Self {
         let answer = TaskNotFoundError {
             task_id,
             stack: Vec::new(),
         };
-        Self::new(answer, reason, Some(failure_entity_type))
+        Self::new(answer, reason, Some(failure_entity_type), refused_by)
     }
 }
 
@@ -425,6 +454,9 @@ impl AuthorizationFailureSource for RefusalAnsweredAsNotFound {
     }
     fn failure_entity_type(&self) -> Option<EntityType> {
         self.failure_entity_type
+    }
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        self.refused_by.as_ref()
     }
     fn into_error_model(self) -> ErrorModel {
         self.answer.into_error_model()
@@ -440,7 +472,8 @@ pub(crate) fn refusal_on(entity_type: EntityType, refusal: AuthZError) -> AuthZE
     if !reason.is_definitive() || refusal.failure_entity_type().is_some() {
         return refusal;
     }
-    RefusalAnsweredAsNotFound::new(refusal, reason, Some(entity_type)).into()
+    let refused_by = refusal.refusing_decisions().cloned();
+    RefusalAnsweredAsNotFound::new(refusal, reason, Some(entity_type), refused_by).into()
 }
 
 /// The answer of a refusal on the tabular, of type `tabular`, of the task `task_id`: a tabular
@@ -455,7 +488,14 @@ pub(crate) fn answer_for_task(
         reason @ (AuthorizationFailureReason::ResourceNotFound
         | AuthorizationFailureReason::CannotSeeResource) => {
             let failure_entity_type = refusal.failure_entity_type().unwrap_or(tabular);
-            RefusalAnsweredAsNotFound::task_not_found(task_id, reason, failure_entity_type).into()
+            let refused_by = refusal.refusing_decisions().cloned();
+            RefusalAnsweredAsNotFound::task_not_found(
+                task_id,
+                reason,
+                failure_entity_type,
+                refused_by,
+            )
+            .into()
         }
         _ => refusal,
     }
@@ -473,7 +513,8 @@ pub(crate) fn answer_for_cancelled_task(
         reason @ (AuthorizationFailureReason::ResourceNotFound
         | AuthorizationFailureReason::CannotSeeResource) => {
             let failure_entity_type = refusal.failure_entity_type().unwrap_or(tabular);
-            AuthZCannotCancelTask::new(task_id, reason, failure_entity_type).into()
+            let refused_by = refusal.refusing_decisions().cloned();
+            AuthZCannotCancelTask::new(task_id, reason, failure_entity_type, refused_by).into()
         }
         _ => refusal,
     }
@@ -488,6 +529,7 @@ pub struct AuthZCannotCancelTask {
     task_id: TaskId,
     reason: AuthorizationFailureReason,
     failure_entity_type: EntityType,
+    refused_by: Option<RefusingDecisions>,
 }
 
 impl AuthZCannotCancelTask {
@@ -496,11 +538,13 @@ impl AuthZCannotCancelTask {
         task_id: TaskId,
         reason: AuthorizationFailureReason,
         failure_entity_type: EntityType,
+        refused_by: Option<RefusingDecisions>,
     ) -> Self {
         Self {
             task_id,
             reason,
             failure_entity_type,
+            refused_by,
         }
     }
 }
@@ -511,6 +555,9 @@ impl AuthorizationFailureSource for AuthZCannotCancelTask {
     }
     fn failure_entity_type(&self) -> Option<EntityType> {
         Some(self.failure_entity_type)
+    }
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        self.refused_by.as_ref()
     }
     fn into_error_model(self) -> ErrorModel {
         let task_id = self.task_id;
@@ -693,6 +740,58 @@ delegate_authorization_failure_source!(AuthZError => {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::{
+        authz::{AuthorizationDecision, DeterminingFactor, PolicyEffect},
+        events::AuthorizationFailureReason::CannotSeeResource,
+    };
+
+    /// A refusal for `reason` on the entity the record names, refused by `refused_by`.
+    fn refusal_with_decisions(
+        reason: AuthorizationFailureReason,
+        refused_by: &RefusingDecisions,
+    ) -> AuthZError {
+        let answer = TaskNotFoundError {
+            task_id: TaskId::from(uuid::Uuid::nil()),
+            stack: Vec::new(),
+        };
+        RefusalAnsweredAsNotFound::new(answer, reason, None, Some(refused_by.clone())).into()
+    }
+
+    #[test]
+    fn test_a_refusal_that_stands_in_for_another_carries_its_refusing_decisions() {
+        let refused_by = RefusingDecisions {
+            decisions: vec![AuthorizationDecision::new(
+                false,
+                vec![DeterminingFactor::Policy {
+                    policy_id: "refusing".to_string(),
+                    name: None,
+                    effect: PolicyEffect::Forbid,
+                    source: None,
+                }],
+            )],
+            object_position: Some(1),
+        };
+        let task_id = TaskId::from(uuid::Uuid::nil());
+        let hidden = || refusal_with_decisions(CannotSeeResource, &refused_by);
+
+        let on_namespace = refusal_on(
+            EntityType::Namespace,
+            refusal_with_decisions(AuthorizationFailureReason::ActionForbidden, &refused_by),
+        );
+        assert!(matches!(
+            on_namespace,
+            AuthZError::RefusalAnsweredAsNotFound(_)
+        ));
+        assert_eq!(on_namespace.refusing_decisions(), Some(&refused_by));
+
+        let task = answer_for_task(task_id, hidden(), EntityType::Table);
+        assert_eq!(task.to_failure_reason(), CannotSeeResource);
+        assert_eq!(task.refusing_decisions(), Some(&refused_by));
+
+        let cancel = answer_for_cancelled_task(task_id, hidden(), EntityType::Table);
+        assert!(matches!(cancel, AuthZError::AuthZCannotCancelTask(_)));
+        assert_eq!(cancel.refusing_decisions(), Some(&refused_by));
+    }
 
     fn internal_error() -> AuthorizationInternalError {
         AuthorizationInternalError::new(std::io::Error::other("secret internal detail"))

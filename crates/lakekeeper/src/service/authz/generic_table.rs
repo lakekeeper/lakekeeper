@@ -13,7 +13,7 @@ use crate::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogGenericTableAction,
-            IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
+            IsAllowedActionError, MustUse, ReadsGrants, RefusingDecisions, UserOrRole,
             load_chain::decide_load_chain,
             tabular::{
                 GenericTableKind, are_allowed_actions_in_batch, are_allowed_actions_on_scope_arr,
@@ -129,6 +129,10 @@ impl AuthZCannotSeeGenericTable {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeGenericTable {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotSeeGenericTable {
             warehouse_id,
@@ -179,6 +183,10 @@ impl AuthZGenericTableActionForbidden {
     }
 }
 impl AuthorizationFailureSource for AuthZGenericTableActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZGenericTableActionForbidden {
             warehouse_id,

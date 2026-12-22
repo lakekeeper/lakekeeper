@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod context;
 pub mod dispatch;
+pub(crate) mod entry_decisions;
 pub mod publisher;
 pub mod types;
 

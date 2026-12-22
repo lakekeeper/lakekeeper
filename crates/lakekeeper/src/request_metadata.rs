@@ -21,7 +21,7 @@ use crate::{
     service::{
         ArcProjectId, ArcRoleIdent, TabularId,
         authn::{Actor, InternalActor, PrincipalDetails},
-        authz::{InstanceAdminAuthorizer, UserOrRole},
+        authz::{InstanceAdminAuthorizer, RefusingDecisions, UserOrRole},
         events::{AuthorizationFailureReason, AuthorizationFailureSource},
         idempotency::IdempotencyKey,
     },
@@ -194,6 +194,10 @@ pub struct RequestMetadata {
 )]
 pub struct ProjectIdMissing;
 impl AuthorizationFailureSource for ProjectIdMissing {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         AuthorizationFailureReason::InvalidRequestData
     }

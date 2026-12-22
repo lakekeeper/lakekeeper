@@ -12,7 +12,7 @@ use crate::{
             AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
             Authorizer, AuthzBadRequest, BackendUnavailableOrCountMismatch,
             CannotInspectPermissions, CatalogWarehouseAction, IsAllowedActionError, MustUse,
-            RefusalAnsweredAsNotFound, UserOrRole,
+            RefusalAnsweredAsNotFound, RefusingDecisions, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
             hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
             tabular::missing_tabular_answer,
@@ -75,6 +75,10 @@ impl AuthZCannotListAllTasks {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotListAllTasks {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotListAllTasks { warehouse_id } = self;
         ErrorModel::forbidden(
@@ -128,6 +132,10 @@ impl AuthZCannotUseWarehouseId {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotUseWarehouseId {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotUseWarehouseId {
             warehouse_id,
@@ -170,6 +178,10 @@ impl AuthZWarehouseActionForbidden {
     }
 }
 impl AuthorizationFailureSource for AuthZWarehouseActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZWarehouseActionForbidden {
             warehouse_id,
@@ -457,7 +469,14 @@ fn answer_like_object_below(
             MissingObject::below_warehouse(warehouse_id, tabular, hidden),
         ),
         ObjectBelowWarehouse::Task(task_id) => {
-            RefusalAnsweredAsNotFound::task_not_found(task_id, reason, EntityType::Warehouse).into()
+            let refused_by = warehouse.refusing_decisions().cloned();
+            RefusalAnsweredAsNotFound::task_not_found(
+                task_id,
+                reason,
+                EntityType::Warehouse,
+                refused_by,
+            )
+            .into()
         }
     }
 }

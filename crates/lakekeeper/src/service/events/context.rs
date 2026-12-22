@@ -25,15 +25,17 @@ use crate::{
         TableInfo, TabularId, TagDefinitionId, UserId, ViewIdentOrId, ViewInfo,
         authn::ArcUserId,
         authz::{
-            ActionDescriptor, CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
-            EventAction, PrincipalScope, PrivilegeScope, ResourceType, RootLevelGrants,
-            UserOrRoleId,
+            ActionDescriptor, Authorized, CatalogGenericTableAction, CatalogTableAction,
+            CatalogViewAction, EventAction, PrincipalScope, PrivilegeScope, ResourceType,
+            RootLevelGrants, UserOrRoleId,
         },
         events::{
             Authorization, AuthorizationError, AuthorizationFailedEvent,
             AuthorizationFailureReason, AuthorizationFailureSource, AuthorizationSucceededEvent,
-            EventDispatcher, IdempotentReplayEvent, backends::audit::SubjectRecord,
+            EventDispatcher, IdempotentReplayEvent,
+            backends::audit::SubjectRecord,
             dispatch::dispatch_inline_or_spawn,
+            entry_decisions::{DecisionsForEntries, RecordEntries, add_decisions_to_entries},
         },
         idempotency::IdempotencyKey,
         storage::StoragePermissions,
@@ -1349,6 +1351,9 @@ where
     /// where the audit-relevant unit of work is each inner check, not the
     /// wrapping API call. When unset, the emit path synthesises one entry
     /// per (entity, action) pair from the context's existing fields.
+    ///
+    /// The given entries keep their own factors and errors. The record call adds those of the
+    /// decisions it is handed that are about none of the record's objects, and a refusal's.
     pub fn set_authorizations(&mut self, authorizations: Vec<Authorization>) {
         self.authorizations_override = Some(authorizations);
     }
@@ -1440,17 +1445,17 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     {
         match result {
             Ok(value) => {
+                // shortcut: no caller hands its decisions to the record yet; the result holds an
+                // `Authorized` once the callers do.
+                let authorized = Authorized::decisions_not_carried(value);
                 let entities = Arc::new(self.user_provided_entity.event_entities());
                 let actions = Arc::new(self.action.event_actions());
-                let authorizations =
-                    Arc::new(self.authorizations_override.clone().unwrap_or_else(|| {
-                        synthesise_authorizations(
-                            &entities,
-                            &actions,
-                            self.for_principal_override.as_ref(),
-                            Some(true),
-                        )
-                    }));
+                let authorizations = Arc::new(self.authorizations(
+                    &entities,
+                    &actions,
+                    Some(true),
+                    authorized.decisions_for_entries(),
+                ));
                 let event = AuthorizationSucceededEvent {
                     request_metadata: self.request_metadata.clone(),
                     occurred_at: chrono::Utc::now(),
@@ -1463,7 +1468,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
                 dispatch_inline_or_spawn(async move {
                     dispatcher.authorization_succeeded(event).await;
                 });
-                Ok((self.into(), value))
+                Ok((self.into(), authorized.into_recorded_value()))
             }
             Err(e) => Err(self.emit_authz_failure_event(e)),
         }
@@ -1544,9 +1549,49 @@ pub fn authz_to_error_no_audit(error: impl AuthorizationFailureSource) -> ErrorM
 impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzState>
     APIEventContext<P, T, A, Z>
 {
+    /// The record's entries: those given with [`Self::set_authorizations`], or one per entity
+    /// and action with `allowed`. Each carries the decisions of `carried` that are about its
+    /// object; when they do not match the record's objects, none.
+    fn authorizations(
+        &self,
+        entities: &EventEntities,
+        actions: &[ActionDescriptor],
+        allowed: Option<bool>,
+        carried: DecisionsForEntries<'_>,
+    ) -> Vec<Authorization> {
+        let (mut entries, layout) = match &self.authorizations_override {
+            Some(given) => (given.clone(), RecordEntries::Given),
+            None => (
+                synthesise_authorizations(
+                    entities,
+                    actions,
+                    self.for_principal_override.as_ref(),
+                    allowed,
+                ),
+                RecordEntries::PerObject {
+                    objects: entities.entities.len(),
+                },
+            ),
+        };
+        let matched = add_decisions_to_entries(&mut entries, layout, carried);
+        debug_assert!(
+            matched.is_ok(),
+            "the decisions do not match the objects of the record: {matched:?}"
+        );
+        entries
+    }
+
     fn emit_authz_failure_event(&self, error: impl AuthorizationFailureSource) -> ErrorModel {
         let failure_reason = error.to_failure_reason();
         let failure_entity_type = error.failure_entity_type();
+        let entities = Arc::new(self.user_provided_entity.event_entities());
+        let actions = Arc::new(self.action.event_actions());
+        let authorizations = Arc::new(self.authorizations(
+            &entities,
+            &actions,
+            synthesised_allowed_for_failure(&failure_reason),
+            DecisionsForEntries::Refused(error.refusing_decisions()),
+        ));
         let mut error = error.into_error_model();
 
         // The audit record carries the same denial in more detail. Suppress the plain error
@@ -1555,7 +1600,6 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
             error.skip_log = true;
         }
 
-        let entities = Arc::new(self.user_provided_entity.event_entities());
         // The entity that failed is worth naming only when the record does not name it.
         let failure_entity_type = failure_entity_type.filter(|failed| {
             !entities
@@ -1563,16 +1607,6 @@ impl<T: ResolutionState, A: APIEventActions, P: UserProvidedEntity, Z: AuthzStat
                 .iter()
                 .any(|entity| entity.entity_type == *failed)
         });
-        let actions = Arc::new(self.action.event_actions());
-        let synthesised_allowed = synthesised_allowed_for_failure(&failure_reason);
-        let authorizations = Arc::new(self.authorizations_override.clone().unwrap_or_else(|| {
-            synthesise_authorizations(
-                &entities,
-                &actions,
-                self.for_principal_override.as_ref(),
-                synthesised_allowed,
-            )
-        }));
         let event = AuthorizationFailedEvent {
             request_metadata: self.request_metadata.clone(),
             occurred_at: chrono::Utc::now(),

@@ -16,6 +16,7 @@ use crate::{
     },
     service::{
         ArcProjectId, CatalogBackendError, DatabaseIntegrityError, Result,
+        authz::RefusingDecisions,
         define_transparent_error,
         events::{AuthorizationFailureReason, AuthorizationFailureSource},
         impl_error_stack_methods, impl_from_with_detail,
@@ -116,6 +117,10 @@ pub struct NoWarehouseTaskError {
 }
 
 impl AuthorizationFailureSource for NoWarehouseTaskError {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         AuthorizationFailureReason::InvalidRequestData
     }

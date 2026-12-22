@@ -15,7 +15,7 @@ use crate::{
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
             CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError, MustUse,
-            UserOrRole,
+            RefusingDecisions, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
             decided_together,
             hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
@@ -136,6 +136,10 @@ impl From<NamespaceNotFound> for AuthZCannotSeeNamespace {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeNamespace {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         if self.internal_resource_not_found {
             AuthorizationFailureReason::ResourceNotFound
@@ -195,6 +199,10 @@ impl AuthZCannotSeeAnonymousNamespace {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeAnonymousNamespace {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         if self.internal_resource_not_found {
             AuthorizationFailureReason::ResourceNotFound
@@ -240,6 +248,10 @@ impl AuthZNamespaceActionForbidden {
 }
 
 impl AuthorizationFailureSource for AuthZNamespaceActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         AuthorizationFailureReason::ActionForbidden
     }

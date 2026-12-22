@@ -14,6 +14,7 @@ use crate::{
         InvalidPaginationToken, ProjectIdNotFoundError, ResultCountMismatch, RoleId, RoleIdent,
         RoleProviderId, RoleSourceId, SYSTEM_ROLE_PROVIDER_ID, SystemRoleSeederCap, SystemRoleSpec,
         Transaction, UserId, WriteTransaction,
+        authz::RefusingDecisions,
         cache_invalidation::{CacheDomain, CacheKey},
         catalog_store::{
             define_version_newtype,
@@ -1324,6 +1325,10 @@ impl_authorization_failure_source!(CreateRoleError => InternalCatalogError);
 impl_authorization_failure_source!(ListRolesError => InternalCatalogError);
 impl_authorization_failure_source!(GetRoleAcrossProjectsError => InternalCatalogError);
 impl crate::service::events::AuthorizationFailureSource for GetRoleInProjectError {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::from(self)
     }

@@ -324,6 +324,10 @@ mod tests {
             self.1.clone()
         }
 
+        fn refusing_decisions(&self) -> Option<&crate::service::authz::RefusingDecisions> {
+            None
+        }
+
         fn into_error_model(self) -> iceberg_ext::catalog::rest::ErrorModel {
             iceberg_ext::catalog::rest::ErrorModel::internal(self.0, "TestAnswer", None)
         }

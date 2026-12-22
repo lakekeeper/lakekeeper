@@ -13,7 +13,7 @@ use crate::{
             AuthZError, AuthorizationBackendUnavailable, AuthorizationCountMismatch,
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogViewAction,
-            IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
+            IsAllowedActionError, MustUse, ReadsGrants, RefusingDecisions, UserOrRole,
             access_check::ActingPrincipal,
             load_chain::decide_load_chain,
             tabular::{
@@ -130,6 +130,10 @@ impl AuthZCannotSeeView {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeView {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotSeeView {
             warehouse_id,
@@ -180,6 +184,10 @@ impl AuthZViewActionForbidden {
     }
 }
 impl AuthorizationFailureSource for AuthZViewActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZViewActionForbidden {
             warehouse_id,

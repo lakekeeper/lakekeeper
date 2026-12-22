@@ -580,8 +580,12 @@ pub(super) fn refusal_for_tasks(
         match task {
             RequestedTask::Missing(task_id) => {
                 let reason = AuthorizationFailureReason::ResourceNotFound;
-                let missing =
-                    RefusalAnsweredAsNotFound::task_not_found(task_id, reason, EntityType::Task);
+                let missing = RefusalAnsweredAsNotFound::task_not_found(
+                    task_id,
+                    reason,
+                    EntityType::Task,
+                    None,
+                );
                 refusals.push((position, Refusal::Hides(missing.into())));
             }
             RequestedTask::Refused(refusal) => refusals.push((position, Refusal::Forbids(refusal))),
@@ -919,6 +923,7 @@ mod tests {
                     missing,
                     ResourceNotFound,
                     EntityType::Task,
+                    None,
                 )
                 .into(),
             )
@@ -959,7 +964,8 @@ mod tests {
                 RefusalAnsweredAsNotFound::task_not_found(
                     of_hidden,
                     CannotSeeResource,
-                    EntityType::Warehouse
+                    EntityType::Warehouse,
+                    None,
                 )
                 .into()
             )
@@ -996,7 +1002,9 @@ mod tests {
                 .unwrap_err()
         };
         let task_not_found = |task_id, reason, failed| {
-            task_answer(RefusalAnsweredAsNotFound::task_not_found(task_id, reason, failed).into())
+            task_answer(
+                RefusalAnsweredAsNotFound::task_not_found(task_id, reason, failed, None).into(),
+            )
         };
 
         let answered = control(vec![

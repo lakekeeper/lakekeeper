@@ -14,7 +14,8 @@ use crate::{
     service::{
         CatalogBackendError, CatalogStore, InvalidPaginationToken, NamespaceId,
         ProjectIdNotFoundError, TabularId, TagDefinitionId, TagId, Transaction, WarehouseId,
-        define_transparent_error, impl_error_stack_methods, impl_from_with_detail,
+        authz::RefusingDecisions, define_transparent_error, impl_error_stack_methods,
+        impl_from_with_detail,
     },
 };
 
@@ -829,6 +830,10 @@ impl From<TagDefinitionReserved> for ErrorModel {
 // definition: the reserved namespace is the decision that refused it, so it is
 // recorded as an authorization failure. Mirrors `SystemRoleImmutable`.
 impl crate::service::events::AuthorizationFailureSource for TagDefinitionReserved {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> crate::service::events::AuthorizationFailureReason {
         crate::service::events::AuthorizationFailureReason::ActionForbidden
     }

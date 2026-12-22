@@ -15,7 +15,7 @@ use crate::{
         UserUpsertMode,
         authz::{
             Authorizer, GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
-            emit_bootstrap_grants_async, write_bootstrap_grants,
+            RefusingDecisions, emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
@@ -288,6 +288,10 @@ impl BootstrapRefused {
 }
 
 impl AuthorizationFailureSource for BootstrapRefused {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         match self {
             Self::Authorizer(error)

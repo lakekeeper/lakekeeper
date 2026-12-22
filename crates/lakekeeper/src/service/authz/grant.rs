@@ -40,6 +40,7 @@ use crate::{
         ApplyGrantsStoreError, CatalogStore, GenericTableId, NamespaceId, ProjectId, TableId,
         TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId, WarehouseId,
         authn::Actor,
+        authz::RefusingDecisions,
         events::{
             EventDispatcher, GrantsChangedEvent,
             types::authorization::{AuthorizationFailureReason, AuthorizationFailureSource},
@@ -732,6 +733,10 @@ impl AuthZGrantActionForbidden {
 }
 
 impl AuthorizationFailureSource for AuthZGrantActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZGrantActionForbidden {
             resource_type,
@@ -814,6 +819,10 @@ impl MalformedGrant {
 }
 
 impl AuthorizationFailureSource for MalformedGrant {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::internal(self.reason, "MalformedGrant", Some(self.source))
     }
@@ -841,6 +850,10 @@ impl GrantNotSupported {
 }
 
 impl AuthorizationFailureSource for GrantNotSupported {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::bad_request(self.reason, "GrantNotSupported", None)
     }
@@ -873,6 +886,10 @@ impl GrantListingNotImplemented {
 }
 
 impl AuthorizationFailureSource for GrantListingNotImplemented {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         ErrorModel::not_implemented(self.reason, "GrantListingNotImplemented", None)
     }
@@ -1217,6 +1234,7 @@ pub trait AuthZGrantOps: Authorizer {
             return Err(RefusalAnsweredAsNotFound::new(
                 unreachable_root,
                 AuthorizationFailureReason::ActionForbidden,
+                None,
                 None,
             )
             .into());

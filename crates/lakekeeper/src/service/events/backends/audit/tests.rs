@@ -1904,6 +1904,74 @@ fn a_denial_is_written_before_the_failure_returns() {
     assert_eq!(records[0]["decision"], "denied");
 }
 
+/// A refusal refused by a decision of the policy `refusing`, which skipped the policy
+/// `skipped`.
+struct RefusedByPolicy(crate::service::authz::RefusingDecisions);
+
+impl crate::service::events::AuthorizationFailureSource for RefusedByPolicy {
+    fn to_failure_reason(&self) -> crate::service::events::AuthorizationFailureReason {
+        crate::service::events::AuthorizationFailureReason::ActionForbidden
+    }
+
+    fn refusing_decisions(&self) -> Option<&crate::service::authz::RefusingDecisions> {
+        Some(&self.0)
+    }
+
+    fn into_error_model(self) -> iceberg_ext::catalog::rest::ErrorModel {
+        iceberg_ext::catalog::rest::ErrorModel::forbidden("refused", "Refused", None)
+    }
+}
+
+/// The record call writes the factors and errors of a refusal's decisions on the entries of
+/// the record.
+#[test]
+fn a_refusal_writes_the_decisions_that_refused_on_its_entries() {
+    let refused_by = crate::service::authz::RefusingDecisions {
+        decisions: vec![crate::service::authz::AuthorizationDecision {
+            allowed: false,
+            determined_by: vec![DeterminingFactor::Policy {
+                policy_id: "refusing".to_string(),
+                name: None,
+                effect: PolicyEffect::Forbid,
+                source: None,
+            }],
+            evaluation_errors: vec![PolicyEvaluationError {
+                policy_id: "skipped".to_string(),
+                name: None,
+                effect: PolicyEffect::Permit,
+                source: None,
+                kind: PolicyEvaluationErrorKind::AttributeDoesNotExist,
+            }],
+        }],
+        object_position: None,
+    };
+    let dispatcher = EventDispatcher::new(vec![Arc::new(AuditEventListener::new())]);
+    let records = emit_and_capture(|| async {
+        let event_ctx = APIEventContext::for_server(
+            Arc::new(fixture_metadata()),
+            dispatcher.clone(),
+            CatalogServerAction::ListUsers,
+            crate::service::ServerId::new_random(),
+        );
+        let _error = event_ctx.record_early_authorization_failure(RefusedByPolicy(refused_by));
+        Ok(())
+    });
+
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0]["authorizations"][0]["determined_by"],
+        serde_json::json!([{ "type": "policy", "policy-id": "refusing", "effect": "forbid" }])
+    );
+    assert_eq!(
+        records[0]["authorizations"][0]["evaluation_errors"],
+        serde_json::json!([{
+            "policy-id": "skipped",
+            "effect": "permit",
+            "kind": "attribute-does-not-exist",
+        }])
+    );
+}
+
 /// An allowed check and a replay are written before `emit_authz` and `emit_idempotent_replay`
 /// return, like a denial.
 #[test]

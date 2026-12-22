@@ -3,6 +3,7 @@ use lakekeeper::{
     service::{
         authz::{
             AuthorizationBackendUnavailable, AuthzBackendErrorOrBadRequest, IsAllowedActionError,
+            RefusingDecisions,
         },
         events::{AuthorizationFailureReason, AuthorizationFailureSource},
     },
@@ -76,6 +77,10 @@ impl From<OpenFGABackendUnavailable> for AuthorizationBackendUnavailable {
     }
 }
 impl AuthorizationFailureSource for OpenFGABackendUnavailable {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         AuthorizationBackendUnavailable::from(self).into_error_model()
     }
@@ -112,6 +117,10 @@ impl ParseOpenFgaEntityError {
 }
 
 impl AuthorizationFailureSource for ParseOpenFgaEntityError {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let err_msg = self.to_string();
         match self {
@@ -230,6 +239,10 @@ impl From<OpenFGAClientError> for OpenFGAError {
 }
 
 impl AuthorizationFailureSource for OpenFGAError {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let err_msg = self.to_string();
         match self {
