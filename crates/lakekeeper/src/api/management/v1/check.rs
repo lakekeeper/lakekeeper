@@ -547,6 +547,7 @@ fn check_to_authorization(
         entity,
         allowed,
         determined_by,
+        evaluation_errors: Vec::new(),
     }
 }
 

@@ -497,6 +497,10 @@ pub struct DecisionRecord<'a> {
     /// The policies or rules that determined the decision. Empty when the authorizer
     /// reports none. The same shape the management API returns for a check.
     pub(crate) determined_by: &'a [crate::service::authz::DeterminingFactor],
+    /// The policies the authorizer skipped for the decision, because evaluating them failed:
+    /// each names the policy as a determining factor does, and what failed. Empty when the
+    /// authorizer reports none.
+    pub(crate) evaluation_errors: &'a [crate::service::authz::PolicyEvaluationError],
 }
 
 /// An `action` object: the wire name and the action's context fields.

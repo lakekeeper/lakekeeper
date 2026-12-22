@@ -37,7 +37,8 @@
         "namespace": "sales"
       },
       "allowed": false,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ],
   "decision": "denied",
