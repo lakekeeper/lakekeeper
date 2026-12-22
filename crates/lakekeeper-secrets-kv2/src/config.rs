@@ -6,6 +6,9 @@ use veil::Redact;
 
 pub static CONFIG: LazyLock<DynAppConfig> = LazyLock::new(get_config);
 
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Deserialize, Serialize, Debug, Default)]
 pub struct DynAppConfig {
     /// Vault connection settings. Required when
@@ -188,8 +191,15 @@ fn get_config() -> DynAppConfig {
 mod tests {
     use super::*;
 
+    fn with_jail(f: impl FnOnce(&mut figment::Jail) -> figment::Result<()>) {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        figment::Jail::expect_with(f);
+    }
+
     fn expect_kv2_config_panic(envs: &[(&str, &str)], expected_error: &str) {
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
@@ -211,7 +221,7 @@ mod tests {
 
     #[test]
     fn test_kv2_config_userpass_defaults_from_env() {
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
@@ -240,7 +250,7 @@ mod tests {
 
     #[test]
     fn test_kv2_config_compound_userpass_example_still_parses() {
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env(
                 "LAKEKEEPER_TEST__KV2",
@@ -268,7 +278,7 @@ mod tests {
 
     #[test]
     fn test_kv2_config_approle_from_env() {
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
@@ -297,7 +307,7 @@ mod tests {
 
     #[test]
     fn test_kv2_config_compound_approle_with_custom_auth_mount() {
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env(
                 "LAKEKEEPER_TEST__KV2",
@@ -371,7 +381,7 @@ mod tests {
 
     #[test]
     fn test_kv2_config_empty_credentials_and_mount_are_unset() {
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
@@ -390,7 +400,7 @@ mod tests {
             Ok(())
         });
 
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
@@ -410,7 +420,7 @@ mod tests {
 
     #[test]
     fn test_kv2_config_rejects_unknown_auth_method_wire_name() {
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");
@@ -429,7 +439,7 @@ mod tests {
 
     #[test]
     fn test_kv2_config_debug_redacts_password_and_secret_id() {
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__USER", "test-user");
@@ -445,7 +455,7 @@ mod tests {
             Ok(())
         });
 
-        figment::Jail::expect_with(|jail| {
+        with_jail(|jail| {
             jail.clear_env();
             jail.set_env("LAKEKEEPER_TEST__KV2__URL", "http://localhost:8200");
             jail.set_env("LAKEKEEPER_TEST__KV2__SECRET_MOUNT", "secret");

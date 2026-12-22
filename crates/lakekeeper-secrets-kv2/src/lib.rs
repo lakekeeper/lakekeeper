@@ -801,11 +801,17 @@ mod tests {
         use super::super::*;
         use crate::config::CONFIG;
 
+        fn kv2_config() -> KV2Config {
+            let _guard = crate::config::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            CONFIG.kv2.clone().expect("vault cfg missing")
+        }
+
         #[tokio::test]
         async fn test_write_read_secret() {
-            let state = SecretsState::from_config(CONFIG.kv2.as_ref().unwrap())
-                .await
-                .unwrap();
+            let config = kv2_config();
+            let state = SecretsState::from_config(&config).await.unwrap();
 
             let secret: StorageCredential = S3Credential::AccessKey(S3AccessKeyCredential {
                 access_key_id: "my access key".to_string(),
@@ -823,9 +829,8 @@ mod tests {
 
         #[tokio::test]
         async fn test_read_missing_secret() {
-            let state = SecretsState::from_config(CONFIG.kv2.as_ref().unwrap())
-                .await
-                .unwrap();
+            let config = kv2_config();
+            let state = SecretsState::from_config(&config).await.unwrap();
 
             let secret_id = SecretId::from(Uuid::new_v4());
 
@@ -838,9 +843,8 @@ mod tests {
 
         #[tokio::test]
         async fn test_delete_secret() {
-            let state = SecretsState::from_config(CONFIG.kv2.as_ref().expect("vault cfg missing"))
-                .await
-                .unwrap();
+            let config = kv2_config();
+            let state = SecretsState::from_config(&config).await.unwrap();
 
             let secret: StorageCredential = S3Credential::AccessKey(S3AccessKeyCredential {
                 access_key_id: "my access key".to_string(),
