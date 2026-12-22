@@ -97,7 +97,9 @@ jobs:
           command: |
             cd examples/pg-vexec
             docker compose down -v
-            docker compose run --rm --build -T jupyter jupyter execute PostgreSQL.ipynb
+            docker compose up --build -d
+            docker compose exec -T jupyter python -c 'import socket; assert socket.gethostbyname("pg-vexec") == socket.gethostbyname("lakekeeper")'
+            docker compose exec -T jupyter jupyter execute PostgreSQL.ipynb
 
       - name: Dump docker logs on failure
         if: failure()
