@@ -203,8 +203,8 @@ impl AuthorizedTableLoad {
     }
 }
 
-/// The metadata of an authorized table load, as the catalog stores it. Only
-/// [`read_table_metadata`] creates one.
+/// The metadata of an authorized table load, as the catalog returns it for the load's
+/// filters. Only [`read_table_metadata`] creates one.
 struct ReadTableMetadata {
     authorized: AuthorizedTableLoad,
     metadata: TableMetadata,

@@ -716,8 +716,8 @@ impl EventListener for LoadRecorder {
     }
 }
 
-/// A retry of an `updateTable` answers with the first commit's metadata location, metadata and
-/// ETag, and loads no table: it emits no `table_loaded` event.
+/// Right after the commit, a retry of an `updateTable` answers with the commit's metadata
+/// location, metadata and ETag. It loads no table: it emits no `table_loaded` event.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_retry_of_a_commit_emits_no_table_loaded_event(pool: PgPool) {
     let (ctx, ns_params) = setup(pool).await;
