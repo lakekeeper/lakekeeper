@@ -307,3 +307,108 @@ async fn a_failing_tag_read_of_a_found_warehouse_is_recorded_by_its_id(pool: PgP
         (vec![by_id.clone()], vec![by_id])
     );
 }
+
+/// A config request for a name no active warehouse has answers like today and is recorded under
+/// the warehouse by project and name, with the answer the caller gets.
+#[lakekeeper_storage_postgres::db_test]
+async fn an_unknown_warehouse_name_is_recorded_by_project_and_name(pool: PgPool) {
+    let (ctx, warehouse) = setup(
+        pool,
+        memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let name = "no-such-warehouse";
+    let err = CatalogServer::get_config(
+        config_query(&warehouse.project_id, name),
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .expect_err("an unknown name must not answer a config")
+    .error;
+
+    let missing = ErrorModel::from(WarehouseNameNotFound::new(name));
+    assert_eq!(
+        (err.code, err.r#type.as_str(), err.message.as_str()),
+        (404, missing.r#type.as_str(), missing.message.as_str())
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::ResourceNotFound]
+    );
+    assert_eq!(listener.failed_error_messages(), vec![err.message]);
+    let by_name = vec![RecordedEntity {
+        entity_type: EntityType::Warehouse,
+        fields: vec![
+            (EntityField::ProjectId, warehouse.project_id.to_string()),
+            (EntityField::WarehouseName, name.to_string()),
+        ],
+    }];
+    assert_eq!(listener.recorded_entities(), (vec![], vec![by_name]));
+}
+
+/// A read of the name that fails answers like today and is recorded under the warehouse by
+/// project and name. The request has no user, so no user write reads the closed pool first, and
+/// it names no warehouse, and the name cache holds only names it found, so the read goes to the
+/// closed pool.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_read_of_the_name_is_recorded(pool: PgPool) {
+    let (ctx, warehouse) = setup(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    pool.close().await;
+    let name = "never-asked-for";
+    let err = CatalogServer::get_config(
+        config_query(&warehouse.project_id, name),
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .expect_err("a failing read of the name must not answer a config")
+    .error;
+
+    assert_eq!(
+        (err.code, err.r#type.as_str()),
+        (503, "CatalogBackendError")
+    );
+    assert_eq!(listener.settled_counts(0, 1).await, (0, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::InternalCatalogError]
+    );
+    let by_name = vec![RecordedEntity {
+        entity_type: EntityType::Warehouse,
+        fields: vec![
+            (EntityField::ProjectId, warehouse.project_id.to_string()),
+            (EntityField::WarehouseName, name.to_string()),
+        ],
+    }];
+    assert_eq!(listener.recorded_entities(), (vec![], vec![by_name]));
+}

@@ -26,8 +26,8 @@ use crate::{
         authn::ArcUserId,
         authz::{
             ActionDescriptor, CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
-            EventAction, PrincipalScope, PrivilegeScope, ResourceType, RootLevelGrants,
-            UserOrRoleId,
+            CatalogWarehouseAction, EventAction, PrincipalScope, PrivilegeScope, ResourceType,
+            RootLevelGrants, UserOrRoleId,
         },
         events::{
             Authorization, AuthorizationError, AuthorizationFailedEvent,
@@ -54,6 +54,8 @@ pub enum EntityField {
     ProjectId,
     /// The containing warehouse.
     WarehouseId,
+    /// The warehouse's name, as the request gave it.
+    WarehouseName,
     /// The namespace's name, its levels joined by `.`.
     Namespace,
     /// The namespace's id.
@@ -90,6 +92,7 @@ pub enum EntityField {
 pub const FIELD_NAME_SERVER_ID: EntityField = EntityField::ServerId;
 pub const FIELD_NAME_PROJECT_ID: EntityField = EntityField::ProjectId;
 pub const FIELD_NAME_WAREHOUSE_ID: EntityField = EntityField::WarehouseId;
+pub const FIELD_NAME_WAREHOUSE_NAME: EntityField = EntityField::WarehouseName;
 pub const FIELD_NAME_NAMESPACE: EntityField = EntityField::Namespace;
 pub const FIELD_NAME_NAMESPACE_ID: EntityField = EntityField::NamespaceId;
 pub const FIELD_NAME_TABLE: EntityField = EntityField::Table;
@@ -400,6 +403,23 @@ pub struct ResolvedGenericTable {
 }
 
 // ── User-provided entity types ──────────────────────────────────────────────
+
+/// A warehouse the request names by its name in a project.
+#[derive(Clone, Debug)]
+pub struct UserProvidedWarehouseName {
+    pub project_id: ArcProjectId,
+    pub warehouse_name: String,
+}
+
+impl UserProvidedEntity for UserProvidedWarehouseName {
+    fn event_entities(&self) -> EventEntities {
+        EventEntities::one(
+            EntityDescriptor::new(ENTITY_TYPE_WAREHOUSE)
+                .field(FIELD_NAME_PROJECT_ID, &self.project_id)
+                .field(FIELD_NAME_WAREHOUSE_NAME, &self.warehouse_name),
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct UserProvidedNamespace {
@@ -1101,6 +1121,27 @@ impl<A: APIEventActions> APIEventContext<WarehouseId, Unresolved, A> {
         action: A,
     ) -> Self {
         Self::new(request_metadata, dispatcher, warehouse_id, action)
+    }
+}
+
+impl APIEventContext<UserProvidedWarehouseName, Unresolved, CatalogWarehouseAction> {
+    #[must_use]
+    pub fn for_warehouse_by_name(
+        request_metadata: ArcRequestMetadata,
+        dispatcher: EventDispatcher,
+        project_id: ArcProjectId,
+        warehouse_name: String,
+        action: CatalogWarehouseAction,
+    ) -> Self {
+        Self::new(
+            request_metadata,
+            dispatcher,
+            UserProvidedWarehouseName {
+                project_id,
+                warehouse_name,
+            },
+            action,
+        )
     }
 }
 

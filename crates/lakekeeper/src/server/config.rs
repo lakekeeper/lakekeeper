@@ -15,7 +15,7 @@ use crate::{
     service::{
         CatalogStore, SecretStore, State, Transaction, UserUpsertMode, UserWrite,
         WarehouseNameNotFound,
-        authz::{Authorizer, AuthzWarehouseOps, CatalogWarehouseAction},
+        authz::{AuthZError, Authorizer, AuthzWarehouseOps, CatalogWarehouseAction},
         events::APIEventContext,
         maintenance_mode::MAINTENANCE,
         request_project::parse_warehouse_arg,
@@ -69,20 +69,29 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
         let warehouse =
             resolve_warehouse_by_name(&api_context.v1_state, &project_id, &warehouse_from_arg)
                 .await;
+        let action = CatalogWarehouseAction::GetConfig;
+        let record_by_name = |refusal: AuthZError| {
+            APIEventContext::for_warehouse_by_name(
+                request_metadata_arc.clone(),
+                api_context.v1_state.events.clone(),
+                project_id.clone(),
+                warehouse_from_arg.clone(),
+                action.clone(),
+            )
+            .record_early_authorization_failure(refusal)
+        };
         let (warehouse_id, warehouse) = match warehouse {
             Ok(WarehouseByName::Found {
                 warehouse_id,
                 warehouse,
             }) => (warehouse_id, warehouse),
             Ok(WarehouseByName::Missing) => {
-                return Err(
-                    ErrorModel::from(WarehouseNameNotFound::new(warehouse_from_arg)).into(),
-                );
+                let missing = WarehouseNameNotFound::new(warehouse_from_arg.clone());
+                return Err(record_by_name(missing.into()).into());
             }
-            Err(error) => return Err(ErrorModel::from(error).into()),
+            Err(error) => return Err(record_by_name(error.into()).into()),
         };
 
-        let action = CatalogWarehouseAction::GetConfig;
         let event_ctx = APIEventContext::for_warehouse(
             request_metadata_arc.clone(),
             api_context.v1_state.events.clone(),

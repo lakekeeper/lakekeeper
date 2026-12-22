@@ -39,7 +39,7 @@ use crate::{
                 FIELD_NAME_NAMESPACE, FIELD_NAME_NAMESPACE_ID, FIELD_NAME_PROJECT_ID,
                 FIELD_NAME_TABLE, FIELD_NAME_TABLE_ID, FIELD_NAME_WAREHOUSE_ID, HandlerContextKey,
                 UserProvidedEntity as _, UserProvidedNamespace, UserProvidedTable,
-                UserProvidedView, synthesise_authorizations,
+                UserProvidedView, UserProvidedWarehouseName, synthesise_authorizations,
             },
         },
         idempotency::IdempotencyKey,
@@ -574,6 +574,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_failed_register_view_owner_property",
     "authz_failed_cannot_see_registered_table",
     "authz_failed_namespace_in_missing_warehouse",
+    "authz_failed_config_unknown_warehouse_name",
     "authz_failed_generic_table_location_with_files",
     "authz_failed_create_view_owner_property",
     "authz_failed_view_commit_owner_property",
@@ -1543,6 +1544,27 @@ fn fixture_authz_failed_namespace_in_missing_warehouse() {
 
     assert_matches_fixture(
         "authz_failed_namespace_in_missing_warehouse",
+        &contract_fields(record),
+    );
+}
+
+/// A config request for a name no active warehouse has in the project: recorded under the
+/// warehouse by project and name, with the answer the caller gets.
+#[test]
+fn fixture_authz_failed_config_unknown_warehouse_name() {
+    let warehouse_name = "sales";
+    let record = refusal_record(
+        UserProvidedWarehouseName {
+            project_id: Arc::new(crate::ProjectId::new(uuid::Uuid::nil())),
+            warehouse_name: warehouse_name.to_string(),
+        }
+        .event_entities(),
+        CatalogWarehouseAction::GetConfig.event_actions(),
+        crate::service::WarehouseNameNotFound::new(warehouse_name),
+    );
+
+    assert_matches_fixture(
+        "authz_failed_config_unknown_warehouse_name",
         &contract_fields(record),
     );
 }

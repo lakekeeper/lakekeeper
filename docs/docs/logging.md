@@ -331,6 +331,7 @@ Which fields appear depends on the entity type and on what the request gave. A f
 | `server_id`          | The server                                                         |
 | `project_id`         | The containing project                                             |
 | `warehouse_id`       | The containing warehouse                                           |
+| `warehouse_name`     | Warehouse name as the request gave it, which can be empty          |
 | `namespace`          | Namespace name, dot-joined for nested namespaces                   |
 | `namespace_id`       | Namespace identifier                                               |
 | `table`              | Table name, qualified by its namespace                             |

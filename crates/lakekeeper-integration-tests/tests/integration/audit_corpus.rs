@@ -22,7 +22,8 @@
 //! of a grant change. Views are reached through the owner property rules, refused before
 //! and after authorization, and through a register, which records its warehouse right. A
 //! second test refuses that right with a blocking test authorizer, for the denied form. A
-//! storage profile change records two actions on one warehouse.
+//! storage profile change records two actions on one warehouse. A config request for an
+//! unknown warehouse name records the warehouse by project and name.
 //! Not yet reached, cheapest to add first: table commits; several entities in one record;
 //! per-decision `id`/`for_principal`/`determined_by`, which need a batch-style check;
 //! and a real authorizer with an authenticated actor (`AllowAllAuthorizer` and
@@ -60,6 +61,7 @@ use lakekeeper::{
         RequestMetadata, RequestMetadataTestBuilder,
         iceberg::v1::{
             CommitViewRequest, DataAccess, NamespaceParameters, ViewParameters,
+            config::{GetConfigQueryParams, Service as _},
             namespace::{GetNamespacePropertiesQuery, NamespaceService as _},
             tables::TablesService as _,
             views::ViewService as _,
@@ -98,7 +100,7 @@ use lakekeeper_integration_tests::{
 /// the test watches for [`SETTLE_WINDOW`] and warns if more turn up, but a record emitted
 /// later than that is invisible to it. So the constant is a reliable floor and only a
 /// best-effort ceiling.
-const EXPECTED_RECORDS: usize = 40;
+const EXPECTED_RECORDS: usize = 41;
 
 /// How long to wait for [`EXPECTED_RECORDS`] before failing.
 ///
@@ -620,6 +622,20 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
         ctx.clone(),
         random_request_metadata(),
         BootstrapRequest::builder().accept_terms_of_use().build(),
+    )
+    .await;
+
+    // A config request for a name no warehouse has: a denied record whose entity names the
+    // warehouse by project and name.
+    let _ = CatalogServer::get_config(
+        GetConfigQueryParams {
+            warehouse: Some(format!(
+                "{}/no-such-warehouse",
+                warehouse_response.project_id
+            )),
+        },
+        ctx.clone(),
+        random_request_metadata(),
     )
     .await;
 
