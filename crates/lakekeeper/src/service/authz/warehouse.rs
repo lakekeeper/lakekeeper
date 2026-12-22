@@ -6,7 +6,7 @@ use crate::{
     service::{
         ArcResolvedWarehouse, CatalogBackendError, CatalogGetWarehouseByIdError,
         DatabaseIntegrityError, NamespaceIdentOrId, ResolvedWarehouse, TabularIdentOrId, TagTarget,
-        WarehouseIdNotFound,
+        WarehouseIdNotFound, WarehouseNameNotFound,
         authz::{
             AuthZCannotSeeNamespace, AuthZError, AuthorizationBackendUnavailable,
             AuthorizationCountMismatch, AuthorizationDecision, AuthorizationInternalError,
@@ -215,18 +215,6 @@ pub enum RequireWarehouseActionError {
     DatabaseIntegrityError(DatabaseIntegrityError),
 }
 
-impl RequireWarehouseActionError {
-    /// `true` if the failure is "the caller cannot see this warehouse" (existent or
-    /// not), as opposed to a forbidden action on a warehouse the caller *can* see.
-    /// Name-keyed endpoints use this to mask the failure as a generic not-found so a
-    /// name lookup can't become an existence/UUID oracle. Kept next to the variants so
-    /// the predicate can't drift if the enum changes.
-    #[must_use]
-    pub fn is_warehouse_hidden(&self) -> bool {
-        matches!(self, Self::AuthZCannotUseWarehouseId(_))
-    }
-}
-
 impl From<BackendUnavailableOrCountMismatch> for RequireWarehouseActionError {
     fn from(err: BackendUnavailableOrCountMismatch) -> Self {
         match err {
@@ -291,6 +279,21 @@ pub trait AuthzWarehouseOps: Authorizer {
         let action: Self::WarehouseAction = action.into();
         self.require_warehouse_actions(metadata, warehouse, &[action])
             .await
+    }
+
+    /// Requires `action` on a warehouse the request named by `name`, as
+    /// [`Self::require_warehouse_action`] does. A warehouse the caller cannot see answers like
+    /// no warehouse of that name; the record keeps the reason.
+    async fn require_warehouse_action_by_name(
+        &self,
+        metadata: &RequestMetadata,
+        warehouse: AwaitingAuthorization<WarehouseDecisionScope>,
+        name: &str,
+        action: impl Into<Self::WarehouseAction> + Send,
+    ) -> Result<WarehouseDecisionScope, AuthZError> {
+        self.require_warehouse_action(metadata, warehouse, action)
+            .await
+            .map_err(|refusal| answer_by_name(name, refusal.into()))
     }
 
     /// Requires every one of `actions` on the warehouse, and in the same call whether the
@@ -432,6 +435,20 @@ async fn require_and_decide_on_warehouse<Z: Authorizer, const N: usize>(
         ObjectAccessOutcome::Hidden => {
             Err(AuthZCannotUseWarehouseId::new_hidden(warehouse_id).into())
         }
+    }
+}
+
+/// `refusal` of a warehouse the request named by `name`, answered like no warehouse of that name
+/// when the warehouse is missing or hidden from the caller, so that the answer tells neither
+/// that it exists nor its id. The record keeps the reason.
+fn answer_by_name(name: &str, refusal: AuthZError) -> AuthZError {
+    match refusal.to_failure_reason() {
+        reason @ (AuthorizationFailureReason::ResourceNotFound
+        | AuthorizationFailureReason::CannotSeeResource) => {
+            let answer = WarehouseNameNotFound::new(name);
+            RefusalAnsweredAsNotFound::new(answer, reason, refusal.failure_entity_type()).into()
+        }
+        _ => refusal,
     }
 }
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use lakekeeper::{
     CONFIG, ProjectId,
     api::{
@@ -9,9 +11,18 @@ use lakekeeper::{
         management::v1::warehouse::TabularDeleteProfile,
     },
     server::CatalogServer,
-    service::{WarehouseNameNotFound, authz::tests::HidingAuthorizer},
+    service::{
+        WarehouseNameNotFound,
+        authz::tests::HidingAuthorizer,
+        events::{
+            AuthorizationFailureReason, EventListener,
+            context::{EntityField, EntityType},
+        },
+    },
 };
-use lakekeeper_integration_tests::{memory_io_profile, setup};
+use lakekeeper_integration_tests::{
+    CapturingAuthzListener, RecordedEntity, memory_io_profile, setup,
+};
 use sqlx::PgPool;
 
 fn config_query(project: &ProjectId, warehouse_name: &str) -> GetConfigQueryParams {
@@ -158,4 +169,141 @@ async fn test_get_config_hidden_warehouse_indistinguishable_from_missing(pool: P
     .error;
     assert_eq!(missing_err.code, 404);
     assert_eq!(missing_err.r#type, hidden_err.r#type);
+}
+
+/// A config request on a warehouse that exists is recorded under the warehouse by its id:
+/// allowed, refused for the action, and refused for a warehouse the caller cannot see, which
+/// answers like a name that does not exist. Each refusal's record carries the answer.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_config_request_records_a_found_warehouse_as_today(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse) = setup(
+        pool,
+        memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    let get_config = || {
+        CatalogServer::get_config(
+            config_query(&warehouse.project_id, &warehouse.warehouse_name),
+            ctx.clone(),
+            RequestMetadata::new_unauthenticated(),
+        )
+    };
+
+    get_config()
+        .await
+        .expect("an allowed request answers the config");
+
+    authz.block_action("warehouse:GetConfig");
+    let forbidden = get_config()
+        .await
+        .expect_err("a request without get_config is refused")
+        .error;
+    authz.unblock_action("warehouse:GetConfig");
+
+    authz.hide(&format!("warehouse:{}", warehouse.warehouse_id));
+    let hidden = get_config()
+        .await
+        .expect_err("a hidden warehouse is not readable")
+        .error;
+
+    assert_eq!(
+        (forbidden.code, forbidden.r#type.as_str()),
+        (403, "WarehouseActionForbidden")
+    );
+    let missing = ErrorModel::from(WarehouseNameNotFound::new(warehouse.warehouse_name.clone()));
+    assert_eq!(
+        (hidden.code, hidden.r#type.as_str(), hidden.message.as_str()),
+        (404, missing.r#type.as_str(), missing.message.as_str())
+    );
+    assert_eq!(listener.settled_counts(1, 2).await, (1, 2));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![
+            AuthorizationFailureReason::ActionForbidden,
+            AuthorizationFailureReason::CannotSeeResource
+        ]
+    );
+    assert_eq!(
+        listener.failed_error_messages(),
+        vec![forbidden.message, hidden.message]
+    );
+    let by_id = vec![RecordedEntity {
+        entity_type: EntityType::Warehouse,
+        fields: vec![(EntityField::WarehouseId, warehouse.warehouse_id.to_string())],
+    }];
+    assert_eq!(
+        listener.recorded_entities(),
+        (vec![by_id.clone()], vec![by_id.clone(), by_id])
+    );
+}
+
+/// A tag read that fails after the warehouse was found is recorded under the warehouse by its
+/// id. The authorizer decides on tags, so the request reads them, and the first request puts the
+/// warehouse in the cache, so the tag read is the first read that needs the closed pool.
+#[lakekeeper_storage_postgres::db_test]
+async fn a_failing_tag_read_of_a_found_warehouse_is_recorded_by_its_id(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, warehouse) = setup(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    authz.deny_when_tag("deny");
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    let get_config = || {
+        CatalogServer::get_config(
+            config_query(&warehouse.project_id, &warehouse.warehouse_name),
+            ctx.clone(),
+            RequestMetadata::new_unauthenticated(),
+        )
+    };
+    get_config()
+        .await
+        .expect("an allowed request answers while the pool is open");
+
+    pool.close().await;
+    let err = get_config()
+        .await
+        .expect_err("a failing tag read must not answer the config")
+        .error;
+
+    assert_eq!(
+        (err.code, err.r#type.as_str()),
+        (503, "CatalogBackendError")
+    );
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::InternalCatalogError]
+    );
+    let by_id = vec![RecordedEntity {
+        entity_type: EntityType::Warehouse,
+        fields: vec![(EntityField::WarehouseId, warehouse.warehouse_id.to_string())],
+    }];
+    assert_eq!(
+        listener.recorded_entities(),
+        (vec![by_id.clone()], vec![by_id])
+    );
 }

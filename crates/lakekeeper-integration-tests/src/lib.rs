@@ -389,6 +389,20 @@ impl CapturingAuthzListener {
             .map(|e| e.error.r#type.clone())
             .collect()
     }
+
+    /// The error message of each failed record, in order.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    #[must_use]
+    pub fn failed_error_messages(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .failed
+            .iter()
+            .map(|e| e.error.message.clone())
+            .collect()
+    }
 }
 
 impl CapturingAuthzListener {
@@ -424,6 +438,52 @@ impl CapturingAuthzListener {
                 .collect(),
         )
     }
+}
+
+impl CapturingAuthzListener {
+    /// The entities each succeeded and each failed record names, in order, each with its
+    /// fields.
+    ///
+    /// Does not settle on its own; call it after [`Self::settled_counts`].
+    #[must_use]
+    pub fn recorded_entities(&self) -> (Vec<Vec<RecordedEntity>>, Vec<Vec<RecordedEntity>>) {
+        fn recorded(
+            entities: &lakekeeper::service::events::context::EventEntities,
+        ) -> Vec<RecordedEntity> {
+            entities
+                .entities
+                .iter()
+                .map(|entity| RecordedEntity {
+                    entity_type: entity.entity_type,
+                    fields: entity
+                        .fields
+                        .iter()
+                        .map(|field| (field.key, field.value.clone()))
+                        .collect(),
+                })
+                .collect()
+        }
+        let events = self.events.lock().unwrap();
+        (
+            events
+                .succeeded
+                .iter()
+                .map(|e| recorded(&e.entities))
+                .collect(),
+            events
+                .failed
+                .iter()
+                .map(|e| recorded(&e.entities))
+                .collect(),
+        )
+    }
+}
+
+/// One entity of a captured authorization record: its type and its fields, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedEntity {
+    pub entity_type: lakekeeper::service::events::context::EntityType,
+    pub fields: Vec<(lakekeeper::service::events::context::EntityField, String)>,
 }
 
 /// One decision of a captured authorization record.

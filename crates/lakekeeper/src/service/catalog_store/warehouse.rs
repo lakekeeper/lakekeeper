@@ -22,7 +22,10 @@ use crate::{
             },
         },
         define_simple_error, define_version_newtype,
-        events::{AuthorizationFailureReason, AuthorizationFailureSource},
+        events::{
+            AuthorizationFailureReason, AuthorizationFailureSource,
+            impl_authorization_failure_source,
+        },
         storage::StorageProfile,
     },
 };
@@ -401,6 +404,8 @@ impl From<WarehouseNameNotFound> for ErrorModel {
             .build()
     }
 }
+
+impl_authorization_failure_source!(WarehouseNameNotFound => ResourceNotFound);
 
 #[derive(thiserror::Error, Debug)]
 #[error("Error serializing storage profile: {source}")]

@@ -20,8 +20,9 @@
 //! - The `CachePolicy` of a resolve that names a namespace is the namespace's. The warehouse
 //!   above that namespace loads through the cache.
 //! - They run inside the block whose result the record call records, so a failing store is
-//!   recorded. [`resolve_signable_tabular`] picks the record by what it finds, so it runs
-//!   before the record and carries a failing read into the record it picks.
+//!   recorded. [`resolve_signable_tabular`] and [`resolve_warehouse_by_name`] pick the record
+//!   by what they find, so they run before the record and carry a failing read into the record
+//!   they pick.
 //! - They never run inside an open transaction.
 
 mod awaiting_authorization;
@@ -34,6 +35,7 @@ mod in_project;
 mod load_chain;
 mod signable;
 mod tags;
+mod warehouse_by_name;
 
 use std::collections::{HashMap, HashSet};
 
@@ -68,6 +70,7 @@ pub use self::{
     load_chain::{LoadChain, RequestedLoadChain, TargetTags, resolve_load_chain},
     signable::{SignableTabular, resolve_signable_tabular},
     tags::{ArcTagsOfRequestedObjects, TagTargetNotRead, TagsOfRequestedObjects, tag_ancestors},
+    warehouse_by_name::{WarehouseByName, resolve_warehouse_by_name},
 };
 pub(in crate::service) use self::{
     load_chain::LoadChainEnd,
@@ -81,13 +84,14 @@ use crate::{
     service::{
         ArcProjectId, ArcResolvedWarehouse, ArcRole, BasicTabularInfo, CachePolicy,
         CatalogBackendError, CatalogGetNamespaceError, CatalogGetWarehouseByIdError,
-        CatalogNamespaceOps, CatalogRoleOps, CatalogStore, CatalogTabularOps, CatalogWarehouseOps,
-        GenericTableId, GenericTableIdentOrId, GetRoleAcrossProjectsError, GetRoleInProjectError,
-        GetTabularInfoByLocationError, GetTabularInfoError, ListRolesError, NamespaceHierarchy,
-        NamespaceId, NamespaceIdent, NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent,
-        ResolvedWarehouse, RoleId, SecretStore, State, TableId, TableIdent, TableIdentOrId,
-        TableInfo, TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId, ViewOrTableInfo,
-        WarehouseStatus, WarehouseVersion,
+        CatalogGetWarehouseByNameError, CatalogNamespaceOps, CatalogRoleOps, CatalogStore,
+        CatalogTabularOps, CatalogWarehouseOps, GenericTableId, GenericTableIdentOrId,
+        GetRoleAcrossProjectsError, GetRoleInProjectError, GetTabularInfoByLocationError,
+        GetTabularInfoError, ListRolesError, NamespaceHierarchy, NamespaceId, NamespaceIdent,
+        NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent, ResolvedWarehouse, RoleId,
+        SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo, TabularId,
+        TabularListFlags, TagTarget, ViewId, ViewIdentOrId, ViewOrTableInfo, WarehouseStatus,
+        WarehouseVersion,
         authz::Authorizer,
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
@@ -98,6 +102,7 @@ use crate::{
 #[derive(Debug, derive_more::From)]
 pub enum ResolveRequestedObjectsError {
     GetWarehouse(CatalogGetWarehouseByIdError),
+    GetWarehouseByName(CatalogGetWarehouseByNameError),
     GetNamespace(CatalogGetNamespaceError),
     GetTabular(GetTabularInfoError),
     GetTabularAtLocation(GetTabularInfoByLocationError),
@@ -109,6 +114,7 @@ impl From<ResolveRequestedObjectsError> for ErrorModel {
     fn from(err: ResolveRequestedObjectsError) -> Self {
         match err {
             ResolveRequestedObjectsError::GetWarehouse(e) => e.into(),
+            ResolveRequestedObjectsError::GetWarehouseByName(e) => e.into(),
             ResolveRequestedObjectsError::GetNamespace(e) => e.into(),
             ResolveRequestedObjectsError::GetTabular(e) => e.into(),
             ResolveRequestedObjectsError::GetTabularAtLocation(e) => e.into(),

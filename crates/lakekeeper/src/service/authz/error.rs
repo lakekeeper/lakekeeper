@@ -579,6 +579,7 @@ pub enum AuthZError {
     ResolveForUserError(crate::service::requested_objects::ResolveForUserError),
     RefusalAnsweredAsNotFound(RefusalAnsweredAsNotFound),
     AuthZCannotCancelTask(AuthZCannotCancelTask),
+    WarehouseNameNotFound(crate::service::WarehouseNameNotFound),
 }
 impl From<ResolveTasksError> for AuthZError {
     fn from(err: ResolveTasksError) -> Self {
@@ -689,7 +690,8 @@ delegate_authorization_failure_source!(AuthZError => {
     ResolveRequestedObjectsError,
     ResolveForUserError,
     RefusalAnsweredAsNotFound,
-    AuthZCannotCancelTask
+    AuthZCannotCancelTask,
+    WarehouseNameNotFound
 });
 
 #[cfg(test)]

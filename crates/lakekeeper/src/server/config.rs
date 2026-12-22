@@ -13,13 +13,13 @@ use crate::{
     config::IdempotencyConfig,
     request_metadata::RequestMetadata,
     service::{
-        CachePolicy, CatalogStore, CatalogWarehouseOps, SecretStore, State, Transaction,
-        UserUpsertMode, UserWrite, WarehouseNameNotFound, WarehouseStatus,
-        authz::{AuthZError, Authorizer, AuthzWarehouseOps, CatalogWarehouseAction},
+        CatalogStore, SecretStore, State, Transaction, UserUpsertMode, UserWrite,
+        WarehouseNameNotFound,
+        authz::{Authorizer, AuthzWarehouseOps, CatalogWarehouseAction},
         events::APIEventContext,
         maintenance_mode::MAINTENANCE,
         request_project::parse_warehouse_arg,
-        requested_objects::resolve_warehouse_by_id,
+        requested_objects::{WarehouseByName, resolve_warehouse_by_name},
     },
 };
 
@@ -63,23 +63,25 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
         // "list warehouses" check considers every warehouse and times out on large
         // projects (issue #1780). With no project gate, the caller-supplied project_id
         // is unchecked, so a missing name and a warehouse the caller can't see both
-        // return the same name-keyed `NoSuchWarehouseException` — otherwise name->id
+        // return the same name-keyed `NoSuchWarehouseException`; otherwise name->id
         // resolution leaks existence/UUID. (Audit log keeps the truth; response timing
         // still differs.)
-        let not_found = || ErrorModel::from(WarehouseNameNotFound::new(warehouse_from_arg.clone()));
-
-        let Some(warehouse) = C::get_warehouse_by_name(
-            &warehouse_from_arg,
-            &project_id,
-            WarehouseStatus::active(),
-            api_context.v1_state.catalog.clone(),
-        )
-        .await?
-        else {
-            return Err(not_found().into());
+        let warehouse =
+            resolve_warehouse_by_name(&api_context.v1_state, &project_id, &warehouse_from_arg)
+                .await;
+        let (warehouse_id, warehouse) = match warehouse {
+            Ok(WarehouseByName::Found {
+                warehouse_id,
+                warehouse,
+            }) => (warehouse_id, warehouse),
+            Ok(WarehouseByName::Missing) => {
+                return Err(
+                    ErrorModel::from(WarehouseNameNotFound::new(warehouse_from_arg)).into(),
+                );
+            }
+            Err(error) => return Err(ErrorModel::from(error).into()),
         };
 
-        let warehouse_id = warehouse.warehouse_id;
         let action = CatalogWarehouseAction::GetConfig;
         let event_ctx = APIEventContext::for_warehouse(
             request_metadata_arc.clone(),
@@ -89,37 +91,18 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
         );
 
         let authz_result = async {
-            let warehouse = resolve_warehouse_by_id(
-                &api_context.v1_state,
-                CachePolicy::Use,
-                WarehouseStatus::active(),
-                warehouse_id,
-            )
-            .await?;
-            let warehouse = authorizer
-                .require_warehouse_action(&request_metadata_arc, warehouse, action)
-                .await?;
-            Ok::<_, AuthZError>(warehouse.into_warehouse())
+            authorizer
+                .require_warehouse_action_by_name(
+                    &request_metadata_arc,
+                    warehouse?,
+                    &warehouse_from_arg,
+                    action,
+                )
+                .await
         }
         .await;
-        // Mask "can't see it" as not-found (see above); a forbidden on a warehouse the
-        // caller *can* see keeps its native 403, which leaks nothing new.
-        let warehouse_hidden = matches!(
-            &authz_result,
-            Err(AuthZError::RequireWarehouseActionError(e)) if e.is_warehouse_hidden()
-        );
-        let (_event_ctx, warehouse) = match event_ctx.record_authorization_result(authz_result) {
-            Ok(checked) => checked,
-            // record_authorization_result has already written the full-detail audit event.
-            Err(masked) => {
-                return Err(if warehouse_hidden {
-                    not_found()
-                } else {
-                    masked
-                }
-                .into());
-            }
-        };
+        let (_event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let warehouse = warehouse.into_warehouse();
 
         let mut config = warehouse.storage_profile.generate_catalog_config(
             warehouse.warehouse_id,
