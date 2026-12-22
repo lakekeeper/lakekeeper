@@ -247,7 +247,7 @@ impl SecretsState {
                         token_lease = next_token_lease;
                     }
                     Err(e) => {
-                        tracing::error!(?e, "Failed to refresh token: {:?}", e);
+                        tracing::debug!(?e, "Token refresh failed, retrying in 1s");
                         sleep = tokio::time::sleep(std::time::Duration::from_secs(1));
                     }
                 }
@@ -255,6 +255,17 @@ impl SecretsState {
             }
         }))
     }
+}
+
+/// Upper bound for a token lease accepted from Vault.
+///
+/// Vault sends lease durations as an arbitrary `u64` number of seconds. Clamping
+/// keeps `Instant` expiry arithmetic and Tokio timer deadlines within range;
+/// it also stays below Tokio's timer wheel maximum (about 2.2 years).
+const MAX_LEASE_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+fn clamped_lease_duration(lease_duration: u64) -> Duration {
+    Duration::from_secs(lease_duration).min(MAX_LEASE_DURATION)
 }
 
 #[derive(Clone, Copy)]
@@ -269,10 +280,10 @@ impl TokenLease {
         expires_at: None,
     };
 
-    fn from_auth_info(token: &AuthInfo, now: Instant) -> Self {
+    fn from_auth_info(token: &AuthInfo, request_start: Instant) -> Self {
         Self {
             renewable: token.renewable,
-            expires_at: lease_expiry(token.lease_duration, now),
+            expires_at: lease_expiry(token.lease_duration, request_start),
         }
     }
 }
@@ -294,6 +305,9 @@ async fn refresh_login(
     current_lease: TokenLease,
 ) -> anyhow::Result<(Sleep, TokenLease)> {
     tracing::debug!("Refreshing token");
+    // Anchor the new lease before waiting on any lock or issuing the request so
+    // latency cannot extend the token's true expiry.
+    let request_start = Instant::now();
 
     let token = if current_lease.renewable {
         match renew_token(&client_handle, current_lease.expires_at).await {
@@ -307,10 +321,16 @@ async fn refresh_login(
         login_once(login, mount, &client_handle).await?
     };
 
-    let next_lease = TokenLease::from_auth_info(&token, Instant::now());
-    let sleep = tokio::time::sleep(refresh_delay(token.lease_duration));
-    let mut handle = client_handle.write().await;
-    handle.set_token(token.client_token.as_str());
+    let next_lease = TokenLease::from_auth_info(&token, request_start);
+    {
+        let mut handle = client_handle.write().await;
+        handle.set_token(token.client_token.as_str());
+    }
+    let sleep = tokio::time::sleep(refresh_sleep(
+        token.lease_duration,
+        next_lease.expires_at,
+        Instant::now(),
+    ));
     tracing::debug!("Token refreshed");
     Ok((sleep, next_lease))
 }
@@ -324,7 +344,6 @@ async fn renew_token(
         return handle.renew(None).await.map_err(RenewalError::Request);
     };
     if budget.is_zero() {
-        tracing::warn!("Token lease expired before renewal, logging in again");
         return Err(RenewalError::Expired);
     }
 
@@ -335,34 +354,75 @@ async fn renew_token(
     .await;
     match renew_result {
         Ok(result) => result.map_err(RenewalError::Request),
-        Err(_) => {
-            tracing::warn!(?budget, "Timed out renewing token, logging in again");
-            Err(RenewalError::Timeout(budget))
-        }
+        Err(_) => Err(RenewalError::Timeout(budget)),
     }
 }
 
-fn lease_expiry(lease_duration: u64, now: Instant) -> Option<Instant> {
+/// Computes the absolute expiry for a Vault lease from its duration and the
+/// instant the request was started. Anchoring at request start keeps the
+/// deadline conservative with respect to request latency. A zero duration
+/// means no lease deadline. Oversized durations are clamped to
+/// [`MAX_LEASE_DURATION`]; if the clamped addition still overflows `Instant`,
+/// the lease is treated as already expired so the caller retries without
+/// panicking.
+fn lease_expiry(lease_duration: u64, request_start: Instant) -> Option<Instant> {
     if lease_duration == 0 {
         return None;
     }
 
-    Some(now + Duration::from_secs(lease_duration))
+    let lease = clamped_lease_duration(lease_duration);
+    Some(request_start.checked_add(lease).unwrap_or(request_start))
 }
 
 fn remaining_budget(expires_at: Option<Instant>, now: Instant) -> Option<Duration> {
-    expires_at.map(|expires_at| expires_at.saturating_duration_since(now))
+    expires_at.map(|expires_at| {
+        expires_at
+            .saturating_duration_since(now)
+            .min(MAX_LEASE_DURATION)
+    })
 }
 
+/// Returns the delay from lease issuance until the next refresh attempt.
+/// Zero lease durations keep the 1s poll. Durations are clamped to
+/// [`MAX_LEASE_DURATION`].
 fn refresh_delay(lease_duration: u64) -> Duration {
     if lease_duration == 0 {
         return Duration::from_secs(1);
     }
 
-    let half_lease = Duration::from_millis(lease_duration.saturating_mul(500));
-    let ten_second_margin = Duration::from_secs(lease_duration.saturating_sub(10));
+    let lease = clamped_lease_duration(lease_duration);
+    let half_lease = lease / 2;
+    let ten_second_margin = lease.saturating_sub(Duration::from_secs(10));
 
     half_lease.max(ten_second_margin)
+}
+
+/// Margin before expiry at which a lease is refreshed: half the lease for
+/// short leases, or 10s for leases over 20s.
+fn refresh_margin(lease_duration: u64) -> Duration {
+    if lease_duration == 0 {
+        return Duration::ZERO;
+    }
+
+    clamped_lease_duration(lease_duration).saturating_sub(refresh_delay(lease_duration))
+}
+
+/// Computes how long to wait before refreshing a lease with absolute expiry
+/// `expires_at`, evaluated at `now`. Anchoring the wakeup to the absolute
+/// expiry keeps request latency from pushing the refresh past the true expiry.
+/// A zero lease or missing expiry keeps the [`refresh_delay`] behavior.
+fn refresh_sleep(lease_duration: u64, expires_at: Option<Instant>, now: Instant) -> Duration {
+    if lease_duration == 0 {
+        return refresh_delay(0);
+    }
+
+    let Some(expires_at) = expires_at else {
+        return refresh_delay(lease_duration);
+    };
+
+    let margin = refresh_margin(lease_duration);
+    let next_refresh_at = expires_at.checked_sub(margin).unwrap_or(now);
+    next_refresh_at.saturating_duration_since(now)
 }
 
 async fn login_once(
@@ -378,7 +438,7 @@ async fn login_once(
     match login_result {
         Ok(token) => Ok(token),
         Err(e) => {
-            tracing::error!("Failed to refresh token: {:?}", e);
+            tracing::error!(?e, "Failed to refresh token");
             Err(e.into())
         }
     }
@@ -520,6 +580,35 @@ mod tests {
         spawn_mock_vault_server(1, |_, _| (200, auth_response(LOGIN_TOKEN, false, 60))).await
     }
 
+    async fn spawn_delayed_auth_server(
+        delay: Duration,
+        token: &str,
+        renewable: bool,
+        lease_duration: u64,
+    ) -> (
+        Url,
+        mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let body = auth_response(token, renewable, lease_duration);
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let _ = tx.send(request);
+            tokio::time::sleep(delay).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        (url, rx, handle)
+    }
+
     fn approle_config(url: Url, auth_mount: Option<&str>) -> KV2Config {
         KV2Config {
             url,
@@ -619,6 +708,45 @@ mod tests {
         assert_eq!(refresh_delay(20), std::time::Duration::from_secs(10));
         assert_eq!(refresh_delay(21), std::time::Duration::from_secs(11));
         assert_eq!(refresh_delay(60), std::time::Duration::from_secs(50));
+        assert_eq!(
+            refresh_delay(u64::MAX),
+            MAX_LEASE_DURATION - Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn test_refresh_margin() {
+        assert_eq!(refresh_margin(0), Duration::ZERO);
+        assert_eq!(refresh_margin(1), Duration::from_millis(500));
+        assert_eq!(refresh_margin(10), Duration::from_secs(5));
+        assert_eq!(refresh_margin(20), Duration::from_secs(10));
+        assert_eq!(refresh_margin(21), Duration::from_secs(10));
+        assert_eq!(refresh_margin(60), Duration::from_secs(10));
+        assert_eq!(refresh_margin(u64::MAX), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_refresh_sleep_uses_absolute_expiry() {
+        let now = Instant::now();
+        assert_eq!(
+            refresh_sleep(60, Some(now + Duration::from_secs(60)), now),
+            Duration::from_secs(50)
+        );
+        assert_eq!(
+            refresh_sleep(60, Some(now + Duration::from_secs(5)), now),
+            Duration::ZERO
+        );
+        assert_eq!(refresh_sleep(60, Some(now), now), Duration::ZERO);
+        assert_eq!(
+            refresh_sleep(10, Some(now + Duration::from_secs(10)), now),
+            Duration::from_secs(5)
+        );
+        assert_eq!(refresh_sleep(0, None, now), Duration::from_secs(1));
+        assert_eq!(refresh_sleep(60, None, now), Duration::from_secs(50));
+        assert_eq!(
+            refresh_sleep(u64::MAX, Some(now + MAX_LEASE_DURATION), now),
+            MAX_LEASE_DURATION - Duration::from_secs(10)
+        );
     }
 
     #[test]
@@ -630,6 +758,12 @@ mod tests {
             Some(now + Duration::from_millis(1000))
         );
         assert_eq!(lease_expiry(60, now), Some(now + Duration::from_secs(60)));
+        assert_eq!(lease_expiry(u64::MAX, now), Some(now + MAX_LEASE_DURATION));
+        let far_future = lease_expiry(u64::MAX, now).unwrap();
+        assert_eq!(
+            remaining_budget(Some(far_future), now),
+            Some(MAX_LEASE_DURATION)
+        );
     }
 
     #[test]
@@ -660,6 +794,11 @@ mod tests {
                 now + Duration::from_secs(15)
             ),
             Some(Duration::ZERO)
+        );
+        let two_years = Duration::from_secs(2 * 365 * 24 * 60 * 60);
+        assert_eq!(
+            remaining_budget(Some(now + two_years), now),
+            Some(MAX_LEASE_DURATION)
         );
     }
 
@@ -756,9 +895,9 @@ mod tests {
             .unwrap(),
         );
         let guard = client.write().await;
-        let expires_at = Some(Instant::now() + Duration::from_millis(50));
+        let expires_at = Some(Instant::now() + Duration::from_millis(500));
 
-        let result = timeout(Duration::from_secs(1), renew_token(&client, expires_at))
+        let result = timeout(Duration::from_secs(2), renew_token(&client, expires_at))
             .await
             .expect("renew_token must time out while waiting for the client lock");
         assert!(matches!(result, Err(RenewalError::Timeout(_))));
@@ -767,14 +906,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_zero_duration_lease_renews_without_timeout() {
-        let (url, _rx, handle) = spawn_mock_vault_server(1, |request, _| {
-            if request.starts_with("POST /v1/auth/token/renew-self HTTP/1.1") {
-                (200, auth_response("renewed-token", true, 0))
-            } else {
-                (400, r#"{"errors":["unexpected request"]}"#.to_string())
-            }
-        })
-        .await;
+        let (url, mut rx, handle) =
+            spawn_delayed_auth_server(Duration::from_millis(100), "renewed-token", true, 0).await;
         let client = RwLock::new(
             VaultClient::new(
                 vaultrs::client::VaultClientSettingsBuilder::default()
@@ -785,9 +918,54 @@ mod tests {
             .unwrap(),
         );
 
-        let token = renew_token(&client, None).await.unwrap();
+        let token = timeout(Duration::from_secs(2), renew_token(&client, None))
+            .await
+            .expect("zero duration lease must not hang")
+            .unwrap();
+        let request = rx.recv().await.unwrap();
+        assert!(request.starts_with("POST /v1/auth/token/renew-self HTTP/1.1"));
         assert_eq!(token.client_token, "renewed-token");
         assert_eq!(token.lease_duration, 0);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_lease_expiry_is_anchored_to_request_start() {
+        let delay = Duration::from_millis(200);
+        let (url, _rx, handle) = spawn_delayed_auth_server(delay, "delayed-token", false, 60).await;
+        let client = Arc::new(RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address(url)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let login = VaultLogin::from_credentials(KV2Credentials::AppRole {
+            role_id: "role-id".into(),
+            secret_id: "secret-id".into(),
+        });
+
+        let before = Instant::now();
+        let (_sleep, lease) = refresh_login(
+            &login,
+            "custom-approle",
+            client.clone(),
+            TokenLease::INITIAL,
+        )
+        .await
+        .unwrap();
+        let after = Instant::now();
+        let expires_at = lease.expires_at.expect("positive lease has expiry");
+        assert!(expires_at >= before + Duration::from_secs(60));
+        assert!(
+            expires_at <= after + Duration::from_secs(60) - Duration::from_millis(100),
+            "lease expiry should be anchored to request start, not response receipt: \
+             expires_at={:?} after={:?}",
+            expires_at.duration_since(before),
+            after.duration_since(before)
+        );
         handle.await.unwrap();
     }
 
