@@ -29,7 +29,7 @@ use crate::{
     },
     service::{
         AllowedFormatVersions, CachePolicy, CatalogIdempotencyOps, CatalogStore, InsertedTable,
-        NewTable, State, TableFiles, TableId, TabularId, TabularListFlags,
+        NewTable, State, TableFiles, TableId, TableInfo, TabularId, TabularListFlags,
         authz::{Authorizer, CatalogNamespaceAction},
         contract_verification::ContractVerification,
         events::{APIEventContext, context::ResolvedNamespace},
@@ -238,6 +238,11 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
             .build(),
     )
     .await?;
+    // The created row names the namespace as stored.
+    let table_info = TableInfo {
+        requested_ident: table.clone(),
+        ..inserted.table().clone()
+    };
 
     // This requires the storage secret
     // because the table config might contain vended-credentials based
@@ -252,7 +257,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
             &table_location,
             storage_permissions,
             &request_metadata,
-            inserted.table(),
+            &table_info,
         )
         .await?;
 
