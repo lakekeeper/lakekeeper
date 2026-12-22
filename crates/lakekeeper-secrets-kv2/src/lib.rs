@@ -268,6 +268,16 @@ fn clamped_lease_duration(lease_duration: u64) -> Duration {
     Duration::from_secs(lease_duration).min(MAX_LEASE_DURATION)
 }
 
+/// Upper bound for one Vault login request, covering waiting for the client
+/// lock and the HTTP round trip. It applies to initial, direct and fallback
+/// logins. When it elapses the login returns an error and the refresh loop
+/// retries after 1s.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+#[error("login request timed out after {0:?}")]
+struct LoginTimeout(Duration);
+
 #[derive(Clone, Copy)]
 struct TokenLease {
     renewable: bool,
@@ -309,19 +319,28 @@ async fn refresh_login(
     // latency cannot extend the token's true expiry.
     let request_start = Instant::now();
 
-    let token = if current_lease.renewable {
+    let (token, lease_start) = if current_lease.renewable {
         match renew_token(&client_handle, current_lease.expires_at).await {
-            Ok(token) => token,
+            Ok(token) => (token, request_start),
             Err(err) => {
                 tracing::warn!(?err, "Failed to renew token, logging in again");
-                login_once(login, mount, &client_handle).await?
+                // Anchor the fallback lease to the start of the fallback login
+                // so time spent on the failed renewal cannot shorten it.
+                let fallback_start = Instant::now();
+                (
+                    login_once(login, mount, &client_handle).await?,
+                    fallback_start,
+                )
             }
         }
     } else {
-        login_once(login, mount, &client_handle).await?
+        (
+            login_once(login, mount, &client_handle).await?,
+            request_start,
+        )
     };
 
-    let next_lease = TokenLease::from_auth_info(&token, request_start);
+    let next_lease = TokenLease::from_auth_info(&token, lease_start);
     {
         let mut handle = client_handle.write().await;
         handle.set_token(token.client_token.as_str());
@@ -430,16 +449,30 @@ async fn login_once(
     mount: &str,
     client_handle: &RwLock<VaultClient>,
 ) -> anyhow::Result<AuthInfo> {
-    let login_result = {
+    login_once_with_timeout(login, mount, client_handle, LOGIN_TIMEOUT).await
+}
+
+async fn login_once_with_timeout(
+    login: &impl LoginMethod,
+    mount: &str,
+    client_handle: &RwLock<VaultClient>,
+    login_timeout: Duration,
+) -> anyhow::Result<AuthInfo> {
+    let login_result = tokio::time::timeout(login_timeout, async {
         let handle = client_handle.read().await;
         login.login(&*handle, mount).await
-    };
+    })
+    .await;
 
     match login_result {
-        Ok(token) => Ok(token),
-        Err(e) => {
+        Ok(Ok(token)) => Ok(token),
+        Ok(Err(e)) => {
             tracing::error!(?e, "Failed to refresh token");
             Err(e.into())
+        }
+        Err(_) => {
+            tracing::error!(?login_timeout, "Login request timed out");
+            Err(anyhow::Error::new(LoginTimeout(login_timeout)))
         }
     }
 }
@@ -490,7 +523,10 @@ fn secret_ident_to_key(secret_id: SecretId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1297,6 +1333,192 @@ mod tests {
 
         wait_for_token(&state, "fallback-token").await;
         server.await.unwrap();
+    }
+
+    struct SlowFirstLogin {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LoginMethod for SlowFirstLogin {
+        async fn login(
+            &self,
+            _client: &impl Client,
+            _mount: &str,
+        ) -> Result<AuthInfo, ClientError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Ok(AuthInfo {
+                client_token: "test-token".into(),
+                accessor: String::new(),
+                policies: vec![],
+                token_policies: vec![],
+                metadata: None,
+                lease_duration: 60,
+                renewable: false,
+                entity_id: String::new(),
+                token_type: "service".into(),
+                orphan: false,
+            })
+        }
+    }
+
+    fn unreachable_client() -> RwLock<VaultClient> {
+        RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address("http://127.0.0.1:8200")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_hung_login_times_out_and_retry_succeeds() {
+        let client = unreachable_client();
+        let login = SlowFirstLogin {
+            calls: AtomicUsize::new(0),
+        };
+
+        let err = timeout(
+            Duration::from_secs(1),
+            login_once_with_timeout(&login, "custom-approle", &client, Duration::from_millis(50)),
+        )
+        .await
+        .expect("login_once_with_timeout must enforce its timeout")
+        .expect_err("first login must time out");
+        assert!(matches!(
+            err.downcast_ref::<LoginTimeout>(),
+            Some(LoginTimeout(_))
+        ));
+        assert_eq!(login.calls.load(Ordering::SeqCst), 1);
+
+        let token = timeout(
+            Duration::from_secs(1),
+            login_once_with_timeout(&login, "custom-approle", &client, Duration::from_millis(50)),
+        )
+        .await
+        .expect("retry must not hang")
+        .expect("retry must succeed");
+        assert_eq!(token.client_token, "test-token");
+        assert_eq!(login.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_login_timeout_covers_waiting_for_client_lock() {
+        let client = unreachable_client();
+        let guard = client.write().await;
+        let recorded = Arc::new(Mutex::new(None));
+
+        let err = timeout(
+            Duration::from_secs(1),
+            login_once_with_timeout(
+                &RecordingLogin(recorded),
+                "custom-approle",
+                &client,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("login must time out while waiting for the client lock")
+        .expect_err("login must not acquire a locked client");
+        assert!(matches!(
+            err.downcast_ref::<LoginTimeout>(),
+            Some(LoginTimeout(_))
+        ));
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn test_fallback_login_lease_is_anchored_to_login_start() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let (mut renew_stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut renew_stream).await;
+            let _ = tx.send(request);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(renew_stream);
+            });
+
+            let (mut login_stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut login_stream).await;
+            let _ = tx.send(request);
+            let body = auth_response("fallback-token", true, 1);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            login_stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = login_stream.shutdown().await;
+
+            let (mut next_stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut next_stream).await;
+            let _ = tx.send(request);
+            let body = auth_response("renewed-token", true, 60);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            next_stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = next_stream.shutdown().await;
+        });
+
+        let login = VaultLogin::from_credentials(KV2Credentials::AppRole {
+            role_id: "role-id".into(),
+            secret_id: "secret-id".into(),
+        });
+        let client = Arc::new(RwLock::new(
+            VaultClient::new(
+                vaultrs::client::VaultClientSettingsBuilder::default()
+                    .address(url)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let renewal_budget = Duration::from_millis(1100);
+        let current_lease = TokenLease {
+            renewable: true,
+            expires_at: Some(Instant::now() + renewal_budget),
+        };
+
+        let before = Instant::now();
+        let (_sleep, lease) =
+            refresh_login(&login, "custom-approle", client.clone(), current_lease)
+                .await
+                .unwrap();
+        let after = Instant::now();
+        assert!(lease.renewable);
+        let expires_at = lease.expires_at.expect("positive lease has expiry");
+        assert!(
+            expires_at
+                >= before + renewal_budget + Duration::from_secs(1) - Duration::from_millis(100),
+            "fallback lease expiry must be anchored to fallback login start, not pre-renewal start"
+        );
+        assert!(expires_at <= after + Duration::from_secs(1));
+        assert_eq!(client.read().await.settings().token, "fallback-token");
+
+        let (_next_sleep, next_lease) =
+            refresh_login(&login, "custom-approle", client.clone(), lease)
+                .await
+                .unwrap();
+        assert!(next_lease.renewable);
+        assert_eq!(client.read().await.settings().token, "renewed-token");
+
+        server.await.unwrap();
+        let requests = collected_requests(rx);
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("POST /v1/auth/token/renew-self HTTP/1.1"));
+        assert!(requests[1].starts_with("POST /v1/auth/custom-approle/login HTTP/1.1"));
+        assert!(requests[2].starts_with("POST /v1/auth/token/renew-self HTTP/1.1"));
     }
 
     #[tokio::test]
