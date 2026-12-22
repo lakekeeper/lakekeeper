@@ -207,6 +207,42 @@ impl KV2Config {
     }
 }
 
+/// Hide the raw value of a malformed KV2 compound value that Figment parsed as
+/// a string, because that raw value can contain Vault credentials.
+fn is_hidden_kv2_string_error(error: &figment::Error) -> bool {
+    matches!(
+        &error.kind,
+        figment::error::Kind::InvalidType(figment::error::Actual::Str(_), _)
+    ) && error
+        .path
+        .first()
+        .is_some_and(|part| part.eq_ignore_ascii_case("kv2"))
+}
+
+fn format_extract_error(error: figment::Error) -> String {
+    error
+        .into_iter()
+        .map(|error| {
+            if is_hidden_kv2_string_error(&error) {
+                let mut error = error;
+                error.kind = match error.kind {
+                    figment::error::Kind::InvalidType(_, expected) => {
+                        figment::error::Kind::InvalidType(
+                            figment::error::Actual::Other("string (contents hidden)".to_string()),
+                            expected,
+                        )
+                    }
+                    kind => kind,
+                };
+                error.to_string()
+            } else {
+                error.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn get_config() -> DynAppConfig {
     let defaults = figment::providers::Serialized::defaults(DynAppConfig::default());
 
@@ -223,7 +259,7 @@ fn get_config() -> DynAppConfig {
 
     match config.extract::<DynAppConfig>() {
         Ok(c) => c,
-        Err(e) => panic!("Failed to extract KV2 config: {e}"),
+        Err(e) => panic!("Failed to extract KV2 config: {}", format_extract_error(e)),
     }
 }
 
@@ -588,6 +624,27 @@ mod tests {
                 "Failed to extract KV2 config: invalid type: found sequence, expected a string \
                  or scalar value for key \"KV2.PASSWORD\" in `LAKEKEEPER_TEST__` environment \
                  variable(s)"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kv2_config_malformed_compound_error_hides_contents() {
+        with_jail(|jail| {
+            jail.clear_env();
+            jail.set_env(
+                "LAKEKEEPER_TEST__KV2",
+                r#"{url="http://localhost:8200", password="topsecret""#,
+            );
+            let panic = std::panic::catch_unwind(get_config).unwrap_err();
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(!message.contains("topsecret"));
+            assert_eq!(
+                message,
+                "Failed to extract KV2 config: invalid type: found string (contents hidden), \
+                 expected struct KV2ConfigRaw for key \"KV2\" in `LAKEKEEPER_TEST__` \
+                 environment variable(s)"
             );
             Ok(())
         });
