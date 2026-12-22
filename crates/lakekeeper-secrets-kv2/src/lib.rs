@@ -281,7 +281,14 @@ async fn refresh_login(
 }
 
 fn refresh_delay(lease_duration: u64) -> std::time::Duration {
-    std::time::Duration::from_secs(lease_duration.saturating_sub(10).max(1))
+    if lease_duration == 0 {
+        return std::time::Duration::from_secs(1);
+    }
+
+    let half_lease = std::time::Duration::from_millis(lease_duration.saturating_mul(500));
+    let ten_second_margin = std::time::Duration::from_secs(lease_duration.saturating_sub(10));
+
+    half_lease.max(ten_second_margin)
 }
 
 async fn login_once(
@@ -524,10 +531,15 @@ mod tests {
 
     #[test]
     fn test_refresh_delay() {
-        assert_eq!(refresh_delay(60), std::time::Duration::from_secs(50));
-        assert_eq!(refresh_delay(11), std::time::Duration::from_secs(1));
-        assert_eq!(refresh_delay(10), std::time::Duration::from_secs(1));
         assert_eq!(refresh_delay(0), std::time::Duration::from_secs(1));
+        assert_eq!(refresh_delay(1), std::time::Duration::from_millis(500));
+        assert_eq!(refresh_delay(2), std::time::Duration::from_secs(1));
+        assert_eq!(refresh_delay(10), std::time::Duration::from_secs(5));
+        assert_eq!(refresh_delay(11), std::time::Duration::from_millis(5500));
+        assert_eq!(refresh_delay(19), std::time::Duration::from_millis(9500));
+        assert_eq!(refresh_delay(20), std::time::Duration::from_secs(10));
+        assert_eq!(refresh_delay(21), std::time::Duration::from_secs(11));
+        assert_eq!(refresh_delay(60), std::time::Duration::from_secs(50));
     }
 
     #[test]
