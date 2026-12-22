@@ -347,20 +347,19 @@ where
     let can_see_is_required = actions.contains(&can_see);
     let asked = require_asks(&can_see, actions);
     let principal = ActingPrincipal::caller();
-    let allowed = are_allowed_actions_on_scope::<K, A, I, _>(
-        authorizer, metadata, &scope, &principal, &asked,
-    )
-    .await?;
+    let decisions =
+        decide_actions_on_scope::<K, A, I, _>(authorizer, metadata, &scope, &principal, &asked)
+            .await?;
     let warehouse_id = scope.warehouse().warehouse_id;
-    let decided = asked.into_iter().zip(allowed);
+    let decided = asked.into_iter().zip(&decisions);
     match conclude_require(decided, can_see_is_required) {
         ObjectAccessOutcome::Allowed => Ok(scope),
-        ObjectAccessOutcome::Forbidden(action) => Err(K::forbidden(
+        ObjectAccessOutcome::Forbidden(action, _) => Err(K::forbidden(
             warehouse_id,
             scope.requested().clone(),
             &action,
         )),
-        ObjectAccessOutcome::Hidden => {
+        ObjectAccessOutcome::Hidden(_) => {
             Err(K::hidden(warehouse_id, scope.requested().clone(), false))
         }
     }
@@ -813,19 +812,16 @@ where
     let refusals = tabulars
         .into_iter()
         .zip(decisions.as_chunks::<2>().0)
-        .filter_map(|(ask, [can_see, allowed])| {
-            let decided = [
-                (K::can_see(), can_see.allowed),
-                (ask.action, allowed.allowed),
-            ];
+        .filter_map(|(ask, [can_see, on_action])| {
+            let decided = [(K::can_see(), can_see), (ask.action, on_action)];
             let requested = ask.tabular.requested().clone();
             // The action is decided next to "can see" also when it is that action.
             let refusal = match conclude_require(decided, false) {
                 ObjectAccessOutcome::Allowed => return None,
-                ObjectAccessOutcome::Hidden => {
+                ObjectAccessOutcome::Hidden(_) => {
                     Refusal::Hides(K::hidden(warehouse_id, requested, false).into())
                 }
-                ObjectAccessOutcome::Forbidden(action) => {
+                ObjectAccessOutcome::Forbidden(action, _) => {
                     Refusal::Forbids(K::forbidden(warehouse_id, requested, &action).into())
                 }
             };

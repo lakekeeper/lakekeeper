@@ -17,18 +17,22 @@
 //! holds it for two objects decided at the same time; there, an error that decides nothing,
 //! such as an authorizer that could not answer, answers before both.
 
-use crate::service::events::{AuthorizationFailureReason, AuthorizationFailureSource};
+use crate::service::{
+    authz::AuthorizationDecision,
+    events::{AuthorizationFailureReason, AuthorizationFailureSource},
+};
 
-/// What a decision concluded for one object.
+/// What a decision concluded for one object, with the decision that refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ObjectAccessOutcome<A> {
     /// The caller may perform every action of the decision on the object.
     Allowed,
-    /// The caller cannot see the object. It answers like a missing one.
-    Hidden,
+    /// The caller cannot see the object, by this "can see" decision. It answers like a
+    /// missing one.
+    Hidden(AuthorizationDecision),
     /// The caller can see the object but may not perform this action, the first refused
-    /// one.
-    Forbidden(A),
+    /// one, by this decision.
+    Forbidden(A, AuthorizationDecision),
 }
 
 /// Tells whether an action on a warehouse, namespace, table, view or generic table reads the
@@ -58,20 +62,26 @@ pub(super) fn require_asks<A: Clone + PartialEq>(can_see: &A, actions: &[A]) -> 
 /// those actions. They stand in for the first decision only if the caller did not require the
 /// can-see action itself: `can_see_is_required` tells whether it did, because
 /// [`require_asks`] asks that action once.
-pub(super) fn conclude_require<A: ReadsGrants>(
-    decided: impl IntoIterator<Item = (A, bool)>,
+pub(super) fn conclude_require<'d, A: ReadsGrants>(
+    decided: impl IntoIterator<Item = (A, &'d AuthorizationDecision)>,
     can_see_is_required: bool,
 ) -> ObjectAccessOutcome<A> {
     let mut decided = decided.into_iter();
-    let can_see = decided.next().is_some_and(|(_, allowed)| allowed);
-    let decided: Vec<(A, bool)> = decided.collect();
+    let can_see = decided.next().map(|(_, decision)| decision);
+    let can_see_allowed = can_see.is_some_and(|decision| decision.allowed);
+    let decided: Vec<(A, &AuthorizationDecision)> = decided.collect();
     let only_reads_grants = !can_see_is_required
         && !decided.is_empty()
         && decided.iter().all(|(action, _)| action.reads_grants());
-    match decided.into_iter().find(|(_, allowed)| !allowed) {
-        Some((action, _)) if can_see => ObjectAccessOutcome::Forbidden(action),
-        None if can_see || only_reads_grants => ObjectAccessOutcome::Allowed,
-        _ => ObjectAccessOutcome::Hidden,
+    match decided.into_iter().find(|(_, decision)| !decision.allowed) {
+        Some((action, decision)) if can_see_allowed => {
+            ObjectAccessOutcome::Forbidden(action, decision.clone())
+        }
+        None if can_see_allowed || only_reads_grants => ObjectAccessOutcome::Allowed,
+        // Only an empty answer lacks the "can see" decision; it hides the object.
+        _ => ObjectAccessOutcome::Hidden(
+            can_see.cloned().unwrap_or_else(AuthorizationDecision::deny),
+        ),
     }
 }
 
@@ -150,6 +160,7 @@ mod tests {
     use ObjectAccessOutcome::{Allowed, Forbidden, Hidden};
 
     use super::*;
+    use crate::service::authz::{DeterminingFactor, PolicyEffect};
 
     #[test]
     fn test_require_asks_can_see_first_and_once() {
@@ -160,67 +171,126 @@ mod tests {
         assert_eq!(require_asks(&"see", &[]), ["see"]);
     }
 
+    /// An action of a test `require`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Action {
+        CanSee,
+        Drop,
+        Rename,
+        ReadGrants,
+    }
+
+    impl ReadsGrants for Action {
+        fn reads_grants(&self) -> bool {
+            *self == Action::ReadGrants
+        }
+    }
+
+    /// What a test `require` concludes, naming a decision by the position of its action.
+    #[derive(Debug, Clone, Copy)]
+    enum Expected {
+        Allowed,
+        /// Hidden by the decision at position 0, "can see".
+        Hidden,
+        Forbidden(Action, usize),
+    }
+
+    /// The decision on the action asked at `position`, with a factor that names the position.
+    fn decision_at(position: usize, allowed: bool) -> AuthorizationDecision {
+        let factor = DeterminingFactor::Policy {
+            policy_id: position.to_string(),
+            name: None,
+            effect: if allowed {
+                PolicyEffect::Permit
+            } else {
+                PolicyEffect::Forbid
+            },
+            source: None,
+        };
+        AuthorizationDecision::new(allowed, vec![factor])
+    }
+
     #[test]
     fn test_require_hides_what_the_caller_cannot_see() {
         use Action::{CanSee, Drop, ReadGrants, Rename};
 
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum Action {
-            CanSee,
-            Drop,
-            Rename,
-            ReadGrants,
-        }
-        impl ReadsGrants for Action {
-            fn reads_grants(&self) -> bool {
-                *self == ReadGrants
-            }
-        }
-        /// (each action asked with its decision, "can see" first; whether the caller
+        /// (each action asked with its verdict, "can see" first; whether the caller
         /// required "can see" itself; expected)
-        type Case = (&'static [(Action, bool)], bool, ObjectAccessOutcome<Action>);
+        type Case = (&'static [(Action, bool)], bool, Expected);
 
         let cases: [Case; 13] = [
-            (&[(CanSee, true)], false, Allowed),
+            (&[(CanSee, true)], false, Expected::Allowed),
             (
                 &[(CanSee, true), (Drop, true), (Rename, true)],
                 false,
-                Allowed,
+                Expected::Allowed,
             ),
+            // The first refused action answers, not the last.
             (
                 &[(CanSee, true), (Drop, false), (Rename, false)],
                 false,
-                Forbidden(Drop),
+                Expected::Forbidden(Drop, 1),
             ),
             (
                 &[(CanSee, true), (Drop, true), (Rename, false)],
                 false,
-                Forbidden(Rename),
+                Expected::Forbidden(Rename, 2),
             ),
-            (&[(CanSee, false)], false, Hidden),
-            (&[(CanSee, false), (Drop, true)], false, Hidden),
-            (&[(CanSee, false), (ReadGrants, true)], false, Allowed),
-            (&[(CanSee, false), (ReadGrants, false)], false, Hidden),
+            (&[(CanSee, false)], false, Expected::Hidden),
+            (&[(CanSee, false), (Drop, true)], false, Expected::Hidden),
+            (
+                &[(CanSee, false), (ReadGrants, true)],
+                false,
+                Expected::Allowed,
+            ),
+            (
+                &[(CanSee, false), (ReadGrants, false)],
+                false,
+                Expected::Hidden,
+            ),
             (
                 &[(CanSee, false), (ReadGrants, true), (Drop, true)],
                 false,
-                Hidden,
+                Expected::Hidden,
             ),
             // A grant read does not stand in for a required "can see".
-            (&[(CanSee, false), (ReadGrants, true)], true, Hidden),
-            (&[(CanSee, true), (ReadGrants, true)], true, Allowed),
+            (
+                &[(CanSee, false), (ReadGrants, true)],
+                true,
+                Expected::Hidden,
+            ),
+            (
+                &[(CanSee, true), (ReadGrants, true)],
+                true,
+                Expected::Allowed,
+            ),
             (
                 &[(CanSee, true), (ReadGrants, false)],
                 true,
-                Forbidden(ReadGrants),
+                Expected::Forbidden(ReadGrants, 1),
             ),
-            (&[(CanSee, false)], true, Hidden),
+            (&[(CanSee, false)], true, Expected::Hidden),
         ];
-        for (decided, can_see_is_required, expected) in cases {
-            let concluded = conclude_require(decided.iter().copied(), can_see_is_required);
+        for (verdicts, can_see_is_required, expected) in cases {
+            let decided: Vec<(Action, AuthorizationDecision)> = verdicts
+                .iter()
+                .enumerate()
+                .map(|(position, &(action, allowed))| (action, decision_at(position, allowed)))
+                .collect();
+            let expected = match expected {
+                Expected::Allowed => Allowed,
+                Expected::Hidden => Hidden(decided[0].1.clone()),
+                Expected::Forbidden(action, position) => {
+                    Forbidden(action, decided[position].1.clone())
+                }
+            };
+            let concluded = conclude_require(
+                decided.iter().map(|(action, decision)| (*action, decision)),
+                can_see_is_required,
+            );
             assert_eq!(
                 concluded, expected,
-                "decided: {decided:?}, can see required: {can_see_is_required}"
+                "verdicts: {verdicts:?}, can see required: {can_see_is_required}"
             );
         }
     }

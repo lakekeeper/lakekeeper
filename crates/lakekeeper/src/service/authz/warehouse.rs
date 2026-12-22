@@ -414,22 +414,24 @@ async fn require_and_decide_on_warehouse<Z: Authorizer, const N: usize>(
     let can_see_is_required = required.contains(&can_see);
     let required = require_asks(&can_see, &required);
     let asked: Vec<Z::WarehouseAction> = required.iter().chain(&optional).cloned().collect();
-    let mut allowed = authorizer
+    let mut decisions = authorizer
         .are_allowed_warehouse_actions_vec(metadata, None, &scope, &asked)
         .await?
-        .into_allowed();
-    let optional_allowed = allowed.split_off(required.len().min(allowed.len()));
-    let n_returned = optional_allowed.len();
-    let optional_allowed: [bool; N] = optional_allowed
+        .into_inner();
+    let optional_decisions = decisions.split_off(required.len().min(decisions.len()));
+    let n_returned = optional_decisions.len();
+    let optional_decisions: [AuthorizationDecision; N] = optional_decisions
         .try_into()
         .map_err(|_| AuthorizationCountMismatch::new(N, n_returned, "warehouse"))?;
     let warehouse_id = scope.warehouse().warehouse_id;
-    match conclude_require(required.into_iter().zip(allowed), can_see_is_required) {
-        ObjectAccessOutcome::Allowed => Ok((scope, optional_allowed)),
-        ObjectAccessOutcome::Forbidden(action) => {
+    match conclude_require(required.into_iter().zip(&decisions), can_see_is_required) {
+        ObjectAccessOutcome::Allowed => {
+            Ok((scope, optional_decisions.map(|decision| decision.allowed)))
+        }
+        ObjectAccessOutcome::Forbidden(action, _) => {
             Err(AuthZWarehouseActionForbidden::new(warehouse_id, &action).into())
         }
-        ObjectAccessOutcome::Hidden => {
+        ObjectAccessOutcome::Hidden(_) => {
             Err(AuthZCannotUseWarehouseId::new_hidden(warehouse_id).into())
         }
     }
