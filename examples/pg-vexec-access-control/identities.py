@@ -2,15 +2,20 @@
 
 import logging
 import os
+import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
+from threading import Thread
 
-import psycopg
-import requests
+LOGINS = ("peter", "anna")
+TOKENS = Path("/tokens")
 
 
 def connect(login, application_name="provider"):
+    import psycopg
+
     return psycopg.connect(
         host="pg-vexec",
         dbname="analytics",
@@ -23,6 +28,8 @@ def connect(login, application_name="provider"):
 
 
 def sign_in(login):
+    import requests
+
     response = requests.post(
         "http://keycloak:8080/realms/iceberg/protocol/openid-connect/token",
         data={
@@ -38,24 +45,61 @@ def sign_in(login):
     return response.json()
 
 
+def write_atomic(path, content):
+    # NamedTemporaryFile creates a private file. Rename publishes it atomically.
+    staging = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False)
+    try:
+        with staging:
+            staging.write(content)
+        os.replace(staging.name, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(staging.name)
+        raise
+
+
 def publish(login):
     with connect(login) as pg:
         (oid,) = pg.execute("SELECT session_user::regrole::oid").fetchone()
+    requested_at = int(time.time())
     credentials = sign_in(login)
-    # NamedTemporaryFile creates a private file. Rename publishes it atomically.
-    with tempfile.NamedTemporaryFile(dir="/tokens", mode="w", delete=False) as token:
-        token.write(credentials["access_token"])
-    os.replace(token.name, f"/tokens/{oid}")
-    print(f"Installed token for {login} (role OID {oid})")
-    return credentials["expires_in"]
+    lifetime = credentials["expires_in"]
+    expires_at = requested_at + lifetime
+    write_atomic(TOKENS / str(oid), credentials["access_token"])
+    write_atomic(TOKENS / f"{login}.ready", f"{oid} {expires_at}")
+    logging.info("Installed token for %s (role OID %s)", login, oid)
+    return lifetime
+
+
+def ready():
+    try:
+        for login in LOGINS:
+            oid, expires_at = (TOKENS / f"{login}.ready").read_text().split()
+            if time.time() >= int(expires_at) or not (TOKENS / oid).is_file():
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def renew(login):
+    while True:
+        try:
+            lifetime = publish(login)
+        except Exception:
+            logging.exception("Token renewal failed for %s. Retrying in 5 seconds.", login)
+            time.sleep(5)
+        else:
+            time.sleep(lifetime / 2)
 
 
 if __name__ == "__main__":
-    while True:
-        try:
-            lifetime = min(publish("peter"), publish("anna"))
-            Path("/tmp/ready").touch()
-            time.sleep(lifetime / 2)
-        except Exception:
-            logging.exception("Token renewal failed. Retrying in 5 seconds.")
-            time.sleep(5)
+    if sys.argv[1:] == ["--healthcheck"]:
+        sys.exit(0 if ready() else 1)
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    workers = [Thread(target=renew, args=(login,)) for login in LOGINS]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()

@@ -47,7 +47,9 @@ The first read in a transaction selects the Iceberg snapshot and obtains tempora
 
 The simplest way to enable [pg_vexec v0.7.0](https://github.com/igor-suhorukov/pg_vexec/releases/tag/v0.7.0) for every connection is to start PostgreSQL with `-c vexec.mode=auto`, as this example does. You do not need to set it in SQL.
 
-The [token provider](identities.py) signs each demo user in to Keycloak and refreshes their token halfway through its lifetime. It writes a private file named after the PostgreSQL login's role OID in a memory-backed volume. If renewal fails, the provider keeps the last token for that login and retries after five seconds. PostgreSQL mounts the volume read-only.
+The [token provider](identities.py) signs each demo user in to Keycloak and writes a private token file named after the PostgreSQL login's role OID in a memory-backed volume. PostgreSQL mounts the volume read-only.
+
+The provider refreshes each token independently halfway through its lifetime. If renewal fails, the provider keeps the last token for that login and retries after five seconds. The health check passes only while both token files exist and neither token has expired.
 
 The [Iceberg client](https://github.com/igor-suhorukov/pg_vexec/blob/v0.7.0/modules/vexec_parquet/README.md?plain=1#L225-L239) uses the session login's token even inside the function that imports the table schema. Each user needs a separate database login. Switching roles with `SET ROLE` keeps the original login's identity.
 

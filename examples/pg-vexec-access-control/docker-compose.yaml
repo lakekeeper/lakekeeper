@@ -144,7 +144,7 @@ services:
     volumes:
       - tokens:/tokens
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/ready"]
+      test: ["CMD", "python", "identities.py", "--healthcheck"]
       interval: 2s
       retries: 15
 
