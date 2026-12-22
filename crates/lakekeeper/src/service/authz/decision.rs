@@ -192,6 +192,7 @@ pub enum PolicyEffect {
 /// failed. It carries no error message: a message can hold entity ids, attribute and tag
 /// names, and raw values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct PolicyEvaluationError {
     /// Stable, authorizer-assigned identifier of the policy. Always present.
@@ -204,7 +205,10 @@ pub struct PolicyEvaluationError {
     /// Opaque origin of the policy. Absent when the authorizer cannot attribute a source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// What failed while the policy was evaluated.
+    /// What failed while the policy was evaluated: `entity-does-not-exist`,
+    /// `attribute-does-not-exist`, `type-error`, `integer-overflow`, `extension-function-failed`,
+    /// `recursion-limit` or `other`. A later release may add a kind.
+    #[cfg_attr(feature = "open-api", schema(value_type = String))]
     pub kind: PolicyEvaluationErrorKind,
 }
 

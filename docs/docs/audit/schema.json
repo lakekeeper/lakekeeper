@@ -1784,7 +1784,7 @@
         },
         "kind": {
           "$ref": "#/$defs/PolicyEvaluationErrorKind",
-          "description": "What failed while the policy was evaluated."
+          "description": "What failed while the policy was evaluated: `entity-does-not-exist`,\n`attribute-does-not-exist`, `type-error`, `integer-overflow`, `extension-function-failed`,\n`recursion-limit` or `other`. A later release may add a kind."
         }
       },
       "required": [
