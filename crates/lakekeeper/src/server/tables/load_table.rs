@@ -61,12 +61,17 @@ pub async fn load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     .await
 }
 
-/// [`load_table`], but with control over whether a staged table is visible.
+/// [`load_table`] with control over whether a staged table is visible, whether the response
+/// carries labels, and which route the vended credentials are released for.
+///
+/// `endpoint` is that route: `loadTable` itself, or the `createTable` or `registerTable` whose
+/// idempotent retry this load answers. Only the credential release reads it: authorization is
+/// recorded as for `loadTable`, and the `table_loaded` event is emitted whatever the route.
 ///
 /// `loadTable` itself must never serve a staged table — a client that sees one
 /// would treat an uncommitted table as real. The idempotency replay path is the
 /// exception: a `createTable` with `stage_create` returns a staged
-/// [`LoadTableResult`], and replaying that key has to reproduce it rather than
+/// [`LoadTableResult`], and replaying that key has to reproduce it, not answer
 /// 404. Staged-ness is gated twice — once when resolving the table for authz and
 /// once on the loaded row — so both have to agree.
 pub(crate) async fn load_table_with_flags<
