@@ -284,6 +284,7 @@ Many readers do not speak English as their first language. Write so that they ca
 - **One bullet per change, benefit first.** A short bold label, then one to three sentences: what the user can do now, or what no longer goes wrong. Inline only the single most important setting (env var, field or endpoint).
 - **Compact: link the docs, don't repeat them.** A new feature gets one bullet and a link to its docs section; the details live there. If a feature has no docs yet, write them before the release instead of putting the details here. Link with absolute, versioned URLs (`https://docs.lakekeeper.io/docs/X.Y.x/<page>/#anchor`): for a minor release, the `X.Y.x` folder only exists after the versioned docs snapshot, and the site link check skips absolute URLs, so check each page and anchor by hand.
 - **Breaking changes and upgrade notes say what to do.** Name who is affected and the concrete action. Say who is not affected when that is most readers ("Prebuilt binaries and images are not affected").
+- **Breaking Changes lists only behaviour users or operators see.** A change to the Rust API of the crates is not a breaking change, even when it breaks code that builds on them. Pull requests list those under `## Downstream follow-up`.
 - Add `### Highlights` only when 2-3 changes genuinely stand out. Omit empty sections. Link the (public) PRs as Markdown links. Credit external contributors with `(thanks @handle)`.
 
 Sections, in order: **Highlights · Features · Bug Fixes · Breaking Changes · Upgrade Notes**. The audit log block of a minor release goes last.
