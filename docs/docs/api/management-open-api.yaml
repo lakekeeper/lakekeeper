@@ -8970,10 +8970,13 @@ components:
           items:
             $ref: '#/components/schemas/PolicyEvaluationError'
           description: |-
-            The policies the authorizer skipped for this decision, because evaluating
-            them failed: each names the policy and what failed. A skipped `forbid`
-            policy can let a request through. Each identical error is listed once.
-            Empty when the authorizer reports none.
+            The policies the authorizer skipped, because evaluating them failed, in its
+            decisions on the action this check asks: on a denied result only the decisions
+            that denied it. Whether the caller may see a namespace that the action's path
+            names is decided apart, and the policies skipped there are not listed. Each
+            names the policy and what failed. A skipped `forbid` policy can let a request
+            through. Each identical error is listed once. Empty when the authorizer reports
+            none.
         id:
           type:
             - string
