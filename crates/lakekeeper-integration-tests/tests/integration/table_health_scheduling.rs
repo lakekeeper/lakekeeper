@@ -1410,6 +1410,91 @@ async fn test_server_start_enumerates_warehouses(pool: PgPool) {
     assert!(due <= after + chrono::TimeDelta::hours(1));
 }
 
+/// A server start replaces a waiting enumeration for an older measurement version, and keeps one
+/// for the current version.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_server_start_replaces_an_older_waiting_enumeration(pool: PgPool) {
+    let (ctx, warehouse) = lakekeeper_integration_tests::setup(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        2,
+        None,
+    )
+    .await;
+    let (_, current_id, _) = warehouse.additional_warehouses[0].clone();
+    let waiting_until = Utc::now().trunc_subsecs(6) + chrono::TimeDelta::hours(20);
+    let mut transaction =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    let mut waiting = vec![];
+    for (warehouse_id, version) in [
+        (warehouse.warehouse_id, MEASUREMENT_VERSION - 1),
+        (current_id, MEASUREMENT_VERSION),
+    ] {
+        let task_id = EnumerationTask::schedule_task::<PostgresBackend>(
+            ScheduleTaskMetadata {
+                project_id: warehouse.project_id.clone(),
+                parent_task_id: None,
+                scheduled_for: Some(waiting_until),
+                entity: TaskEntity::Warehouse { warehouse_id },
+                resource_demand: None,
+            },
+            EnumeratePayload {
+                version,
+                pass: EnumeratePass::Final,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap()
+        .inserted()
+        .unwrap();
+        waiting.push(*task_id);
+    }
+    transaction.commit().await.unwrap();
+    let [older, current] = waiting.try_into().unwrap();
+
+    let before = Utc::now();
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let _queues = spawn_build_in_queues(
+        &ctx,
+        Some(Duration::from_millis(100)),
+        cancellation_token.clone(),
+    )
+    .await;
+    eventually("the older enumeration is cancelled", || async {
+        final_status(&pool, older).await.as_deref() == Some("cancelled")
+    })
+    .await;
+    let after = Utc::now();
+    cancellation_token.cancel();
+
+    let (kept, replaced): (Vec<_>, Vec<_>) = enumeration_tasks(&pool)
+        .await
+        .into_iter()
+        .partition(|(task_id, _, _)| *task_id == current);
+    assert_eq!(
+        kept,
+        vec![(
+            current,
+            waiting_until,
+            serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "final" })
+        )]
+    );
+    let [(_, due, payload)] = replaced.try_into().unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "first" })
+    );
+    assert!(due >= before + chrono::TimeDelta::hours(1));
+    assert!(due <= after + chrono::TimeDelta::hours(1));
+}
+
 /// Users can't schedule an enumeration through the manual schedule route.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_manual_schedule_refuses_enumeration(pool: PgPool) {

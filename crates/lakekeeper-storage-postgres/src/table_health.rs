@@ -19,7 +19,7 @@ use lakekeeper::{
             Severity, TableHealthWrite, TableHealthWriteOutcome, TableNeedingMeasurement,
             WarehouseToEnumerate,
         },
-        tasks::{TaskId, table_health_queue},
+        tasks::{TaskId, table_health_enumeration_queue, table_health_queue},
     },
 };
 use serde::Deserialize;
@@ -328,7 +328,14 @@ pub(crate) async fn list_warehouses_to_enumerate(
                    AS "warehouse_enabled!",
                array(SELECT DISTINCT p.value FROM table_properties p
                      WHERE p.warehouse_id = w.warehouse_id AND p.key = $3)
-                   AS "health_properties!"
+                   AS "health_properties!",
+               array(SELECT t.task_id FROM task t
+                     WHERE t.warehouse_id = w.warehouse_id
+                       AND t.entity_type = 'warehouse'
+                       AND t.queue_name = $4
+                       AND t.status = 'scheduled'
+                       AND t.task_data -> 'version' < to_jsonb($1::int))
+                   AS "older_enumerations!"
         FROM warehouse w
         LEFT JOIN health_warehouse h ON h.warehouse_id = w.warehouse_id
         LEFT JOIN task_config c ON c.warehouse_id = w.warehouse_id AND c.queue_name = $2
@@ -337,6 +344,7 @@ pub(crate) async fn list_warehouses_to_enumerate(
         version,
         table_health_queue::QUEUE_NAME.as_str(),
         table_health::PROPERTY_HEALTH_ENABLED,
+        table_health_enumeration_queue::QUEUE_NAME.as_str(),
     )
     .fetch_all(&mut **transaction)
     .await
@@ -351,6 +359,11 @@ pub(crate) async fn list_warehouses_to_enumerate(
             warehouse_id: row.warehouse_id.into(),
             warehouse_enabled: row.warehouse_enabled,
             health_properties: row.health_properties,
+            older_enumerations: row
+                .older_enumerations
+                .into_iter()
+                .map(TaskId::from)
+                .collect(),
         })
         .collect())
 }

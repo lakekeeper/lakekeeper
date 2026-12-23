@@ -296,6 +296,8 @@ pub struct WarehouseToEnumerate {
     pub warehouse_enabled: bool,
     /// The distinct values of [`PROPERTY_HEALTH_ENABLED`] on the warehouse's tables.
     pub health_properties: Vec<String>,
+    /// Waiting enumerations of the warehouse for an older measurement version.
+    pub older_enumerations: Vec<TaskId>,
 }
 
 /// Whether a run's result was stored.
