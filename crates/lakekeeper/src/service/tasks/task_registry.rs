@@ -1,5 +1,6 @@
 use std::{collections::HashMap, fmt::Formatter, sync::Arc, time::Duration};
 
+use lakekeeper_maintenance_rules::targets::TableHealthTargetOverrides;
 use tokio::sync::RwLock;
 
 use crate::{
@@ -123,6 +124,11 @@ pub type ConfigCheckFn = Arc<
 /// the config cannot be parsed.
 type EffectiveConfigFn = fn(serde_json::Value) -> Option<serde_json::Value>;
 
+/// The table targets a saved config sets, see [`TaskConfig::table_targets`]. An error if the
+/// config cannot be parsed.
+pub(crate) type TableHealthTargetsFn =
+    fn(serde_json::Value) -> serde_json::Result<TableHealthTargetOverrides>;
+
 #[derive(Clone)]
 struct RegisteredQueue {
     /// API configuration for this queue
@@ -134,6 +140,8 @@ struct RegisteredQueue {
     config_check_fn: ConfigCheckFn,
     /// Used by the config GET. Wraps `T::effective` into a type-erased dispatch.
     effective_config_fn: EffectiveConfigFn,
+    /// Used by table health. Wraps `T::table_targets` into a type-erased dispatch.
+    table_targets_fn: TableHealthTargetsFn,
     /// Pre-check called by the schedule endpoint. Wraps
     /// `T::check_schedule_eligibility` into a type-erased dispatch.
     schedule_eligibility_fn: ScheduleEligibilityFn,
@@ -163,6 +171,7 @@ impl std::fmt::Debug for RegisteredQueue {
             .field("schema_validator_fn", &"Fn(...)")
             .field("config_check_fn", &"Fn(...)")
             .field("effective_config_fn", &"Fn(...)")
+            .field("table_targets_fn", &"Fn(...)")
             .field("schedule_eligibility_fn", &"Fn(...)")
             .field("payload_validator_fn", &"Fn(...)")
             .field("legacy_names", &self.legacy_names)
@@ -224,6 +233,27 @@ impl RegisteredTaskQueues {
             .get(queue_name)?
             .effective_config_fn;
         effective_config_fn(raw_config)
+    }
+
+    /// The registered queues whose config belongs to a warehouse, each with the function that
+    /// reads the table targets from its config. Sorted by name.
+    #[must_use]
+    pub(crate) async fn table_targets_fns(
+        &self,
+    ) -> Vec<(&'static TaskQueueName, TableHealthTargetsFn)> {
+        let mut v: Vec<_> = self
+            .queues
+            .read()
+            .await
+            .iter()
+            .filter(|(_, q)| match q.api_config.scope {
+                QueueScope::Warehouse => true,
+                QueueScope::Project => false,
+            })
+            .map(|(name, q)| (*name, q.table_targets_fn))
+            .collect();
+        v.sort_unstable_by_key(|(name, _)| *name);
+        v
     }
 
     /// Get the API configuration for all registered queues
@@ -569,6 +599,8 @@ impl TaskQueueRegistry {
             let config = parse_queue_config::<T>(raw_config).ok()?;
             serde_json::to_value(config.effective()).ok()
         };
+        let table_targets_fn: TableHealthTargetsFn =
+            |raw_config| serde_json::from_value::<T>(raw_config).map(|c| c.table_targets());
         let schedule_eligibility_fn: ScheduleEligibilityFn =
             Arc::new(|raw_config, entity_props, entity| {
                 let config = parse_queue_config::<T>(raw_config)?;
@@ -598,6 +630,7 @@ impl TaskQueueRegistry {
                 schema_validator_fn,
                 config_check_fn,
                 effective_config_fn,
+                table_targets_fn,
                 schedule_eligibility_fn,
                 payload_validator_fn,
                 legacy_names: T::legacy_queue_names(),

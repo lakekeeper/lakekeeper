@@ -10,11 +10,12 @@ use lakekeeper_maintenance_rules::{
         is_rewrite_candidate, is_viable_by_size, since_last_rewrite,
     },
     expire_snapshots::{
-        ExpireSnapshotsSettings, MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT, RetentionPolicy,
-        is_expire_snapshots_enabled, is_gc_enabled, keeps_paimon_snapshot, snapshots_to_retain,
+        RetentionPolicy, is_expire_snapshots_enabled, is_gc_enabled, keeps_paimon_snapshot,
+        snapshots_to_retain,
     },
     rewrite_manifests::{MIN_INPUT_MANIFESTS, has_work, manifest_target_count},
-    table_properties::property_warnings,
+    table_properties::{property_warnings, table_min_snapshots_to_expire},
+    targets::TableHealthTargets,
 };
 use lakekeeper_manifest::manifest_decode::ManifestEntryStats;
 use serde_json::json;
@@ -318,14 +319,18 @@ pub(super) fn table_properties_not_understood(
 }
 
 /// [`FindingKind::SnapshotsPastRetention`] if snapshot expiry would remove snapshots or refs at
-/// `now_ms`, under the table's retention properties and Iceberg's defaults. None for a table that
+/// `now_ms`, under the table's retention properties and then `targets`. None for a table that
 /// expiry refuses: `gc.enabled` or the Lakekeeper expire switch off, a snapshot written by Paimon,
 /// or a retention value that isn't used as written (see [`table_properties_not_understood`]).
 ///
 /// The evidence names the number of such snapshots and the oldest [`MAX_EXAMPLES`], and the
-/// number of such refs and the first [`MAX_EXAMPLES`] by name. A `warning` from
-/// [`MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT`] snapshots on, at which an expiry is due.
-pub(super) fn snapshots_past_retention(metadata: &TableMetadata, now_ms: i64) -> Option<Finding> {
+/// number of such refs and the first [`MAX_EXAMPLES`] by name. A `warning` from the number of
+/// snapshots on at which an expiry is due.
+pub(super) fn snapshots_past_retention(
+    metadata: &TableMetadata,
+    targets: &TableHealthTargets,
+    now_ms: i64,
+) -> Option<Finding> {
     let properties = metadata.properties();
     if !is_gc_enabled(properties)
         || is_expire_snapshots_enabled(properties) == Some(false)
@@ -333,7 +338,7 @@ pub(super) fn snapshots_past_retention(metadata: &TableMetadata, now_ms: i64) ->
     {
         return None;
     }
-    let policy = RetentionPolicy::resolve(properties, &ExpireSnapshotsSettings::default())
+    let policy = RetentionPolicy::resolve(properties, &targets.retention)
         .ok()
         .filter(|policy| policy.min_snapshots_to_keep >= 1)?;
     let (retained_refs, retained) = snapshots_to_retain(metadata, &policy, now_ms);
@@ -351,7 +356,9 @@ pub(super) fn snapshots_past_retention(metadata: &TableMetadata, now_ms: i64) ->
     }
     snapshots.sort_unstable_by_key(|snapshot| (snapshot.timestamp_ms(), snapshot.snapshot_id()));
     refs.sort_unstable();
-    let severity = if snapshots.len() >= MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT as usize {
+    let warning_count = table_min_snapshots_to_expire(properties, &mut Vec::new())
+        .unwrap_or(targets.min_snapshots_to_expire);
+    let severity = if snapshots.len() >= warning_count as usize {
         Severity::Warning
     } else {
         Severity::Info
@@ -378,7 +385,7 @@ pub(super) fn snapshots_past_retention(metadata: &TableMetadata, now_ms: i64) ->
             "max-snapshot-age-ms": policy.max_snapshot_age_ms,
             "max-ref-age-ms": policy.max_ref_age_ms,
             "min-snapshots-to-keep": policy.min_snapshots_to_keep,
-            "warning-count": MIN_SNAPSHOTS_TO_EXPIRE_DEFAULT,
+            "warning-count": warning_count,
         }),
     })
 }
@@ -618,6 +625,7 @@ pub(super) fn files_to_compact(files: &FilesToCompact, sizes: FileSizes) -> Opti
 #[cfg(test)]
 mod tests {
     use iceberg::spec::{Literal, TableProperties};
+    use lakekeeper_maintenance_rules::targets::TableHealthTargetOverrides;
 
     use super::*;
 
@@ -639,8 +647,7 @@ mod tests {
                     "examples": [{
                         "key": key,
                         "value": "8MB",
-                        "effect": "not a positive whole number, so the default of 8388608 bytes \
-                                   is used",
+                        "effect": "not a positive whole number; the warehouse default is used",
                     }],
                 }),
                 thresholds: json!({}),
@@ -1069,7 +1076,7 @@ mod tests {
         let metadata = retention_metadata(&[], &CHAIN, json!({}));
 
         assert_eq!(
-            snapshots_past_retention(&metadata, NOW_MS),
+            snapshots_past_retention(&metadata, &TableHealthTargets::default(), NOW_MS),
             Some(Finding {
                 kind: FindingKind::SnapshotsPastRetention,
                 severity: Severity::Info,
@@ -1103,7 +1110,8 @@ mod tests {
             }),
         );
 
-        let finding = snapshots_past_retention(&metadata, NOW_MS).unwrap();
+        let finding =
+            snapshots_past_retention(&metadata, &TableHealthTargets::default(), NOW_MS).unwrap();
 
         assert_eq!(
             finding.evidence,
@@ -1127,7 +1135,10 @@ mod tests {
             json!({}),
         );
 
-        assert_eq!(snapshots_past_retention(&metadata, NOW_MS), None);
+        assert_eq!(
+            snapshots_past_retention(&metadata, &TableHealthTargets::default(), NOW_MS),
+            None
+        );
     }
 
     /// A table value below a day is raised to a day, unless the table's switch allows it.
@@ -1137,11 +1148,15 @@ mod tests {
         let short = (TableProperties::PROPERTY_MAX_SNAPSHOT_AGE_MS, "1");
 
         let raised = retention_metadata(&[short], &chain, json!({}));
-        assert_eq!(snapshots_past_retention(&raised, NOW_MS), None);
+        assert_eq!(
+            snapshots_past_retention(&raised, &TableHealthTargets::default(), NOW_MS),
+            None
+        );
 
         let switch = ("lakekeeper.history.expire.disable-min-age-check", "true");
         let allowed = retention_metadata(&[short, switch], &chain, json!({}));
-        let finding = snapshots_past_retention(&allowed, NOW_MS).unwrap();
+        let finding =
+            snapshots_past_retention(&allowed, &TableHealthTargets::default(), NOW_MS).unwrap();
         assert_eq!(finding.evidence["count"], 1);
         assert_eq!(finding.thresholds["max-snapshot-age-ms"], 1);
     }
@@ -1151,11 +1166,19 @@ mod tests {
         let metadata = retention_metadata(&[], &CHAIN, json!({}));
 
         assert_eq!(
-            snapshots_past_retention(&metadata, NOW_MS - 6 * DAY_MS),
+            snapshots_past_retention(
+                &metadata,
+                &TableHealthTargets::default(),
+                NOW_MS - 6 * DAY_MS
+            ),
             None
         );
         assert_eq!(
-            snapshots_past_retention(&retention_metadata(&[], &CHAIN[..1], json!({})), NOW_MS),
+            snapshots_past_retention(
+                &retention_metadata(&[], &CHAIN[..1], json!({})),
+                &TableHealthTargets::default(),
+                NOW_MS
+            ),
             None
         );
     }
@@ -1170,7 +1193,7 @@ mod tests {
         ] {
             let metadata = retention_metadata(&properties, &CHAIN, json!({}));
             assert_eq!(
-                snapshots_past_retention(&metadata, NOW_MS),
+                snapshots_past_retention(&metadata, &TableHealthTargets::default(), NOW_MS),
                 None,
                 "{properties:?}"
             );
@@ -1184,7 +1207,10 @@ mod tests {
         metadata["snapshots"][2]["summary"]["paimon-commit-identity"] = json!("1");
         let metadata: TableMetadata = serde_json::from_value(metadata).unwrap();
 
-        assert_eq!(snapshots_past_retention(&metadata, NOW_MS), None);
+        assert_eq!(
+            snapshots_past_retention(&metadata, &TableHealthTargets::default(), NOW_MS),
+            None
+        );
     }
 
     #[test]
@@ -1200,13 +1226,145 @@ mod tests {
         };
 
         let severity = |old| {
-            snapshots_past_retention(&retention_metadata(&[], &chain(old), json!({})), NOW_MS)
-                .unwrap()
-                .severity
+            snapshots_past_retention(
+                &retention_metadata(&[], &chain(old), json!({})),
+                &TableHealthTargets::default(),
+                NOW_MS,
+            )
+            .unwrap()
+            .severity
         };
 
         assert_eq!(severity(19), Severity::Info);
         assert_eq!(severity(20), Severity::Warning);
+    }
+
+    #[test]
+    fn warehouse_targets_set_the_retention_of_a_table_without_properties() {
+        let metadata = retention_metadata(
+            &[],
+            &CHAIN,
+            json!({"tag": {"snapshot-id": 1, "type": "tag"}}),
+        );
+        let finding = |targets: TableHealthTargetOverrides| {
+            snapshots_past_retention(&metadata, &targets.into(), NOW_MS)
+        };
+        let none = TableHealthTargetOverrides::default();
+
+        // Snapshot 1 is kept by its tag, snapshot 2 is six days old.
+        let default = finding(none).unwrap();
+        assert_eq!(default.evidence["count"], 1);
+        assert_eq!(default.evidence["ref-count"], 0);
+
+        assert_eq!(
+            finding(TableHealthTargetOverrides {
+                max_snapshot_age_ms: Some(30 * DAY_MS),
+                ..none
+            }),
+            None
+        );
+        assert_eq!(
+            finding(TableHealthTargetOverrides {
+                min_snapshots_to_keep: Some(2),
+                ..none
+            }),
+            None
+        );
+        assert_eq!(
+            finding(TableHealthTargetOverrides {
+                max_ref_age_ms: Some(2 * DAY_MS),
+                ..none
+            }),
+            Some(Finding {
+                kind: FindingKind::SnapshotsPastRetention,
+                severity: Severity::Info,
+                evidence: json!({
+                    "count": 2,
+                    "examples": [
+                        {"snapshot-id": 1, "timestamp-ms": NOW_MS - 7 * DAY_MS},
+                        {"snapshot-id": 2, "timestamp-ms": NOW_MS - 6 * DAY_MS},
+                    ],
+                    "ref-count": 1,
+                    "ref-examples": ["tag"],
+                }),
+                thresholds: json!({
+                    "max-snapshot-age-ms": 5 * DAY_MS,
+                    "max-ref-age-ms": 2 * DAY_MS,
+                    "min-snapshots-to-keep": 1,
+                    "warning-count": 20,
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn retention_properties_win_over_warehouse_targets() {
+        let targets = TableHealthTargetOverrides {
+            max_snapshot_age_ms: Some(30 * DAY_MS),
+            min_snapshots_to_keep: Some(3),
+            max_ref_age_ms: Some(30 * DAY_MS),
+            min_snapshots_to_expire: Some(5),
+            ..TableHealthTargetOverrides::default()
+        }
+        .into();
+        let metadata = retention_metadata(
+            &[
+                (TableProperties::PROPERTY_MAX_SNAPSHOT_AGE_MS, "172800000"),
+                (TableProperties::PROPERTY_MIN_SNAPSHOTS_TO_KEEP, "1"),
+                (TableProperties::PROPERTY_MAX_REF_AGE_MS, "259200000"),
+                ("lakekeeper.history.expire.min-snapshots-to-expire", "2"),
+            ],
+            &CHAIN,
+            json!({}),
+        );
+
+        let finding = snapshots_past_retention(&metadata, &targets, NOW_MS).unwrap();
+
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(
+            finding.thresholds,
+            json!({
+                "max-snapshot-age-ms": 2 * DAY_MS,
+                "max-ref-age-ms": 3 * DAY_MS,
+                "min-snapshots-to-keep": 1,
+                "warning-count": 2,
+            })
+        );
+    }
+
+    /// Two snapshots are past retention. The table property wins over the warehouse's number, and
+    /// a property that is no whole number is ignored.
+    #[test]
+    fn min_snapshots_to_expire_sets_the_warning_boundary() {
+        let result = |property: Option<&str>, warehouse| {
+            let properties: Vec<_> = property
+                .map(|value| ("lakekeeper.history.expire.min-snapshots-to-expire", value))
+                .into_iter()
+                .collect();
+            let targets = TableHealthTargetOverrides {
+                min_snapshots_to_expire: warehouse,
+                ..TableHealthTargetOverrides::default()
+            }
+            .into();
+            let finding = snapshots_past_retention(
+                &retention_metadata(&properties, &CHAIN, json!({})),
+                &targets,
+                NOW_MS,
+            )
+            .unwrap();
+            (
+                finding.severity,
+                finding.thresholds["warning-count"].clone(),
+            )
+        };
+
+        assert_eq!(result(None, Some(2)), (Severity::Warning, json!(2)));
+        assert_eq!(result(None, Some(3)), (Severity::Info, json!(3)));
+        assert_eq!(result(Some("2"), Some(3)), (Severity::Warning, json!(2)));
+        assert_eq!(result(Some("3"), Some(2)), (Severity::Info, json!(3)));
+        assert_eq!(result(Some("0"), None), (Severity::Warning, json!(0)));
+        assert_eq!(result(Some("x"), Some(2)), (Severity::Warning, json!(2)));
+        assert_eq!(result(Some("x"), None), (Severity::Info, json!(20)));
     }
 
     /// A snapshot's id, parent, operation and summary.

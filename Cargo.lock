@@ -4153,6 +4153,7 @@ dependencies = [
  "lakekeeper",
  "lakekeeper-authz-openfga",
  "lakekeeper-io",
+ "lakekeeper-maintenance-rules",
  "lakekeeper-storage-postgres",
  "maplit",
  "mockall",

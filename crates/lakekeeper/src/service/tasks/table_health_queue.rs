@@ -15,6 +15,7 @@ use iceberg::{
 };
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use lakekeeper_io::{Location, StorageBackend};
+use lakekeeper_maintenance_rules::targets::{TableHealthTargetOverrides, TableHealthTargets};
 use lakekeeper_manifest::{
     manifest_reader::{LakekeeperIoProvider, ManifestReader},
     progress_tracker::ProgressTracker,
@@ -48,6 +49,7 @@ use crate::{
             NotMeasurableReason, PROPERTY_HEALTH_ENABLED, TableHealthWrite,
             TableHealthWriteOutcome, health_switch, measure,
         },
+        task_configs::TaskQueueConfigFilter,
     },
 };
 
@@ -450,6 +452,8 @@ pub(crate) async fn register<C: CatalogStore, S: SecretStore>(
     secret_store: S,
     poll_interval: Duration,
 ) {
+    // Shares the registry's state, so workers also see the queues registered after this one.
+    let queues = registry.registered_task_queues();
     // The registered payload type only validates the payload of a manual schedule; workers
     // read the stored payload as `HealthQueuePayload`.
     registry
@@ -458,10 +462,12 @@ pub(crate) async fn register<C: CatalogStore, S: SecretStore>(
             worker_fn: Arc::new(move |cancellation_token| {
                 let catalog_state = catalog_state.clone();
                 let secret_store = secret_store.clone();
+                let queues = queues.clone();
                 Box::pin(async move {
                     table_health_worker::<C, S>(
                         catalog_state,
                         secret_store,
+                        queues,
                         poll_interval,
                         cancellation_token,
                     )
@@ -484,6 +490,7 @@ pub(crate) async fn register<C: CatalogStore, S: SecretStore>(
 async fn table_health_worker<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secret_state: S,
+    queues: RegisteredTaskQueues,
     poll_interval: Duration,
     cancellation_token: CancellationToken,
 ) {
@@ -518,7 +525,7 @@ async fn table_health_worker<C: CatalogStore, S: SecretStore>(
             )
         };
 
-        run::<C, S>(catalog_state.clone(), &secret_state, &task)
+        run::<C, S>(catalog_state.clone(), &secret_state, &queues, &task)
             .instrument(span.or_current())
             .await;
     }
@@ -528,6 +535,7 @@ async fn table_health_worker<C: CatalogStore, S: SecretStore>(
 async fn run<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secret_state: &S,
+    queues: &RegisteredTaskQueues,
     task: &TableHealthTask,
 ) {
     let table = task.task_metadata.warehouse_task_sub_entity().map(
@@ -544,7 +552,7 @@ async fn run<C: CatalogStore, S: SecretStore>(
         None => (String::new(), String::new(), ""),
     };
 
-    match measure_task::<C, S>(catalog_state.clone(), secret_state, task).await {
+    match measure_task::<C, S>(catalog_state.clone(), secret_state, queues, task).await {
         Ok(RunEnd::Skipped(reason)) => {
             tracing::info!(%warehouse_id, %table_id, table_name, "Table health not measured: {reason}");
             task.record_success::<C>(catalog_state, Some(reason)).await;
@@ -772,6 +780,7 @@ enum RunEnd {
 async fn measure_task<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secret_state: &S,
+    queues: &RegisteredTaskQueues,
     task: &TableHealthTask,
 ) -> Result<RunEnd> {
     let Some((warehouse_id, &WarehouseTaskEntityId::Table { table_id }, _)) =
@@ -823,6 +832,7 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
         return Ok(RunEnd::Skipped("Table health is off for the table."));
     }
 
+    let targets = warehouse_targets::<C>(queues, warehouse_id, catalog_state.clone()).await?;
     let secret = maybe_get_secret(warehouse.storage_secret_id, secret_state).await?;
     let storage = warehouse
         .storage_profile
@@ -837,8 +847,53 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
         &table.table_metadata,
         &metadata_location,
         &reader,
+        &targets,
     )
     .await
+}
+
+/// The targets that table health judges the warehouse's tables by: what the saved configs of the
+/// registered queues declare ([`TaskConfig::table_targets`]), and the default where none declares
+/// a value. If two queues declare the same target, the first queue by name wins. A config that
+/// cannot be parsed declares nothing.
+///
+/// # Errors
+/// Returns an error if a config cannot be read from the store.
+pub async fn warehouse_targets<C: CatalogStore>(
+    queues: &RegisteredTaskQueues,
+    warehouse_id: WarehouseId,
+    catalog_state: C::State,
+) -> Result<TableHealthTargets> {
+    let filter = TaskQueueConfigFilter::WarehouseId { warehouse_id };
+    let mut overrides = TableHealthTargetOverrides::default();
+    for (queue_name, table_targets) in queues.table_targets_fns().await {
+        let Some(saved) =
+            C::get_task_queue_config(&filter, queue_name, catalog_state.clone()).await?
+        else {
+            continue;
+        };
+        let declared = match table_targets(saved.queue_config.config) {
+            Ok(declared) => declared,
+            Err(e) => {
+                tracing::warn!(
+                    %warehouse_id,
+                    "Table health ignores the saved config of queue `{queue_name}`, which cannot \
+                     be parsed: {e}"
+                );
+                continue;
+            }
+        };
+        let already_set = overrides.fill_from(declared);
+        if !already_set.is_empty() {
+            tracing::warn!(
+                %warehouse_id,
+                "Table health ignores table targets of queue `{queue_name}` that another queue \
+                 also sets: {}",
+                already_set.join(", ")
+            );
+        }
+    }
+    Ok(overrides.into())
 }
 
 /// Measure the table within the queue's run time limit, heartbeating while the scan runs.
@@ -848,6 +903,7 @@ async fn scan<C: CatalogStore>(
     metadata: &TableMetadata,
     metadata_location: &Location,
     reader: &ManifestReader<WarehouseStorage>,
+    targets: &TableHealthTargets,
 ) -> Result<RunEnd> {
     let tracker = ProgressTracker::new();
     let max_run_time = task.config.as_ref().map_or_else(
@@ -862,6 +918,7 @@ async fn scan<C: CatalogStore>(
             metadata_location,
             reader,
             &tracker,
+            targets,
             now_ms,
         ));
         tokio::select! {
