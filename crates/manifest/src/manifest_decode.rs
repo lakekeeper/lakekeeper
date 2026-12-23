@@ -253,7 +253,7 @@ pub fn visit_manifest_list_full(
 ///
 /// A file whose schema defines an Avro named type more than once, as older iceberg-rust releases
 /// wrote, or names a field in a way Avro does not allow, as Java writes partition fields with
-/// non-ASCII names, is read with iceberg-rust's parser, which holds the whole manifest.
+/// non-ASCII names, is read with the names in its schema repaired.
 ///
 /// # Errors
 /// Returns a [`ParseError`] if the file is no Avro file or an entry has no data file path, or the
