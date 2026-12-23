@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use base64::Engine as _;
 use chrono::{DateTime, SubsecRound as _, Utc};
 use lakekeeper::{
@@ -19,7 +21,7 @@ use lakekeeper::{
             Severity, TableHealthWrite, TableHealthWriteOutcome, TableNeedingMeasurement,
             WarehouseToEnumerate,
         },
-        tasks::table_health_queue,
+        tasks::{TaskId, table_health_enumeration_queue, table_health_queue},
     },
 };
 use serde::Deserialize;
@@ -181,6 +183,19 @@ pub(crate) async fn health_not_before(
     let rows = sqlx::query!(
         r#"
         SELECT s.enabled AS "warehouse_enabled!",
+               -- The task lists' rule for an id taken by a later table: a task created before
+               -- the table that holds the id belongs to an earlier table.
+               ARRAY(SELECT t.task_id
+                     FROM task t
+                     JOIN tabular tb
+                          ON tb.warehouse_id = t.warehouse_id AND tb.tabular_id = t.entity_id
+                     WHERE t.warehouse_id = $1
+                       AND t.queue_name = $3
+                       AND t.entity_type = 'table'
+                       AND t.entity_id = ANY($2::uuid[])
+                       AND t.status = 'scheduled'
+                       AND t.created_at < tb.created_at
+                     ORDER BY t.task_id) AS "earlier_holder_tasks!",
                h.table_id AS "table_id?",
                h.next_not_before AS "next_not_before?"
         FROM (SELECT coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
@@ -199,11 +214,56 @@ pub(crate) async fn health_not_before(
 
     Ok(HealthCommitState {
         warehouse_enabled: rows.first().is_some_and(|row| row.warehouse_enabled),
+        earlier_holder_tasks: rows.first().map_or_else(Vec::new, |row| {
+            row.earlier_holder_tasks
+                .iter()
+                .copied()
+                .map(TaskId::from)
+                .collect()
+        }),
         next_not_before: rows
             .into_iter()
             .filter_map(|row| Some((TableId::from(row.table_id?), row.next_not_before?)))
             .collect(),
     })
+}
+
+/// Reads only snapshot ids and operations: the caller holds a lock that commits wait for.
+pub(crate) async fn table_maintained_since(
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    measured_snapshots: &HashSet<i64>,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Option<DateTime<Utc>>> {
+    let measured_snapshots = measured_snapshots.iter().copied().collect::<Vec<_>>();
+    let last_updated_ms = sqlx::query_scalar!(
+        r#"
+        SELECT t.last_updated_ms
+        FROM "table" t
+        WHERE t.warehouse_id = $1
+          AND t.table_id = $2
+          AND (EXISTS (SELECT 1
+                       FROM unnest($3::bigint[]) AS measured(snapshot_id)
+                       WHERE NOT EXISTS (SELECT 1
+                                         FROM table_snapshot s
+                                         WHERE s.warehouse_id = $1
+                                           AND s.table_id = $2
+                                           AND s.snapshot_id = measured.snapshot_id))
+               OR EXISTS (SELECT 1
+                          FROM table_snapshot s
+                          WHERE s.warehouse_id = $1
+                            AND s.table_id = $2
+                            AND s.summary ->> 'operation' = 'replace'
+                            AND s.snapshot_id <> ALL ($3::bigint[])))
+        "#,
+        *warehouse_id,
+        *table_id,
+        &measured_snapshots,
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error reading the changes since a measurement".to_string()))?;
+    Ok(last_updated_ms.and_then(DateTime::from_timestamp_millis))
 }
 
 pub(crate) async fn delete_table_health(
@@ -230,6 +290,10 @@ pub(crate) async fn list_tables_needing_measurement(
     limit: i64,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<Vec<TableNeedingMeasurement>> {
+    // The first page starts at the nil UUID, the smallest id, so it needs no `IS NULL` branch.
+    let Some(from) = after.map_or(Some(0), |id| id.as_u128().checked_add(1)) else {
+        return Ok(Vec::new());
+    };
     let rows = sqlx::query!(
         r#"
         SELECT t.tabular_id AS table_id,
@@ -245,14 +309,13 @@ pub(crate) async fn list_tables_needing_measurement(
           AND t.typ = 'table'
           AND t.metadata_location IS NOT NULL
           AND (h.table_id IS NULL OR h.measurement_version < $2)
-          AND t.tabular_id > $3
+          AND t.tabular_id >= $3
         ORDER BY t.tabular_id
         LIMIT $5
         "#,
         *warehouse_id,
         version,
-        // The nil UUID sorts before every table id, so the first page needs no `IS NULL` branch.
-        after.map_or(Uuid::nil(), |id| *id),
+        Uuid::from_u128(from),
         table_health::PROPERTY_HEALTH_ENABLED,
         limit,
     )
@@ -305,7 +368,14 @@ pub(crate) async fn list_warehouses_to_enumerate(
                    AS "warehouse_enabled!",
                array(SELECT DISTINCT p.value FROM table_properties p
                      WHERE p.warehouse_id = w.warehouse_id AND p.key = $3)
-                   AS "health_properties!"
+                   AS "health_properties!",
+               array(SELECT t.task_id FROM task t
+                     WHERE t.warehouse_id = w.warehouse_id
+                       AND t.entity_type = 'warehouse'
+                       AND t.queue_name = $4
+                       AND t.status = 'scheduled'
+                       AND t.task_data -> 'version' < to_jsonb($1::int))
+                   AS "older_enumerations!"
         FROM warehouse w
         LEFT JOIN health_warehouse h ON h.warehouse_id = w.warehouse_id
         LEFT JOIN task_config c ON c.warehouse_id = w.warehouse_id AND c.queue_name = $2
@@ -314,6 +384,7 @@ pub(crate) async fn list_warehouses_to_enumerate(
         version,
         table_health_queue::QUEUE_NAME.as_str(),
         table_health::PROPERTY_HEALTH_ENABLED,
+        table_health_enumeration_queue::QUEUE_NAME.as_str(),
     )
     .fetch_all(&mut **transaction)
     .await
@@ -328,6 +399,11 @@ pub(crate) async fn list_warehouses_to_enumerate(
             warehouse_id: row.warehouse_id.into(),
             warehouse_enabled: row.warehouse_enabled,
             health_properties: row.health_properties,
+            older_enumerations: row
+                .older_enumerations
+                .into_iter()
+                .map(TaskId::from)
+                .collect(),
         })
         .collect())
 }
@@ -627,18 +703,22 @@ pub(crate) async fn get_warehouse_health_totals(
                    ON h.warehouse_id = tb.warehouse_id AND h.table_id = tb.tabular_id
             WHERE tb.warehouse_id = $1 AND tb.typ = 'table'
         )
+        -- A sum of bigints is a numeric: stop it at the largest bigint.
         SELECT count(*) AS "tables!",
                count(*) FILTER (WHERE status = 'measured') AS "tables_measured!",
                count(*) FILTER (WHERE status = 'not-measurable') AS "tables_not_measurable!",
-               coalesce(sum(live_data_bytes), 0)::bigint AS "live_data_bytes!",
-               coalesce(sum(live_delete_bytes), 0)::bigint AS "live_delete_bytes!",
-               coalesce(sum(live_metadata_bytes), 0)::bigint AS "live_metadata_bytes!",
+               least(coalesce(sum(live_data_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_data_bytes!",
+               least(coalesce(sum(live_delete_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_delete_bytes!",
+               least(coalesce(sum(live_metadata_bytes), 0), 9223372036854775807)::bigint
+                   AS "live_metadata_bytes!",
                count(*) FILTER (WHERE deleted) AS "soft_deleted_tables!",
-               coalesce(sum(live_data_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_data_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_data_bytes!",
-               coalesce(sum(live_delete_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_delete_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_delete_bytes!",
-               coalesce(sum(live_metadata_bytes) FILTER (WHERE deleted), 0)::bigint
+               least(coalesce(sum(live_metadata_bytes) FILTER (WHERE deleted), 0), 9223372036854775807)::bigint
                    AS "soft_deleted_live_metadata_bytes!",
                (SELECT coalesce(jsonb_agg(jsonb_build_object(
                            'version', v.measurement_version,
@@ -708,7 +788,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        RankToken, StoredResult, get_table_health, list_table_health, rank_by_severity,
+        RankToken, StoredResult, get_table_health, get_warehouse_health_totals, list_table_health,
+        list_tables_needing_measurement, rank_by_severity, table_maintained_since,
         write_table_health,
     };
     use crate::{
@@ -826,6 +907,82 @@ mod tests {
         .unwrap();
     }
 
+    /// A change since the measured snapshots is maintenance if it replaced files or removed a
+    /// measured snapshot. An inactive warehouse doesn't change the answer.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_replace_or_a_removed_snapshot_since_the_measurement_is_maintenance(
+        pool: sqlx::PgPool,
+    ) {
+        let (_, warehouse_id, table) = setup(&pool).await;
+        sqlx::query("UPDATE warehouse SET status = 'inactive' WHERE warehouse_id = $1")
+            .bind(*warehouse_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let last_updated_ms: i64 =
+            sqlx::query_scalar(r#"SELECT last_updated_ms FROM "table" WHERE table_id = $1"#)
+                .bind(*table.table_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let updated_at = DateTime::from_timestamp_millis(last_updated_ms);
+        assert!(updated_at.is_some());
+
+        for (measured, current, expected) in [
+            (vec![], vec![], None),
+            (vec![1, 2], vec![(1, "append"), (2, "append")], None),
+            (
+                vec![1, 2],
+                vec![(1, "append"), (2, "append"), (3, "append")],
+                None,
+            ),
+            (
+                vec![1, 2],
+                vec![(1, "append"), (2, "append"), (3, "replace")],
+                updated_at,
+            ),
+            (vec![1, 2], vec![(2, "append"), (3, "append")], updated_at),
+            // A replace that was measured is not new.
+            (vec![1, 2], vec![(1, "append"), (2, "replace")], None),
+            (vec![], vec![(1, "replace")], updated_at),
+            (vec![1], vec![], updated_at),
+        ] {
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::query("DELETE FROM table_snapshot WHERE table_id = $1")
+                .bind(*table.table_id)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            for (snapshot_id, operation) in &current {
+                sqlx::query(
+                    "INSERT INTO table_snapshot (warehouse_id, table_id, snapshot_id, \
+                     sequence_number, manifest_list, summary, timestamp_ms) \
+                     VALUES ($1, $2, $3, $3, '', jsonb_build_object('operation', $4::text), 0)",
+                )
+                .bind(*warehouse_id)
+                .bind(*table.table_id)
+                .bind(i64::from(*snapshot_id))
+                .bind(operation)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            }
+            let measured_snapshots = measured.iter().copied().collect();
+            assert_eq!(
+                table_maintained_since(
+                    warehouse_id,
+                    table.table_id,
+                    &measured_snapshots,
+                    &mut transaction,
+                )
+                .await
+                .unwrap(),
+                expected,
+                "measured {measured:?}, now {current:?}"
+            );
+        }
+    }
+
     /// Health off for the table: the warehouse switch keeps the stored row, the table property
     /// false deletes it. The property true wins over the warehouse switch.
     #[lakekeeper_storage_postgres::db_test]
@@ -939,6 +1096,75 @@ mod tests {
         transaction.commit().await.unwrap();
         assert_eq!(row_count(&pool, *table.table_id).await, 0);
         assert_eq!(row_count(&pool, *other.table_id).await, 1);
+    }
+
+    /// Sums past the largest bigint stop there.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn the_totals_saturate_at_the_largest_bigint(pool: sqlx::PgPool) {
+        let (state, warehouse_id, table) = setup(&pool).await;
+        let other = initialize_table(warehouse_id, state, false, None, None, None).await;
+        for id in [*table.table_id, *other.table_id] {
+            let row = Row {
+                sizes: Some((i64::MAX, 1, 2)),
+                ..measured()
+            };
+            insert(&pool, warehouse_id, id, row).await.unwrap();
+        }
+
+        let totals = get_warehouse_health_totals(warehouse_id, &pool)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (
+                totals.tables,
+                totals.tables_measured,
+                totals.live_data_bytes,
+                totals.live_delete_bytes,
+                totals.live_metadata_bytes
+            ),
+            (2, 2, i64::MAX, 2, 4)
+        );
+    }
+
+    /// The pages of tables to measure start at the nil UUID and end after the largest one.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn the_tables_to_measure_include_the_smallest_and_largest_ids(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        for id in [Uuid::nil(), Uuid::max()] {
+            initialize_table(
+                warehouse_id,
+                state.clone(),
+                false,
+                None,
+                Some(TableId::from(id)),
+                None,
+            )
+            .await;
+        }
+        let page = |after: Option<Uuid>| {
+            let pool = pool.clone();
+            async move {
+                let mut transaction = pool.begin().await.unwrap();
+                list_tables_needing_measurement(
+                    warehouse_id,
+                    1,
+                    after.map(TableId::from),
+                    1,
+                    &mut transaction,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|table| *table.table_id)
+                .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(page(None).await, vec![Uuid::nil()]);
+        assert_eq!(page(Some(Uuid::nil())).await, vec![Uuid::max()]);
+        assert_eq!(page(Some(Uuid::max())).await, Vec::<Uuid>::new());
     }
 
     const MEASURED_LOCATION: &str = "s3://bucket/t/metadata/00001.metadata.json";

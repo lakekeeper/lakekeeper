@@ -4,9 +4,19 @@ pub use lakekeeper_io::{
     RetryableErrorKind,
 };
 
+/// Why a file can't be parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseErrorKind {
+    /// The content is not valid.
+    Invalid,
+    /// A part of the file is larger than the reader accepts. The content can be valid.
+    TooLarge,
+}
+
 #[derive(thiserror::Error, Debug)]
 #[error("Failed to parse content of file `{path}` as {target_type} - {reason}")]
 pub struct ParseError {
+    pub kind: ParseErrorKind,
     pub target_type: String,
     pub reason: String,
     pub path: String,

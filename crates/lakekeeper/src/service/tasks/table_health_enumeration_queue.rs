@@ -17,9 +17,9 @@ use tracing::Instrument;
 use utoipa::ToSchema;
 
 use super::{
-    OnWarehouseDelete, QueueRegistration, QueueScope, ScheduleTaskMetadata, SpecializedTask,
-    TaskCheckState, TaskConfig, TaskData, TaskEntity, TaskExecutionDetails, TaskQueueName,
-    TaskQueueRegistry, UserConfiguration, UserScheduling, WarehouseTaskEntityId,
+    CancelTasksFilter, OnWarehouseDelete, QueueRegistration, QueueScope, ScheduleTaskMetadata,
+    SpecializedTask, TaskCheckState, TaskConfig, TaskData, TaskEntity, TaskExecutionDetails,
+    TaskQueueName, TaskQueueRegistry, UserConfiguration, UserScheduling, WarehouseTaskEntityId,
     table_health_queue::{HealthQueuePayload, HealthRunReason, TableHealthTask},
 };
 use crate::{
@@ -126,7 +126,8 @@ pub async fn schedule_enumeration<C: CatalogStore>(
 
 /// Schedule an enumeration, [`START_ENUMERATION_DELAY`] from now, of each warehouse whose tables
 /// were not enumerated for [`MEASUREMENT_VERSION`] and where health is on for the warehouse or
-/// for one of its tables.
+/// for one of its tables. It replaces a waiting enumeration for an older version, which would take
+/// its place: only one enumeration per warehouse waits.
 async fn schedule_start_enumerations<C: CatalogStore>(catalog_state: C::State) -> Result<()> {
     let mut transaction = C::Transaction::begin_write(catalog_state).await?;
     let warehouses =
@@ -139,6 +140,14 @@ async fn schedule_start_enumerations<C: CatalogStore>(catalog_state: C::State) -
                 .iter()
                 .any(|value| health_switch(false, Some(value)) == HealthSwitch::On);
         if on {
+            if !warehouse.older_enumerations.is_empty() {
+                EnumerationTask::cancel_scheduled_tasks::<C>(
+                    CancelTasksFilter::TaskIds(warehouse.older_enumerations),
+                    transaction.transaction(),
+                    false,
+                )
+                .await?;
+            }
             schedule_enumeration::<C>(
                 warehouse.project_id,
                 warehouse.warehouse_id,

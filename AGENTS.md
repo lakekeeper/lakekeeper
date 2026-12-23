@@ -126,7 +126,7 @@ Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the re
 - Do not modify generated or vendored files.
 - Release versioning is managed by release-please (`release-please/`).
 - Write a clear PR description of the user-visible change; optionally add a `## Release notes` section. The docs-site Release Notes page (`site/docs/about/release-notes.md`) is summarised from PR descriptions at release; `CHANGELOG.md` (release-please) stays headlines-only. See `.github/RELEASING.md`.
-- Mark a change as breaking (`!` in the PR title, an entry under `## Breaking changes`) only when users or operators see different behaviour: the REST APIs, configuration, defaults, authorization decisions or the audit log. A change to the Rust API is never marked breaking, even when it breaks code that builds on the crates: list it under `## Downstream follow-up`.
+- Mark a change as breaking (`!` in the PR title and in its `BEGIN_COMMIT_OVERRIDE` lines, an entry under `## Breaking changes`) when, and only when, some users or operators must act to keep what they already use working as before. Examples: the REST APIs, the CLI, configuration, defaults, metrics, images, authorization decisions, the relations a custom OpenFGA model must define, or the audit log (a `major` fragment). Never mark a change breaking when only code that builds on the crates must adapt, for example to a Rust API change or to the actions a handler checks; list it under `## Downstream follow-up`.
 - Never acquire a nested database connection. If a transaction is active, all subsequent queries must use that transaction — do not check out another connection from the read or write pool. Nested connections cause pool exhaustion and deadlocks.
 - To return updated state after a write, read it back **in the same transaction** — a follow-up query may hit a lagging read replica and miss the write.
 - Stay on the default isolation level — no `REPEATABLE READ`/`SERIALIZABLE`. Read co-dependent data in ONE statement; guard a read-then-write with a version compare-and-set that reports a mismatch as retryable. Raise the level only where one statement cannot read the data together, with a comment saying why.
@@ -142,5 +142,5 @@ Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the re
 
 Lakekeeper Plus (private repository) builds on this workspace, pinned to a git revision. It uses `lakekeeper`'s public API (`service`, `api`, `audit`, `__private`, the `test-utils` feature), `lakekeeper-storage-postgres`'s `ExtensionMigrations`, `lakekeeper-manifest` and `lakekeeper-maintenance-rules`.
 
-- Treat every `pub` item of these crates as API. A rename, removal or signature change breaks Plus at its next revision bump: name it in the PR description under `## Downstream follow-up`.
+- Treat every `pub` item of these crates, and everything they re-export, as API. A change that code building on them must adapt to breaks Plus at its next revision bump: list it in the PR description under `## Downstream follow-up`. `.github/PULL_REQUEST_TEMPLATE.md` gives examples.
 - Table names starting with `ext_` are reserved for downstream extensions.

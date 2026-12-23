@@ -14,7 +14,7 @@ use lakekeeper_maintenance_rules::{
     table_properties::table_target_file_size,
 };
 use lakekeeper_manifest::{
-    error::{CancelledError, InternalError, ReadError, RetryableErrorKind},
+    error::{CancelledError, InternalError, ParseErrorKind, ReadError, RetryableErrorKind},
     manifest_decode::{
         ManifestEntryStats, ManifestListEntryFull, visit_manifest_list_full, visit_manifest_stats,
     },
@@ -85,9 +85,15 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
         }
         Ok(outcome) => Ok(outcome),
         Err(ManifestReaderError::Cancelled(_)) => Err(MeasureError::Cancelled),
-        Err(ManifestReaderError::ReadFailed(ReadError::ParseError(e))) => Ok(
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataUnreadable { path: e.path }),
-        ),
+        Err(ManifestReaderError::ReadFailed(ReadError::ParseError(e))) => {
+            // The outcome holds only the path: the error can quote the file's content.
+            tracing::warn!("Table health can't read a metadata file: {e}");
+            let path = e.path;
+            Ok(MeasureOutcome::NotMeasurable(match e.kind {
+                ParseErrorKind::Invalid => NotMeasurableReason::MetadataUnreadable { path },
+                ParseErrorKind::TooLarge => NotMeasurableReason::MetadataTooLarge { path },
+            }))
+        }
         // The reader names the file it read as the error's location.
         Err(ManifestReaderError::ReadFailed(ReadError::IOError(e)))
             if e.kind() == ErrorKind::NotFound =>
@@ -954,6 +960,41 @@ mod tests {
         assert_eq!(
             outcome,
             MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataUnreadable {
+                path: DATA_MANIFEST_PATH.to_string(),
+            })
+        );
+    }
+
+    /// A manifest with a block past the reader's size limit is told apart from an invalid one.
+    #[tokio::test]
+    async fn a_manifest_past_a_size_limit_is_too_large() {
+        let file_io = FileIO::new_with_memory();
+        let storage = storage().await;
+        manifest_list(&file_io, vec![data_manifest(&file_io).await]).await;
+        copy(&file_io, &storage, LIST_PATH).await;
+        // An Avro header with a writer schema of 1 MiB and one byte, more than the reader accepts.
+        let mut manifest = b"Obj\x01\x02\x16avro.schema".to_vec();
+        // 1048577 as a zigzag varint.
+        manifest.extend([0x82, 0x80, 0x80, 0x01]);
+        manifest.extend(vec![b' '; 1024 * 1024 + 1]);
+        manifest.push(0);
+        manifest.extend([0; 16]);
+        storage
+            .write(DATA_MANIFEST_PATH, manifest.into())
+            .await
+            .unwrap();
+
+        let outcome = measured(
+            &metadata(HashMap::new(), true),
+            storage,
+            &ProgressTracker::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataTooLarge {
                 path: DATA_MANIFEST_PATH.to_string(),
             })
         );

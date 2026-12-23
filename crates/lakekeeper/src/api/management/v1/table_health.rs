@@ -97,11 +97,11 @@ pub enum TableHealthStatus {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct TableHealthNotMeasurableReason {
-    /// `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable` or
-    /// `metadata-missing`
+    /// `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable`,
+    /// `metadata-too-large` or `metadata-missing`
     pub reason: String,
-    /// The other keys of the reason. `missing-file-size`, `metadata-unreadable` and
-    /// `metadata-missing` have `path`, the file the reason is about.
+    /// The other keys of the reason. `missing-file-size`, `metadata-unreadable`,
+    /// `metadata-too-large` and `metadata-missing` have `path`, the file the reason is about.
     #[serde(flatten)]
     pub details: serde_json::Map<String, serde_json::Value>,
 }
@@ -247,7 +247,9 @@ pub struct GetTableHealthResponse {
     pub snapshot_id: Option<i64>,
     /// Number of manifests read. Set if `status` is `measured`.
     pub manifests_read: Option<i64>,
-    /// Earliest time of the next run. Not set if `status` is `not-measured`.
+    /// Earliest time of a run that an ordinary commit schedules. A commit that replaces files or
+    /// removes snapshots, or a manual run, can start one earlier. Not set if `status` is
+    /// `not-measured`.
     pub next_not_before: Option<DateTime<Utc>>,
     /// Only set if the caller may see the table's tasks
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -668,6 +670,10 @@ mod tests {
             (
                 NotMeasurableReason::MetadataUnreadable { path: path() },
                 serde_json::json!({"reason": "metadata-unreadable", "path": "s3://b/f"}),
+            ),
+            (
+                NotMeasurableReason::MetadataTooLarge { path: path() },
+                serde_json::json!({"reason": "metadata-too-large", "path": "s3://b/f"}),
             ),
             (
                 NotMeasurableReason::MetadataMissing { path: path() },

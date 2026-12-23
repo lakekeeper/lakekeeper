@@ -23,7 +23,7 @@ use lakekeeper::{
         management::v1::{
             ApiServer,
             task_queue::{QueueConfig, ScheduleTaskRequest, SetTaskQueueConfigRequest},
-            tasks::Service as _,
+            tasks::{ListTasksRequest, Service as _, WarehouseTaskEntityFilter},
             warehouse::{Service as _, TabularDeleteProfile},
         },
     },
@@ -32,7 +32,7 @@ use lakekeeper::{
         ArcProjectId, CatalogStore, GenericTableId, NamedEntity as _, State, TableId, Transaction,
         ViewId, WarehouseId,
         authz::AllowAllAuthorizer,
-        table_health::PROPERTY_HEALTH_ENABLED,
+        table_health::{MEASUREMENT_VERSION, PROPERTY_HEALTH_ENABLED},
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
             table_health_enumeration_queue::{
@@ -581,6 +581,60 @@ async fn test_new_tables_are_measured_at_once(pool: PgPool) {
     assert!(tasks[0].scheduled_for <= after);
 }
 
+/// Registering a table with overwrite replaces it under the same id. The replaced table's waiting
+/// measurement is cancelled, and the new table's measurement is the one the table's task list
+/// shows.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_with_overwrite_replaces_the_waiting_measurement(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table_keeping_tasks(&setup, "replaced", &[], false).await;
+    let [replaced] = health_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(replaced.entity_id, *table_id);
+
+    CatalogServer::register_table(
+        setup.ns_params.clone(),
+        RegisterTableRequest::builder()
+            .name("replaced".to_string())
+            .metadata_location(metadata_location(&pool, table_id).await)
+            .overwrite(true)
+            .build(),
+        DataAccess::not_specified(),
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        final_status(&pool, replaced.task_id).await.as_deref(),
+        Some("cancelled")
+    );
+    let [waiting] = health_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(
+        (waiting.entity_id, waiting.payload),
+        (*table_id, serde_json::json!({ "reason": "commit" }))
+    );
+    let listed = ApiServer::list_tasks(
+        setup.warehouse_id,
+        ListTasksRequest::builder()
+            .queue_name(Some(vec![QUEUE_NAME.clone()]))
+            .entities(Some(vec![WarehouseTaskEntityFilter::Table { table_id }]))
+            .build(),
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed
+            .tasks
+            .iter()
+            .map(|task| *task.task_id)
+            .collect::<Vec<_>>(),
+        vec![waiting.task_id]
+    );
+}
+
 /// Apply `updates` to the named table in one commit.
 async fn commit_updates(setup: &Setup, name: &str, updates: Vec<TableUpdate>) {
     CatalogServer::commit_transaction(
@@ -632,11 +686,12 @@ async fn insert_health_row(
         "INSERT INTO health_iceberg_table (warehouse_id, table_id, measurement_version, status, \
          measured_at, next_not_before, result, live_data_bytes, live_delete_bytes, \
          live_metadata_bytes) \
-         VALUES ($1, $2, 1, 'measured', now(), $3, '{}', 0, 0, 1)",
+         VALUES ($1, $2, $4, 'measured', now(), $3, '{}', 0, 0, 1)",
     )
     .bind(*setup.warehouse_id)
     .bind(*table_id)
     .bind(next_not_before)
+    .bind(MEASUREMENT_VERSION)
     .execute(pool)
     .await
     .unwrap();
@@ -767,7 +822,7 @@ async fn test_finish_without_commit_schedules_nothing(pool: PgPool) {
     let row = health_row(&pool, table_id).await.unwrap();
     assert_eq!(
         (row.measurement_version, row.status.as_str()),
-        (1, "measured")
+        (MEASUREMENT_VERSION, "measured")
     );
     let location = metadata_location(&pool, table_id).await;
     assert_eq!(row.sizes, Some((0, 0, memory_file_length(&location).await)));
@@ -775,7 +830,10 @@ async fn test_finish_without_commit_schedules_nothing(pool: PgPool) {
     let details = execution_details(&pool, task_id).await;
     assert_eq!(
         (&details["measurement-version"], &details["manifests-read"]),
-        (&serde_json::json!(1), &serde_json::json!(0))
+        (
+            &serde_json::json!(MEASUREMENT_VERSION),
+            &serde_json::json!(0)
+        )
     );
     cancellation_token.cancel();
 }
@@ -886,6 +944,69 @@ async fn test_commit_during_measurement_schedules_follow_up(pool: PgPool) {
     assert_ne!(
         row.result["metadata-location"],
         serde_json::json!(metadata_location(&pool, table_id).await)
+    );
+    cancellation_token.cancel();
+}
+
+/// A commit that removes a measured snapshot during the measurement is maintenance: the
+/// follow-up is due an hour after the table's last update, earlier than the run's own next time.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_maintenance_during_measurement_keeps_the_hour(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table(&setup, "t").await;
+    replace_files(&setup, &pool, "t", table_id).await;
+    sqlx::query("DELETE FROM task WHERE queue_name = 'table_health'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let task_id = schedule_measurement_now(&setup, table_id, "t").await;
+
+    // Stands in for a commit that expires the snapshot while the table is measured.
+    // Before the finish, whose own next time is an hour after it.
+    let updated_at = Utc::now().trunc_subsecs(3);
+    let mut commit_transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE tabular SET metadata_location = metadata_location || '.next' \
+         WHERE tabular_id = $1",
+    )
+    .bind(*table_id)
+    .execute(&mut *commit_transaction)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM table_snapshot WHERE table_id = $1")
+        .bind(*table_id)
+        .execute(&mut *commit_transaction)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE "table" SET last_updated_ms = $2 WHERE table_id = $1"#)
+        .bind(*table_id)
+        .bind(updated_at.timestamp_millis())
+        .execute(&mut *commit_transaction)
+        .await
+        .unwrap();
+
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let _queues = spawn_build_in_queues(
+        &setup.ctx,
+        Some(Duration::from_millis(100)),
+        cancellation_token.clone(),
+    )
+    .await;
+    wait_for_lock_waiter(&pool).await;
+    commit_transaction.commit().await.unwrap();
+
+    assert_eq!(wait_for_final_status(&pool, task_id).await, "success");
+    let tasks = health_tasks(&pool).await;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| (task.entity_id, task.scheduled_for, task.payload.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            *table_id,
+            updated_at + chrono::TimeDelta::hours(1),
+            serde_json::json!({ "reason": "maintenance" })
+        )]
     );
     cancellation_token.cancel();
 }
@@ -1081,7 +1202,7 @@ async fn test_enumeration_schedules_the_tables_to_measure(pool: PgPool) {
     let [(first, _, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
     assert_eq!(
         payload,
-        serde_json::json!({ "version": 1, "pass": "first" })
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "first" })
     );
 
     let before = Utc::now();
@@ -1102,11 +1223,14 @@ async fn test_enumeration_schedules_the_tables_to_measure(pool: PgPool) {
     let [(_, final_due, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
     assert_eq!(
         payload,
-        serde_json::json!({ "version": 1, "pass": "final" })
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "final" })
     );
     assert!(final_due >= before + chrono::TimeDelta::hours(24));
     assert!(final_due <= after + chrono::TimeDelta::hours(24));
-    assert_eq!(enumerated_version(&pool, setup.warehouse_id).await, Some(1));
+    assert_eq!(
+        enumerated_version(&pool, setup.warehouse_id).await,
+        Some(MEASUREMENT_VERSION)
+    );
 }
 
 /// Where the warehouse is off, an enumeration measures only the tables whose property is true. The
@@ -1134,7 +1258,7 @@ async fn test_final_enumeration_follows_the_switches(pool: PgPool) {
             resource_demand: None,
         },
         EnumeratePayload {
-            version: 1,
+            version: MEASUREMENT_VERSION,
             pass: EnumeratePass::Final,
         },
         transaction.transaction(),
@@ -1171,7 +1295,7 @@ async fn test_turning_health_on_enumerates_the_warehouse(pool: PgPool) {
     let [(_, due, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
     assert_eq!(
         payload,
-        serde_json::json!({ "version": 1, "pass": "first" })
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "first" })
     );
     assert!(due >= before);
     assert!(due <= after);
@@ -1196,9 +1320,10 @@ async fn test_server_start_enumerates_warehouses(pool: PgPool) {
     let (_, off, _) = warehouse.additional_warehouses[1].clone();
     sqlx::query(
         "INSERT INTO health_warehouse (warehouse_id, enumerated_version, enumerated_at) \
-         VALUES ($1, 1, now())",
+         VALUES ($1, $2, now())",
     )
     .bind(*enumerated)
+    .bind(MEASUREMENT_VERSION)
     .execute(&pool)
     .await
     .unwrap();
@@ -1233,7 +1358,92 @@ async fn test_server_start_enumerates_warehouses(pool: PgPool) {
     assert_eq!(warehouse_id, *warehouse.warehouse_id);
     assert_eq!(
         payload,
-        serde_json::json!({ "version": 1, "pass": "first" })
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "first" })
+    );
+    assert!(due >= before + chrono::TimeDelta::hours(1));
+    assert!(due <= after + chrono::TimeDelta::hours(1));
+}
+
+/// A server start replaces a waiting enumeration for an older measurement version, and keeps one
+/// for the current version.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_server_start_replaces_an_older_waiting_enumeration(pool: PgPool) {
+    let (ctx, warehouse) = lakekeeper_integration_tests::setup(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        2,
+        None,
+    )
+    .await;
+    let (_, current_id, _) = warehouse.additional_warehouses[0].clone();
+    let waiting_until = Utc::now().trunc_subsecs(6) + chrono::TimeDelta::hours(20);
+    let mut transaction =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    let mut waiting = vec![];
+    for (warehouse_id, version) in [
+        (warehouse.warehouse_id, MEASUREMENT_VERSION - 1),
+        (current_id, MEASUREMENT_VERSION),
+    ] {
+        let task_id = EnumerationTask::schedule_task::<PostgresBackend>(
+            ScheduleTaskMetadata {
+                project_id: warehouse.project_id.clone(),
+                parent_task_id: None,
+                scheduled_for: Some(waiting_until),
+                entity: TaskEntity::Warehouse { warehouse_id },
+                resource_demand: None,
+            },
+            EnumeratePayload {
+                version,
+                pass: EnumeratePass::Final,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap()
+        .inserted()
+        .unwrap();
+        waiting.push(*task_id);
+    }
+    transaction.commit().await.unwrap();
+    let [older, current] = waiting.try_into().unwrap();
+
+    let before = Utc::now();
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let _queues = spawn_build_in_queues(
+        &ctx,
+        Some(Duration::from_millis(100)),
+        cancellation_token.clone(),
+    )
+    .await;
+    eventually("the older enumeration is cancelled", || async {
+        final_status(&pool, older).await.as_deref() == Some("cancelled")
+    })
+    .await;
+    let after = Utc::now();
+    cancellation_token.cancel();
+
+    let (kept, replaced): (Vec<_>, Vec<_>) = enumeration_tasks(&pool)
+        .await
+        .into_iter()
+        .partition(|(task_id, _, _)| *task_id == current);
+    assert_eq!(
+        kept,
+        vec![(
+            current,
+            waiting_until,
+            serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "final" })
+        )]
+    );
+    let [(_, due, payload)] = replaced.try_into().unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "first" })
     );
     assert!(due >= before + chrono::TimeDelta::hours(1));
     assert!(due <= after + chrono::TimeDelta::hours(1));

@@ -171,6 +171,7 @@ serde_urlencoded = "0.7.1"
 serde_with = "^3.4"
 sha1 = "0.10"
 similar = "3.0.0"
+snap = { version = "1.1.1", default-features = false }
 # `all` gates `TcpKeepalive::with_retries`, used by the HTTP accept loop.
 socket2 = { version = "0.6", features = ["all"] }
 sqlx = { version = "0.9.0", default-features = false, features = [
@@ -241,6 +242,7 @@ valuable = "0.1.1"
 veil = "0.2.0"
 webpki-root-certs = "1.0"
 xxhash-rust = { version = "0.8.12", features = ["xxh3"] }
+zstd = { version = "0.13.3", default-features = false }
 
 # Backtraces keep file and line numbers. Full debug info doubles the time to rebuild the
 # tests after an edit. For variables in a debugger, set `CARGO_PROFILE_DEV_DEBUG=true`.

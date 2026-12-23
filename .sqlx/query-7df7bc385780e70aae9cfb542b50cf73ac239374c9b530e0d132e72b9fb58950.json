@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT w.project_id AS \"project_id!\",\n               w.warehouse_id AS \"warehouse_id!\",\n               coalesce(c.config -> 'enable-table-health' = 'true'::jsonb, false)\n                   AS \"warehouse_enabled!\",\n               array(SELECT DISTINCT p.value FROM table_properties p\n                     WHERE p.warehouse_id = w.warehouse_id AND p.key = $3)\n                   AS \"health_properties!\",\n               array(SELECT t.task_id FROM task t\n                     WHERE t.warehouse_id = w.warehouse_id\n                       AND t.entity_type = 'warehouse'\n                       AND t.queue_name = $4\n                       AND t.status = 'scheduled'\n                       AND t.task_data -> 'version' < to_jsonb($1::int))\n                   AS \"older_enumerations!\"\n        FROM warehouse w\n        LEFT JOIN health_warehouse h ON h.warehouse_id = w.warehouse_id\n        LEFT JOIN task_config c ON c.warehouse_id = w.warehouse_id AND c.queue_name = $2\n        WHERE h.warehouse_id IS NULL OR h.enumerated_version < $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "warehouse",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "warehouse_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "warehouse",
+            "name": "warehouse_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "warehouse_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "health_properties!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "older_enumerations!",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7df7bc385780e70aae9cfb542b50cf73ac239374c9b530e0d132e72b9fb58950"
+}
