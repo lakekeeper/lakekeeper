@@ -12,17 +12,19 @@ Reading Iceberg manifests for Lakekeeper
 """
 
 [dependencies]
-apache-avro = { workspace = true }
+apache-avro = { workspace = true, features = ["snappy", "zstandard"] }
 fastrand = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
 iceberg = { workspace = true }
 lakekeeper-io = { path = "../io", default-features = false }
+snap = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tryhard = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 lakekeeper-io = { path = "../io", default-features = false, features = [

@@ -4253,11 +4253,13 @@ dependencies = [
  "iceberg",
  "lakekeeper-io",
  "serde_json",
+ "snap",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
  "tryhard",
+ "zstd 0.13.5",
 ]
 
 [[package]]

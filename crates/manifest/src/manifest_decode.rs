@@ -429,22 +429,20 @@ impl<'a> AvroFile<'a> {
     }
 }
 
-/// The bytes of `block`, decompressed with `codec`, at most [`MAX_BLOCK_BYTES`].
+/// The bytes of `block`, decompressed with `codec`, at most [`MAX_BLOCK_BYTES`]. Deflate and
+/// zstandard stop at the limit; a snappy block says its size up front.
 fn decompress(codec: Codec, block: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     let decompressed = match codec {
         Codec::Null => return Ok(Cow::Borrowed(block)),
-        // The codec iceberg writers use by default, read here to stop at the limit.
-        Codec::Deflate(_) => {
-            let mut decompressed = Vec::new();
-            flate2::read::DeflateDecoder::new(block)
-                .take(MAX_BLOCK_BYTES as u64 + 1)
-                .read_to_end(&mut decompressed)
-                .map_err(|e| format!("a deflate block is invalid: {e}"))?;
-            decompressed
-        }
-        // apache-avro decompresses these up to its own limit (512 MiB by default) before the
-        // check below.
-        _ => {
+        Codec::Deflate(_) => read_to_limit(flate2::read::DeflateDecoder::new(block))
+            .map_err(|e| format!("a deflate block is invalid: {e}"))?,
+        Codec::Zstandard(_) => zstd::Decoder::with_buffer(block)
+            .and_then(read_to_limit)
+            .map_err(|e| format!("a zstandard block is invalid: {e}"))?,
+        Codec::Snappy => {
+            if snap::raw::decompress_len(block).is_ok_and(|len| len > MAX_BLOCK_BYTES) {
+                return Err(block_too_large());
+            }
             let mut decompressed = block.to_vec();
             codec
                 .decompress(&mut decompressed)
@@ -453,11 +451,22 @@ fn decompress(codec: Codec, block: &[u8]) -> Result<Cow<'_, [u8]>, String> {
         }
     };
     if decompressed.len() > MAX_BLOCK_BYTES {
-        return Err(format!(
-            "a block decompresses to more than {MAX_BLOCK_BYTES} bytes"
-        ));
+        return Err(block_too_large());
     }
     Ok(Cow::Owned(decompressed))
+}
+
+/// The bytes of `reader`, up to one past [`MAX_BLOCK_BYTES`].
+fn read_to_limit(reader: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_BLOCK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn block_too_large() -> String {
+    format!("a block decompresses to more than {MAX_BLOCK_BYTES} bytes")
 }
 
 fn parse_error(target_type: &str, path: &str) -> impl Fn(String) -> ParseError {

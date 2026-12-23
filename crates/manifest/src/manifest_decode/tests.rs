@@ -823,6 +823,37 @@ fn a_snappy_block_past_the_limit_is_a_parse_error() {
     );
 }
 
+/// The bytes after the first ones past the limit are no zstandard data, so reading them fails
+/// with another error.
+#[test]
+fn a_zstandard_block_is_read_up_to_the_limit() {
+    let mut bomb = zstd::encode_all(
+        std::io::repeat(0).take(MAX_BLOCK_BYTES as u64 + 1),
+        zstd::DEFAULT_COMPRESSION_LEVEL,
+    )
+    .unwrap();
+    bomb.extend(b"not zstandard");
+    let bytes = raw_avro_file(LIST_SCHEMA, "zstandard", &[(1, bomb)]);
+
+    assert_eq!(
+        parse_reason(list_entries(&bytes)),
+        "a block decompresses to more than 33554432 bytes"
+    );
+}
+
+/// The block holds only the size it says it has, so decompressing it fails with another error.
+#[test]
+fn a_snappy_block_is_refused_by_the_size_it_says_it_has() {
+    // 33554433 as a varint.
+    let block = vec![0x81, 0x80, 0x80, 0x10, 0, 0, 0, 0];
+    let bytes = raw_avro_file(LIST_SCHEMA, "snappy", &[(1, block)]);
+
+    assert_eq!(
+        parse_reason(list_entries(&bytes)),
+        "a block decompresses to more than 33554432 bytes"
+    );
+}
+
 #[test]
 fn a_writer_schema_past_the_limit_is_a_parse_error() {
     let doc = "x".repeat(MAX_SCHEMA_BYTES);
