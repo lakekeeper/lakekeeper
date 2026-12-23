@@ -4739,6 +4739,18 @@ pub mod tests {
         /// The tag that denies every check on an object it reaches. See
         /// [`Self::deny_when_tag`].
         deny_when_tag: Arc<RwLock<Option<String>>>,
+        /// The table property that denies every check on a table that has it. See
+        /// [`Self::deny_when_table_property`].
+        deny_when_table_property: Arc<RwLock<Option<String>>>,
+        /// Every `create_table` and `delete_table` hook call. See [`Self::table_hooks`].
+        table_hooks: Arc<std::sync::Mutex<Vec<TableHook>>>,
+    }
+
+    /// A call of the `create_table` or `delete_table` hook, as the authorizer received it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TableHook {
+        Created(TableId),
+        Deleted(TableId),
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4823,7 +4835,26 @@ pub mod tests {
                 failing_tabular_subjects: Arc::default(),
                 failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
+                deny_when_table_property: Arc::default(),
+                table_hooks: Arc::default(),
             }
+        }
+
+        /// The `create_table` and `delete_table` hook calls, in call order.
+        ///
+        /// # Panics
+        /// Panics if the internal `Mutex` is poisoned.
+        #[must_use]
+        pub fn table_hooks(&self) -> Vec<TableHook> {
+            self.table_hooks.lock().unwrap().clone()
+        }
+
+        /// Denies every table check on a table whose properties hold `key`.
+        ///
+        /// # Panics
+        /// Panics if the internal `RwLock` is poisoned.
+        pub fn deny_when_table_property(&self, key: &str) {
+            *self.deny_when_table_property.write().unwrap() = Some(key.to_string());
         }
 
         /// Fail every table batch with a backend error (503); view and generic-table
@@ -5518,6 +5549,7 @@ pub mod tests {
             // actor must still apply.
             let actor_identity = metadata.actor().to_user_or_role();
             let subject = principal.user().or(actor_identity.as_ref());
+            let denying_property = self.deny_when_table_property.read().unwrap().clone();
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5526,6 +5558,9 @@ pub mod tests {
                         || (matches!(table_action, CatalogTableAction::Commit { .. })
                             && !table_action.is_data_commit()
                             && self.action_is_blocked(Self::STRUCTURAL_COMMIT))
+                        || denying_property
+                            .as_ref()
+                            .is_some_and(|key| action.info.properties().contains_key(key))
                     {
                         return false;
                     }
@@ -5777,13 +5812,21 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _warehouse_id: WarehouseId,
-            _table_id: TableId,
+            table_id: TableId,
             _parent: NamespaceId,
         ) -> Result<()> {
+            self.table_hooks
+                .lock()
+                .unwrap()
+                .push(TableHook::Created(table_id));
             Ok(())
         }
 
-        async fn delete_table(&self, _warehouse_id: WarehouseId, _table_id: TableId) -> Result<()> {
+        async fn delete_table(&self, _warehouse_id: WarehouseId, table_id: TableId) -> Result<()> {
+            self.table_hooks
+                .lock()
+                .unwrap()
+                .push(TableHook::Deleted(table_id));
             Ok(())
         }
 

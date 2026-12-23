@@ -926,9 +926,16 @@ mod tests {
         assert_eq!(row_count(&pool, *table.table_id).await, 1);
 
         let mut transaction = pool.begin().await.unwrap();
-        drop_tabular(warehouse_id, tabular_id, false, None, &mut transaction)
-            .await
-            .unwrap();
+        drop_tabular(
+            warehouse_id,
+            tabular_id,
+            false,
+            None,
+            None,
+            &mut transaction,
+        )
+        .await
+        .unwrap();
         transaction.commit().await.unwrap();
         assert_eq!(row_count(&pool, *table.table_id).await, 0);
         assert_eq!(row_count(&pool, *other.table_id).await, 1);
@@ -1190,6 +1197,7 @@ mod tests {
             warehouse_id,
             TabularId::Table(table.table_id),
             false,
+            None,
             None,
             &mut transaction,
         )

@@ -1506,6 +1506,14 @@ define_transparent_error! {
     ]
 }
 
+/// A namespace and the name of a tabular in it. A store compares the name as it does when it
+/// looks up a tabular by name: names that differ only in upper and lower case are equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabularName<'a> {
+    pub namespace_id: NamespaceId,
+    pub name: &'a str,
+}
+
 // --------------------------- Create Tabulars ----------------
 #[derive(thiserror::Error, Debug)]
 #[error("Location '{location}' {}", if *.purge_pending {
@@ -1567,16 +1575,26 @@ pub trait CatalogTabularOps
 where
     Self: CatalogStore,
 {
-    /// Drops staged and non-staged tables and views, in active and inactive warehouses.
+    /// Drops staged and non-staged tables and views, in active and inactive warehouses. With
+    /// `expected_name`, drops the tabular only if it still has that namespace and name, and
+    /// fails with [`ConcurrentUpdateError`] if it does not.
     ///
     /// Returns the table location
     async fn drop_tabular<'a>(
         warehouse_id: WarehouseId,
         tabular_id: impl Into<TabularId> + Send,
         force: bool,
+        expected_name: Option<TabularName<'_>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Location, DropTabularError> {
-        Self::drop_tabular_impl(warehouse_id, tabular_id.into(), force, transaction).await
+        Self::drop_tabular_impl(
+            warehouse_id,
+            tabular_id.into(),
+            force,
+            expected_name,
+            transaction,
+        )
+        .await
     }
 
     async fn clear_tabular_deleted_at(

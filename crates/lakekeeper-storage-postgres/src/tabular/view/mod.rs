@@ -953,6 +953,7 @@ pub mod tests {
             ViewId::from(created_meta.uuid()).into(),
             false,
             None,
+            None,
             &mut tx,
         )
         .await
@@ -980,6 +981,7 @@ pub mod tests {
             warehouse_id,
             ViewId::from(created_meta.uuid()).into(),
             false,
+            None,
             Some(&metadata_location),
             &mut tx,
         )
@@ -1006,6 +1008,7 @@ pub mod tests {
             warehouse_id,
             ViewId::from(created_meta.uuid()).into(),
             false,
+            None,
             Some(&Location::parse_value("s3://not-the/old-location").unwrap()),
             &mut tx,
         )
@@ -1062,6 +1065,7 @@ pub mod tests {
             ViewId::from(created_meta.uuid()).into(),
             false,
             None,
+            None,
             &mut tx,
         )
         .await
@@ -1117,6 +1121,7 @@ pub mod tests {
             warehouse_id,
             ViewId::new_random().into(),
             false,
+            None,
             None,
             &mut tx,
         )

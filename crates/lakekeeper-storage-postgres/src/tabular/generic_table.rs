@@ -417,6 +417,7 @@ pub(crate) async fn drop_generic_table(
         TabularId::GenericTable(generic_table_id),
         false,
         None,
+        None,
         transaction,
     )
     .await

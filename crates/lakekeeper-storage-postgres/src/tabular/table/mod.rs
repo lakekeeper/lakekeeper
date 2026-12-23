@@ -1125,7 +1125,9 @@ pub mod tests {
         initialize_namespace(state.clone(), warehouse_id, &namespace, None).await;
         let namespace_id = get_namespace_id(state.clone(), warehouse_id, &namespace).await;
 
-        let (request, metadata_location) = create_request(None, None);
+        let (mut request, metadata_location) = create_request(None, None);
+        let properties = HashMap::from([("owner".to_string(), "team-a".to_string())]);
+        request.properties = Some(properties.clone());
         let table_ident = TableIdent {
             namespace: namespace.clone(),
             name: request.name.clone(),
@@ -1159,6 +1161,8 @@ pub mod tests {
         assert_eq!(staged, None);
         assert_eq!(tabular_info.tabular_id, table_id);
         assert_eq!(tabular_info.metadata_location, metadata_location);
+        assert_eq!(&properties, table_metadata.properties());
+        assert_eq!(tabular_info.properties, properties);
 
         let mut transaction = pool.begin().await.unwrap();
         // Second create should fail
@@ -2764,6 +2768,7 @@ pub mod tests {
             table.table_id.into(),
             false,
             None,
+            None,
             &mut transaction,
         )
         .await
@@ -3443,6 +3448,7 @@ pub mod tests {
             table.warehouse_id,
             table.table_id.into(),
             false,
+            None,
             None,
             &mut transaction,
         )

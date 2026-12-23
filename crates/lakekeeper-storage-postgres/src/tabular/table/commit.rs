@@ -1444,6 +1444,7 @@ mod tests {
             table_info.tabular_id.into(),
             false,
             None,
+            None,
             &mut t,
         )
         .await

@@ -1,5 +1,6 @@
 //! Postgres commits, but its reply to `COMMIT` never reaches Lakekeeper. The metadata file the
-//! commit points the table or view at must stay in storage.
+//! commit points the table or view at must stay in storage, and so must the authorizer's record
+//! of a created table.
 
 use std::{
     collections::HashMap,
@@ -28,7 +29,11 @@ use lakekeeper::{
         management::v1::warehouse::TabularDeleteProfile,
     },
     server::CatalogServer,
-    service::{State, authz::AllowAllAuthorizer},
+    service::{
+        State,
+        authz::tests::{HidingAuthorizer, TableHook},
+        storage::StorageProfile,
+    },
 };
 use lakekeeper_integration_tests::{
     create_ns, create_table_request, create_view, memory_io_profile, setup_simple,
@@ -60,7 +65,7 @@ const MARKER_KEY: &str = "test.commit-reply";
 const MARKER_VALUE: &str = "dropped-6f0d1c9a";
 const UNCOMPRESSED: (&str, &str) = ("write.metadata.compression-codec", "none");
 
-type Ctx = ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>;
+type Ctx = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
 type ReplySender = Arc<Mutex<Option<oneshot::Sender<Vec<u8>>>>>;
 
 /// How the proxy breaks the first transaction that sends [`MARKER_VALUE`].
@@ -193,11 +198,18 @@ async fn setup(
     )
     .await
     .unwrap();
+    let (ctx, ns_params) = setup_on(proxied_pool, memory_io_profile()).await;
+    (ctx, ns_params, reply_rx)
+}
+
+/// Sets up a warehouse on `storage` with namespace `ns`, whose catalog reaches Postgres through
+/// `pool`.
+async fn setup_on(pool: PgPool, storage: StorageProfile) -> (Ctx, NamespaceParameters) {
     let (ctx, warehouse) = bounded(setup_simple(
-        proxied_pool,
-        memory_io_profile(),
+        pool,
+        storage,
         None,
-        AllowAllAuthorizer::default(),
+        HidingAuthorizer::new(),
         TabularDeleteProfile::Hard {},
         None,
     ))
@@ -210,7 +222,7 @@ async fn setup(
         prefix: Some(Prefix(prefix)),
         namespace,
     };
-    (ctx, ns_params, reply_rx)
+    (ctx, ns_params)
 }
 
 fn properties(marked: bool) -> HashMap<String, String> {
@@ -227,8 +239,19 @@ async fn create_table_with_properties(
     ns_params: &NamespaceParameters,
     marked: bool,
 ) -> Result<TableMetadataRef, IcebergErrorResponse> {
+    create_table_at(ctx, ns_params, marked, None).await
+}
+
+/// [`create_table_with_properties`] at `location`, if given.
+async fn create_table_at(
+    ctx: &Ctx,
+    ns_params: &NamespaceParameters,
+    marked: bool,
+    location: Option<String>,
+) -> Result<TableMetadataRef, IcebergErrorResponse> {
     let mut request = create_table_request(Some("t".to_string()), Some(false));
     request.properties = Some(properties(marked));
+    request.location = location;
     bounded(CatalogServer::create_table(
         ns_params.clone(),
         request,
@@ -366,6 +389,55 @@ async fn create_table_keeps_metadata_file_when_commit_reply_is_lost(pool: PgPool
     let metadata: TableMetadata = read_metadata(&location).await;
     assert_eq!(metadata.uuid(), table_id);
     assert_eq!(metadata.properties().get(MARKER_KEY).unwrap(), MARKER_VALUE);
+    assert_eq!(
+        ctx.v1_state.authz.table_hooks(),
+        vec![TableHook::Created(table_id.into())]
+    );
+}
+
+/// Positive control for the test above: a commit that Postgres refuses removes the table from
+/// the authorizer and deletes its metadata file, so a retry at the same location succeeds.
+#[lakekeeper_storage_postgres::db_test]
+async fn create_table_removes_its_record_and_metadata_file_when_commit_fails(pool: PgPool) {
+    let storage = memory_io_profile();
+    let location = storage
+        .base_location()
+        .unwrap()
+        .cloning_push("t")
+        .to_string();
+    let (ctx, ns_params) = setup_on(pool.clone(), storage).await;
+    // Refuses, at commit, every transaction that creates a tabular.
+    for statement in [
+        "CREATE FUNCTION test_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$",
+        "CREATE CONSTRAINT TRIGGER test_refuse_commit AFTER INSERT ON tabular \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_refuse_commit()",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+
+    let error = create_table_at(&ctx, &ns_params, false, Some(location.clone()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error.code, 500, "{error:?}");
+    assert_eq!(error.error.r#type, "DatabaseError", "{error:?}");
+    let hooks = ctx.v1_state.authz.table_hooks();
+    let [TableHook::Created(created), TableHook::Deleted(deleted)] = hooks[..] else {
+        panic!("expected the table to be added and removed: {hooks:?}");
+    };
+    assert_eq!(created, deleted);
+    assert_eq!(list_metadata_files(&location).await, Vec::<String>::new());
+
+    sqlx::query("DROP TRIGGER test_refuse_commit ON tabular")
+        .execute(&pool)
+        .await
+        .unwrap();
+    create_table_at(&ctx, &ns_params, false, Some(location.clone()))
+        .await
+        .unwrap();
+    let (_, metadata_location) = committed_tabular(&pool, "t").await;
+    assert_eq!(list_metadata_files(&location).await, [metadata_location]);
 }
 
 #[lakekeeper_storage_postgres::db_test]
