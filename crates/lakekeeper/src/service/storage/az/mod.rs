@@ -793,7 +793,7 @@ pub(crate) mod test {
         for (credential, credential_type) in [
             (
                 AzCredential::SharedAccessKey {
-                    key: "c2hhcmVkLWtleQ==".to_string(),
+                    key: "fake-key".to_string(),
                 },
                 CredentialType::AdlsServiceSas,
             ),

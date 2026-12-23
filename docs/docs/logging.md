@@ -856,6 +856,8 @@ A response without credentials writes no record. This includes client-managed ac
 
 The record never holds a secret: no secret key, no session token, no SAS token and no OAuth token.
 
+**Delivery is best-effort.** Lakekeeper writes the record while it builds the response, before sending it, so a client that disconnects still leaves a record. If a listener fails, or the process stops before the record reaches the sinks, the record is lost; the failure is logged and not retried, and the response still goes out.
+
 **Callers can share credentials.** Lakekeeper caches vended credentials. Callers with the same storage permissions on the same table get the same credentials while they are in the cache. So a storage request made with these credentials can come from any caller whose record has the same `credential_id`. `from_cache` shows which responses reused cached credentials.
 
 **Matching with AWS CloudTrail.** For `s3_sts` on AWS, `credential_id` is the `userIdentity.accessKeyId` that CloudTrail records for every request made with these credentials. CloudTrail records data events, such as object reads, only when you turn them on. The STS `AssumeRole` event that created the credentials also carries the key ID.
