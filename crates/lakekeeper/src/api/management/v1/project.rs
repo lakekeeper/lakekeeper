@@ -8,8 +8,10 @@ use uuid::Uuid;
 pub use crate::service::{
     WarehouseStatus,
     storage::{
-        AzCredential, GcsCredential, GcsProfile, GcsServiceKey, GenericAdlsProfile, OneLakeProfile,
-        S3Credential, S3Profile, StorageCredential, StorageProfile,
+        AdlsConnection, AdlsStorageSettings, AzCredential, GcsConnection, GcsCredential,
+        GcsProfile, GcsServiceKey, GcsStorageSettings, GenericAdlsProfile, OneLakeConnection,
+        OneLakeProfile, OneLakeStorageSettings, S3Connection, S3Credential, S3Profile,
+        S3StorageSettings, StorageConnection, StorageCredential, StorageProfile,
     },
 };
 use crate::{

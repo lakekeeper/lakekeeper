@@ -18,6 +18,12 @@ Check the [Authorization Configuration](./configuration.md#authorization) for co
 !!! note "Policies decide, and grants feed them"
     Cedar decides from policies. Lakekeeper Plus also keeps [grants](./grants.md), handed out at runtime through the Grants API. Its predefined policies turn grants into access inside projects; server actions need the five server-grant `permit`s from the schema. Your own policies can read grants as `resource.principal_privileges`. Switch the predefined policies off with `LAKEKEEPER__CEDAR__PREDEFINED_POLICIES_ENABLED=false`. Initial access comes from your policy source, or from [Instance Admins](./instance-admins.md).
 
+## Interactive Tour
+
+Click through the Lakekeeper Plus console: define a tag, tag a table and its columns, then write one Cedar policy that follows the tag. Click the highlighted spot or use the arrow keys.
+
+<iframe src="https://vakamo.com/tour/tag-policies/index.html" title="Lakekeeper Plus interactive tour: tag-driven Cedar policies" style="width:100%;aspect-ratio:16/10;border:0;border-radius:8px" loading="lazy"></iframe>
+
 ## How it Works
 
 Lakekeeper uses the built-in Cedar Authorizer to evaluate whether a request is allowed. Each Cedar authorization request consists of three components:
@@ -1323,7 +1329,7 @@ Grant administration and policy administration stand outside every `<Level>Actio
 
 The **Group** column below names the narrowest group an action is in. An action marked "none" is in no group: a policy reaches it by naming it, or by leaving `action` unconstrained.
 
-One action is also a group: `UpdateStorage` holds `UpdateStorageCredential`. Replacing the storage credential checks `UpdateStorageCredential`. Changing the storage profile checks both actions, because it replaces the credential too. A permit with `action in [Lakekeeper::Action::"UpdateStorage"]` allows both operations. A permit with `action == Lakekeeper::Action::"UpdateStorageCredential"` allows replacing the credential only. Write `in` for `UpdateStorage`, not `==`: `action == Lakekeeper::Action::"UpdateStorage"` does not match `UpdateStorageCredential`, so a permit written that way allows neither operation, and a forbid written that way does not stop credential replacement.
+One action is also a group: `UpdateStorage` holds `UpdateStorageCredential`. Replacing the storage credential checks `UpdateStorageCredential`. Replacing the whole storage profile checks both actions, because it replaces the credential too. Changing settings of the storage profile keeps the credential and checks `UpdateStorage` and `GetWarehouseMetadata`, because its response returns the warehouse. A permit with `action in [Lakekeeper::Action::"UpdateStorage"]` allows replacing the credential and the storage profile, and with `GetWarehouseMetadata` also changing settings. A permit with `action == Lakekeeper::Action::"UpdateStorageCredential"` allows replacing the credential only. Write `in` for `UpdateStorage`, not `==`: `action == Lakekeeper::Action::"UpdateStorage"` does not match `UpdateStorageCredential`. A permit written that way allows validating the storage the warehouse currently runs with, and, together with `GetWarehouseMetadata`, changing settings. A forbid written that way does not stop credential replacement. A forbid on `UpdateStorageCredential` does not stop changing settings, because that operation does not check it.
 
 ### Server Actions
 
@@ -1407,7 +1413,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `GetWarehouseTableHealthTotals` | `get_table_health_totals` | `WarehouseDescribeActions` | View the sizes of all tables in the warehouse, summed. Asked together with `ListEverythingInWarehouse` |
 | `CreateNamespaceInWarehouse` | `create_namespace` | `WarehouseCreateActions` | Create a namespace directly in the warehouse |
 | `DeleteWarehouse` | `delete` | `WarehouseManageActions` | Delete the warehouse |
-| `UpdateStorage` | `update_storage` | `WarehouseManageActions` | Change or validate the storage profile, or validate the storage the warehouse currently runs with. Changing or validating the profile also checks `UpdateStorageCredential` |
+| `UpdateStorage` | `update_storage` | `WarehouseManageActions` | Replace or validate the storage profile, change its settings, or validate the storage the warehouse currently runs with. Replacing or validating the profile also checks `UpdateStorageCredential`. Changing settings also checks `GetWarehouseMetadata` |
 | `UpdateStorageCredential` | `update_storage_credential` | `UpdateStorage` | Replace, clear or validate the storage credential, and leave the storage profile as it is |
 | `DeactivateWarehouse` | `deactivate` | `WarehouseManageActions` | Deactivate the warehouse (suspend operations) |
 | `ActivateWarehouse` | `activate` | `WarehouseManageActions` | Activate a deactivated warehouse |

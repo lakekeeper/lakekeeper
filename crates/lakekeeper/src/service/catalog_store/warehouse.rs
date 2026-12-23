@@ -9,7 +9,7 @@ use crate::{
     ProjectId, SecretId, WarehouseId,
     api::management::v1::{DeleteWarehouseQuery, warehouse::TabularDeleteProfile},
     service::{
-        ArcProjectId, DatabaseIntegrityError,
+        ArcProjectId, CONCURRENT_UPDATE_ERROR_TYPE, DatabaseIntegrityError,
         authz::CatalogWarehouseAction,
         cache_invalidation::CacheKey,
         catalog_store::{
@@ -344,6 +344,35 @@ impl From<WarehouseIdNotFound> for ErrorModel {
     }
 }
 
+/// Another request changed the warehouse after it was read. The caller can retry.
+#[derive(thiserror::Error, Debug, PartialEq)]
+#[error("Warehouse {warehouse_id} was changed by another request. Retry the request.")]
+pub struct WarehouseConcurrentUpdate {
+    pub warehouse_id: WarehouseId,
+    pub stack: Vec<String>,
+}
+impl WarehouseConcurrentUpdate {
+    #[must_use]
+    pub fn new(warehouse_id: WarehouseId) -> Self {
+        Self {
+            warehouse_id,
+            stack: Vec::new(),
+        }
+    }
+}
+impl_error_stack_methods!(WarehouseConcurrentUpdate);
+
+impl From<WarehouseConcurrentUpdate> for ErrorModel {
+    fn from(err: WarehouseConcurrentUpdate) -> Self {
+        ErrorModel::builder()
+            .r#type(CONCURRENT_UPDATE_ERROR_TYPE)
+            .code(StatusCode::CONFLICT.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
 #[derive(thiserror::Error, Debug, PartialEq)]
 #[error("Warehouse id is missing")]
 pub struct WarehouseIdMissing {
@@ -672,6 +701,7 @@ define_transparent_error! {
     variants: [
         CatalogBackendError,
         WarehouseIdNotFound,
+        WarehouseConcurrentUpdate,
         StorageProfileSerializationError,
         DatabaseIntegrityError,
     ]
@@ -1124,14 +1154,19 @@ where
     }
 
     /// Replace the storage profile and secret of a warehouse.
+    ///
+    /// Fails with `WarehouseConcurrentUpdate` if the warehouse version differs from
+    /// `expected_version`.
     async fn update_storage_profile(
         warehouse_id: WarehouseId,
+        expected_version: WarehouseVersion,
         storage_profile: StorageProfile,
         storage_secret_id: Option<SecretId>,
         transaction: &mut WriteTransaction<Self>,
     ) -> Result<UpdatedWarehouseStorage, UpdateWarehouseStorageProfileError> {
         let updated = Self::update_storage_profile_impl(
             warehouse_id,
+            expected_version,
             storage_profile,
             storage_secret_id,
             transaction.transaction(),

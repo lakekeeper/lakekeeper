@@ -698,21 +698,29 @@ mod tests {
     fn a_derived_namespace_location_that_ends_with_a_dot_is_a_bad_request() {
         use crate::service::{
             Namespace, NamespaceWithParent, TableId,
-            storage::{GenericAdlsProfile, storage_layout::StorageLayout},
+            storage::{
+                AdlsConnection, AdlsStorageSettings, GenericAdlsProfile,
+                storage_layout::StorageLayout,
+            },
         };
 
         let storage_profile = StorageProfile::Adls(GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: Some(
-                StorageLayout::try_new_full("{name}.".to_string(), "{uuid}".to_string()).unwrap(),
-            ),
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: Some(
+                    StorageLayout::try_new_full("{name}.".to_string(), "{uuid}".to_string())
+                        .unwrap(),
+                ),
+            },
         });
         let namespace_hierarchy = NamespaceHierarchy {
             namespace: NamespaceWithParent {

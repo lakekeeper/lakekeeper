@@ -14,8 +14,11 @@ use super::{DeleteWarehouseQuery, ProtectionResponse};
 pub use crate::service::{
     CatalogCreateWarehouseRequest, ManagedBy, WarehouseStatus,
     storage::{
-        AzCredential, GcsCredential, GcsProfile, GcsServiceKey, GenericAdlsProfile, OneLakeProfile,
-        S3Credential, S3Profile, StorageCredential, StorageCredentialType, StorageProfile,
+        AdlsConnection, AdlsStorageSettings, AzCredential, GcsConnection, GcsCredential,
+        GcsProfile, GcsServiceKey, GcsStorageSettings, GenericAdlsProfile, OneLakeConnection,
+        OneLakeProfile, OneLakeStorageSettings, S3Connection, S3Credential, S3Profile,
+        S3StorageSettings, StorageConnection, StorageCredential, StorageCredentialType,
+        StorageProfile, StorageSettings, StorageSettingsPatch,
         validation::{ValidationCheck, ValidationCheckName, ValidationCheckStatus},
     },
 };
@@ -43,7 +46,7 @@ use crate::{
         EnsureWarehouseSpecMutableError, NamespaceId, State, TabularId, TabularListFlags,
         Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
         WarehouseFormatVersionPolicy, WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked,
-        WriteTransaction,
+        WarehouseVersion, WriteTransaction,
         authz::{
             AuthZCannotSeeNamespace, AuthZCannotUseWarehouseId, AuthZError, AuthZProjectOps,
             AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
@@ -538,19 +541,75 @@ async fn clean_up_failed_warehouse_creation<A: Authorizer, S: SecretStore>(
     // Best effort, and the caller gets the creation error: a failed cleanup orphans the
     // credential, which must not mask why the create failed.
     if let Some(secret_id) = secret_id {
-        secrets
-            .delete_secret(&secret_id)
-            .await
-            .inspect_err(|e| {
-                tracing::error!(
-                    ?e,
-                    %secret_id,
-                    "Failed to delete the storage secret of a warehouse that was not \
-                     created; it is now orphaned in the secret store: {}",
-                    e.error
-                );
-            })
-            .ok();
+        delete_storage_secret_best_effort(
+            secrets,
+            warehouse_id,
+            secret_id,
+            "Failed to delete the storage secret of a warehouse that was not created; it is \
+             now orphaned in the secret store",
+        )
+        .await;
+    }
+}
+
+/// Write the storage profile and secret of a warehouse and commit. Fails with a retryable
+/// conflict if the warehouse version differs from `expected_version`.
+///
+/// `new_secret_id` is stored outside the transaction. If the write fails, it is deleted,
+/// unless the commit may have been applied.
+async fn commit_storage_profile<C: CatalogStore, S: SecretStore>(
+    mut transaction: WriteTransaction<C>,
+    secrets: &S,
+    warehouse_id: WarehouseId,
+    expected_version: WarehouseVersion,
+    storage_profile: StorageProfile,
+    new_secret_id: Option<SecretId>,
+) -> Result<UpdatedWarehouseStorage> {
+    let written: Result<_> = async {
+        let updated = C::update_storage_profile(
+            warehouse_id,
+            expected_version,
+            storage_profile,
+            new_secret_id,
+            &mut transaction,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+    .await;
+    if let Err(error) = &written
+        && let Some(secret_id) = new_secret_id
+    {
+        if error.error.r#type == COMMIT_STATE_UNKNOWN_ERROR_TYPE {
+            tracing::error!(
+                %warehouse_id,
+                %secret_id,
+                "The storage update of the warehouse may have been committed, skipping cleanup; \
+                 if it was not applied, the new storage secret is orphaned"
+            );
+        } else {
+            delete_storage_secret_best_effort(
+                secrets,
+                warehouse_id,
+                secret_id,
+                "Failed to delete the new storage secret of a failed storage update",
+            )
+            .await;
+        }
+    }
+    written
+}
+
+/// Delete a storage secret. A failure is logged and does not fail the request.
+async fn delete_storage_secret_best_effort<S: SecretStore>(
+    secrets: &S,
+    warehouse_id: WarehouseId,
+    secret_id: SecretId,
+    message: &'static str,
+) {
+    if let Err(e) = secrets.delete_secret(&secret_id).await {
+        tracing::error!(error=?e.error, %warehouse_id, %secret_id, "{message}");
     }
 }
 
@@ -1395,21 +1454,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // A failure here leaves the credential exactly as orphaned as before,
         // and says so in the log.
         if let Some(secret_id) = storage_secret_id {
-            context
-                .v1_state
-                .secrets
-                .delete_secret(&secret_id)
-                .await
-                .inspect_err(|e| {
-                    tracing::error!(
-                        ?e,
-                        %secret_id,
-                        "Failed to delete the storage secret of deleted warehouse {warehouse_id}; \
-                         it is now orphaned in the secret store: {}",
-                        e.error
-                    );
-                })
-                .ok();
+            delete_storage_secret_best_effort(
+                &context.v1_state.secrets,
+                warehouse_id,
+                secret_id,
+                "Failed to delete the storage secret of a deleted warehouse; it is now orphaned \
+                 in the secret store",
+            )
+            .await;
         }
 
         event_ctx.emit_warehouse_deleted();
@@ -1926,27 +1978,125 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let UpdatedWarehouseStorage {
             warehouse: updated_warehouse,
             previous_secret_id: old_secret_id,
-        } = C::update_storage_profile(warehouse_id, storage_profile, secret_id, &mut transaction)
-            .await?;
+        } = commit_storage_profile(
+            transaction,
+            &context.v1_state.secrets,
+            warehouse_id,
+            warehouse.version,
+            storage_profile,
+            secret_id,
+        )
+        .await?;
         let updated_warehouse = Arc::new(updated_warehouse);
-
-        transaction.commit().await?;
 
         event_ctx.emit_warehouse_storage_updated(request_for_event, updated_warehouse.clone());
 
-        // Delete the old secret if it exists - never fail the request if the deletion fails
         if let Some(old_secret_id) = old_secret_id {
-            context
-                .v1_state
-                .secrets
-                .delete_secret(&old_secret_id)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(error=?e.error, "Failed to delete old storage secret");
-                })
-                .ok();
+            delete_storage_secret_best_effort(
+                &context.v1_state.secrets,
+                warehouse_id,
+                old_secret_id,
+                "Failed to delete the old storage secret; it stays in the secret store",
+            )
+            .await;
         }
 
+        Ok(GetWarehouseResponse::from_resolved(
+            (*updated_warehouse).clone(),
+            credential_type,
+        ))
+    }
+
+    /// Change settings of the storage profile and keep the stored credential.
+    async fn update_storage_settings(
+        warehouse_id: WarehouseId,
+        request: StorageSettingsPatch,
+        context: ApiContext<State<A, C, S>>,
+        request_metadata: RequestMetadata,
+    ) -> Result<GetWarehouseResponse> {
+        // ------------------- AuthZ -------------------
+        let authorizer = &context.v1_state.authz;
+
+        let event_ctx = APIEventContext::for_warehouse(
+            Arc::new(request_metadata),
+            context.v1_state.events.clone(),
+            warehouse_id,
+            update_storage_settings_actions(),
+        );
+
+        let authz_result = async {
+            let warehouse = resolve_warehouse_by_id(
+                &context.v1_state,
+                CachePolicy::Skip,
+                WarehouseStatus::active(),
+                warehouse_id,
+            )
+            .await?;
+            let warehouse = authorizer
+                .require_warehouse_actions(
+                    event_ctx.request_metadata(),
+                    warehouse,
+                    event_ctx.action(),
+                )
+                .await?;
+            Ok::<_, AuthZError>(warehouse.into_warehouse())
+        }
+        .await;
+        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let event_ctx = event_ctx.resolve(warehouse.clone());
+
+        // ------------------- Business Logic -------------------
+        let mut storage_profile = warehouse.storage_profile.clone();
+        storage_profile.apply_settings(&request)?;
+
+        let credential =
+            maybe_get_secret(warehouse.storage_secret_id, &context.v1_state.secrets).await?;
+        storage_profile.normalize(credential.as_deref())?;
+        // Validated before the transaction opens: probing storage can take most
+        // of the request time limit, and a write connection and the warehouse's
+        // row lock must not be held across it.
+        Box::pin(storage_profile.validate_access(
+            credential.as_deref(),
+            None,
+            event_ctx.request_metadata(),
+        ))
+        .await?;
+
+        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        C::ensure_warehouse_spec_mutable(
+            warehouse_id,
+            &CatalogWarehouseAction::UpdateStorage,
+            event_ctx
+                .request_metadata()
+                .bypasses_control_plane_authz(None),
+            transaction.transaction(),
+        )
+        .await
+        .map_err(|e| spec_lock_to_error(&event_ctx, e))?;
+        // The write fails if another request changed the warehouse since it was read. It keeps
+        // the stored secret, so the returned previous secret is still in use and must never
+        // be deleted. For the same reason the write does not go through
+        // `commit_storage_profile`: when the write fails, it deletes the secret it is given.
+        let UpdatedWarehouseStorage {
+            warehouse: updated_warehouse,
+            previous_secret_id: _,
+        } = C::update_storage_profile(
+            warehouse_id,
+            warehouse.version,
+            storage_profile,
+            warehouse.storage_secret_id,
+            &mut transaction,
+        )
+        .await?;
+        let updated_warehouse = Arc::new(updated_warehouse);
+        transaction.commit().await?;
+
+        event_ctx
+            .emit_warehouse_storage_settings_updated(Arc::new(request), updated_warehouse.clone());
+
+        let credential_type = credential
+            .as_deref()
+            .map(StorageCredential::credential_type);
         Ok(GetWarehouseResponse::from_resolved(
             (*updated_warehouse).clone(),
             credential_type,
@@ -2038,16 +2188,16 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let UpdatedWarehouseStorage {
             warehouse: updated_warehouse,
             previous_secret_id: old_secret_id,
-        } = C::update_storage_profile(
+        } = commit_storage_profile(
+            transaction,
+            &context.v1_state.secrets,
             warehouse_id,
+            warehouse.version,
             warehouse.storage_profile.clone(),
             secret_id,
-            &mut transaction,
         )
         .await?;
         let updated_warehouse = Arc::new(updated_warehouse);
-
-        transaction.commit().await?;
 
         event_ctx.emit_warehouse_storage_credential_updated(
             request_for_event,
@@ -2055,17 +2205,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             updated_warehouse.clone(),
         );
 
-        // Delete the old secret if it exists - never fail the request if the deletion fails
         if let Some(old_secret_id) = old_secret_id {
-            context
-                .v1_state
-                .secrets
-                .delete_secret(&old_secret_id)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(error=?e.error, "Failed to delete old storage secret");
-                })
-                .ok();
+            delete_storage_secret_best_effort(
+                &context.v1_state.secrets,
+                warehouse_id,
+                old_secret_id,
+                "Failed to delete the old storage secret; it stays in the secret store",
+            )
+            .await;
         }
 
         Ok(GetWarehouseResponse::from_resolved(
@@ -2511,6 +2658,15 @@ pub(crate) fn update_storage_actions() -> Vec<CatalogWarehouseAction> {
     ]
 }
 
+/// What changing the storage settings asks. It keeps the credential, so it does not ask
+/// `update_storage_credential`. Its response holds the warehouse, so it asks `get_metadata`.
+pub(crate) fn update_storage_settings_actions() -> Vec<CatalogWarehouseAction> {
+    vec![
+        CatalogWarehouseAction::UpdateStorage,
+        CatalogWarehouseAction::GetMetadata,
+    ]
+}
+
 /// Map the spec-mutability guard's error to an API error. A [`WarehouseSpecLocked`]
 /// rejection is the *actual* authorization outcome — the resource authorizer already
 /// allowed the action, so the lock is the decision that denied it — and is recorded
@@ -2882,16 +3038,20 @@ mod test {
         };
         use crate::service::{
             ArcResolvedWarehouse, ResolvedWarehouse,
-            storage::{S3Flavor, S3Profile},
+            storage::{S3Connection, S3Flavor, S3Profile, S3StorageSettings},
         };
 
         fn s3_profile(bucket: &str, key_prefix: &str) -> StorageProfile {
             S3Profile::builder()
-                .bucket(bucket.to_string())
-                .key_prefix(key_prefix.to_string())
-                .region("us-east-1".to_string())
-                .sts_enabled(false)
-                .flavor(S3Flavor::Aws)
+                .connection(
+                    S3Connection::builder()
+                        .bucket(bucket.to_string())
+                        .key_prefix(key_prefix.to_string())
+                        .region("us-east-1".to_string())
+                        .flavor(S3Flavor::Aws)
+                        .build(),
+                )
+                .settings(S3StorageSettings::builder().sts_enabled(false).build())
                 .build()
                 .into()
         }
@@ -3232,8 +3392,8 @@ mod test {
             )
         );
         let s3_profile = request.storage_profile.try_into_s3().unwrap();
-        assert_eq!(s3_profile.bucket, "test");
-        assert_eq!(s3_profile.region, "dummy");
-        assert_eq!(s3_profile.path_style_access, Some(true));
+        assert_eq!(s3_profile.connection.bucket, "test");
+        assert_eq!(s3_profile.connection.region, "dummy");
+        assert_eq!(s3_profile.connection.path_style_access, Some(true));
     }
 }
