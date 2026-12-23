@@ -2321,7 +2321,7 @@ async fn test_move_namespace_refused_for_hierarchy_deriving_storage_layout(pool:
     };
 
     let mut profile = MemoryProfile::default();
-    profile.storage_layout = Some(
+    profile.settings.storage_layout = Some(
         StorageLayout::try_new_full("{name}-{uuid}".to_string(), "{uuid}".to_string()).unwrap(),
     );
     let storage_profile: StorageProfile = profile.into();
@@ -2368,7 +2368,7 @@ async fn test_move_namespace_ancestor_case_only_allowed_on_hierarchy_deriving_la
     };
 
     let mut profile = MemoryProfile::default();
-    profile.storage_layout = Some(
+    profile.settings.storage_layout = Some(
         StorageLayout::try_new_full("{name}-{uuid}".to_string(), "{uuid}".to_string()).unwrap(),
     );
     let storage_profile: StorageProfile = profile.into();
@@ -2816,7 +2816,7 @@ async fn test_create_namespace_under_case_variant_parent_uses_stored_names_in_lo
     };
 
     let mut profile = MemoryProfile::default();
-    profile.storage_layout =
+    profile.settings.storage_layout =
         Some(StorageLayout::try_new_full("{name}".to_string(), "{uuid}".to_string()).unwrap());
     let storage_profile: StorageProfile = profile.into();
     let base = storage_profile.base_location().unwrap();

@@ -89,75 +89,18 @@ static S3_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct S3Profile {
-    /// Name of the S3 bucket
-    pub bucket: String,
-    /// Subpath in the bucket to use.
-    #[builder(default, setter(strip_option))]
-    pub key_prefix: Option<String>,
-    #[serde(default)]
-    /// Optional ARN to assume when accessing the bucket from Lakekeeper.
-    #[builder(default, setter(strip_option))]
-    pub assume_role_arn: Option<String>,
-    /// Optional endpoint to use for S3 requests, if not provided
-    /// the region will be used to determine the endpoint.
-    /// If both region and endpoint are provided, the endpoint will be used.
-    /// Example: `http://s3-de.my-domain.com:9000`
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub endpoint: Option<url::Url>,
-    /// Region to use for S3 requests.
-    pub region: String,
-    /// Path style access for S3 requests.
-    /// If the underlying S3 supports both, we recommend to not set `path_style_access`.
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub path_style_access: Option<bool>,
+    #[serde(flatten)]
+    pub connection: S3Connection,
+    // These two fields belong to the profile, not to `connection` or `settings`. Changing them
+    // needs the credential, and a storage client built from the connection does not read them.
+    // `sts-role-arn` decides which identity vended credentials carry.
+    // `remote-signing-url-style` decides how the remote signer reads the bucket and key from a
+    // request URL, which selects the table and location the request is checked against.
     /// Optional role ARN to assume for sts vended-credentials.
     /// If not provided, `assume_role_arn` is used.
     /// Either `assume_role_arn` or `sts_role_arn` must be provided if `sts_enabled` is true.
     #[builder(default, setter(strip_option))]
     pub sts_role_arn: Option<String>,
-    /// Optional endpoint to use for STS requests.
-    /// Use this when the STS endpoint differs from the S3 endpoint,
-    /// which is common with S3-compatible storage systems.
-    /// If not provided, the S3 `endpoint` is used for STS requests as well.
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub sts_endpoint: Option<url::Url>,
-    pub sts_enabled: bool,
-    /// The validity of the sts tokens in seconds. Default is 3600
-    #[builder(default = 3600)]
-    #[serde(default = "fn_3600")]
-    pub sts_token_validity_seconds: u64,
-    /// Optional session tags for STS assume role operations.
-    #[serde(default)]
-    #[builder(default)]
-    pub sts_session_tags: BTreeMap<String, String>, // HashMap is not Hash
-    /// Add `"Principal": "*"` to every statement of the STS session policy.
-    /// Some S3-compatible STS implementations, such as Yandex Object Storage, reject
-    /// session policies without a principal, while AWS and MinIO reject policies that
-    /// have one. Defaults to false.
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub sts_session_policy_principal: Option<bool>,
-    /// S3 flavor to use.
-    /// Defaults to AWS
-    #[serde(default)]
-    pub flavor: S3Flavor,
-    /// Allow `s3a://` and `s3n://` in locations.
-    /// This is disabled by default. We do not recommend to use this setting
-    /// except for migration of old hadoop-based tables via the register endpoint.
-    /// Tables with `s3a` paths are not accessible outside the Java ecosystem.
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub allow_alternative_protocols: Option<bool>,
-    /// Let clients that can write to a table also read and set the tags of its objects, with
-    /// vended credentials and with remote signing. Iceberg needs this for `s3.write.tags.*`
-    /// and `s3.delete.tags.*`. The identities that Lakekeeper uses for the bucket must allow
-    /// tagging too. Cloudflare R2 does not support object tags. Defaults to false.
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub allow_object_tagging: Option<bool>,
     /// S3 URL style detection mode for remote signing: how Lakekeeper reads the bucket from the
     /// URL of a request to sign. One of `auto`, `path` or `virtual_host`. Default: `auto`.
     /// `path` uses the first path segment as the bucket name. `virtual_host` uses the first part
@@ -176,6 +119,114 @@ pub struct S3Profile {
     #[serde(default, alias = "s3-url-detection-mode")]
     #[builder(default)]
     pub remote_signing_url_style: S3UrlStyleDetectionMode,
+    #[serde(flatten)]
+    pub settings: S3StorageSettings,
+}
+
+/// The S3 bucket of a warehouse and how Lakekeeper connects to it.
+#[derive(
+    Hash, Debug, Eq, Clone, PartialEq, Serialize, Deserialize, typed_builder::TypedBuilder,
+)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct S3Connection {
+    /// Name of the S3 bucket
+    pub bucket: String,
+    /// Subpath in the bucket to use.
+    #[builder(default, setter(strip_option))]
+    pub key_prefix: Option<String>,
+    /// Region to use for S3 requests.
+    pub region: String,
+    /// Optional endpoint to use for S3 requests, if not provided
+    /// the region will be used to determine the endpoint.
+    /// If both region and endpoint are provided, the endpoint will be used.
+    /// Example: `http://s3-de.my-domain.com:9000`
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub endpoint: Option<url::Url>,
+    /// S3 flavor to use.
+    /// Defaults to AWS
+    #[serde(default)]
+    pub flavor: S3Flavor,
+    /// Path style access for S3 requests.
+    /// If the underlying S3 supports both, we recommend to not set `path_style_access`.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub path_style_access: Option<bool>,
+    /// Legacy MD5 behavior for S3 operations requiring checksums.
+    /// When enabled, Lakekeeper will use the legacy MD5 checksum for operations like `DeleteObjects`.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub legacy_md5_behavior: Option<bool>,
+    #[serde(default)]
+    /// Optional ARN to assume when accessing the bucket from Lakekeeper.
+    #[builder(default, setter(strip_option))]
+    pub assume_role_arn: Option<String>,
+    /// Optional endpoint to use for STS requests.
+    /// Use this when the STS endpoint differs from the S3 endpoint,
+    /// which is common with S3-compatible storage systems.
+    /// If not provided, the S3 `endpoint` is used for STS requests as well.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub sts_endpoint: Option<url::Url>,
+    /// Optional session tags for STS assume role operations.
+    #[serde(default)]
+    #[builder(default)]
+    pub sts_session_tags: BTreeMap<String, String>, // HashMap is not Hash
+    /// ARN of the KMS key used to encrypt the S3 bucket, if any.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub aws_kms_key_arn: Option<String>,
+}
+
+/// Settings of an S3 warehouse that control how Lakekeeper and clients use the bucket.
+#[derive(
+    Hash, Debug, Eq, Clone, PartialEq, Serialize, Deserialize, typed_builder::TypedBuilder,
+)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct S3StorageSettings {
+    /// Vend temporary credentials to clients.
+    /// A storage profile created or replaced without this field uses `false`.
+    #[serde(default)]
+    #[builder(default)]
+    pub sts_enabled: bool,
+    /// The validity of the sts tokens in seconds.
+    /// A storage profile created or replaced without this field uses 3600.
+    #[builder(default = 3600)]
+    #[serde(default = "fn_3600")]
+    pub sts_token_validity_seconds: u64,
+    /// Add `"Principal": "*"` to every statement of the STS session policy.
+    /// Some S3-compatible STS implementations, such as Yandex Object Storage, reject
+    /// session policies without a principal, while AWS and MinIO reject policies that
+    /// have one.
+    /// A storage profile created or replaced without this field uses `false`.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub sts_session_policy_principal: Option<bool>,
+    /// Enable remote signing for S3 requests.
+    /// When disabled, clients cannot use remote signing even if STS is disabled.
+    /// A storage profile created or replaced without this field uses `true`.
+    #[serde(default = "fn_true")]
+    #[builder(default = true)]
+    pub remote_signing_enabled: bool,
+    /// Let clients that can write to a table also read and set the tags of its objects, with
+    /// vended credentials and with remote signing. Iceberg needs this for `s3.write.tags.*`
+    /// and `s3.delete.tags.*`. The identities that Lakekeeper uses for the bucket must allow
+    /// tagging too. Cloudflare R2 does not support object tags.
+    /// A storage profile created or replaced without this field uses `false`.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub allow_object_tagging: Option<bool>,
+    /// Allow `s3a://` and `s3n://` in locations.
+    /// We do not recommend to use this setting except for migration of old hadoop-based
+    /// tables via the register endpoint.
+    /// Tables with `s3a` paths are not accessible outside the Java ecosystem.
+    /// A storage profile created without this field uses `false`. A replace without this
+    /// field keeps the stored value.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub allow_alternative_protocols: Option<bool>,
     /// Controls whether the `s3.delete-enabled=false` flag is sent to clients.
     ///
     /// In all Iceberg 1.x versions, when Spark executes `DROP TABLE xxx PURGE`, it directly
@@ -191,25 +242,13 @@ pub struct S3Profile {
     /// For more details, refer to Lakekeeper's
     /// [Soft-Deletion documentation](https://docs.lakekeeper.io/docs/nightly/concepts/#soft-deletion).
     /// This flag has no effect if Soft-Deletion is disabled for the warehouse.
+    /// A storage profile created or replaced without this field uses `true`.
     #[serde(default = "fn_true")]
     #[builder(default = true)]
     pub push_s3_delete_disabled: bool,
-    /// ARN of the KMS key used to encrypt the S3 bucket, if any.
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub aws_kms_key_arn: Option<String>,
-    /// Enable remote signing for S3 requests.
-    /// When disabled, clients cannot use remote signing even if STS is disabled.
-    /// Defaults to true.
-    #[serde(default = "fn_true")]
-    #[builder(default = true)]
-    pub remote_signing_enabled: bool,
-    /// Legacy MD5 behavior for S3 operations requiring checksums.
-    /// When enabled, Lakekeeper will use the legacy MD5 checksum for operations like `DeleteObjects`.
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub legacy_md5_behavior: Option<bool>,
     /// Storage layout for namespace and tabular paths.
+    /// A storage profile created without this field uses the default layout. A replace without
+    /// this field keeps the stored layout.
     #[serde(default)]
     #[builder(default, setter(strip_option))]
     pub storage_layout: Option<StorageLayout>,
@@ -302,51 +341,19 @@ pub struct S3CloudflareR2Credential {
 }
 
 impl S3Profile {
-    /// The hosts that `endpoint` and `sts-endpoint` make Lakekeeper connect to: the bucket's
-    /// host, which the S3 client derives from the endpoint and the addressing style, the
-    /// endpoint's host and the STS host. Empty if neither is set.
-    pub(crate) fn endpoint_hosts(&self) -> Vec<url::Host> {
-        let host_of = |url: &url::Url| url.host().map(|host| host.to_owned());
-        let bucket_host = self
-            .endpoint
-            .as_ref()
-            .and_then(|_| storage_profile_to_s3_settings(self).bucket_host(&self.bucket));
-        bucket_host
-            .into_iter()
-            .chain(self.endpoint.as_ref().and_then(host_of))
-            .chain(self.sts_endpoint.as_ref().and_then(host_of))
-            .collect()
-    }
-
-    /// The URLs at which the storage serves the bucket of this profile in `style`, see
-    /// [`S3Settings::bucket_urls`].
-    ///
-    /// With a custom endpoint and `path-style-access`, there are no virtual-host URLs: such a
-    /// store may serve buckets only by path and ignore the bucket in the host. Without
-    /// `path-style-access`, Lakekeeper's own client uses virtual-host style, so a store that
-    /// works with Lakekeeper takes the bucket from the host.
-    #[cfg(feature = "s3-signer")]
-    pub(crate) fn bucket_urls(&self, style: S3UrlStyle) -> Vec<url::Url> {
-        if style == S3UrlStyle::VirtualHost
-            && self.endpoint.is_some()
-            && self.path_style_access == Some(true)
-        {
-            return Vec::new();
-        }
-        storage_profile_to_s3_settings(self).bucket_urls(&self.bucket, style)
-    }
-
     /// Allow alternate schemes for S3 locations.
     /// This is disabled by default.
     #[must_use]
     pub fn allow_alternate_schemes(&self) -> bool {
-        self.allow_alternative_protocols.unwrap_or_default()
+        self.settings
+            .allow_alternative_protocols
+            .unwrap_or_default()
     }
 
     /// Whether clients that can write to a table may read and set the tags of its objects.
     #[must_use]
     pub fn allows_object_tagging(&self) -> bool {
-        self.allow_object_tagging.unwrap_or_default()
+        self.settings.allow_object_tagging.unwrap_or_default()
     }
 
     /// Check if a s3 variant is allowed.
@@ -361,29 +368,7 @@ impl S3Profile {
     /// Check whether the location of this storage profile is overlapping
     /// with the given storage profile.
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
-        // Different bucket, region, or endpoint means no overlap
-        if self.bucket != other.bucket
-            || self.region != other.region
-            || self.endpoint != other.endpoint
-        {
-            return false;
-        }
-
-        // If key prefixes are identical, they overlap
-        if self.key_prefix == other.key_prefix {
-            return true;
-        }
-
-        match (&self.key_prefix, &other.key_prefix) {
-            // both have Some key_prefix values - check if one is a prefix of the other
-            (Some(key_prefix), Some(other_key_prefix)) => {
-                let kp1 = format!("{key_prefix}/");
-                let kp2 = format!("{other_key_prefix}/");
-                kp1.starts_with(&kp2) || kp2.starts_with(&kp1)
-            }
-            // If either has no key prefix, it can access the entire bucket
-            (None, _) | (_, None) => true,
-        }
+        self.connection.is_overlapping_location(&other.connection)
     }
 
     /// Create a new S3 client with the provided authentication method.
@@ -395,53 +380,46 @@ impl S3Profile {
         &self,
         credential: Option<&S3Credential>,
     ) -> Result<S3Storage, CredentialsError> {
-        let (mut s3_settings, auth) = self.sdk_inputs(credential)?;
-        // Alibaba Cloud OSS does not implement chunked encoding, so we need the fallback
-        // to "strict s3 compatibility behavious"; see `S3Settings`
-        s3_settings.s3_compat_checksums = matches!(credential, Some(S3Credential::AliyunOss(_)));
-        Ok(s3_settings.get_storage_client(auth.as_ref()).await)
+        self.check_credential(credential)?;
+        self.connection.lakekeeper_io(credential).await
     }
 
-    /// Validate the S3 profile.
+    /// Validate the S3 profile and canonicalize it. Normalizes the connection first, see
+    /// [`S3Connection::normalize`]. Then trims `sts-role-arn` and unsets it if it is blank. A
+    /// Cloudflare R2 credential then clears `sts-role-arn`, and a Cloudflare R2 or Alibaba Cloud
+    /// OSS credential turns STS on.
     ///
     /// # Errors
-    /// - Fails if the bucket name is invalid.
-    /// - Fails if the region is too long.
-    /// - Fails if the key prefix is too long.
-    /// - Fails if the region or endpoint is missing.
-    /// - Fails if the endpoint is not a valid URL.
+    /// - Fails if the connection is invalid, see [`S3Connection::normalize`].
+    /// - Fails if an AWS system identity assumes `sts-role-arn` without an external id that the
+    ///   server requires.
+    /// - Fails if `sts-session-policy-principal` is set for the AWS flavor or with a Cloudflare
+    ///   R2 or Alibaba Cloud OSS credential.
+    /// - Fails if an Alibaba Cloud OSS credential comes with neither `sts-role-arn` nor
+    ///   `assume-role-arn`.
+    /// - Fails if STS is on for the AWS flavor and neither `sts-role-arn` nor `assume-role-arn`
+    ///   is set.
     pub(super) fn normalize(
         &mut self,
         s3_credential: Option<&S3Credential>,
     ) -> Result<(), ValidationError> {
-        validate_bucket_name(&self.bucket).map_err(|e| InvalidProfileError {
-            source: None,
-            reason: e.to_string(),
-            entity: "bucket".to_string(),
-        })?;
-        validate_region(&self.region)?;
-        self.validate_session_tags()?;
-        self.normalize_key_prefix()?;
-        self.normalize_endpoint()?;
-        self.normalize_sts_endpoint()?;
-        self.normalize_assume_role_arn();
+        self.connection.normalize(s3_credential)?;
         self.normalize_sts_role_arn();
-        self.check_credential(s3_credential)?;
-        self.normalize_kms_key_arn();
+        self.check_sts_role_external_id(s3_credential, SystemIdentityRules::from(&*CONFIG))?;
         self.validate_sts_session_policy_principal(s3_credential)?;
 
-        if let Some(S3Credential::CloudflareR2(cloudflare_r2_credential)) = s3_credential {
-            self.normalize_r2(cloudflare_r2_credential)?;
+        if let Some(S3Credential::CloudflareR2(_)) = s3_credential {
+            self.normalize_r2();
         }
 
         if let Some(S3Credential::AliyunOss(_)) = s3_credential {
             self.normalize_oss()?;
         }
 
-        if self.sts_enabled
-            && matches!(self.flavor, S3Flavor::Aws)
+        if self.settings.sts_enabled
+            && matches!(self.connection.flavor, S3Flavor::Aws)
             && self.sts_role_arn.is_none()
-            && self.assume_role_arn.is_none()
+            && self.connection.assume_role_arn.is_none()
         {
             return Err(InvalidProfileError {
                 source: None,
@@ -460,13 +438,17 @@ impl S3Profile {
         &self,
         s3_credential: Option<&S3Credential>,
     ) -> Result<(), ValidationError> {
-        if !self.sts_session_policy_principal.unwrap_or_default() {
+        if !self
+            .settings
+            .sts_session_policy_principal
+            .unwrap_or_default()
+        {
             return Ok(());
         }
         let unsupported = match s3_credential {
             Some(S3Credential::CloudflareR2(_)) => Some("Cloudflare R2 credentials"),
             Some(S3Credential::AliyunOss(_)) => Some("Alibaba Cloud OSS credentials"),
-            _ if matches!(self.flavor, S3Flavor::Aws) => Some("the AWS flavor"),
+            _ if matches!(self.connection.flavor, S3Flavor::Aws) => Some("the AWS flavor"),
             _ => None,
         };
         if let Some(unsupported) = unsupported {
@@ -487,37 +469,24 @@ impl S3Profile {
         self.allows_object_tagging() && storage_permissions != StoragePermissions::Read
     }
 
-    /// Check if the profile can be updated with the other profile.
-    /// `key_prefix` and `bucket` must be the same.
-    /// `region` must be the same unless an `endpoint` is set in the new profile,
-    /// in which case the region does not determine the S3 endpoint.
-    /// We enforce this to avoid issues by accidentally changing the bucket or region
-    /// of a warehouse, after which all tables would not be accessible anymore.
-    /// Changing an endpoint might still result in an invalid profile, but we allow it.
+    /// Check if the profile can be updated with the other profile, and return the updated
+    /// profile. The connection must allow the update, see [`S3Connection::update_with`].
+    /// `allow_alternative_protocols` stays `true` if the other profile leaves it unset,
+    /// and `storage_layout` stays as it is if the other profile leaves it unset.
     ///
     /// # Errors
-    /// Fails if the `bucket` or `key_prefix` is different, or if `region` is different
-    /// and no `endpoint` is set.
+    /// Fails if the connection cannot be updated, see [`S3Connection::update_with`].
     pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
-        if self.bucket != other.bucket {
-            return Err(UpdateError::ImmutableField("bucket".to_string()));
-        }
+        let allow_alternate_schemes = self.allow_alternate_schemes();
+        other.connection = self.connection.update_with(other.connection)?;
 
-        if self.region != other.region && other.endpoint.is_none() {
-            return Err(UpdateError::ImmutableField("region".to_string()));
-        }
-
-        if self.key_prefix != other.key_prefix {
-            return Err(UpdateError::ImmutableField("key_prefix".to_string()));
-        }
-
-        if self.allow_alternate_schemes() && other.allow_alternative_protocols.is_none() {
+        if allow_alternate_schemes && other.settings.allow_alternative_protocols.is_none() {
             // Keep previous true value if not specified explicitly in update
-            other.allow_alternative_protocols = Some(true);
+            other.settings.allow_alternative_protocols = Some(true);
         }
 
-        if other.storage_layout.is_none() {
-            other.storage_layout = self.storage_layout;
+        if other.settings.storage_layout.is_none() {
+            other.settings.storage_layout = self.settings.storage_layout;
         }
 
         Ok(other)
@@ -532,7 +501,7 @@ impl S3Profile {
     ) -> CatalogConfig {
         let mut defaults = HashMap::new();
 
-        if self.push_s3_delete_disabled
+        if self.settings.push_s3_delete_disabled
             && matches!(delete_profile, TabularDeleteProfile::Soft { .. })
         {
             defaults.insert("s3.delete-enabled".to_string(), "false".to_string());
@@ -541,7 +510,7 @@ impl S3Profile {
         // Advertise SSE-KMS catalog-wide so FileIO created from the catalog config (not just the
         // per-table load config) encrypts client-side writes with the configured key. Per-table
         // `generate_table_config` emits the same keys and takes precedence.
-        if let Some(kms_key_arn) = self.aws_kms_key_arn.as_ref() {
+        if let Some(kms_key_arn) = self.connection.aws_kms_key_arn.as_ref() {
             defaults.insert(s3::SseType::KEY.to_string(), "kms".to_string());
             defaults.insert(s3::SseKey::KEY.to_string(), kms_key_arn.clone());
         }
@@ -549,7 +518,7 @@ impl S3Profile {
         CatalogConfig {
             defaults,
             overrides: HashMap::new(),
-            endpoints: if self.remote_signing_enabled {
+            endpoints: if self.settings.remote_signing_enabled {
                 supported_endpoints_with_signing().to_vec()
             } else {
                 supported_endpoints().to_vec()
@@ -563,39 +532,28 @@ impl S3Profile {
     /// # Errors
     /// Can fail for un-normalized profiles
     pub fn base_location(&self) -> Result<S3Location, InvalidLocationError> {
-        let prefix = self
-            .key_prefix
-            .as_ref()
-            .map(|s| s.split('/').collect::<Vec<_>>())
-            .unwrap_or_default();
-        S3Location::new(&self.bucket, &prefix, None)
+        self.connection.base_location()
     }
 
-    /// Generate the table configuration for S3.
-    ///
-    /// # Errors
-    /// Fails if vended credentials are used - currently not supported.
-    #[allow(clippy::too_many_lines)]
-    pub async fn generate_table_config(
+    /// Whether clients get remote signing and whether they get vended credentials for
+    /// `data_access`, in this order, as far as this profile and `s3_credential` allow them.
+    fn access_methods(
         &self,
         data_access: DataAccessMode,
         s3_credential: Option<&S3Credential>,
-        stc_request: super::ShortTermCredentialsRequest,
-        tabular_info: &impl BasicTabularInfo,
-        request_metadata: &RequestMetadata,
-    ) -> Result<TableConfig, TableConfigError> {
-        let (remote_signing, vended_credentials) = match data_access {
+    ) -> (bool, bool) {
+        match data_access {
             DataAccessMode::ServerDelegated(DataAccess {
                 mut vended_credentials,
                 mut remote_signing,
             }) => {
-                if remote_signing && !self.remote_signing_enabled {
+                if remote_signing && !self.settings.remote_signing_enabled {
                     tracing::debug!(
                         "Remote signing is explicitly requested but is disabled for this S3 warehouse."
                     );
                     remote_signing = false;
                 }
-                let can_use_vended_credentials = self.sts_enabled
+                let can_use_vended_credentials = self.settings.sts_enabled
                     || matches!(
                         s3_credential,
                         Some(S3Credential::CloudflareR2(..) | S3Credential::AliyunOss(..))
@@ -610,7 +568,10 @@ impl S3Profile {
                 // If neither method was explicitly requested or both were disabled,
                 // prefer vended credentials for wider compatibility, then fall back to remote signing
                 if !vended_credentials && !remote_signing {
-                    match (can_use_vended_credentials, self.remote_signing_enabled) {
+                    match (
+                        can_use_vended_credentials,
+                        self.settings.remote_signing_enabled,
+                    ) {
                         (true, _) => vended_credentials = true,
                         (false, true) => remote_signing = true,
                         (false, false) => tracing::debug!(
@@ -626,7 +587,22 @@ impl S3Profile {
                 );
                 (false, false)
             }
-        };
+        }
+    }
+
+    /// Generate the table configuration for S3.
+    ///
+    /// # Errors
+    /// Fails if vended credentials are used - currently not supported.
+    pub async fn generate_table_config(
+        &self,
+        data_access: DataAccessMode,
+        s3_credential: Option<&S3Credential>,
+        stc_request: super::ShortTermCredentialsRequest,
+        tabular_info: &impl BasicTabularInfo,
+        request_metadata: &RequestMetadata,
+    ) -> Result<TableConfig, TableConfigError> {
+        let (remote_signing, vended_credentials) = self.access_methods(data_access, s3_credential);
 
         let mut config = TableProperties::default();
         // Properties that qualify a credential — which endpoint, region and encryption it is for.
@@ -635,21 +611,21 @@ impl S3Profile {
         let mut credential_qualifiers = TableProperties::default();
         let mut credentials_expiration_ms: Option<i64> = None;
 
-        if let Some(true) = self.path_style_access {
+        if let Some(true) = self.connection.path_style_access {
             config.insert(&s3::PathStyleAccess(true));
             credential_qualifiers.insert(&s3::PathStyleAccess(true));
         }
 
-        config.insert(&s3::Region(self.region.clone()));
-        credential_qualifiers.insert(&s3::Region(self.region.clone()));
+        config.insert(&s3::Region(self.connection.region.clone()));
+        credential_qualifiers.insert(&s3::Region(self.connection.region.clone()));
         config.insert(&custom::CustomConfig {
             key: "region".to_string(),
-            value: self.region.clone(),
+            value: self.connection.region.clone(),
         });
-        config.insert(&client::Region(self.region.clone()));
-        credential_qualifiers.insert(&client::Region(self.region.clone()));
+        config.insert(&client::Region(self.connection.region.clone()));
+        credential_qualifiers.insert(&client::Region(self.connection.region.clone()));
 
-        if let Some(endpoint) = &self.endpoint {
+        if let Some(endpoint) = &self.connection.endpoint {
             config.insert(&s3::Endpoint(endpoint.clone()));
             credential_qualifiers.insert(&s3::Endpoint(endpoint.clone()));
         }
@@ -658,7 +634,7 @@ impl S3Profile {
         // their own writes (vended credentials or remote signing) encrypt with the same key,
         // independent of any S3 bucket-default-encryption configuration. Lakekeeper's own writes
         // already set this header via lakekeeper-io.
-        if let Some(kms_key_arn) = self.aws_kms_key_arn.as_ref() {
+        if let Some(kms_key_arn) = self.connection.aws_kms_key_arn.as_ref() {
             config.insert(&s3::SseType("kms".to_string()));
             config.insert(&s3::SseKey(kms_key_arn.clone()));
             credential_qualifiers.insert(&s3::SseType("kms".to_string()));
@@ -775,8 +751,9 @@ impl S3Profile {
                 let temporary_credential = self
                     .get_temporary_credentials(sts_request, s3_credential)
                     .await?;
-                let valid_until = Instant::now()
-                    .checked_add(Duration::from_secs(self.sts_token_validity_seconds));
+                let valid_until = Instant::now().checked_add(Duration::from_secs(
+                    self.settings.sts_token_validity_seconds,
+                ));
                 Ok::<_, TableConfigError>(CachedStc::new(temporary_credential, valid_until))
             },
         )
@@ -802,10 +779,10 @@ impl S3Profile {
                 let sts_arn = self
                     .sts_role_arn
                     .as_ref()
-                    .or(self.assume_role_arn.as_ref())
+                    .or(self.connection.assume_role_arn.as_ref())
                     .map(String::as_str);
 
-                if sts_arn.is_none() && S3Flavor::Aws == self.flavor {
+                if sts_arn.is_none() && S3Flavor::Aws == self.connection.flavor {
                     return Err(TableConfigError::Misconfiguration(
                         "Either `sts-role-arn` or `assume-role-arn` is required for Storage Profiles with AWS flavor if STS is enabled.".to_string(),
                     ));
@@ -844,7 +821,7 @@ impl S3Profile {
             }
         };
 
-        let ttl_seconds = self.sts_token_validity_seconds;
+        let ttl_seconds = self.settings.sts_token_validity_seconds;
         let payload = serde_json::json!({
             "bucket": bucket_name,
             "prefixes": [key],
@@ -927,7 +904,7 @@ impl S3Profile {
         let role_arn = self
             .sts_role_arn
             .as_ref()
-            .or(self.assume_role_arn.as_ref())
+            .or(self.connection.assume_role_arn.as_ref())
             .ok_or_else(|| {
                 CredentialsError::Misconfiguration(
                     "Either `sts-role-arn` or `assume-role-arn` (an Alibaba Cloud RAM role ARN) is \
@@ -941,8 +918,8 @@ impl S3Profile {
             sts_request.storage_permissions,
         )?;
 
-        let ttl_seconds = self.sts_token_validity_seconds;
-        let endpoint = self.aliyun_sts_endpoint();
+        let ttl_seconds = self.settings.sts_token_validity_seconds;
+        let endpoint = self.connection.aliyun_sts_endpoint();
 
         // Build the parameters for the `AssumeRole` RPC action. Signing requires all business and
         // system parameters (except `Signature`) to participate in the canonicalized query string.
@@ -1036,17 +1013,6 @@ impl S3Profile {
             .expiration(expiration)
             .build()
             .unwrap())
-    }
-
-    /// Determine the Alibaba Cloud STS endpoint. Honours an explicit `sts_endpoint` override,
-    /// otherwise derives the regional endpoint from the profile `region`
-    /// (e.g. `https://sts.cn-hangzhou.aliyuncs.com`).
-    fn aliyun_sts_endpoint(&self) -> String {
-        if let Some(sts_endpoint) = &self.sts_endpoint {
-            sts_endpoint.to_string()
-        } else {
-            format!("https://sts.{}.aliyuncs.com", self.region)
-        }
     }
 
     /// Build the RAM policy string used to downscope Alibaba Cloud STS credentials to the table
@@ -1184,7 +1150,7 @@ impl S3Profile {
 
         // Build the STS client, optionally overriding the endpoint if a separate
         // STS endpoint is configured (common with S3-compatible storage).
-        let sts_conf = if let Some(sts_endpoint) = &self.sts_endpoint {
+        let sts_conf = if let Some(sts_endpoint) = &self.connection.sts_endpoint {
             aws_sdk_sts::config::Config::from(&sdk_config)
                 .to_builder()
                 .endpoint_url(sts_endpoint.to_string())
@@ -1197,7 +1163,9 @@ impl S3Profile {
         let assume_role_builder = sts_client
             .assume_role()
             .role_session_name("lakekeeper-sts")
-            .duration_seconds(i32::try_from(self.sts_token_validity_seconds).unwrap_or(3600));
+            .duration_seconds(
+                i32::try_from(self.settings.sts_token_validity_seconds).unwrap_or(3600),
+            );
 
         // Attach policy if provided
         let assume_role_builder = if let Some(policy) = policy {
@@ -1220,10 +1188,11 @@ impl S3Profile {
             assume_role_builder
         };
 
-        let assume_role_builder = if self.sts_session_tags.is_empty() {
+        let assume_role_builder = if self.connection.sts_session_tags.is_empty() {
             assume_role_builder
         } else {
             let tags: Vec<Tag> = self
+                .connection
                 .sts_session_tags
                 .iter()
                 .map(|(key, value)| {
@@ -1259,8 +1228,20 @@ impl S3Profile {
     }
 
     /// Checks the server's rules for AWS system identities against this profile and
-    /// `credential`.
+    /// `credential`: first those of the connection, then the rule for `sts-role-arn`.
     fn check_aws_system_identity(
+        &self,
+        credential: Option<&S3Credential>,
+        rules: SystemIdentityRules,
+    ) -> Result<(), CredentialsError> {
+        self.connection
+            .check_aws_system_identity(credential, rules)?;
+        self.check_sts_role_external_id(credential, rules)
+    }
+
+    /// A system identity that assumes `sts-role-arn` for vended credentials must name an
+    /// external id if the server requires one.
+    fn check_sts_role_external_id(
         &self,
         credential: Option<&S3Credential>,
         rules: SystemIdentityRules,
@@ -1268,22 +1249,14 @@ impl S3Profile {
         let Some(S3Credential::AwsSystemIdentity(identity)) = credential else {
             return Ok(());
         };
-        let misconfiguration =
-            |reason: &str| Err(CredentialsError::Misconfiguration(reason.to_string()));
-        if !rules.enabled {
-            return misconfiguration(SYSTEM_IDENTITY_DISABLED);
-        }
-        let assume_role_arn = non_blank(self.assume_role_arn.as_deref());
-        if assume_role_arn.is_none() && !rules.allow_direct {
-            return misconfiguration(ASSUME_ROLE_ARN_REQUIRED);
-        }
-        let assumes_role = assume_role_arn.is_some()
-            || (self.sts_enabled && non_blank(self.sts_role_arn.as_deref()).is_some());
-        if assumes_role
+        if self.settings.sts_enabled
+            && non_blank(self.sts_role_arn.as_deref()).is_some()
             && rules.require_external_id
             && non_blank(identity.external_id.as_deref()).is_none()
         {
-            return misconfiguration(EXTERNAL_ID_REQUIRED);
+            return Err(CredentialsError::Misconfiguration(
+                EXTERNAL_ID_REQUIRED.to_string(),
+            ));
         }
         Ok(())
     }
@@ -1297,28 +1270,16 @@ impl S3Profile {
         self.check_aws_system_identity(credential, SystemIdentityRules::from(&*CONFIG))
     }
 
-    /// The settings and the auth for the storage of this profile with `credential`, once the
-    /// server's rules for AWS system identities pass. Every storage client, signing identity and
-    /// STS call of a profile starts here.
-    fn sdk_inputs(
-        &self,
-        credential: Option<&S3Credential>,
-    ) -> Result<(S3Settings, Option<S3Auth>), CredentialsError> {
-        self.check_credential(credential)?;
-        Ok((
-            storage_profile_to_s3_settings(self),
-            credential.map(s3_auth),
-        ))
-    }
-
     /// The AWS SDK config for this profile with `credential`, assuming `assume_role_arn` if
-    /// given, and the auth it was built from.
+    /// given, and the auth it was built from. Every signing identity and STS call of a profile
+    /// starts here, once the server's rules for AWS system identities pass.
     async fn aws_sdk_config(
         &self,
         credential: Option<&S3Credential>,
         assume_role_arn: Option<&str>,
     ) -> Result<(SdkConfig, Option<S3Auth>), CredentialsError> {
-        let (mut s3_settings, auth) = self.sdk_inputs(credential)?;
+        self.check_credential(credential)?;
+        let (mut s3_settings, auth) = self.connection.sdk_inputs(credential)?;
         s3_settings.assume_role_arn = assume_role_arn.map(String::from);
         let sdk_config = s3_settings.get_sdk_config(auth.as_ref()).await;
         Ok((sdk_config, auth))
@@ -1335,7 +1296,7 @@ impl S3Profile {
         // Static keys sign without a network call. Assuming a role or loading the system
         // identity calls a service, so the identity is cached. An entry is cached only after
         // `aws_sdk_config` checked the server's rules for this profile and credential.
-        if self.assume_role_arn.is_none()
+        if self.connection.assume_role_arn.is_none()
             && !matches!(s3_credential, Some(S3Credential::AwsSystemIdentity(_)))
         {
             return self.load_signing_identity(s3_credential).await;
@@ -1363,7 +1324,7 @@ impl S3Profile {
         s3_credential: Option<&S3Credential>,
     ) -> Result<Identity, ErrorModel> {
         let (sdk, _) = self
-            .aws_sdk_config(s3_credential, self.assume_role_arn.as_deref())
+            .aws_sdk_config(s3_credential, self.connection.assume_role_arn.as_deref())
             .await?;
         let token_provider = sdk.credentials_provider().ok_or_else(|| {
             ErrorModel::precondition_failed(
@@ -1411,9 +1372,10 @@ impl S3Profile {
 
     /// The AWS partition to write into the ARNs of a vended-credential policy.
     ///
-    /// Derived rather than configured. Only AWS itself has partitions: the `region` and role
-    /// ARN of an S3-compatible store are free-form and would produce false positives, so those
-    /// keep the commercial partition that every S3-compatible store expects.
+    /// Lakekeeper derives the partition; no setting names it. Only AWS itself has partitions:
+    /// the `region` and role ARN of an S3-compatible store are free-form and would produce
+    /// false positives, so those keep the commercial partition that every S3-compatible store
+    /// expects.
     ///
     /// A profile without an `endpoint` is the only one we know reaches AWS itself, because the
     /// SDK resolves the endpoint from the region; there a region whose partition is known
@@ -1422,18 +1384,19 @@ impl S3Profile {
     /// this release — takes the partition of the role ARN, which is mandatory on the AWS STS
     /// path.
     fn sts_policy_partition(&self) -> &str {
-        if !matches!(self.flavor, S3Flavor::Aws) {
+        if !matches!(self.connection.flavor, S3Flavor::Aws) {
             return AWS_COMMERCIAL_PARTITION;
         }
 
-        self.endpoint
+        self.connection
+            .endpoint
             .is_none()
-            .then(|| partition_from_region(&self.region))
+            .then(|| partition_from_region(&self.connection.region))
             .flatten()
             .or_else(|| {
                 [
                     self.sts_role_arn.as_deref(),
-                    self.assume_role_arn.as_deref(),
+                    self.connection.assume_role_arn.as_deref(),
                 ]
                 .into_iter()
                 .flatten()
@@ -1499,7 +1462,7 @@ impl S3Profile {
             }),
         ];
 
-        if let Some(kms_key_arn) = self.aws_kms_key_arn.as_ref() {
+        if let Some(kms_key_arn) = self.connection.aws_kms_key_arn.as_ref() {
             statements.push(json!({
                 "Sid": "KmsAccess",
                 "Effect": "Allow",
@@ -1508,7 +1471,11 @@ impl S3Profile {
             }));
         }
 
-        if self.sts_session_policy_principal.unwrap_or_default() {
+        if self
+            .settings
+            .sts_session_policy_principal
+            .unwrap_or_default()
+        {
             for statement in &mut statements {
                 statement["Principal"] = json!("*");
             }
@@ -1523,6 +1490,265 @@ impl S3Profile {
             source: Some(Box::new(e)),
             reason: "Failed to serialize STS downscoped policy".to_string(),
         })
+    }
+
+    fn normalize_sts_role_arn(&mut self) {
+        if let Some(sts_role_arn) = self.sts_role_arn.as_ref() {
+            if sts_role_arn.trim().is_empty() {
+                self.sts_role_arn = None;
+            } else {
+                self.sts_role_arn = Some(sts_role_arn.trim().to_string());
+            }
+        }
+    }
+
+    /// Cloudflare R2 vends credentials through its own API, so STS is on and no role is
+    /// assumed.
+    fn normalize_r2(&mut self) {
+        self.sts_role_arn = None;
+        self.settings.sts_enabled = true;
+    }
+
+    /// Normalize a profile that authenticates to Alibaba Cloud OSS.
+    ///
+    /// Its temporary credentials are vended via the Alibaba Cloud STS `AssumeRole` API, hence
+    /// `sts_enabled` is forced on, and a RAM role ARN (`sts_role_arn` or `assume_role_arn`) must
+    /// be present because `AssumeRole` cannot be called without one.
+    fn normalize_oss(&mut self) -> Result<(), InvalidProfileError> {
+        self.settings.sts_enabled = true;
+
+        if self.sts_role_arn.is_none() && self.connection.assume_role_arn.is_none() {
+            return Err(InvalidProfileError {
+                source: None,
+                reason: "Either `sts-role-arn` or `assume-role-arn` (an Alibaba Cloud RAM role \
+                         ARN) is required for Storage Profiles using the `aliyun-oss` credential \
+                         type."
+                    .to_string(),
+                entity: "sts-role-arn".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl S3Connection {
+    /// The hosts that `endpoint` and `sts-endpoint` make Lakekeeper connect to: the bucket's
+    /// host, which the S3 client derives from the endpoint and the addressing style, the
+    /// endpoint's host and the STS host. Empty if neither is set.
+    pub(crate) fn endpoint_hosts(&self) -> Vec<url::Host> {
+        let host_of = |url: &url::Url| url.host().map(|host| host.to_owned());
+        let bucket_host = self
+            .endpoint
+            .as_ref()
+            .and_then(|_| connection_to_s3_settings(self).bucket_host(&self.bucket));
+        bucket_host
+            .into_iter()
+            .chain(self.endpoint.as_ref().and_then(host_of))
+            .chain(self.sts_endpoint.as_ref().and_then(host_of))
+            .collect()
+    }
+
+    /// The URLs at which the storage serves the bucket of this connection in `style`, see
+    /// [`S3Settings::bucket_urls`].
+    ///
+    /// With a custom endpoint and `path-style-access`, there are no virtual-host URLs: such a
+    /// store may serve buckets only by path and ignore the bucket in the host. Without
+    /// `path-style-access`, Lakekeeper's own client uses virtual-host style, so a store that
+    /// works with Lakekeeper takes the bucket from the host.
+    #[cfg(feature = "s3-signer")]
+    pub(crate) fn bucket_urls(&self, style: S3UrlStyle) -> Vec<url::Url> {
+        if style == S3UrlStyle::VirtualHost
+            && self.endpoint.is_some()
+            && self.path_style_access == Some(true)
+        {
+            return Vec::new();
+        }
+        connection_to_s3_settings(self).bucket_urls(&self.bucket, style)
+    }
+
+    #[must_use]
+    /// Check whether the location of this connection is overlapping
+    /// with the given connection.
+    pub fn is_overlapping_location(&self, other: &Self) -> bool {
+        // Different bucket or endpoint means no overlap. Without an endpoint the region picks
+        // the endpoint, so a different region means no overlap too.
+        if self.bucket != other.bucket
+            || self.endpoint != other.endpoint
+            || (self.endpoint.is_none() && self.region != other.region)
+        {
+            return false;
+        }
+
+        // If key prefixes are identical, they overlap
+        if self.key_prefix == other.key_prefix {
+            return true;
+        }
+
+        match (&self.key_prefix, &other.key_prefix) {
+            // both have Some key_prefix values - check if one is a prefix of the other
+            (Some(key_prefix), Some(other_key_prefix)) => {
+                let kp1 = format!("{key_prefix}/");
+                let kp2 = format!("{other_key_prefix}/");
+                kp1.starts_with(&kp2) || kp2.starts_with(&kp1)
+            }
+            // If either has no key prefix, it can access the entire bucket
+            (None, _) | (_, None) => true,
+        }
+    }
+
+    /// Create a new S3 client with the provided authentication method.
+    ///
+    /// # Errors
+    /// - If system identity is requested but disabled in the configuration
+    /// - If the client cannot be initialized
+    pub async fn lakekeeper_io(
+        &self,
+        credential: Option<&S3Credential>,
+    ) -> Result<S3Storage, CredentialsError> {
+        let (mut s3_settings, auth) = self.sdk_inputs(credential)?;
+        // Alibaba Cloud OSS does not implement chunked encoding, so we need the fallback
+        // to "strict s3 compatibility behavious"; see `S3Settings`
+        s3_settings.s3_compat_checksums = matches!(credential, Some(S3Credential::AliyunOss(_)));
+        Ok(s3_settings.get_storage_client(auth.as_ref()).await)
+    }
+
+    /// Validate the S3 connection and canonicalize it. A Cloudflare R2 or Alibaba Cloud OSS
+    /// credential sets the S3-compatible flavor and requires an `endpoint`.
+    ///
+    /// # Errors
+    /// - Fails if the bucket name is invalid.
+    /// - Fails if the region is too long.
+    /// - Fails if the key prefix is too long.
+    /// - Fails if the region or endpoint is missing.
+    /// - Fails if the endpoint is not a valid URL.
+    pub(super) fn normalize(
+        &mut self,
+        credential: Option<&S3Credential>,
+    ) -> Result<(), ValidationError> {
+        validate_bucket_name(&self.bucket).map_err(|e| InvalidProfileError {
+            source: None,
+            reason: e.to_string(),
+            entity: "bucket".to_string(),
+        })?;
+        validate_region(&self.region)?;
+        self.validate_session_tags()?;
+        self.normalize_key_prefix()?;
+        self.normalize_endpoint()?;
+        self.normalize_sts_endpoint()?;
+        self.normalize_assume_role_arn();
+        self.check_credential(credential)?;
+        self.normalize_kms_key_arn();
+
+        if let Some(S3Credential::CloudflareR2(_)) = credential {
+            self.normalize_r2()?;
+        }
+
+        if let Some(S3Credential::AliyunOss(_)) = credential {
+            self.normalize_oss()?;
+        }
+
+        Ok(())
+    }
+
+    /// Check if the connection can be updated with the other connection.
+    /// `key_prefix` and `bucket` must be the same.
+    /// `region` must be the same unless an `endpoint` is set in the new connection,
+    /// in which case the region does not determine the S3 endpoint.
+    /// We enforce this to avoid issues by accidentally changing the bucket or region
+    /// of a warehouse, after which all tables would not be accessible anymore.
+    /// Changing an endpoint might still result in an invalid connection, but we allow it.
+    ///
+    /// # Errors
+    /// Fails if the `bucket` or `key_prefix` is different, or if `region` is different
+    /// and no `endpoint` is set.
+    pub fn update_with(self, other: Self) -> Result<Self, UpdateError> {
+        if self.bucket != other.bucket {
+            return Err(UpdateError::ImmutableField("bucket".to_string()));
+        }
+
+        if self.region != other.region && other.endpoint.is_none() {
+            return Err(UpdateError::ImmutableField("region".to_string()));
+        }
+
+        if self.key_prefix != other.key_prefix {
+            return Err(UpdateError::ImmutableField("key_prefix".to_string()));
+        }
+
+        Ok(other)
+    }
+
+    /// Base Location for this connection.
+    ///
+    /// # Errors
+    /// Can fail for un-normalized connections
+    pub fn base_location(&self) -> Result<S3Location, InvalidLocationError> {
+        let prefix = self
+            .key_prefix
+            .as_ref()
+            .map(|s| s.split('/').collect::<Vec<_>>())
+            .unwrap_or_default();
+        S3Location::new(&self.bucket, &prefix, None)
+    }
+
+    /// Determine the Alibaba Cloud STS endpoint. Honours an explicit `sts_endpoint` override,
+    /// otherwise derives the regional endpoint from the `region`
+    /// (e.g. `https://sts.cn-hangzhou.aliyuncs.com`).
+    fn aliyun_sts_endpoint(&self) -> String {
+        if let Some(sts_endpoint) = &self.sts_endpoint {
+            sts_endpoint.to_string()
+        } else {
+            format!("https://sts.{}.aliyuncs.com", self.region)
+        }
+    }
+
+    /// Checks the server's rules for AWS system identities against this connection and
+    /// `credential`: whether system identities may be used at all, whether they may be used
+    /// without `assume-role-arn`, and whether assuming `assume-role-arn` needs an external id.
+    fn check_aws_system_identity(
+        &self,
+        credential: Option<&S3Credential>,
+        rules: SystemIdentityRules,
+    ) -> Result<(), CredentialsError> {
+        let Some(S3Credential::AwsSystemIdentity(identity)) = credential else {
+            return Ok(());
+        };
+        let misconfiguration =
+            |reason: &str| Err(CredentialsError::Misconfiguration(reason.to_string()));
+        if !rules.enabled {
+            return misconfiguration(SYSTEM_IDENTITY_DISABLED);
+        }
+        let assume_role_arn = non_blank(self.assume_role_arn.as_deref());
+        if assume_role_arn.is_none() && !rules.allow_direct {
+            return misconfiguration(ASSUME_ROLE_ARN_REQUIRED);
+        }
+        if assume_role_arn.is_some()
+            && rules.require_external_id
+            && non_blank(identity.external_id.as_deref()).is_none()
+        {
+            return misconfiguration(EXTERNAL_ID_REQUIRED);
+        }
+        Ok(())
+    }
+
+    /// Checks the server's rules for AWS system identities against this connection and
+    /// `credential`, without contacting storage.
+    pub(super) fn check_credential(
+        &self,
+        credential: Option<&S3Credential>,
+    ) -> Result<(), CredentialsError> {
+        self.check_aws_system_identity(credential, SystemIdentityRules::from(&*CONFIG))
+    }
+
+    /// The settings and the auth for the storage of this connection with `credential`, once the
+    /// server's rules for AWS system identities pass for the connection. Every storage client,
+    /// signing identity and STS call starts here.
+    fn sdk_inputs(
+        &self,
+        credential: Option<&S3Credential>,
+    ) -> Result<(S3Settings, Option<S3Auth>), CredentialsError> {
+        self.check_credential(credential)?;
+        Ok((connection_to_s3_settings(self), credential.map(s3_auth)))
     }
 
     fn validate_session_tags(&self) -> Result<(), ValidationError> {
@@ -1641,16 +1867,6 @@ impl S3Profile {
         }
     }
 
-    fn normalize_sts_role_arn(&mut self) {
-        if let Some(sts_role_arn) = self.sts_role_arn.as_ref() {
-            if sts_role_arn.trim().is_empty() {
-                self.sts_role_arn = None;
-            } else {
-                self.sts_role_arn = Some(sts_role_arn.trim().to_string());
-            }
-        }
-    }
-
     fn normalize_kms_key_arn(&mut self) {
         if let Some(aws_kms_key_arn) = self.aws_kms_key_arn.as_ref() {
             if aws_kms_key_arn.trim().is_empty() {
@@ -1661,18 +1877,11 @@ impl S3Profile {
         }
     }
 
-    fn normalize_r2(
-        &mut self,
-        _credentials: &S3CloudflareR2Credential,
-    ) -> Result<(), InvalidProfileError> {
-        // No assume role ARNs are supported, set them to None
+    /// Cloudflare R2 needs the S3-compatible flavor and an `endpoint`, and assumes no role.
+    fn normalize_r2(&mut self) -> Result<(), InvalidProfileError> {
         self.assume_role_arn = None;
-        self.sts_role_arn = None;
-        self.sts_enabled = true;
         self.flavor = S3Flavor::S3Compat;
 
-        // If an endpoint is specified and ends with the bucket, remove the bucket from the endpoint.
-        // This is common as in the UI, cloudflare shows the S3 API with the bucket name at the end.
         if self.endpoint.is_none() {
             return Err(InvalidProfileError {
                 source: None,
@@ -1684,17 +1893,13 @@ impl S3Profile {
         Ok(())
     }
 
-    /// Normalize a profile that authenticates to Alibaba Cloud OSS.
+    /// Normalize a connection that authenticates to Alibaba Cloud OSS.
     ///
-    /// OSS is S3-compatible for the data plane, so it is always driven with the `S3Compat` flavor
-    /// and its temporary credentials are vended via the Alibaba Cloud STS `AssumeRole` API — hence
-    /// `sts_enabled` is forced on. An explicit `endpoint` is required (otherwise the AWS endpoint
-    /// template would be used for IO and requests would fail against OSS), and a RAM role ARN
-    /// (`sts_role_arn` or `assume_role_arn`) must be present because `AssumeRole` cannot be called
-    /// without one.
+    /// OSS is S3-compatible for the data plane, so it is always driven with the `S3Compat` flavor.
+    /// An explicit `endpoint` is required (otherwise the AWS endpoint template would be used for
+    /// IO and requests would fail against OSS).
     fn normalize_oss(&mut self) -> Result<(), InvalidProfileError> {
         self.flavor = S3Flavor::S3Compat;
-        self.sts_enabled = true;
 
         // OSS does not support path-style-access
         // See https://www.alibabacloud.com/help/en/oss/developer-reference/use-amazon-s3-sdks-to-access-oss
@@ -1713,17 +1918,6 @@ impl S3Profile {
                 source: None,
                 reason: "Parameter `endpoint` is required for Alibaba Cloud OSS.".to_string(),
                 entity: "endpoint".to_string(),
-            });
-        }
-
-        if self.sts_role_arn.is_none() && self.assume_role_arn.is_none() {
-            return Err(InvalidProfileError {
-                source: None,
-                reason: "Either `sts-role-arn` or `assume-role-arn` (an Alibaba Cloud RAM role \
-                         ARN) is required for Storage Profiles using the `aliyun-oss` credential \
-                         type."
-                    .to_string(),
-                entity: "sts-role-arn".to_string(),
             });
         }
 
@@ -1769,16 +1963,16 @@ fn signing_identity_valid_until(
 /// Validity the cache assumes for a signing identity without an expiry.
 const STATIC_SIGNING_IDENTITY_VALIDITY: Duration = Duration::from_mins(10);
 
-fn storage_profile_to_s3_settings(profile: &S3Profile) -> S3Settings {
+fn connection_to_s3_settings(connection: &S3Connection) -> S3Settings {
     S3Settings {
-        region: profile.region.clone(),
-        endpoint: profile.endpoint.clone(),
-        sts_endpoint: profile.sts_endpoint.clone(),
-        path_style_access: profile.path_style_access,
-        assume_role_arn: profile.assume_role_arn.clone(),
-        aws_kms_key_arn: profile.aws_kms_key_arn.clone(),
-        sts_session_tags: profile.sts_session_tags.clone(),
-        legacy_md5_behavior: profile.legacy_md5_behavior,
+        region: connection.region.clone(),
+        endpoint: connection.endpoint.clone(),
+        sts_endpoint: connection.sts_endpoint.clone(),
+        path_style_access: connection.path_style_access,
+        assume_role_arn: connection.assume_role_arn.clone(),
+        aws_kms_key_arn: connection.aws_kms_key_arn.clone(),
+        sts_session_tags: connection.sts_session_tags.clone(),
+        legacy_md5_behavior: connection.legacy_md5_behavior,
         // Set to true if S3 compatible storage does not support chunked encoding for transfers.
         // Currently set per-credential by `lakekeeper_io` for Alibaba OSS; see `S3Settings`.
         s3_compat_checksums: false,
@@ -2230,8 +2424,8 @@ fn non_blank(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.trim().is_empty())
 }
 
-/// The auth the AWS SDK uses for `credential`. Only [`S3Profile::sdk_inputs`] calls it, after the
-/// server's rules pass.
+/// The auth the AWS SDK uses for `credential`. Only [`S3Connection::sdk_inputs`] calls it, after
+/// the server's rules for AWS system identities pass for the connection.
 fn s3_auth(credential: &S3Credential) -> S3Auth {
     match credential.clone() {
         S3Credential::AccessKey(c) | S3Credential::AliyunOss(c) => S3Auth::AccessKey(c.into()),
@@ -2480,17 +2674,26 @@ pub(crate) mod test {
         sts_enabled: bool,
     ) -> S3Profile {
         let mut profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(sts_enabled)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(
+                S3StorageSettings::builder()
+                    .sts_enabled(sts_enabled)
+                    .build(),
+            )
             .build();
-        profile.assume_role_arn = assume_role_arn.map(String::from);
+        profile.connection.assume_role_arn = assume_role_arn.map(String::from);
         profile.sts_role_arn = sts_role_arn.map(String::from);
         profile
     }
 
-    /// The rule a profile and credential break, or `None`.
+    /// The rule a profile and credential break under `rules`, or `None`. Checks the connection
+    /// and the profile as [`S3Profile::check_credential`] does.
     fn broken_rule(
         profile: &S3Profile,
         credential: &S3Credential,
@@ -2783,6 +2986,17 @@ pub(crate) mod test {
     }
 
     #[test]
+    fn s3_profile_without_sts_enabled_has_sts_off() {
+        let profile: StorageProfile =
+            serde_json::from_value(serde_json::json!({"type": "s3", "bucket": "b", "region": "r"}))
+                .unwrap();
+        let StorageProfile::S3(profile) = profile else {
+            unreachable!("an S3 profile");
+        };
+        assert!(!profile.settings.sts_enabled);
+    }
+
+    #[test]
     fn test_deserialize_r2_temporary_credentials_response() {
         let response = serde_json::json!({
           "errors": [
@@ -2932,12 +3146,16 @@ pub(crate) mod test {
     /// An Alibaba Cloud OSS profile. Its policy takes the bucket from the table location.
     fn oss_profile() -> S3Profile {
         S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .region("cn-hangzhou".to_string())
-            .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
             .sts_role_arn("acs:ram::123456789012:role/oss-role".to_string())
-            .sts_enabled(true)
-            .flavor(S3Flavor::S3Compat)
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build()
     }
 
@@ -2945,7 +3163,7 @@ pub(crate) mod test {
     fn test_aliyun_oss_policy_grants_object_tagging_to_writing_credentials_if_allowed() {
         let object_actions = |object_tagging: Option<bool>, permissions| {
             let mut profile = oss_profile();
-            profile.allow_object_tagging = object_tagging;
+            profile.settings.allow_object_tagging = object_tagging;
             let policy = profile
                 .get_aliyun_oss_sts_policy_string(
                     &"s3://bucket-name/wh/db/table".parse().unwrap(),
@@ -3063,13 +3281,17 @@ pub(crate) mod test {
     #[test]
     fn test_aliyun_sts_endpoint_derives_from_region() {
         let profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("cn-hangzhou".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         assert_eq!(
-            profile.aliyun_sts_endpoint(),
+            profile.connection.aliyun_sts_endpoint(),
             "https://sts.cn-hangzhou.aliyuncs.com"
         );
     }
@@ -3077,14 +3299,18 @@ pub(crate) mod test {
     #[test]
     fn test_aliyun_sts_endpoint_honours_explicit_override() {
         let profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("cn-hangzhou".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_endpoint("https://sts-vpc.cn-shanghai.aliyuncs.com".parse().unwrap())
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .sts_endpoint("https://sts-vpc.cn-shanghai.aliyuncs.com".parse().unwrap())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         assert_eq!(
-            profile.aliyun_sts_endpoint(),
+            profile.connection.aliyun_sts_endpoint(),
             "https://sts-vpc.cn-shanghai.aliyuncs.com/"
         );
     }
@@ -3099,48 +3325,208 @@ pub(crate) mod test {
 
         // Missing endpoint is rejected.
         let mut profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("cn-hangzhou".to_string())
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
             .sts_role_arn("acs:ram::123456789012:role/oss-role".to_string())
-            .sts_enabled(false)
-            .flavor(S3Flavor::Aws)
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         assert!(profile.normalize(Some(&cred)).is_err());
 
         // Missing role ARN is rejected.
         let mut profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("cn-hangzhou".to_string())
-            .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
-            .sts_enabled(false)
-            .flavor(S3Flavor::Aws)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         assert!(profile.normalize(Some(&cred)).is_err());
 
         // Valid profile: flavor is forced to S3Compat and STS is forced on even though the input
         // set `flavor = Aws` and `sts_enabled = false`.
         let mut profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("cn-hangzhou".to_string())
-            .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
-            .assume_role_arn("acs:ram::123456789012:role/oss-role".to_string())
-            .sts_enabled(false)
-            .flavor(S3Flavor::Aws)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
+                    .assume_role_arn("acs:ram::123456789012:role/oss-role".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         profile.normalize(Some(&cred)).unwrap();
-        assert_eq!(profile.flavor, S3Flavor::S3Compat);
-        assert!(profile.sts_enabled);
+        assert_eq!(profile.connection.flavor, S3Flavor::S3Compat);
+        assert!(profile.settings.sts_enabled);
 
         let mut profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("cn-hangzhou".to_string())
-            .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
-            .assume_role_arn("acs:ram::123456789012:role/oss-role".to_string())
-            .path_style_access(true)
-            .sts_enabled(false)
-            .flavor(S3Flavor::Aws)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .endpoint("https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap())
+                    .assume_role_arn("acs:ram::123456789012:role/oss-role".to_string())
+                    .path_style_access(true)
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         assert!(profile.normalize(Some(&cred)).is_err());
+    }
+
+    fn invalid_profile(result: Result<(), ValidationError>) -> (String, String) {
+        match result {
+            Err(ValidationError::InvalidProfile(e)) => (e.entity, e.reason),
+            other => panic!("expected an invalid profile error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalize_with_r2_credential_clears_roles_and_forces_sts() {
+        let cred = S3Credential::CloudflareR2(S3CloudflareR2Credential {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            token: "token".to_string(),
+            account_id: "account".to_string(),
+        });
+        let mut profile = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("auto".to_string())
+                    .endpoint("https://account.r2.cloudflarestorage.com".parse().unwrap())
+                    .assume_role_arn("arn:aws:iam::123456789012:role/assume".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .sts_role_arn("arn:aws:iam::123456789012:role/sts".to_string())
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
+            .build();
+        profile.normalize(Some(&cred)).unwrap();
+        let expected = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("auto".to_string())
+                    .endpoint("https://account.r2.cloudflarestorage.com".parse().unwrap())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
+            .build();
+        assert_eq!(profile, expected);
+    }
+
+    #[test]
+    fn normalize_with_oss_credential_has_exact_outcomes() {
+        let cred = S3Credential::AliyunOss(S3AccessKeyCredential {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            external_id: None,
+        });
+        let endpoint: url::Url = "https://oss-cn-hangzhou.aliyuncs.com".parse().unwrap();
+        let ram_role = "acs:ram::123456789012:role/oss-role";
+
+        let mut profile = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .endpoint(endpoint.clone())
+                    .assume_role_arn(ram_role.to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
+            .build();
+        profile.normalize(Some(&cred)).unwrap();
+        let expected = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .endpoint(endpoint.clone())
+                    .assume_role_arn(ram_role.to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
+            .build();
+        assert_eq!(profile, expected);
+
+        let mut no_endpoint = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .sts_role_arn(ram_role.to_string())
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
+            .build();
+        assert_eq!(
+            invalid_profile(no_endpoint.normalize(Some(&cred))),
+            (
+                "endpoint".to_string(),
+                "Parameter `endpoint` is required for Alibaba Cloud OSS.".to_string()
+            )
+        );
+
+        let mut no_role = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .endpoint(endpoint.clone())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
+            .build();
+        assert_eq!(
+            invalid_profile(no_role.normalize(Some(&cred))),
+            (
+                "sts-role-arn".to_string(),
+                "Either `sts-role-arn` or `assume-role-arn` (an Alibaba Cloud RAM role ARN) is \
+                 required for Storage Profiles using the `aliyun-oss` credential type."
+                    .to_string()
+            )
+        );
+
+        let mut path_style = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .endpoint(endpoint)
+                    .assume_role_arn(ram_role.to_string())
+                    .path_style_access(true)
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
+            .build();
+        assert_eq!(
+            invalid_profile(path_style.normalize(Some(&cred))),
+            (
+                "path-style-access".to_string(),
+                "`path-style-access` must not be enabled for Alibaba Cloud OSS; OSS supports only \
+                 virtual-hosted-style addressing."
+                    .to_string()
+            )
+        );
     }
 
     #[test]
@@ -3322,15 +3708,19 @@ pub(crate) mod test {
     /// process-wide cache holds anything for it yet.
     fn assume_role_profile(sts: url::Url) -> S3Profile {
         S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::Aws)
-            .sts_endpoint(sts)
-            .assume_role_arn(format!(
-                "arn:aws:iam::000000000000:role/signing-{}",
-                uuid::Uuid::now_v7()
-            ))
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .sts_endpoint(sts)
+                    .assume_role_arn(format!(
+                        "arn:aws:iam::000000000000:role/signing-{}",
+                        uuid::Uuid::now_v7()
+                    ))
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build()
     }
 
@@ -3440,12 +3830,16 @@ pub(crate) mod test {
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("cn-hangzhou".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_endpoint(format!("http://{addr}/").parse().unwrap())
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("cn-hangzhou".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .sts_endpoint(format!("http://{addr}/").parse().unwrap())
+                    .build(),
+            )
             .sts_role_arn("acs:ram::123456789012:role/lakekeeper".to_string())
-            .sts_enabled(true)
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         let request = ShortTermCredentialsRequest {
             table_location: Location::from_str("s3://test-bucket/wh/table").unwrap(),
@@ -3750,16 +4144,24 @@ pub(crate) mod test {
     #[test]
     fn test_default_s3_locations() {
         let profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .key_prefix("test_prefix".to_string())
-            .region("dummy".to_string())
-            .path_style_access(true)
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(false)
-            .remote_signing_enabled(true)
-            .allow_alternative_protocols(false)
-            .legacy_md5_behavior(false)
-            .push_s3_delete_disabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .key_prefix("test_prefix".to_string())
+                    .region("dummy".to_string())
+                    .path_style_access(true)
+                    .flavor(S3Flavor::Aws)
+                    .legacy_md5_behavior(false)
+                    .build(),
+            )
+            .settings(
+                S3StorageSettings::builder()
+                    .sts_enabled(false)
+                    .remote_signing_enabled(true)
+                    .allow_alternative_protocols(false)
+                    .push_s3_delete_disabled(false)
+                    .build(),
+            )
             .build();
         let sp: StorageProfile = profile.clone().into();
 
@@ -3783,7 +4185,7 @@ pub(crate) mod test {
         );
 
         let mut profile = profile.clone();
-        profile.key_prefix = None;
+        profile.connection.key_prefix = None;
         let sp: StorageProfile = profile.into();
 
         let namespace_location = sp.default_namespace_location(&namespace_path).unwrap();
@@ -3799,16 +4201,24 @@ pub(crate) mod test {
     /// independent of a trailing slash in the namespace location.
     fn test_tabular_location_trailing_slash() {
         let profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .key_prefix("test_prefix".to_string())
-            .region("dummy".to_string())
-            .path_style_access(true)
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(false)
-            .remote_signing_enabled(true)
-            .allow_alternative_protocols(false)
-            .legacy_md5_behavior(false)
-            .push_s3_delete_disabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .key_prefix("test_prefix".to_string())
+                    .region("dummy".to_string())
+                    .path_style_access(true)
+                    .flavor(S3Flavor::Aws)
+                    .legacy_md5_behavior(false)
+                    .build(),
+            )
+            .settings(
+                S3StorageSettings::builder()
+                    .sts_enabled(false)
+                    .remote_signing_enabled(true)
+                    .allow_alternative_protocols(false)
+                    .push_s3_delete_disabled(false)
+                    .build(),
+            )
             .build();
         let profile = StorageProfile::from(profile);
 
@@ -3840,8 +4250,8 @@ pub(crate) mod test {
         use crate::{
             api::RequestMetadata,
             service::storage::{
-                S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
-                s3::S3AccessKeyCredential,
+                S3Connection, S3Credential, S3Flavor, S3Profile, S3StorageSettings,
+                StorageCredential, StorageProfile, s3::S3AccessKeyCredential,
             },
         };
 
@@ -3858,17 +4268,25 @@ pub(crate) mod test {
 
         pub(crate) fn storage_profile(prefix: &str) -> (S3Profile, S3Credential) {
             let profile = S3Profile::builder()
-                .bucket(TEST_BUCKET.clone())
-                .key_prefix(prefix.to_string())
-                .endpoint(TEST_ENDPOINT.clone().parse().unwrap())
-                .region(TEST_REGION.clone())
-                .path_style_access(true)
-                .flavor(S3Flavor::S3Compat)
-                .sts_enabled(true)
-                .remote_signing_enabled(true)
-                .allow_alternative_protocols(false)
-                .legacy_md5_behavior(false)
-                .push_s3_delete_disabled(false)
+                .connection(
+                    S3Connection::builder()
+                        .bucket(TEST_BUCKET.clone())
+                        .key_prefix(prefix.to_string())
+                        .endpoint(TEST_ENDPOINT.clone().parse().unwrap())
+                        .region(TEST_REGION.clone())
+                        .path_style_access(true)
+                        .flavor(S3Flavor::S3Compat)
+                        .legacy_md5_behavior(false)
+                        .build(),
+                )
+                .settings(
+                    S3StorageSettings::builder()
+                        .sts_enabled(true)
+                        .remote_signing_enabled(true)
+                        .allow_alternative_protocols(false)
+                        .push_s3_delete_disabled(false)
+                        .build(),
+                )
                 .build();
             let cred = S3Credential::AccessKey(S3AccessKeyCredential {
                 access_key_id: TEST_ACCESS_KEY.clone(),
@@ -3944,17 +4362,25 @@ pub(crate) mod test {
 
         pub(crate) fn get_storage_profile() -> (S3Profile, S3Credential) {
             let profile = S3Profile::builder()
-                .bucket(std::env::var("LAKEKEEPER_TEST__AWS_S3_BUCKET").unwrap())
-                .key_prefix(uuid::Uuid::now_v7().to_string())
-                .region(std::env::var("LAKEKEEPER_TEST__AWS_S3_REGION").unwrap())
-                .path_style_access(true)
+                .connection(
+                    S3Connection::builder()
+                        .bucket(std::env::var("LAKEKEEPER_TEST__AWS_S3_BUCKET").unwrap())
+                        .key_prefix(uuid::Uuid::now_v7().to_string())
+                        .region(std::env::var("LAKEKEEPER_TEST__AWS_S3_REGION").unwrap())
+                        .path_style_access(true)
+                        .flavor(S3Flavor::Aws)
+                        .legacy_md5_behavior(false)
+                        .build(),
+                )
                 .sts_role_arn(std::env::var("LAKEKEEPER_TEST__AWS_S3_STS_ROLE_ARN").unwrap())
-                .flavor(S3Flavor::Aws)
-                .sts_enabled(true)
-                .remote_signing_enabled(true)
-                .allow_alternative_protocols(false)
-                .legacy_md5_behavior(false)
-                .push_s3_delete_disabled(false)
+                .settings(
+                    S3StorageSettings::builder()
+                        .sts_enabled(true)
+                        .remote_signing_enabled(true)
+                        .allow_alternative_protocols(false)
+                        .push_s3_delete_disabled(false)
+                        .build(),
+                )
                 .build();
             let cred = S3Credential::AccessKey(S3AccessKeyCredential {
                 access_key_id: std::env::var("LAKEKEEPER_TEST__AWS_S3_ACCESS_KEY_ID").unwrap(),
@@ -3996,7 +4422,7 @@ pub(crate) mod test {
                     let (profile, cred) = get_storage_profile();
                     let mut profile = profile;
                     profile.normalize(Some(&cred)).unwrap();
-                    profile.assume_role_arn = profile.sts_role_arn.clone();
+                    profile.connection.assume_role_arn = profile.sts_role_arn.clone();
                     let _identity = profile.get_signing_identity(Some(&cred)).await.unwrap();
                 },
                 true,
@@ -4045,16 +4471,16 @@ pub(crate) mod test {
                 "lakekeeper-test",
             );
             let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(aws_config::Region::new(profile.region.clone()))
+                .region(aws_config::Region::new(profile.connection.region.clone()))
                 .credentials_provider(s3_creds)
                 .load()
                 .await;
 
             let mut s3_builder = aws_sdk_s3::config::Config::from(&sdk_config).to_builder();
-            if profile.path_style_access.unwrap_or(false) {
+            if profile.connection.path_style_access.unwrap_or(false) {
                 s3_builder.set_force_path_style(Some(true));
             }
-            if let Some(ref endpoint) = profile.endpoint {
+            if let Some(ref endpoint) = profile.connection.endpoint {
                 s3_builder = s3_builder.endpoint_url(endpoint.to_string());
             }
             aws_sdk_s3::Client::from_conf(s3_builder.build())
@@ -4063,8 +4489,8 @@ pub(crate) mod test {
         fn table_location(profile: &S3Profile) -> lakekeeper_io::Location {
             format!(
                 "s3://{}/{}",
-                profile.bucket,
-                profile.key_prefix.as_deref().unwrap_or("test")
+                profile.connection.bucket,
+                profile.connection.key_prefix.as_deref().unwrap_or("test")
             )
             .parse()
             .unwrap()
@@ -4087,7 +4513,7 @@ pub(crate) mod test {
                     let table_location = table_location(&profile);
                     let key = format!(
                         "{}/tagging-test-{}",
-                        profile.key_prefix.as_deref().unwrap_or("test"),
+                        profile.connection.key_prefix.as_deref().unwrap_or("test"),
                         uuid::Uuid::now_v7()
                     );
                     let tag = |key: &str, value: &str| {
@@ -4100,7 +4526,7 @@ pub(crate) mod test {
                     let s3_client = vended_s3_client(&profile, &cred, policy).await;
                     let error = s3_client
                         .put_object()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .tagging("written-by=lakekeeper-test")
                         .body(ByteStream::from_static(b"x"))
@@ -4114,14 +4540,14 @@ pub(crate) mod test {
                         Some("AccessDenied")
                     );
 
-                    profile.allow_object_tagging = Some(true);
+                    profile.settings.allow_object_tagging = Some(true);
                     let policy = profile
                         .get_sts_policy_string(&table_location, StoragePermissions::ReadWriteDelete)
                         .unwrap();
                     let s3_client = vended_s3_client(&profile, &cred, policy).await;
                     s3_client
                         .put_object()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .tagging("written-by=lakekeeper-test")
                         .body(ByteStream::from_static(b"x"))
@@ -4130,7 +4556,7 @@ pub(crate) mod test {
                         .expect("a tagged write must succeed with object tagging");
                     s3_client
                         .put_object_tagging()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .tagging(
                             Tagging::builder()
@@ -4144,7 +4570,7 @@ pub(crate) mod test {
                         .expect("replacing tags must succeed with object tagging");
                     let tagging = s3_client
                         .get_object_tagging()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .send()
                         .await
@@ -4162,7 +4588,7 @@ pub(crate) mod test {
 
                     s3_client
                         .delete_object()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .send()
                         .await
@@ -4201,12 +4627,12 @@ pub(crate) mod test {
                     // Perform a multipart upload
                     let key = format!(
                         "{}/multipart-test-{}",
-                        profile.key_prefix.as_deref().unwrap_or("test"),
+                        profile.connection.key_prefix.as_deref().unwrap_or("test"),
                         uuid::Uuid::now_v7()
                     );
                     let create_resp = s3_client
                         .create_multipart_upload()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .send()
                         .await
@@ -4216,7 +4642,7 @@ pub(crate) mod test {
 
                     s3_client
                         .upload_part()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .upload_id(upload_id)
                         .part_number(1)
@@ -4232,7 +4658,7 @@ pub(crate) mod test {
                     // Exercise s3:ListMultipartUploadParts
                     let list_resp = s3_client
                         .list_parts()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .upload_id(upload_id)
                         .send()
@@ -4247,7 +4673,7 @@ pub(crate) mod test {
                     // Exercise s3:AbortMultipartUpload
                     s3_client
                         .abort_multipart_upload()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .upload_id(upload_id)
                         .send()
@@ -4265,18 +4691,28 @@ pub(crate) mod test {
 
         pub(crate) fn get_storage_profile() -> (S3Profile, S3Credential) {
             let profile = S3Profile::builder()
-                .bucket(std::env::var("LAKEKEEPER_TEST__AWS_KMS_S3_BUCKET").unwrap())
-                .key_prefix(uuid::Uuid::now_v7().to_string())
-                .assume_role_arn(std::env::var("LAKEKEEPER_TEST__AWS_S3_STS_ROLE_ARN").unwrap())
-                .region(std::env::var("LAKEKEEPER_TEST__AWS_S3_REGION").unwrap())
-                .path_style_access(true)
-                .flavor(S3Flavor::Aws)
-                .sts_enabled(true)
-                .remote_signing_enabled(true)
-                .allow_alternative_protocols(false)
-                .aws_kms_key_arn(std::env::var("LAKEKEEPER_TEST__AWS_S3_KMS_ARN").unwrap())
-                .legacy_md5_behavior(false)
-                .push_s3_delete_disabled(false)
+                .connection(
+                    S3Connection::builder()
+                        .bucket(std::env::var("LAKEKEEPER_TEST__AWS_KMS_S3_BUCKET").unwrap())
+                        .key_prefix(uuid::Uuid::now_v7().to_string())
+                        .assume_role_arn(
+                            std::env::var("LAKEKEEPER_TEST__AWS_S3_STS_ROLE_ARN").unwrap(),
+                        )
+                        .region(std::env::var("LAKEKEEPER_TEST__AWS_S3_REGION").unwrap())
+                        .path_style_access(true)
+                        .flavor(S3Flavor::Aws)
+                        .aws_kms_key_arn(std::env::var("LAKEKEEPER_TEST__AWS_S3_KMS_ARN").unwrap())
+                        .legacy_md5_behavior(false)
+                        .build(),
+                )
+                .settings(
+                    S3StorageSettings::builder()
+                        .sts_enabled(true)
+                        .remote_signing_enabled(true)
+                        .allow_alternative_protocols(false)
+                        .push_s3_delete_disabled(false)
+                        .build(),
+                )
                 .build();
             let cred = S3Credential::AccessKey(S3AccessKeyCredential {
                 access_key_id: std::env::var("LAKEKEEPER_TEST__AWS_S3_ACCESS_KEY_ID").unwrap(),
@@ -4320,22 +4756,30 @@ pub(crate) mod test {
 
         pub(crate) fn get_storage_profile() -> (S3Profile, S3Credential) {
             let profile = S3Profile::builder()
-                .bucket(std::env::var("LAKEKEEPER_TEST__R2_BUCKET").unwrap())
-                .key_prefix(uuid::Uuid::now_v7().to_string())
-                .endpoint(
-                    std::env::var("LAKEKEEPER_TEST__R2_ENDPOINT")
-                        .unwrap()
-                        .parse()
-                        .unwrap(),
+                .connection(
+                    S3Connection::builder()
+                        .bucket(std::env::var("LAKEKEEPER_TEST__R2_BUCKET").unwrap())
+                        .key_prefix(uuid::Uuid::now_v7().to_string())
+                        .endpoint(
+                            std::env::var("LAKEKEEPER_TEST__R2_ENDPOINT")
+                                .unwrap()
+                                .parse()
+                                .unwrap(),
+                        )
+                        .region("auto".to_string())
+                        .path_style_access(true)
+                        .flavor(S3Flavor::S3Compat)
+                        .legacy_md5_behavior(false)
+                        .build(),
                 )
-                .region("auto".to_string())
-                .path_style_access(true)
-                .flavor(S3Flavor::S3Compat)
-                .sts_enabled(true)
-                .remote_signing_enabled(true)
-                .allow_alternative_protocols(false)
-                .legacy_md5_behavior(false)
-                .push_s3_delete_disabled(false)
+                .settings(
+                    S3StorageSettings::builder()
+                        .sts_enabled(true)
+                        .remote_signing_enabled(true)
+                        .allow_alternative_protocols(false)
+                        .push_s3_delete_disabled(false)
+                        .build(),
+                )
                 .build();
             let cred = S3Credential::CloudflareR2(S3CloudflareR2Credential {
                 access_key_id: std::env::var("LAKEKEEPER_TEST__R2_ACCESS_KEY_ID").unwrap(),
@@ -4379,23 +4823,31 @@ pub(crate) mod test {
 
         pub(crate) fn get_storage_profile() -> (S3Profile, S3Credential) {
             let profile = S3Profile::builder()
-                .bucket(std::env::var("LAKEKEEPER_TEST__OSS_BUCKET").unwrap())
-                .key_prefix(uuid::Uuid::now_v7().to_string())
-                .endpoint(
-                    std::env::var("LAKEKEEPER_TEST__OSS_ENDPOINT")
-                        .unwrap()
-                        .parse()
-                        .unwrap(),
+                .connection(
+                    S3Connection::builder()
+                        .bucket(std::env::var("LAKEKEEPER_TEST__OSS_BUCKET").unwrap())
+                        .key_prefix(uuid::Uuid::now_v7().to_string())
+                        .endpoint(
+                            std::env::var("LAKEKEEPER_TEST__OSS_ENDPOINT")
+                                .unwrap()
+                                .parse()
+                                .unwrap(),
+                        )
+                        .region(std::env::var("LAKEKEEPER_TEST__OSS_REGION").unwrap())
+                        // `normalize_oss` forces flavor=S3Compat and sts_enabled=true; set them for clarity.
+                        .flavor(S3Flavor::S3Compat)
+                        .legacy_md5_behavior(false)
+                        .build(),
                 )
-                .region(std::env::var("LAKEKEEPER_TEST__OSS_REGION").unwrap())
                 .sts_role_arn(std::env::var("LAKEKEEPER_TEST__OSS_STS_ROLE_ARN").unwrap())
-                // `normalize_oss` forces flavor=S3Compat and sts_enabled=true; set them for clarity.
-                .flavor(S3Flavor::S3Compat)
-                .sts_enabled(true)
-                .remote_signing_enabled(true)
-                .allow_alternative_protocols(false)
-                .legacy_md5_behavior(false)
-                .push_s3_delete_disabled(false)
+                .settings(
+                    S3StorageSettings::builder()
+                        .sts_enabled(true)
+                        .remote_signing_enabled(true)
+                        .allow_alternative_protocols(false)
+                        .push_s3_delete_disabled(false)
+                        .build(),
+                )
                 .build();
             let cred = S3Credential::AliyunOss(S3AccessKeyCredential {
                 access_key_id: std::env::var("LAKEKEEPER_TEST__OSS_ACCESS_KEY_ID").unwrap(),
@@ -4442,8 +4894,8 @@ pub(crate) mod test {
 
                     let table_location: lakekeeper_io::Location = format!(
                         "s3://{}/{}",
-                        profile.bucket,
-                        profile.key_prefix.as_deref().unwrap_or("test")
+                        profile.connection.bucket,
+                        profile.connection.key_prefix.as_deref().unwrap_or("test")
                     )
                     .parse()
                     .unwrap();
@@ -4481,12 +4933,12 @@ pub(crate) mod test {
                         "lakekeeper-test",
                     );
                     let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                        .region(aws_config::Region::new(profile.region.clone()))
+                        .region(aws_config::Region::new(profile.connection.region.clone()))
                         .credentials_provider(s3_creds)
                         .load()
                         .await;
                     let mut s3_builder = aws_sdk_s3::config::Config::from(&sdk_config).to_builder();
-                    if let Some(ref endpoint) = profile.endpoint {
+                    if let Some(ref endpoint) = profile.connection.endpoint {
                         s3_builder = s3_builder.endpoint_url(endpoint.to_string());
                     }
                     s3_builder = s3_builder.request_checksum_calculation(
@@ -4496,12 +4948,12 @@ pub(crate) mod test {
 
                     let key = format!(
                         "{}/multipart-test-{}",
-                        profile.key_prefix.as_deref().unwrap_or("test"),
+                        profile.connection.key_prefix.as_deref().unwrap_or("test"),
                         uuid::Uuid::now_v7()
                     );
                     let create_resp = s3_client
                         .create_multipart_upload()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .send()
                         .await
@@ -4510,7 +4962,7 @@ pub(crate) mod test {
 
                     s3_client
                         .upload_part()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .upload_id(upload_id)
                         .part_number(1)
@@ -4525,7 +4977,7 @@ pub(crate) mod test {
 
                     let list_resp = s3_client
                         .list_parts()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .upload_id(upload_id)
                         .send()
@@ -4539,7 +4991,7 @@ pub(crate) mod test {
 
                     s3_client
                         .abort_multipart_upload()
-                        .bucket(&profile.bucket)
+                        .bucket(&profile.connection.bucket)
                         .key(&key)
                         .upload_id(upload_id)
                         .send()
@@ -4586,14 +5038,22 @@ pub(crate) mod test {
     fn test_no_vendable_credential_yields_no_creds() {
         for remote_signing_enabled in [false, true] {
             let profile = S3Profile::builder()
-                .bucket("bucket-name".to_string())
-                .region("local".to_string())
-                .endpoint("http://s3-compatible:8333".parse().unwrap())
-                .sts_enabled(false)
-                .remote_signing_enabled(remote_signing_enabled)
-                .path_style_access(true)
-                .aws_kms_key_arn("arn:aws:kms:local:0:key/abcd-1234".to_string())
-                .flavor(S3Flavor::S3Compat)
+                .connection(
+                    S3Connection::builder()
+                        .bucket("bucket-name".to_string())
+                        .region("local".to_string())
+                        .endpoint("http://s3-compatible:8333".parse().unwrap())
+                        .path_style_access(true)
+                        .aws_kms_key_arn("arn:aws:kms:local:0:key/abcd-1234".to_string())
+                        .flavor(S3Flavor::S3Compat)
+                        .build(),
+                )
+                .settings(
+                    S3StorageSettings::builder()
+                        .sts_enabled(false)
+                        .remote_signing_enabled(remote_signing_enabled)
+                        .build(),
+                )
                 .build();
 
             for data_access in [
@@ -4678,15 +5138,23 @@ pub(crate) mod test {
         );
         let arn = "arn:aws:kms:us-east-1:123456789012:key/abcd-1234";
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .region("us-east-1".to_string())
-            .endpoint("http://s3-compatible:8333".parse().unwrap())
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .region("us-east-1".to_string())
+                    .endpoint("http://s3-compatible:8333".parse().unwrap())
+                    .path_style_access(true)
+                    .aws_kms_key_arn(arn.to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
             .sts_role_arn("arn:aws:iam::123456789012:role/lakekeeper".to_string())
-            .remote_signing_enabled(false)
-            .path_style_access(true)
-            .aws_kms_key_arn(arn.to_string())
-            .flavor(S3Flavor::S3Compat)
+            .settings(
+                S3StorageSettings::builder()
+                    .sts_enabled(true)
+                    .remote_signing_enabled(false)
+                    .build(),
+            )
             .build();
 
         let warehouse_id = WarehouseId::new_random();
@@ -4765,12 +5233,16 @@ pub(crate) mod test {
     fn table_config_emits_sse_kms_when_arn_set() {
         let arn = "arn:aws:kms:us-east-1:123456789012:key/abcd-1234";
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .key_prefix("path/to/table".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .aws_kms_key_arn(arn.to_string())
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .key_prefix("path/to/table".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .aws_kms_key_arn(arn.to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         let config = client_managed_table_config(&profile);
         assert_eq!(
@@ -4789,11 +5261,15 @@ pub(crate) mod test {
     fn catalog_config_emits_sse_kms_when_arn_set() {
         let arn = "arn:aws:kms:us-east-1:123456789012:key/abcd-1234";
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .aws_kms_key_arn(arn.to_string())
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .aws_kms_key_arn(arn.to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         let config = profile.generate_catalog_config(
             WarehouseId::new_random(),
@@ -4807,10 +5283,14 @@ pub(crate) mod test {
     #[test]
     fn catalog_config_omits_sse_when_no_kms_arn() {
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         let config = profile.generate_catalog_config(
             WarehouseId::new_random(),
@@ -4828,11 +5308,19 @@ pub(crate) mod test {
         let sign_route = "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/sign";
         for remote_signing_enabled in [false, true] {
             let profile = S3Profile::builder()
-                .bucket("bucket-name".to_string())
-                .region("us-east-1".to_string())
-                .flavor(S3Flavor::S3Compat)
-                .sts_enabled(false)
-                .remote_signing_enabled(remote_signing_enabled)
+                .connection(
+                    S3Connection::builder()
+                        .bucket("bucket-name".to_string())
+                        .region("us-east-1".to_string())
+                        .flavor(S3Flavor::S3Compat)
+                        .build(),
+                )
+                .settings(
+                    S3StorageSettings::builder()
+                        .sts_enabled(false)
+                        .remote_signing_enabled(remote_signing_enabled)
+                        .build(),
+                )
                 .build();
             let config = profile.generate_catalog_config(
                 WarehouseId::new_random(),
@@ -4856,11 +5344,15 @@ pub(crate) mod test {
     #[test]
     fn table_config_omits_sse_when_no_kms_arn() {
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .key_prefix("path/to/table".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .key_prefix("path/to/table".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         let config = client_managed_table_config(&profile);
         assert_eq!(config.config.get_prop_opt::<s3::SseType>(), None);
@@ -4871,11 +5363,15 @@ pub(crate) mod test {
     fn policy_string_is_json() {
         let table_location = "s3://bucket-name/path/to/table";
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .key_prefix("path/to/table".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .key_prefix("path/to/table".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         let policy = profile
             .get_sts_policy_string(
@@ -4893,14 +5389,18 @@ pub(crate) mod test {
         storage_permissions: StoragePermissions,
     ) -> Vec<serde_json::Value> {
         let mut profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .key_prefix("path/to/table".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .key_prefix("path/to/table".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
-        profile.sts_session_policy_principal = principal;
-        profile.allow_object_tagging = object_tagging;
+        profile.settings.sts_session_policy_principal = principal;
+        profile.settings.allow_object_tagging = object_tagging;
         let policy = profile
             .get_sts_policy_string(
                 &"s3://bucket-name/path/to/table".parse().unwrap(),
@@ -4944,7 +5444,7 @@ pub(crate) mod test {
             "sts-enabled": true,
         }))
         .unwrap();
-        assert_eq!(profile.sts_session_policy_principal, None);
+        assert_eq!(profile.settings.sts_session_policy_principal, None);
         assert!(
             session_policy_statements(None, None, StoragePermissions::ReadWriteDelete)
                 .iter()
@@ -5005,13 +5505,21 @@ pub(crate) mod test {
 
     fn principal_profile(flavor: S3Flavor) -> S3Profile {
         S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("us-east-1".to_string())
-            .endpoint("https://storage.example.com".parse().unwrap())
-            .assume_role_arn("arn:aws:iam::123456789012:role/role".to_string())
-            .flavor(flavor)
-            .sts_enabled(true)
-            .sts_session_policy_principal(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("us-east-1".to_string())
+                    .endpoint("https://storage.example.com".parse().unwrap())
+                    .assume_role_arn("arn:aws:iam::123456789012:role/role".to_string())
+                    .flavor(flavor)
+                    .build(),
+            )
+            .settings(
+                S3StorageSettings::builder()
+                    .sts_enabled(true)
+                    .sts_session_policy_principal(true)
+                    .build(),
+            )
             .build()
     }
 
@@ -5028,7 +5536,7 @@ pub(crate) mod test {
     fn normalize_accepts_session_policy_principal_for_s3_compat() {
         let mut profile = principal_profile(S3Flavor::S3Compat);
         profile.normalize(None).unwrap();
-        assert_eq!(profile.sts_session_policy_principal, Some(true));
+        assert_eq!(profile.settings.sts_session_policy_principal, Some(true));
     }
 
     #[test]
@@ -5084,11 +5592,15 @@ pub(crate) mod test {
         // key matching the pattern, not just the one table.
         let table_location = "s3://bucket-name/wh/evil*/table";
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .key_prefix("wh".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .key_prefix("wh".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         let policy = profile
             .get_sts_policy_string(
@@ -5118,11 +5630,15 @@ pub(crate) mod test {
         // escaped automatically. This test pins that behavior.
         let table_location = r"s3://bucket-name/wh/back\slash/table";
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .key_prefix("wh".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .key_prefix("wh".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         let policy = profile
             .get_sts_policy_string(
@@ -5155,11 +5671,15 @@ pub(crate) mod test {
         let mut table_location: Location = "s3://bucket-name/wh".parse().unwrap();
         table_location.extend(["ev?l", "table"]);
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .key_prefix("wh".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .key_prefix("wh".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         let policy = profile
             .get_sts_policy_string(&table_location, StoragePermissions::ReadWriteDelete)
@@ -5183,11 +5703,15 @@ pub(crate) mod test {
         // ARN would be redundant and only inflate the inline session policy.
         let table_location = "s3://bucket-name/wh/ns/table";
         let profile = S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .key_prefix("wh".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .key_prefix("wh".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         let policy = profile
             .get_sts_policy_string(
@@ -5206,11 +5730,15 @@ pub(crate) mod test {
 
     fn govcloud_profile() -> S3Profile {
         S3Profile::builder()
-            .bucket("bucket-name".to_string())
-            .region("us-gov-west-1".to_string())
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .region("us-gov-west-1".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
             .sts_role_arn("arn:aws-us-gov:iam::123456789012:role/lakekeeper-sts".to_string())
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build()
     }
 
@@ -5268,9 +5796,9 @@ pub(crate) mod test {
         assume_role_arn: Option<&str>,
     ) -> String {
         let mut profile = govcloud_profile();
-        profile.region = region.to_string();
+        profile.connection.region = region.to_string();
         profile.sts_role_arn = sts_role_arn.map(ToString::to_string);
-        profile.assume_role_arn = assume_role_arn.map(ToString::to_string);
+        profile.connection.assume_role_arn = assume_role_arn.map(ToString::to_string);
 
         profile.sts_policy_partition().to_string()
     }
@@ -5320,8 +5848,9 @@ pub(crate) mod test {
         // An explicit endpoint can point anywhere, so an AWS-shaped region says nothing about the
         // partition. This is the S3-compatible store that never set `flavor`.
         let mut profile = govcloud_profile();
-        profile.endpoint = Some("https://obs.cn-north-4.myhuaweicloud.com".parse().unwrap());
-        profile.region = "cn-north-4".to_string();
+        profile.connection.endpoint =
+            Some("https://obs.cn-north-4.myhuaweicloud.com".parse().unwrap());
+        profile.connection.region = "cn-north-4".to_string();
         profile.sts_role_arn = None;
 
         assert_eq!(profile.sts_policy_partition(), "aws");
@@ -5336,8 +5865,8 @@ pub(crate) mod test {
         // believed. MinIO accepts nothing but `arn:aws:s3:::` resources in a session policy, and
         // issues its own roles as `arn:minio:iam:::role/<id>`.
         let mut minio = govcloud_profile();
-        minio.flavor = S3Flavor::S3Compat;
-        minio.region = "cn-north-1".to_string();
+        minio.connection.flavor = S3Flavor::S3Compat;
+        minio.connection.region = "cn-north-1".to_string();
         minio.sts_role_arn = Some("arn:minio:iam:::role/lakekeeper".to_string());
 
         assert_eq!(minio.sts_policy_partition(), "aws");
@@ -5431,11 +5960,15 @@ pub(crate) mod test {
              t%C3%A5ble_%C3%A9moji_%F0%9F%8E%AF-55555555-5555-5555-5555-555555555555"
         );
         let profile = S3Profile::builder()
-            .bucket(bucket.to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(true)
+            .connection(
+                S3Connection::builder()
+                    .bucket(bucket.to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
             .sts_role_arn("arn:aws:iam::123456789012:role/lakekeeper-sts".to_string())
+            .settings(S3StorageSettings::builder().sts_enabled(true).build())
             .build();
         let policy = profile
             .get_sts_policy_string(
@@ -5455,40 +5988,56 @@ pub(crate) mod test {
     #[test]
     fn test_update_region_allowed_when_endpoint_set() {
         let profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("us-east-1".to_string())
-            .endpoint("http://localhost:9000".parse().unwrap())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("us-east-1".to_string())
+                    .endpoint("http://localhost:9000".parse().unwrap())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
 
         let updated = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("us-west-2".to_string())
-            .endpoint("http://localhost:9000".parse().unwrap())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("us-west-2".to_string())
+                    .endpoint("http://localhost:9000".parse().unwrap())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
 
         let result = profile.update_with(updated);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap().region, "us-west-2");
+        assert_eq!(result.unwrap().connection.region, "us-west-2");
     }
 
     #[test]
     fn test_update_region_rejected_without_endpoint() {
         let profile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("us-east-1".to_string())
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("us-east-1".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
 
         let updated = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .region("us-west-2".to_string())
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .region("us-west-2".to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
 
         let result = profile.update_with(updated);
@@ -5507,15 +6056,23 @@ mod is_overlapping_location_tests {
         key_prefix: Option<&str>,
     ) -> S3Profile {
         let mut profile = S3Profile::builder()
-            .bucket(bucket.to_string())
-            .region(region.to_string())
-            .flavor(S3Flavor::Aws)
-            .sts_enabled(false)
-            .remote_signing_enabled(true)
-            .legacy_md5_behavior(false)
+            .connection(
+                S3Connection::builder()
+                    .bucket(bucket.to_string())
+                    .region(region.to_string())
+                    .flavor(S3Flavor::Aws)
+                    .legacy_md5_behavior(false)
+                    .build(),
+            )
+            .settings(
+                S3StorageSettings::builder()
+                    .sts_enabled(false)
+                    .remote_signing_enabled(true)
+                    .build(),
+            )
             .build();
-        profile.key_prefix = key_prefix.map(ToString::to_string);
-        profile.endpoint = endpoint.map(|e| e.parse().unwrap());
+        profile.connection.key_prefix = key_prefix.map(ToString::to_string);
+        profile.connection.endpoint = endpoint.map(|e| e.parse().unwrap());
         profile
     }
 
@@ -5551,6 +6108,25 @@ mod is_overlapping_location_tests {
         );
 
         assert!(!profile1.is_overlapping_location(&profile2));
+    }
+
+    #[test]
+    fn test_overlapping_same_endpoint_different_region() {
+        let profile1 = create_profile(
+            "bucket1",
+            "us-east-1",
+            Some("http://endpoint1.com"),
+            Some("prefix"),
+        );
+        let profile2 = create_profile(
+            "bucket1",
+            "local",
+            Some("http://endpoint1.com"),
+            Some("prefix/inner"),
+        );
+
+        assert!(profile1.is_overlapping_location(&profile2));
+        assert!(profile2.is_overlapping_location(&profile1));
     }
 
     #[test]

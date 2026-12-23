@@ -39,8 +39,8 @@ use lakekeeper::{
         },
         events::{AuthorizationFailureReason, EventListener},
         storage::{
-            S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
-            s3::S3AccessKeyCredential,
+            S3Connection, S3Credential, S3Flavor, S3Profile, S3StorageSettings, StorageCredential,
+            StorageProfile, s3::S3AccessKeyCredential,
         },
         warehouse_cache::WAREHOUSE_CACHE,
     },
@@ -74,12 +74,16 @@ fn s3_signing_profile_and_cred() -> (StorageProfile, StorageCredential) {
     .into();
 
     let mut profile: StorageProfile = S3Profile::builder()
-        .bucket(BUCKET.to_string())
-        .region(REGION.to_string())
-        .endpoint(ENDPOINT.parse().unwrap())
-        .path_style_access(true)
-        .sts_enabled(false)
-        .flavor(S3Flavor::S3Compat)
+        .connection(
+            S3Connection::builder()
+                .bucket(BUCKET.to_string())
+                .region(REGION.to_string())
+                .endpoint(ENDPOINT.parse().unwrap())
+                .path_style_access(true)
+                .flavor(S3Flavor::S3Compat)
+                .build(),
+        )
+        .settings(S3StorageSettings::builder().sts_enabled(false).build())
         .build()
         .into();
     // `remote_signing_enabled` defaults to true in the builder.

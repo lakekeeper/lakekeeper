@@ -39,9 +39,11 @@ mod az_profile;
 mod credentials;
 mod onelake_profile;
 
-pub use az_profile::GenericAdlsProfile;
+pub use az_profile::{AdlsConnection, AdlsStorageSettings, GenericAdlsProfile};
 pub use credentials::AzCredential;
-pub use onelake_profile::{EndpointMode, OneLakeProfile, TopLevelFolder};
+pub use onelake_profile::{
+    EndpointMode, OneLakeConnection, OneLakeProfile, OneLakeStorageSettings, TopLevelFolder,
+};
 
 const DEFAULT_GENERIC_ADLS_HOST: &str = "dfs.core.windows.net";
 
@@ -660,7 +662,7 @@ pub(super) async fn lakekeeper_io_from_vended_adls_table_config(
 pub(crate) mod test {
     use super::*;
     use crate::service::storage::{
-        GenericAdlsProfile, StorageProfile,
+        AdlsConnection, AdlsStorageSettings, GenericAdlsProfile, StorageProfile,
         az::DEFAULT_AUTHORITY_HOST,
         storage_layout::{NamespaceNameContext, NamespacePath, TabularNameContext},
     };
@@ -886,7 +888,8 @@ pub(crate) mod test {
         use crate::{
             api::RequestMetadata,
             service::storage::{
-                AzCredential, GenericAdlsProfile, StorageCredential, StorageProfile,
+                AdlsConnection, AdlsStorageSettings, AzCredential, GenericAdlsProfile,
+                StorageCredential, StorageProfile,
             },
         };
 
@@ -898,15 +901,19 @@ pub(crate) mod test {
 
             let key_prefix = format!("test-{}", uuid::Uuid::now_v7());
             GenericAdlsProfile {
-                filesystem,
-                key_prefix: Some(key_prefix.clone()),
-                account_name,
-                authority_host: None,
-                host: None,
-                sas_token_validity_seconds: None,
-                allow_alternative_protocols: false,
-                sas_enabled: true,
-                storage_layout: None,
+                connection: AdlsConnection {
+                    filesystem,
+                    key_prefix: Some(key_prefix.clone()),
+                    account_name,
+                    authority_host: None,
+                    host: None,
+                },
+                settings: AdlsStorageSettings {
+                    sas_token_validity_seconds: None,
+                    allow_alternative_protocols: false,
+                    sas_enabled: true,
+                    storage_layout: None,
+                },
             }
         }
 
@@ -998,8 +1005,8 @@ pub(crate) mod test {
         use crate::{
             api::RequestMetadata,
             service::storage::{
-                AzCredential, EndpointMode, OneLakeProfile, StorageCredential, StorageProfile,
-                TopLevelFolder,
+                AzCredential, EndpointMode, OneLakeConnection, OneLakeProfile,
+                OneLakeStorageSettings, StorageCredential, StorageProfile, TopLevelFolder,
             },
         };
 
@@ -1010,17 +1017,21 @@ pub(crate) mod test {
                 .expect("LAKEKEEPER_TEST__ONELAKE_LAKEHOUSE_ID to be set");
             let directory_rel_path = Some(format!("test-{}", uuid::Uuid::now_v7()));
             OneLakeProfile {
-                workspace_id: Uuid::parse_str(&workspace_id)
-                    .expect("LAKEKEEPER_TEST__ONELAKE_WORKSPACE_ID is not a valid UUID"),
-                lakehouse_id: Uuid::parse_str(&lakehouse_id)
-                    .expect("LAKEKEEPER_TEST__ONELAKE_LAKEHOUSE_ID is not a valid UUID"),
-                directory_rel_path,
-                top_level_folder: TopLevelFolder::Files,
-                endpoint_mode: EndpointMode::Default,
-                sas_token_validity_seconds: None,
-                sas_enabled: true,
-                authority_host: None,
-                storage_layout: None,
+                connection: OneLakeConnection {
+                    workspace_id: Uuid::parse_str(&workspace_id)
+                        .expect("LAKEKEEPER_TEST__ONELAKE_WORKSPACE_ID is not a valid UUID"),
+                    lakehouse_id: Uuid::parse_str(&lakehouse_id)
+                        .expect("LAKEKEEPER_TEST__ONELAKE_LAKEHOUSE_ID is not a valid UUID"),
+                    directory_rel_path,
+                    top_level_folder: TopLevelFolder::Files,
+                    endpoint_mode: EndpointMode::Default,
+                    authority_host: None,
+                },
+                settings: OneLakeStorageSettings {
+                    sas_token_validity_seconds: None,
+                    sas_enabled: true,
+                    storage_layout: None,
+                },
             }
         }
 
@@ -1070,7 +1081,7 @@ pub(crate) mod test {
             let region = std::env::var("LAKEKEEPER_TEST__ONELAKE_REGION")
                 .expect("LAKEKEEPER_TEST__ONELAKE_REGION to be set");
             let mut prof = onelake_profile();
-            prof.endpoint_mode = EndpointMode::Regional { region };
+            prof.connection.endpoint_mode = EndpointMode::Regional { region };
             let cred = client_creds();
             let mut prof: StorageProfile = prof.into();
             prof.normalize(Some(&cred.clone().into()))
@@ -1099,15 +1110,19 @@ pub(crate) mod test {
     #[test]
     fn test_default_adls_locations() {
         let profile = GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         };
 
         let sp: StorageProfile = profile.clone().into();
@@ -1132,8 +1147,8 @@ pub(crate) mod test {
         );
 
         let mut profile = profile.clone();
-        profile.key_prefix = None;
-        profile.host = Some("blob.com".to_string());
+        profile.connection.key_prefix = None;
+        profile.connection.host = Some("blob.com".to_string());
         let sp: StorageProfile = profile.into();
 
         let namespace_location = sp.default_namespace_location(&namespace_path).unwrap();
@@ -1147,15 +1162,19 @@ pub(crate) mod test {
     #[test]
     fn test_allow_alternative_protocols() {
         let profile = GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: true,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: true,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         };
 
         assert!(
@@ -1168,15 +1187,19 @@ pub(crate) mod test {
         );
 
         let profile = GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         };
 
         assert!(
@@ -1202,15 +1225,19 @@ mod is_overlapping_location_tests {
         key_prefix: Option<&str>,
     ) -> GenericAdlsProfile {
         GenericAdlsProfile {
-            filesystem: filesystem.to_string(),
-            account_name: account_name.to_string(),
-            host: host.map(ToString::to_string),
-            authority_host: authority_host.map(|url| url.parse().unwrap()),
-            key_prefix: key_prefix.map(ToString::to_string),
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: filesystem.to_string(),
+                account_name: account_name.to_string(),
+                host: host.map(ToString::to_string),
+                authority_host: authority_host.map(|url| url.parse().unwrap()),
+                key_prefix: key_prefix.map(ToString::to_string),
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         }
     }
 

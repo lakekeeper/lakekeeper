@@ -1,3 +1,4 @@
+use iceberg_ext::catalog::rest::ErrorModel;
 use lakekeeper::{
     ProjectId, SecretId, WarehouseId,
     api::{
@@ -14,12 +15,13 @@ use lakekeeper::{
     },
     service::{
         CachePolicy, CatalogCreateWarehouseRequest, CatalogStore, CatalogWarehouseOps, ManagedBy,
-        Transaction, UserId, WarehouseStatus, WriteTransaction, authz::AllowAllAuthorizer,
-        warehouse_cache::WAREHOUSE_CACHE,
+        Transaction, UserId, WarehouseStatus, WarehouseVersion, WriteTransaction,
+        authz::AllowAllAuthorizer, storage::StorageSettingsPatch, warehouse_cache::WAREHOUSE_CACHE,
     },
 };
 use lakekeeper_integration_tests::{
-    SetupTestCatalog, create_ns, memory_io_profile, random_request_metadata,
+    SetupTestCatalog, create_ns, create_s3_test_secret, memory_io_profile, random_request_metadata,
+    s3_test_credential, stored_warehouse,
 };
 use lakekeeper_storage_postgres::{CatalogState, PostgresBackend};
 use sqlx::PgPool;
@@ -537,15 +539,12 @@ async fn test_set_warehouse_status_reactivate(pool: PgPool) {
     assert_eq!(updated_warehouse.status, WarehouseStatus::Active);
     assert_eq!(*updated_warehouse.version, *version + 1);
 
-    let warehouse = PostgresBackend::get_warehouse_by_id_cache_aware(
+    let warehouse = stored_warehouse(
+        ctx.v1_state.catalog.clone(),
         warehouse_resp.warehouse_id,
         WarehouseStatus::active(),
-        CachePolicy::Skip,
-        ctx.v1_state.catalog.clone(),
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await;
 
     assert_eq!(warehouse.status, WarehouseStatus::Active);
     assert_eq!(*warehouse.version, *version + 1);
@@ -617,6 +616,12 @@ async fn test_update_storage_profile(pool: PgPool) {
         .await;
 
     let new_secret_id = SecretId::from(Uuid::now_v7());
+    let before = stored_warehouse(
+        ctx.v1_state.catalog.clone(),
+        warehouse_resp.warehouse_id,
+        WarehouseStatus::active(),
+    )
+    .await;
     let mut transaction = WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
         .await
         .unwrap();
@@ -624,6 +629,7 @@ async fn test_update_storage_profile(pool: PgPool) {
     // Update storage profile with a secret
     let updated_warehouse = PostgresBackend::update_storage_profile(
         warehouse_resp.warehouse_id,
+        before.version,
         storage_profile.clone(),
         Some(new_secret_id),
         &mut transaction,
@@ -639,18 +645,89 @@ async fn test_update_storage_profile(pool: PgPool) {
     );
 
     // Verify the update persisted
-    let warehouse = PostgresBackend::get_warehouse_by_id_cache_aware(
+    let warehouse = stored_warehouse(
+        ctx.v1_state.catalog.clone(),
         warehouse_resp.warehouse_id,
         WarehouseStatus::active(),
-        CachePolicy::Skip,
-        ctx.v1_state.catalog.clone(),
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await;
 
     assert_eq!(warehouse.storage_secret_id, Some(new_secret_id));
     assert_eq!(*warehouse.version, 1);
+}
+
+/// A storage profile write with a stale version fails and changes nothing.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_update_storage_profile_refuses_stale_version(pool: PgPool) {
+    use lakekeeper::service::{
+        UpdateWarehouseStorageProfileError,
+        storage::{MemoryProfile, StorageProfile, storage_layout::StorageLayout},
+    };
+
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(memory_io_profile())
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse_resp.warehouse_id;
+    let catalog = ctx.v1_state.catalog.clone();
+    let secret_id = create_s3_test_secret(&ctx.v1_state.secrets).await;
+
+    let stale = stored_warehouse(catalog.clone(), warehouse_id, WarehouseStatus::active()).await;
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(catalog.clone())
+        .await
+        .unwrap();
+    PostgresBackend::update_storage_profile(
+        warehouse_id,
+        stale.version,
+        memory_io_profile(),
+        Some(secret_id),
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let current = stored_warehouse(catalog.clone(), warehouse_id, WarehouseStatus::active()).await;
+    assert_eq!(*current.version, *stale.version + 1);
+
+    let mut other_profile = MemoryProfile::default();
+    other_profile.settings.storage_layout =
+        Some(StorageLayout::try_new_flat("{uuid}".to_string()).unwrap());
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(catalog.clone())
+        .await
+        .unwrap();
+    let err = PostgresBackend::update_storage_profile(
+        warehouse_id,
+        stale.version,
+        StorageProfile::from(other_profile),
+        None,
+        &mut transaction,
+    )
+    .await
+    .unwrap_err();
+    transaction.rollback().await.unwrap();
+    assert!(
+        matches!(
+            err,
+            UpdateWarehouseStorageProfileError::WarehouseConcurrentUpdate(_)
+        ),
+        "{err:?}"
+    );
+    let err = ErrorModel::from(err);
+    assert_eq!(err.code, 409);
+    assert_eq!(err.r#type, "ConcurrentUpdateError");
+    assert_eq!(
+        err.message,
+        format!("Warehouse {warehouse_id} was changed by another request. Retry the request.")
+    );
+
+    let after = stored_warehouse(catalog, warehouse_id, WarehouseStatus::active()).await;
+    assert_eq!(after.storage_profile, current.storage_profile);
+    assert_eq!(after.storage_secret_id, Some(secret_id));
+    assert_eq!(after.version, current.version);
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -752,6 +829,7 @@ async fn test_operations_on_nonexistent_warehouse(pool: PgPool) {
         .unwrap();
     let result = PostgresBackend::update_storage_profile(
         non_existent_id,
+        WarehouseVersion::new(0),
         storage_profile.clone(),
         None,
         &mut transaction,
@@ -986,15 +1064,12 @@ async fn test_cache_policy_skip_bypasses_cache(pool: PgPool) {
     .unwrap();
     assert_eq!(cached_warehouse.version, original_warehouse.version);
 
-    let warehouse_fresh = PostgresBackend::get_warehouse_by_id_cache_aware(
+    let warehouse_fresh = stored_warehouse(
+        ctx.v1_state.catalog.clone(),
         warehouse_resp.warehouse_id,
         WarehouseStatus::active(),
-        CachePolicy::Skip,
-        ctx.v1_state.catalog.clone(),
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await;
 
     assert_eq!(*warehouse_fresh.version, *original_warehouse.version + 1);
     assert_eq!(
@@ -1086,6 +1161,7 @@ async fn test_version_not_updated_if_nothing_changed(pool: PgPool) {
         .unwrap();
     let updated_warehouse = PostgresBackend::update_storage_profile(
         warehouse_resp.warehouse_id,
+        warehouse_before.version,
         storage_profile.clone(),
         None,
         &mut transaction,
@@ -1098,15 +1174,12 @@ async fn test_version_not_updated_if_nothing_changed(pool: PgPool) {
     assert_eq!(*updated_warehouse.warehouse.version, original_version);
 
     // Verify from cache
-    let warehouse_after = PostgresBackend::get_warehouse_by_id_cache_aware(
+    let warehouse_after = stored_warehouse(
+        ctx.v1_state.catalog.clone(),
         warehouse_resp.warehouse_id,
         WarehouseStatus::active(),
-        CachePolicy::Skip,
-        ctx.v1_state.catalog.clone(),
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await;
 
     assert_eq!(*warehouse_after.version, original_version);
 }
@@ -1532,7 +1605,7 @@ async fn test_create_managed_warehouse_requires_instance_admin(pool: PgPool) {
 }
 
 /// Every spec-mutating management endpoint enforces the managed-by lock. Drives
-/// all seven against a managed warehouse as a non-admin (whom AllowAll would
+/// all eight against a managed warehouse as a non-admin (whom AllowAll would
 /// otherwise authorize) and asserts each is rejected with `WarehouseManaged`.
 /// Guards against a new mutation endpoint silently skipping the lock — the
 /// `is_spec_mutation` classification and the per-handler guard call must not
@@ -1621,6 +1694,15 @@ async fn test_all_spec_mutations_blocked_on_managed_warehouse(pool: PgPool) {
                 storage_profile: storage_profile.clone(),
                 storage_credential: None,
             },
+            ctx.clone(),
+            non_admin.clone(),
+        )
+    );
+    assert_locked!(
+        "update_storage_settings",
+        ApiServer::update_storage_settings(
+            warehouse_id,
+            StorageSettingsPatch::from_json(serde_json::json!({"type": "memory"})).unwrap(),
             ctx.clone(),
             non_admin.clone(),
         )
@@ -2036,7 +2118,7 @@ async fn test_create_warehouse_concurrent_requested_id(pool: PgPool) {
 /// already succeeded.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_delete_warehouse_deletes_its_storage_secret(pool: PgPool) {
-    use lakekeeper::service::{SecretStore as _, storage::StorageCredential};
+    use lakekeeper::service::SecretStore as _;
 
     let storage_profile = memory_io_profile();
     let (ctx, _) = SetupTestCatalog::builder()
@@ -2048,21 +2130,7 @@ async fn test_delete_warehouse_deletes_its_storage_secret(pool: PgPool) {
         .setup()
         .await;
 
-    let credential: StorageCredential = serde_json::from_str(
-        r#"{
-            "type": "s3",
-            "credential-type": "access-key",
-            "access-key-id": "placeholder-access-key",
-            "secret-access-key": "placeholder-secret-key"
-        }"#,
-    )
-    .unwrap();
-    let secret_id = ctx
-        .v1_state
-        .secrets
-        .create_storage_secret(credential)
-        .await
-        .unwrap();
+    let secret_id = create_s3_test_secret(&ctx.v1_state.secrets).await;
     // Pin the premise: the assertion after the delete is only meaningful if the
     // secret was resolvable to begin with.
     ctx.v1_state
@@ -2116,7 +2184,7 @@ async fn test_delete_warehouse_deletes_its_storage_secret(pool: PgPool) {
 /// credential is stored.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_create_warehouse_conflict_deletes_the_new_secret(pool: PgPool) {
-    use lakekeeper::service::{SecretStore as _, storage::StorageCredential};
+    use lakekeeper::service::SecretStore as _;
 
     let storage_profile = memory_io_profile();
     let (ctx, _) = SetupTestCatalog::builder()
@@ -2128,15 +2196,7 @@ async fn test_create_warehouse_conflict_deletes_the_new_secret(pool: PgPool) {
         .setup()
         .await;
 
-    let credential: StorageCredential = serde_json::from_str(
-        r#"{
-            "type": "s3",
-            "credential-type": "access-key",
-            "access-key-id": "placeholder-access-key",
-            "secret-access-key": "placeholder-secret-key"
-        }"#,
-    )
-    .unwrap();
+    let credential = s3_test_credential();
     let warehouse_id = WarehouseId::new_random();
 
     // First create takes the id and stores its own credential.
