@@ -936,6 +936,36 @@ async fn an_empty_block_the_parser_stops_at_is_a_parse_error() {
     );
 }
 
+/// The parser reads as many records as a block's count says, and drops the ones after them.
+#[tokio::test]
+async fn records_past_the_count_of_a_block_the_parser_reads_are_a_parse_error() {
+    let bytes = manifest(
+        &FileIO::new_with_memory(),
+        FormatVersion::V2,
+        DataContentType::Data,
+        Partitioning::Mixed,
+        9,
+    )
+    .await;
+    let invalid_names = with_schema(&reencoded(&bytes, Codec::Null), |schema| {
+        rename_fields(schema, &[("c1_day", "c1.day"), ("c5", "größe")]);
+    });
+    for manifest in [parser_only_manifest(Codec::Null).await, invalid_names] {
+        assert_eq!(visited(&manifest).unwrap(), parsed(&bytes));
+        let mut expected = String::new();
+        let extended = with_blocks(&manifest, |blocks| {
+            let (count, block) = &mut blocks[0];
+            expected = format!(
+                "a block holds {} bytes after its {count} records",
+                block.len()
+            );
+            block.extend(block.clone());
+        });
+
+        assert_eq!(parse_reason(visited(&extended)), expected);
+    }
+}
+
 #[tokio::test]
 async fn a_block_the_parser_would_inflate_past_the_limit_is_a_parse_error() {
     let manifest = parser_only_manifest(Codec::Deflate(DeflateSettings::default())).await;
