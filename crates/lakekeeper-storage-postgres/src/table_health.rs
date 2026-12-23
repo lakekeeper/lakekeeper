@@ -340,12 +340,11 @@ pub(crate) async fn set_health_enumerated(
 ) -> Result<()> {
     sqlx::query!(
         r#"
-        INSERT INTO health_warehouse (warehouse_id, enumerated_version, enumerated_at)
+        INSERT INTO health_warehouse (warehouse_id, queued_version, queued_at)
         VALUES ($1, $2, now())
         ON CONFLICT (warehouse_id) DO UPDATE SET
-            enumerated_version = greatest(health_warehouse.enumerated_version,
-                                          excluded.enumerated_version),
-            enumerated_at = excluded.enumerated_at
+            queued_version = greatest(health_warehouse.queued_version, excluded.queued_version),
+            queued_at = excluded.queued_at
         "#,
         *warehouse_id,
         version,
@@ -379,7 +378,7 @@ pub(crate) async fn list_warehouses_to_enumerate(
         FROM warehouse w
         LEFT JOIN health_warehouse h ON h.warehouse_id = w.warehouse_id
         LEFT JOIN task_config c ON c.warehouse_id = w.warehouse_id AND c.queue_name = $2
-        WHERE h.warehouse_id IS NULL OR h.enumerated_version < $1
+        WHERE h.warehouse_id IS NULL OR h.queued_version < $1
         "#,
         version,
         table_health_queue::QUEUE_NAME.as_str(),

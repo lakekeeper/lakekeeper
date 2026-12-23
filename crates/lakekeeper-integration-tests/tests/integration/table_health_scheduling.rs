@@ -1157,9 +1157,9 @@ async fn enumeration_tasks(pool: &PgPool) -> Vec<(Uuid, DateTime<Utc>, serde_jso
 }
 
 /// The measurement version the warehouse's tables were enumerated for.
-async fn enumerated_version(pool: &PgPool, warehouse_id: WarehouseId) -> Option<i32> {
+async fn queued_version(pool: &PgPool, warehouse_id: WarehouseId) -> Option<i32> {
     sqlx::query_scalar::<_, i32>(
-        "SELECT enumerated_version FROM health_warehouse WHERE warehouse_id = $1",
+        "SELECT queued_version FROM health_warehouse WHERE warehouse_id = $1",
     )
     .bind(*warehouse_id)
     .fetch_optional(pool)
@@ -1244,7 +1244,7 @@ async fn test_enumeration_schedules_the_tables_to_measure(pool: PgPool) {
     assert!(final_due >= before + chrono::TimeDelta::hours(24));
     assert!(final_due <= after + chrono::TimeDelta::hours(24));
     assert_eq!(
-        enumerated_version(&pool, setup.warehouse_id).await,
+        queued_version(&pool, setup.warehouse_id).await,
         Some(MEASUREMENT_VERSION)
     );
 }
@@ -1295,7 +1295,7 @@ async fn test_final_enumeration_follows_the_switches(pool: PgPool) {
         vec![*on]
     );
     assert_eq!(enumeration_tasks(&pool).await, vec![]);
-    assert_eq!(enumerated_version(&pool, setup.warehouse_id).await, None);
+    assert_eq!(queued_version(&pool, setup.warehouse_id).await, None);
 }
 
 /// Turning the warehouse switch on schedules the first pass of an enumeration, due at once.
@@ -1335,7 +1335,7 @@ async fn test_server_start_enumerates_warehouses(pool: PgPool) {
     let (_, enumerated, _) = warehouse.additional_warehouses[0].clone();
     let (_, off, _) = warehouse.additional_warehouses[1].clone();
     sqlx::query(
-        "INSERT INTO health_warehouse (warehouse_id, enumerated_version, enumerated_at) \
+        "INSERT INTO health_warehouse (warehouse_id, queued_version, queued_at) \
          VALUES ($1, $2, now())",
     )
     .bind(*enumerated)
@@ -1582,8 +1582,7 @@ async fn targets(setup: &Setup, registry: &TaskQueueRegistry) -> TableHealthTarg
     .unwrap()
 }
 
-/// The defaults apply without a saved config. A saved config sets the targets it declares. If two
-/// queues set the same target, the first queue by name wins.
+/// The defaults apply without a saved config. Each saved config sets the targets it declares.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_warehouse_health_targets_come_from_the_saved_queue_configs(pool: PgPool) {
     let setup = setup(pool).await;
@@ -1611,13 +1610,13 @@ async fn test_warehouse_health_targets_come_from_the_saved_queue_configs(pool: P
     save_config(
         &setup,
         &TARGETS_QUEUE_A,
-        serde_json::json!({"file-size-bytes": 2000, "max-snapshot-age-ms": 3000}),
+        serde_json::json!({"max-snapshot-age-ms": 3000}),
     )
     .await;
     assert_eq!(
         targets(&setup, &registry).await,
         TableHealthTargets {
-            file_size_bytes: 2000,
+            file_size_bytes: 1000,
             retention: ExpireSnapshotsSettings {
                 default_max_snapshot_age_ms: 3000,
                 ..ExpireSnapshotsSettings::default()
@@ -1628,30 +1627,29 @@ async fn test_warehouse_health_targets_come_from_the_saved_queue_configs(pool: P
     );
 }
 
-/// A saved config that its queue cannot parse sets nothing; the other queues still apply.
+/// The defaults don't stand in for a saved config that its queue cannot parse.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_warehouse_health_targets_ignore_a_config_that_cannot_be_parsed(pool: PgPool) {
+async fn test_warehouse_health_targets_fail_on_a_config_that_cannot_be_parsed(pool: PgPool) {
     let setup = setup(pool).await;
     let registry = registry_with_targets(&setup).await;
     save_config(
         &setup,
         &TARGETS_QUEUE_A,
-        serde_json::json!({"file-size-bytes": "large", "max-snapshot-age-ms": 3000}),
-    )
-    .await;
-    save_config(
-        &setup,
-        &TARGETS_QUEUE_B,
-        serde_json::json!({"min-snapshots-to-expire": 7}),
+        serde_json::json!({"file-size-bytes": "large"}),
     )
     .await;
 
+    let err = warehouse_health_targets::<PostgresBackend>(
+        &registry.registered_task_queues(),
+        setup.warehouse_id,
+        setup.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap_err();
+
     assert_eq!(
-        targets(&setup, &registry).await,
-        TableHealthTargets {
-            min_snapshots_to_expire: 7,
-            ..TableHealthTargets::default()
-        }
+        (err.error.code, err.error.r#type.as_str()),
+        (500, "TaskConfigDeserializeError")
     );
 }
 

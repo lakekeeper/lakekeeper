@@ -40,55 +40,19 @@ pub struct TableHealthTargetOverrides {
 }
 
 impl TableHealthTargetOverrides {
-    /// Take each target of `other` that `self` does not set. Returns the names of the targets
-    /// that both set, where `self` keeps its value.
+    /// Each target of `self`, or that of `other` where `self` does not set one.
     #[must_use]
-    pub fn fill_from(&mut self, other: Self) -> Vec<&'static str> {
-        fn fill<T>(target: &mut Option<T>, other: Option<T>) -> bool {
-            let both = target.is_some() && other.is_some();
-            if target.is_none() {
-                *target = other;
-            }
-            both
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            file_size_bytes: self.file_size_bytes.or(other.file_size_bytes),
+            manifest_size_bytes: self.manifest_size_bytes.or(other.manifest_size_bytes),
+            max_snapshot_age_ms: self.max_snapshot_age_ms.or(other.max_snapshot_age_ms),
+            min_snapshots_to_keep: self.min_snapshots_to_keep.or(other.min_snapshots_to_keep),
+            max_ref_age_ms: self.max_ref_age_ms.or(other.max_ref_age_ms),
+            min_snapshots_to_expire: self
+                .min_snapshots_to_expire
+                .or(other.min_snapshots_to_expire),
         }
-
-        let Self {
-            file_size_bytes,
-            manifest_size_bytes,
-            max_snapshot_age_ms,
-            min_snapshots_to_keep,
-            max_ref_age_ms,
-            min_snapshots_to_expire,
-        } = other;
-        [
-            (
-                "file-size-bytes",
-                fill(&mut self.file_size_bytes, file_size_bytes),
-            ),
-            (
-                "manifest-size-bytes",
-                fill(&mut self.manifest_size_bytes, manifest_size_bytes),
-            ),
-            (
-                "max-snapshot-age-ms",
-                fill(&mut self.max_snapshot_age_ms, max_snapshot_age_ms),
-            ),
-            (
-                "min-snapshots-to-keep",
-                fill(&mut self.min_snapshots_to_keep, min_snapshots_to_keep),
-            ),
-            (
-                "max-ref-age-ms",
-                fill(&mut self.max_ref_age_ms, max_ref_age_ms),
-            ),
-            (
-                "min-snapshots-to-expire",
-                fill(&mut self.min_snapshots_to_expire, min_snapshots_to_expire),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(name, both)| both.then_some(name))
-        .collect()
     }
 }
 
@@ -171,28 +135,22 @@ mod tests {
     }
 
     #[test]
-    fn the_first_value_of_a_target_wins_and_the_second_is_named() {
-        let mut overrides = TableHealthTargetOverrides {
+    fn or_fills_only_the_targets_that_are_not_set() {
+        let some = TableHealthTargetOverrides {
             file_size_bytes: Some(10),
             max_ref_age_ms: Some(50),
             ..TableHealthTargetOverrides::default()
         };
 
         assert_eq!(
-            overrides.fill_from(ALL),
-            ["file-size-bytes", "max-ref-age-ms"]
-        );
-        assert_eq!(
-            overrides,
+            some.or(ALL),
             TableHealthTargetOverrides {
                 file_size_bytes: Some(10),
                 max_ref_age_ms: Some(50),
                 ..ALL
             }
         );
-        assert_eq!(
-            overrides.fill_from(TableHealthTargetOverrides::default()),
-            Vec::<&str>::new()
-        );
+        assert_eq!(TableHealthTargetOverrides::default().or(ALL), ALL);
+        assert_eq!(ALL.or(TableHealthTargetOverrides::default()), ALL);
     }
 }

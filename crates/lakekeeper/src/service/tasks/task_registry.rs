@@ -127,7 +127,9 @@ type EffectiveConfigFn = fn(serde_json::Value) -> Option<serde_json::Value>;
 /// The table health targets a saved config sets, see [`TaskConfig::table_health_targets`]. An
 /// error if the config cannot be parsed.
 pub(crate) type TableHealthTargetsFn =
-    fn(serde_json::Value) -> serde_json::Result<TableHealthTargetOverrides>;
+    fn(
+        serde_json::Value,
+    ) -> Result<TableHealthTargetOverrides, iceberg_ext::catalog::rest::ErrorModel>;
 
 #[derive(Clone)]
 struct RegisteredQueue {
@@ -600,7 +602,7 @@ impl TaskQueueRegistry {
             serde_json::to_value(config.effective()).ok()
         };
         let table_health_targets_fn: TableHealthTargetsFn =
-            |raw_config| serde_json::from_value::<T>(raw_config).map(|c| c.table_health_targets());
+            |raw_config| Ok(parse_queue_config::<T>(raw_config)?.table_health_targets());
         let schedule_eligibility_fn: ScheduleEligibilityFn =
             Arc::new(|raw_config, entity_props, entity| {
                 let config = parse_queue_config::<T>(raw_config)?;

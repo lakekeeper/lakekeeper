@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO health_warehouse (warehouse_id, queued_version, queued_at)\n        VALUES ($1, $2, now())\n        ON CONFLICT (warehouse_id) DO UPDATE SET\n            queued_version = greatest(health_warehouse.queued_version, excluded.queued_version),\n            queued_at = excluded.queued_at\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6d9e34a5753bf052df37dbd33d852574c6909085c643742751bbbba16afab93"
+}

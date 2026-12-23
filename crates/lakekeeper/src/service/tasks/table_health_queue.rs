@@ -27,10 +27,10 @@ use utoipa::{PartialSchema, ToSchema};
 
 use super::{
     CancelTasksFilter, FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope,
-    RetryDecision, ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData,
-    TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration,
-    UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
-    table_health_enumeration_queue,
+    RegisteredTaskQueues, RetryDecision, ScheduleTaskMetadata, SpecializedTask, TaskCheckState,
+    TaskConfig, TaskData, TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry,
+    UserConfiguration, UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat,
+    retry_backoff, table_health_enumeration_queue,
 };
 use crate::{
     CONFIG, CancellationToken, WarehouseId,
@@ -855,11 +855,11 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
 
 /// The targets that table health judges the warehouse's tables by: what the saved configs of the
 /// registered queues declare ([`TaskConfig::table_health_targets`]), and the default where none
-/// declares a value. If two queues declare the same target, the first queue by name wins. A
-/// config that cannot be parsed declares nothing.
+/// declares a value.
 ///
 /// # Errors
-/// Returns an error if a config cannot be read from the store.
+/// Returns an error if a config cannot be read from the store or cannot be parsed: with the
+/// defaults, health would judge the tables by other values than their maintenance.
 pub async fn warehouse_health_targets<C: CatalogStore>(
     queues: &RegisteredTaskQueues,
     warehouse_id: WarehouseId,
@@ -873,26 +873,9 @@ pub async fn warehouse_health_targets<C: CatalogStore>(
         else {
             continue;
         };
-        let declared = match table_health_targets(saved.queue_config.config) {
-            Ok(declared) => declared,
-            Err(e) => {
-                tracing::warn!(
-                    %warehouse_id,
-                    "Table health ignores the saved config of queue `{queue_name}`, which cannot \
-                     be parsed: {e}"
-                );
-                continue;
-            }
-        };
-        let already_set = overrides.fill_from(declared);
-        if !already_set.is_empty() {
-            tracing::warn!(
-                %warehouse_id,
-                "Table health ignores table health targets of queue `{queue_name}` that another queue \
-                 also sets: {}",
-                already_set.join(", ")
-            );
-        }
+        let declared =
+            table_health_targets(saved.queue_config.config).map_err(IcebergErrorResponse::from)?;
+        overrides = overrides.or(declared);
     }
     Ok(overrides.into())
 }
