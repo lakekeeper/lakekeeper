@@ -1414,6 +1414,10 @@
           "type": "string",
           "description": "The containing warehouse."
         },
+        "warehouse_name": {
+          "type": "string",
+          "description": "The warehouse's name, as the request gave it."
+        },
         "namespace": {
           "type": "string",
           "description": "The namespace's name, its levels joined by `.`."

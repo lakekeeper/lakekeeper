@@ -324,13 +324,14 @@ New keys may be added in any minor version. On operation records, `context` has 
 
 Each entity has an `entity_type` and the fields that identify it. `entity_type` is one of `server`, `project`, `warehouse`, `namespace`, `table`, `view`, `task`, `role`, `user`, `generic-table` or `tag`.
 
-Which fields appear depends on the entity type and on what the request gave. A field with no value is left out, never written empty. Every value is a string.
+Which fields appear depends on the entity type and on what the request gave. A field with no value is left out. A name field holds the name as the request gave it, which can be empty. Every value is a string.
 
 | Field                | Description                                                        |
 |----------------------|--------------------------------------------------------------------|
 | `server_id`          | The server                                                         |
 | `project_id`         | The containing project                                             |
 | `warehouse_id`       | The containing warehouse                                           |
+| `warehouse_name`     | Warehouse name, as the request gave it                             |
 | `namespace`          | Namespace name, dot-joined for nested namespaces                   |
 | `namespace_id`       | Namespace identifier                                               |
 | `table`              | Table name, qualified by its namespace                             |
