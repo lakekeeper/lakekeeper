@@ -7,21 +7,35 @@
 //! attribute provides. The tests vend from an S3-compatible store with STS, configured
 //! through the `LAKEKEEPER_TEST__S3_*` variables.
 
+mod no_record;
 mod routes;
 
 use std::{sync::Arc, time::Duration};
 
 use iceberg::{NamespaceIdent, TableIdent};
+use iceberg_ext::catalog::rest::LoadTableResult;
 use lakekeeper::{
     api::{
-        ApiContext,
-        iceberg::v1::{NamespaceParameters, Prefix, TableParameters},
+        ApiContext, RequestMetadata,
+        iceberg::v1::{
+            NamespaceParameters, Prefix, TableParameters,
+            tables::{
+                DataAccess, DataAccessMode, LoadTableRequest, LoadTableResultOrNotModified,
+                TablesService as _,
+            },
+        },
         management::v1::warehouse::TabularDeleteProfile,
     },
     audit::record_vended_credentials_in_tests,
-    service::{State, authz::Authorizer, events::backends::audit::AuditEventListener},
+    server::CatalogServer,
+    service::{
+        State, authz::Authorizer, events::backends::audit::AuditEventListener,
+        idempotency::IdempotencyKey,
+    },
 };
-use lakekeeper_integration_tests::{create_ns, s3_compatible_profile, setup_simple};
+use lakekeeper_integration_tests::{
+    create_ns, create_table_request, random_request_metadata, s3_compatible_profile, setup_simple,
+};
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -106,20 +120,43 @@ struct Fixture<A: Authorizer> {
     ctx: Ctx<A>,
     prefix: String,
     logs: CapturedLogs,
-    _guard: tracing::subscriber::DefaultGuard,
+    /// The audit log's subscriber on this thread, or `None` while audit is disabled.
+    _guard: Option<tracing::subscriber::DefaultGuard>,
 }
 
 impl<A: Authorizer> Fixture<A> {
     /// A warehouse on the S3-compatible store with STS, the namespace [`NAMESPACE`], and an
     /// audit listener whose log this fixture captures, with vend records switched on.
     async fn new(pool: PgPool, authorizer: A) -> Self {
-        record_vended_credentials_in_tests();
         let logs = CapturedLogs::default();
         let guard = tracing::subscriber::set_default(
             lakekeeper::audit::log_format(false)
                 .with_writer(logs.clone())
                 .finish(),
         );
+        let fixture = Self::set_up(pool, authorizer, logs, Some(guard)).await;
+        fixture
+            .ctx
+            .v1_state
+            .events
+            .append(Arc::new(AuditEventListener::default()))
+            .await;
+        fixture
+    }
+
+    /// As [`Self::new`], but with no subscriber on this thread and no audit listener. No
+    /// subscriber keeps the audit target, so [`lakekeeper::audit::enabled`] is false.
+    async fn with_audit_disabled(pool: PgPool, authorizer: A) -> Self {
+        Self::set_up(pool, authorizer, CapturedLogs::default(), None).await
+    }
+
+    async fn set_up(
+        pool: PgPool,
+        authorizer: A,
+        logs: CapturedLogs,
+        guard: Option<tracing::subscriber::DefaultGuard>,
+    ) -> Self {
+        record_vended_credentials_in_tests();
         let (profile, credential) = s3_compatible_profile();
         let (ctx, warehouse) = setup_simple(
             pool,
@@ -130,10 +167,6 @@ impl<A: Authorizer> Fixture<A> {
             None,
         )
         .await;
-        ctx.v1_state
-            .events
-            .append(Arc::new(AuditEventListener::default()))
-            .await;
         let prefix = warehouse.warehouse_id.to_string();
         create_ns(ctx.clone(), prefix.clone(), NAMESPACE.to_string()).await;
         Self {
@@ -157,4 +190,57 @@ impl<A: Authorizer> Fixture<A> {
             table: TableIdent::new(NamespaceIdent::new(NAMESPACE.to_string()), name.to_string()),
         }
     }
+
+    /// Creates the table `name` with client-managed access, so the create vends nothing.
+    async fn create_client_managed_table(&self, name: &str) -> LoadTableResult {
+        CatalogServer::create_table(
+            self.namespace(),
+            create_table_request(Some(name.to_string()), Some(false)),
+            DataAccessMode::ClientManaged,
+            self.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .expect("create table")
+    }
+
+    async fn load_table(
+        &self,
+        name: &str,
+        data_access: impl Into<DataAccessMode>,
+    ) -> LoadTableResult {
+        let response = CatalogServer::load_table(
+            self.table(name),
+            LoadTableRequest::builder()
+                .data_access(data_access.into())
+                .build(),
+            self.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .expect("load table");
+        match response {
+            LoadTableResultOrNotModified::LoadTableResult(result) => result,
+            LoadTableResultOrNotModified::NotModifiedResponse(_) => {
+                panic!("a load without an ETag is answered with the table")
+            }
+        }
+    }
+}
+
+fn vended_credentials() -> DataAccess {
+    DataAccess {
+        vended_credentials: true,
+        remote_signing: false,
+    }
+}
+
+fn with_key(key: IdempotencyKey) -> RequestMetadata {
+    let mut request_metadata = random_request_metadata();
+    request_metadata.with_idempotency_key(key);
+    request_metadata
+}
+
+fn new_key() -> IdempotencyKey {
+    IdempotencyKey::parse(&uuid::Uuid::now_v7().to_string()).expect("a valid key")
 }

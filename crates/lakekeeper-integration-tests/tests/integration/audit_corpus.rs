@@ -109,21 +109,21 @@ const EXPECTED_RECORDS: usize = 41;
 ///
 /// Generous on purpose: it is reached only when the test is already failing, so a large
 /// value costs nothing on a green run and buys tolerance on a loaded machine.
-const CAPTURE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const CAPTURE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How often to re-read while waiting. Short, because each poll is a cheap buffer read and
 /// the `await` is what lets the detached dispatch tasks run at all.
-const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+pub(super) const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// How long to keep watching after the expected count arrives, to notice an extra record.
 ///
 /// A warning, not a failure: an extra record is not a contract violation — it is checked by
 /// the same rules as the others — it just means [`EXPECTED_RECORDS`] is stale.
-const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
 use sqlx::PgPool;
 
 #[derive(Clone, Default)]
-struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for CapturedLogs {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -143,7 +143,7 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
 }
 
 /// Every audit record captured so far, envelope fields stripped.
-fn audit_records(logs: &CapturedLogs) -> Vec<serde_json::Value> {
+pub(super) fn audit_records(logs: &CapturedLogs) -> Vec<serde_json::Value> {
     let bytes = logs.0.lock().expect("log buffer poisoned").clone();
     String::from_utf8(bytes)
         .expect("log output is utf-8")

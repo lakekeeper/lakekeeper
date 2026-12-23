@@ -5,34 +5,29 @@ mod s3_compat_integration_tests {
     use std::collections::HashMap;
 
     use iceberg::NamespaceIdent;
-    use iceberg_ext::catalog::rest::{LoadTableResult, RegisterTableRequest, StorageCredential};
+    use iceberg_ext::catalog::rest::{RegisterTableRequest, StorageCredential};
     use lakekeeper::{
         api::{
-            RequestMetadata,
             data::v1::generic_tables::{
                 CreateGenericTableRequest, GenericTableParameters, GenericTableService as _,
                 LoadGenericTableCredentialsRequest,
             },
             iceberg::v1::{
                 NamespaceParameters, Prefix,
-                tables::{
-                    DataAccess, DataAccessMode, LoadTableCredentialsRequest, LoadTableRequest,
-                    LoadTableResultOrNotModified, TablesService as _,
-                },
+                tables::{DataAccess, LoadTableCredentialsRequest, TablesService as _},
             },
         },
         server::CatalogServer,
         service::{
             GenericTableFormat,
             authz::{AllowAllAuthorizer, Authorizer, CatalogTableAction, tests::HidingAuthorizer},
-            idempotency::IdempotencyKey,
         },
     };
     use lakekeeper_integration_tests::{create_table_request, drop_table, random_request_metadata};
     use serde_json::Value;
     use sqlx::PgPool;
 
-    use crate::{Fixture, NAMESPACE};
+    use crate::{Fixture, NAMESPACE, new_key, vended_credentials, with_key};
 
     /// [`NAMESPACE`] in other upper and lower case than stored, as some requests spell it.
     const REQUESTED_NAMESPACE: &str = "VEND_NS";
@@ -45,55 +40,6 @@ mod s3_compat_integration_tests {
                 namespace: NamespaceIdent::new(REQUESTED_NAMESPACE.to_string()),
             }
         }
-
-        /// Creates the table `name` with client-managed access, so the create vends nothing.
-        async fn create_client_managed_table(&self, name: &str) -> LoadTableResult {
-            CatalogServer::create_table(
-                self.namespace(),
-                create_table_request(Some(name.to_string()), Some(false)),
-                DataAccessMode::ClientManaged,
-                self.ctx.clone(),
-                random_request_metadata(),
-            )
-            .await
-            .expect("create table")
-        }
-
-        async fn load_table(&self, name: &str, data_access: DataAccess) -> LoadTableResult {
-            let response = CatalogServer::load_table(
-                self.table(name),
-                LoadTableRequest::builder()
-                    .data_access(data_access.into())
-                    .build(),
-                self.ctx.clone(),
-                random_request_metadata(),
-            )
-            .await
-            .expect("load table");
-            match response {
-                LoadTableResultOrNotModified::LoadTableResult(result) => result,
-                LoadTableResultOrNotModified::NotModifiedResponse(_) => {
-                    panic!("a load without an ETag is answered with the table")
-                }
-            }
-        }
-    }
-
-    fn vended_credentials() -> DataAccess {
-        DataAccess {
-            vended_credentials: true,
-            remote_signing: false,
-        }
-    }
-
-    fn with_key(key: IdempotencyKey) -> RequestMetadata {
-        let mut request_metadata = random_request_metadata();
-        request_metadata.with_idempotency_key(key);
-        request_metadata
-    }
-
-    fn new_key() -> IdempotencyKey {
-        IdempotencyKey::parse(&uuid::Uuid::now_v7().to_string()).expect("a valid key")
     }
 
     /// The route, the kind of table and the storage permissions a vend record names.

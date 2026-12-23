@@ -16,6 +16,7 @@
 mod authz_helper;
 mod internal_helper;
 mod pagination_macro; // exports `impl_pagination_tests!` via `#[macro_export]`
+pub mod postgres_proxy;
 mod view_owner_helper;
 pub use authz_helper::*;
 pub use internal_helper::*;

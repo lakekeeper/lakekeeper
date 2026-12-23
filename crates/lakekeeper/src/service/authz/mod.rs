@@ -4716,6 +4716,8 @@ pub mod tests {
         api_role_providers: ApiRoleProviders,
         /// Error type the `create_role` hook fails with, as a 409. `None` lets it pass.
         create_role_rejection: Option<&'static str>,
+        /// Error type the `create_table` hook fails with, as a 409. `None` lets it pass.
+        create_table_rejection: Option<&'static str>,
         /// Report an empty grant store of its own from [`Authorizer::grants`], as
         /// OpenFGA does. `false` keeps grants in the catalog.
         own_grant_store: bool,
@@ -4827,6 +4829,7 @@ pub mod tests {
                 managed_role_providers: HashSet::new(),
                 api_role_providers: ApiRoleProviders::AnyUnmanaged,
                 create_role_rejection: None,
+                create_table_rejection: None,
                 own_grant_store: false,
                 unsupported_project_listing: false,
                 check_hook: None,
@@ -4951,6 +4954,13 @@ pub mod tests {
         #[must_use]
         pub fn with_create_role_rejection(mut self, error_type: &'static str) -> Self {
             self.create_role_rejection = Some(error_type);
+            self
+        }
+
+        /// Make the `create_table` hook fail with a 409 of type `error_type`.
+        #[must_use]
+        pub fn with_create_table_rejection(mut self, error_type: &'static str) -> Self {
+            self.create_table_rejection = Some(error_type);
             self
         }
 
@@ -5819,7 +5829,15 @@ pub mod tests {
                 .lock()
                 .unwrap()
                 .push(TableHook::Created(table_id));
-            Ok(())
+            match self.create_table_rejection {
+                Some(error_type) => Err(iceberg_ext::catalog::rest::ErrorModel::conflict(
+                    "Rejected by the test authorizer",
+                    error_type,
+                    None,
+                )
+                .into()),
+                None => Ok(()),
+            }
         }
 
         async fn delete_table(&self, _warehouse_id: WarehouseId, table_id: TableId) -> Result<()> {
