@@ -113,7 +113,8 @@ pub async fn drop_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
 
     match delete_profile {
         TabularDeleteProfile::Hard {} => {
-            let location = C::drop_tabular(warehouse_id, view_id, force, t.transaction()).await?;
+            let location =
+                C::drop_tabular(warehouse_id, view_id, force, None, t.transaction()).await?;
 
             if purge_requested {
                 TabularPurgeTask::schedule_task::<C>(

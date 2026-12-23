@@ -786,9 +786,12 @@ async fn register_overwrite_with_the_same_table_in_soft_deletion_warehouse_needs
     let table_id = s.table("t").await;
     s.authz.block_action(MODIFY_SOFT_DELETION);
     let listener = s.listen().await;
+    let hooks_before = s.authz.table_hooks().len();
 
     s.register_overwrite("t").await.unwrap();
     assert_eq!(s.table_id("t").await, table_id);
+    // The table keeps its record in the authorizer.
+    assert_eq!(s.authz.table_hooks().split_off(hooks_before), Vec::new());
     // With the same table UUID, the drop is not recorded as forced.
     assert_eq!(listener.settled_counts(3, 0).await, (3, 0));
     let (succeeded, failed) = listener.recorded_actions();

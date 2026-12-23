@@ -4206,9 +4206,16 @@ mod tests {
         assert_eq!(stored_paths(&pool).await, expected);
 
         let mut transaction = pool.begin().await.unwrap();
-        drop_tabular(w.warehouse_id, w.t.into(), false, None, &mut transaction)
-            .await
-            .unwrap();
+        drop_tabular(
+            w.warehouse_id,
+            w.t.into(),
+            false,
+            None,
+            None,
+            &mut transaction,
+        )
+        .await
+        .unwrap();
         transaction.commit().await.unwrap();
         assert_eq!(stored_paths(&pool).await, paths(&[(*w.hr_salary, upper)]));
 

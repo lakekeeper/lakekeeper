@@ -40,7 +40,7 @@ where
 
     /// Insert an idempotency key inside the mutation transaction.
     ///
-    /// Called right before `commit()`. Uses `INSERT ... ON CONFLICT DO NOTHING`.
+    /// Uses `INSERT ... ON CONFLICT DO NOTHING`.
     /// Returns `true` if inserted (we won), `false` if conflict (another request
     /// committed the same key concurrently — caller should rollback and replay).
     async fn try_insert_idempotency_key(

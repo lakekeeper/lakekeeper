@@ -950,17 +950,25 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> std::result::Result<ViewOrTableInfo, MarkTabularAsDeletedError>;
 
-    /// Drops staged and non-staged tables and views, in active and inactive warehouses.
+    /// Drops staged and non-staged tables and views, in active and inactive warehouses. With
+    /// `expected_name`, drops the tabular only if it still has that namespace and name, and
+    /// fails with [`ConcurrentUpdateError`] if it does not.
     ///
     /// Returns the table location
     async fn drop_tabular_impl<'a>(
         warehouse_id: WarehouseId,
         tabular_id: TabularId,
         force: bool,
+        expected_name: Option<TabularName<'_>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Location, DropTabularError>;
 
     // ---------------- Table Management ----------------
+    /// Creates a table, replacing a staged table of the same name. Returns the created table,
+    /// with the properties of its metadata, and the id of the staged table it replaced.
+    ///
+    /// Writes the catalog rows only: [`InsertedTable`](crate::service::InsertedTable) creates a
+    /// table with its authorizer record, bootstrap grants and health check.
     async fn create_table_impl<'a>(
         table_creation: TableCreation<'_>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,

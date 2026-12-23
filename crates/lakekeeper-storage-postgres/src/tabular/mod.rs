@@ -18,7 +18,7 @@ use lakekeeper::{
         LocationAlreadyTaken, MarkTabularAsDeletedError, NamespaceId, NamespaceNotFound,
         ProtectedTabularDeletionWithoutForce, RenameTabularError, SearchTabularError,
         SerializationError, TableDeletionInfo, TableIdent, TableInfo, TabularAlreadyExists,
-        TabularHasRunningExpiration, TabularId, TabularIdentBorrowed, TabularNotFound,
+        TabularHasRunningExpiration, TabularId, TabularIdentBorrowed, TabularName, TabularNotFound,
         ViewDeletionInfo, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
         storage::join_location, tasks::TaskId,
     },
@@ -2165,12 +2165,14 @@ pub(crate) async fn drop_tabular(
     warehouse_id: WarehouseId,
     tabular_id: TabularId,
     force: bool,
+    expected_name: Option<TabularName<'_>>,
     required_metadata_location: Option<&Location>,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<Location, DropTabularError> {
     let location = sqlx::query!(
         r#"WITH locked_tabular AS (
-            SELECT tabular_id, protected, metadata_location, fs_location, fs_protocol
+            SELECT tabular_id, protected, metadata_location, fs_location, fs_protocol,
+                ($6::uuid IS NULL OR (namespace_id = $6 AND name = $7)) AS has_expected_name
             FROM tabular
             WHERE tabular_id = $2
                 AND warehouse_id = $1
@@ -2184,6 +2186,7 @@ pub(crate) async fn drop_tabular(
                 SELECT tabular_id FROM locked_tabular
                 WHERE ((NOT protected) OR $4)
                 AND ($5::text IS NULL OR metadata_location = $5)
+                AND has_expected_name
             )
             AND warehouse_id = $1
             RETURNING tabular_id
@@ -2193,13 +2196,16 @@ pub(crate) async fn drop_tabular(
             lt.metadata_location,
             lt.fs_protocol,
             lt.fs_location,
+            lt.has_expected_name as "has_expected_name!",
             (SELECT tabular_id FROM deleted) IS NOT NULL as "was_deleted!"
         FROM locked_tabular lt"#,
         *warehouse_id,
         *tabular_id,
         TabularType::from(tabular_id) as _,
         force,
-        required_metadata_location.map(ToString::to_string)
+        required_metadata_location.map(ToString::to_string),
+        expected_name.map(|expected| *expected.namespace_id),
+        expected_name.map(|expected| expected.name),
     )
     .fetch_one(&mut **transaction)
     .await
@@ -2217,6 +2223,12 @@ pub(crate) async fn drop_tabular(
         location.fs_location,
         location.fs_protocol
     );
+
+    if !location.has_expected_name {
+        return Err(ConcurrentUpdateError::new(warehouse_id, tabular_id)
+            .append_detail("The tabular was renamed or moved to another namespace.")
+            .into());
+    }
 
     if location.protected && !force {
         return Err(ProtectedTabularDeletionWithoutForce::new(warehouse_id, tabular_id).into());
@@ -2854,6 +2866,7 @@ mod tests {
             nonexistent_table_id,
             false,
             None,
+            None,
             &mut transaction,
         )
         .await;
@@ -2875,6 +2888,7 @@ mod tests {
             table_info.warehouse_id,
             table_info.table_id().into(),
             false, // force = false
+            None,
             Some(&table_info.metadata_location.unwrap()),
             &mut transaction,
         )
@@ -2898,6 +2912,7 @@ mod tests {
             table_info.warehouse_id,
             table_info.table_id().into(),
             true, // force = true
+            None,
             Some(&table_info.metadata_location.unwrap()),
             &mut transaction,
         )
@@ -2921,6 +2936,7 @@ mod tests {
             table_info.warehouse_id,
             table_info.table_id().into(),
             false,
+            None,
             Some(&wrong_metadata_location),
             &mut transaction,
         )
@@ -2941,6 +2957,7 @@ mod tests {
             table_info.warehouse_id,
             table_info.table_id().into(),
             false,
+            None,
             Some(&table_info.metadata_location.unwrap()),
             &mut transaction,
         )
@@ -2961,6 +2978,7 @@ mod tests {
             table_info.warehouse_id,
             table_info.table_id().into(),
             false,
+            None,
             None, // No metadata location check
             &mut transaction,
         )
@@ -2983,6 +3001,7 @@ mod tests {
             warehouse_id,
             nonexistent_view_id,
             false,
+            None,
             None,
             &mut transaction,
         )
@@ -3015,12 +3034,143 @@ mod tests {
             table_info.warehouse_id,
             table_info.table_id().into(),
             false,
+            None,
             Some(table_info.metadata_location.as_ref().unwrap()),
             &mut transaction,
         )
         .await;
 
         assert_eq!(result.unwrap(), table_info.location);
+    }
+
+    /// Drops the table of `table_info` if it has `expected_name`, and commits.
+    async fn drop_expecting(
+        pool: &sqlx::PgPool,
+        table_info: &TableInfo,
+        expected_name: TabularName<'_>,
+    ) -> Result<Location, DropTabularError> {
+        let mut transaction = pool.begin().await.unwrap();
+        let result = drop_tabular(
+            table_info.warehouse_id,
+            table_info.table_id().into(),
+            false,
+            Some(expected_name),
+            None,
+            &mut transaction,
+        )
+        .await;
+        transaction.commit().await.unwrap();
+        result
+    }
+
+    /// The ids of the tabulars stored with the id of `table_info`: empty after a drop.
+    async fn stored_ids(pool: &sqlx::PgPool, table_info: &TableInfo) -> Vec<TabularId> {
+        get_tabular_infos_by_ids(
+            table_info.warehouse_id,
+            &[table_info.table_id().into()],
+            lakekeeper::service::TabularListFlags::all(),
+            pool,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tabular| tabular.tabular_id())
+        .collect()
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_drop_tabular_with_the_expected_name_succeeds(pool: sqlx::PgPool) {
+        let table_info = setup_test_tabular(&pool, false).await;
+
+        let result = drop_expecting(
+            &pool,
+            &table_info,
+            TabularName {
+                namespace_id: table_info.namespace_id,
+                name: &table_info.canonical_ident.name,
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), table_info.location);
+        assert_eq!(stored_ids(&pool, &table_info).await, Vec::new());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_drop_tabular_expecting_another_name_is_a_concurrent_update(pool: sqlx::PgPool) {
+        let table_info = setup_test_tabular(&pool, false).await;
+
+        let result = drop_expecting(
+            &pool,
+            &table_info,
+            TabularName {
+                namespace_id: table_info.namespace_id,
+                name: "another_table",
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result.unwrap_err(),
+            DropTabularError::ConcurrentUpdateError(_)
+        ));
+        assert_eq!(
+            stored_ids(&pool, &table_info).await,
+            vec![table_info.table_id().into()]
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_drop_tabular_expecting_another_namespace_is_a_concurrent_update(
+        pool: sqlx::PgPool,
+    ) {
+        let table_info = setup_test_tabular(&pool, false).await;
+        let other_namespace = initialize_namespace(
+            CatalogState::from_pools(pool.clone(), pool.clone()),
+            table_info.warehouse_id,
+            &iceberg_ext::NamespaceIdent::from_vec(vec!["other_namespace".to_string()]).unwrap(),
+            None,
+        )
+        .await;
+
+        let result = drop_expecting(
+            &pool,
+            &table_info,
+            TabularName {
+                namespace_id: other_namespace.namespace_id(),
+                name: &table_info.canonical_ident.name,
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result.unwrap_err(),
+            DropTabularError::ConcurrentUpdateError(_)
+        ));
+        assert_eq!(
+            stored_ids(&pool, &table_info).await,
+            vec![table_info.table_id().into()]
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_drop_tabular_expecting_the_name_in_other_case_succeeds(pool: sqlx::PgPool) {
+        let table_info = setup_test_tabular(&pool, false).await;
+        let name = table_info.canonical_ident.name.to_uppercase();
+        assert_ne!(name, table_info.canonical_ident.name);
+
+        let result = drop_expecting(
+            &pool,
+            &table_info,
+            TabularName {
+                namespace_id: table_info.namespace_id,
+                name: &name,
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), table_info.location);
+        assert_eq!(stored_ids(&pool, &table_info).await, Vec::new());
     }
 
     #[lakekeeper_storage_postgres::db_test]

@@ -56,10 +56,10 @@ use lakekeeper::{
         SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
         StagedTableId, SyncFor, SyncRoleMembersError, SyncRoleMembersResult,
         SyncUserRoleAssignmentsError, SyncUserRoleAssignmentsResult, TableCommit, TableCreation,
-        TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags, Tag,
-        TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource, TagTarget,
-        TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles,
-        UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
+        TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags,
+        TabularName, Tag, TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource,
+        TagTarget, TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UniqueMembers,
+        UniqueRoles, UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
         UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
         UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
         ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
@@ -327,9 +327,18 @@ impl CatalogStore for super::PostgresBackend {
         warehouse_id: WarehouseId,
         tabular_id: TabularId,
         force: bool,
+        expected_name: Option<TabularName<'_>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Location, DropTabularError> {
-        drop_tabular(warehouse_id, tabular_id, force, None, transaction).await
+        drop_tabular(
+            warehouse_id,
+            tabular_id,
+            force,
+            expected_name,
+            None,
+            transaction,
+        )
+        .await
     }
 
     async fn get_tabular_infos_by_ident_impl(

@@ -520,7 +520,7 @@ pub(super) async fn file_io_if_empty(
 
 /// Fails if `location` holds files. A purge, and a view that moves away, remove the whole
 /// location with all files in it, so a tabular takes only an empty location.
-pub(super) async fn require_empty_location(
+pub(crate) async fn require_empty_location(
     file_io: &impl LakekeeperStorage,
     location: &Location,
 ) -> Result<()> {

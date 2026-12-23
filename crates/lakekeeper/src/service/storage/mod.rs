@@ -1415,7 +1415,7 @@ impl StorageProfile {
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
                 return Err(invalid(format!(
-                    "Provided location {other} uses the scheme `{other_scheme}`, which the S3 storage profile does not allow."
+                    "Location {other} uses the scheme `{other_scheme}`, which the S3 storage profile does not allow."
                 )));
             }
             if other_scheme != base_location.scheme() {
@@ -1427,7 +1427,7 @@ impl StorageProfile {
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
                 return Err(invalid(format!(
-                    "Provided location {other} uses the scheme `{other_scheme}`, which the ADLS storage profile does not allow."
+                    "Location {other} uses the scheme `{other_scheme}`, which the ADLS storage profile does not allow."
                 )));
             }
             if other_scheme != base_location.scheme() {
@@ -1439,7 +1439,7 @@ impl StorageProfile {
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
                 return Err(invalid(format!(
-                    "Provided location {other} uses the scheme `{other_scheme}`, which the `OneLake` storage profile does not allow."
+                    "Location {other} uses the scheme `{other_scheme}`, which the `OneLake` storage profile does not allow."
                 )));
             }
             // OneLake collapses any `%XX` escape in the blob path to its
@@ -1450,7 +1450,7 @@ impl StorageProfile {
             // than create unreachable tables.
             if let Some(segment) = other.path_segments().into_iter().find(|s| s.contains('%')) {
                 return Err(invalid(format!(
-                    "Provided location {other} has the path segment `{segment}` with a `%`: `OneLake` decodes `%XX` escapes, so vended credentials would not work for it."
+                    "Location {other} has the path segment `{segment}` with a `%`: `OneLake` decodes `%XX` escapes, so vended credentials would not work for it."
                 )));
             }
             // Base location is always `abfss://` for OneLake; no scheme rewrite needed.
@@ -1464,7 +1464,7 @@ impl StorageProfile {
         base_location.with_trailing_slash();
         if other == &base_location || !other.is_sublocation_of(&base_location) {
             return Err(invalid(format!(
-                "Provided location {other} is not a valid sublocation of the storage profile {base_location}."
+                "Location {other} is not a valid sublocation of the storage profile {base_location}."
             )));
         }
         Ok(())
@@ -2806,7 +2806,7 @@ mod tests {
                 adls_test_profile(),
                 wasbs.to_string(),
                 format!(
-                    "Provided location {wasbs} uses the scheme `wasbs`, which the ADLS storage \
+                    "Location {wasbs} uses the scheme `wasbs`, which the ADLS storage \
                      profile does not allow."
                 ),
             ),
@@ -2814,7 +2814,7 @@ mod tests {
                 adls_test_profile(),
                 outside.to_string(),
                 format!(
-                    "Provided location {outside} is not a valid sublocation of the storage \
+                    "Location {outside} is not a valid sublocation of the storage \
                      profile {ADLS_TEST_BASE}/."
                 ),
             ),
@@ -2822,7 +2822,7 @@ mod tests {
                 onelake_test_profile(),
                 percent.clone(),
                 format!(
-                    "Provided location {percent} has the path segment `%41bc` with a `%`: \
+                    "Location {percent} has the path segment `%41bc` with a `%`: \
                      `OneLake` decodes `%XX` escapes, so vended credentials would not work for it."
                 ),
             ),
