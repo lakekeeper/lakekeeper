@@ -21,7 +21,7 @@ use iceberg::{
     },
 };
 
-use crate::error::{ParseError, ReadError};
+use crate::error::{ParseError, ParseErrorKind, ReadError};
 
 #[cfg(test)]
 mod tests;
@@ -235,11 +235,14 @@ pub fn visit_manifest_list_full(
     path: &str,
     mut visit: impl FnMut(ManifestListEntryFull) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    let parse_error = parse_error("Manifest List", path);
-    let file = AvroFile::read(bytes).map_err(&parse_error)?;
-    let layout = ListLayout::of(&file.schema).map_err(&parse_error)?;
-    file.for_each_record(&parse_error, |record| {
-        let entry = layout.entry(record).map_err(&parse_error)?;
+    let errors = ParseErrors {
+        target_type: "Manifest List",
+        path,
+    };
+    let file = AvroFile::read(bytes).map_err(|e| errors.of(e))?;
+    let layout = ListLayout::of(&file.schema).map_err(|e| errors.of(e))?;
+    file.for_each_record(&errors, |record| {
+        let entry = layout.entry(record).map_err(|e| errors.of(e))?;
         visit(entry)
     })
 }
@@ -272,11 +275,14 @@ pub fn visit_manifest_stats(
     path: &str,
     mut visit: impl FnMut(ManifestEntryStats<'_>) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    let parse_error = parse_error("Manifest (Avro)", path);
-    let file = AvroFile::read(bytes).map_err(&parse_error)?;
-    let layout = EntryLayout::of(&file.schema).map_err(&parse_error)?;
-    file.for_each_record(&parse_error, |record| {
-        let entry = layout.entry(record).map_err(&parse_error)?;
+    let errors = ParseErrors {
+        target_type: "Manifest (Avro)",
+        path,
+    };
+    let file = AvroFile::read(bytes).map_err(|e| errors.of(e))?;
+    let layout = EntryLayout::of(&file.schema).map_err(|e| errors.of(e))?;
+    file.for_each_record(&errors, |record| {
+        let entry = layout.entry(record).map_err(|e| errors.of(e))?;
         visit(ManifestEntryStats {
             alive: entry.status != Some(ManifestStatus::Deleted),
             status: entry.status,
@@ -315,7 +321,7 @@ impl<'a> AvroFile<'a> {
     /// marker. Fails if it is cut short, names an unknown codec, or its writer schema is invalid or
     /// larger than [`MAX_SCHEMA_BYTES`]. A schema that repeats a named type, as older iceberg-rust
     /// releases wrote, or has field names Avro does not allow is read with its names repaired.
-    fn read(bytes: &'a [u8]) -> Result<Self, String> {
+    fn read(bytes: &'a [u8]) -> Result<Self, Refusal> {
         const MAGIC: &[u8] = b"Obj\x01";
         let mut rest = bytes
             .strip_prefix(MAGIC)
@@ -327,7 +333,7 @@ impl<'a> AvroFile<'a> {
             .read_value(&mut rest)
             .map_err(|_| HEADER_CUT_SHORT)?;
         let Value::Map(mut metadata) = metadata else {
-            return Err(HEADER_CUT_SHORT.to_string());
+            return Err(HEADER_CUT_SHORT.into());
         };
         let mut bytes_of = |key| match metadata.remove(key) {
             Some(Value::Bytes(value)) => Some(value),
@@ -335,10 +341,10 @@ impl<'a> AvroFile<'a> {
         };
         let schema = bytes_of("avro.schema").unwrap_or_default();
         if schema.len() > MAX_SCHEMA_BYTES {
-            return Err(format!(
+            return Err(Refusal::too_large(format!(
                 "the writer schema of the file is {} bytes, more than {MAX_SCHEMA_BYTES}",
                 schema.len()
-            ));
+            )));
         }
         let codec = match bytes_of("avro.codec") {
             None => Codec::Null,
@@ -393,36 +399,38 @@ impl<'a> AvroFile<'a> {
     /// would drop entries without an error.
     fn for_each_record(
         &self,
-        parse_error: &impl Fn(String) -> ParseError,
+        errors: &ParseErrors<'_>,
         mut visit: impl FnMut(Value) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
         let reader = GenericDatumReader::builder(&self.schema)
             .build()
-            .map_err(|e| parse_error(e.to_string()))?;
+            .map_err(|e| errors.of(e.to_string()))?;
         for block in self.blocks() {
-            let (count, block) = block.map_err(parse_error)?;
-            let block = decompress(self.codec, block).map_err(parse_error)?;
+            let (count, block) = block.map_err(|e| errors.of(e))?;
+            let block = decompress(self.codec, block).map_err(|e| errors.of(e))?;
             // Every record of a manifest or manifest list takes at least one byte.
             if count > block.len() {
-                return Err(parse_error(format!(
-                    "a block says it holds {count} records in {} bytes",
-                    block.len()
-                ))
-                .into());
+                return Err(errors
+                    .of(format!(
+                        "a block says it holds {count} records in {} bytes",
+                        block.len()
+                    ))
+                    .into());
             }
             let mut rest = &block[..];
             for _ in 0..count {
                 let record = reader
                     .read_value(&mut rest)
-                    .map_err(|e| parse_error(e.to_string()))?;
+                    .map_err(|e| errors.of(e.to_string()))?;
                 visit(record)?;
             }
             if !rest.is_empty() {
-                return Err(parse_error(format!(
-                    "a block holds {} bytes after its {count} records",
-                    rest.len()
-                ))
-                .into());
+                return Err(errors
+                    .of(format!(
+                        "a block holds {} bytes after its {count} records",
+                        rest.len()
+                    ))
+                    .into());
             }
         }
         Ok(())
@@ -431,7 +439,7 @@ impl<'a> AvroFile<'a> {
 
 /// The bytes of `block`, decompressed with `codec`, at most [`MAX_BLOCK_BYTES`]. Deflate and
 /// zstandard stop at the limit; a snappy block says its size up front.
-fn decompress(codec: Codec, block: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+fn decompress(codec: Codec, block: &[u8]) -> Result<Cow<'_, [u8]>, Refusal> {
     let decompressed = match codec {
         Codec::Null => return Ok(Cow::Borrowed(block)),
         Codec::Deflate(_) => read_to_limit(flate2::read::DeflateDecoder::new(block))
@@ -465,15 +473,58 @@ fn read_to_limit(reader: impl Read) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn block_too_large() -> String {
-    format!("a block decompresses to more than {MAX_BLOCK_BYTES} bytes")
+fn block_too_large() -> Refusal {
+    Refusal::too_large(format!(
+        "a block decompresses to more than {MAX_BLOCK_BYTES} bytes"
+    ))
 }
 
-fn parse_error(target_type: &str, path: &str) -> impl Fn(String) -> ParseError {
-    move |reason| ParseError {
-        target_type: target_type.to_string(),
-        reason,
-        path: path.to_string(),
+/// Why the file or a block of it is not read.
+#[derive(Debug)]
+struct Refusal {
+    kind: ParseErrorKind,
+    reason: String,
+}
+
+impl Refusal {
+    fn too_large(reason: String) -> Self {
+        Self {
+            kind: ParseErrorKind::TooLarge,
+            reason,
+        }
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            kind: ParseErrorKind::Invalid,
+            reason,
+        }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
+/// Builds the [`ParseError`]s of one file.
+struct ParseErrors<'a> {
+    target_type: &'static str,
+    path: &'a str,
+}
+
+impl ParseErrors<'_> {
+    fn of(&self, refusal: impl Into<Refusal>) -> ParseError {
+        let Refusal { kind, reason } = refusal.into();
+        ParseError {
+            kind,
+            target_type: self.target_type.to_string(),
+            reason,
+            path: self.path.to_string(),
+        }
     }
 }
 

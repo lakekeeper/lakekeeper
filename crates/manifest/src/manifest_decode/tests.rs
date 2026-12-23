@@ -68,9 +68,18 @@ fn parsed(bytes: &[u8]) -> Vec<Row> {
         .collect()
 }
 
+/// The reason of a parse error about a size limit.
+fn too_large_reason(result: Result<impl std::fmt::Debug, ReadError>) -> String {
+    match result {
+        Err(ReadError::ParseError(e)) if e.kind == ParseErrorKind::TooLarge => e.reason,
+        other => panic!("expected a too large file, got {other:?}"),
+    }
+}
+
+/// The reason of a parse error about invalid content.
 fn parse_reason(result: Result<impl std::fmt::Debug, ReadError>) -> String {
     match result {
-        Err(ReadError::ParseError(e)) => e.reason,
+        Err(ReadError::ParseError(e)) if e.kind == ParseErrorKind::Invalid => e.reason,
         other => panic!("expected a parse error, got {other:?}"),
     }
 }
@@ -807,8 +816,8 @@ fn a_block_that_inflates_past_the_limit_is_a_parse_error() {
     let manifest = raw_avro_file(&entry_schema, "deflate", &[(1, bomb)]);
 
     let expected = "a block decompresses to more than 33554432 bytes";
-    assert_eq!(parse_reason(list_entries(&list)), expected);
-    assert_eq!(parse_reason(visited(&manifest)), expected);
+    assert_eq!(too_large_reason(list_entries(&list)), expected);
+    assert_eq!(too_large_reason(visited(&manifest)), expected);
 }
 
 #[test]
@@ -818,7 +827,7 @@ fn a_snappy_block_past_the_limit_is_a_parse_error() {
     let bytes = raw_avro_file(LIST_SCHEMA, "snappy", &[(1, bomb)]);
 
     assert_eq!(
-        parse_reason(list_entries(&bytes)),
+        too_large_reason(list_entries(&bytes)),
         "a block decompresses to more than 33554432 bytes"
     );
 }
@@ -836,7 +845,7 @@ fn a_zstandard_block_is_read_up_to_the_limit() {
     let bytes = raw_avro_file(LIST_SCHEMA, "zstandard", &[(1, bomb)]);
 
     assert_eq!(
-        parse_reason(list_entries(&bytes)),
+        too_large_reason(list_entries(&bytes)),
         "a block decompresses to more than 33554432 bytes"
     );
 }
@@ -849,7 +858,7 @@ fn a_snappy_block_is_refused_by_the_size_it_says_it_has() {
     let bytes = raw_avro_file(LIST_SCHEMA, "snappy", &[(1, block)]);
 
     assert_eq!(
-        parse_reason(list_entries(&bytes)),
+        too_large_reason(list_entries(&bytes)),
         "a block decompresses to more than 33554432 bytes"
     );
 }
@@ -868,8 +877,8 @@ fn a_writer_schema_past_the_limit_is_a_parse_error() {
         "the writer schema of the file is {} bytes, more than 1048576",
         schema.len()
     );
-    assert_eq!(parse_reason(list_entries(&bytes)), expected);
-    assert_eq!(parse_reason(visited(&bytes)), expected);
+    assert_eq!(too_large_reason(list_entries(&bytes)), expected);
+    assert_eq!(too_large_reason(visited(&bytes)), expected);
 }
 
 // ---------- manifests ----------
@@ -1029,7 +1038,7 @@ async fn a_block_that_inflates_past_the_limit_is_a_parse_error_with_a_refused_sc
     let bytes = with_blocks(&manifest, |blocks| *blocks = vec![(1, deflate_bomb())]);
 
     assert_eq!(
-        parse_reason(visited(&bytes)),
+        too_large_reason(visited(&bytes)),
         "a block decompresses to more than 33554432 bytes"
     );
 }
@@ -1426,6 +1435,7 @@ async fn an_error_of_the_visit_stops_it() {
         visits += 1;
         if visits == 2 {
             return Err(ParseError {
+                kind: ParseErrorKind::Invalid,
                 target_type: "test".to_string(),
                 reason: "stop".to_string(),
                 path: MANIFEST_PATH.to_string(),

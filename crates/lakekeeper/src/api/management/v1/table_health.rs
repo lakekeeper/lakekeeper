@@ -97,11 +97,11 @@ pub enum TableHealthStatus {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct TableHealthNotMeasurableReason {
-    /// `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable` or
-    /// `metadata-missing`
+    /// `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable`,
+    /// `metadata-too-large` or `metadata-missing`
     pub reason: String,
-    /// The other keys of the reason. `missing-file-size`, `metadata-unreadable` and
-    /// `metadata-missing` have `path`, the file the reason is about.
+    /// The other keys of the reason. `missing-file-size`, `metadata-unreadable`,
+    /// `metadata-too-large` and `metadata-missing` have `path`, the file the reason is about.
     #[serde(flatten)]
     pub details: serde_json::Map<String, serde_json::Value>,
 }
@@ -670,6 +670,10 @@ mod tests {
             (
                 NotMeasurableReason::MetadataUnreadable { path: path() },
                 serde_json::json!({"reason": "metadata-unreadable", "path": "s3://b/f"}),
+            ),
+            (
+                NotMeasurableReason::MetadataTooLarge { path: path() },
+                serde_json::json!({"reason": "metadata-too-large", "path": "s3://b/f"}),
             ),
             (
                 NotMeasurableReason::MetadataMissing { path: path() },
