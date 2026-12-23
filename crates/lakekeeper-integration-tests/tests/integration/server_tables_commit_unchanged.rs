@@ -1,6 +1,8 @@
 //! A table commit that changes nothing writes nothing: no metadata file and no change in the
 //! catalog, and Lakekeeper does not call `transaction_committed` for it. A commit that changes
-//! one table writes every table of the request.
+//! one table writes every table of the request. A retry of an `updateTable` with the same
+//! idempotency key answers from the table's current metadata: it builds no storage config and
+//! emits no `table_loaded` event.
 
 use std::{
     collections::HashMap,
@@ -20,6 +22,7 @@ use iceberg_ext::catalog::rest::{
     IcebergErrorResponse, LoadTableResult, ViewUpdate,
 };
 use lakekeeper::{
+    SecretId, WarehouseId,
     api::{
         ApiContext, RequestMetadata,
         endpoints::EndpointFlat,
@@ -34,7 +37,7 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        State, TabularId,
+        CatalogWarehouseOps as _, State, TabularId, WriteTransaction,
         authz::AllowAllAuthorizer,
         contract_verification::{
             ContractVerification, ContractVerificationOutcome, ContractVerifiers,
@@ -44,7 +47,8 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    CapturingAuthzListener, create_ns, create_table_request, memory_io_profile, setup_simple,
+    CapturingAuthzListener, create_ns, create_table_request, eventually, memory_io_profile,
+    setup_simple,
 };
 use lakekeeper_io::LakekeeperStorage as _;
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
@@ -717,7 +721,7 @@ impl EventListener for LoadRecorder {
 }
 
 /// Right after the commit, a retry of an `updateTable` answers with the commit's metadata
-/// location, metadata and ETag. It loads no table: it emits no `table_loaded` event.
+/// location, metadata and ETag. It runs no `loadTable`: it emits no `table_loaded` event.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_retry_of_a_commit_emits_no_table_loaded_event(pool: PgPool) {
     let (ctx, ns_params) = setup(pool).await;
@@ -744,21 +748,19 @@ async fn test_retry_of_a_commit_emits_no_table_loaded_event(pool: PgPool) {
     // This load carries no idempotency key. The runtime is single-threaded and runs spawned
     // tasks in order, so once its event is recorded, so is any event the retry spawned.
     load(&ctx, &ns_params, "t").await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !loads.recorded().contains(&None) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+    eventually("the load emits a table_loaded event", || async {
+        loads.recorded().contains(&None)
     })
-    .await
-    .expect("the load emits a table_loaded event");
+    .await;
     assert_eq!(loads.recorded(), vec![None]);
 }
 
-/// A retry of an `updateTable` vends no storage credentials. The warehouse names a storage
-/// secret that does not exist, so a vend fails: a load fails, and the retry still answers.
+/// A retry of an `updateTable` builds no storage config, the step in which a load vends
+/// storage credentials. To build one, a load first reads the warehouse's storage secret. The
+/// warehouse names a secret that does not exist: a load fails, and the retry still answers.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_retry_of_a_commit_vends_no_credentials(pool: PgPool) {
-    let (ctx, ns_params) = setup(pool.clone()).await;
+async fn test_retry_of_a_commit_builds_no_storage_config(pool: PgPool) {
+    let (ctx, ns_params) = setup(pool).await;
     create_table(&ctx, &ns_params, "t", false).await;
     let key = new_key();
     let change = || {
@@ -772,19 +774,19 @@ async fn test_retry_of_a_commit_vends_no_credentials(pool: PgPool) {
     };
     let first = change().await.unwrap();
 
-    let warehouse_id = ns_params.prefix.as_ref().unwrap().0.clone();
-    let mut transaction = pool.begin().await.unwrap();
-    sqlx::query("UPDATE warehouse SET storage_secret_id = $1 WHERE warehouse_id = $2::uuid")
-        .bind(uuid::Uuid::now_v7())
-        .bind(&warehouse_id)
-        .execute(&mut *transaction)
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
         .await
         .unwrap();
-    sqlx::query("SELECT lakekeeper_record_cache_change('warehouse', ARRAY[$1])")
-        .bind(&warehouse_id)
-        .execute(&mut *transaction)
-        .await
-        .unwrap();
+    PostgresBackend::update_storage_profile(
+        warehouse_id,
+        memory_io_profile(),
+        Some(SecretId::from(uuid::Uuid::now_v7())),
+        &mut transaction,
+    )
+    .await
+    .unwrap();
     transaction.commit().await.unwrap();
     let Err(load_error) = CatalogServer::load_table(
         table_params(&ns_params, "t"),
@@ -794,7 +796,7 @@ async fn test_retry_of_a_commit_vends_no_credentials(pool: PgPool) {
     )
     .await
     else {
-        panic!("a load vends, and the vend fails");
+        panic!("a load reads the storage secret, which does not exist");
     };
     assert_eq!(
         (load_error.error.code, load_error.error.r#type.as_str()),
@@ -806,8 +808,7 @@ async fn test_retry_of_a_commit_vends_no_credentials(pool: PgPool) {
     assert_eq!(replayed.etag, first.etag);
 }
 
-/// A retry of an `updateTable` records the commit's authorization and then `get_metadata`, as
-/// a load does.
+/// A retry of an `updateTable` records two authorizations: `commit`, then `get_metadata`.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_retry_of_a_commit_records_get_metadata(pool: PgPool) {
     let (ctx, ns_params) = setup(pool).await;

@@ -168,9 +168,8 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
 
 /// Mark an error of an idempotency replay with the operation it replays, keeping its status.
 ///
-/// A retry can meet a table dropped or renamed since (404), or a caller whose read
-/// access was revoked (403). As a 500, either would read as a server fault, not as
-/// "this key can no longer be replayed".
+/// A retry whose table was dropped or renamed since, or whose table the caller may not see,
+/// answers 404, so the client sees that the key cannot be replayed.
 fn replay_error(mut error: IcebergErrorResponse, operation_name: &str) -> IcebergErrorResponse {
     error
         .error
@@ -182,27 +181,25 @@ fn replay_error(mut error: IcebergErrorResponse, operation_name: &str) -> Iceber
 /// Replay a commit-table operation for idempotency.
 ///
 /// Used when an idempotency check detects a replay for `updateTable`. Answers
-/// with the table's current metadata: it builds no load answer, so it vends no
-/// storage credentials.
+/// with the table's current metadata location, metadata and commit `ETag`. It
+/// builds no storage config, so it vends no storage credentials.
 async fn replay_commit_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     parameters: TableParameters,
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
 ) -> Result<CommitTableResponse> {
     let warehouse_id = require_warehouse_id(parameters.prefix.as_ref())?;
-    let (metadata_location, metadata) =
-        load_table::read_authorized_table_metadata::<C, A, S>(parameters, state, request_metadata)
-            .await
-            .map_err(|e| replay_error(e, "updateTable"))?;
-    let metadata_location = metadata_location
-        .ok_or_else(|| {
-            ErrorModel::internal(
-                "Missing metadata_location during idempotency replay",
-                "IdempotencyReplayFailed",
-                None,
-            )
-        })?
-        .to_string();
+    let load_table::ActiveTableMetadata {
+        metadata_location,
+        metadata,
+    } = load_table::authorize_and_read_table_metadata::<C, A, S>(
+        parameters,
+        state,
+        request_metadata,
+    )
+    .await
+    .map_err(|e| replay_error(e, "updateTable"))?;
+    let metadata_location = metadata_location.to_string();
     Ok(CommitTableResponse {
         etag: Some(etag::commit_etag(warehouse_id, &metadata_location)),
         metadata_location,
