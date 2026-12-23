@@ -11,7 +11,7 @@ use std::{
 
 use iceberg::{
     TableUpdate,
-    spec::{Operation, Snapshot, TableMetadata},
+    spec::{Operation, TableMetadata},
 };
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use lakekeeper_io::{Location, StorageBackend};
@@ -404,23 +404,6 @@ fn fixes_or_expires(updates: &[TableUpdate]) -> bool {
     })
 }
 
-/// Whether `current` holds maintenance since the `measured` snapshots, as [`fixes_or_expires`]
-/// sees it in a commit: a new snapshot that replaces files, or a measured snapshot removed.
-fn maintained_since<'a>(
-    measured: &HashSet<i64>,
-    current: impl IntoIterator<Item = &'a Arc<Snapshot>>,
-) -> bool {
-    let mut kept = 0;
-    for snapshot in current {
-        if measured.contains(&snapshot.snapshot_id()) {
-            kept += 1;
-        } else if snapshot.summary().operation == Operation::Replace {
-            return true;
-        }
-    }
-    kept < measured.len()
-}
-
 /// Turn table health on for a new warehouse, in the transaction that creates it.
 ///
 /// # Errors
@@ -726,22 +709,10 @@ async fn follow_up_of_commit<C: CatalogStore>(
     not_before: chrono::DateTime<chrono::Utc>,
     transaction: &mut C::Transaction,
 ) -> Result<(chrono::DateTime<chrono::Utc>, HealthRunReason)> {
-    let tables = C::load_tables(
-        warehouse_id,
-        [table_id],
-        true,
-        &LoadTableFilters::default(),
-        transaction.transaction(),
-    )
-    .await?;
     // Counted from the last commit, which is the maintenance or came after it.
-    let maintained_at = tables
-        .iter()
-        .find(|table| table.table_id == table_id)
-        .filter(|table| maintained_since(measured, table.table_metadata.snapshots()))
-        .and_then(|table| {
-            chrono::DateTime::from_timestamp_millis(table.table_metadata.last_updated_ms())
-        });
+    let maintained_at =
+        C::table_maintained_since(warehouse_id, table_id, measured, transaction.transaction())
+            .await?;
     Ok(match maintained_at {
         Some(at) => (
             not_before.min(at + MAINTENANCE_DELAY),
@@ -1043,48 +1014,6 @@ mod tests {
         assert!(!fixes_or_expires(&[TableUpdate::SetProperties {
             updates: std::collections::HashMap::new(),
         }]));
-    }
-
-    /// A change since the measured snapshots is maintenance if it replaced files or removed a
-    /// measured snapshot.
-    #[test]
-    fn a_replace_or_a_removed_snapshot_since_the_measurement_is_maintenance() {
-        let snapshot = |id, operation| {
-            Arc::new(
-                Snapshot::builder()
-                    .with_snapshot_id(id)
-                    .with_sequence_number(id)
-                    .with_timestamp_ms(0)
-                    .with_manifest_list(String::new())
-                    .with_summary(iceberg::spec::Summary {
-                        operation,
-                        additional_properties: std::collections::HashMap::new(),
-                    })
-                    .build(),
-            )
-        };
-        let measured = HashSet::from([1, 2]);
-        let one = snapshot(1, Operation::Append);
-        let two = snapshot(2, Operation::Append);
-
-        assert!(!maintained_since(&measured, [&one, &two]));
-        assert!(!maintained_since(
-            &measured,
-            [&one, &two, &snapshot(3, Operation::Append)]
-        ));
-        assert!(maintained_since(
-            &measured,
-            [&one, &two, &snapshot(3, Operation::Replace)]
-        ));
-        assert!(maintained_since(
-            &measured,
-            [&two, &snapshot(3, Operation::Append)]
-        ));
-        // A replace that was measured is not new.
-        assert!(!maintained_since(
-            &measured,
-            [&one, &snapshot(2, Operation::Replace)]
-        ));
     }
 
     /// A failed measurement is retried with no limit on attempts; the wait doubles from 30 s up

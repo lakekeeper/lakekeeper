@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use base64::Engine as _;
 use chrono::{DateTime, SubsecRound as _, Utc};
 use lakekeeper::{
@@ -224,6 +226,44 @@ pub(crate) async fn health_not_before(
             .filter_map(|row| Some((TableId::from(row.table_id?), row.next_not_before?)))
             .collect(),
     })
+}
+
+/// Reads only snapshot ids and operations: the caller holds a lock that commits wait for.
+pub(crate) async fn table_maintained_since(
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    measured_snapshots: &HashSet<i64>,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Option<DateTime<Utc>>> {
+    let measured_snapshots = measured_snapshots.iter().copied().collect::<Vec<_>>();
+    let last_updated_ms = sqlx::query_scalar!(
+        r#"
+        SELECT t.last_updated_ms
+        FROM "table" t
+        WHERE t.warehouse_id = $1
+          AND t.table_id = $2
+          AND (EXISTS (SELECT 1
+                       FROM unnest($3::bigint[]) AS measured(snapshot_id)
+                       WHERE NOT EXISTS (SELECT 1
+                                         FROM table_snapshot s
+                                         WHERE s.warehouse_id = $1
+                                           AND s.table_id = $2
+                                           AND s.snapshot_id = measured.snapshot_id))
+               OR EXISTS (SELECT 1
+                          FROM table_snapshot s
+                          WHERE s.warehouse_id = $1
+                            AND s.table_id = $2
+                            AND s.summary ->> 'operation' = 'replace'
+                            AND s.snapshot_id <> ALL ($3::bigint[])))
+        "#,
+        *warehouse_id,
+        *table_id,
+        &measured_snapshots,
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|e| e.into_error_model("Error reading the changes since a measurement".to_string()))?;
+    Ok(last_updated_ms.and_then(DateTime::from_timestamp_millis))
 }
 
 pub(crate) async fn delete_table_health(
@@ -749,7 +789,8 @@ mod tests {
 
     use super::{
         RankToken, StoredResult, get_table_health, get_warehouse_health_totals, list_table_health,
-        list_tables_needing_measurement, rank_by_severity, write_table_health,
+        list_tables_needing_measurement, rank_by_severity, table_maintained_since,
+        write_table_health,
     };
     use crate::{
         CatalogState,
@@ -864,6 +905,82 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    /// A change since the measured snapshots is maintenance if it replaced files or removed a
+    /// measured snapshot. An inactive warehouse doesn't change the answer.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_replace_or_a_removed_snapshot_since_the_measurement_is_maintenance(
+        pool: sqlx::PgPool,
+    ) {
+        let (_, warehouse_id, table) = setup(&pool).await;
+        sqlx::query("UPDATE warehouse SET status = 'inactive' WHERE warehouse_id = $1")
+            .bind(*warehouse_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let last_updated_ms: i64 =
+            sqlx::query_scalar(r#"SELECT last_updated_ms FROM "table" WHERE table_id = $1"#)
+                .bind(*table.table_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let updated_at = DateTime::from_timestamp_millis(last_updated_ms);
+        assert!(updated_at.is_some());
+
+        for (measured, current, expected) in [
+            (vec![], vec![], None),
+            (vec![1, 2], vec![(1, "append"), (2, "append")], None),
+            (
+                vec![1, 2],
+                vec![(1, "append"), (2, "append"), (3, "append")],
+                None,
+            ),
+            (
+                vec![1, 2],
+                vec![(1, "append"), (2, "append"), (3, "replace")],
+                updated_at,
+            ),
+            (vec![1, 2], vec![(2, "append"), (3, "append")], updated_at),
+            // A replace that was measured is not new.
+            (vec![1, 2], vec![(1, "append"), (2, "replace")], None),
+            (vec![], vec![(1, "replace")], updated_at),
+            (vec![1], vec![], updated_at),
+        ] {
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::query("DELETE FROM table_snapshot WHERE table_id = $1")
+                .bind(*table.table_id)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            for (snapshot_id, operation) in &current {
+                sqlx::query(
+                    "INSERT INTO table_snapshot (warehouse_id, table_id, snapshot_id, \
+                     sequence_number, manifest_list, summary, timestamp_ms) \
+                     VALUES ($1, $2, $3, $3, '', jsonb_build_object('operation', $4::text), 0)",
+                )
+                .bind(*warehouse_id)
+                .bind(*table.table_id)
+                .bind(i64::from(*snapshot_id))
+                .bind(operation)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            }
+            let measured_snapshots = measured.iter().copied().collect();
+            assert_eq!(
+                table_maintained_since(
+                    warehouse_id,
+                    table.table_id,
+                    &measured_snapshots,
+                    &mut transaction,
+                )
+                .await
+                .unwrap(),
+                expected,
+                "measured {measured:?}, now {current:?}"
+            );
+        }
     }
 
     /// Health off for the table: the warehouse switch keeps the stored row, the table property

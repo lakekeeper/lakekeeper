@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+
 use crate::{
     WarehouseId,
     api::{
@@ -83,6 +87,18 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> super::Result<HealthCommitState> {
         Self::health_not_before_impl(warehouse_id, table_ids, transaction).await
+    }
+
+    /// The time of the table's last update, if the table was maintained since a measurement read
+    /// `measured_snapshots`: a measured snapshot was removed, or a new snapshot replaces files.
+    async fn table_maintained_since(
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        measured_snapshots: &HashSet<i64>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
+    ) -> super::Result<Option<DateTime<Utc>>> {
+        Self::table_maintained_since_impl(warehouse_id, table_id, measured_snapshots, transaction)
+            .await
     }
 
     /// Delete the stored health of the given tables.

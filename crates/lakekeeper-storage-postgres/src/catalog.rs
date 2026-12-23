@@ -479,6 +479,21 @@ impl CatalogStore for super::PostgresBackend {
         crate::table_health::health_not_before(warehouse_id, table_ids, transaction).await
     }
 
+    async fn table_maintained_since_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        measured_snapshots: &HashSet<i64>,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        crate::table_health::table_maintained_since(
+            warehouse_id,
+            table_id,
+            measured_snapshots,
+            transaction,
+        )
+        .await
+    }
+
     async fn delete_table_health_impl<'a>(
         warehouse_id: WarehouseId,
         table_ids: &[TableId],

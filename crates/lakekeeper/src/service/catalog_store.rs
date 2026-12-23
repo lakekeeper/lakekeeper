@@ -1034,6 +1034,14 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<crate::service::table_health::HealthCommitState>;
 
+    /// See [`CatalogTableHealthOps::table_maintained_since`].
+    async fn table_maintained_since_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        measured_snapshots: &HashSet<i64>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>>;
+
     /// See [`CatalogTableHealthOps::delete_table_health`].
     async fn delete_table_health_impl<'a>(
         warehouse_id: WarehouseId,
