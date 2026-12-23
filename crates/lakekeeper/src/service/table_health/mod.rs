@@ -30,7 +30,7 @@ use crate::{
 /// Don't raise it for performance, refactoring, logging or values computed at read time. A raise
 /// enumerates the tables of every warehouse where health is on again. It is a plain number so that
 /// servers of the same release agree on it.
-pub const MEASUREMENT_VERSION: i32 = 1;
+pub const MEASUREMENT_VERSION: i32 = 2;
 
 /// Table property that turns health on or off for one table, whatever the warehouse switch says.
 pub const PROPERTY_HEALTH_ENABLED: &str = "lakekeeper.health.enabled";

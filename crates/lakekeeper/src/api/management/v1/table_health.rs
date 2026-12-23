@@ -247,7 +247,9 @@ pub struct GetTableHealthResponse {
     pub snapshot_id: Option<i64>,
     /// Number of manifests read. Set if `status` is `measured`.
     pub manifests_read: Option<i64>,
-    /// Earliest time of the next run. Not set if `status` is `not-measured`.
+    /// Earliest time of a run that an ordinary commit schedules. A commit that replaces files or
+    /// removes snapshots, or a manual run, can start one earlier. Not set if `status` is
+    /// `not-measured`.
     pub next_not_before: Option<DateTime<Utc>>,
     /// Only set if the caller may see the table's tasks
     #[serde(default, skip_serializing_if = "Option::is_none")]

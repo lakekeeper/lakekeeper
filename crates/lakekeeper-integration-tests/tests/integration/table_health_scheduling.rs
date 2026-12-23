@@ -32,7 +32,7 @@ use lakekeeper::{
         ArcProjectId, CatalogStore, GenericTableId, NamedEntity as _, State, TableId, Transaction,
         ViewId, WarehouseId,
         authz::AllowAllAuthorizer,
-        table_health::PROPERTY_HEALTH_ENABLED,
+        table_health::{MEASUREMENT_VERSION, PROPERTY_HEALTH_ENABLED},
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
             table_health_enumeration_queue::{
@@ -686,11 +686,12 @@ async fn insert_health_row(
         "INSERT INTO health_iceberg_table (warehouse_id, table_id, measurement_version, status, \
          measured_at, next_not_before, result, live_data_bytes, live_delete_bytes, \
          live_metadata_bytes) \
-         VALUES ($1, $2, 1, 'measured', now(), $3, '{}', 0, 0, 1)",
+         VALUES ($1, $2, $4, 'measured', now(), $3, '{}', 0, 0, 1)",
     )
     .bind(*setup.warehouse_id)
     .bind(*table_id)
     .bind(next_not_before)
+    .bind(MEASUREMENT_VERSION)
     .execute(pool)
     .await
     .unwrap();
@@ -821,7 +822,7 @@ async fn test_finish_without_commit_schedules_nothing(pool: PgPool) {
     let row = health_row(&pool, table_id).await.unwrap();
     assert_eq!(
         (row.measurement_version, row.status.as_str()),
-        (1, "measured")
+        (MEASUREMENT_VERSION, "measured")
     );
     let location = metadata_location(&pool, table_id).await;
     assert_eq!(row.sizes, Some((0, 0, memory_file_length(&location).await)));
@@ -829,7 +830,10 @@ async fn test_finish_without_commit_schedules_nothing(pool: PgPool) {
     let details = execution_details(&pool, task_id).await;
     assert_eq!(
         (&details["measurement-version"], &details["manifests-read"]),
-        (&serde_json::json!(1), &serde_json::json!(0))
+        (
+            &serde_json::json!(MEASUREMENT_VERSION),
+            &serde_json::json!(0)
+        )
     );
     cancellation_token.cancel();
 }
@@ -1244,7 +1248,7 @@ async fn test_enumeration_schedules_the_tables_to_measure(pool: PgPool) {
     let [(first, _, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
     assert_eq!(
         payload,
-        serde_json::json!({ "version": 1, "pass": "first" })
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "first" })
     );
 
     let before = Utc::now();
@@ -1265,11 +1269,14 @@ async fn test_enumeration_schedules_the_tables_to_measure(pool: PgPool) {
     let [(_, final_due, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
     assert_eq!(
         payload,
-        serde_json::json!({ "version": 1, "pass": "final" })
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "final" })
     );
     assert!(final_due >= before + chrono::TimeDelta::hours(24));
     assert!(final_due <= after + chrono::TimeDelta::hours(24));
-    assert_eq!(enumerated_version(&pool, setup.warehouse_id).await, Some(1));
+    assert_eq!(
+        enumerated_version(&pool, setup.warehouse_id).await,
+        Some(MEASUREMENT_VERSION)
+    );
 }
 
 /// Where the warehouse is off, an enumeration measures only the tables whose property is true. The
@@ -1297,7 +1304,7 @@ async fn test_final_enumeration_follows_the_switches(pool: PgPool) {
             resource_demand: None,
         },
         EnumeratePayload {
-            version: 1,
+            version: MEASUREMENT_VERSION,
             pass: EnumeratePass::Final,
         },
         transaction.transaction(),
@@ -1334,7 +1341,7 @@ async fn test_turning_health_on_enumerates_the_warehouse(pool: PgPool) {
     let [(_, due, payload)] = enumeration_tasks(&pool).await.try_into().unwrap();
     assert_eq!(
         payload,
-        serde_json::json!({ "version": 1, "pass": "first" })
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "first" })
     );
     assert!(due >= before);
     assert!(due <= after);
@@ -1359,9 +1366,10 @@ async fn test_server_start_enumerates_warehouses(pool: PgPool) {
     let (_, off, _) = warehouse.additional_warehouses[1].clone();
     sqlx::query(
         "INSERT INTO health_warehouse (warehouse_id, enumerated_version, enumerated_at) \
-         VALUES ($1, 1, now())",
+         VALUES ($1, $2, now())",
     )
     .bind(*enumerated)
+    .bind(MEASUREMENT_VERSION)
     .execute(&pool)
     .await
     .unwrap();
@@ -1396,7 +1404,7 @@ async fn test_server_start_enumerates_warehouses(pool: PgPool) {
     assert_eq!(warehouse_id, *warehouse.warehouse_id);
     assert_eq!(
         payload,
-        serde_json::json!({ "version": 1, "pass": "first" })
+        serde_json::json!({ "version": MEASUREMENT_VERSION, "pass": "first" })
     );
     assert!(due >= before + chrono::TimeDelta::hours(1));
     assert!(due <= after + chrono::TimeDelta::hours(1));

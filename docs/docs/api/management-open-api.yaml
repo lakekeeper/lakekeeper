@@ -10561,7 +10561,10 @@ components:
             - string
             - 'null'
           format: date-time
-          description: Earliest time of the next run. Not set if `status` is `not-measured`.
+          description: |-
+            Earliest time of a run that an ordinary commit schedules. A commit that replaces files or
+            removes snapshots, or a manual run, can start one earlier. Not set if `status` is
+            `not-measured`.
         not-measurable-reason:
           oneOf:
             - type: 'null'
