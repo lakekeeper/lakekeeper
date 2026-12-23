@@ -213,9 +213,9 @@
       <div class="row justify-content-center">
         <div class="col-lg-10 col-xl-8">
           <div class="cs_architecture_image wow fadeIn" data-wow-duration="1s" data-wow-delay="0.3s">
-            <!-- Open-source console walkthrough (same clip as the README). Plays only while on screen;
-                 with reduced motion it stays on the poster and offers controls instead. -->
-            <video id="lk-tour-video" class="img-fluid" muted loop playsinline preload="none"
+            <!-- Open-source console walkthrough (same clip as the README). Plays only while on screen and has controls;
+                 with reduced motion it stays on the poster until played. A visitor pause sticks. -->
+            <video id="lk-tour-video" class="img-fluid" controls muted loop playsinline preload="none"
                    poster="assets/img/lakekeeper-tour-poster.webp"
                    aria-label="Lakekeeper Console: add an S3 warehouse, create and query a table with SQL in the browser, inspect schema and snapshots, upload files to a dataset, grant a role access"
                    style="display:block;width:100%;border-radius:12px;box-shadow:0 18px 48px rgba(0,0,0,.35)">
@@ -225,9 +225,16 @@
               (function () {
                 var v = document.getElementById('lk-tour-video');
                 if (!v) return;
-                if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || !('IntersectionObserver' in window)) { v.controls = true; return; }
+                if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || !('IntersectionObserver' in window)) return;
+                // Autoplay in view, pause out of view; a pause by the visitor sticks until they press play again.
+                var auto = false, userPaused = false;
+                v.addEventListener('pause', function () { if (!auto) userPaused = true; auto = false; });
+                v.addEventListener('play', function () { userPaused = false; });
                 new IntersectionObserver(function (es) {
-                  es.forEach(function (e) { if (e.isIntersecting) { v.play().catch(function () { v.controls = true; }); } else { v.pause(); } });
+                  es.forEach(function (e) {
+                    if (e.isIntersecting) { if (!userPaused) v.play().catch(function () {}); }
+                    else if (!v.paused) { auto = true; v.pause(); }
+                  });
                 }, { threshold: 0.35 }).observe(v);
               })();
             </script>
