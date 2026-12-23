@@ -13,6 +13,12 @@ An optimize run has two steps:
 
 Optimize is off by default, and the operator can [turn it on for all warehouses](./configuration.md#table-maintenance-defaults). The server must offer it (`LAKEKEEPER__OPTIMIZE__AVAILABLE=true`), and it needs optimize workers, which no Lakekeeper process runs by default. The Helm chart sets up both when you set `optimizeWorkers.enabled: true`. See [Optimize Workers](./optimize-workers.md).
 
+## Interactive Tour
+
+Click through the Lakekeeper Plus console: a table with 24 small files, optimize switched on for it, one run and its report, and the table with one file afterwards. Click the highlighted spot or use the arrow keys.
+
+<iframe src="https://vakamo.com/tour/compaction/index.html" title="Lakekeeper Plus interactive tour: compaction" style="width:100%;aspect-ratio:16/10;border:0;border-radius:8px" loading="lazy"></iframe>
+
 ## When It Runs
 
 After each commit, Lakekeeper checks whether the table has collected small files or delete files, or had many commits since its last manifest rewrite. If so, it schedules a run for about one minute later, so that a burst of writes leads to one run.
@@ -66,7 +72,7 @@ Optimize does not run on these tables:
 Compaction skips these tables, but manifest rewrite still runs on them:
 
 - Tables whose default write format is not Parquet.
-- Tables stored on Azure Data Lake Storage (ADLS).
+- Tables whose default format for delete files (`write.delete.format.default`) is not Parquet.
 - Tables with a column that compaction cannot write back unchanged. The task log names the column.
 - Tables whose data location (`write.data.path`) is outside the table location.
 

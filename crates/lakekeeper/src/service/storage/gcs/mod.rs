@@ -46,16 +46,36 @@ const STS_URL: &str = "https://sts.googleapis.com/v1/token";
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct GcsProfile {
+    #[serde(flatten)]
+    pub connection: GcsConnection,
+    #[serde(flatten)]
+    pub settings: GcsStorageSettings,
+}
+
+/// The GCS bucket of a warehouse and how Lakekeeper connects to it.
+#[derive(Debug, Hash, Eq, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct GcsConnection {
     /// Name of the GCS bucket
     pub bucket: String,
     /// Subpath in the bucket to use.
     pub key_prefix: Option<String>,
+}
+
+/// Settings of a GCS warehouse that control how clients and Lakekeeper use the bucket.
+#[derive(Debug, Hash, Eq, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct GcsStorageSettings {
     /// Enable STS (Security Token Service) downscoped token generation for GCS.
     /// When disabled, clients cannot use vended credentials for this storage profile.
-    /// Defaults to true.
+    /// A storage profile created or replaced without this field uses `true`.
     #[serde(default = "default_true")]
     pub sts_enabled: bool,
     /// Storage layout for namespace and tabular paths.
+    /// A storage profile created without this field uses the default layout. A replace without
+    /// this field keeps the stored layout.
     #[serde(default)]
     pub storage_layout: Option<StorageLayout>,
 }
@@ -157,7 +177,7 @@ pub(super) struct CachedSTSResponse {
     pub(super) expires_at_system_time: Option<std::time::SystemTime>,
 }
 
-impl GcsProfile {
+impl GcsConnection {
     /// Create a new GCS storage client.
     ///
     /// # Errors
@@ -174,45 +194,25 @@ impl GcsProfile {
             .map_err(Into::into)
     }
 
-    /// Validate the GCS profile.
+    /// Validate the GCS connection and canonicalize it.
     ///
     /// # Errors
     /// - Fails if the bucket name is invalid.
     /// - Fails if the key prefix is too long.
-    pub(super) fn normalize(&mut self) -> Result<(), ValidationError> {
+    pub(in crate::service::storage) fn normalize(&mut self) -> Result<(), ValidationError> {
         validate_bucket_name(&self.bucket)?;
         self.normalize_key_prefix()?;
 
         Ok(())
     }
 
-    /// Validate the GCS profile with credentials.
-    /// # Errors
-    /// - Fails if the bucket or key prefix changed
-    pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
-        if self.bucket != other.bucket {
-            return Err(UpdateError::ImmutableField("bucket".to_string()));
-        }
-
-        if self.key_prefix != other.key_prefix {
-            return Err(UpdateError::ImmutableField("key_prefix".to_string()));
-        }
-
-        if other.storage_layout.is_none() {
-            other.storage_layout = self.storage_layout;
-        }
-
-        Ok(other)
-    }
-
-    /// Check if the profile can be updated with the other profile.
-    /// `key_prefix` and `bucket` must be the same.
+    /// Check that `other` keeps the bucket and the key prefix.
     /// We enforce this to avoid issues by accidentally changing the bucket of a warehouse,
     /// after which all tables would not be accessible anymore.
     ///
     /// # Errors
     /// Fails if the `bucket` or `key_prefix` is different.
-    pub fn can_be_updated_with(&self, other: &Self) -> Result<(), UpdateError> {
+    pub fn update_with(self, other: Self) -> Result<Self, UpdateError> {
         if self.bucket != other.bucket {
             return Err(UpdateError::ImmutableField("bucket".to_string()));
         }
@@ -221,24 +221,13 @@ impl GcsProfile {
             return Err(UpdateError::ImmutableField("key_prefix".to_string()));
         }
 
-        Ok(())
+        Ok(other)
     }
 
-    #[must_use]
-    #[allow(clippy::unused_self)]
-    pub fn generate_catalog_config(&self, _: WarehouseId) -> CatalogConfig {
-        CatalogConfig {
-            defaults: HashMap::new(),
-            overrides: HashMap::new(),
-            endpoints: supported_endpoints().to_vec(),
-            idempotency_key_lifetime: None,
-        }
-    }
-
-    /// Base Location for this storage profile.
+    /// Base Location for this connection.
     ///
     /// # Errors
-    /// Can fail for un-normalized profiles
+    /// Can fail for un-normalized connections
     pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
         let prefix: Vec<String> = self
             .key_prefix
@@ -256,6 +245,113 @@ impl GcsProfile {
                     format!("Failed to create base location for GCS profile: {e}"),
                 )
             })
+    }
+
+    fn normalize_key_prefix(&mut self) -> Result<(), ValidationError> {
+        if let Some(key_prefix) = self.key_prefix.as_mut() {
+            *key_prefix = key_prefix.trim_matches('/').to_string();
+            if key_prefix.starts_with(".well-known/acme-challenge/") {
+                return Err(InvalidProfileError {
+                    source: None,
+                    reason: "Storage Profile `key_prefix` cannot start with `.well-known/acme-challenge/`.".to_string(),
+                    entity: "key_prefix".to_string(),
+                }.into());
+            }
+        }
+
+        if let Some(key_prefix) = self.key_prefix.as_ref()
+            && key_prefix.is_empty()
+        {
+            self.key_prefix = None;
+        }
+
+        // GCS supports a max of 1024 chars and we need some buffer for tables.
+        if let Some(key_prefix) = self.key_prefix.as_ref()
+            && key_prefix.len() > 896
+        {
+            return Err(InvalidProfileError {
+                source: None,
+                reason: "Storage Profile `key_prefix` must be less than 896 characters."
+                    .to_string(),
+                entity: "key_prefix".to_string(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    /// Check whether the location of this connection is overlapping
+    /// with the given connection.
+    pub fn is_overlapping_location(&self, other: &Self) -> bool {
+        // Different bucket means no overlap
+        if self.bucket != other.bucket {
+            return false;
+        }
+
+        // If key prefixes are identical, they overlap
+        if self.key_prefix == other.key_prefix {
+            return true;
+        }
+
+        match (&self.key_prefix, &other.key_prefix) {
+            // Both have Some key_prefix values - check if one is a prefix of the other
+            (Some(key_prefix), Some(other_key_prefix)) => {
+                let kp1 = format!("{key_prefix}/");
+                let kp2 = format!("{other_key_prefix}/");
+                kp1.starts_with(&kp2) || kp2.starts_with(&kp1)
+            }
+            // If either has no key prefix, it can access the entire bucket
+            (None, _) | (_, None) => true,
+        }
+    }
+}
+
+impl GcsProfile {
+    /// Create a new GCS storage client.
+    ///
+    /// # Errors
+    /// Fails if the client cannot be initialized
+    pub async fn lakekeeper_io(
+        &self,
+        credential: &GcsCredential,
+    ) -> Result<GcsStorage, CredentialsError> {
+        self.connection.lakekeeper_io(credential).await
+    }
+
+    /// Validate the GCS profile and canonicalize it, see [`GcsConnection::normalize`].
+    ///
+    /// # Errors
+    /// Fails if the connection is invalid, see [`GcsConnection::normalize`].
+    pub(super) fn normalize(&mut self) -> Result<(), ValidationError> {
+        self.connection.normalize()
+    }
+
+    /// Check if the profile can be updated with the other profile, and return the updated
+    /// profile. The connection must allow the update, see [`GcsConnection::update_with`].
+    /// `storage_layout` stays as it is if the other profile leaves it unset.
+    ///
+    /// # Errors
+    /// Fails if the connection cannot be updated, see [`GcsConnection::update_with`].
+    pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
+        other.connection = self.connection.update_with(other.connection)?;
+
+        if other.settings.storage_layout.is_none() {
+            other.settings.storage_layout = self.settings.storage_layout;
+        }
+
+        Ok(other)
+    }
+
+    #[must_use]
+    #[allow(clippy::unused_self)]
+    pub fn generate_catalog_config(&self, _: WarehouseId) -> CatalogConfig {
+        CatalogConfig {
+            defaults: HashMap::new(),
+            overrides: HashMap::new(),
+            endpoints: supported_endpoints().to_vec(),
+            idempotency_key_lifetime: None,
+        }
     }
 
     /// Access token of `credential`, used as the subject token of the STS downscoping,
@@ -286,11 +382,11 @@ impl GcsProfile {
     ) -> Result<TableConfig, TableConfigError> {
         let mut table_properties = TableProperties::default();
 
-        if !data_access.provide_credentials() || !self.sts_enabled {
+        if !data_access.provide_credentials() || !self.settings.sts_enabled {
             tracing::debug!(
                 "Not providing GCS credentials - provide_credentials: {}, sts_enabled: {}",
                 data_access.provide_credentials(),
-                self.sts_enabled
+                self.settings.sts_enabled
             );
             return Ok(TableConfig {
                 creds: table_properties.clone(),
@@ -311,7 +407,7 @@ impl GcsProfile {
             cache_key,
             || async {
                 let (subject_token, project_id) = Self::get_subject_token(credential).await?;
-                let token = sts::downscope(&subject_token.token, &self.bucket, stc_request).await?;
+                let token = sts::downscope(&subject_token.token, &self.connection.bucket, stc_request).await?;
 
                 let sts_validity_duration = vended_token_validity(
                     token.expires_in,
@@ -375,7 +471,7 @@ impl GcsProfile {
         table_properties.insert(&gcs::RefreshCredentialsEndpoint(
             request_metadata.refresh_client_credentials_endpoint_for_table(
                 tabular_info.warehouse_id(),
-                tabular_info.tabular_ident(),
+                tabular_info.requested_tabular_ident(),
             ),
         ));
 
@@ -388,63 +484,19 @@ impl GcsProfile {
         })
     }
 
-    fn normalize_key_prefix(&mut self) -> Result<(), ValidationError> {
-        if let Some(key_prefix) = self.key_prefix.as_mut() {
-            *key_prefix = key_prefix.trim_matches('/').to_string();
-            if key_prefix.starts_with(".well-known/acme-challenge/") {
-                return Err(InvalidProfileError {
-                    source: None,
-                    reason: "Storage Profile `key_prefix` cannot start with `.well-known/acme-challenge/`.".to_string(),
-                    entity: "key_prefix".to_string(),
-                }.into());
-            }
-        }
-
-        if let Some(key_prefix) = self.key_prefix.as_ref()
-            && key_prefix.is_empty()
-        {
-            self.key_prefix = None;
-        }
-
-        // GCS supports a max of 1024 chars and we need some buffer for tables.
-        if let Some(key_prefix) = self.key_prefix.as_ref()
-            && key_prefix.len() > 896
-        {
-            return Err(InvalidProfileError {
-                source: None,
-                reason: "Storage Profile `key_prefix` must be less than 896 characters."
-                    .to_string(),
-                entity: "key_prefix".to_string(),
-            }
-            .into());
-        }
-        Ok(())
+    /// Base Location for this storage profile.
+    ///
+    /// # Errors
+    /// Can fail for un-normalized profiles
+    pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
+        self.connection.base_location()
     }
 
     #[must_use]
     /// Check whether the location of this storage profile is overlapping
     /// with the given storage profile.
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
-        // Different bucket means no overlap
-        if self.bucket != other.bucket {
-            return false;
-        }
-
-        // If key prefixes are identical, they overlap
-        if self.key_prefix == other.key_prefix {
-            return true;
-        }
-
-        match (&self.key_prefix, &other.key_prefix) {
-            // Both have Some key_prefix values - check if one is a prefix of the other
-            (Some(key_prefix), Some(other_key_prefix)) => {
-                let kp1 = format!("{key_prefix}/");
-                let kp2 = format!("{other_key_prefix}/");
-                kp1.starts_with(&kp2) || kp2.starts_with(&kp1)
-            }
-            // If either has no key prefix, it can access the entire bucket
-            (None, _) | (_, None) => true,
-        }
+        self.connection.is_overlapping_location(&other.connection)
     }
 }
 
@@ -526,7 +578,9 @@ pub(crate) mod test {
             api::RequestMetadata,
             service::storage::{
                 StorageCredential, StorageProfile,
-                gcs::{GcsCredential, GcsProfile, GcsServiceKey},
+                gcs::{
+                    GcsConnection, GcsCredential, GcsProfile, GcsServiceKey, GcsStorageSettings,
+                },
             },
         };
 
@@ -537,10 +591,14 @@ pub(crate) mod test {
             let key: GcsServiceKey = serde_json::from_str(&key).unwrap();
             let cred = GcsCredential::ServiceAccountKey { key };
             let profile = GcsProfile {
-                bucket,
-                key_prefix: Some(format!("test_prefix/{}", uuid::Uuid::now_v7())),
-                sts_enabled: true,
-                storage_layout: None,
+                connection: GcsConnection {
+                    bucket,
+                    key_prefix: Some(format!("test_prefix/{}", uuid::Uuid::now_v7())),
+                },
+                settings: GcsStorageSettings {
+                    sts_enabled: true,
+                    storage_layout: None,
+                },
             };
             (profile, cred)
         }
@@ -598,7 +656,9 @@ pub(crate) mod test {
             api::RequestMetadata,
             service::storage::{
                 StorageCredential, StorageProfile,
-                gcs::{GcsCredential, GcsProfile, GcsServiceKey},
+                gcs::{
+                    GcsConnection, GcsCredential, GcsProfile, GcsServiceKey, GcsStorageSettings,
+                },
                 validation::{ProbeDeadlines, ValidationCheckName, ValidationCheckStatus},
             },
         };
@@ -611,10 +671,14 @@ pub(crate) mod test {
             let key: GcsServiceKey = serde_json::from_str(&key).unwrap();
             let cred = GcsCredential::ServiceAccountKey { key };
             let profile = GcsProfile {
-                bucket,
-                key_prefix: Some(format!("test_prefix/{}", uuid::Uuid::now_v7())),
-                sts_enabled: true,
-                storage_layout: None,
+                connection: GcsConnection {
+                    bucket,
+                    key_prefix: Some(format!("test_prefix/{}", uuid::Uuid::now_v7())),
+                },
+                settings: GcsStorageSettings {
+                    sts_enabled: true,
+                    storage_layout: None,
+                },
             };
             (profile, cred)
         }
@@ -697,10 +761,14 @@ mod is_overlapping_location_tests {
 
     fn create_profile(bucket: &str, key_prefix: Option<&str>) -> GcsProfile {
         GcsProfile {
-            bucket: bucket.to_string(),
-            key_prefix: key_prefix.map(ToString::to_string),
-            sts_enabled: true,
-            storage_layout: None,
+            connection: GcsConnection {
+                bucket: bucket.to_string(),
+                key_prefix: key_prefix.map(ToString::to_string),
+            },
+            settings: GcsStorageSettings {
+                sts_enabled: true,
+                storage_layout: None,
+            },
         }
     }
 

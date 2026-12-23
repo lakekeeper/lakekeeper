@@ -29,6 +29,7 @@ storage-s3 = [
     "dep:aws-smithy-async",
     "dep:aws-smithy-http-client",
     "dep:iceberg",
+    "dep:moka",
     "dep:webpki-root-certs",
 ]
 storage-adls = [

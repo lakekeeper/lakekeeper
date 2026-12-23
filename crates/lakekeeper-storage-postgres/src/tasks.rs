@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use itertools::Itertools;
@@ -13,12 +13,13 @@ use lakekeeper::{
         TableId, ViewId,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, RetryDecision,
-            RetryPolicy, ScheduleTaskMetadata, TASK_ATTEMPT_ALREADY_COMPLETED_ERROR_TYPE,
-            TASK_ATTEMPT_ALREADY_FAILED_ERROR_TYPE, Task, TaskAttemptId, TaskCheckState,
-            TaskEntity, TaskId, TaskInput, TaskIntermediateStatus, TaskMetadata, TaskOutcome,
-            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResourceDemandRange,
-            TaskScheduleId, WarehouseTaskEntityId, given_up_message, record_timed_out_attempt,
+            CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, MovedTask,
+            RetryDecision, RetryPolicy, ScheduleTaskMetadata,
+            TASK_ATTEMPT_ALREADY_COMPLETED_ERROR_TYPE, TASK_ATTEMPT_ALREADY_FAILED_ERROR_TYPE,
+            Task, TaskAttemptId, TaskCheckState, TaskEntity, TaskId, TaskInput,
+            TaskIntermediateStatus, TaskMetadata, TaskOutcome, TaskQueueDemand,
+            TaskQueueDemandRequest, TaskQueueName, TaskResourceDemandRange, TaskScheduleId,
+            WarehouseTaskEntityId, given_up_message, record_timed_out_attempt,
         },
     },
 };
@@ -449,9 +450,19 @@ impl TaskInsertColumns {
 pub(crate) async fn queue_task_batch(
     conn: &mut PgConnection,
     queue_name: &TaskQueueName,
-    tasks: Vec<TaskInput>,
+    mut tasks: Vec<TaskInput>,
 ) -> Result<Vec<InsertResult>, IcebergErrorResponse> {
     let queue_name = queue_name.as_str();
+    // Every batch inserts in key order, so two batches never wait on each other's keys in
+    // opposite order and deadlock.
+    tasks.sort_by_cached_key(|task| {
+        let (warehouse_id, _, entity_id) = task_entity_columns(&task.task_metadata.entity);
+        (
+            task.task_metadata.project_id.clone(),
+            warehouse_id,
+            entity_id,
+        )
+    });
     let TaskInsertColumns {
         task_ids,
         parent_task_ids,
@@ -1530,15 +1541,16 @@ pub(crate) async fn request_tasks_stop(
     Ok(())
 }
 
-// If scheduled_for is None, run immediately
+/// Moves the tasks among `task_ids` in the `scheduled` or `should-stop` state to
+/// `scheduled_for`, or to now if it is `None`. Returns the moved tasks.
 pub(crate) async fn reschedule_tasks_for(
     transaction: &mut PgConnection,
     task_ids: &[TaskId],
     scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
-) -> lakekeeper::api::Result<()> {
+) -> lakekeeper::api::Result<HashMap<TaskId, MovedTask>> {
     let run_now = scheduled_for.is_none();
     let scheduled_not_null = scheduled_for.unwrap_or_else(chrono::Utc::now);
-    sqlx::query!(
+    let rows = sqlx::query!(
         r#"
         WITH reschedule_tasks AS (
             SELECT t.* FROM task t 
@@ -1603,12 +1615,13 @@ pub(crate) async fn reschedule_tasks_for(
             picked_up_at = NULL
         FROM reschedule_tasks r
         WHERE task.task_id = r.task_id AND task.attempt = r.attempt
+        RETURNING r.task_id, r.queue_name, r.scheduled_for
         "#,
         &task_ids.iter().map(|s| **s).collect_vec(),
         scheduled_not_null,
         run_now
     )
-    .execute(transaction)
+    .fetch_all(transaction)
     .await
     .map_err(|e| {
         tracing::error!(?e, "Failed to reschedule tasks");
@@ -1620,7 +1633,18 @@ pub(crate) async fn reschedule_tasks_for(
         e.into_error_model(format!("Failed to reschedule tasks {time_str}."))
     })?;
 
-    Ok(())
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                TaskId::from(row.task_id),
+                MovedTask {
+                    queue_name: TaskQueueName::from(row.queue_name),
+                    scheduled_for_before_move: row.scheduled_for,
+                },
+            )
+        })
+        .collect())
 }
 
 pub(crate) async fn check_and_heartbeat_task(
@@ -4139,6 +4163,51 @@ mod test {
         }
     }
 
+    /// Two batches with the same keys in opposite order don't deadlock: each inserts in key order,
+    /// so the second waits for the first key before it holds any other.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_queue_batches_in_opposite_order_do_not_deadlock(pool: PgPool) {
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let tq_name = generate_tq_name();
+        let input = |id: u128| TaskInput {
+            task_metadata: task_schedule_metadata(
+                project_id.clone(),
+                warehouse_id,
+                WarehouseTaskEntityId::Table {
+                    table_id: Uuid::from_u128(id).into(),
+                },
+            ),
+            payload: serde_json::Value::default(),
+        };
+
+        let mut first = pool.begin().await.unwrap();
+        queue_task_batch(&mut first, &tq_name, vec![input(1)])
+            .await
+            .unwrap();
+        let second = tokio::spawn({
+            let pool = pool.clone();
+            let batch = vec![input(2), input(1)];
+            let tq_name = tq_name.clone();
+            async move {
+                let mut second = pool.begin().await.unwrap();
+                let inserted = queue_task_batch(&mut second, &tq_name, batch)
+                    .await
+                    .unwrap();
+                second.commit().await.unwrap();
+                inserted.len()
+            }
+        });
+        // The second batch waits for key 1, which the first transaction holds.
+        crate::warehouse::test::wait_for_a_lock_wait(&pool).await;
+        let inserted = queue_task_batch(&mut first, &tq_name, vec![input(2)])
+            .await
+            .unwrap();
+        first.commit().await.unwrap();
+
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(second.await.unwrap(), 0);
+    }
+
     #[lakekeeper_storage_postgres::db_test]
     async fn test_queue_batch_idempotency(pool: PgPool) {
         let mut conn = pool.acquire().await.unwrap();
@@ -5328,6 +5397,108 @@ mod test {
         reschedule_tasks_for(&mut conn, &[non_existent_task_id], None)
             .await
             .unwrap();
+    }
+
+    /// A move returns the scheduled and the stopping tasks of the request, each with its stored
+    /// queue name and the time it was scheduled for before the move. A running task and an
+    /// unknown id are not moved.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reschedule_returns_the_moved_tasks(pool: PgPool) {
+        use chrono::SubsecRound as _;
+
+        let mut conn = pool.acquire().await.unwrap();
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let tq_name = generate_tq_name();
+        let entity = || {
+            let entity_id = WarehouseTaskEntityId::Table {
+                table_id: Uuid::now_v7().into(),
+            };
+            TaskEntity::EntityInWarehouse {
+                warehouse_id,
+                entity_id,
+                entity_name: vec![format!("entity-{}", entity_id.as_uuid())],
+            }
+        };
+        let stopping_due = (Utc::now() - chrono::Duration::minutes(2)).trunc_subsecs(6);
+        let stopping = queue_task(
+            &mut conn,
+            &tq_name,
+            None,
+            project_id.clone(),
+            Some(stopping_due),
+            None,
+            entity(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let picked = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.task_id(), stopping);
+        request_tasks_stop(&mut conn, &[stopping]).await.unwrap();
+
+        let running_due = (Utc::now() - chrono::Duration::minutes(1)).trunc_subsecs(6);
+        let running = queue_task(
+            &mut conn,
+            &tq_name,
+            None,
+            project_id.clone(),
+            Some(running_due),
+            None,
+            entity(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let picked = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.task_id(), running);
+
+        let scheduled_due = (Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        let scheduled = queue_task(
+            &mut conn,
+            &tq_name,
+            None,
+            project_id,
+            Some(scheduled_due),
+            None,
+            entity(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let unknown = TaskId::from(Uuid::now_v7());
+
+        let moved = reschedule_tasks_for(
+            &mut conn,
+            &[scheduled, stopping, running, unknown],
+            Some(Utc::now() + chrono::Duration::hours(2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            moved,
+            HashMap::from([
+                (
+                    scheduled,
+                    MovedTask {
+                        queue_name: tq_name.clone(),
+                        scheduled_for_before_move: scheduled_due,
+                    }
+                ),
+                (
+                    stopping,
+                    MovedTask {
+                        queue_name: tq_name.clone(),
+                        scheduled_for_before_move: stopping_due,
+                    }
+                ),
+            ])
+        );
     }
 
     #[lakekeeper_storage_postgres::db_test]

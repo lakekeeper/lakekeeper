@@ -15,8 +15,7 @@ titles.
 
 ## Per-PR (during development)
 
-Write a clear PR description of the user-visible change and its benefit (not the
-implementation). That's the only ask — no special block, no label.
+Write a clear PR description of the user-visible change and its benefit (not the implementation), and fill in the template's Breaking changes and Downstream follow-up sections. No label is needed.
 
 Optionally add a dedicated **`## Release notes`** section in the PR description to propose
 the customer-facing wording for a subtle or high-impact change.
@@ -64,7 +63,9 @@ If the release pull request is missing or wrong:
 
 ### At release
 
-Merge the release pull request. release-please tags `vX.Y.0` and creates a draft GitHub Release. The `publish-binary` job publishes it once the binaries are built, with release-please's text as the body; step 6 below replaces it.
+Merge the release pull request. release-please tags `vX.Y.0` and publishes the GitHub Release, with release-please's text as the body; step 6 below replaces it. Once the images pass their tests, the jobs `Publish Binary` and `Publish Binary (macOS)` add the binaries to it.
+
+GitHub often has no macOS runner free and then cancels the macOS build. When the `Release` run of the merge commit `chore(main): release X.Y.0 (#…)` has finished, look at its job `Build Binary (aarch64-apple-darwin, …)`. If GitHub cancelled it, re-run only that job, and repeat until GitHub gives it a runner. `Publish Binary (macOS)` then runs after it. Do not re-run all jobs: `Release Please` then finds no new release, and `Publish Binary (macOS)` is skipped.
 
 Write the release notes on a branch from `main`:
 
@@ -187,7 +188,7 @@ Cherry-pick each change from `main` with `git cherry-pick <sha>`. Backport:
 - dependency updates that fix a security advisory, and changes that keep CI working,
 - docs changes that apply to the release line, together with the code they describe.
 
-Never backport a breaking change. A patch never changes the audit log format: CI rejects a pull request to the branch that adds a fragment, moves `AUDIT_FORMAT` or changes a record.
+Never backport a breaking change, except a security fix; list it under Breaking Changes in the patch notes. A patch never changes the audit log format: CI rejects a pull request to the branch that adds a fragment, moves `AUDIT_FORMAT` or changes a record.
 
 The site serves the `X.Y.x` docs from the `docs` branch, so backported docs reach readers only when the folder is refreshed after the release. A push to `rel-X-Y` does not deploy the site. `rel-0-13` and `rel-0-14` were cut before that rule and still deploy the site from their own `.github/workflows/site.yml`: after a push there that changes `docs/` or `site/`, run `gh workflow run site.yml --ref main`.
 
@@ -209,7 +210,7 @@ If it is missing or wrong:
 
 ### At release
 
-Merge the release pull request. release-please tags `vX.Y.Z` and creates a draft GitHub Release. The `publish-binary` job publishes it once the binaries are built, with release-please's text as the body; step 5 below replaces it.
+Merge the release pull request. release-please tags `vX.Y.Z` and publishes the GitHub Release, with release-please's text as the body; step 5 below replaces it. The binaries and images follow as for a minor release, and a cancelled macOS build is re-run the same way. The run is titled `chore(rel-X-Y): release X.Y.Z (#…)`. If the run has no `Publish Binary (macOS)` job, the macOS build is one entry of `Build Binary`. When GitHub cancels it there, the release gets no binaries and no images. Re-run only that job: the image and binary jobs then run after it.
 
 The release notes live on `main`. Write them on a branch from `main`:
 
@@ -282,6 +283,7 @@ Many readers do not speak English as their first language. Write so that they ca
 - **One bullet per change, benefit first.** A short bold label, then one to three sentences: what the user can do now, or what no longer goes wrong. Inline only the single most important setting (env var, field or endpoint).
 - **Compact: link the docs, don't repeat them.** A new feature gets one bullet and a link to its docs section; the details live there. If a feature has no docs yet, write them before the release instead of putting the details here. Link with absolute, versioned URLs (`https://docs.lakekeeper.io/docs/X.Y.x/<page>/#anchor`): for a minor release, the `X.Y.x` folder only exists after the versioned docs snapshot, and the site link check skips absolute URLs, so check each page and anchor by hand.
 - **Breaking changes and upgrade notes say what to do.** Name who is affected and the concrete action. Say who is not affected when that is most readers ("Prebuilt binaries and images are not affected").
+- **Breaking Changes follows the pull request template's definition.** A change to the Rust API alone is not a breaking change, even when it breaks code that builds on the crates. Pull requests list it under `## Downstream follow-up`. If pull requests in the release list Downstream follow-up items, add one bullet under Upgrade Notes for people who build on the crates.
 - Add `### Highlights` only when 2-3 changes genuinely stand out. Omit empty sections. Link the (public) PRs as Markdown links. Credit external contributors with `(thanks @handle)`.
 
 Sections, in order: **Highlights · Features · Bug Fixes · Breaking Changes · Upgrade Notes**. The audit log block of a minor release goes last.
@@ -294,7 +296,7 @@ The `CHANGELOG.md` PR list is raw input, not the release notes. Curate it:
 - **Describe the final state once.** A feature that was added and then changed or fixed several times in the same release gets one bullet that describes how it works at release, citing all its PRs. Leave out states that never shipped.
 - **Don't list a bug fix for code first introduced in the same release.** If the feature and its follow-up fix both land in this version, the bug never shipped: fold the fix into the feature or drop it. Check with `git show <newest-patch-tag>:<path>`: if the fixed code or route didn't exist there, it's a same-release fix. A fix is listable only when the bug itself is present at `<newest-patch-tag>`; code that existed there may have broken on `main` later.
 - **One line per feature, even when it spanned several PRs.** Backend + management API + console PRs for the same capability are a single entry citing all the PRs together.
-- **Highlight what matters to OSS users.** The OSS authorizer is OpenFGA; changes that only affect the built-in/internal authorization store are not OSS highlights (OpenFGA already covers most of that ground): keep them to a modest Features line or omit them. Changes that only matter under Cedar belong in the Lakekeeper+ notes.
+- **Highlight what matters to OSS users.** The OSS authorizer is OpenFGA; changes that only affect the built-in/internal authorization store are not OSS highlights (OpenFGA already covers most of that ground): keep them to a modest Features line or omit them. Changes that only matter to projects built on the crates belong in their own release notes.
 - **Check PR descriptions against the merged code.** Descriptions go stale during review: endpoint names, defaults and status codes change. Read the squash commit and its diff. release-please's breaking-changes list is also incomplete (it misses footers such as `BREAKING CHANGE (OpenFGA authorizer only):`), so also run `git log <newest-patch-tag>..<tag> --grep 'BREAKING CHANGE'`.
 
 ## Notes

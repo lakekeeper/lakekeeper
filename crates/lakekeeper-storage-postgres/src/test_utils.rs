@@ -33,8 +33,8 @@ use lakekeeper::{
         namespace_cache::NamespaceCacheEventListener,
         role_cache::RoleCacheEventListener,
         storage::{
-            S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
-            s3::S3AccessKeyCredential,
+            S3Connection, S3Credential, S3Flavor, S3Profile, S3StorageSettings, StorageCredential,
+            StorageProfile, s3::S3AccessKeyCredential,
         },
         tasks::TaskQueueRegistry,
         warehouse_cache::WarehouseCacheEventListener,
@@ -425,14 +425,22 @@ pub fn s3_compatible_profile() -> (StorageProfile, StorageCredential) {
     .into();
 
     let mut profile: StorageProfile = S3Profile::builder()
-        .bucket(bucket)
-        .key_prefix(key_prefix)
-        .region(region)
-        .endpoint(endpoint.clone())
-        .path_style_access(true)
-        .sts_enabled(true)
-        .flavor(S3Flavor::S3Compat)
-        .allow_alternative_protocols(false)
+        .connection(
+            S3Connection::builder()
+                .bucket(bucket)
+                .key_prefix(key_prefix)
+                .region(region)
+                .endpoint(endpoint.clone())
+                .path_style_access(true)
+                .flavor(S3Flavor::S3Compat)
+                .build(),
+        )
+        .settings(
+            S3StorageSettings::builder()
+                .sts_enabled(true)
+                .allow_alternative_protocols(false)
+                .build(),
+        )
         .build()
         .into();
 
@@ -505,7 +513,7 @@ pub async fn tabular_test_multi_warehouse_setup(
         .unwrap();
         let ns_params = NamespaceParameters {
             prefix: Some(Prefix(wh_id.to_string())),
-            namespace: namespace_hierarchy.namespace_ident().clone(),
+            namespace: namespace_hierarchy.requested_namespace_ident().clone(),
         };
         wh_ns_data.push((wh_id, namespace_hierarchy.namespace.clone(), ns_params));
     }

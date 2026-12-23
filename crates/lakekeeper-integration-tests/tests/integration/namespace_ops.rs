@@ -84,7 +84,7 @@ async fn test_create_namespace(pool: PgPool) {
     transaction.commit().await.unwrap();
 
     // Verify namespace was created
-    assert_eq!(namespace.namespace_ident(), &namespace_ident);
+    assert_eq!(namespace.requested_namespace_ident(), &namespace_ident);
     assert!(!namespace.is_protected());
     assert_eq!(namespace.properties(), None);
     assert_eq!(*namespace.version(), 0);
@@ -240,7 +240,10 @@ async fn test_get_namespace_by_id(pool: PgPool) {
     assert!(namespace_hierarchy.is_some());
     let namespace_hierarchy = namespace_hierarchy.unwrap();
     assert_eq!(namespace_hierarchy.namespace_id(), namespace_id);
-    assert_eq!(namespace_hierarchy.namespace_ident(), &namespace_ident);
+    assert_eq!(
+        namespace_hierarchy.requested_namespace_ident(),
+        &namespace_ident
+    );
 }
 
 /// Test get namespace by name
@@ -291,7 +294,10 @@ async fn test_get_namespace_by_name(pool: PgPool) {
     assert!(namespace_hierarchy.is_some());
     let namespace_hierarchy = namespace_hierarchy.unwrap();
     assert_eq!(namespace_hierarchy.namespace_id(), namespace_id);
-    assert_eq!(namespace_hierarchy.namespace_ident(), &namespace_ident);
+    assert_eq!(
+        namespace_hierarchy.requested_namespace_ident(),
+        &namespace_ident
+    );
 }
 
 /// Test get non-existent namespace
@@ -402,7 +408,10 @@ async fn test_namespace_cache_populated_by_get_id(pool: PgPool) {
     .unwrap();
 
     assert_eq!(namespace2.namespace_id(), namespace.namespace_id());
-    assert_eq!(namespace2.namespace_ident(), namespace.namespace_ident());
+    assert_eq!(
+        namespace2.requested_namespace_ident(),
+        namespace.requested_namespace_ident()
+    );
 }
 
 /// Test cache respects version
@@ -1455,7 +1464,10 @@ async fn test_move_namespace_reparents(pool: PgPool) {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(reloaded.namespace_ident(), &ns_ident(&["new", "child"]));
+    assert_eq!(
+        reloaded.requested_namespace_ident(),
+        &ns_ident(&["new", "child"])
+    );
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -1579,7 +1591,7 @@ async fn test_move_namespace_invalidates_cached_old_path(pool: PgPool) {
     .unwrap()
     .expect("the post-move path must resolve");
     assert_eq!(by_new_path.namespace_id(), child);
-    assert_eq!(by_new_path.namespace_ident(), &new_path);
+    assert_eq!(by_new_path.requested_namespace_ident(), &new_path);
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -1795,7 +1807,470 @@ async fn test_move_namespace_denied_without_move_permission(pool: PgPool) {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(reloaded.namespace_ident(), &ns_ident(&["src"]));
+    assert_eq!(reloaded.requested_namespace_ident(), &ns_ident(&["src"]));
+}
+
+/// A move is checked and recorded with the destination as it will be stored: the parent's
+/// stored path and the new name, however the request spells the parent. This holds for a
+/// refused move and for an allowed one.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_namespace_is_checked_on_the_stored_destination(pool: PgPool) {
+    use lakekeeper::service::{
+        authz::tests::HidingAuthorizer,
+        events::{EventListener, context::ActionContextKey},
+    };
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+
+    let authz = HidingAuthorizer::new();
+    let (ctx, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        authz.clone(),
+        lakekeeper::api::management::v1::warehouse::TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+
+    let source = create_ns(&ctx, warehouse_id, &["src"]).await;
+    create_ns(&ctx, warehouse_id, &["Dst"]).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    // Prefix match on the checked action: only a move to the stored path is refused.
+    authz.block_action("namespace:Move { destination: [\"Dst\", \"Moved\"]");
+
+    let err = ApiServer::move_namespace(
+        source,
+        warehouse_id,
+        MoveNamespaceRequest {
+            destination: ns_ident(&["DST", "Moved"]),
+            force: false,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.r#type, "NamespaceActionForbidden", "{err:?}");
+
+    authz.unblock_action("namespace:Move { destination: [\"Dst\", \"Moved\"]");
+    ApiServer::move_namespace(
+        source,
+        warehouse_id,
+        MoveNamespaceRequest {
+            destination: ns_ident(&["dst", "Moved"]),
+            force: false,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    let recorded_move = vec![RecordedAction {
+        action_name: "move".to_string(),
+        context: vec![
+            ActionContextKey::Destination(vec!["Dst".to_string(), "Moved".to_string()]),
+            ActionContextKey::Force(false),
+        ],
+    }];
+    assert_eq!(
+        listener.recorded_actions(),
+        (vec![recorded_move.clone()], vec![recorded_move])
+    );
+}
+
+/// A move whose destination parent is replaced while the move is decided fails with a
+/// conflict, and the namespace stays where it was.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_namespace_conflicts_when_the_parent_changes_while_decided(pool: PgPool) {
+    use std::sync::Mutex;
+
+    use futures::future::BoxFuture;
+    use lakekeeper::service::authz::tests::HidingAuthorizer;
+
+    let replace_parent: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
+    let hook = replace_parent.clone();
+    let authz = HidingAuthorizer::new().with_check_hook(move || {
+        let replace = hook.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(replace) = replace {
+                replace.await;
+            }
+        })
+    });
+    let (ctx, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        authz,
+        lakekeeper::api::management::v1::warehouse::TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let source = create_ns(&ctx, warehouse_id, &["src"]).await;
+    let parent = create_ns(&ctx, warehouse_id, &["dst"]).await;
+
+    // During the first check, rename the parent away and create another under its name.
+    let replacing = ctx.clone();
+    *replace_parent.lock().unwrap() = Some(Box::pin(async move {
+        ApiServer::move_namespace(
+            parent,
+            warehouse_id,
+            MoveNamespaceRequest {
+                destination: ns_ident(&["old"]),
+                force: false,
+            },
+            replacing.clone(),
+            RequestMetadata::new_unauthenticated(),
+        )
+        .await
+        .unwrap();
+        create_ns(&replacing, warehouse_id, &["dst"]).await;
+    }));
+
+    let err = ApiServer::move_namespace(
+        source,
+        warehouse_id,
+        MoveNamespaceRequest {
+            destination: ns_ident(&["dst", "src"]),
+            force: false,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (409, "DestinationNamespaceChanged"),
+        "{err:?}"
+    );
+
+    let reloaded = PostgresBackend::get_namespace_cache_aware(
+        warehouse_id,
+        source,
+        CachePolicy::Skip,
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reloaded.requested_namespace_ident(), &ns_ident(&["src"]));
+    assert_eq!(reloaded.namespace.parent_namespaces_id(), None);
+}
+
+/// A move whose destination parent is renamed in upper and lower case only while the move is
+/// decided fails with a conflict: it would land on a path the move was not decided on.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_namespace_conflicts_when_the_parent_changes_case_while_decided(pool: PgPool) {
+    use std::sync::Mutex;
+
+    use futures::future::BoxFuture;
+    use lakekeeper::service::authz::tests::HidingAuthorizer;
+
+    let rename_parent: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
+    let hook = rename_parent.clone();
+    let authz = HidingAuthorizer::new().with_check_hook(move || {
+        let rename = hook.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(rename) = rename {
+                rename.await;
+            }
+        })
+    });
+    let (ctx, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        authz,
+        lakekeeper::api::management::v1::warehouse::TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let source = create_ns(&ctx, warehouse_id, &["src"]).await;
+    let parent = create_ns(&ctx, warehouse_id, &["dst"]).await;
+
+    // During the first check, rename the parent in upper and lower case only.
+    let renaming = ctx.clone();
+    *rename_parent.lock().unwrap() = Some(Box::pin(async move {
+        ApiServer::move_namespace(
+            parent,
+            warehouse_id,
+            MoveNamespaceRequest {
+                destination: ns_ident(&["DST"]),
+                force: false,
+            },
+            renaming,
+            RequestMetadata::new_unauthenticated(),
+        )
+        .await
+        .unwrap();
+    }));
+
+    let err = ApiServer::move_namespace(
+        source,
+        warehouse_id,
+        MoveNamespaceRequest {
+            destination: ns_ident(&["dst", "src"]),
+            force: false,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (409, "DestinationNamespaceChanged"),
+        "{err:?}"
+    );
+
+    let reloaded = PostgresBackend::get_namespace_cache_aware(
+        warehouse_id,
+        source,
+        CachePolicy::Skip,
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reloaded.requested_namespace_ident(), &ns_ident(&["src"]));
+    assert_eq!(reloaded.namespace.parent_namespaces_id(), None);
+}
+
+/// A move whose namespace another request moves while the move is decided fails with a
+/// conflict, and the namespace stays where the other request put it.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_namespace_conflicts_when_the_namespace_moves_while_decided(pool: PgPool) {
+    use std::sync::Mutex;
+
+    use futures::future::BoxFuture;
+    use lakekeeper::service::authz::tests::HidingAuthorizer;
+
+    let move_away: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
+    let hook = move_away.clone();
+    let authz = HidingAuthorizer::new().with_check_hook(move || {
+        let move_away = hook.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(move_away) = move_away {
+                move_away.await;
+            }
+        })
+    });
+    let (ctx, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        authz,
+        lakekeeper::api::management::v1::warehouse::TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let source = create_ns(&ctx, warehouse_id, &["src"]).await;
+    let other = create_ns(&ctx, warehouse_id, &["other"]).await;
+    create_ns(&ctx, warehouse_id, &["dst"]).await;
+
+    // During the first check, another request moves the namespace below `other`.
+    let mover = ctx.clone();
+    *move_away.lock().unwrap() = Some(Box::pin(async move {
+        ApiServer::move_namespace(
+            source,
+            warehouse_id,
+            MoveNamespaceRequest {
+                destination: ns_ident(&["other", "src"]),
+                force: false,
+            },
+            mover,
+            RequestMetadata::new_unauthenticated(),
+        )
+        .await
+        .unwrap();
+    }));
+
+    let err = ApiServer::move_namespace(
+        source,
+        warehouse_id,
+        MoveNamespaceRequest {
+            destination: ns_ident(&["dst", "src"]),
+            force: false,
+        },
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (409, "NamespacePathChanged"),
+        "{err:?}"
+    );
+
+    let reloaded = PostgresBackend::get_namespace_cache_aware(
+        warehouse_id,
+        source,
+        CachePolicy::Skip,
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        reloaded.requested_namespace_ident(),
+        &ns_ident(&["other", "src"])
+    );
+    assert_eq!(reloaded.namespace.parent_namespaces_id(), Some(other));
+}
+
+/// A move answers for its two ends in request order, the moved namespace first: an end that
+/// is hidden answers "not found" before a refusal. Each record names the destination as stored.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_namespace_answers_for_a_hidden_end_first(pool: PgPool) {
+    use lakekeeper::service::{
+        NamespaceIdentOrId,
+        authz::{CatalogNamespaceAction, tests::HidingAuthorizer},
+        events::{AuthorizationFailureReason, EventListener, context::ActionContextKey},
+    };
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+
+    let authz = HidingAuthorizer::new();
+    let (ctx, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool.clone(),
+        memory_io_profile(),
+        None,
+        authz.clone(),
+        lakekeeper::api::management::v1::warehouse::TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let source = create_ns(&ctx, warehouse_id, &["src"]).await;
+    let parent = create_ns(&ctx, warehouse_id, &["Dst"]).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let stored_destination = vec!["Dst".to_string(), "Moved".to_string()];
+    let not_found = |namespace: NamespaceIdentOrId| {
+        format!("Namespace with {namespace} does not exist in warehouse '{warehouse_id}'")
+    };
+    let moved_not_found = not_found(NamespaceIdentOrId::Id(source));
+    let destination_not_found = not_found(NamespaceIdentOrId::Name(ns_ident(&["DST"])));
+    let move_action = CatalogNamespaceAction::Move {
+        destination: Arc::new(stored_destination.clone()),
+        force: false,
+    };
+    let move_forbidden = format!(
+        "Namespace action `{move_action}` forbidden on namespace with id '{source}' in warehouse `{warehouse_id}`"
+    );
+    let hidden_reason = AuthorizationFailureReason::CannotSeeResource;
+    // (case, hidden namespaces, refused actions, answer, recorded reason)
+    let cases = [
+        (
+            "the moved namespace hidden",
+            &[source][..],
+            &[][..],
+            (404, "NoSuchNamespaceException", moved_not_found.clone()),
+            hidden_reason.clone(),
+        ),
+        (
+            "both ends hidden",
+            &[source, parent][..],
+            &[][..],
+            (404, "NoSuchNamespaceException", moved_not_found),
+            hidden_reason.clone(),
+        ),
+        (
+            "the destination hidden",
+            &[parent][..],
+            &[][..],
+            (
+                404,
+                "NoSuchNamespaceException",
+                destination_not_found.clone(),
+            ),
+            hidden_reason.clone(),
+        ),
+        (
+            "the move refused and the destination hidden",
+            &[parent][..],
+            &["namespace:Move"][..],
+            (404, "NoSuchNamespaceException", destination_not_found),
+            hidden_reason,
+        ),
+        (
+            "both ends refused",
+            &[][..],
+            &["namespace:Move", "namespace:CreateNamespace"][..],
+            (403, "NamespaceActionForbidden", move_forbidden),
+            AuthorizationFailureReason::ActionForbidden,
+        ),
+    ];
+    for (failed, (case, hidden, refused, (code, error_type, message), reason)) in
+        cases.into_iter().enumerate()
+    {
+        for namespace in hidden {
+            authz.hide(&format!("namespace:{namespace}"));
+        }
+        for action in refused {
+            authz.block_action(action);
+        }
+
+        let err = ApiServer::move_namespace(
+            source,
+            warehouse_id,
+            MoveNamespaceRequest {
+                destination: ns_ident(&["DST", "Moved"]),
+                force: false,
+            },
+            ctx.clone(),
+            RequestMetadata::new_unauthenticated(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str(), err.error.message),
+            (code, error_type, message),
+            "case: {case}"
+        );
+
+        let failed = failed + 1;
+        assert_eq!(listener.settled_counts(0, failed).await, (0, failed));
+        let (_, recorded) = listener.recorded_actions();
+        assert_eq!(
+            recorded.last(),
+            Some(&vec![RecordedAction {
+                action_name: "move".to_string(),
+                context: vec![
+                    ActionContextKey::Destination(stored_destination.clone()),
+                    ActionContextKey::Force(false),
+                ],
+            }]),
+            "case: {case}"
+        );
+        assert_eq!(
+            listener.failure_reasons().last(),
+            Some(&reason),
+            "case: {case}"
+        );
+
+        for namespace in hidden {
+            authz.unhide(&format!("namespace:{namespace}"));
+        }
+        for action in refused {
+            authz.unblock_action(action);
+        }
+    }
 }
 
 /// Denying `CreateNamespace` at the destination must block the request even when `Move` on
@@ -1846,7 +2321,7 @@ async fn test_move_namespace_refused_for_hierarchy_deriving_storage_layout(pool:
     };
 
     let mut profile = MemoryProfile::default();
-    profile.storage_layout = Some(
+    profile.settings.storage_layout = Some(
         StorageLayout::try_new_full("{name}-{uuid}".to_string(), "{uuid}".to_string()).unwrap(),
     );
     let storage_profile: StorageProfile = profile.into();
@@ -1893,7 +2368,7 @@ async fn test_move_namespace_ancestor_case_only_allowed_on_hierarchy_deriving_la
     };
 
     let mut profile = MemoryProfile::default();
-    profile.storage_layout = Some(
+    profile.settings.storage_layout = Some(
         StorageLayout::try_new_full("{name}-{uuid}".to_string(), "{uuid}".to_string()).unwrap(),
     );
     let storage_profile: StorageProfile = profile.into();
@@ -2327,6 +2802,63 @@ async fn test_create_namespace_under_case_variant_parent_reports_stored_path(poo
     assert_eq!(
         replay.namespace, first.namespace,
         "the replay must report the same path as the first call"
+    );
+}
+
+/// A new namespace's location is built from the stored names of its ancestors, so it lies under
+/// its parent's location whatever spelling the request uses for them.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_namespace_under_case_variant_parent_uses_stored_names_in_location(
+    pool: PgPool,
+) {
+    use lakekeeper::service::storage::{
+        MemoryProfile, StorageProfile, storage_layout::StorageLayout,
+    };
+
+    let mut profile = MemoryProfile::default();
+    profile.settings.storage_layout =
+        Some(StorageLayout::try_new_full("{name}".to_string(), "{uuid}".to_string()).unwrap());
+    let storage_profile: StorageProfile = profile.into();
+    let base = storage_profile.base_location().unwrap();
+
+    let (ctx, warehouse_resp) = SetupTestCatalog::builder()
+        .pool(pool.clone())
+        .storage_profile(storage_profile)
+        .authorizer(AllowAllAuthorizer::default())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let prefix = lakekeeper::api::iceberg::types::Prefix(warehouse_resp.warehouse_id.to_string());
+
+    let mut locations = Vec::new();
+    for path in [&["Sales"][..], &["sales", "EU"], &["SALES", "eu", "Berlin"]] {
+        let created = CatalogServer::create_namespace(
+            Some(prefix.clone()),
+            CreateNamespaceRequest {
+                namespace: ns_ident(path),
+                properties: None,
+            },
+            ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .unwrap();
+        locations.push(created.properties.unwrap()["location"].clone());
+    }
+
+    let under_base = |segments: &[&str]| {
+        let mut location = base.clone();
+        location.extend(segments);
+        location.as_str().to_string()
+    };
+    assert_eq!(
+        locations,
+        vec![
+            under_base(&["Sales"]),
+            under_base(&["Sales", "EU"]),
+            under_base(&["Sales", "EU", "Berlin"]),
+        ]
     );
 }
 

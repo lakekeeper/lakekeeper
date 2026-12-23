@@ -1926,6 +1926,80 @@ def test_encryption_key_id_set_same_value(spark, namespace):
     assert props.loc["encryption.key-id"]["value"] == "my-master-key"
 
 
+def _assert_table_health_sizes_match_spark(spark, namespace, table_name):
+    """Compare the table health sizes of a Spark table with Spark's metadata tables."""
+    table = f"{namespace.spark_name}.{table_name}"
+    data_bytes = spark.sql(
+        f"SELECT coalesce(sum(file_size_in_bytes), 0) FROM {table}.files WHERE content = 0"
+    ).collect()[0][0]
+    # Deletion vectors of several data files share one Puffin file, which counts once.
+    delete_bytes = spark.sql(
+        f"SELECT coalesce(sum(file_size_in_bytes), 0) FROM "
+        f"(SELECT DISTINCT file_path, file_size_in_bytes FROM {table}.delete_files)"
+    ).collect()[0][0]
+    manifest_bytes = spark.sql(f"SELECT sum(length) FROM {table}.manifests").collect()[
+        0
+    ][0]
+    conftest.assert_table_health_sizes(
+        namespace.warehouse,
+        namespace.pyiceberg_catalog.load_table((*namespace.name, table_name)),
+        data_bytes,
+        delete_bytes,
+        manifest_bytes,
+    )
+
+
+def test_table_health_sizes_match_spark_v2_merge_on_read(spark, namespace):
+    table = f"{namespace.spark_name}.health_v2"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, data STRING) USING iceberg TBLPROPERTIES ("
+        "'format-version' = '2', "
+        "'write.delete.mode' = 'merge-on-read', "
+        "'write.update.mode' = 'merge-on-read')"
+    )
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    spark.sql(f"INSERT INTO {table} VALUES (4, 'd'), (5, 'e')")
+    spark.sql(f"DELETE FROM {table} WHERE id IN (2, 4)")
+    spark.sql(f"UPDATE {table} SET data = 'x' WHERE id = 5")
+    assert spark.sql(f"SELECT * FROM {table}.delete_files").count() > 0
+
+    _assert_table_health_sizes_match_spark(spark, namespace, "health_v2")
+
+
+@pytest.mark.skipif(
+    conftest.settings.spark_supports_v3 is not True, reason="Iceberg v3 not supported"
+)
+def test_table_health_sizes_match_spark_v3_deletion_vectors(spark, namespace):
+    table = f"{namespace.spark_name}.health_v3"
+    spark.sql(
+        f"CREATE TABLE {table} (id BIGINT) USING iceberg TBLPROPERTIES ("
+        "'format-version' = '3', "
+        "'write.delete.mode' = 'merge-on-read')"
+    )
+    # One data file per insert. A file whose rows all match a delete is dropped
+    # without a deletion vector.
+    for rows in ["(1), (2)", "(3), (4)", "(5), (6)"]:
+        spark.sql(
+            f"INSERT INTO {table} SELECT /*+ REPARTITION(1) */ * FROM VALUES {rows}"
+        )
+    # One task writes the deletion vectors of a delete into one Puffin file.
+    shuffle_partitions = spark.conf.get("spark.sql.shuffle.partitions")
+    spark.conf.set("spark.sql.shuffle.partitions", "1")
+    try:
+        # A Puffin file with the vectors of the first and second data file.
+        spark.sql(f"DELETE FROM {table} WHERE id IN (1, 3)")
+        # A new vector replaces the first file's; the first Puffin file stays live
+        # for the second data file's vector.
+        spark.sql(f"DELETE FROM {table} WHERE id IN (2, 5)")
+    finally:
+        spark.conf.set("spark.sql.shuffle.partitions", shuffle_partitions)
+
+    delete_files = spark.sql(f"SELECT file_path FROM {table}.delete_files").collect()
+    assert len(delete_files) > len({row.file_path for row in delete_files}) >= 2
+
+    _assert_table_health_sizes_match_spark(spark, namespace, "health_v3")
+
+
 # WKB points, the same values as Iceberg's own `TestSparkGeospatial`.
 GEOM_WKB = "01010000000000000000003E400000000000002440"
 GEOG_WKB = "01010000000000000000C051C00000000000004540"

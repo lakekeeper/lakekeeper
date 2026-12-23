@@ -22,7 +22,9 @@ use crate::{
     config::{MatchedEngines, TrinoEngineConfig, TrustedEngine},
     request_metadata::{RequestMetadata, RequestMetadataTestBuilder, UserAgent},
     server::views::{
-        owner_property::{ProtectedPropertyModification, ProtectedViewVersionChange},
+        owner_property::{
+            PropertyOrigin, ProtectedPropertyModification, ProtectedViewVersionChange,
+        },
         security_mode::{RefusedIdentity, SecurityModeChangeForbidden, SecurityModeSwitch},
     },
     service::{
@@ -595,6 +597,7 @@ const FIXTURE_NAMES: &[&str] = &[
     "authz_succeeded_bootstrap",
     "authz_failed_bootstrap",
     "authz_succeeded_update_storage",
+    "authz_succeeded_update_storage_settings",
     "authz_succeeded_empty_collections",
     "authz_succeeded_empty_batch_check",
     "grant_created",
@@ -1016,6 +1019,29 @@ fn fixture_authz_succeeded_update_storage() {
     assert_matches_fixture("authz_succeeded_update_storage", &contract_fields(record));
 }
 
+/// A storage settings change, which keeps the credential and returns the warehouse. Built from
+/// the handler's own entity and action list.
+#[test]
+fn fixture_authz_succeeded_update_storage_settings() {
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            crate::service::WarehouseId::new(
+                FIXTURE_WAREHOUSE_ID.parse().expect("fixed test uuid"),
+            )
+            .event_entities(),
+            crate::api::management::v1::warehouse::update_storage_settings_actions()
+                .event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_update_storage_settings",
+        &contract_fields(record),
+    );
+}
+
 /// A request that asked for nothing: a commit that changed nothing, and a drop that forced
 /// nothing.
 ///
@@ -1212,8 +1238,9 @@ fn fixture_authz_failed_with_context() {
     assert_matches_fixture("authz_failed_context", &contract_fields(record));
 }
 
-/// A refused rename of a table into another namespace: recorded as `move` with the
-/// destination namespace, built as the rename handler builds it.
+/// A rename of a table into another namespace whose `move` is refused. The record names
+/// `move` with the destination namespace's stored path; the fixture builds that action by
+/// hand, as the move checks build it.
 #[test]
 fn fixture_authz_failed_tabular_move() {
     let uuid = |s: &str| s.parse::<uuid::Uuid>().expect("fixed test uuid");
@@ -1221,13 +1248,10 @@ fn fixture_authz_failed_tabular_move() {
         namespace: NamespaceIdent::new("sales".to_string()),
         name: "orders".to_string(),
     };
-    let destination_namespace = NamespaceIdent::new("archive".to_string());
-    let action = crate::server::tabular::rename_or_move(
-        crate::server::tabular::tabular_move_destination(&source.namespace, &destination_namespace)
-            .as_ref(),
-        CatalogTableAction::Rename,
-        |destination| CatalogTableAction::Move { destination },
-    );
+    let stored_destination = Arc::new(vec!["archive".to_string()]);
+    let action = CatalogTableAction::Move {
+        destination: stored_destination,
+    };
     let entities = Arc::new(
         UserProvidedTable {
             warehouse_id: crate::service::WarehouseId::new(uuid(FIXTURE_WAREHOUSE_ID)),
@@ -1353,6 +1377,7 @@ fn fixture_authz_failed_create_view_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::Request,
         },
     );
 
@@ -1379,6 +1404,7 @@ fn fixture_authz_failed_view_commit_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::Request,
         },
     );
 
@@ -1489,7 +1515,7 @@ fn fixture_authz_failed_register_view() {
 }
 
 /// A view register refused after authorization because the registered file holds an engine
-/// owner property and the client is not a trusted engine. The namespace is the entity, and
+/// owner property, refused for every client. The namespace is the entity, and
 /// `create_view` carries the view id and the properties from the file.
 #[test]
 fn fixture_authz_failed_register_view_owner_property() {
@@ -1520,6 +1546,7 @@ fn fixture_authz_failed_register_view_owner_property() {
         ProtectedPropertyModification {
             key: "trino.run-as-owner".to_string(),
             protected: "trino.run-as-owner".to_string(),
+            origin: PropertyOrigin::RegisteredFile,
         },
     );
 

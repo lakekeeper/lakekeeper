@@ -40,6 +40,7 @@ struct GenericTableListRow {
     generic_table_id: Uuid,
     warehouse_id: Uuid,
     namespace_id: Uuid,
+    namespace_name: Vec<String>,
     name: String,
     format: String,
     protected: bool,
@@ -67,7 +68,7 @@ fn full_row_to_info(
     };
 
     let name = row.name;
-    let tabular_ident = TableIdent {
+    let canonical_ident = TableIdent {
         namespace: namespace_ident.clone(),
         name: name.clone(),
     };
@@ -80,7 +81,7 @@ fn full_row_to_info(
         namespace_version: NamespaceVersion::new(row.namespace_version),
         namespace_ident,
         name,
-        tabular_ident,
+        canonical_ident,
         location,
         properties,
         protected: row.protected,
@@ -161,10 +162,7 @@ pub(crate) async fn create_generic_table(
         .into_generic_table_info()
         .expect("create_tabular returned GenericTable type");
 
-    let tabular_ident = TableIdent {
-        namespace: generic_tabular.tabular_ident.namespace.clone(),
-        name: generic_tabular.tabular_ident.name.clone(),
-    };
+    let canonical_ident = generic_tabular.canonical_ident;
 
     Ok(GenericTableInfo {
         generic_table_id: id.into(),
@@ -172,9 +170,9 @@ pub(crate) async fn create_generic_table(
         warehouse_version: generic_tabular.warehouse_version,
         namespace_id: generic_tabular.namespace_id,
         namespace_version: generic_tabular.namespace_version,
-        namespace_ident: tabular_ident.namespace.clone(),
-        name: tabular_ident.name.clone(),
-        tabular_ident,
+        namespace_ident: canonical_ident.namespace.clone(),
+        name: canonical_ident.name.clone(),
+        canonical_ident,
         location: generic_tabular.location,
         properties: creation.properties,
         protected: generic_tabular.protected,
@@ -300,7 +298,6 @@ pub(crate) async fn load_generic_table_by_id(
 pub(crate) async fn list_generic_tables(
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
-    namespace_ident: &iceberg::NamespaceIdent,
     page_size: Option<i64>,
     page_token: Option<&str>,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -326,6 +323,7 @@ pub(crate) async fn list_generic_tables(
             t.tabular_id as generic_table_id,
             t.warehouse_id,
             t.namespace_id,
+            t.tabular_namespace_name as "namespace_name!",
             t.name,
             gt.format,
             t.protected,
@@ -362,15 +360,21 @@ pub(crate) async fn list_generic_tables(
             id: row.generic_table_id,
         })
         .to_string();
-        let tabular_ident = TableIdent::new(namespace_ident.clone(), row.name.clone());
+        let namespace_ident = parse_namespace_identifier_from_vec(
+            &row.namespace_name,
+            warehouse_id,
+            Some(row.namespace_id),
+        )
+        .map_err(|e| ListGenericTablesError::from(CatalogBackendError::new_unexpected(e)))?;
+        let canonical_ident = TableIdent::new(namespace_ident.clone(), row.name.clone());
         let entry = GenericTableListEntry {
             generic_table_id,
             warehouse_id: row.warehouse_id.into(),
             namespace_id: row.namespace_id.into(),
             name: row.name,
-            tabular_ident,
+            canonical_ident,
             format: GenericTableFormat::from(row.format),
-            namespace_ident: namespace_ident.clone(),
+            namespace_ident,
             protected: row.protected,
             created_at: row.created_at,
         };
@@ -412,6 +416,7 @@ pub(crate) async fn drop_generic_table(
         warehouse_id,
         TabularId::GenericTable(generic_table_id),
         false,
+        None,
         None,
         transaction,
     )
@@ -541,7 +546,6 @@ mod tests {
     #[lakekeeper_storage_postgres::db_test]
     async fn test_list_with_pagination(pool: PgPool) {
         let (_state, pool, warehouse_id, namespace_id) = setup(pool).await;
-        let ns_ident = NamespaceIdent::new("test".to_string());
 
         // Create 3 tables
         for name in ["a", "b", "c"] {
@@ -564,7 +568,6 @@ mod tests {
             let page = list_generic_tables(
                 warehouse_id,
                 namespace_id,
-                &ns_ident,
                 Some(2),
                 token.as_deref(),
                 &mut t,

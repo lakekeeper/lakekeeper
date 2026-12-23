@@ -19,7 +19,7 @@ Not every client supports remote signing, so we recommend setting up vended cred
 |-------------------------------|---------|----------|----------------------------|-----|
 | `bucket`                      | String  | Yes      | -                          | Name of the S3 bucket. Must be between 3-63 characters, containing only lowercase letters, numbers, dots, and hyphens. Must begin and end with a letter or number. |
 | `region`                      | String  | Yes      | -                          | AWS region where the bucket is located. For S3-compatible storage, any string can be used (e.g., "local-01"). For `flavor` `aws` without an explicit `endpoint`, a `us-gov-*`, `cn-*`, ISO or `eusc-de-*` region also selects the AWS partition of the vended-credential policy; otherwise the role ARN does. |
-| `sts-enabled`                 | Boolean | Yes      | -                          | Whether to enable STS for vended credentials. Not all S3 compatible object stores support "AssumeRole" via STS. We strongly recommend enabling STS if the storage supports it. |
+| `sts-enabled`                 | Boolean | No       | `false`                    | Whether to enable STS for vended credentials. Not all S3 compatible object stores support "AssumeRole" via STS. We strongly recommend enabling STS if the storage supports it. Lakekeeper always vends credentials for Cloudflare R2 and Alibaba Cloud OSS credentials, and sets this field to `true` when it saves a new profile or new settings for them. |
 | `remote-signing-enabled`      | Boolean | No       | `true`                     | Whether to enable remote signing for S3 requests. When disabled, clients cannot use remote signing for this storage profile even if STS is disabled. |
 | `key-prefix`                  | String  | No       | None                       | Subpath in the bucket to use for this warehouse. |
 | `endpoint`                    | URL     | No       | None                       | Optional endpoint URL for S3 requests. If not provided, the region will be used to determine the endpoint. If both are provided, the endpoint takes precedence. Example: `http://s3-de.my-domain.com:9000` |
@@ -52,7 +52,7 @@ The `storage-credential` of an S3 Warehouse has `"type": "s3"` and one of these 
 
 ## Remote Signing
 
-With remote signing, clients get no storage credentials. Before each S3 request, the client asks Lakekeeper to sign it. Lakekeeper checks that the user may access the table and that the request stays inside the table's location, then signs the request with the Warehouse's credentials. Lakekeeper refuses to sign requests that copy an object. The client sends the signed request to S3 itself, so data does not pass through Lakekeeper. Remote signing does not need STS, so it also works when the storage has no STS or `sts-enabled` is `false`. It is part of the [Iceberg REST specification](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) and works for Iceberg tables and [Generic Tables](./generic-tables.md#remote-signing-s3-without-sts).
+With remote signing, clients get no storage credentials. Before each S3 request, the client asks Lakekeeper to sign it. Lakekeeper checks that the user may access the table, that the request is addressed to the Warehouse's bucket and that it stays inside the table's location, then signs the request with the Warehouse's credentials. Lakekeeper refuses to sign requests that copy an object. The client sends the signed request to S3 itself, so data does not pass through Lakekeeper. Remote signing does not need STS, so it also works when the storage has no STS or `sts-enabled` is `false`. It is part of the [Iceberg REST specification](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) and works for Iceberg tables and [Generic Tables](./generic-tables.md#remote-signing-s3-without-sts).
 
 Lakekeeper also signs requests that list the files in a table location, for example for Spark's `remove_orphan_files` with `prefix_listing => true` (`iceberg-spark-runtime` 1.10 or newer). To list the whole table location, the prefix must end with `/`; otherwise it would also match other tables whose names start the same way. Iceberg adds the `/` itself.
 
@@ -61,6 +61,8 @@ To check a request, Lakekeeper reads the bucket and key from its URL. Older clie
 - `path` always uses the first path segment as the bucket name.
 - `virtual_host` always uses the first part of the host name as the bucket name.
 - `auto`, the default, uses the part of the host name before `.s3.` or `.s3-` (or the first part for Cloudflare R2), and otherwise the first path segment.
+
+So that the Warehouse's credentials only reach the Warehouse's bucket, Lakekeeper signs only requests addressed to that bucket at its storage endpoint. If the storage profile sets `endpoint`, a request must use the host and port of `endpoint`, with the bucket name in front of the host in virtual-host style. Port 80 for `http` and port 443 for `https` count as no port. If `path-style-access` is also `true`, the request must use path style. If the storage profile does not set `endpoint`, a request must use an AWS S3 endpoint: the regional, dual-stack or FIPS endpoint of the profile's region, the global endpoint `s3.amazonaws.com` in us-east-1, or in virtual-host style the transfer acceleration endpoint. Lakekeeper sends `endpoint` to clients as `s3.endpoint`. If the storage profile does not set `endpoint`, clients that set their own S3 endpoint, for example with `s3.endpoint` or `AWS_ENDPOINT_URL`, must use one of the AWS S3 endpoints above.
 
 ## Object Tags
 
@@ -512,3 +514,5 @@ To set the policy on AWS:
 ## Updating the Storage Profile
 
 `bucket` and `key-prefix` cannot change on `update-storage-profile`, and `region` cannot change unless the profile sets an `endpoint`. An update that omits `allow-alternative-protocols` or `storage-layout` keeps their current values.
+
+To change settings without sending the credential again, see [Changing Storage Settings](storage.md#changing-storage-settings).

@@ -845,7 +845,7 @@ mod tests {
             warehouse_id,
             namespace_id: namespace.namespace_id(),
             table_ident: &iceberg::TableIdent {
-                namespace: namespace.namespace_ident().clone(),
+                namespace: namespace.requested_namespace_ident().clone(),
                 name: format!("table_{}", uuid::Uuid::now_v7()),
             },
             metadata_location,
@@ -1443,6 +1443,7 @@ mod tests {
             table_info.warehouse_id,
             table_info.tabular_id.into(),
             false,
+            None,
             None,
             &mut t,
         )

@@ -111,6 +111,8 @@ Behind a connection pooler in transaction or statement pooling mode a session-le
 ALTER ROLE lakekeeper SET search_path = lakekeeper, public;
 ```
 
+A role setting applies only to new connections. Connections the pooler already holds keep the old path, so restart the pooler after the change.
+
 `lakekeeper migrate` refuses to run against the wrong schema, so a misconfigured `search_path` is caught before any data is written. If queries instead start failing with `relation ... does not exist` after a migration that succeeded, the pooler stopped applying the `search_path`: switch it to session pooling, or set the path on the role as above.
 
 Do not set `search_path` through the `options` parameter of the connection URL. It has to be percent-encoded inside the URL, and poolers reject or ignore the parameter, so it fails silently.
@@ -544,7 +546,7 @@ See [Monitoring](./monitoring.md#cache-invalidation-metrics) for the metrics and
 
 **Short-Term Credentials (STC) Cache**
 
-When Lakekeeper vends short-term credentials for cloud storage access (S3 STS, Azure SAS tokens, or GCP access tokens), these credentials can be cached to reduce load on cloud identity services and improve response times. These settings also apply to a separate cache for the credentials Lakekeeper signs S3 requests with when it assumes a role or uses its system identity, so it does not load new credentials for every signed request. Static keys of the system identity have no expiry; they are cached for 5 minutes.
+When Lakekeeper vends short-term credentials for cloud storage access (S3 STS, Azure SAS tokens, or GCP access tokens), these credentials can be cached to reduce load on cloud identity services and improve response times. These settings also apply to a separate cache for the credentials Lakekeeper signs S3 requests with when it assumes a role or uses its system identity, so it does not load new credentials for every signed request. Static keys of the system identity have no expiry; this cache keeps them for 5 minutes. Whether or not this cache is enabled, a new request or background task may use what Lakekeeper read from the AWS profile files up to 5 minutes earlier. So if Lakekeeper uses static keys from the profile files directly, without assuming a role, requests and background tasks that start at least 10 minutes after you change the keys use the new keys.
 
 | Variable | Example | Default | Description |
 |---|---|---|---|

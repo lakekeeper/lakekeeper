@@ -36,7 +36,7 @@ Table and view locations must use the scheme of the Warehouse's storage, which m
 
 Alternative protocols are meant for registering legacy Hadoop-based tables. Tables with `s3a://` paths are not accessible outside the Java ecosystem.
 
-Registering a table or a view adopts a metadata file that already exists in storage. The metadata file and the location of the table or view must be inside the Warehouse's storage location. They do not need to be inside the location of the namespace, so a table or view that comes from another catalog keeps its paths. Because these files can be anywhere in the Warehouse's storage, registering needs a right on the Warehouse: `register_table` for tables and `register_view` for views, in addition to the right to create in the namespace. With OpenFGA, both come with `modify` on the Warehouse.
+Registering a table or a view adopts a metadata file that already exists in storage. The metadata file and the location of the table or view must be inside the Warehouse's storage location. They do not need to be inside the location of the namespace, so a table or view that comes from another catalog keeps its paths. Because these files can be anywhere in the Warehouse's storage, registering needs a right on the Warehouse: `register_table` for tables and `register_view` for views, in addition to the right to create in the namespace. With OpenFGA, both come with `modify` on the Warehouse. If authentication is enabled, Lakekeeper refuses to register a view from a metadata file that holds an owner property, such as `trino.run-as-owner`, that names the user a query engine runs the view as. See [Registering DEFINER Views](./view-security.md#registering-definer-views).
 
 ## How Clients Access Data
 
@@ -81,6 +81,26 @@ Each storage page has the policy and how to apply it: [S3](storage-s3.md#cors), 
 ## Storage Layout
 
 The storage layout controls how namespace and table directories are structured under the Warehouse location. It is set with the `storage-layout` field of the storage profile; see [Storage Layout](storage-layout.md).
+
+## Changing Storage Settings
+
+Settings such as token lifetimes can be changed later without sending the credential again. Lakekeeper keeps the stored credential and checks storage access with it before it saves the change. A request names only the settings to change: every other setting keeps its stored value.
+
+These settings can be changed this way:
+
+| Storage | Settings |
+|---|---|
+| S3 | `sts-enabled`, `sts-token-validity-seconds`, `sts-session-policy-principal`, `remote-signing-enabled`, `allow-object-tagging`, `allow-alternative-protocols`, `push-s3-delete-disabled`, `storage-layout` |
+| STACKIT | `sts-enabled`, `sts-token-validity-seconds`, `remote-signing-enabled`, `push-s3-delete-disabled`, `storage-layout` |
+| ADLS | `sas-enabled`, `sas-token-validity-seconds`, `allow-alternative-protocols`, `storage-layout` |
+| OneLake | `sas-enabled`, `sas-token-validity-seconds`, `storage-layout` |
+| GCS | `sts-enabled`, `storage-layout` |
+
+A request can set `null` for `storage-layout`, `sas-token-validity-seconds`, `sts-session-policy-principal`, `allow-object-tagging` and, on S3 only, `allow-alternative-protocols`. This resets the setting to its default. Every other setting refuses `null`.
+
+On S3, a settings change keeps `sts-enabled` at `true` for a Cloudflare R2 or Alibaba Cloud OSS credential.
+
+Other fields, such as the endpoint or a role to assume, change only with a full update of the storage profile that includes the credential. Some fields, such as the bucket, cannot change at all: each storage page lists them. The [Management API reference](./api/management.md) describes both requests: Update Storage Settings and Update Storage Profile.
 
 ## Validating a Storage Configuration
 

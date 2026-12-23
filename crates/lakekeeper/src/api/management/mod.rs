@@ -12,6 +12,7 @@ pub mod v1 {
     pub mod role_membership;
     pub mod server;
     pub mod table;
+    pub mod table_health;
     pub mod tabular;
     pub mod tag;
     pub mod task_queue;
@@ -29,7 +30,7 @@ pub mod v1 {
         Extension, Json, Router,
         extract::{Path, State as AxumState},
         response::{IntoResponse, Response},
-        routing::{delete, get, post, put},
+        routing::{delete, get, patch, post, put},
     };
     use axum_extra::extract::Query;
     use generic_table::GenericTableManagementService as _;
@@ -75,6 +76,10 @@ pub mod v1 {
         SetMaintenanceModeRequest,
     };
     use table::TableManagementService as _;
+    use table_health::{
+        GetTableHealthResponse, GetTableHealthTotalsResponse, ListTableHealthQuery,
+        ListTableHealthResponse, TableHealthService as _,
+    };
     use tabular::TabularManagementService as _;
     use tag::{
         AppliedTag, CreateTagDefinitionRequest, ListColumnTagsResponse, ListTagAttachmentsQuery,
@@ -91,7 +96,7 @@ pub mod v1 {
     use warehouse::{
         CreateWarehouseRequest, CreateWarehouseResponse, GetWarehouseResponse,
         ListDeletedTabularsQuery, ListWarehousesRequest, ListWarehousesResponse,
-        RenameWarehouseRequest, Service as _, SetWarehouseManagedByRequest,
+        RenameWarehouseRequest, Service as _, SetWarehouseManagedByRequest, StorageSettingsPatch,
         UpdateWarehouseCredentialRequest, UpdateWarehouseDeleteProfileRequest,
         UpdateWarehouseFormatVersionPolicyRequest, UpdateWarehouseStorageRequest,
         ValidateWarehouseResponse, WarehouseStatisticsResponse,
@@ -2967,6 +2972,7 @@ pub mod v1 {
     /// Update Storage Profile
     ///
     /// Updates both the storage profile and credentials of a warehouse.
+    /// To change settings without sending the credential again, use "Update Storage Settings".
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "warehouse",
@@ -2986,6 +2992,40 @@ pub mod v1 {
     ) -> Result<GetWarehouseResponse> {
         ApiServer::<C, A, S>::update_storage(warehouse_id.into(), request, api_context, metadata)
             .await
+    }
+
+    /// Update Storage Settings
+    ///
+    /// Changes settings of the storage profile of a warehouse and keeps the stored credential.
+    /// A field that is not sent keeps its stored value. `null` resets a setting to its default
+    /// if the schema of the setting allows `null`. Other fields change with "Update Storage
+    /// Profile", which needs the credential.
+    /// Lakekeeper tests storage access with the stored credential before it saves the change.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        patch,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::UpdateStorageSettings.path(),
+        params(("warehouse_id" = Uuid,)),
+        request_body = warehouse::StorageSettings,
+        responses(
+            (status = 200, body=GetWarehouseResponse, description = "Storage settings updated successfully"),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn update_storage_settings<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(warehouse_id): Path<uuid::Uuid>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Result<GetWarehouseResponse> {
+        let request = StorageSettingsPatch::from_json(body)?;
+        ApiServer::<C, A, S>::update_storage_settings(
+            warehouse_id.into(),
+            request,
+            api_context,
+            metadata,
+        )
+        .await
     }
 
     /// Update Storage Credential
@@ -3359,6 +3399,93 @@ pub mod v1 {
         )
         .await?;
         Ok(StatusCode::NO_CONTENT)
+    }
+
+    /// List Table Health
+    ///
+    /// Returns the health of the measured Iceberg tables in the warehouse: measurements, highest
+    /// finding severity and number of findings. Tables that were never measured are not in the
+    /// list. A table that cannot be measured has no severity and ranks last among the tables with
+    /// `warning`. Requires `list_table_health` on the warehouse. Without `list_everything` on the
+    /// warehouse, the list has only the tables with `get_health`.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::ListTableHealth.path(),
+        params(("warehouse_id" = Uuid,), ListTableHealthQuery),
+        responses(
+            (status = 200, description = "Health of the tables in the warehouse", body = ListTableHealthResponse),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn list_table_health<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(warehouse_id): Path<uuid::Uuid>,
+        Query(query): Query<ListTableHealthQuery>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<Json<ListTableHealthResponse>> {
+        ApiServer::<C, A, S>::list_table_health(warehouse_id.into(), query, api_context, metadata)
+            .await
+            .map(Json)
+    }
+
+    /// Get Warehouse Health Totals
+    ///
+    /// Returns the measurements of all Iceberg tables in the warehouse, summed, including
+    /// soft-deleted tables, the number of tables without a value, and the measurement versions in
+    /// use. Requires `get_table_health_totals` and `list_everything` on the warehouse.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::GetWarehouseHealthTotals.path(),
+        params(("warehouse_id" = Uuid,)),
+        responses(
+            (status = 200, description = "Health totals of the warehouse", body = GetTableHealthTotalsResponse),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn get_warehouse_health_totals<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(warehouse_id): Path<uuid::Uuid>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<Json<GetTableHealthTotalsResponse>> {
+        ApiServer::<C, A, S>::get_warehouse_health_totals(
+            warehouse_id.into(),
+            api_context,
+            metadata,
+        )
+        .await
+        .map(Json)
+    }
+
+    /// Get Table Health
+    ///
+    /// Returns the measurements and findings of a table. A table without a result yet has the
+    /// status `not-measured`. The table's `table_health` task is included if the current user may
+    /// see the table's tasks. Requires `get_health` on the table.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::GetTableHealth.path(),
+        params(("warehouse_id" = Uuid,), ("table_id" = Uuid,)),
+        responses(
+            (status = 200, description = "Health of the table", body = GetTableHealthResponse),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn get_table_health<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path((warehouse_id, table_id)): Path<(uuid::Uuid, uuid::Uuid)>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+        Extension(metadata): Extension<RequestMetadata>,
+    ) -> Result<Json<GetTableHealthResponse>> {
+        ApiServer::<C, A, S>::get_table_health(
+            warehouse_id.into(),
+            table_id.into(),
+            api_context,
+            metadata,
+        )
+        .await
+        .map(Json)
     }
 
     #[derive(Serialize, Deserialize, Debug)]
@@ -4018,6 +4145,15 @@ pub mod v1 {
     ///
     /// A destination equal to the namespace's current path is a no-op and returns 200, so a
     /// retried request cannot fail with a spurious conflict.
+    ///
+    /// If another namespace of the same name replaces the destination parent, or the parent's
+    /// name changes only in upper and lower case, while the move is checked, the move fails
+    /// with 409 `DestinationNamespaceChanged` and the namespace stays where it was. If another
+    /// request moves or renames the namespace while the move is checked, the move fails with
+    /// 409 `NamespacePathChanged` and the namespace stays where that request put it. Both can
+    /// be retried. If that request moved the namespace to exactly this destination, this move
+    /// changes nothing and returns 200. Either conflict can also happen when such a change was
+    /// made shortly before this request and the server does not see it yet.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "warehouse",
@@ -4251,7 +4387,12 @@ pub mod v1 {
 
     /// Control a set of tasks by their IDs (e.g., cancel, request stop, run now)
     ///
-    /// Accepts at most 100 task IDs in one request.
+    /// Accepts at most 100 task IDs in one request. A `run-at` that would move a task to a later
+    /// time in the future fails with `400 TaskCannotBeMovedLater` if the task's queue has no
+    /// schedule endpoint or is not known to this server, and otherwise with
+    /// `400 ScheduledForTooFarInFuture` if the time is more than 365 days in the future. With
+    /// either error, no task of the request moves. If several tasks are refused, the error names
+    /// the first of them in `task-ids`.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "tasks",
@@ -4422,7 +4563,12 @@ pub mod v1 {
 
     /// Control a set of Project-level tasks by their IDs (e.g., cancel, request stop, run now)
     ///
-    /// Accepts at most 100 task IDs in one request.
+    /// Accepts at most 100 task IDs in one request. A `run-at` that would move a task to a later
+    /// time in the future fails with `400 TaskCannotBeMovedLater` if the task's queue has no
+    /// schedule endpoint or is not known to this server, and otherwise with
+    /// `400 ScheduledForTooFarInFuture` if the time is more than 365 days in the future. With
+    /// either error, no task of the request moves. If several tasks are refused, the error names
+    /// the first of them in `task-ids`.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "tasks",
@@ -4454,8 +4600,22 @@ pub mod v1 {
     /// - Mixing different resource types in a single batch
     /// - Optional error-on-not-found behavior (default: treat missing resources as denied)
     ///
+    /// Some actions name a namespace in a path: the destination of a table, view or
+    /// generic-table move, and the `source` of `accept_moved_namespace` and
+    /// `accept_moved_tabular`. A namespace move's destination is the new path of the moved
+    /// namespace; for it, the parent of that path is looked up, and a destination at the
+    /// warehouse root names no namespace. When the namespace that a path names does not
+    /// exist, the check answers `false`. With `error-on-not-found`, the whole batch fails with
+    /// 404, as it does for a missing object of a check. When the namespace exists but the
+    /// caller may not see it, the check answers `false`, with or without `error-on-not-found`.
+    /// So without `error-on-not-found`, a check does not tell the caller whether a namespace
+    /// it may not see exists. Whether the namespace may be seen is decided for the caller, not
+    /// for the identity the check is for: the caller needs no right to inspect that identity's
+    /// permissions on the namespace, and the answer does not depend on whether that identity
+    /// may see the namespace.
+    ///
     /// Each check in the request can optionally override the identity being checked.
-    /// If no identity is specified, the current user's identity is used.
+    /// If no identity is specified, the caller's identity is used.
     #[cfg_attr(feature = "open-api", utoipa::path(
         post,
         tag = "authorization",
@@ -4553,6 +4713,106 @@ pub mod v1 {
                     get(get_server_actions),
                 )
                 .route("/endpoint-statistics", post(get_endpoint_statistics))
+        }
+
+        /// Routes that manage a warehouse and its storage. Warehouse tags and grants are registered
+        /// with the other tag and grant routes.
+        fn new_v1_warehouse_router() -> Router<ApiContext<State<A, C, S>>> {
+            Router::new()
+                // Create a new warehouse
+                .route("/warehouse", post(create_warehouse).get(list_warehouses))
+                // Dry-run of warehouse creation
+                .route(
+                    ManagementV1Endpoint::ValidateWarehouse.path_in_management_v1(),
+                    post(validate_warehouse),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}",
+                    get(get_warehouse).delete(delete_warehouse),
+                )
+                // Rename warehouse
+                .route("/warehouse/{warehouse_id}/rename", post(rename_warehouse))
+                // Deactivate warehouse
+                .route(
+                    "/warehouse/{warehouse_id}/deactivate",
+                    post(deactivate_warehouse),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/activate",
+                    post(activate_warehouse),
+                )
+                // Update storage profile and credential.
+                // The old credential is not re-used. If credentials are not provided,
+                // we assume that this endpoint does not require a secret.
+                .route(
+                    "/warehouse/{warehouse_id}/storage",
+                    post(update_storage_profile),
+                )
+                // Change settings of the storage profile and keep the stored credential
+                .route(
+                    ManagementV1Endpoint::UpdateStorageSettings.path_in_management_v1(),
+                    patch(update_storage_settings),
+                )
+                // Update only the storage credential - keep the storage profile as is
+                .route(
+                    "/warehouse/{warehouse_id}/storage-credential",
+                    post(update_storage_credential),
+                )
+                // Dry-runs of the profile and credential updates above
+                .route(
+                    ManagementV1Endpoint::ValidateStorageProfile.path_in_management_v1(),
+                    post(validate_storage_profile),
+                )
+                .route(
+                    ManagementV1Endpoint::ValidateStorageCredential.path_in_management_v1(),
+                    post(validate_storage_credential),
+                )
+                // Validate the configuration the warehouse currently runs with
+                .route(
+                    ManagementV1Endpoint::ValidateStorageAccess.path_in_management_v1(),
+                    post(validate_storage_access),
+                )
+                // Get warehouse statistics
+                .route(
+                    "/warehouse/{warehouse_id}/statistics",
+                    get(get_warehouse_statistics),
+                )
+                .route(
+                    ManagementV1Endpoint::SearchTabular.path_in_management_v1(),
+                    post(search_tabular),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/deleted-tabulars",
+                    get(list_deleted_tabulars),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/deleted-tabulars/undrop",
+                    post(undrop_tabulars),
+                )
+                .route(
+                    ManagementV1Endpoint::ListTableHealth.path_in_management_v1(),
+                    get(list_table_health),
+                )
+                .route(
+                    ManagementV1Endpoint::GetWarehouseHealthTotals.path_in_management_v1(),
+                    get(get_warehouse_health_totals),
+                )
+                .route(
+                    ManagementV1Endpoint::GetTableHealth.path_in_management_v1(),
+                    get(get_table_health),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/delete-profile",
+                    post(update_warehouse_delete_profile),
+                )
+                .route(
+                    "/warehouse/{warehouse_id}/format-version-policy",
+                    post(update_warehouse_format_version_policy),
+                )
+                .route(
+                    ManagementV1Endpoint::GetWarehouseActions.path_in_management_v1(),
+                    get(get_warehouse_actions),
+                )
         }
 
         #[allow(clippy::too_many_lines)]
@@ -4797,85 +5057,9 @@ pub mod v1 {
                     "/project/{project_id}/rename",
                     post(rename_project_by_id_deprecated),
                 )
-                // Create a new warehouse
-                .route("/warehouse", post(create_warehouse).get(list_warehouses))
-                // Dry-run of warehouse creation
-                .route(
-                    ManagementV1Endpoint::ValidateWarehouse.path_in_management_v1(),
-                    post(validate_warehouse),
-                )
                 // List all projects
                 .route("/project-list", get(list_projects))
-                .route(
-                    "/warehouse/{warehouse_id}",
-                    get(get_warehouse).delete(delete_warehouse),
-                )
-                // Rename warehouse
-                .route("/warehouse/{warehouse_id}/rename", post(rename_warehouse))
-                // Deactivate warehouse
-                .route(
-                    "/warehouse/{warehouse_id}/deactivate",
-                    post(deactivate_warehouse),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/activate",
-                    post(activate_warehouse),
-                )
-                // Update storage profile and credential.
-                // The old credential is not re-used. If credentials are not provided,
-                // we assume that this endpoint does not require a secret.
-                .route(
-                    "/warehouse/{warehouse_id}/storage",
-                    post(update_storage_profile),
-                )
-                // Update only the storage credential - keep the storage profile as is
-                .route(
-                    "/warehouse/{warehouse_id}/storage-credential",
-                    post(update_storage_credential),
-                )
-                // Dry-runs of the two storage updates above
-                .route(
-                    ManagementV1Endpoint::ValidateStorageProfile.path_in_management_v1(),
-                    post(validate_storage_profile),
-                )
-                .route(
-                    ManagementV1Endpoint::ValidateStorageCredential.path_in_management_v1(),
-                    post(validate_storage_credential),
-                )
-                // Validate the configuration the warehouse currently runs with
-                .route(
-                    ManagementV1Endpoint::ValidateStorageAccess.path_in_management_v1(),
-                    post(validate_storage_access),
-                )
-                // Get warehouse statistics
-                .route(
-                    "/warehouse/{warehouse_id}/statistics",
-                    get(get_warehouse_statistics),
-                )
-                .route(
-                    ManagementV1Endpoint::SearchTabular.path_in_management_v1(),
-                    post(search_tabular),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/deleted-tabulars",
-                    get(list_deleted_tabulars),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/deleted-tabulars/undrop",
-                    post(undrop_tabulars),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/delete-profile",
-                    post(update_warehouse_delete_profile),
-                )
-                .route(
-                    "/warehouse/{warehouse_id}/format-version-policy",
-                    post(update_warehouse_format_version_policy),
-                )
-                .route(
-                    ManagementV1Endpoint::GetWarehouseActions.path_in_management_v1(),
-                    get(get_warehouse_actions),
-                )
+                .merge(Self::new_v1_warehouse_router())
                 .route(
                     ManagementV1Endpoint::GetTableProtection.path_in_management_v1(),
                     get(get_table_protection).post(set_table_protection),

@@ -12,10 +12,12 @@ pub mod health;
 pub mod idempotency;
 pub mod maintenance;
 pub mod maintenance_mode;
+mod new_table;
 pub(crate) mod request_project;
 pub mod requested_objects;
 pub mod secrets;
 pub mod storage;
+pub mod table_health;
 pub mod task_configs;
 pub mod tasks;
 pub use admission::{AdmissionGate, AdmissionGates, AdmissionRejection};
@@ -26,6 +28,7 @@ mod post_migration_hooks;
 #[allow(unused_imports)]
 pub use identifier::tabular::{TabularId, TabularIdentBorrowed, TabularIdentOwned};
 pub use lakekeeper_io::Location;
+pub use new_table::{InsertedTable, NewTable, TableFiles};
 pub use secrets::{SecretId, SecretStore};
 use tasks::RegisteredTaskQueues;
 

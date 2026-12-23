@@ -11,9 +11,9 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    AdlsTableConfigContext, AzCredential, MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS, SasMintContext,
-    adls_catalog_config, adls_lakekeeper_io, generate_adls_table_config,
-    iceberg_expiration_property_key, iceberg_sas_property_key, key_prefix_overlaps,
+    AdlsStorageRoot, AdlsTableConfigContext, AzCredential, MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS,
+    SasMintContext, adls_catalog_config, adls_lakekeeper_io, generate_adls_table_config,
+    iceberg_expiration_property_key, iceberg_sas_property_key,
     lakekeeper_io_from_vended_adls_table_config, validate_sas_token_validity_seconds,
 };
 use crate::{
@@ -118,6 +118,17 @@ pub enum EndpointMode {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct OneLakeProfile {
+    #[serde(flatten)]
+    pub connection: OneLakeConnection,
+    #[serde(flatten)]
+    pub settings: OneLakeStorageSettings,
+}
+
+/// The `OneLake` lakehouse of a warehouse and how Lakekeeper connects to it.
+#[derive(Debug, Hash, Eq, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct OneLakeConnection {
     /// UUID of the Fabric workspace this warehouse lives in.
     pub workspace_id: Uuid,
     /// UUID of the lakehouse within the workspace.
@@ -131,34 +142,39 @@ pub struct OneLakeProfile {
     /// Endpoint connection mode. Defaults to the global endpoint.
     #[serde(default)]
     pub endpoint_mode: EndpointMode,
-    /// SAS-token validity in seconds. Default: 3600. Max: 3600 (`OneLake` cap).
-    pub sas_token_validity_seconds: Option<u64>,
-    /// Enable SAS-token generation. Defaults to true.
-    #[serde(default = "super::default_true")]
-    pub sas_enabled: bool,
     /// The authority host to use for authentication.
     /// Default: `https://login.microsoftonline.com`.
     pub authority_host: Option<Url>,
+}
+
+/// Settings of a `OneLake` warehouse that control how clients and Lakekeeper use the lakehouse.
+#[derive(Debug, Hash, Eq, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct OneLakeStorageSettings {
+    /// SAS-token validity in seconds. Max: 3600 (`OneLake` cap).
+    /// A storage profile created or replaced without this field uses 3600.
+    pub sas_token_validity_seconds: Option<u64>,
+    /// Enable SAS-token generation.
+    /// A storage profile created or replaced without this field uses `true`.
+    #[serde(default = "super::default_true")]
+    pub sas_enabled: bool,
     /// Storage layout for namespace and tabular paths.
+    /// A storage profile created without this field uses the default layout. A replace without
+    /// this field keeps the stored layout.
     #[serde(default)]
     pub storage_layout: Option<StorageLayout>,
 }
 
-impl OneLakeProfile {
-    /// Validate the `OneLake` storage profile.
+impl OneLakeConnection {
+    /// Validate the `OneLake` connection and canonicalize it.
     ///
     /// # Errors
-    /// - Fails if the SAS-token TTL is 0 or above the 1-hour `OneLake` cap.
-    /// - Fails if `directory_rel_path` is empty or contains `..`.
-    /// - Fails if `endpoint_mode = Regional { region }` has an empty `region`.
     /// - Fails if the supplied credential is `SharedAccessKey` (unsupported by
     ///   `OneLake`, which has no storage-account key).
-    /// - Fails if `storage_layout` is set to anything other than
-    ///   [`StorageLayout::Default`]. `OneLake` silently percent-decodes `%XX`
-    ///   sequences in blob paths, so layouts that embed `{name}` segments
-    ///   (`tabular-only`, `full-hierarchy`) would alias paths after server-side
-    ///   decoding; only the default `{uuid}`-only layout is currently supported.
-    pub(crate) fn normalize(
+    /// - Fails if `directory_rel_path` is empty or contains `..`.
+    /// - Fails if `endpoint_mode = Regional { region }` has an empty `region`.
+    pub(in crate::service::storage) fn normalize(
         &mut self,
         credential: Option<&AzCredential>,
     ) -> Result<(), ValidationError> {
@@ -173,26 +189,6 @@ impl OneLakeProfile {
             .into());
         }
 
-        if let Some(layout) = &self.storage_layout
-            && !matches!(layout, StorageLayout::Default)
-        {
-            return Err(InvalidProfileError {
-                source: None,
-                reason: "`OneLake` currently only supports the `default` storage layout. \
-                         OneLake silently percent-decodes `%XX` sequences in blob paths, \
-                         so `{name}` templates in `tabular-only` / `full-hierarchy` layouts \
-                         would alias to the same blob after server-side decoding. \
-                         Omit `storage-layout` or set it to `{\"type\": \"default\"}`."
-                    .to_string(),
-                entity: "storage-layout".to_string(),
-            }
-            .into());
-        }
-
-        validate_sas_token_validity_seconds(
-            self.sas_token_validity_seconds,
-            MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS,
-        )?;
         self.normalize_directory_rel_path()?;
         self.normalize_endpoint_mode()?;
         Ok(())
@@ -213,6 +209,14 @@ impl OneLakeProfile {
                 return Err(InvalidProfileError {
                     source: None,
                     reason: "`directory-rel-path` must not contain `..` segments.".to_string(),
+                    entity: "directory-rel-path".to_string(),
+                }
+                .into());
+            }
+            if directory_rel_path.contains('%') {
+                return Err(InvalidProfileError {
+                    source: None,
+                    reason: "`directory-rel-path` must not contain a `%`: `OneLake` decodes `%XX` escapes, so vended credentials would not work below it.".to_string(),
                     entity: "directory-rel-path".to_string(),
                 }
                 .into());
@@ -267,11 +271,9 @@ impl OneLakeProfile {
         Ok(())
     }
 
-    /// Update the storage profile with another profile.
+    /// Check that `other` keeps the location of the data.
     ///
-    /// Mutable on update: `sas_token_validity_seconds`, `sas_enabled`,
-    /// `storage_layout` (carried over from `self` if `other` doesn't set it),
-    /// `authority_host` (doesn't affect data location, just AAD routing).
+    /// Mutable on update: `authority_host` (doesn't affect data location, just AAD routing).
     ///
     /// Immutable: `workspace_id`, `lakehouse_id`, `top_level_folder`,
     /// `directory_rel_path`, `endpoint_mode` — changing any of these would
@@ -280,7 +282,7 @@ impl OneLakeProfile {
     ///
     /// # Errors
     /// Fails if any immutable field differs between `self` and `other`.
-    pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
+    pub fn update_with(self, other: Self) -> Result<Self, UpdateError> {
         if self.workspace_id != other.workspace_id {
             return Err(UpdateError::ImmutableField("workspace_id".to_string()));
         }
@@ -299,22 +301,13 @@ impl OneLakeProfile {
             return Err(UpdateError::ImmutableField("endpoint_mode".to_string()));
         }
 
-        if other.storage_layout.is_none() {
-            other.storage_layout = self.storage_layout;
-        }
         Ok(other)
     }
 
-    #[allow(clippy::unused_self)]
-    #[must_use]
-    pub fn generate_catalog_config(&self, _: WarehouseId) -> CatalogConfig {
-        adls_catalog_config()
-    }
-
-    /// Base Location for this storage profile — `abfss://<container>@<host>/<key_prefix>/`.
+    /// Base Location for this connection — `abfss://<container>@<host>/<key_prefix>/`.
     ///
     /// # Errors
-    /// Can fail for un-normalized profiles (e.g. empty `directory_rel_path`).
+    /// Can fail for un-normalized connections (e.g. empty `directory_rel_path`).
     pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
         let location = format!(
             "abfss://{filesystem}@{host}/{key_prefix}/",
@@ -328,13 +321,6 @@ impl OneLakeProfile {
                 format!("Failed to create base location for storage profile: {e}"),
             )
         })
-    }
-
-    /// Only `abfss://` is allowed for `OneLake` locations; `wasbs` is rejected.
-    #[must_use]
-    #[allow(clippy::unused_self)]
-    pub fn is_allowed_schema(&self, schema: &str) -> bool {
-        schema == "abfss"
     }
 
     /// The "account" portion of the abfss URL — the first DNS label of the
@@ -467,7 +453,7 @@ impl OneLakeProfile {
         }
     }
 
-    /// Get the Lakekeeper IO for this storage profile.
+    /// Get the Lakekeeper IO for this connection.
     ///
     /// # Errors
     /// - If system identity is requested but not enabled in the configuration.
@@ -490,6 +476,140 @@ impl OneLakeProfile {
             config,
         )
         .await
+    }
+
+    /// The iceberg property key under which the vended SAS token is published.
+    ///
+    /// Format follows the `adls.sas-token.<account>.<endpoint_suffix>`
+    /// convention that Iceberg clients (`PyIceberg`, Iceberg-Java) use to look
+    /// up the SAS based on the table location's URL — `<account>` is the
+    /// first DNS label of the URL host and `<endpoint_suffix>` is the rest.
+    #[must_use]
+    pub(super) fn iceberg_sas_property_key(&self) -> String {
+        iceberg_sas_property_key(&self.host_account(), &self.endpoint_suffix())
+    }
+
+    fn iceberg_sas_expires_at_property_key(&self) -> String {
+        iceberg_expiration_property_key(&self.host_account(), &self.endpoint_suffix())
+    }
+
+    /// Two `OneLake` connections overlap if they reference the same workspace +
+    /// lakehouse + top-level folder, and one `directory_rel_path` is a
+    /// (directory-bounded) prefix of the other once the trailing dots of each
+    /// segment are dropped, as Azure drops them.
+    ///
+    /// `endpoint_mode` and `authority_host` are intentionally NOT part of the
+    /// overlap check: they pick the DNS hostname / AAD authority used to
+    /// reach the same lakehouse, but the resolved storage location (the
+    /// abfss path under `workspace/lakehouse/top_level_folder/directory_rel_path`)
+    /// is identical regardless. Two connections addressing the same on-storage
+    /// path through different endpoints overlap.
+    #[must_use]
+    pub fn is_overlapping_location(&self, other: &Self) -> bool {
+        self.storage_root().overlaps(&other.storage_root())
+    }
+
+    /// The lakehouse folder as a generic ADLS profile on `OneLake` names it:
+    /// account `onelake`, whatever host the endpoint mode picks.
+    pub(in crate::service::storage) fn storage_root(&self) -> AdlsStorageRoot {
+        AdlsStorageRoot::new(
+            &self.endpoint_suffix(),
+            self.sas_account(),
+            &self.filesystem(),
+            Some(&self.key_prefix()),
+        )
+    }
+}
+
+impl OneLakeProfile {
+    /// Validate the `OneLake` storage profile and canonicalize it.
+    /// The connection is normalized first, see [`OneLakeConnection::normalize`].
+    ///
+    /// # Errors
+    /// - Fails if the connection is invalid, see [`OneLakeConnection::normalize`].
+    /// - Fails if the SAS-token TTL is 0 or above the 1-hour `OneLake` cap.
+    /// - Fails if `storage_layout` is set to anything other than
+    ///   [`StorageLayout::Default`]. `OneLake` silently percent-decodes `%XX`
+    ///   sequences in blob paths, so layouts that embed `{name}` segments
+    ///   (`tabular-only`, `full-hierarchy`) would alias paths after server-side
+    ///   decoding; only the default `{uuid}`-only layout is currently supported.
+    pub(crate) fn normalize(
+        &mut self,
+        credential: Option<&AzCredential>,
+    ) -> Result<(), ValidationError> {
+        self.connection.normalize(credential)?;
+
+        if let Some(layout) = &self.settings.storage_layout
+            && !matches!(layout, StorageLayout::Default)
+        {
+            return Err(InvalidProfileError {
+                source: None,
+                reason: "`OneLake` currently only supports the `default` storage layout. \
+                         OneLake silently percent-decodes `%XX` sequences in blob paths, \
+                         so `{name}` templates in `tabular-only` / `full-hierarchy` layouts \
+                         would alias to the same blob after server-side decoding. \
+                         Omit `storage-layout` or set it to `{\"type\": \"default\"}`."
+                    .to_string(),
+                entity: "storage-layout".to_string(),
+            }
+            .into());
+        }
+
+        validate_sas_token_validity_seconds(
+            self.settings.sas_token_validity_seconds,
+            MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS,
+        )?;
+        Ok(())
+    }
+
+    /// Update the storage profile with another profile. The connection must allow the update,
+    /// see [`OneLakeConnection::update_with`].
+    ///
+    /// Mutable on update: `sas_token_validity_seconds`, `sas_enabled`,
+    /// `storage_layout` (carried over from `self` if `other` doesn't set it).
+    ///
+    /// # Errors
+    /// Fails if the connection cannot be updated, see [`OneLakeConnection::update_with`].
+    pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
+        other.connection = self.connection.update_with(other.connection)?;
+
+        if other.settings.storage_layout.is_none() {
+            other.settings.storage_layout = self.settings.storage_layout;
+        }
+        Ok(other)
+    }
+
+    #[allow(clippy::unused_self)]
+    #[must_use]
+    pub fn generate_catalog_config(&self, _: WarehouseId) -> CatalogConfig {
+        adls_catalog_config()
+    }
+
+    /// Base Location for this storage profile — `abfss://<container>@<host>/<key_prefix>/`.
+    ///
+    /// # Errors
+    /// Can fail for un-normalized profiles (e.g. empty `directory_rel_path`).
+    pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
+        self.connection.base_location()
+    }
+
+    /// Only `abfss://` is allowed for `OneLake` locations; `wasbs` is rejected.
+    #[must_use]
+    #[allow(clippy::unused_self)]
+    pub fn is_allowed_schema(&self, schema: &str) -> bool {
+        schema == "abfss"
+    }
+
+    /// Get the Lakekeeper IO for this storage profile.
+    ///
+    /// # Errors
+    /// - If system identity is requested but not enabled in the configuration.
+    /// - If the client could not be initialized.
+    pub async fn lakekeeper_io(
+        &self,
+        credential: &AzCredential,
+    ) -> Result<AdlsStorage, CredentialsError> {
+        self.connection.lakekeeper_io(credential).await
     }
 
     /// Generate the table configuration for `OneLake`.
@@ -518,11 +638,11 @@ impl OneLakeProfile {
             .into());
         }
 
-        if !data_access.provide_credentials() || !self.sas_enabled {
+        if !data_access.provide_credentials() || !self.settings.sas_enabled {
             tracing::debug!(
                 "Not providing OneLake SAS credentials - provide_credentials: {}, sas_enabled: {}",
                 data_access.provide_credentials(),
-                self.sas_enabled
+                self.settings.sas_enabled
             );
             return Ok(TableConfig {
                 creds: TableProperties::default(),
@@ -533,64 +653,32 @@ impl OneLakeProfile {
         }
 
         let cache_key = STCCacheKey::new(stc_request.clone(), self.into(), Some(credential.into()));
-        let settings = self.sas_azure_settings();
-        let filesystem = self.filesystem();
+        let settings = self.connection.sas_azure_settings();
+        let filesystem = self.connection.filesystem();
         generate_adls_table_config(AdlsTableConfigContext {
             cache_key,
             sas_mint: SasMintContext {
-                account_name: self.sas_account(),
+                account_name: self.connection.sas_account(),
                 filesystem: &filesystem,
-                user_ttl: self.sas_token_validity_seconds,
+                user_ttl: self.settings.sas_token_validity_seconds,
                 settings: &settings,
             },
             credential,
             stc_request,
-            sas_property_key: self.iceberg_sas_property_key(),
-            sas_expires_at_property_key: self.iceberg_sas_expires_at_property_key(),
+            sas_property_key: self.connection.iceberg_sas_property_key(),
+            sas_expires_at_property_key: self.connection.iceberg_sas_expires_at_property_key(),
             tabular_info,
             request_metadata,
-            extra_config: vec![("adls.account-host".to_string(), self.blob_host())],
+            extra_config: vec![("adls.account-host".to_string(), self.connection.blob_host())],
         })
         .await
     }
 
-    /// The iceberg property key under which the vended SAS token is published.
-    ///
-    /// Format follows the `adls.sas-token.<account>.<endpoint_suffix>`
-    /// convention that Iceberg clients (`PyIceberg`, Iceberg-Java) use to look
-    /// up the SAS based on the table location's URL — `<account>` is the
-    /// first DNS label of the URL host and `<endpoint_suffix>` is the rest.
-    #[must_use]
-    pub(super) fn iceberg_sas_property_key(&self) -> String {
-        iceberg_sas_property_key(&self.host_account(), &self.endpoint_suffix())
-    }
-
-    fn iceberg_sas_expires_at_property_key(&self) -> String {
-        iceberg_expiration_property_key(&self.host_account(), &self.endpoint_suffix())
-    }
-
-    /// Two `OneLake` profiles overlap if they reference the same workspace +
-    /// lakehouse + top-level folder, and one `directory_rel_path` is a
-    /// (directory-bounded) prefix of the other.
-    ///
-    /// `endpoint_mode` and `authority_host` are intentionally NOT part of the
-    /// overlap check: they pick the DNS hostname / AAD authority used to
-    /// reach the same lakehouse, but the resolved storage location (the
-    /// abfss path under `workspace/lakehouse/top_level_folder/directory_rel_path`)
-    /// is identical regardless. Two profiles addressing the same on-storage
-    /// path through different endpoints overlap.
+    /// Two `OneLake` profiles overlap if their connections overlap, see
+    /// [`OneLakeConnection::is_overlapping_location`].
     #[must_use]
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
-        if self.workspace_id != other.workspace_id
-            || self.lakehouse_id != other.lakehouse_id
-            || self.top_level_folder != other.top_level_folder
-        {
-            return false;
-        }
-        key_prefix_overlaps(
-            self.directory_rel_path.as_deref(),
-            other.directory_rel_path.as_deref(),
-        )
+        self.connection.is_overlapping_location(&other.connection)
     }
 
     /// Rewrite a failed read/write probe with vended credentials into advice.
@@ -637,7 +725,7 @@ impl OneLakeProfile {
                  Fabric setting \"Authenticate with OneLake user-delegated SAS tokens\" is off: \
                  enable it tenant-wide or, when the tenant admin delegates it, for workspace \
                  `{}`.",
-                self.workspace_id
+                self.connection.workspace_id
             )
         };
         ValidationError::TableConfig(Box::new(TableConfigError::ExplainedMisconfiguration {
@@ -658,15 +746,19 @@ mod tests {
 
     fn sample_profile() -> OneLakeProfile {
         OneLakeProfile {
-            workspace_id: Uuid::parse_str(SAMPLE_WORKSPACE).unwrap(),
-            lakehouse_id: Uuid::parse_str(SAMPLE_LAKEHOUSE).unwrap(),
-            directory_rel_path: Some("my_warehouse".to_string()),
-            top_level_folder: TopLevelFolder::Files,
-            endpoint_mode: EndpointMode::Default,
-            sas_token_validity_seconds: None,
-            sas_enabled: true,
-            authority_host: None,
-            storage_layout: None,
+            connection: OneLakeConnection {
+                workspace_id: Uuid::parse_str(SAMPLE_WORKSPACE).unwrap(),
+                lakehouse_id: Uuid::parse_str(SAMPLE_LAKEHOUSE).unwrap(),
+                directory_rel_path: Some("my_warehouse".to_string()),
+                top_level_folder: TopLevelFolder::Files,
+                endpoint_mode: EndpointMode::Default,
+                authority_host: None,
+            },
+            settings: OneLakeStorageSettings {
+                sas_token_validity_seconds: None,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         }
     }
 
@@ -685,7 +777,7 @@ mod tests {
     #[test]
     fn test_base_location_regional_endpoint() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: "westus".to_string(),
         };
         let loc = p.base_location().unwrap();
@@ -700,7 +792,7 @@ mod tests {
     #[test]
     fn test_base_location_private_link() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::WorkspacePrivateLink;
+        p.connection.endpoint_mode = EndpointMode::WorkspacePrivateLink;
         let loc = p.base_location().unwrap();
         assert_eq!(
             loc.to_string(),
@@ -713,17 +805,17 @@ mod tests {
     #[test]
     fn test_base_location_tables_folder() {
         let mut p = sample_profile();
-        p.top_level_folder = TopLevelFolder::Tables;
+        p.connection.top_level_folder = TopLevelFolder::Tables;
         let loc = p.base_location().unwrap();
         assert!(loc.to_string().contains("/Tables/my_warehouse/"));
     }
 
     #[test]
     fn test_dfs_host_private_link_xy_is_first_two_chars() {
-        let p = OneLakeProfile {
+        let p = OneLakeConnection {
             workspace_id: Uuid::parse_str("abcdef12-3456-7890-1234-56789abcdef0").unwrap(),
             endpoint_mode: EndpointMode::WorkspacePrivateLink,
-            ..sample_profile()
+            ..sample_profile().connection
         };
         assert_eq!(
             p.dfs_host(),
@@ -738,7 +830,7 @@ mod tests {
         // client looks up from the table location URL.
         let p = sample_profile();
         assert_eq!(
-            p.iceberg_sas_property_key(),
+            p.connection.iceberg_sas_property_key(),
             "adls.sas-token.onelake.dfs.fabric.microsoft.com"
         );
     }
@@ -746,11 +838,11 @@ mod tests {
     #[test]
     fn test_iceberg_sas_property_key_regional_endpoint() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: "westus".to_string(),
         };
         assert_eq!(
-            p.iceberg_sas_property_key(),
+            p.connection.iceberg_sas_property_key(),
             "adls.sas-token.westus-onelake.dfs.fabric.microsoft.com"
         );
     }
@@ -758,10 +850,10 @@ mod tests {
     #[test]
     fn test_iceberg_sas_property_key_private_link() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::WorkspacePrivateLink;
+        p.connection.endpoint_mode = EndpointMode::WorkspacePrivateLink;
         // account = un-dashed workspace UUID, host = "z<xy>.dfs.fabric.microsoft.com".
         assert_eq!(
-            p.iceberg_sas_property_key(),
+            p.connection.iceberg_sas_property_key(),
             "adls.sas-token.c5e8a1f37b2d4e8a9f1c3b6d8e5a2f47.zc5.dfs.fabric.microsoft.com"
         );
     }
@@ -778,9 +870,9 @@ mod tests {
             },
             EndpointMode::WorkspacePrivateLink,
         ] {
-            let p = OneLakeProfile {
+            let p = OneLakeConnection {
                 endpoint_mode: mode,
-                ..sample_profile()
+                ..sample_profile().connection
             };
             assert_eq!(
                 p.dfs_host(),
@@ -792,15 +884,18 @@ mod tests {
     #[test]
     fn test_host_account_per_endpoint_mode() {
         let mut p = sample_profile();
-        assert_eq!(p.host_account(), "onelake");
+        assert_eq!(p.connection.host_account(), "onelake");
 
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: "westus".to_string(),
         };
-        assert_eq!(p.host_account(), "westus-onelake");
+        assert_eq!(p.connection.host_account(), "westus-onelake");
 
-        p.endpoint_mode = EndpointMode::WorkspacePrivateLink;
-        assert_eq!(p.host_account(), "c5e8a1f37b2d4e8a9f1c3b6d8e5a2f47");
+        p.connection.endpoint_mode = EndpointMode::WorkspacePrivateLink;
+        assert_eq!(
+            p.connection.host_account(),
+            "c5e8a1f37b2d4e8a9f1c3b6d8e5a2f47"
+        );
     }
 
     #[test]
@@ -816,9 +911,9 @@ mod tests {
             },
             EndpointMode::WorkspacePrivateLink,
         ] {
-            let p = OneLakeProfile {
+            let p = OneLakeConnection {
                 endpoint_mode: mode,
-                ..sample_profile()
+                ..sample_profile().connection
             };
             assert_eq!(p.sas_account(), "onelake");
         }
@@ -827,16 +922,22 @@ mod tests {
     #[test]
     fn test_blob_host_per_endpoint_mode() {
         let mut p = sample_profile();
-        assert_eq!(p.blob_host(), "onelake.blob.fabric.microsoft.com");
+        assert_eq!(
+            p.connection.blob_host(),
+            "onelake.blob.fabric.microsoft.com"
+        );
 
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: "westus".to_string(),
         };
-        assert_eq!(p.blob_host(), "westus-onelake.blob.fabric.microsoft.com");
-
-        p.endpoint_mode = EndpointMode::WorkspacePrivateLink;
         assert_eq!(
-            p.blob_host(),
+            p.connection.blob_host(),
+            "westus-onelake.blob.fabric.microsoft.com"
+        );
+
+        p.connection.endpoint_mode = EndpointMode::WorkspacePrivateLink;
+        assert_eq!(
+            p.connection.blob_host(),
             "c5e8a1f37b2d4e8a9f1c3b6d8e5a2f47.zc5.blob.fabric.microsoft.com",
         );
     }
@@ -844,8 +945,8 @@ mod tests {
     #[test]
     fn test_sas_cloud_location_pins_to_global_for_private_link() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::WorkspacePrivateLink;
-        match p.sas_cloud_location() {
+        p.connection.endpoint_mode = EndpointMode::WorkspacePrivateLink;
+        match p.connection.sas_cloud_location() {
             CloudLocation::Custom { account, uri } => {
                 assert_eq!(account, "onelake");
                 assert_eq!(uri, "https://onelake.dfs.fabric.microsoft.com");
@@ -862,9 +963,9 @@ mod tests {
                 region: "westus".to_string(),
             },
         ] {
-            let p = OneLakeProfile {
+            let p = OneLakeConnection {
                 endpoint_mode: mode,
-                ..sample_profile()
+                ..sample_profile().connection
             };
             assert_eq!(
                 format!("{:?}", p.sas_cloud_location()),
@@ -876,7 +977,7 @@ mod tests {
     #[test]
     fn test_normalize_rejects_region_with_dot() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: "east.us".to_string(),
         };
         let err = p.normalize(None).unwrap_err();
@@ -886,7 +987,7 @@ mod tests {
     #[test]
     fn test_normalize_rejects_region_with_hyphen() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: "east-us".to_string(),
         };
         let err = p.normalize(None).unwrap_err();
@@ -896,7 +997,7 @@ mod tests {
     #[test]
     fn test_normalize_rejects_region_starting_with_digit() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: "1eastus".to_string(),
         };
         let err = p.normalize(None).unwrap_err();
@@ -913,7 +1014,7 @@ mod tests {
             "eastus2euap",
         ] {
             let mut p = sample_profile();
-            p.endpoint_mode = EndpointMode::Regional {
+            p.connection.endpoint_mode = EndpointMode::Regional {
                 region: region.to_string(),
             };
             p.normalize(None)
@@ -924,7 +1025,7 @@ mod tests {
     #[test]
     fn test_normalize_rejects_zero_ttl() {
         let mut p = sample_profile();
-        p.sas_token_validity_seconds = Some(0);
+        p.settings.sas_token_validity_seconds = Some(0);
         let err = p.normalize(None).unwrap_err();
         assert!(format!("{err:?}").contains("greater than 0"));
     }
@@ -932,7 +1033,7 @@ mod tests {
     #[test]
     fn test_normalize_rejects_ttl_above_one_hour() {
         let mut p = sample_profile();
-        p.sas_token_validity_seconds = Some(3601);
+        p.settings.sas_token_validity_seconds = Some(3601);
         let err = p.normalize(None).unwrap_err();
         assert!(format!("{err:?}").contains("3600"));
     }
@@ -940,7 +1041,7 @@ mod tests {
     #[test]
     fn test_normalize_accepts_ttl_at_one_hour() {
         let mut p = sample_profile();
-        p.sas_token_validity_seconds = Some(3600);
+        p.settings.sas_token_validity_seconds = Some(3600);
         p.normalize(None).unwrap();
     }
 
@@ -968,23 +1069,23 @@ mod tests {
     #[test]
     fn test_normalize_accepts_none_directory_rel_path() {
         let mut p = sample_profile();
-        p.directory_rel_path = None;
+        p.connection.directory_rel_path = None;
         p.normalize(None).unwrap();
-        assert_eq!(p.directory_rel_path, None);
+        assert_eq!(p.connection.directory_rel_path, None);
     }
 
     #[test]
     fn test_normalize_strips_directory_rel_path_slashes() {
         let mut p = sample_profile();
-        p.directory_rel_path = Some("/foo/bar/".to_string());
+        p.connection.directory_rel_path = Some("/foo/bar/".to_string());
         p.normalize(None).unwrap();
-        assert_eq!(p.directory_rel_path.as_deref(), Some("foo/bar"));
+        assert_eq!(p.connection.directory_rel_path.as_deref(), Some("foo/bar"));
     }
 
     #[test]
     fn test_normalize_rejects_empty_directory_rel_path() {
         let mut p = sample_profile();
-        p.directory_rel_path = Some("/".to_string());
+        p.connection.directory_rel_path = Some("/".to_string());
         let err = p.normalize(None).unwrap_err();
         assert!(format!("{err:?}").contains("directory-rel-path"));
     }
@@ -992,19 +1093,35 @@ mod tests {
     #[test]
     fn test_normalize_rejects_parent_dir_traversal() {
         let mut p = sample_profile();
-        p.directory_rel_path = Some("foo/../bar".to_string());
+        p.connection.directory_rel_path = Some("foo/../bar".to_string());
         let err = p.normalize(None).unwrap_err();
         assert!(format!("{err:?}").contains(".."));
     }
 
     #[test]
+    fn test_normalize_rejects_percent_in_directory_rel_path() {
+        let mut p = sample_profile();
+        p.connection.directory_rel_path = Some("foo/b%41r".to_string());
+        let ValidationError::InvalidProfile(err) = p.normalize(None).unwrap_err() else {
+            panic!("expected an invalid profile");
+        };
+        assert_eq!(
+            (err.entity.as_str(), err.reason.as_str()),
+            (
+                "directory-rel-path",
+                "`directory-rel-path` must not contain a `%`: `OneLake` decodes `%XX` escapes, so vended credentials would not work below it."
+            )
+        );
+    }
+
+    #[test]
     fn test_normalize_lowercases_region() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: "  WestUS  ".to_string(),
         };
         p.normalize(None).unwrap();
-        match &p.endpoint_mode {
+        match &p.connection.endpoint_mode {
             EndpointMode::Regional { region } => assert_eq!(region, "westus"),
             _ => panic!("expected regional"),
         }
@@ -1013,7 +1130,7 @@ mod tests {
     #[test]
     fn test_normalize_rejects_empty_region() {
         let mut p = sample_profile();
-        p.endpoint_mode = EndpointMode::Regional {
+        p.connection.endpoint_mode = EndpointMode::Regional {
             region: String::new(),
         };
         let err = p.normalize(None).unwrap_err();
@@ -1023,7 +1140,7 @@ mod tests {
     #[test]
     fn test_normalize_rejects_full_hierarchy_layout() {
         let mut p = sample_profile();
-        p.storage_layout =
+        p.settings.storage_layout =
             Some(StorageLayout::try_new_full("{name}".into(), "{name}-{uuid}".into()).unwrap());
         let err = p.normalize(None).unwrap_err();
         let msg = format!("{err:?}");
@@ -1034,7 +1151,8 @@ mod tests {
     #[test]
     fn test_normalize_rejects_tabular_only_layout() {
         let mut p = sample_profile();
-        p.storage_layout = Some(StorageLayout::try_new_flat("{name}-{uuid}".into()).unwrap());
+        p.settings.storage_layout =
+            Some(StorageLayout::try_new_flat("{name}-{uuid}".into()).unwrap());
         let err = p.normalize(None).unwrap_err();
         let msg = format!("{err:?}");
         assert!(msg.contains("storage-layout"), "{msg}");
@@ -1044,11 +1162,11 @@ mod tests {
     #[test]
     fn test_normalize_accepts_default_layout() {
         let mut p = sample_profile();
-        p.storage_layout = Some(StorageLayout::Default);
+        p.settings.storage_layout = Some(StorageLayout::Default);
         p.normalize(None).unwrap();
 
         let mut p = sample_profile();
-        p.storage_layout = None;
+        p.settings.storage_layout = None;
         p.normalize(None).unwrap();
     }
 
@@ -1059,7 +1177,8 @@ mod tests {
         // constraint is enforced when callers swap in a new layout.
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.storage_layout = Some(StorageLayout::try_new_flat("{name}-{uuid}".into()).unwrap());
+        p2.settings.storage_layout =
+            Some(StorageLayout::try_new_flat("{name}-{uuid}".into()).unwrap());
         let mut merged = p1.update_with(p2).unwrap();
         let err = merged.normalize(None).unwrap_err();
         assert!(format!("{err:?}").contains("storage-layout"));
@@ -1069,7 +1188,7 @@ mod tests {
     fn test_update_with_immutable_workspace_id() {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.workspace_id = Uuid::new_v4();
+        p2.connection.workspace_id = Uuid::new_v4();
         let err = p1.update_with(p2).unwrap_err();
         assert!(format!("{err:?}").contains("workspace_id"));
     }
@@ -1078,7 +1197,7 @@ mod tests {
     fn test_update_with_immutable_endpoint_mode() {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.endpoint_mode = EndpointMode::WorkspacePrivateLink;
+        p2.connection.endpoint_mode = EndpointMode::WorkspacePrivateLink;
         let err = p1.update_with(p2).unwrap_err();
         assert!(format!("{err:?}").contains("endpoint_mode"));
     }
@@ -1087,22 +1206,26 @@ mod tests {
     fn test_update_with_mutates_sas_settings() {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.sas_token_validity_seconds = Some(1800);
-        p2.sas_enabled = false;
+        p2.settings.sas_token_validity_seconds = Some(1800);
+        p2.settings.sas_enabled = false;
         let updated = p1.update_with(p2).unwrap();
-        assert_eq!(updated.sas_token_validity_seconds, Some(1800));
-        assert!(!updated.sas_enabled);
+        assert_eq!(updated.settings.sas_token_validity_seconds, Some(1800));
+        assert!(!updated.settings.sas_enabled);
     }
 
     #[test]
     fn test_update_with_mutates_authority_host() {
         let mut p1 = sample_profile();
-        p1.authority_host = Some("https://login.microsoftonline.com".parse().unwrap());
+        p1.connection.authority_host = Some("https://login.microsoftonline.com".parse().unwrap());
         let mut p2 = sample_profile();
-        p2.authority_host = Some("https://login.microsoftonline.us".parse().unwrap());
+        p2.connection.authority_host = Some("https://login.microsoftonline.us".parse().unwrap());
         let updated = p1.update_with(p2).unwrap();
         assert_eq!(
-            updated.authority_host.as_ref().map(url::Url::as_str),
+            updated
+                .connection
+                .authority_host
+                .as_ref()
+                .map(url::Url::as_str),
             Some("https://login.microsoftonline.us/")
         );
     }
@@ -1110,10 +1233,10 @@ mod tests {
     #[test]
     fn test_update_with_preserves_storage_layout_when_other_unset() {
         let mut p1 = sample_profile();
-        p1.storage_layout = Some(StorageLayout::default());
+        p1.settings.storage_layout = Some(StorageLayout::default());
         let p2 = sample_profile();
         let updated = p1.update_with(p2).unwrap();
-        assert!(updated.storage_layout.is_some());
+        assert!(updated.settings.storage_layout.is_some());
     }
 
     #[test]
@@ -1134,7 +1257,7 @@ mod tests {
             "endpoint-mode": { "type": "default" },
         });
         let p: OneLakeProfile = serde_json::from_value(json).unwrap();
-        assert_eq!(p.top_level_folder, TopLevelFolder::Files);
+        assert_eq!(p.connection.top_level_folder, TopLevelFolder::Files);
 
         let json = serde_json::json!({
             "workspace-id": SAMPLE_WORKSPACE,
@@ -1144,7 +1267,7 @@ mod tests {
             "endpoint-mode": { "type": "default" },
         });
         let p: OneLakeProfile = serde_json::from_value(json).unwrap();
-        assert_eq!(p.top_level_folder, TopLevelFolder::Tables);
+        assert_eq!(p.connection.top_level_folder, TopLevelFolder::Tables);
     }
 
     #[test]
@@ -1181,7 +1304,18 @@ mod tests {
     fn test_is_overlapping_directory_prefix() {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.directory_rel_path = Some("my_warehouse/sub".to_string());
+        p2.connection.directory_rel_path = Some("my_warehouse/sub".to_string());
+        assert!(p1.is_overlapping_location(&p2));
+        assert!(p2.is_overlapping_location(&p1));
+    }
+
+    #[test]
+    fn test_is_overlapping_rel_path_with_trailing_dot() {
+        // Azure drops the trailing dots of every path segment.
+        let mut p1 = sample_profile();
+        p1.connection.directory_rel_path = Some("x.".to_string());
+        let mut p2 = sample_profile();
+        p2.connection.directory_rel_path = Some("x".to_string());
         assert!(p1.is_overlapping_location(&p2));
         assert!(p2.is_overlapping_location(&p1));
     }
@@ -1190,7 +1324,7 @@ mod tests {
     fn test_is_overlapping_none_rel_path() {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.directory_rel_path = None;
+        p2.connection.directory_rel_path = None;
         assert!(p1.is_overlapping_location(&p2));
         assert!(p2.is_overlapping_location(&p1));
     }
@@ -1199,7 +1333,7 @@ mod tests {
     fn test_is_overlapping_different_rel_path() {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.directory_rel_path = Some("my_second_warehouse".to_string());
+        p2.connection.directory_rel_path = Some("my_second_warehouse".to_string());
         assert!(!p1.is_overlapping_location(&p2));
         assert!(!p2.is_overlapping_location(&p1));
     }
@@ -1208,7 +1342,7 @@ mod tests {
     fn test_is_overlapping_different_workspaces() {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.workspace_id = Uuid::new_v4();
+        p2.connection.workspace_id = Uuid::new_v4();
         assert!(!p1.is_overlapping_location(&p2));
     }
 
@@ -1216,7 +1350,7 @@ mod tests {
     fn test_is_overlapping_different_top_level_folder() {
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.top_level_folder = TopLevelFolder::Tables;
+        p2.connection.top_level_folder = TopLevelFolder::Tables;
         assert!(!p1.is_overlapping_location(&p2));
     }
 
@@ -1228,13 +1362,13 @@ mod tests {
         // which endpoint they use.
         let p1 = sample_profile();
         let mut p2 = sample_profile();
-        p2.endpoint_mode = EndpointMode::Regional {
+        p2.connection.endpoint_mode = EndpointMode::Regional {
             region: "westus".to_string(),
         };
         assert!(p1.is_overlapping_location(&p2));
 
         let mut p3 = sample_profile();
-        p3.endpoint_mode = EndpointMode::WorkspacePrivateLink;
+        p3.connection.endpoint_mode = EndpointMode::WorkspacePrivateLink;
         assert!(p1.is_overlapping_location(&p3));
         assert!(p2.is_overlapping_location(&p3));
     }
@@ -1244,9 +1378,9 @@ mod tests {
         // authority_host picks the AAD instance for token issuance; it
         // doesn't affect where data lands on storage.
         let mut p1 = sample_profile();
-        p1.authority_host = Some("https://login.microsoftonline.com".parse().unwrap());
+        p1.connection.authority_host = Some("https://login.microsoftonline.com".parse().unwrap());
         let mut p2 = sample_profile();
-        p2.authority_host = Some("https://login.microsoftonline.us".parse().unwrap());
+        p2.connection.authority_host = Some("https://login.microsoftonline.us".parse().unwrap());
         assert!(p1.is_overlapping_location(&p2));
     }
 

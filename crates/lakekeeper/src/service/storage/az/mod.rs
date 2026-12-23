@@ -39,9 +39,11 @@ mod az_profile;
 mod credentials;
 mod onelake_profile;
 
-pub use az_profile::GenericAdlsProfile;
+pub use az_profile::{AdlsConnection, AdlsStorageSettings, GenericAdlsProfile};
 pub use credentials::AzCredential;
-pub use onelake_profile::{EndpointMode, OneLakeProfile, TopLevelFolder};
+pub use onelake_profile::{
+    EndpointMode, OneLakeConnection, OneLakeProfile, OneLakeStorageSettings, TopLevelFolder,
+};
 
 const DEFAULT_GENERIC_ADLS_HOST: &str = "dfs.core.windows.net";
 
@@ -425,12 +427,93 @@ pub(super) fn adls_catalog_config() -> CatalogConfig {
     }
 }
 
-/// Prefix-overlap predicate used by both profiles' `is_overlapping_location`.
+/// DNS suffixes of the Azure clouds. Under one of them an account name is
+/// unique, whatever endpoint (`dfs`, `blob`, `privatelink.dfs`) sits between
+/// the account name and the suffix.
+const AZURE_STORAGE_DNS_SUFFIXES: &[&str] = &[
+    "core.windows.net",
+    "core.usgovcloudapi.net",
+    "core.chinacloudapi.cn",
+    // Azure DNS zone endpoints: `<account>.z<NN>.dfs.storage.azure.net`.
+    "storage.azure.net",
+    "fabric.microsoft.com",
+];
+
+/// The folder an ADLS storage profile writes to, keyed so that two spellings
+/// of one folder overlap.
+///
+/// The key prefix drops the trailing dots of each path segment, because Azure
+/// does: `a./b` names the folder `a/b`.
+#[derive(Debug)]
+pub(super) struct AdlsStorageRoot {
+    /// Where `account_name` is unique: the cloud's DNS suffix
+    /// for a host in a known Azure cloud, otherwise the whole host.
+    account_namespace: String,
+    account_name: String,
+    filesystem: String,
+    key_prefix: Option<String>,
+}
+
+impl AdlsStorageRoot {
+    /// `host` is the endpoint after the account name, such as `dfs.core.windows.net`.
+    pub(super) fn new(
+        host: &str,
+        account_name: &str,
+        filesystem: &str,
+        key_prefix: Option<&str>,
+    ) -> Self {
+        // The parser lowercases, percent-decodes and IDNA-maps the host, as the
+        // Azure SDK does before it connects.
+        let mut host = url::Host::parse(host)
+            .map_or_else(|_| host.to_ascii_lowercase(), |host| host.to_string());
+        // A trailing dot names the same host; parsing decodes `%2E` into one.
+        if host.ends_with('.') {
+            host.pop();
+        }
+        let account_namespace = AZURE_STORAGE_DNS_SUFFIXES
+            .iter()
+            .find(|suffix| {
+                host.strip_suffix(**suffix)
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+            })
+            .map_or(host, ToString::to_string);
+        Self {
+            account_namespace,
+            account_name: account_name.to_string(),
+            filesystem: filesystem.to_string(),
+            key_prefix: key_prefix.map(drop_trailing_dots),
+        }
+    }
+
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        self.account_namespace == other.account_namespace
+            && self.account_name == other.account_name
+            && self.filesystem == other.filesystem
+            && key_prefix_overlaps(self.key_prefix.as_deref(), other.key_prefix.as_deref())
+    }
+}
+
+/// The key prefix as Azure stores it: without the trailing dots of each path
+/// segment. A segment of dots only stays as written.
+fn drop_trailing_dots(key_prefix: &str) -> String {
+    key_prefix
+        .split('/')
+        .map(|segment| match segment.trim_end_matches('.') {
+            "" => segment,
+            name => name,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Prefix-overlap predicate of [`AdlsStorageRoot::overlaps`].
 ///
 /// `None` is treated as the filesystem root — any path overlaps root. Two
 /// `Some` values overlap iff one is a directory prefix of the other (with `/`
 /// boundary handling, so `prefix` does not overlap `prefix-extra`).
-pub(super) fn key_prefix_overlaps(a: Option<&str>, b: Option<&str>) -> bool {
+/// Both come without trailing dots in their segments, so `wh.` overlaps `wh`:
+/// Azure stores both in one folder.
+fn key_prefix_overlaps(a: Option<&str>, b: Option<&str>) -> bool {
     if a == b {
         return true;
     }
@@ -507,7 +590,7 @@ pub(super) async fn generate_adls_table_config<T: BasicTabularInfo>(
         ctx.request_metadata
             .refresh_client_credentials_endpoint_for_table(
                 ctx.tabular_info.warehouse_id(),
-                ctx.tabular_info.tabular_ident(),
+                ctx.tabular_info.requested_tabular_ident(),
             ),
     ));
 
@@ -579,7 +662,7 @@ pub(super) async fn lakekeeper_io_from_vended_adls_table_config(
 pub(crate) mod test {
     use super::*;
     use crate::service::storage::{
-        GenericAdlsProfile, StorageProfile,
+        AdlsConnection, AdlsStorageSettings, GenericAdlsProfile, StorageProfile,
         az::DEFAULT_AUTHORITY_HOST,
         storage_layout::{NamespaceNameContext, NamespacePath, TabularNameContext},
     };
@@ -805,7 +888,8 @@ pub(crate) mod test {
         use crate::{
             api::RequestMetadata,
             service::storage::{
-                AzCredential, GenericAdlsProfile, StorageCredential, StorageProfile,
+                AdlsConnection, AdlsStorageSettings, AzCredential, GenericAdlsProfile,
+                StorageCredential, StorageProfile,
             },
         };
 
@@ -817,15 +901,19 @@ pub(crate) mod test {
 
             let key_prefix = format!("test-{}", uuid::Uuid::now_v7());
             GenericAdlsProfile {
-                filesystem,
-                key_prefix: Some(key_prefix.clone()),
-                account_name,
-                authority_host: None,
-                host: None,
-                sas_token_validity_seconds: None,
-                allow_alternative_protocols: false,
-                sas_enabled: true,
-                storage_layout: None,
+                connection: AdlsConnection {
+                    filesystem,
+                    key_prefix: Some(key_prefix.clone()),
+                    account_name,
+                    authority_host: None,
+                    host: None,
+                },
+                settings: AdlsStorageSettings {
+                    sas_token_validity_seconds: None,
+                    allow_alternative_protocols: false,
+                    sas_enabled: true,
+                    storage_layout: None,
+                },
             }
         }
 
@@ -917,8 +1005,8 @@ pub(crate) mod test {
         use crate::{
             api::RequestMetadata,
             service::storage::{
-                AzCredential, EndpointMode, OneLakeProfile, StorageCredential, StorageProfile,
-                TopLevelFolder,
+                AzCredential, EndpointMode, OneLakeConnection, OneLakeProfile,
+                OneLakeStorageSettings, StorageCredential, StorageProfile, TopLevelFolder,
             },
         };
 
@@ -929,17 +1017,21 @@ pub(crate) mod test {
                 .expect("LAKEKEEPER_TEST__ONELAKE_LAKEHOUSE_ID to be set");
             let directory_rel_path = Some(format!("test-{}", uuid::Uuid::now_v7()));
             OneLakeProfile {
-                workspace_id: Uuid::parse_str(&workspace_id)
-                    .expect("LAKEKEEPER_TEST__ONELAKE_WORKSPACE_ID is not a valid UUID"),
-                lakehouse_id: Uuid::parse_str(&lakehouse_id)
-                    .expect("LAKEKEEPER_TEST__ONELAKE_LAKEHOUSE_ID is not a valid UUID"),
-                directory_rel_path,
-                top_level_folder: TopLevelFolder::Files,
-                endpoint_mode: EndpointMode::Default,
-                sas_token_validity_seconds: None,
-                sas_enabled: true,
-                authority_host: None,
-                storage_layout: None,
+                connection: OneLakeConnection {
+                    workspace_id: Uuid::parse_str(&workspace_id)
+                        .expect("LAKEKEEPER_TEST__ONELAKE_WORKSPACE_ID is not a valid UUID"),
+                    lakehouse_id: Uuid::parse_str(&lakehouse_id)
+                        .expect("LAKEKEEPER_TEST__ONELAKE_LAKEHOUSE_ID is not a valid UUID"),
+                    directory_rel_path,
+                    top_level_folder: TopLevelFolder::Files,
+                    endpoint_mode: EndpointMode::Default,
+                    authority_host: None,
+                },
+                settings: OneLakeStorageSettings {
+                    sas_token_validity_seconds: None,
+                    sas_enabled: true,
+                    storage_layout: None,
+                },
             }
         }
 
@@ -989,7 +1081,7 @@ pub(crate) mod test {
             let region = std::env::var("LAKEKEEPER_TEST__ONELAKE_REGION")
                 .expect("LAKEKEEPER_TEST__ONELAKE_REGION to be set");
             let mut prof = onelake_profile();
-            prof.endpoint_mode = EndpointMode::Regional { region };
+            prof.connection.endpoint_mode = EndpointMode::Regional { region };
             let cred = client_creds();
             let mut prof: StorageProfile = prof.into();
             prof.normalize(Some(&cred.clone().into()))
@@ -1018,15 +1110,19 @@ pub(crate) mod test {
     #[test]
     fn test_default_adls_locations() {
         let profile = GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         };
 
         let sp: StorageProfile = profile.clone().into();
@@ -1051,8 +1147,8 @@ pub(crate) mod test {
         );
 
         let mut profile = profile.clone();
-        profile.key_prefix = None;
-        profile.host = Some("blob.com".to_string());
+        profile.connection.key_prefix = None;
+        profile.connection.host = Some("blob.com".to_string());
         let sp: StorageProfile = profile.into();
 
         let namespace_location = sp.default_namespace_location(&namespace_path).unwrap();
@@ -1066,15 +1162,19 @@ pub(crate) mod test {
     #[test]
     fn test_allow_alternative_protocols() {
         let profile = GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: true,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: true,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         };
 
         assert!(
@@ -1087,15 +1187,19 @@ pub(crate) mod test {
         );
 
         let profile = GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         };
 
         assert!(
@@ -1121,15 +1225,19 @@ mod is_overlapping_location_tests {
         key_prefix: Option<&str>,
     ) -> GenericAdlsProfile {
         GenericAdlsProfile {
-            filesystem: filesystem.to_string(),
-            account_name: account_name.to_string(),
-            host: host.map(ToString::to_string),
-            authority_host: authority_host.map(|url| url.parse().unwrap()),
-            key_prefix: key_prefix.map(ToString::to_string),
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: filesystem.to_string(),
+                account_name: account_name.to_string(),
+                host: host.map(ToString::to_string),
+                authority_host: authority_host.map(|url| url.parse().unwrap()),
+                key_prefix: key_prefix.map(ToString::to_string),
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         }
     }
 
@@ -1151,14 +1259,68 @@ mod is_overlapping_location_tests {
 
     #[test]
     fn test_non_overlapping_different_host() {
-        let profile1 = create_profile("filesystem", "account", Some("host1"), None, Some("prefix"));
-        let profile2 = create_profile("filesystem", "account", Some("host2"), None, Some("prefix"));
+        for (host1, host2) in [
+            (Some("host1"), Some("host2")),
+            // Another cloud.
+            (None, Some("dfs.core.usgovcloudapi.net")),
+            // A host outside the known clouds is compared in full.
+            (
+                Some("dfs.storage.example.com"),
+                Some("blob.storage.example.com"),
+            ),
+        ] {
+            let profile1 = create_profile("filesystem", "account", host1, None, Some("prefix"));
+            let profile2 = create_profile("filesystem", "account", host2, None, Some("prefix"));
 
-        assert!(!profile1.is_overlapping_location(&profile2));
+            assert!(
+                !profile1.is_overlapping_location(&profile2),
+                "{host1:?} and {host2:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_non_overlapping_different_authority_host() {
+    fn test_overlapping_same_account_spelled_differently() {
+        for (host1, host2) in [
+            (None, Some("dfs.core.windows.net")),
+            (Some("dfs.core.windows.net"), Some("DFS.Core.Windows.Net")),
+            (None, Some("%64fs.core.windows.net")),
+            (None, Some("dfs%2Ecore%2Ewindows%2Enet")),
+            // `Location` rejects a literal trailing dot, not an encoded one.
+            (None, Some("dfs.core.windows.net%2E")),
+            // Fullwidth `d`.
+            (None, Some("\u{ff44}fs.core.windows.net")),
+            (None, Some("blob.core.windows.net")),
+            (None, Some("privatelink.dfs.core.windows.net")),
+            (
+                Some("dfs.core.chinacloudapi.cn"),
+                Some("privatelink.blob.core.chinacloudapi.cn"),
+            ),
+            (
+                Some("z01.dfs.storage.azure.net"),
+                Some("z01.blob.storage.azure.net"),
+            ),
+            (
+                Some("dfs.fabric.microsoft.com"),
+                Some("blob.fabric.microsoft.com"),
+            ),
+        ] {
+            let profile1 = create_profile("filesystem", "account", host1, None, Some("prefix"));
+            let profile2 = create_profile("filesystem", "account", host2, None, Some("prefix"));
+
+            assert!(
+                profile1.is_overlapping_location(&profile2),
+                "{host1:?} and {host2:?}"
+            );
+            assert!(
+                profile2.is_overlapping_location(&profile1),
+                "{host2:?} and {host1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_overlapping_different_authority_host() {
         let profile1 = create_profile(
             "filesystem",
             "account",
@@ -1174,7 +1336,7 @@ mod is_overlapping_location_tests {
             Some("prefix"),
         );
 
-        assert!(!profile1.is_overlapping_location(&profile2));
+        assert!(profile1.is_overlapping_location(&profile2));
     }
 
     #[test]
@@ -1234,5 +1396,66 @@ mod is_overlapping_location_tests {
         let profile4 = create_profile("filesystem", "account", None, None, Some("prefix/sub"));
 
         assert!(profile3.is_overlapping_location(&profile4));
+    }
+
+    #[test]
+    fn test_overlapping_key_prefixes_that_differ_by_trailing_dots() {
+        // Azure drops the trailing dots of every path segment.
+        for (prefix1, prefix2) in [
+            ("wh.", "wh"),
+            ("wh..", "wh"),
+            ("a./b", "a/b/c"),
+            ("a/b.", "a/b"),
+        ] {
+            let profile1 = create_profile("filesystem", "account", None, None, Some(prefix1));
+            let profile2 = create_profile("filesystem", "account", None, None, Some(prefix2));
+
+            assert!(
+                profile1.is_overlapping_location(&profile2),
+                "{prefix1:?} and {prefix2:?}"
+            );
+            assert!(
+                profile2.is_overlapping_location(&profile1),
+                "{prefix2:?} and {prefix1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_non_overlapping_key_prefixes_with_kept_dots() {
+        // A dot inside or at the start of a segment stays. `%2E` reaches Azure as
+        // written, so `wh%2E` is a folder of that name.
+        for (prefix1, prefix2) in [("wh.x", "wh"), (".hidden", "hidden"), ("wh%2E", "wh")] {
+            let profile1 = create_profile("filesystem", "account", None, None, Some(prefix1));
+            let profile2 = create_profile("filesystem", "account", None, None, Some(prefix2));
+
+            assert!(
+                !profile1.is_overlapping_location(&profile2),
+                "{prefix1:?} and {prefix2:?}"
+            );
+            assert!(
+                !profile2.is_overlapping_location(&profile1),
+                "{prefix2:?} and {prefix1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_key_prefix_segments_of_dots_only_stay_as_written() {
+        // `Location` refuses `.` and `..` segments since v0.12.2, so only a warehouse
+        // created before holds one. `...` passes validation.
+        for (prefix1, prefix2) in [(".", ".."), ("...", "...."), ("wh/...", "wh/....")] {
+            let profile1 = create_profile("filesystem", "account", None, None, Some(prefix1));
+            let profile2 = create_profile("filesystem", "account", None, None, Some(prefix2));
+
+            assert!(
+                !profile1.is_overlapping_location(&profile2),
+                "{prefix1:?} and {prefix2:?}"
+            );
+            assert!(
+                !profile2.is_overlapping_location(&profile1),
+                "{prefix2:?} and {prefix1:?}"
+            );
+        }
     }
 }

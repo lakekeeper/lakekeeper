@@ -39,8 +39,8 @@ use lakekeeper::{
         },
         events::{AuthorizationFailureReason, EventListener},
         storage::{
-            S3Credential, S3Flavor, S3Profile, StorageCredential, StorageProfile,
-            s3::S3AccessKeyCredential,
+            S3Connection, S3Credential, S3Flavor, S3Profile, S3StorageSettings, StorageCredential,
+            StorageProfile, s3::S3AccessKeyCredential,
         },
         warehouse_cache::WAREHOUSE_CACHE,
     },
@@ -74,12 +74,16 @@ fn s3_signing_profile_and_cred() -> (StorageProfile, StorageCredential) {
     .into();
 
     let mut profile: StorageProfile = S3Profile::builder()
-        .bucket(BUCKET.to_string())
-        .region(REGION.to_string())
-        .endpoint(ENDPOINT.parse().unwrap())
-        .path_style_access(true)
-        .sts_enabled(false)
-        .flavor(S3Flavor::S3Compat)
+        .connection(
+            S3Connection::builder()
+                .bucket(BUCKET.to_string())
+                .region(REGION.to_string())
+                .endpoint(ENDPOINT.parse().unwrap())
+                .path_style_access(true)
+                .flavor(S3Flavor::S3Compat)
+                .build(),
+        )
+        .settings(S3StorageSettings::builder().sts_enabled(false).build())
         .build()
         .into();
     // `remote_signing_enabled` defaults to true in the builder.
@@ -1438,5 +1442,56 @@ async fn signer_refreshes_parents_to_the_table_versions(pool: PgPool) {
         let refreshed = WAREHOUSE_CACHE.get(&warehouse_id).await.unwrap().warehouse;
         assert_eq!(refreshed.version, renamed.version, "{new_name}");
         assert_eq!(refreshed.name, new_name);
+    }
+}
+
+/// Every sign route refuses requests to a host or port at which the storage does not serve
+/// the warehouse bucket.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_sign_requires_the_warehouse_endpoint(pool: PgPool) {
+    let (ctx, namespace_name, warehouse_id) = setup(pool, AllowAllAuthorizer::default()).await;
+    let (table_id, location) =
+        create_catalog_table(&ctx, &namespace_name, warehouse_id, "my_table").await;
+    let key = key_under(location.as_ref(), "data/file.bin");
+    let delete_body = format!("<Delete><Object><Key>{key}</Key></Object></Delete>");
+
+    let mut requests = Vec::new();
+    for uri in [
+        format!("http://other-bucket.localhost:9000/{BUCKET}/{key}"),
+        format!("http://other-bucket/{BUCKET}/{key}"),
+        format!("http://localhost:9001/{BUCKET}/{key}"),
+    ] {
+        requests.push(sign_request(Method::GET, uri.parse().unwrap()));
+    }
+    requests.push(sign_request_with_body(
+        Method::POST,
+        format!("http://other-bucket.localhost:9000/{BUCKET}?delete")
+            .parse()
+            .unwrap(),
+        Some(delete_body),
+    ));
+
+    for request in requests {
+        for target in [
+            SignTarget::FromRequestUri,
+            SignTarget::TabularId(*table_id),
+            SignTarget::Table(Box::new(TableIdent::new(
+                NamespaceIdent::new(namespace_name.clone()),
+                "my_table".to_string(),
+            ))),
+        ] {
+            let case = format!("{target:?} {} {}", request.method, request.uri);
+            let err = CatalogServer::sign(
+                Some(Prefix(warehouse_id.to_string())),
+                target,
+                request.clone(),
+                ctx.clone(),
+                random_request_metadata(),
+            )
+            .await
+            .expect_err(&format!("{case} must not be signed"));
+            assert_eq!(err.error.code, StatusCode::BAD_REQUEST, "{case}: {err:?}");
+            assert_eq!(err.error.r#type, "UriEndpointMismatch", "{case}: {err:?}");
+        }
     }
 }

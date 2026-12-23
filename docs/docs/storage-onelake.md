@@ -63,7 +63,8 @@ Use `regional` when data residency requires the request to stay within a specifi
 
 OneLake's request pipeline silently collapses any `%XX` percent-escape in a blob path to its decoded character before SAS validation, so a path that stores the *literal* three-character sequence `%3F` is indistinguishable from one that stores the single character `?`. Lakekeeper otherwise treats every byte in a path literally (`%41bc` is a different blob from `Abc`). On OneLake that guarantee cannot hold, which has two consequences:
 
-- The OneLake profile **rejects any table location whose path segments contain a literal `%`** at create time. Use a different character or strip the `%` before submitting the location.
+- The OneLake profile **rejects any table location whose path segments contain a literal `%`** at create time, and a `directory-rel-path` with a `%` at warehouse creation. Use a different character or strip the `%` before submitting the location.
+- Like the ADLS profile, the OneLake profile **rejects a path segment that ends with a dot**, because Azure drops that dot ([Path Restrictions](storage-adls.md#path-restrictions)).
 - The OneLake profile **supports only the `default` [storage layout](storage-layout.md)** and rejects `tabular-only` and `full-hierarchy` at warehouse-creation time. Those layouts can embed namespace and table names through `{name}` templates, which Lakekeeper percent-encodes, so two names whose encoded forms differ only by a `%XX` would land at the same blob and overwrite each other. Set `storage-layout` to `{"type": "default"}` or omit it.
 
 Since 0.13 the default layout is **flat** and has no `{name}` segments, so it is OneLake-safe: OneLake warehouses place new tabulars directly under the base location (`<base>/<tabular-uuid>`). See [Default](storage-layout.md#default), including how this affects namespaces created before 0.13.
@@ -118,6 +119,8 @@ Older Spark 3 / Iceberg < 1.10 combinations are exercised by other suites in the
 ## Updating the Storage Profile
 
 Most fields are immutable on `update-storage-profile` because changing them would orphan every table previously written to the warehouse: `workspace-id`, `lakehouse-id`, `top-level-folder`, `directory-rel-path`, and `endpoint-mode`. The following fields can be updated: `sas-token-validity-seconds`, `sas-enabled`, `authority-host`, `storage-layout`.
+
+To change settings without sending the credential again, see [Changing Storage Settings](storage.md#changing-storage-settings).
 
 ## Troubleshooting
 

@@ -67,7 +67,7 @@ A `tag_creator` in a project can create new governance tag definitions within it
 
 ### Describe
 
-The `describe` grant allows a user to view metadata and details about an object without modifying it. This includes listing objects and viewing their properties. The `describe` grant is inherited down the object hierarchy, meaning if a user has the `describe` grant on a higher-level entity, they can also describe all child entities within it. The `describe` grant is implicitly included with the `select`, `write`, and `modify` grants.
+The `describe` grant allows a user to view metadata and details about an object without modifying it. This includes listing objects and viewing their properties. The `describe` grant is inherited down the object hierarchy, meaning if a user has the `describe` grant on a higher-level entity, they can also describe all child entities within it. The `describe` grant is implicitly included with the `select`, `write`, and `modify` grants. On a table, `describe` also allows viewing the table's health. On a warehouse or project, it also allows viewing the health and sizes of all tables in the warehouse. A `describe` grant on a namespace or a table does not allow this.
 
 ### Select
 

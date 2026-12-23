@@ -1128,6 +1128,7 @@
         "commit",
         "control_tasks",
         "drop",
+        "get_health",
         "get_metadata",
         "get_tasks",
         "include_in_list",
@@ -1143,6 +1144,7 @@
       "x-audit-kind": "enum",
       "x-audit-field": "action_name",
       "x-audit-descriptions": {
+        "get_health": "Get the table's health: its sizes and findings.",
         "manage_tags": "Attach/detach governance tags on this table.",
         "move": "Rename this table into another namespace. Asked in addition to `rename` when a\nrename changes the namespace.\n\nThe move changes which grants the table inherits, as moving a namespace does, so it\nis gated on grant authority in addition to write access. The destination is gated by\nthe matching `create_*` action plus `accept_moved_tabular`.",
         "read_grants": "Can list the grants held on this table."
@@ -1232,11 +1234,13 @@
         "get_config",
         "get_endpoint_statistics",
         "get_metadata",
+        "get_table_health_totals",
         "get_task_queue_config",
         "include_in_list",
         "list_deleted_tabulars",
         "list_everything",
         "list_namespaces",
+        "list_table_health",
         "manage_tags",
         "modify_soft_deletion",
         "modify_task_queue_config",
@@ -1256,13 +1260,15 @@
       "x-audit-field": "action_name",
       "x-audit-descriptions": {
         "accept_moved_namespace": "Accept a namespace being moved in from elsewhere as a child of this entity.\n\nDistinct from `create_namespace`: creating adds an *empty* child, so exposing it to\nthis subtree's grantees exposes nothing. A move arrives carrying existing contents\nand their direct grants, so an authorizer may require grant authority here in\naddition to `create`. OpenFGA does when this entity is under managed access.",
+        "get_table_health_totals": "Get the sizes of all tables in the warehouse, summed.",
+        "list_table_health": "List the health of every table in the warehouse, ranked, with the tables' sizes.",
         "manage_tags": "Attach/detach governance tags on this warehouse.",
         "read_grants": "Can list the grants held on this warehouse.",
         "read_subtree_grants": "Can list and read every grant in the warehouse: the warehouse's own and those on\nevery namespace and tabular inside it. Strictly stronger than `read_grants`, which\ncovers this one resource; granted separately because it enumerates the subtree.\n\n`scope` states what the listing covers — the resource kinds it reaches, how far its\nrange extends, the privileges it covers, and the principal it is narrowed to — so a\npolicy can allow a narrow access review and still refuse a full enumeration.\n\nEvery enforced check carries it: Lakekeeper authorizes a real subtree listing or\nrevoke only with a scope. An absent scope is the base-capability question that\npermission introspection asks, so an authorizer may answer the two separately —\nrefusing the base question drops the action from\n`GET /{warehouse,namespace}/{id}/actions` and leaves real calls untouched.",
         "register_table": "Register files that are already in the warehouse's storage, for example orphaned files\nof a dropped table: register a table from an existing metadata file, or create a\ngeneric table on a location that holds files.\nAsked together with the create action on the namespace. The files may be anywhere in\nthe warehouse's storage, so it is a right on the warehouse.",
         "register_view": "Register a view from a view metadata file that is already in the warehouse's storage.\nAsked together with `CreateView` on the namespace. The file may be anywhere in the\nwarehouse's storage, so it is a right on the warehouse. Separate from `RegisterTable`, so\nthat an authorizer can allow one without the other.",
         "revoke_subtree_grants": "Can revoke any grant in the warehouse, asked once at the warehouse for the whole\nbatch. An authorizer must answer it as authority over everything beneath — or\nrefuse the subtree routes.\n\n`scope` states what the revoke covers, on the same terms as `read_subtree_grants`.",
-        "update_storage": "Change or validate the warehouse's storage profile, or validate the storage the warehouse\ncurrently runs with. Changing or validating a profile also requires\n`update_storage_credential`, because a profile change replaces or clears the credential.",
+        "update_storage": "Change the warehouse's storage profile, or validate the storage the warehouse uses. A\nchange either sets settings of the profile and keeps the credential, or replaces the whole\nprofile. Replacing the profile, or validating a replacement, also requires\n`update_storage_credential`, because replacing the profile replaces or clears the\ncredential.",
         "update_storage_credential": "Replace or clear the warehouse's storage credential, or validate a replacement, leaving\nthe storage profile as it is."
       }
     },

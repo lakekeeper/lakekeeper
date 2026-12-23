@@ -2347,9 +2347,11 @@ mod tests {
 
     const ASSUME_ROLE_RESPONSE: &str = r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>test-access-key</AccessKeyId><SecretAccessKey>test-secret-key</SecretAccessKey><SessionToken>test-session-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials><AssumedRoleUser><Arn>arn:aws:sts::000000000000:assumed-role/test-role/test-session</Arn><AssumedRoleId>TESTROLEID:test-session</AssumedRoleId></AssumedRoleUser></AssumeRoleResult></AssumeRoleResponse>"#;
 
-    /// Storage that assumes a role through a local STS endpoint answering after `sts_delay`,
-    /// and the number of STS requests.
-    async fn storage_assuming_role(sts_delay: Duration) -> (S3Storage, Arc<AtomicUsize>) {
+    /// Settings and a credential that assume a role through a local STS endpoint answering after
+    /// `sts_delay`, and the number of STS requests.
+    async fn settings_assuming_role(
+        sts_delay: Duration,
+    ) -> (crate::s3::S3Settings, crate::s3::S3Auth, Arc<AtomicUsize>) {
         let sts_requests = Arc::new(AtomicUsize::new(0));
         let sts = serve(axum::Router::new().fallback({
             let sts_requests = sts_requests.clone();
@@ -2371,15 +2373,21 @@ mod tests {
                 .aws_secret_access_key("secret".to_string())
                 .build(),
         );
-        let storage = crate::s3::S3Settings::builder()
+        let settings = crate::s3::S3Settings::builder()
             .endpoint(Some(s3.parse().unwrap()))
             .sts_endpoint(Some(sts.parse().unwrap()))
             .assume_role_arn(Some("arn:aws:iam::000000000000:role/test-role".to_string()))
             .region("local".to_string())
             .path_style_access(Some(true))
-            .build()
-            .get_storage_client(Some(&credential))
-            .await;
+            .build();
+        (settings, credential, sts_requests)
+    }
+
+    /// Storage that assumes a role through a local STS endpoint answering after `sts_delay`,
+    /// and the number of STS requests.
+    async fn storage_assuming_role(sts_delay: Duration) -> (S3Storage, Arc<AtomicUsize>) {
+        let (settings, credential, sts_requests) = settings_assuming_role(sts_delay).await;
+        let storage = settings.get_storage_client(Some(&credential)).await;
         (storage, sts_requests)
     }
 
@@ -2388,6 +2396,16 @@ mod tests {
         let (storage, sts_requests) = storage_assuming_role(Duration::ZERO).await;
         storage.delete("s3://bucket/first").await.unwrap();
         storage.delete("s3://bucket/second").await.unwrap();
+        assert_eq!(sts_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn storages_with_equal_settings_share_assumed_role_credentials() {
+        let (settings, credential, sts_requests) = settings_assuming_role(Duration::ZERO).await;
+        for _ in 0..3 {
+            let storage = settings.get_storage_client(Some(&credential)).await;
+            storage.delete("s3://bucket/key").await.unwrap();
+        }
         assert_eq!(sts_requests.load(Ordering::SeqCst), 1);
     }
 

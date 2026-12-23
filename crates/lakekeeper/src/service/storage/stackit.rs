@@ -20,7 +20,8 @@ use url::Url;
 use veil::Redact;
 
 use super::{
-    S3Credential, S3Flavor, S3Profile, ShortTermCredentialsRequest, TableConfig,
+    S3Connection, S3Credential, S3Flavor, S3Profile, S3StorageSettings,
+    ShortTermCredentialsRequest, TableConfig,
     error::{
         CredentialsError, InvalidProfileError, StsRejection, TableConfigError, UpdateError,
         ValidationError,
@@ -55,6 +56,31 @@ fn fn_sts_validity() -> u64 {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct StackitProfile {
+    #[serde(flatten)]
+    pub connection: StackitConnection,
+    // The URN names the group that Lakekeeper assumes with the credential to vend
+    // credentials, so it is not a setting. A storage client built from the connection
+    // does not use it.
+    /// URN of the STACKIT credentials group to assume when vending credentials,
+    /// e.g. `urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3`.
+    ///
+    /// Copy it verbatim from the credentials group; it is not derivable.
+    /// Required when `sts-enabled` is true, optional otherwise — but validated
+    /// whenever it is present.
+    #[serde(default)]
+    #[builder(default, setter(strip_option))]
+    pub credentials_group_urn: Option<String>,
+    #[serde(flatten)]
+    pub settings: StackitStorageSettings,
+}
+
+/// The STACKIT bucket of a warehouse and how Lakekeeper connects to it.
+#[derive(
+    Hash, Debug, Eq, Clone, PartialEq, Serialize, Deserialize, typed_builder::TypedBuilder,
+)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct StackitConnection {
     /// Name of the STACKIT bucket.
     ///
     /// Must not contain `.`: STACKIT addresses buckets as a subdomain of the
@@ -88,38 +114,45 @@ pub struct StackitProfile {
     #[serde(default)]
     #[builder(default, setter(strip_option))]
     pub endpoint: Option<Url>,
-    /// Vend temporary downscoped credentials via STS. Defaults to enabled.
+}
+
+/// How Lakekeeper vends credentials and lays out the data of a STACKIT warehouse.
+/// None of these settings changes which storage the warehouse uses.
+#[derive(
+    Hash, Debug, Eq, Clone, PartialEq, Serialize, Deserialize, typed_builder::TypedBuilder,
+)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct StackitStorageSettings {
+    /// Vend temporary downscoped credentials via STS.
     ///
     /// Requires `credentials-group-urn`, and a trust policy on that group
     /// allowing `sts:AssumeRole`. Disable it to fall back to remote signing on
     /// STACKIT storage without STS.
+    /// A storage profile created or replaced without this field uses `true`.
     #[serde(default = "fn_true")]
     #[builder(default = true)]
     pub sts_enabled: bool,
-    /// URN of the STACKIT credentials group to assume when vending credentials,
-    /// e.g. `urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3`.
-    ///
-    /// Copy it verbatim from the credentials group; it is not derivable.
-    /// Required when `sts-enabled` is true, optional otherwise — but validated
-    /// whenever it is present.
-    #[serde(default)]
-    #[builder(default, setter(strip_option))]
-    pub credentials_group_urn: Option<String>,
-    /// Validity of vended credentials in seconds. Defaults to 3600.
+    /// Validity of vended credentials in seconds.
+    /// A storage profile created or replaced without this field uses 3600.
     #[serde(default = "fn_sts_validity")]
     #[builder(default = DEFAULT_STS_TOKEN_VALIDITY_SECONDS)]
     pub sts_token_validity_seconds: u64,
-    /// Allow clients to have Lakekeeper sign their S3 requests. Defaults to
-    /// enabled, and is the only client path when `sts-enabled` is false.
+    /// Allow clients to have Lakekeeper sign their S3 requests. It is the only
+    /// client path when `sts-enabled` is false.
+    /// A storage profile created or replaced without this field uses `true`.
     #[serde(default = "fn_true")]
     #[builder(default = true)]
     pub remote_signing_enabled: bool,
     /// Push `s3.delete-enabled=false` to clients, discouraging Spark from
-    /// deleting files directly and bypassing soft-deletion. Defaults to true.
+    /// deleting files directly and bypassing soft-deletion.
+    /// A storage profile created or replaced without this field uses `true`.
     #[serde(default = "fn_true")]
     #[builder(default = true)]
     pub push_s3_delete_disabled: bool,
     /// Storage layout for namespace and tabular paths.
+    /// A storage profile created without this field uses the default layout. A replace without
+    /// this field keeps the stored layout.
     #[serde(default)]
     #[builder(default, setter(strip_option))]
     pub storage_layout: Option<StorageLayout>,
@@ -165,8 +198,8 @@ impl StackitStorageService {
     }
 }
 
-impl StackitProfile {
-    /// Endpoint this profile talks to — the override if set, else derived from
+impl StackitConnection {
+    /// Endpoint this connection talks to — the override if set, else derived from
     /// `region` and `storage_service`.
     ///
     /// The region is re-validated here rather than trusted from
@@ -185,42 +218,29 @@ impl StackitProfile {
         derived_endpoint(self.storage_service, &self.region)
     }
 
-    /// The equivalent [`S3Profile`], which owns all wire behaviour.
+    /// The equivalent [`S3Connection`], which builds Lakekeeper's storage client.
     ///
     /// STACKIT is `StorageGRID`, so: S3-compatible flavor, virtual-host
     /// addressing (its wildcard certificate covers exactly one label, which
     /// [`Self::normalize`] enforces by rejecting dotted bucket names), and no
     /// legacy MD5 — `DeleteObjects` accepts the default checksum.
     ///
-    /// The credentials-group URN travels in `sts_role_arn`: `StorageGRID`'s
-    /// `AssumeRole` takes it in the `RoleArn` field even though it names a
-    /// group rather than a role.
-    ///
     /// # Errors
     /// Fails if the endpoint cannot be derived.
-    pub fn to_s3(&self) -> Result<S3Profile, ValidationError> {
-        Ok(S3Profile {
+    pub fn to_s3(&self) -> Result<S3Connection, ValidationError> {
+        Ok(S3Connection {
             bucket: self.bucket.clone(),
             key_prefix: self.key_prefix.clone(),
             region: self.region.clone(),
             endpoint: Some(self.endpoint()?),
-            sts_enabled: self.sts_enabled,
-            // StorageGRID takes the credentials-group URN in `RoleArn`.
-            sts_role_arn: self.credentials_group_urn.clone(),
-            sts_token_validity_seconds: self.sts_token_validity_seconds,
-            remote_signing_enabled: self.remote_signing_enabled,
-            push_s3_delete_disabled: self.push_s3_delete_disabled,
-            storage_layout: self.storage_layout.clone(),
-            allow_object_tagging: None,
 
-            // Pinned for STACKIT. Measured against StorageGRID 12.0.0.7 rather
-            // than assumed; see the module docs.
+            // Pinned for STACKIT, as measured against StorageGRID 12.0.0.7;
+            // see the module docs.
             flavor: S3Flavor::S3Compat,
             // Virtual-host addressing: STACKIT publishes wildcard DNS and a
             // `*.<endpoint>` certificate. `normalize` rejects dotted bucket
             // names, which that certificate cannot cover.
             path_style_access: Some(false),
-            remote_signing_url_style: S3UrlStyleDetectionMode::VirtualHost,
             // `DeleteObjects` accepts the default checksum.
             legacy_md5_behavior: Some(false),
             // STS shares the S3 host.
@@ -229,29 +249,32 @@ impl StackitProfile {
             // AWS-only, and deliberately not exposed on the STACKIT profile.
             assume_role_arn: None,
             sts_session_tags: BTreeMap::new(),
-            sts_session_policy_principal: None,
             aws_kms_key_arn: None,
-            // `s3a://` / `s3n://` are for migrating Hadoop tables; not a
-            // STACKIT concern.
-            allow_alternative_protocols: None,
         })
     }
 
-    /// Validate the STACKIT profile and canonicalize it.
+    /// Validate the STACKIT connection and canonicalize it.
     ///
     /// # Errors
     /// - `bucket` is not a valid S3 bucket name, or contains a `.`
     /// - `region` is empty
     /// - `storage_service` is not offered in `region` and no `endpoint` is set
-    /// - `sts_enabled` without a `credentials_group_urn`
-    /// - `credentials_group_urn` is present but is not a STACKIT
-    ///   credentials-group URN, whether or not `sts_enabled` is set
-    /// - both `sts_enabled` and `remote_signing_enabled` are false, leaving
-    ///   clients no way to reach the data
-    pub(crate) fn normalize(
+    /// - the equivalent [`S3Connection`] is invalid, see [`Self::to_s3`]
+    pub(super) fn normalize(
         &mut self,
         credential: Option<&StackitCredential>,
     ) -> Result<(), ValidationError> {
+        self.normalize_fields()?;
+
+        // Cross-check against the S3 implementation that actually talks to
+        // STACKIT, so a shape it would reject cannot pass validation here.
+        let s3_credential = credential.map(|c| S3Credential::from(c.clone()));
+        self.to_s3()?.normalize(s3_credential.as_ref())?;
+        Ok(())
+    }
+
+    /// The STACKIT rules for bucket, region, storage service and key prefix.
+    fn normalize_fields(&mut self) -> Result<(), ValidationError> {
         validate_bucket_name(&self.bucket).map_err(|e| InvalidProfileError {
             source: None,
             reason: e.to_string(),
@@ -281,54 +304,6 @@ impl StackitProfile {
         if self.key_prefix.as_ref().is_some_and(String::is_empty) {
             self.key_prefix = None;
         }
-
-        // Treat blank as absent, so `"credentials-group-urn": ""` is a missing
-        // value rather than a stored empty string.
-        if let Some(urn) = self.credentials_group_urn.as_mut() {
-            *urn = urn.trim().to_string();
-        }
-        if self
-            .credentials_group_urn
-            .as_ref()
-            .is_some_and(String::is_empty)
-        {
-            self.credentials_group_urn = None;
-        }
-
-        match self.credentials_group_urn.as_ref() {
-            // Validated whenever supplied, not only when STS is on: otherwise a
-            // typo persists silently and only surfaces when someone enables STS
-            // later, far from the change that introduced it.
-            Some(urn) => validate_credentials_group_urn(urn)?,
-            None if self.sts_enabled => {
-                return Err(InvalidProfileError {
-                    source: None,
-                    reason: "`credentials-group-urn` is required when `sts-enabled` is true. \
-                             Copy it from the STACKIT credentials group, or set \
-                             `sts-enabled` to false to use remote signing instead."
-                        .to_string(),
-                    entity: "credentials-group-urn".to_string(),
-                }
-                .into());
-            }
-            None => {}
-        }
-
-        if !self.sts_enabled && !self.remote_signing_enabled {
-            return Err(InvalidProfileError {
-                source: None,
-                reason: "`sts-enabled` and `remote-signing-enabled` are both false, so clients \
-                         would have no way to read or write data. Enable at least one."
-                    .to_string(),
-                entity: "remote-signing-enabled".to_string(),
-            }
-            .into());
-        }
-
-        // Cross-check against the S3 implementation that actually talks to
-        // STACKIT, so a shape it would reject cannot pass validation here.
-        let s3_credential = credential.map(|c| S3Credential::from(c.clone()));
-        self.to_s3()?.normalize(s3_credential.as_ref())?;
         Ok(())
     }
 
@@ -350,11 +325,11 @@ impl StackitProfile {
         .into())
     }
 
-    /// Check that `other` is a permitted evolution of this profile.
+    /// Check that `other` is a permitted evolution of this connection.
     ///
     /// # Errors
     /// Fails if a field is changed that would move the warehouse's data.
-    pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
+    pub fn update_with(self, other: Self) -> Result<Self, UpdateError> {
         if self.bucket != other.bucket {
             return Err(UpdateError::ImmutableField("bucket".to_string()));
         }
@@ -381,20 +356,15 @@ impl StackitProfile {
             };
             return Err(UpdateError::ImmutableField(field.to_string()));
         }
-        // An update that omits the layout keeps the current one; resetting it
-        // would change where new tables are written. Matches `S3Profile`.
-        if other.storage_layout.is_none() {
-            other.storage_layout = self.storage_layout;
-        }
         Ok(other)
     }
 
-    /// Whether this profile's data location overlaps `other`'s.
+    /// Whether this connection's data location overlaps `other`'s.
     #[must_use]
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
         match (self.to_s3(), other.to_s3()) {
             (Ok(this), Ok(that)) => this.is_overlapping_location(&that),
-            // An un-normalized profile cannot be proven disjoint, so treat it
+            // An un-normalized connection cannot be proven disjoint, so treat it
             // as overlapping rather than waving it through.
             _ => true,
         }
@@ -403,8 +373,8 @@ impl StackitProfile {
     /// Root location of this warehouse's data.
     ///
     /// # Errors
-    /// Fails for un-normalized profiles.
-    pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
+    /// Fails for un-normalized connections.
+    pub fn base_location(&self) -> Result<S3Location, InvalidLocationError> {
         self.to_s3()
             .map_err(|e| {
                 InvalidLocationError::new(
@@ -412,6 +382,151 @@ impl StackitProfile {
                     format!("Invalid STACKIT profile: {e}"),
                 )
             })?
+            .base_location()
+    }
+
+    /// Storage client for Lakekeeper's own IO.
+    ///
+    /// # Errors
+    /// Fails if the client cannot be built.
+    pub async fn lakekeeper_io(
+        &self,
+        credential: Option<&StackitCredential>,
+    ) -> Result<S3Storage, CredentialsError> {
+        let s3_credential = credential.map(|c| S3Credential::from(c.clone()));
+        self.to_s3()
+            .map_err(|e| CredentialsError::Misconfiguration(e.to_string()))?
+            .lakekeeper_io(s3_credential.as_ref())
+            .await
+    }
+}
+
+impl StackitProfile {
+    /// The equivalent [`S3Profile`], which owns all wire behaviour.
+    ///
+    /// The connection maps as in [`StackitConnection::to_s3`]. The credentials-group
+    /// URN travels in `sts_role_arn`: `StorageGRID`'s `AssumeRole` takes it in the
+    /// `RoleArn` field even though it names a group rather than a role.
+    ///
+    /// # Errors
+    /// Fails if the endpoint cannot be derived.
+    pub fn to_s3(&self) -> Result<S3Profile, ValidationError> {
+        Ok(S3Profile {
+            connection: self.connection.to_s3()?,
+            // StorageGRID takes the credentials-group URN in `RoleArn`.
+            sts_role_arn: self.credentials_group_urn.clone(),
+            remote_signing_url_style: S3UrlStyleDetectionMode::VirtualHost,
+            settings: S3StorageSettings {
+                sts_enabled: self.settings.sts_enabled,
+                sts_token_validity_seconds: self.settings.sts_token_validity_seconds,
+                remote_signing_enabled: self.settings.remote_signing_enabled,
+                push_s3_delete_disabled: self.settings.push_s3_delete_disabled,
+                storage_layout: self.settings.storage_layout.clone(),
+                allow_object_tagging: None,
+                // AWS-only, and deliberately not exposed on the STACKIT profile.
+                sts_session_policy_principal: None,
+                // `s3a://` / `s3n://` are for migrating Hadoop tables; not a
+                // STACKIT concern.
+                allow_alternative_protocols: None,
+            },
+        })
+    }
+
+    /// Validate the STACKIT profile and canonicalize it. The connection's own rules run
+    /// first; the equivalent [`S3Profile`] then checks the connection and the profile once.
+    ///
+    /// # Errors
+    /// - `bucket` is not a valid S3 bucket name, or contains a `.`
+    /// - `region` is empty
+    /// - `storage_service` is not offered in `region` and no `endpoint` is set
+    /// - `sts_enabled` without a `credentials_group_urn`
+    /// - `credentials_group_urn` is present but is not a STACKIT
+    ///   credentials-group URN, whether or not `sts_enabled` is set
+    /// - both `sts_enabled` and `remote_signing_enabled` are false, leaving
+    ///   clients no way to reach the data
+    pub(crate) fn normalize(
+        &mut self,
+        credential: Option<&StackitCredential>,
+    ) -> Result<(), ValidationError> {
+        self.connection.normalize_fields()?;
+
+        // Treat blank as absent, so `"credentials-group-urn": ""` is a missing
+        // value rather than a stored empty string.
+        if let Some(urn) = self.credentials_group_urn.as_mut() {
+            *urn = urn.trim().to_string();
+        }
+        if self
+            .credentials_group_urn
+            .as_ref()
+            .is_some_and(String::is_empty)
+        {
+            self.credentials_group_urn = None;
+        }
+
+        match self.credentials_group_urn.as_ref() {
+            // Validated whenever supplied, not only when STS is on: otherwise a
+            // typo persists silently and only surfaces when someone enables STS
+            // later, far from the change that introduced it.
+            Some(urn) => validate_credentials_group_urn(urn)?,
+            None if self.settings.sts_enabled => {
+                return Err(InvalidProfileError {
+                    source: None,
+                    reason: "`credentials-group-urn` is required when `sts-enabled` is true. \
+                             Copy it from the STACKIT credentials group, or set \
+                             `sts-enabled` to false to use remote signing instead."
+                        .to_string(),
+                    entity: "credentials-group-urn".to_string(),
+                }
+                .into());
+            }
+            None => {}
+        }
+
+        if !self.settings.sts_enabled && !self.settings.remote_signing_enabled {
+            return Err(InvalidProfileError {
+                source: None,
+                reason: "`sts-enabled` and `remote-signing-enabled` are both false, so clients \
+                         would have no way to read or write data. Enable at least one."
+                    .to_string(),
+                entity: "remote-signing-enabled".to_string(),
+            }
+            .into());
+        }
+
+        // Cross-check against the S3 implementation that actually talks to
+        // STACKIT, so a shape it would reject cannot pass validation here.
+        let s3_credential = credential.map(|c| S3Credential::from(c.clone()));
+        self.to_s3()?.normalize(s3_credential.as_ref())?;
+        Ok(())
+    }
+
+    /// Check that `other` is a permitted evolution of this profile. The connection must
+    /// allow the update, see [`StackitConnection::update_with`].
+    ///
+    /// # Errors
+    /// Fails if a field is changed that would move the warehouse's data.
+    pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
+        other.connection = self.connection.update_with(other.connection)?;
+        // An update that omits the layout keeps the current one; resetting it
+        // would change where new tables are written. Matches `S3Profile`.
+        if other.settings.storage_layout.is_none() {
+            other.settings.storage_layout = self.settings.storage_layout;
+        }
+        Ok(other)
+    }
+
+    /// Whether this profile's data location overlaps `other`'s.
+    #[must_use]
+    pub fn is_overlapping_location(&self, other: &Self) -> bool {
+        self.connection.is_overlapping_location(&other.connection)
+    }
+
+    /// Root location of this warehouse's data.
+    ///
+    /// # Errors
+    /// Fails for un-normalized profiles.
+    pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
+        self.connection
             .base_location()
             .map(S3Location::into_location)
     }
@@ -439,11 +554,7 @@ impl StackitProfile {
         &self,
         credential: Option<&StackitCredential>,
     ) -> Result<S3Storage, CredentialsError> {
-        let s3_credential = credential.map(|c| S3Credential::from(c.clone()));
-        self.to_s3()
-            .map_err(|e| CredentialsError::Misconfiguration(e.to_string()))?
-            .lakekeeper_io(s3_credential.as_ref())
-            .await
+        self.connection.lakekeeper_io(credential).await
     }
 
     /// Per-table config handed to clients, including vended credentials.
@@ -503,15 +614,15 @@ impl StackitProfile {
         // Every branch keeps the one fact needed to act: engines show only the
         // message, not the details.
         if rejection.http_status() == Some(405) || code == Some("MethodNotAllowed") {
-            let storage = self.endpoint().map_or_else(
-                |_| format!("in region `{}`", self.region),
+            let storage = self.connection.endpoint().map_or_else(
+                |_| format!("in region `{}`", self.connection.region),
                 |e| format!("at `{e}`"),
             );
             // A bucket on the data platform storage, reached through the object
             // storage endpoint, fails the same way.
-            let data_platform_hint = self.endpoint.is_none()
-                && self.storage_service != StackitStorageService::DataPlatform
-                && StackitStorageService::DataPlatform.is_offered_in(&self.region);
+            let data_platform_hint = self.connection.endpoint.is_none()
+                && self.connection.storage_service != StackitStorageService::DataPlatform
+                && StackitStorageService::DataPlatform.is_offered_in(&self.connection.region);
             let fix = if data_platform_hint {
                 "If the bucket is on the STACKIT data platform storage, create the warehouse with \
                  `storage-service` set to `data-platform`: an existing warehouse cannot change its \
@@ -727,17 +838,22 @@ mod tests {
 
         pub(crate) fn storage_profile(key_prefix: &str) -> (StackitProfile, StackitCredential) {
             let mut profile = StackitProfile::builder()
-                .bucket(std::env::var("LAKEKEEPER_TEST__STACKIT_BUCKET").unwrap())
-                .region(std::env::var("LAKEKEEPER_TEST__STACKIT_REGION").unwrap())
-                .key_prefix(key_prefix.to_string())
+                .connection(
+                    StackitConnection::builder()
+                        .bucket(std::env::var("LAKEKEEPER_TEST__STACKIT_BUCKET").unwrap())
+                        .region(std::env::var("LAKEKEEPER_TEST__STACKIT_REGION").unwrap())
+                        .key_prefix(key_prefix.to_string())
+                        .build(),
+                )
                 .credentials_group_urn(
                     std::env::var("LAKEKEEPER_TEST__STACKIT_CREDENTIALS_GROUP_URN").unwrap(),
                 )
+                .settings(StackitStorageSettings::builder().build())
                 .build();
             // Optional: the endpoint is normally derived. Set while STACKIT's
             // regular object storage predates the STS endpoint.
             if let Ok(endpoint) = std::env::var("LAKEKEEPER_TEST__STACKIT_ENDPOINT") {
-                profile.endpoint = Some(endpoint.parse().unwrap());
+                profile.connection.endpoint = Some(endpoint.parse().unwrap());
             }
             let credential = StackitCredential::AccessKey(StackitAccessKeyCredential {
                 access_key_id: std::env::var("LAKEKEEPER_TEST__STACKIT_ACCESS_KEY_ID").unwrap(),
@@ -831,19 +947,24 @@ mod tests {
 
     fn profile() -> StackitProfile {
         StackitProfile::builder()
-            .bucket("my-warehouse".to_string())
-            .region("eu01".to_string())
+            .connection(
+                StackitConnection::builder()
+                    .bucket("my-warehouse".to_string())
+                    .region("eu01".to_string())
+                    .build(),
+            )
             .credentials_group_urn(
                 "urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3"
                     .to_string(),
             )
+            .settings(StackitStorageSettings::builder().build())
             .build()
     }
 
     #[test]
     fn endpoint_is_derived_from_the_region() {
         assert_eq!(
-            profile().endpoint().unwrap().as_str(),
+            profile().connection.endpoint().unwrap().as_str(),
             "https://object.storage.eu01.onstackit.cloud/"
         );
     }
@@ -851,16 +972,16 @@ mod tests {
     #[test]
     fn explicit_endpoint_wins_over_derivation() {
         let mut p = profile();
-        p.endpoint = Some(Url::parse("https://private.example.com").unwrap());
+        p.connection.endpoint = Some(Url::parse("https://private.example.com").unwrap());
         assert_eq!(
-            p.endpoint().unwrap().as_str(),
+            p.connection.endpoint().unwrap().as_str(),
             "https://private.example.com/"
         );
     }
 
     #[test]
     fn sts_is_enabled_by_default() {
-        assert!(profile().sts_enabled);
+        assert!(profile().settings.sts_enabled);
     }
 
     #[test]
@@ -870,14 +991,14 @@ mod tests {
             s3.sts_role_arn.as_deref(),
             Some("urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3")
         );
-        assert_eq!(s3.flavor, S3Flavor::S3Compat);
-        assert_eq!(s3.legacy_md5_behavior, Some(false));
+        assert_eq!(s3.connection.flavor, S3Flavor::S3Compat);
+        assert_eq!(s3.connection.legacy_md5_behavior, Some(false));
     }
 
     #[test]
     fn dotted_bucket_names_are_rejected_because_virtual_host_tls_would_fail() {
         let mut p = profile();
-        p.bucket = "my.warehouse".to_string();
+        p.connection.bucket = "my.warehouse".to_string();
         let err = p.normalize(None).unwrap_err().to_string();
         assert!(err.contains("must not contain"), "{err}");
     }
@@ -894,7 +1015,7 @@ mod tests {
     fn disabling_sts_makes_the_group_urn_optional() {
         let mut p = profile();
         p.credentials_group_urn = None;
-        p.sts_enabled = false;
+        p.settings.sts_enabled = false;
         p.normalize(None).unwrap();
     }
 
@@ -907,7 +1028,7 @@ mod tests {
         assert!(err.contains("is required when"), "{err}");
 
         // With STS off it is simply cleared, not stored as an empty string.
-        p.sts_enabled = false;
+        p.settings.sts_enabled = false;
         p.normalize(None).unwrap();
         assert_eq!(p.credentials_group_urn, None);
     }
@@ -915,7 +1036,7 @@ mod tests {
     #[test]
     fn a_supplied_urn_is_validated_even_when_sts_is_disabled() {
         let mut p = profile();
-        p.sts_enabled = false;
+        p.settings.sts_enabled = false;
         p.credentials_group_urn = Some("credentials-group-d4e5f6".to_string());
         let err = p.normalize(None).unwrap_err().to_string();
         assert!(err.contains("not a STACKIT credentials-group URN"), "{err}");
@@ -948,32 +1069,32 @@ mod tests {
             "",
         ] {
             let mut p = profile();
-            p.region = region.to_string();
+            p.connection.region = region.to_string();
             assert!(
                 p.clone().normalize(None).is_err(),
                 "expected region `{region}` to be rejected"
             );
             assert!(
-                p.endpoint().is_err(),
+                p.connection.endpoint().is_err(),
                 "endpoint() accepted region `{region}`"
             );
         }
         // Hyphens stay valid, so an AWS-style region is not rejected.
         let mut p = profile();
-        p.region = "eu-central-1".to_string();
+        p.connection.region = "eu-central-1".to_string();
         p.normalize(None).unwrap();
     }
 
     #[test]
     fn an_update_that_omits_the_layout_keeps_the_current_one() {
         let mut before = profile();
-        before.storage_layout = Some(StorageLayout::default());
+        before.settings.storage_layout = Some(StorageLayout::default());
         let mut after = before.clone();
-        after.storage_layout = None;
+        after.settings.storage_layout = None;
 
         let merged = before.clone().update_with(after).unwrap();
         assert_eq!(
-            merged.storage_layout, before.storage_layout,
+            merged.settings.storage_layout, before.settings.storage_layout,
             "omitting storage-layout must not reset it"
         );
     }
@@ -981,8 +1102,8 @@ mod tests {
     #[test]
     fn disabling_both_client_paths_is_rejected() {
         let mut p = profile();
-        p.sts_enabled = false;
-        p.remote_signing_enabled = false;
+        p.settings.sts_enabled = false;
+        p.settings.remote_signing_enabled = false;
         let err = p.normalize(None).unwrap_err().to_string();
         assert!(err.contains("no way to read or write"), "{err}");
     }
@@ -1157,7 +1278,7 @@ mod tests {
         );
 
         let mut data_platform = profile();
-        data_platform.storage_service = StackitStorageService::DataPlatform;
+        data_platform.connection.storage_service = StackitStorageService::DataPlatform;
         let error = data_platform.explain_sts_failure(sts_failure(405, None, None));
         let model = iceberg_ext::catalog::rest::ErrorModel::from(error);
         assert!(
@@ -1244,24 +1365,24 @@ mod tests {
         let base = profile();
         for mutate in [
             (|mut p: StackitProfile| {
-                p.bucket = "other".to_string();
+                p.connection.bucket = "other".to_string();
                 p
             }) as fn(StackitProfile) -> StackitProfile,
             |mut p: StackitProfile| {
-                p.region = "eu02".to_string();
+                p.connection.region = "eu02".to_string();
                 p
             },
             |mut p: StackitProfile| {
-                p.endpoint =
+                p.connection.endpoint =
                     Some(Url::parse("https://dataplatform.storage.eu01.onstackit.cloud").unwrap());
                 p
             },
             |mut p: StackitProfile| {
-                p.storage_service = StackitStorageService::DataPlatform;
+                p.connection.storage_service = StackitStorageService::DataPlatform;
                 p
             },
             |mut p: StackitProfile| {
-                p.key_prefix = Some("elsewhere".to_string());
+                p.connection.key_prefix = Some("elsewhere".to_string());
                 p
             },
         ] {
@@ -1280,12 +1401,15 @@ mod tests {
             r#"{"bucket":"b","region":"eu01","credentials-group-urn":"urn:sgws:identity::1:group/g"}"#,
         )
         .unwrap();
-        assert!(p.sts_enabled);
-        assert!(p.remote_signing_enabled);
-        assert!(p.push_s3_delete_disabled);
-        assert_eq!(p.sts_token_validity_seconds, 3600);
-        assert_eq!(p.endpoint, None);
-        assert_eq!(p.storage_service, StackitStorageService::ObjectStorage);
+        assert!(p.settings.sts_enabled);
+        assert!(p.settings.remote_signing_enabled);
+        assert!(p.settings.push_s3_delete_disabled);
+        assert_eq!(p.settings.sts_token_validity_seconds, 3600);
+        assert_eq!(p.connection.endpoint, None);
+        assert_eq!(
+            p.connection.storage_service,
+            StackitStorageService::ObjectStorage
+        );
     }
 
     #[test]
@@ -1294,9 +1418,12 @@ mod tests {
             r#"{"bucket":"b","region":"eu01","storage-service":"data-platform","sts-enabled":false}"#,
         )
         .unwrap();
-        assert_eq!(p.storage_service, StackitStorageService::DataPlatform);
         assert_eq!(
-            p.endpoint().unwrap().as_str(),
+            p.connection.storage_service,
+            StackitStorageService::DataPlatform
+        );
+        assert_eq!(
+            p.connection.endpoint().unwrap().as_str(),
             "https://dataplatform.storage.eu01.onstackit.cloud/"
         );
     }
@@ -1304,8 +1431,8 @@ mod tests {
     #[test]
     fn the_data_platform_service_is_rejected_outside_eu01() {
         let mut p = profile();
-        p.region = "eu02".to_string();
-        p.storage_service = StackitStorageService::DataPlatform;
+        p.connection.region = "eu02".to_string();
+        p.connection.storage_service = StackitStorageService::DataPlatform;
         let err = p.normalize(None).unwrap_err().to_string();
         assert!(err.contains("not offered in region `eu02`"), "{err}");
     }
@@ -1314,14 +1441,17 @@ mod tests {
     fn an_endpoint_takes_precedence_over_the_storage_service() {
         let private = Url::parse("https://private.storage.eu01.onstackit.cloud").unwrap();
         let mut p = profile();
-        p.storage_service = StackitStorageService::DataPlatform;
-        p.endpoint = Some(private.clone());
+        p.connection.storage_service = StackitStorageService::DataPlatform;
+        p.connection.endpoint = Some(private.clone());
         p.normalize(None).unwrap();
-        assert_eq!(p.endpoint, Some(private.clone()));
-        assert_eq!(p.to_s3().unwrap().endpoint, Some(private.clone()));
+        assert_eq!(p.connection.endpoint, Some(private.clone()));
+        assert_eq!(
+            p.to_s3().unwrap().connection.endpoint,
+            Some(private.clone())
+        );
 
         // The service plays no part, so its region is not checked either.
-        p.region = "eu02".to_string();
+        p.connection.region = "eu02".to_string();
         p.normalize(None).unwrap();
     }
 
@@ -1329,22 +1459,28 @@ mod tests {
     fn a_public_endpoint_is_stored_as_sent() {
         let url = Url::parse("https://dataplatform.storage.eu01.onstackit.cloud").unwrap();
         let mut p = profile();
-        p.endpoint = Some(url.clone());
+        p.connection.endpoint = Some(url.clone());
         p.normalize(None).unwrap();
-        assert_eq!(p.endpoint, Some(url));
-        assert_eq!(p.storage_service, StackitStorageService::ObjectStorage);
+        assert_eq!(p.connection.endpoint, Some(url));
+        assert_eq!(
+            p.connection.storage_service,
+            StackitStorageService::ObjectStorage
+        );
     }
 
     #[test]
     fn re_expressing_the_endpoint_as_a_service_is_not_a_relocation() {
         let mut before = profile();
-        before.endpoint =
+        before.connection.endpoint =
             Some(Url::parse("https://dataplatform.storage.eu01.onstackit.cloud").unwrap());
         let mut after = profile();
-        after.storage_service = StackitStorageService::DataPlatform;
+        after.connection.storage_service = StackitStorageService::DataPlatform;
         let merged = before.clone().update_with(after.clone()).unwrap();
-        assert_eq!(merged.storage_service, StackitStorageService::DataPlatform);
-        assert_eq!(merged.endpoint, None);
+        assert_eq!(
+            merged.connection.storage_service,
+            StackitStorageService::DataPlatform
+        );
+        assert_eq!(merged.connection.endpoint, None);
         // And back again.
         assert!(after.update_with(before).is_ok());
     }
@@ -1352,7 +1488,7 @@ mod tests {
     #[test]
     fn changing_the_storage_service_is_reported_as_such() {
         let mut after = profile();
-        after.storage_service = StackitStorageService::DataPlatform;
+        after.connection.storage_service = StackitStorageService::DataPlatform;
         let err = profile().update_with(after).unwrap_err();
         assert!(
             matches!(&err, UpdateError::ImmutableField(f) if f == "storage_service"),
@@ -1364,10 +1500,10 @@ mod tests {
     fn a_custom_endpoint_is_honoured() {
         let private = Url::parse("https://private.storage.eu01.onstackit.cloud").unwrap();
         let mut p = profile();
-        p.endpoint = Some(private.clone());
+        p.connection.endpoint = Some(private.clone());
         p.normalize(None).unwrap();
-        assert_eq!(p.endpoint, Some(private.clone()));
-        assert_eq!(p.to_s3().unwrap().endpoint, Some(private));
+        assert_eq!(p.connection.endpoint, Some(private.clone()));
+        assert_eq!(p.to_s3().unwrap().connection.endpoint, Some(private));
     }
 
     #[test]

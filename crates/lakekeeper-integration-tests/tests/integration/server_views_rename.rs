@@ -83,7 +83,7 @@ async fn test_rename_view_with_namespace(pool: PgPool) {
     let namespace = NamespaceIdent::from_vec(vec!["Someother-ns".to_string()]).unwrap();
     let new_ns = initialize_namespace(api_context.v1_state.catalog.clone(), whi, &namespace, None)
         .await
-        .namespace_ident()
+        .requested_namespace_ident()
         .clone();
 
     let view_name = "my-view";
@@ -168,7 +168,7 @@ async fn move_view_setup(
     .await;
     let prefix = warehouse.warehouse_id.to_string();
     create_ns(ctx.clone(), prefix.clone(), "from_ns".to_string()).await;
-    create_ns(ctx.clone(), prefix.clone(), "to_ns".to_string()).await;
+    create_ns(ctx.clone(), prefix.clone(), "To_Ns".to_string()).await;
     create_view(ctx.clone(), &prefix, "from_ns", "v", None)
         .await
         .unwrap();
@@ -249,8 +249,55 @@ async fn test_move_view_without_accept_moved_tabular_on_destination(pool: PgPool
             vec![],
             vec![vec![RecordedAction {
                 action_name: "move".to_string(),
-                context: vec![ActionContextKey::Destination(vec!["to_ns".to_string()])],
+                context: vec![ActionContextKey::Destination(vec!["To_Ns".to_string()])],
             }]],
+        )
+    );
+}
+
+/// A move into another namespace is checked and recorded with the destination as stored,
+/// however the request spells it, whether it is refused or allowed.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_view_is_checked_on_the_stored_destination(pool: PgPool) {
+    use lakekeeper::service::events::{EventListener, context::ActionContextKey};
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+
+    let (ctx, authz, prefix) = move_view_setup(pool).await;
+    let listener = std::sync::Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as std::sync::Arc<dyn EventListener>)
+        .await;
+    let move_view = |destination: &str| {
+        rename_view(
+            Some(Prefix(prefix.clone())),
+            RenameTableRequest {
+                source: view_ident("from_ns", "v"),
+                destination: view_ident(destination, "v"),
+            },
+            ctx.clone(),
+            RequestMetadata::new_unauthenticated(),
+        )
+    };
+    // Prefix match on the checked action: only a move to the stored path is refused.
+    authz.block_action("view:Move { destination: [\"To_Ns\"]");
+
+    let err = move_view("TO_NS").await.unwrap_err();
+    assert_eq!(err.error.r#type, "ViewActionForbidden", "{err:?}");
+
+    authz.unblock_action("view:Move { destination: [\"To_Ns\"]");
+    move_view("to_ns").await.unwrap();
+
+    let moved_to_destination = RecordedAction {
+        action_name: "move".to_string(),
+        context: vec![ActionContextKey::Destination(vec!["To_Ns".to_string()])],
+    };
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(
+        listener.recorded_actions(),
+        (
+            vec![vec![moved_to_destination.clone()]],
+            vec![vec![moved_to_destination]],
         )
     );
 }

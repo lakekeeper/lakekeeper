@@ -336,7 +336,8 @@ impl Setup {
         .map_err(|e| e.error)
     }
 
-    async fn soft_deletion_tasks(&self) -> Vec<TaskId> {
+    /// The soft-deletion tasks of the warehouse, each with the time it is due.
+    async fn soft_deletion_tasks_due(&self) -> Vec<(TaskId, chrono::DateTime<chrono::Utc>)> {
         ApiServer::list_tasks(
             self.warehouse_id,
             ListTasksRequest {
@@ -350,8 +351,16 @@ impl Setup {
         .unwrap()
         .tasks
         .into_iter()
-        .map(|t| t.task_id)
+        .map(|t| (t.task_id, t.scheduled_for))
         .collect()
+    }
+
+    async fn soft_deletion_tasks(&self) -> Vec<TaskId> {
+        self.soft_deletion_tasks_due()
+            .await
+            .into_iter()
+            .map(|(task_id, _)| task_id)
+            .collect()
     }
 
     async fn control(
@@ -646,6 +655,52 @@ async fn running_a_soft_deletion_task_early_needs_modify_soft_deletion(pool: PgP
     );
 }
 
+/// A soft-deletion task can be moved to an earlier time in the future, and not to a later one.
+#[lakekeeper_storage_postgres::db_test]
+async fn soft_deletion_task_can_be_moved_earlier_and_not_later(pool: PgPool) {
+    use chrono::SubsecRound as _;
+
+    let s = Setup::new(pool, soft()).await;
+    s.table("t").await;
+    s.drop(Kind::Table, "t", false).await.unwrap();
+    let due = s.soft_deletion_tasks_due().await;
+    assert_eq!(due.len(), 1);
+    let (task_id, due_at) = due[0];
+
+    let err = s
+        .control(
+            ControlTaskAction::RunAt {
+                scheduled_for: due_at + chrono::Duration::minutes(30),
+            },
+            vec![task_id],
+        )
+        .await
+        .expect_err("moving a soft-deletion task to a later time");
+    assert_eq!(
+        (err.code, err.r#type, err.message),
+        (
+            StatusCode::BAD_REQUEST.as_u16(),
+            "TaskCannotBeMovedLater".to_string(),
+            format!(
+                "Task '{task_id}' of queue 'soft_deletion' is scheduled for {due_at}. A task of \
+                 this queue cannot be moved to a later time in the future."
+            )
+        )
+    );
+    assert_eq!(s.soft_deletion_tasks_due().await, due);
+
+    let earlier = (chrono::Utc::now() + chrono::Duration::minutes(30)).trunc_subsecs(6);
+    s.control(
+        ControlTaskAction::RunAt {
+            scheduled_for: earlier,
+        },
+        vec![task_id],
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.soft_deletion_tasks_due().await, vec![(task_id, earlier)]);
+}
+
 #[lakekeeper_storage_postgres::db_test]
 async fn running_a_leftover_soft_deletion_task_after_switch_to_hard_deletion_needs_no_extra_right(
     pool: PgPool,
@@ -731,9 +786,12 @@ async fn register_overwrite_with_the_same_table_in_soft_deletion_warehouse_needs
     let table_id = s.table("t").await;
     s.authz.block_action(MODIFY_SOFT_DELETION);
     let listener = s.listen().await;
+    let hooks_before = s.authz.table_hooks().len();
 
     s.register_overwrite("t").await.unwrap();
     assert_eq!(s.table_id("t").await, table_id);
+    // The table keeps its record in the authorizer.
+    assert_eq!(s.authz.table_hooks().split_off(hooks_before), Vec::new());
     // With the same table UUID, the drop is not recorded as forced.
     assert_eq!(listener.settled_counts(3, 0).await, (3, 0));
     let (succeeded, failed) = listener.recorded_actions();

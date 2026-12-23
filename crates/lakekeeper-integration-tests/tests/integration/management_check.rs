@@ -1229,6 +1229,505 @@ async fn test_check_internal_generic_table_operation(pool: sqlx::PgPool) {
     assert_eq!(response.results[1].id, Some("by-id".to_string()));
 }
 
+/// Paths inside actions, such as a move's destination, are decided and recorded as stored,
+/// however the check spells them. A check whose path names a namespace that is missing
+/// answers no; with `error-on-not-found` it fails the batch. A check whose path names a
+/// namespace the caller may not see answers no, with or without `error-on-not-found`. Both
+/// keep the request's spelling. A check on a missing object is not decided, and still records
+/// its path as stored. A namespace move to the warehouse root names no namespace in its path.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_check_internal_decides_paths_in_actions_as_stored(pool: sqlx::PgPool) {
+    use lakekeeper::service::events::{
+        AuthorizationFailureReason, EventListener,
+        context::{ActionContextKey, EntityType},
+    };
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+
+    let authz = HidingAuthorizer::new();
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool.clone(),
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    for namespace in ["Source_Ns", "Archive", "Hidden", "Open"] {
+        lakekeeper_integration_tests::create_ns(
+            api_context.clone(),
+            prefix.clone(),
+            namespace.to_string(),
+        )
+        .await;
+    }
+    lakekeeper_integration_tests::create_table(
+        api_context.clone(),
+        &prefix,
+        "source_ns",
+        "tbl",
+        false,
+    )
+    .await
+    .unwrap();
+    let hidden = PostgresBackend::get_namespace(
+        warehouse_id,
+        NamespaceIdent::new("Hidden".to_string()),
+        CatalogState::from_pools(pool.clone(), pool),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    authz.hide(&format!("namespace:{}", hidden.namespace_id()));
+    let listener = Arc::new(CapturingAuthzListener::default());
+    api_context
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    // Prefix matches on the checked actions: only the stored paths are refused.
+    authz.block_action("table:Move { destination: [\"Archive\"]");
+    authz.block_action("namespace:Move { destination: [\"Archive\", \"Moved\"]");
+    authz.block_action("namespace:AcceptMovedTabular { source: [\"Source_Ns\"]");
+
+    let namespace = |name: &str| NamespaceIdentOrUuid::Name {
+        namespace: NamespaceIdent::new(name.to_string()),
+        warehouse_id,
+    };
+    let path = |parts: &[&str]| Arc::new(parts.iter().map(ToString::to_string).collect());
+    let check = |operation| CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation,
+    };
+    let move_named_table = |table: &str, destination: &str| {
+        check(CatalogActionCheckOperation::Table {
+            action: CatalogTableAction::Move {
+                destination: path(&[destination]),
+            },
+            table: TabularIdentOrUuid::Name {
+                namespace: NamespaceIdent::new("source_ns".to_string()),
+                table: table.to_string(),
+                warehouse_id,
+            },
+        })
+    };
+    let move_table = |destination: &str| move_named_table("tbl", destination);
+    let checks = vec![
+        move_table("archive"),
+        check(CatalogActionCheckOperation::Namespace {
+            action: CatalogNamespaceAction::Move {
+                destination: path(&["ARCHIVE", "Moved"]),
+                force: false,
+            },
+            namespace: namespace("source_ns"),
+        }),
+        check(CatalogActionCheckOperation::Namespace {
+            action: CatalogNamespaceAction::AcceptMovedTabular {
+                source: path(&["SOURCE_NS"]),
+            },
+            namespace: namespace("Archive"),
+        }),
+        move_table("nowhere"),
+        move_table("hidden"),
+        move_table("open"),
+        check(CatalogActionCheckOperation::Namespace {
+            action: CatalogNamespaceAction::GetMetadata,
+            namespace: namespace("Archive"),
+        }),
+        move_named_table("missing_tbl", "archive"),
+        check(CatalogActionCheckOperation::Namespace {
+            action: CatalogNamespaceAction::Move {
+                destination: path(&["Rooted"]),
+                force: false,
+            },
+            namespace: namespace("open"),
+        }),
+    ];
+    let request = CatalogActionsBatchCheckRequest {
+        checks: checks.clone(),
+        error_on_not_found: false,
+    };
+
+    let response = check_internal(
+        api_context.clone(),
+        RequestMetadata::new_unauthenticated(),
+        request,
+    )
+    .await
+    .unwrap();
+    let allowed: Vec<bool> = response.results.iter().map(|r| r.allowed).collect();
+    assert_eq!(
+        allowed,
+        vec![false, false, false, false, false, true, true, false, true]
+    );
+
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+    let recorded = |action_name: &str, context: Vec<ActionContextKey>| RecordedAction {
+        action_name: action_name.to_string(),
+        context,
+    };
+    let destination = |parts: &[&str]| {
+        ActionContextKey::Destination(parts.iter().map(ToString::to_string).collect())
+    };
+    assert_eq!(
+        listener.recorded_decision_actions(),
+        (
+            vec![vec![
+                recorded("move", vec![destination(&["Archive"])]),
+                recorded(
+                    "move",
+                    vec![
+                        destination(&["Archive", "Moved"]),
+                        ActionContextKey::Force(false),
+                    ],
+                ),
+                recorded(
+                    "accept_moved_tabular",
+                    vec![ActionContextKey::Source(vec!["Source_Ns".to_string()])],
+                ),
+                recorded("move", vec![destination(&["nowhere"])]),
+                recorded("move", vec![destination(&["hidden"])]),
+                recorded("move", vec![destination(&["Open"])]),
+                recorded("get_metadata", vec![]),
+                recorded("move", vec![destination(&["Archive"])]),
+                recorded(
+                    "move",
+                    vec![destination(&["Rooted"]), ActionContextKey::Force(false)],
+                ),
+            ]],
+            vec![],
+        )
+    );
+
+    let request = CatalogActionsBatchCheckRequest {
+        checks: vec![checks[8].clone()],
+        error_on_not_found: true,
+    };
+    let response = check_internal(
+        api_context.clone(),
+        RequestMetadata::new_unauthenticated(),
+        request,
+    )
+    .await
+    .unwrap();
+    let allowed: Vec<bool> = response.results.iter().map(|r| r.allowed).collect();
+    assert_eq!(allowed, vec![true]);
+    assert_eq!(listener.settled_counts(2, 0).await, (2, 0));
+
+    let request = CatalogActionsBatchCheckRequest {
+        checks: vec![checks[4].clone()],
+        error_on_not_found: true,
+    };
+    let response = check_internal(
+        api_context.clone(),
+        RequestMetadata::new_unauthenticated(),
+        request,
+    )
+    .await
+    .unwrap();
+    let allowed: Vec<bool> = response.results.iter().map(|r| r.allowed).collect();
+    assert_eq!(allowed, vec![false]);
+    assert_eq!(listener.settled_counts(3, 0).await, (3, 0));
+
+    let request = CatalogActionsBatchCheckRequest {
+        checks: vec![checks[3].clone()],
+        error_on_not_found: true,
+    };
+    let err = check_internal(
+        api_context.clone(),
+        RequestMetadata::new_unauthenticated(),
+        request,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.r#type.as_str()),
+        (404, "NoSuchNamespaceException")
+    );
+    assert_eq!(listener.settled_counts(3, 1).await, (3, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::ResourceNotFound]
+    );
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![Some(EntityType::Namespace)]
+    );
+    assert_eq!(
+        listener.failed_error_types(),
+        vec!["NoSuchNamespaceException".to_string()]
+    );
+}
+
+/// For a check for another identity whose path names a namespace, whether that namespace may be
+/// seen is asked for the caller. The identity the check is for may not see `Shared`, the caller
+/// may: the check is decided on its action alone and records `Shared` as stored, and the caller
+/// needs no right to inspect that identity's permissions on the namespace. The caller may not
+/// see `Secret`: the check answers no and records the request's spelling. The batch runs
+/// without and with `error-on-not-found`, first while the caller may inspect the permissions
+/// of other identities and then while it may not, and gets the same answers and records each
+/// time.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_check_internal_decides_a_path_namespace_for_the_caller(pool: sqlx::PgPool) {
+    use lakekeeper::service::{
+        authz::UserOrRoleId,
+        events::{EventListener, context::ActionContextKey},
+    };
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction, RecordedDecision};
+
+    let authz = HidingAuthorizer::new();
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool.clone(),
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    for namespace in ["Source_Ns", "Shared", "Secret"] {
+        lakekeeper_integration_tests::create_ns(
+            api_context.clone(),
+            prefix.clone(),
+            namespace.to_string(),
+        )
+        .await;
+    }
+    lakekeeper_integration_tests::create_table(
+        api_context.clone(),
+        &prefix,
+        "source_ns",
+        "tbl",
+        false,
+    )
+    .await
+    .unwrap();
+    let namespace_object = |name: &str| {
+        let pool = pool.clone();
+        let name = name.to_string();
+        async move {
+            let namespace = PostgresBackend::get_namespace(
+                warehouse_id,
+                NamespaceIdent::new(name),
+                CatalogState::from_pools(pool.clone(), pool),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            format!("namespace:{}", namespace.namespace_id())
+        }
+    };
+    let caller = UserId::new_unchecked("oidc", "bridge");
+    let checked = UserId::new_unchecked("oidc", "engine-user");
+    authz.hide_for_user(
+        &authz::UserOrRole::User(checked.clone()),
+        &namespace_object("Shared").await,
+    );
+    authz.hide_for_user(
+        &authz::UserOrRole::User(caller.clone()),
+        &namespace_object("Secret").await,
+    );
+    let listener = Arc::new(CapturingAuthzListener::default());
+    api_context
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let move_table = |destination: &str| CatalogActionCheckItem {
+        id: None,
+        identity: Some(UserOrRole::User(checked.clone())),
+        operation: CatalogActionCheckOperation::Table {
+            action: CatalogTableAction::Move {
+                destination: Arc::new(vec![destination.to_string()]),
+            },
+            table: TabularIdentOrUuid::Name {
+                namespace: NamespaceIdent::new("source_ns".to_string()),
+                table: "tbl".to_string(),
+                warehouse_id,
+            },
+        },
+    };
+    let decide = |error_on_not_found| {
+        check_internal(
+            api_context.clone(),
+            RequestMetadata::test_user(caller.clone()),
+            CatalogActionsBatchCheckRequest {
+                checks: vec![move_table("shared"), move_table("secret")],
+                error_on_not_found,
+            },
+        )
+    };
+    let destination = |name: &str| RecordedAction {
+        action_name: "move".to_string(),
+        context: vec![ActionContextKey::Destination(vec![name.to_string()])],
+    };
+    let decision = |allowed: bool| RecordedDecision {
+        action_name: "move".to_string(),
+        for_principal: Some(UserOrRoleId::User(checked.clone())),
+        allowed: Some(allowed),
+    };
+
+    let mut records = 0;
+    for may_inspect_permissions in [true, false] {
+        if !may_inspect_permissions {
+            // The caller may not inspect the permissions of other identities on namespaces.
+            authz.block_action("namespace:ReadGrants");
+        }
+        for error_on_not_found in [false, true] {
+            let response = decide(error_on_not_found).await.unwrap();
+            let allowed: Vec<bool> = response.results.iter().map(|r| r.allowed).collect();
+            assert_eq!(
+                allowed,
+                vec![true, false],
+                "may inspect permissions: {may_inspect_permissions}, error-on-not-found: \
+                 {error_on_not_found}"
+            );
+            records += 1;
+            assert_eq!(listener.settled_counts(records, 0).await, (records, 0));
+        }
+    }
+    assert_eq!(
+        listener.recorded_decision_actions(),
+        (
+            vec![vec![destination("Shared"), destination("secret")]; records],
+            vec![]
+        )
+    );
+    assert_eq!(
+        listener.recorded_decisions(),
+        (vec![vec![decision(true), decision(false)]; records], vec![])
+    );
+}
+
+/// One batch may name a namespace in several spellings; each check finds it.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_check_internal_finds_a_namespace_in_each_spelling(pool: sqlx::PgPool) {
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    lakekeeper_integration_tests::create_ns(
+        api_context.clone(),
+        warehouse_id.to_string(),
+        "Archive".to_string(),
+    )
+    .await;
+    let check = |name: &str| CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation: CatalogActionCheckOperation::Namespace {
+            action: CatalogNamespaceAction::GetMetadata,
+            namespace: NamespaceIdentOrUuid::Name {
+                namespace: NamespaceIdent::new(name.to_string()),
+                warehouse_id,
+            },
+        },
+    };
+    let request = CatalogActionsBatchCheckRequest {
+        checks: vec![check("Archive"), check("archive"), check("ARCHIVE")],
+        error_on_not_found: true,
+    };
+
+    let response = check_internal(
+        api_context.clone(),
+        RequestMetadata::new_unauthenticated(),
+        request,
+    )
+    .await
+    .unwrap();
+    let allowed: Vec<bool> = response.results.iter().map(|r| r.allowed).collect();
+    assert_eq!(allowed, vec![true, true, true]);
+}
+
+/// A batch whose table checks name one namespace in two spellings finds the namespace under
+/// each. So with `error-on-not-found`, a missing table is recorded as missing itself, not as
+/// missing its namespace, whichever spelling and position it has.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_check_internal_a_missing_table_in_two_spellings_keeps_its_namespace(
+    pool: sqlx::PgPool,
+) {
+    use lakekeeper::service::events::{AuthorizationFailureReason, EventListener};
+    use lakekeeper_integration_tests::CapturingAuthzListener;
+
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let warehouse_id = test_warehouse.warehouse_id;
+    let prefix = warehouse_id.to_string();
+    lakekeeper_integration_tests::create_ns(api_context.clone(), prefix.clone(), "Sales".into())
+        .await;
+    lakekeeper_integration_tests::create_table(api_context.clone(), &prefix, "Sales", "t", false)
+        .await
+        .unwrap();
+    let listener = Arc::new(CapturingAuthzListener::default());
+    api_context
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    let check = |namespace: &str, table: &str| CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation: CatalogActionCheckOperation::Table {
+            action: CatalogTableAction::ReadData,
+            table: TabularIdentOrUuid::Name {
+                namespace: NamespaceIdent::new(namespace.to_string()),
+                table: table.to_string(),
+                warehouse_id,
+            },
+        },
+    };
+
+    let batches = [
+        vec![check("Sales", "t"), check("sales", "missing_t")],
+        vec![check("sales", "t"), check("Sales", "missing_t")],
+        vec![check("sales", "missing_t"), check("Sales", "t")],
+        vec![check("Sales", "missing_t"), check("sales", "t")],
+    ];
+    for checks in batches {
+        let err = check_internal(
+            api_context.clone(),
+            RequestMetadata::new_unauthenticated(),
+            CatalogActionsBatchCheckRequest {
+                checks,
+                error_on_not_found: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.code, err.r#type.as_str()),
+            (404, "NoSuchTableException")
+        );
+    }
+
+    assert_eq!(listener.settled_counts(0, 4).await, (0, 4));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::ResourceNotFound; 4]
+    );
+    assert_eq!(listener.failure_entity_types(), vec![None; 4]);
+}
+
 type HidingContext = ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>;
 
 #[derive(Debug, Clone, Copy)]

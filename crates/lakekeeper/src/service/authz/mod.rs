@@ -45,6 +45,7 @@ mod grant;
 pub use grant::*;
 mod hiding_rules;
 pub use hiding_rules::ReadsGrants;
+pub(crate) use hiding_rules::decided_together;
 mod instance_admin;
 mod introspection;
 pub(crate) use introspection::allowed_actions;
@@ -1118,9 +1119,11 @@ pub enum CatalogWarehouseAction {
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
     },
-    /// Change or validate the warehouse's storage profile, or validate the storage the warehouse
-    /// currently runs with. Changing or validating a profile also requires
-    /// `update_storage_credential`, because a profile change replaces or clears the credential.
+    /// Change the warehouse's storage profile, or validate the storage the warehouse uses. A
+    /// change either sets settings of the profile and keeps the credential, or replaces the whole
+    /// profile. Replacing the profile, or validating a replacement, also requires
+    /// `update_storage_credential`, because replacing the profile replaces or clears the
+    /// credential.
     UpdateStorage,
     /// Replace or clear the warehouse's storage credential, or validate a replacement, leaving
     /// the storage profile as it is.
@@ -1143,6 +1146,10 @@ pub enum CatalogWarehouseAction {
     SetProtection,
     SetFormatVersionPolicy,
     GetEndpointStatistics,
+    /// List the health of every table in the warehouse, ranked, with the tables' sizes.
+    ListTableHealth,
+    /// Get the sizes of all tables in the warehouse, summed.
+    GetTableHealthTotals,
     /// Register files that are already in the warehouse's storage, for example orphaned files
     /// of a dropped table: register a table from an existing metadata file, or create a
     /// generic table on a location that holds files.
@@ -1203,7 +1210,7 @@ pub enum CatalogWarehouseAction {
 /// The warehouse actions enumerated for permission introspection (`GET
 /// /warehouse/{id}/actions`). The subtree grant actions are enumerated with the
 /// absent scope (the base-capability form).
-static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 29]> = LazyLock::new(|| {
+static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 31]> = LazyLock::new(|| {
     [
         CatalogWarehouseAction::CreateNamespace {
             name: None,
@@ -1230,6 +1237,8 @@ static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 29]> = LazyL
         CatalogWarehouseAction::SetProtection,
         CatalogWarehouseAction::SetFormatVersionPolicy,
         CatalogWarehouseAction::GetEndpointStatistics,
+        CatalogWarehouseAction::ListTableHealth,
+        CatalogWarehouseAction::GetTableHealthTotals,
         CatalogWarehouseAction::RegisterTable,
         CatalogWarehouseAction::RegisterView,
         CatalogWarehouseAction::ManageTags,
@@ -1244,7 +1253,7 @@ static WAREHOUSE_ACTION_VARIANTS: LazyLock<[CatalogWarehouseAction; 29]> = LazyL
 impl CatalogWarehouseAction {
     /// Introspectable warehouse actions — see [`WAREHOUSE_ACTION_VARIANTS`].
     #[must_use]
-    pub fn variants() -> &'static [CatalogWarehouseAction; 29] {
+    pub fn variants() -> &'static [CatalogWarehouseAction; 31] {
         &WAREHOUSE_ACTION_VARIANTS
     }
 
@@ -1284,6 +1293,8 @@ impl CatalogWarehouseAction {
             | CatalogWarehouseAction::GetAllTasks
             | CatalogWarehouseAction::ControlAllTasks
             | CatalogWarehouseAction::GetEndpointStatistics
+            | CatalogWarehouseAction::ListTableHealth
+            | CatalogWarehouseAction::GetTableHealthTotals
             // Adds a table or a view, does not change the warehouse.
             | CatalogWarehouseAction::RegisterTable
             | CatalogWarehouseAction::RegisterView
@@ -1342,6 +1353,8 @@ impl EventAction for CatalogWarehouseAction {
             | Self::SetProtection { .. }
             | Self::SetFormatVersionPolicy { .. }
             | Self::GetEndpointStatistics { .. }
+            | Self::ListTableHealth { .. }
+            | Self::GetTableHealthTotals { .. }
             | Self::RegisterTable { .. }
             | Self::RegisterView { .. }
             | Self::ManageTags { .. }
@@ -1781,6 +1794,8 @@ pub enum CatalogTableAction {
     IncludeInList,
     Undrop,
     GetTasks,
+    /// Get the table's health: its sizes and findings.
+    GetHealth,
     ControlTasks,
     SetProtection,
     /// Attach/detach governance tags on this table.
@@ -1788,7 +1803,7 @@ pub enum CatalogTableAction {
     /// Can list the grants held on this table.
     ReadGrants,
 }
-static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 14]> = LazyLock::new(|| {
+static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 15]> = LazyLock::new(|| {
     [
         CatalogTableAction::Drop {
             force: false,
@@ -1805,6 +1820,7 @@ static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 14]> = LazyLock::new
         CatalogTableAction::IncludeInList,
         CatalogTableAction::Undrop,
         CatalogTableAction::GetTasks,
+        CatalogTableAction::GetHealth,
         CatalogTableAction::ControlTasks,
         CatalogTableAction::SetProtection,
         CatalogTableAction::ManageTags,
@@ -1813,8 +1829,13 @@ static TABLE_ACTION_VARIANTS: LazyLock<[CatalogTableAction; 14]> = LazyLock::new
 });
 impl CatalogTableAction {
     #[must_use]
-    pub fn variants() -> &'static [CatalogTableAction; 14] {
+    pub fn variants() -> &'static [CatalogTableAction; 15] {
         &TABLE_ACTION_VARIANTS
+    }
+
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
     }
 
     /// Whether this is a commit that only changes the table's data; see
@@ -1986,6 +2007,7 @@ impl EventAction for CatalogTableAction {
             | Self::IncludeInList { .. }
             | Self::Undrop { .. }
             | Self::GetTasks { .. }
+            | Self::GetHealth { .. }
             | Self::ControlTasks { .. }
             | Self::SetProtection { .. }
             | Self::ManageTags { .. }
@@ -2087,6 +2109,11 @@ impl CatalogViewAction {
     #[must_use]
     pub fn variants() -> &'static [CatalogViewAction; 14] {
         &VIEW_ACTION_VARIANTS
+    }
+
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
     }
 }
 impl EventAction for CatalogViewAction {
@@ -2209,6 +2236,11 @@ impl CatalogGenericTableAction {
     #[must_use]
     pub fn variants() -> &'static [CatalogGenericTableAction; 13] {
         &GENERIC_TABLE_ACTION_VARIANTS
+    }
+
+    /// `move` to `destination`, or `rename` within one namespace if it is `None`.
+    pub(crate) fn rename_or_move(destination: Option<Arc<Vec<String>>>) -> Self {
+        destination.map_or(Self::Rename, |destination| Self::Move { destination })
     }
 }
 impl EventAction for CatalogGenericTableAction {
@@ -2440,6 +2472,8 @@ pub enum CatalogWarehouseActionKind {
     SetProtection,
     SetFormatVersionPolicy,
     GetEndpointStatistics,
+    ListTableHealth,
+    GetTableHealthTotals,
     RegisterTable,
     RegisterView,
     ManageTags,
@@ -2474,6 +2508,8 @@ impl From<&CatalogWarehouseAction> for CatalogWarehouseActionKind {
             CatalogWarehouseAction::SetProtection => Self::SetProtection,
             CatalogWarehouseAction::SetFormatVersionPolicy => Self::SetFormatVersionPolicy,
             CatalogWarehouseAction::GetEndpointStatistics => Self::GetEndpointStatistics,
+            CatalogWarehouseAction::ListTableHealth => Self::ListTableHealth,
+            CatalogWarehouseAction::GetTableHealthTotals => Self::GetTableHealthTotals,
             CatalogWarehouseAction::RegisterTable => Self::RegisterTable,
             CatalogWarehouseAction::RegisterView => Self::RegisterView,
             CatalogWarehouseAction::ManageTags => Self::ManageTags,
@@ -2554,6 +2590,7 @@ pub enum CatalogTableActionKind {
     IncludeInList,
     Undrop,
     GetTasks,
+    GetHealth,
     ControlTasks,
     SetProtection,
     ManageTags,
@@ -2572,6 +2609,7 @@ impl From<&CatalogTableAction> for CatalogTableActionKind {
             CatalogTableAction::IncludeInList => Self::IncludeInList,
             CatalogTableAction::Undrop => Self::Undrop,
             CatalogTableAction::GetTasks => Self::GetTasks,
+            CatalogTableAction::GetHealth => Self::GetHealth,
             CatalogTableAction::ControlTasks => Self::ControlTasks,
             CatalogTableAction::SetProtection => Self::SetProtection,
             CatalogTableAction::ManageTags => Self::ManageTags,
@@ -4701,6 +4739,18 @@ pub mod tests {
         /// The tag that denies every check on an object it reaches. See
         /// [`Self::deny_when_tag`].
         deny_when_tag: Arc<RwLock<Option<String>>>,
+        /// The table property that denies every check on a table that has it. See
+        /// [`Self::deny_when_table_property`].
+        deny_when_table_property: Arc<RwLock<Option<String>>>,
+        /// Every `create_table` and `delete_table` hook call. See [`Self::table_hooks`].
+        table_hooks: Arc<std::sync::Mutex<Vec<TableHook>>>,
+    }
+
+    /// A call of the `create_table` or `delete_table` hook, as the authorizer received it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TableHook {
+        Created(TableId),
+        Deleted(TableId),
     }
 
     /// One table, view or generic-table check as the authorizer received it.
@@ -4785,7 +4835,26 @@ pub mod tests {
                 failing_tabular_subjects: Arc::default(),
                 failing_table_checks: Arc::default(),
                 deny_when_tag: Arc::default(),
+                deny_when_table_property: Arc::default(),
+                table_hooks: Arc::default(),
             }
+        }
+
+        /// The `create_table` and `delete_table` hook calls, in call order.
+        ///
+        /// # Panics
+        /// Panics if the internal `Mutex` is poisoned.
+        #[must_use]
+        pub fn table_hooks(&self) -> Vec<TableHook> {
+            self.table_hooks.lock().unwrap().clone()
+        }
+
+        /// Denies every table check on a table whose properties hold `key`.
+        ///
+        /// # Panics
+        /// Panics if the internal `RwLock` is poisoned.
+        pub fn deny_when_table_property(&self, key: &str) {
+            *self.deny_when_table_property.write().unwrap() = Some(key.to_string());
         }
 
         /// Fail every table batch with a backend error (503); view and generic-table
@@ -5480,6 +5549,7 @@ pub mod tests {
             // actor must still apply.
             let actor_identity = metadata.actor().to_user_or_role();
             let subject = principal.user().or(actor_identity.as_ref());
+            let denying_property = self.deny_when_table_property.read().unwrap().clone();
             let results: Vec<bool> = actions
                 .iter()
                 .map(|(_parent_namespace, action)| {
@@ -5488,6 +5558,9 @@ pub mod tests {
                         || (matches!(table_action, CatalogTableAction::Commit { .. })
                             && !table_action.is_data_commit()
                             && self.action_is_blocked(Self::STRUCTURAL_COMMIT))
+                        || denying_property
+                            .as_ref()
+                            .is_some_and(|key| action.info.properties().contains_key(key))
                     {
                         return false;
                     }
@@ -5739,13 +5812,21 @@ pub mod tests {
             &self,
             _metadata: &RequestMetadata,
             _warehouse_id: WarehouseId,
-            _table_id: TableId,
+            table_id: TableId,
             _parent: NamespaceId,
         ) -> Result<()> {
+            self.table_hooks
+                .lock()
+                .unwrap()
+                .push(TableHook::Created(table_id));
             Ok(())
         }
 
-        async fn delete_table(&self, _warehouse_id: WarehouseId, _table_id: TableId) -> Result<()> {
+        async fn delete_table(&self, _warehouse_id: WarehouseId, table_id: TableId) -> Result<()> {
+            self.table_hooks
+                .lock()
+                .unwrap()
+                .push(TableHook::Deleted(table_id));
             Ok(())
         }
 
@@ -5842,7 +5923,7 @@ pub mod tests {
         namespace: &NamespaceHierarchy,
         tabular: &T,
     ) -> TabularDecisionScope<T, I> {
-        let requested = tabular.tabular_ident().clone().into();
+        let requested = tabular.requested_tabular_ident().clone().into();
         TabularDecisionScope::new(
             Arc::new(warehouse.clone()),
             namespace.clone(),

@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{
-    AdlsTableConfigContext, AzCredential, DEFAULT_GENERIC_ADLS_HOST,
+    AdlsStorageRoot, AdlsTableConfigContext, AzCredential, DEFAULT_GENERIC_ADLS_HOST,
     MAX_GENERIC_ADLS_SAS_TOKEN_VALIDITY_SECONDS, SasMintContext, adls_catalog_config,
     adls_lakekeeper_io, generate_adls_table_config, iceberg_expiration_property_key,
-    iceberg_sas_property_key, key_prefix_overlaps, lakekeeper_io_from_vended_adls_table_config,
+    iceberg_sas_property_key, lakekeeper_io_from_vended_adls_table_config,
     validate_sas_token_validity_seconds,
 };
 use crate::{
@@ -51,6 +51,17 @@ use crate::{
 #[cfg_attr(feature = "open-api", schema(as = AdlsProfile))]
 #[serde(rename_all = "kebab-case")]
 pub struct GenericAdlsProfile {
+    #[serde(flatten)]
+    pub connection: AdlsConnection,
+    #[serde(flatten)]
+    pub settings: AdlsStorageSettings,
+}
+
+/// The ADLS filesystem of a warehouse and how Lakekeeper connects to it.
+#[derive(Debug, Hash, Eq, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct AdlsConnection {
     /// Name of the adls filesystem, in blobstorage also known as container.
     pub filesystem: String,
     /// Subpath in the filesystem to use.
@@ -61,46 +72,43 @@ pub struct GenericAdlsProfile {
     pub authority_host: Option<Url>,
     /// The host to use for the storage account. Default: `dfs.core.windows.net`.
     pub host: Option<String>,
-    /// The validity of the sas token in seconds. Default: 3600. Max: 7 days.
+}
+
+/// Settings of an ADLS warehouse that control how clients and Lakekeeper use the filesystem.
+#[derive(Debug, Hash, Eq, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct AdlsStorageSettings {
+    /// The validity of the sas token in seconds. Max: 7 days.
+    /// A storage profile created or replaced without this field uses 3600.
     pub sas_token_validity_seconds: Option<u64>,
     /// Allow alternative protocols such as `wasbs://` in locations.
-    /// This is disabled by default. We do not recommend to use this setting
+    /// We do not recommend to use this setting
     /// except for migration of old tables via the register endpoint.
+    /// A storage profile created or replaced without this field uses `false`.
     #[serde(default)]
     pub allow_alternative_protocols: bool,
     /// Enable SAS (Shared Access Signature) token generation for Azure Data Lake Storage.
     /// When disabled, clients cannot use vended credentials for this storage profile.
-    /// Defaults to true.
+    /// A storage profile created or replaced without this field uses `true`.
     #[serde(default = "super::default_true")]
     pub sas_enabled: bool,
     /// Storage layout for namespace and tabular paths.
+    /// A storage profile created without this field uses the default layout. A replace without
+    /// this field keeps the stored layout.
     #[serde(default)]
     pub storage_layout: Option<StorageLayout>,
 }
 
-impl GenericAdlsProfile {
-    /// Check if an Azure variant is allowed.
-    /// By default, only `abfss` is allowed.
-    /// If `allow_alternative_protocols` is set, `wasbs` is also allowed.
-    #[must_use]
-    pub fn is_allowed_schema(&self, schema: &str) -> bool {
-        schema == "abfss"
-            || (self.allow_alternative_protocols && ADLS_CUSTOM_SCHEMES.contains(&schema))
-    }
-
-    /// Validate the Azure storage profile.
+impl AdlsConnection {
+    /// Validate the ADLS connection and canonicalize it.
     ///
     /// # Errors
     /// - Fails if the filesystem name is invalid.
     /// - Fails if the key prefix is too long or invalid.
     /// - Fails if the account name is invalid.
     /// - Fails if the endpoint suffix is invalid.
-    /// - Fails if the SAS-token TTL is 0 or above the 7-day max.
-    pub(crate) fn normalize(&mut self) -> Result<(), ValidationError> {
-        validate_sas_token_validity_seconds(
-            self.sas_token_validity_seconds,
-            MAX_GENERIC_ADLS_SAS_TOKEN_VALIDITY_SECONDS,
-        )?;
+    pub(in crate::service::storage) fn normalize(&mut self) -> Result<(), ValidationError> {
         validate_filesystem_name(&self.filesystem)?;
         self.host = self.host.take().map(normalize_host).transpose()?.flatten();
         self.normalize_key_prefix()?;
@@ -109,14 +117,14 @@ impl GenericAdlsProfile {
         Ok(())
     }
 
-    /// Update the storage profile with another profile.
+    /// Check that `other` keeps the location of the data.
     /// `filesystem`, `account_name`, `key_prefix`, `authority_host` and `host` must be the same.
     /// We enforce this to avoid issues by accidentally changing the storage account or
     /// filesystem of a warehouse, after which all tables would not be accessible anymore.
     ///
     /// # Errors
     /// Fails if any of these fields is different.
-    pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
+    pub fn update_with(self, other: Self) -> Result<Self, UpdateError> {
         if self.filesystem != other.filesystem {
             return Err(UpdateError::ImmutableField("filesystem".to_string()));
         }
@@ -138,23 +146,13 @@ impl GenericAdlsProfile {
             return Err(UpdateError::ImmutableField("host".to_string()));
         }
 
-        if other.storage_layout.is_none() {
-            other.storage_layout = self.storage_layout;
-        }
-
         Ok(other)
     }
 
-    #[allow(clippy::unused_self)]
-    #[must_use]
-    pub fn generate_catalog_config(&self, _: WarehouseId) -> CatalogConfig {
-        adls_catalog_config()
-    }
-
-    /// Base Location for this storage profile.
+    /// Base Location for this connection.
     ///
     /// # Errors
-    /// Can fail for un-normalized profiles
+    /// Can fail for un-normalized connections
     pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
         let location = if let Some(key_prefix) = &self.key_prefix {
             format!(
@@ -184,7 +182,7 @@ impl GenericAdlsProfile {
         self.host.as_deref().unwrap_or(DEFAULT_GENERIC_ADLS_HOST)
     }
 
-    /// The storage account's host if the profile sets a custom `host`.
+    /// The storage account's host if the connection sets a custom `host`.
     pub(crate) fn custom_account_host(&self) -> Option<String> {
         self.host
             .as_ref()
@@ -212,7 +210,7 @@ impl GenericAdlsProfile {
         }
     }
 
-    /// Get the Lakekeeper IO for this storage profile.
+    /// Get the Lakekeeper IO for this connection.
     ///
     /// # Errors
     /// - If system identity is requested but not enabled in the configuration.
@@ -234,53 +232,6 @@ impl GenericAdlsProfile {
             &self.iceberg_sas_property_key(),
             config,
         )
-        .await
-    }
-
-    /// Generate the table configuration for Azure Datalake Storage Gen2.
-    ///
-    /// # Errors
-    /// Fails if sas token cannot be generated.
-    pub async fn generate_table_config(
-        &self,
-        data_access: DataAccessMode,
-        credential: &AzCredential,
-        stc_request: ShortTermCredentialsRequest,
-        tabular_info: &impl BasicTabularInfo,
-        request_metadata: &RequestMetadata,
-    ) -> Result<TableConfig, TableConfigError> {
-        if !data_access.provide_credentials() || !self.sas_enabled {
-            tracing::debug!(
-                "Not providing ADLS SAS credentials - provide_credentials: {}, sas_enabled: {}",
-                data_access.provide_credentials(),
-                self.sas_enabled
-            );
-            return Ok(TableConfig {
-                creds: TableProperties::default(),
-                config: TableProperties::default(),
-                credentials_expiration_ms: None,
-                remote_signing: None,
-            });
-        }
-
-        let cache_key = STCCacheKey::new(stc_request.clone(), self.into(), Some(credential.into()));
-        let settings = self.azure_settings();
-        generate_adls_table_config(AdlsTableConfigContext {
-            cache_key,
-            sas_mint: SasMintContext {
-                account_name: &self.account_name,
-                filesystem: &self.filesystem,
-                user_ttl: self.sas_token_validity_seconds,
-                settings: &settings,
-            },
-            credential,
-            stc_request,
-            sas_property_key: self.iceberg_sas_property_key(),
-            sas_expires_at_property_key: self.iceberg_sas_expires_at_property_key(),
-            tabular_info,
-            request_metadata,
-            extra_config: vec![],
-        })
         .await
     }
 
@@ -320,18 +271,148 @@ impl GenericAdlsProfile {
         Ok(())
     }
 
+    /// Check whether the location of this connection is overlapping
+    /// with the given connection.
+    ///
+    /// An empty `host` is the default host. Within a known Azure cloud an
+    /// account name is unique, so the `dfs`, `blob` and `privatelink.dfs`
+    /// hosts of one account overlap. `authority_host` names where credentials
+    /// come from, not where the files are, so it is not compared.
+    #[must_use]
+    pub fn is_overlapping_location(&self, other: &Self) -> bool {
+        self.storage_root().overlaps(&other.storage_root())
+    }
+
+    pub(in crate::service::storage) fn storage_root(&self) -> AdlsStorageRoot {
+        AdlsStorageRoot::new(
+            self.endpoint_host(),
+            &self.account_name,
+            &self.filesystem,
+            self.key_prefix.as_deref(),
+        )
+    }
+}
+
+impl GenericAdlsProfile {
+    /// Check if an Azure variant is allowed.
+    /// By default, only `abfss` is allowed.
+    /// If `allow_alternative_protocols` is set, `wasbs` is also allowed.
+    #[must_use]
+    pub fn is_allowed_schema(&self, schema: &str) -> bool {
+        schema == "abfss"
+            || (self.settings.allow_alternative_protocols && ADLS_CUSTOM_SCHEMES.contains(&schema))
+    }
+
+    /// Validate the Azure storage profile and canonicalize it.
+    /// The connection is normalized first, see [`AdlsConnection::normalize`].
+    ///
+    /// # Errors
+    /// - Fails if the connection is invalid, see [`AdlsConnection::normalize`].
+    /// - Fails if the SAS-token TTL is 0 or above the 7-day max.
+    pub(crate) fn normalize(&mut self) -> Result<(), ValidationError> {
+        self.connection.normalize()?;
+        validate_sas_token_validity_seconds(
+            self.settings.sas_token_validity_seconds,
+            MAX_GENERIC_ADLS_SAS_TOKEN_VALIDITY_SECONDS,
+        )?;
+
+        Ok(())
+    }
+
+    /// Update the storage profile with another profile. The connection must allow the update,
+    /// see [`AdlsConnection::update_with`]. `storage_layout` stays as it is if the other
+    /// profile leaves it unset.
+    ///
+    /// # Errors
+    /// Fails if the connection cannot be updated, see [`AdlsConnection::update_with`].
+    pub fn update_with(self, mut other: Self) -> Result<Self, UpdateError> {
+        other.connection = self.connection.update_with(other.connection)?;
+
+        if other.settings.storage_layout.is_none() {
+            other.settings.storage_layout = self.settings.storage_layout;
+        }
+
+        Ok(other)
+    }
+
+    #[allow(clippy::unused_self)]
+    #[must_use]
+    pub fn generate_catalog_config(&self, _: WarehouseId) -> CatalogConfig {
+        adls_catalog_config()
+    }
+
+    /// Base Location for this storage profile.
+    ///
+    /// # Errors
+    /// Can fail for un-normalized profiles
+    pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
+        self.connection.base_location()
+    }
+
+    /// Get the Lakekeeper IO for this storage profile.
+    ///
+    /// # Errors
+    /// - If system identity is requested but not enabled in the configuration.
+    /// - If the client could not be initialized.
+    pub async fn lakekeeper_io(
+        &self,
+        credential: &AzCredential,
+    ) -> Result<AdlsStorage, CredentialsError> {
+        self.connection.lakekeeper_io(credential).await
+    }
+
+    /// Generate the table configuration for Azure Datalake Storage Gen2.
+    ///
+    /// # Errors
+    /// Fails if sas token cannot be generated.
+    pub async fn generate_table_config(
+        &self,
+        data_access: DataAccessMode,
+        credential: &AzCredential,
+        stc_request: ShortTermCredentialsRequest,
+        tabular_info: &impl BasicTabularInfo,
+        request_metadata: &RequestMetadata,
+    ) -> Result<TableConfig, TableConfigError> {
+        if !data_access.provide_credentials() || !self.settings.sas_enabled {
+            tracing::debug!(
+                "Not providing ADLS SAS credentials - provide_credentials: {}, sas_enabled: {}",
+                data_access.provide_credentials(),
+                self.settings.sas_enabled
+            );
+            return Ok(TableConfig {
+                creds: TableProperties::default(),
+                config: TableProperties::default(),
+                credentials_expiration_ms: None,
+                remote_signing: None,
+            });
+        }
+
+        let cache_key = STCCacheKey::new(stc_request.clone(), self.into(), Some(credential.into()));
+        let settings = self.connection.azure_settings();
+        generate_adls_table_config(AdlsTableConfigContext {
+            cache_key,
+            sas_mint: SasMintContext {
+                account_name: &self.connection.account_name,
+                filesystem: &self.connection.filesystem,
+                user_ttl: self.settings.sas_token_validity_seconds,
+                settings: &settings,
+            },
+            credential,
+            stc_request,
+            sas_property_key: self.connection.iceberg_sas_property_key(),
+            sas_expires_at_property_key: self.connection.iceberg_sas_expires_at_property_key(),
+            tabular_info,
+            request_metadata,
+            extra_config: vec![],
+        })
+        .await
+    }
+
     /// Check whether the location of this storage profile is overlapping
     /// with the given storage profile.
     #[must_use]
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
-        if self.filesystem != other.filesystem
-            || self.account_name != other.account_name
-            || self.host != other.host
-            || self.authority_host != other.authority_host
-        {
-            return false;
-        }
-        key_prefix_overlaps(self.key_prefix.as_deref(), other.key_prefix.as_deref())
+        self.connection.is_overlapping_location(&other.connection)
     }
 }
 
@@ -341,15 +422,19 @@ mod tests {
 
     fn profile(account_name: &str) -> GenericAdlsProfile {
         GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("prefix".to_string()),
-            account_name: account_name.to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("prefix".to_string()),
+                account_name: account_name.to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         }
     }
 

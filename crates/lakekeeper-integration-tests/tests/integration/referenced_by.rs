@@ -2121,6 +2121,84 @@ async fn test_load_view_case_variant_self_reference_is_an_intermediate_view(pool
     );
 }
 
+/// A chain that names one namespace in two spellings finds the namespace under each. So an
+/// entry of the chain that does not exist is recorded as missing itself, not as missing its
+/// namespace, whichever spelling it uses: a missing target carries no `failure_entity_type`,
+/// and a missing view carries `"view"`.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_a_missing_entry_of_a_chain_in_two_spellings_keeps_its_namespace(pool: PgPool) {
+    let (ctx, wh) = SetupTestCatalog::builder()
+        .pool(pool)
+        .authorizer(HidingAuthorizer::new())
+        .build()
+        .setup()
+        .await;
+    setup_ns_and_table(&ctx, &wh).await;
+    create_invoker_view(&ctx, &wh, "invoker_view").await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    // (the target, the chain, the answer's error type)
+    let cases = [
+        (
+            table_ident("ns", "missing_table"),
+            [table_ident("NS", "invoker_view")].to_vec(),
+            "NoSuchTableException",
+        ),
+        (
+            table_ident("ns", "my_table"),
+            [
+                table_ident("NS", "invoker_view"),
+                table_ident("ns", "gone_view"),
+            ]
+            .to_vec(),
+            "NoSuchViewException",
+        ),
+        (
+            table_ident("ns", "my_table"),
+            [
+                table_ident("ns", "invoker_view"),
+                table_ident("NS", "gone_view"),
+            ]
+            .to_vec(),
+            "NoSuchViewException",
+        ),
+    ];
+    for (target, views, error_type) in cases {
+        let err = Server::load_table(
+            TableParameters {
+                prefix: Some(prefix(&wh)),
+                table: target,
+            },
+            LoadTableRequest::builder()
+                .referenced_by(Some(referenced_by(&views)))
+                .build(),
+            ctx.clone(),
+            request_as_user("user_a"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.error.code, err.error.r#type.as_str()),
+            (StatusCode::NOT_FOUND.as_u16(), error_type),
+            "{err:?}"
+        );
+    }
+
+    assert_eq!(listener.settled_counts(0, 3).await, (0, 3));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::ResourceNotFound; 3]
+    );
+    assert_eq!(
+        listener.failure_entity_types(),
+        vec![None, Some(EntityType::View), Some(EntityType::View)]
+    );
+}
+
 #[lakekeeper_storage_postgres::db_test]
 async fn test_load_table_referenced_by_itself_is_rejected(pool: PgPool) {
     let (ctx, wh) = SetupTestCatalog::builder()

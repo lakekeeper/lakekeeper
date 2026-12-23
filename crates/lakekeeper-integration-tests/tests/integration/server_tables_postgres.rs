@@ -15,13 +15,15 @@ use iceberg::{
 };
 use iceberg_ext::catalog::rest::{
     CommitTableRequest, CommitTransactionRequest, CreateNamespaceRequest, CreateNamespaceResponse,
-    CreateTableRequest, LoadTableResult, RenameTableRequest,
+    CreateTableRequest, IcebergErrorResponse, LoadTableResult, RegisterTableRequest,
+    RenameTableRequest,
 };
 use itertools::Itertools;
 use lakekeeper::{
     WarehouseId,
     api::{
-        ApiContext, RequestMetadata,
+        ApiContext, RequestMetadata, RequestMetadataTestBuilder,
+        endpoints::EndpointFlat,
         iceberg::{
             types::{PageToken, Prefix},
             v1::{
@@ -40,24 +42,31 @@ use lakekeeper::{
     },
     server::{
         CatalogServer,
-        tables::{CommitContext, commit_tables_with_authz},
+        tables::{
+            CommitContext, commit_tables_with_authz,
+            create_table::create_table_request_into_table_metadata,
+        },
     },
     service::{
-        CatalogNamespaceOps, CatalogStore, CatalogTabularOps, NamespaceId, SecretStore, State,
-        TableId, TabularListFlags, UserId, WriteTransaction,
+        Actor, ArcResolvedWarehouse, CatalogIdempotencyOps as _, CatalogNamespaceOps, CatalogStore,
+        CatalogTabularOps, CatalogWarehouseOps as _, InsertedTable, NamespaceId, NewTable,
+        SecretStore, State, TableFiles, TableId, TableInfo, TabularListFlags, Transaction as _,
+        UserId, WarehouseStatus, WriteTransaction,
         authz::{
-            AllowAllAuthorizer, CatalogTableAction, CatalogWarehouseAction,
-            tests::{HidingAuthorizer, RecordedTabularCheck},
+            AllowAllAuthorizer, Authorizer, CatalogTableAction, CatalogWarehouseAction,
+            ResourceType,
+            tests::{HidingAuthorizer, RecordedTabularCheck, TableHook},
         },
+        idempotency::{IdempotencyInfo, IdempotencyKey},
     },
 };
 use lakekeeper_integration_tests::{
     REFUSED_NEW_TABULAR_NAMES, assert_advertises_client_planning, create_ns,
     create_table as create_table_helper, create_table_request as create_request, create_view,
-    drop_table as drop_table_helper, impl_pagination_tests, memory_io_profile, setup_simple,
-    tabular_test_multi_warehouse_setup,
+    drop_table as drop_table_helper, impl_pagination_tests, memory_files_under, memory_io_profile,
+    put_memory_file, setup_simple, tabular_test_multi_warehouse_setup, wait_for_a_lock_wait,
 };
-use lakekeeper_io::LakekeeperStorage as _;
+use lakekeeper_io::{LakekeeperStorage as _, Location};
 use lakekeeper_storage_postgres::{
     PostgresBackend, SecretsState, tabular::table::tests::initialize_table,
     test_utils::random_request_metadata,
@@ -2434,13 +2443,26 @@ async fn table_test_setup(
     NamespaceParameters,
     String,
 ) {
+    table_test_setup_with(pool, AllowAllAuthorizer::default()).await
+}
+
+/// [`table_test_setup`] under `authz`.
+async fn table_test_setup_with<A: Authorizer + Clone>(
+    pool: PgPool,
+    authz: A,
+) -> (
+    ApiContext<State<A, PostgresBackend, SecretsState>>,
+    CreateNamespaceResponse,
+    NamespaceParameters,
+    String,
+) {
     let prof = memory_io_profile();
     let base_loc = prof.base_location().unwrap().to_string();
     let (ctx, warehouse) = setup_simple(
         pool.clone(),
         prof,
         None,
-        AllowAllAuthorizer::default(),
+        authz,
         TabularDeleteProfile::Hard {},
         None,
     )
@@ -2516,6 +2538,31 @@ async fn test_can_create_tables_with_same_prefix_2(pool: PgPool) {
     )
     .await
     .unwrap();
+}
+
+/// A table cannot be created at a location that holds files: a purge removes the table's
+/// location with all files in it. The files stay.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_cannot_create_table_at_a_location_with_files(pool: PgPool) {
+    let (ctx, _, ns_params, base_location) = table_test_setup(pool).await;
+    let occupied = format!("{base_location}/{}/occupied", Uuid::now_v7());
+    let foreign_file = format!("{occupied}/data/foreign.parquet");
+    put_memory_file(&foreign_file).await;
+    let mut request = create_request(Some("tab-1".to_string()), Some(false));
+    request.location = Some(occupied.clone());
+
+    let err = CatalogServer::create_table(
+        ns_params,
+        request,
+        DataAccess::not_specified(),
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::BAD_REQUEST, "{err:?}");
+    assert_eq!(err.error.r#type, "InvalidLocation");
+    assert_eq!(memory_files_under(&occupied).await, vec![foreign_file]);
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -3315,6 +3362,18 @@ async fn table_exists(
     namespace: &str,
     name: &str,
 ) -> bool {
+    stored_table(ctx, warehouse_id, namespace, name)
+        .await
+        .is_some()
+}
+
+/// The active table `name` of `namespace`, if there is one.
+async fn stored_table(
+    ctx: &ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    warehouse_id: WarehouseId,
+    namespace: &str,
+    name: &str,
+) -> Option<TableInfo> {
     PostgresBackend::get_table_info(
         warehouse_id,
         TableIdent::new(NamespaceIdent::new(namespace.to_string()), name.to_string()),
@@ -3323,7 +3382,6 @@ async fn table_exists(
     )
     .await
     .unwrap()
-    .is_some()
 }
 
 /// Moving a table into another namespace needs `move` on the table, not just `rename`.
@@ -3355,6 +3413,21 @@ async fn test_move_table_without_accept_moved_tabular_on_destination(pool: sqlx:
     assert_eq!(err.error.r#type, "NamespaceActionForbidden");
     assert!(table_exists(&ctx, warehouse_id, "from_ns", "tbl").await);
     assert!(!table_exists(&ctx, warehouse_id, "to_ns", "tbl").await);
+}
+
+/// A move refused on both ends answers with the table's refusal: it comes first in the request.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_table_refused_on_both_ends_answers_for_the_table(pool: sqlx::PgPool) {
+    let (ctx, authz, warehouse_id) = move_table_setup(pool).await;
+    authz.block_action("table:Move");
+    authz.block_action("namespace:AcceptMovedTabular");
+
+    let err = rename_table_between(&ctx, warehouse_id, ("from_ns", "tbl"), ("to_ns", "tbl"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::FORBIDDEN, "{err:?}");
+    assert_eq!(err.error.r#type, "TableActionForbidden");
+    assert!(table_exists(&ctx, warehouse_id, "from_ns", "tbl").await);
 }
 
 /// A rename into another namespace is recorded as `move` with its destination, whether it is
@@ -3402,6 +3475,76 @@ async fn test_move_table_is_recorded_as_move(pool: sqlx::PgPool) {
         )
     );
     assert!(table_exists(&ctx, warehouse_id, "to_ns", "tbl2").await);
+}
+
+/// A move into another namespace is checked and recorded with the destination as stored,
+/// however the request spells it, whether it is refused or allowed.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_table_is_checked_on_the_stored_destination(pool: sqlx::PgPool) {
+    use lakekeeper::service::events::{EventListener, context::ActionContextKey};
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+
+    let (ctx, authz, warehouse_id) = move_table_setup(pool).await;
+    create_ns(ctx.clone(), warehouse_id.to_string(), "Archive".to_string()).await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    // Prefix match on the checked action: only a move to the stored path is refused.
+    authz.block_action("table:Move { destination: [\"Archive\"]");
+
+    let err = rename_table_between(&ctx, warehouse_id, ("from_ns", "tbl"), ("ARCHIVE", "tbl"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.r#type, "TableActionForbidden");
+    assert!(table_exists(&ctx, warehouse_id, "from_ns", "tbl").await);
+
+    authz.unblock_action("table:Move { destination: [\"Archive\"]");
+    rename_table_between(&ctx, warehouse_id, ("from_ns", "tbl"), ("archive", "tbl"))
+        .await
+        .unwrap();
+    assert!(table_exists(&ctx, warehouse_id, "Archive", "tbl").await);
+
+    let moved_to_archive = RecordedAction {
+        action_name: "move".to_string(),
+        context: vec![ActionContextKey::Destination(vec!["Archive".to_string()])],
+    };
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(
+        listener.recorded_actions(),
+        (
+            vec![vec![moved_to_archive.clone()]],
+            vec![vec![moved_to_archive]],
+        )
+    );
+}
+
+/// A move into another namespace asks `accept_moved_tabular` with the source namespace as
+/// stored, however the request spells it.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_move_table_is_accepted_from_the_stored_source(pool: sqlx::PgPool) {
+    let (ctx, authz, warehouse_id) = move_table_setup(pool).await;
+    let prefix = warehouse_id.to_string();
+    create_ns(ctx.clone(), prefix.clone(), "Staging".to_string()).await;
+    create_table_helper(ctx.clone(), prefix, "Staging", "tbl", false)
+        .await
+        .unwrap();
+    // Prefix match on the checked action: only an acceptance from the stored path is refused.
+    authz.block_action("namespace:AcceptMovedTabular { source: [\"Staging\"]");
+
+    let err = rename_table_between(&ctx, warehouse_id, ("STAGING", "tbl"), ("to_ns", "tbl"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::FORBIDDEN, "{err:?}");
+    assert_eq!(err.error.r#type, "NamespaceActionForbidden");
+    assert!(table_exists(&ctx, warehouse_id, "Staging", "tbl").await);
+
+    authz.unblock_action("namespace:AcceptMovedTabular { source: [\"Staging\"]");
+    rename_table_between(&ctx, warehouse_id, ("STAGING", "tbl"), ("to_ns", "tbl"))
+        .await
+        .unwrap();
+    assert!(table_exists(&ctx, warehouse_id, "to_ns", "tbl").await);
 }
 
 /// With both move permissions a table moves; a rename within one namespace asks neither.
@@ -3827,7 +3970,20 @@ async fn register_table_setup(
     String,
     String,
 ) {
-    let authz = HidingAuthorizer::new();
+    register_table_setup_with(pool, HidingAuthorizer::new()).await
+}
+
+/// [`register_table_setup`] under `authz`.
+async fn register_table_setup_with(
+    pool: PgPool,
+    authz: HidingAuthorizer,
+) -> (
+    ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    HidingAuthorizer,
+    NamespaceParameters,
+    String,
+    String,
+) {
     let (ctx, warehouse) = setup_simple(
         pool,
         memory_io_profile(),
@@ -3934,8 +4090,10 @@ async fn test_register_table_requires_create_table(pool: PgPool) {
     assert_eq!(exists.error.code, StatusCode::NOT_FOUND, "{exists:?}");
 }
 
-/// `create_table` is checked before the file's contents are validated: a caller who may
-/// not create tables learns nothing about a file the warehouse would refuse.
+/// `create_table` is checked before the file's contents are validated, so a caller who may not
+/// create tables learns that the file exists and parses, and nothing from the validation. The
+/// refusal message of this test's authorizer also shows the table ID and the properties
+/// from the file.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_register_table_checks_create_table_before_validating_the_file(pool: PgPool) {
     let (ctx, authz, ns_params, existing_location, _) = register_table_setup(pool).await;
@@ -3947,6 +4105,17 @@ async fn test_register_table_checks_create_table_before_validating_the_file(pool
         .parse::<Uuid>()
         .unwrap()
         .into();
+    // Frees the table id in the file, so that its format version is the only fault.
+    drop_table_helper(
+        ctx.clone(),
+        &warehouse_id.to_string(),
+        "reg_ns",
+        "existing",
+        Some(false),
+        false,
+    )
+    .await
+    .unwrap();
     ManagementApiServer::update_warehouse_format_version_policy(
         warehouse_id,
         UpdateWarehouseFormatVersionPolicyRequest {
@@ -4244,6 +4413,61 @@ async fn test_register_table_returns_not_found_to_a_caller_who_cannot_see_the_ta
     assert_eq!(load_err.error.message, err.error.message);
 }
 
+/// A register that is refused once the table is created names the table as the request does,
+/// also when the request spells the namespace differently from how it is stored.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_table_names_the_refused_table_as_the_request_does(pool: PgPool) {
+    use lakekeeper::service::events::{EventListener, context::EntityField};
+    use lakekeeper_integration_tests::CapturingAuthzListener;
+
+    let (ctx, authz, ns_params, existing_location, _) = register_table_setup(pool).await;
+    let prefix = ns_params.prefix.clone().unwrap();
+    drop_table_helper(
+        ctx.clone(),
+        prefix.as_str(),
+        "reg_ns",
+        "existing",
+        Some(false),
+        false,
+    )
+    .await
+    .unwrap();
+    authz.block_action(&format!("table:{:?}", CatalogTableAction::GetMetadata));
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let err = CatalogServer::register_table(
+        NamespaceParameters {
+            prefix: Some(prefix.clone()),
+            namespace: NamespaceIdent::new("REG_NS".to_string()),
+        },
+        iceberg_ext::catalog::rest::RegisterTableRequest::builder()
+            .name("Adopted".to_string())
+            .metadata_location(existing_location)
+            .build(),
+        DataAccess::not_specified(),
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchTableException");
+
+    assert_eq!(listener.settled_counts(2, 1).await, (2, 1));
+    assert_eq!(
+        listener.failed_entity_fields(),
+        vec![vec![vec![
+            (EntityField::WarehouseId, prefix.as_str().to_string()),
+            (EntityField::Namespace, "REG_NS".to_string()),
+            (EntityField::Table, "Adopted".to_string()),
+        ]]]
+    );
+}
+
 /// A register that fails after its commit leaves the table registered. A replay with the same
 /// idempotency key returns what `loadTable` returns, and a retry without a key is a conflict.
 #[lakekeeper_storage_postgres::db_test]
@@ -4333,6 +4557,851 @@ async fn test_register_table_vends_read_only_to_a_reader(pool: PgPool) {
 #[lakekeeper_storage_postgres::db_test]
 async fn test_register_table_vends_nothing_without_read(pool: PgPool) {
     assert_register_vends_as_load(pool, &[CatalogTableAction::ReadData]).await;
+}
+
+/// A register decides what it vends on the table with the properties of the registered
+/// metadata file, as `loadTable` does: an authorizer that refuses tables by a property refuses
+/// both alike.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_table_decides_on_the_registered_properties(pool: PgPool) {
+    let (ctx, authz, ns_params, _, _) = register_table_setup(pool).await;
+    let prefix = ns_params.prefix.clone().unwrap();
+    let mut request = create_request(Some("restricted".to_string()), Some(false));
+    request.properties = Some(HashMap::from([(
+        "test.restricted".to_string(),
+        "yes".to_string(),
+    )]));
+    let created = CatalogServer::create_table(
+        ns_params.clone(),
+        request,
+        DataAccess::not_specified(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    drop_table_helper(
+        ctx.clone(),
+        prefix.as_str(),
+        "reg_ns",
+        "restricted",
+        Some(false),
+        false,
+    )
+    .await
+    .unwrap();
+    authz.deny_when_table_property("test.restricted");
+
+    let err = register(
+        &ctx,
+        &ns_params,
+        "adopted",
+        created.metadata_location.unwrap(),
+    )
+    .await
+    .expect_err("the registered table carries the refused property");
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
+    assert_eq!(err.error.r#type, "NoSuchTableException");
+    let warehouse_id = WarehouseId::from_str_or_internal(prefix.as_str()).unwrap();
+    assert!(table_exists(&ctx, warehouse_id, "reg_ns", "adopted").await);
+
+    let load_err = CatalogServer::load_table(
+        TableParameters {
+            prefix: Some(prefix),
+            table: TableIdent::new(ns_params.namespace, "adopted".to_string()),
+        },
+        LoadTableRequest::default(),
+        ctx,
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(load_err.error.code, err.error.code);
+    assert_eq!(load_err.error.r#type, err.error.r#type);
+    assert_eq!(load_err.error.message, err.error.message);
+}
+
+/// Registers the metadata file at `metadata_location` as table `name`, without overwrite.
+async fn register(
+    ctx: &ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    name: &str,
+    metadata_location: String,
+) -> lakekeeper::api::Result<LoadTableResult> {
+    register_as(
+        ctx,
+        ns_params,
+        RegisterTableRequest::builder()
+            .name(name.to_string())
+            .metadata_location(metadata_location)
+            .build(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+}
+
+/// Sends `request` with `request_metadata`.
+async fn register_as(
+    ctx: &ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    request: RegisterTableRequest,
+    request_metadata: RequestMetadata,
+) -> lakekeeper::api::Result<LoadTableResult> {
+    CatalogServer::register_table(
+        ns_params.clone(),
+        request,
+        DataAccess::not_specified(),
+        ctx.clone(),
+        request_metadata,
+    )
+    .await
+}
+
+/// A request of a user the catalog does not know. Writing the ownership of a table it creates
+/// fails under an authorizer that makes the creator of a table its owner.
+fn unknown_user() -> RequestMetadata {
+    RequestMetadataTestBuilder::builder()
+        .actor(Actor::Principal(UserId::new_unchecked(
+            "oidc",
+            "unknown-user-0000",
+        )))
+        .build()
+}
+
+/// A register of `metadata_location` as table `name` with overwrite.
+fn overwrite(name: &str, metadata_location: String) -> RegisterTableRequest {
+    RegisterTableRequest::builder()
+        .name(name.to_string())
+        .metadata_location(metadata_location)
+        .overwrite(true)
+        .build()
+}
+
+/// Creates table `name` in `reg_ns` and drops it again, keeping its files.
+async fn dropped_table(
+    ctx: &ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    name: &str,
+) -> LoadTableResult {
+    let prefix = ns_params.prefix.clone().unwrap();
+    let table = create_table_helper(ctx.clone(), prefix.as_str(), "reg_ns", name, false)
+        .await
+        .unwrap();
+    drop_table_helper(
+        ctx.clone(),
+        prefix.as_str(),
+        "reg_ns",
+        name,
+        Some(false),
+        false,
+    )
+    .await
+    .unwrap();
+    table
+}
+
+/// Writes `metadata` with the table location `location` to `metadata_location` in the
+/// in-memory storage.
+async fn write_metadata_with_location(
+    metadata: &TableMetadata,
+    location: &str,
+    metadata_location: &str,
+) {
+    let mut metadata = serde_json::to_value(metadata).unwrap();
+    metadata["location"] = location.into();
+    let io = memory_io_profile().file_io(None).await.unwrap();
+    io.write(
+        metadata_location,
+        serde_json::to_vec(&metadata).unwrap().into(),
+    )
+    .await
+    .unwrap();
+}
+
+/// A register with overwrite tells the authorizer of the new table and removes the replaced
+/// table from it.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_table_with_overwrite_replaces_the_table_in_the_authorizer(pool: PgPool) {
+    let (ctx, authz, ns_params, _, _) = register_table_setup(pool).await;
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let replaced = stored_table(&ctx, warehouse_id, "reg_ns", "existing").await;
+    let source = dropped_table(&ctx, &ns_params, "source").await;
+    let hooks_before = authz.table_hooks().len();
+
+    let registered = register_as(
+        &ctx,
+        &ns_params,
+        overwrite("existing", source.metadata_location.unwrap()),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        authz.table_hooks().split_off(hooks_before),
+        vec![
+            TableHook::Created(registered.metadata.uuid().into()),
+            TableHook::Deleted(replaced.unwrap().tabular_id),
+        ]
+    );
+}
+
+/// A register that fails after the authorizer's hook removes the new table from the authorizer
+/// again, and keeps the table it was to replace. Writing the ownership of the new table fails,
+/// see [`unknown_user`].
+#[lakekeeper_storage_postgres::db_test]
+async fn test_a_failed_register_removes_the_table_from_the_authorizer(pool: PgPool) {
+    let authz =
+        HidingAuthorizer::new().with_bootstrap_grants(&[(ResourceType::Table, &["ownership"])]);
+    let (ctx, authz, ns_params, _, _) = register_table_setup_with(pool, authz).await;
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let existing_id = stored_table(&ctx, warehouse_id, "reg_ns", "existing")
+        .await
+        .unwrap()
+        .tabular_id;
+    let other = dropped_table(&ctx, &ns_params, "other").await;
+    let hooks_before = authz.table_hooks().len();
+
+    let err = register_as(
+        &ctx,
+        &ns_params,
+        overwrite("existing", other.metadata_location.unwrap()),
+        unknown_user(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::BAD_REQUEST, "{err:?}");
+    assert_eq!(err.error.r#type, "GrantUserNotFound", "{err:?}");
+    let other_id: TableId = other.metadata.uuid().into();
+    assert_ne!(other_id, existing_id);
+    assert_eq!(
+        authz.table_hooks().split_off(hooks_before),
+        vec![TableHook::Created(other_id), TableHook::Deleted(other_id)]
+    );
+    let kept = stored_table(&ctx, warehouse_id, "reg_ns", "existing").await;
+    assert_eq!(kept.map(|table| table.tabular_id), Some(existing_id));
+}
+
+/// Registering the metadata file of a table over it keeps the table's id. A register of this
+/// kind that fails after the insert keeps the table, and the authorizer is neither told of the
+/// table nor told to remove it. Writing the ownership of the table fails, see
+/// [`unknown_user`].
+#[lakekeeper_storage_postgres::db_test]
+async fn test_a_failed_register_that_keeps_the_table_id_runs_no_hook(pool: PgPool) {
+    let authz =
+        HidingAuthorizer::new().with_bootstrap_grants(&[(ResourceType::Table, &["ownership"])]);
+    let (ctx, authz, ns_params, existing_location, _) =
+        register_table_setup_with(pool, authz).await;
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let existing_id = stored_table(&ctx, warehouse_id, "reg_ns", "existing")
+        .await
+        .unwrap()
+        .tabular_id;
+    let hooks_before = authz.table_hooks().len();
+
+    let err = register_as(
+        &ctx,
+        &ns_params,
+        overwrite("existing", existing_location),
+        unknown_user(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::BAD_REQUEST, "{err:?}");
+    assert_eq!(err.error.r#type, "GrantUserNotFound", "{err:?}");
+    assert_eq!(authz.table_hooks().split_off(hooks_before), Vec::new());
+    let kept = stored_table(&ctx, warehouse_id, "reg_ns", "existing").await;
+    assert_eq!(kept.map(|table| table.tabular_id), Some(existing_id));
+}
+
+/// A register that fails after the insert keeps the metadata file it names. Here the file is
+/// outside the table location, which is empty. Writing the ownership of the table fails, see
+/// [`unknown_user`].
+#[lakekeeper_storage_postgres::db_test]
+async fn test_a_failed_register_keeps_the_registered_metadata_file(pool: PgPool) {
+    let authz =
+        HidingAuthorizer::new().with_bootstrap_grants(&[(ResourceType::Table, &["ownership"])]);
+    let (ctx, _, ns_params, _, _) = register_table_setup_with(pool, authz).await;
+    let source = dropped_table(&ctx, &ns_params, "source").await;
+    let namespace_location = source.metadata.location().rsplit_once('/').unwrap().0;
+    let files = format!("{namespace_location}/{}", Uuid::now_v7());
+    let metadata_location = format!("{files}/registered.metadata.json");
+    write_metadata_with_location(
+        &source.metadata,
+        &format!("{namespace_location}/{}", Uuid::now_v7()),
+        &metadata_location,
+    )
+    .await;
+
+    let err = register_as(
+        &ctx,
+        &ns_params,
+        RegisterTableRequest::builder()
+            .name("registered".to_string())
+            .metadata_location(metadata_location.clone())
+            .build(),
+        unknown_user(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::BAD_REQUEST, "{err:?}");
+    assert_eq!(err.error.r#type, "GrantUserNotFound", "{err:?}");
+    assert_eq!(memory_files_under(&files).await, vec![metadata_location]);
+}
+
+/// Registers a metadata file over table `existing` of `reg_ns` with overwrite, while a rename
+/// of `existing` to `to` waits to commit. The register finds and authorizes the drop of
+/// `existing` under its old name, then waits for the renamed table, and the rename commits.
+/// Returns the context, the warehouse, the id of `existing` and the result of the register.
+async fn register_overwrite_during_a_rename(
+    pool: PgPool,
+    to: (&str, &str),
+) -> (
+    ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    WarehouseId,
+    TableId,
+    lakekeeper::api::Result<LoadTableResult>,
+) {
+    let (ctx, _, ns_params, _, _) = register_table_setup(pool.clone()).await;
+    let prefix = ns_params.prefix.clone().unwrap();
+    let warehouse_id = WarehouseId::from_str_or_internal(prefix.as_str()).unwrap();
+    create_ns(
+        ctx.clone(),
+        prefix.as_str().to_string(),
+        "other_ns".to_string(),
+    )
+    .await;
+    let source = dropped_table(&ctx, &ns_params, "source").await;
+    let existing = stored_table(&ctx, warehouse_id, "reg_ns", "existing")
+        .await
+        .unwrap();
+    let destination = TableIdent::new(NamespaceIdent::new(to.0.to_string()), to.1.to_string());
+    let destination_namespace_id = PostgresBackend::get_namespace(
+        warehouse_id,
+        destination.namespace.clone(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .namespace_id();
+    let mut rename =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    PostgresBackend::rename_tabular(
+        warehouse_id,
+        existing.tabular_id,
+        existing.namespace_id,
+        destination_namespace_id,
+        &existing.requested_ident,
+        &destination,
+        rename.transaction(),
+    )
+    .await
+    .unwrap();
+
+    let register = tokio::spawn({
+        let (ctx, ns_params) = (ctx.clone(), ns_params.clone());
+        let request = overwrite("existing", source.metadata_location.unwrap());
+        async move {
+            register_as(
+                &ctx,
+                &ns_params,
+                request,
+                RequestMetadata::new_unauthenticated(),
+            )
+            .await
+        }
+    });
+    wait_for_a_lock_wait(&pool).await;
+    rename.commit().await.unwrap();
+    let registered = register.await.unwrap();
+    (ctx, warehouse_id, existing.tabular_id, registered)
+}
+
+#[track_caller]
+fn assert_concurrent_update(registered: lakekeeper::api::Result<LoadTableResult>) {
+    let err = registered.unwrap_err();
+    assert_eq!(err.error.code, StatusCode::CONFLICT, "{err:?}");
+    assert_eq!(err.error.r#type, "ConcurrentUpdateError", "{err:?}");
+}
+
+/// A register with overwrite drops the replaced table only in the namespace and under the name
+/// it authorized the drop for. A table moved to another namespace in the meantime stays.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_with_overwrite_keeps_a_table_moved_after_the_authorization(pool: PgPool) {
+    let (ctx, warehouse_id, existing_id, registered) =
+        register_overwrite_during_a_rename(pool, ("other_ns", "existing")).await;
+    assert_concurrent_update(registered);
+    let moved = stored_table(&ctx, warehouse_id, "other_ns", "existing").await;
+    assert_eq!(moved.map(|table| table.tabular_id), Some(existing_id));
+    assert!(!table_exists(&ctx, warehouse_id, "reg_ns", "existing").await);
+}
+
+/// [`test_register_with_overwrite_keeps_a_table_moved_after_the_authorization`] for a table
+/// renamed in its namespace.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_with_overwrite_keeps_a_table_renamed_after_the_authorization(pool: PgPool) {
+    let (ctx, warehouse_id, existing_id, registered) =
+        register_overwrite_during_a_rename(pool, ("reg_ns", "renamed")).await;
+    assert_concurrent_update(registered);
+    let renamed = stored_table(&ctx, warehouse_id, "reg_ns", "renamed").await;
+    assert_eq!(renamed.map(|table| table.tabular_id), Some(existing_id));
+    assert!(!table_exists(&ctx, warehouse_id, "reg_ns", "existing").await);
+}
+
+/// A register with overwrite replaces the table also when the request spells its name in other
+/// upper and lower case.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_with_overwrite_replaces_a_table_named_in_other_case(pool: PgPool) {
+    let (ctx, _, ns_params, _, _) = register_table_setup(pool).await;
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let source = dropped_table(&ctx, &ns_params, "source").await;
+
+    let registered = register_as(
+        &ctx,
+        &ns_params,
+        overwrite("EXISTING", source.metadata_location.unwrap()),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(registered.metadata.uuid(), source.metadata.uuid());
+    let stored = stored_table(&ctx, warehouse_id, "reg_ns", "existing").await;
+    assert_eq!(
+        stored.map(|table| table.tabular_id),
+        Some(TableId::from(source.metadata.uuid()))
+    );
+}
+
+/// A table inserted and dropped without a commit leaves nothing behind: no table, no file at
+/// its location and no authorizer record.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_an_inserted_table_dropped_without_commit_leaves_nothing(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, _, ns_params, base_location) = table_test_setup_with(pool, authz.clone()).await;
+    let (warehouse, namespace_id) = warehouse_and_namespace_id(&ctx, &ns_params).await;
+    let warehouse_id = warehouse.warehouse_id;
+    let table_id = TableId::from(Uuid::now_v7());
+    let location = format!("{base_location}/{table_id}");
+    let table_metadata = create_table_request_into_table_metadata(
+        table_id,
+        CreateTableRequest {
+            location: Some(location.clone()),
+            ..create_request(Some("t".to_string()), Some(false))
+        },
+        &warehouse.allowed_format_versions,
+        warehouse.default_format_version,
+    )
+    .unwrap();
+    let metadata_location: Location =
+        format!("{location}/metadata/00000-{}.metadata.json", Uuid::now_v7())
+            .parse()
+            .unwrap();
+    let table_ident = TableIdent::new(ns_params.namespace.clone(), "t".to_string());
+    let storage = memory_io_profile().file_io(None).await.unwrap();
+
+    let inserted = InsertedTable::<PostgresBackend>::insert(
+        ctx.v1_state.catalog.clone(),
+        NewTable::builder()
+            .warehouse(&warehouse)
+            .namespace_id(namespace_id)
+            .table_ident(&table_ident)
+            .table_metadata(&table_metadata)
+            .files(TableFiles::Write {
+                storage: &storage,
+                metadata_location: Some(&metadata_location),
+            })
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted.table().tabular_id, table_id);
+    drop(inserted);
+
+    assert!(!table_exists(&ctx, warehouse_id, "ns1", "t").await);
+    assert_eq!(memory_files_under(&location).await, Vec::<String>::new());
+    assert_eq!(authz.table_hooks(), Vec::new());
+}
+
+/// Inserting a table refuses a property that a new table may not have.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_insert_refuses_an_invalid_property(pool: PgPool) {
+    let (ctx, _, ns_params, base_location) =
+        table_test_setup_with(pool, HidingAuthorizer::new()).await;
+    let (warehouse, namespace_id) = warehouse_and_namespace_id(&ctx, &ns_params).await;
+    let storage = memory_io_profile().file_io(None).await.unwrap();
+    let table_id = TableId::from(Uuid::now_v7());
+    let table_metadata = create_table_request_into_table_metadata(
+        table_id,
+        CreateTableRequest {
+            location: Some(format!("{base_location}/{table_id}")),
+            properties: Some(HashMap::from([(
+                "write.data.path".to_string(),
+                format!("{base_location}/elsewhere"),
+            )])),
+            ..create_request(Some("t".to_string()), Some(true))
+        },
+        &warehouse.allowed_format_versions,
+        warehouse.default_format_version,
+    )
+    .unwrap();
+    let table_ident = TableIdent::new(ns_params.namespace.clone(), "t".to_string());
+
+    let err = InsertedTable::<PostgresBackend>::insert(
+        ctx.v1_state.catalog.clone(),
+        NewTable::builder()
+            .warehouse(&warehouse)
+            .namespace_id(namespace_id)
+            .table_ident(&table_ident)
+            .table_metadata(&table_metadata)
+            .files(TableFiles::Write {
+                storage: &storage,
+                metadata_location: None,
+            })
+            .build(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::CONFLICT, "{err:?}");
+    assert_eq!(err.error.r#type, "FailedToSetProperties");
+    assert!(!table_exists(&ctx, warehouse.warehouse_id, "ns1", "t").await);
+}
+
+/// Inserting a table leaves the name to the caller: it creates a table under a name that a
+/// create refuses.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_insert_accepts_a_name_a_create_refuses(pool: PgPool) {
+    let (ctx, _, ns_params, base_location) =
+        table_test_setup_with(pool, HidingAuthorizer::new()).await;
+    let (warehouse, namespace_id) = warehouse_and_namespace_id(&ctx, &ns_params).await;
+    let storage = memory_io_profile().file_io(None).await.unwrap();
+    let name = "daily+sales";
+    let table_id = TableId::from(Uuid::now_v7());
+    let table_metadata = create_table_request_into_table_metadata(
+        table_id,
+        CreateTableRequest {
+            location: Some(format!("{base_location}/{table_id}")),
+            ..create_request(Some(name.to_string()), Some(true))
+        },
+        &warehouse.allowed_format_versions,
+        warehouse.default_format_version,
+    )
+    .unwrap();
+    let table_ident = TableIdent::new(ns_params.namespace.clone(), name.to_string());
+
+    let inserted = InsertedTable::<PostgresBackend>::insert(
+        ctx.v1_state.catalog.clone(),
+        NewTable::builder()
+            .warehouse(&warehouse)
+            .namespace_id(namespace_id)
+            .table_ident(&table_ident)
+            .table_metadata(&table_metadata)
+            .files(TableFiles::Write {
+                storage: &storage,
+                metadata_location: None,
+            })
+            .build(),
+    )
+    .await
+    .unwrap();
+    inserted
+        .commit(
+            &ctx.v1_state.authz,
+            &ctx.v1_state.events,
+            &Arc::new(RequestMetadata::new_unauthenticated()),
+        )
+        .await
+        .unwrap();
+
+    let stored = PostgresBackend::get_table_info(
+        warehouse.warehouse_id,
+        table_ident.clone(),
+        TabularListFlags::active_and_staged(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored.tabular_id, table_id);
+    assert_eq!(stored.canonical_ident, table_ident);
+    assert_eq!(stored.metadata_location, None);
+}
+
+/// Inserting a table refuses a metadata file outside the table location and leaves the object
+/// at that path as it is.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_insert_refuses_a_metadata_location_outside_the_table_location(pool: PgPool) {
+    let (ctx, _, ns_params, base_location) =
+        table_test_setup_with(pool, HidingAuthorizer::new()).await;
+    let (warehouse, namespace_id) = warehouse_and_namespace_id(&ctx, &ns_params).await;
+    let storage = memory_io_profile().file_io(None).await.unwrap();
+    let other_metadata_location: Location = format!(
+        "{base_location}/{}/metadata/00000-{}.metadata.json",
+        Uuid::now_v7(),
+        Uuid::now_v7()
+    )
+    .parse()
+    .unwrap();
+    let other_metadata = bytes::Bytes::from_static(b"{\"other\":true}");
+    storage
+        .write(other_metadata_location.as_str(), other_metadata.clone())
+        .await
+        .unwrap();
+    let table_id = TableId::from(Uuid::now_v7());
+    let location = format!("{base_location}/{table_id}");
+    let table_metadata = create_table_request_into_table_metadata(
+        table_id,
+        CreateTableRequest {
+            location: Some(location.clone()),
+            ..create_request(Some("t".to_string()), Some(false))
+        },
+        &warehouse.allowed_format_versions,
+        warehouse.default_format_version,
+    )
+    .unwrap();
+    let table_ident = TableIdent::new(ns_params.namespace.clone(), "t".to_string());
+
+    let err = InsertedTable::<PostgresBackend>::insert(
+        ctx.v1_state.catalog.clone(),
+        NewTable::builder()
+            .warehouse(&warehouse)
+            .namespace_id(namespace_id)
+            .table_ident(&table_ident)
+            .table_metadata(&table_metadata)
+            .files(TableFiles::Write {
+                storage: &storage,
+                metadata_location: Some(&other_metadata_location),
+            })
+            .build(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::BAD_REQUEST, "{err:?}");
+    assert_eq!(err.error.r#type, "InvalidLocation");
+    assert_eq!(
+        err.error.message,
+        format!(
+            "Metadata location {other_metadata_location} is not inside the table location {location}."
+        )
+    );
+    assert_eq!(
+        storage
+            .read_single(other_metadata_location.as_str())
+            .await
+            .unwrap(),
+        other_metadata
+    );
+    assert!(!table_exists(&ctx, warehouse.warehouse_id, "ns1", "t").await);
+}
+
+/// Inserting a table into an inactive warehouse fails as not found.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_insert_refuses_an_inactive_warehouse(pool: PgPool) {
+    let (ctx, _, ns_params, base_location) =
+        table_test_setup_with(pool.clone(), HidingAuthorizer::new()).await;
+    let (warehouse, namespace_id) = warehouse_and_namespace_id(&ctx, &ns_params).await;
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
+        .await
+        .unwrap();
+    let warehouse = PostgresBackend::set_warehouse_status(
+        warehouse.warehouse_id,
+        WarehouseStatus::Inactive,
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let storage = memory_io_profile().file_io(None).await.unwrap();
+    let table_id = TableId::from(Uuid::now_v7());
+    let table_metadata = create_table_request_into_table_metadata(
+        table_id,
+        CreateTableRequest {
+            location: Some(format!("{base_location}/{table_id}")),
+            ..create_request(Some("t".to_string()), Some(true))
+        },
+        &warehouse.allowed_format_versions,
+        warehouse.default_format_version,
+    )
+    .unwrap();
+    let table_ident = TableIdent::new(ns_params.namespace.clone(), "t".to_string());
+
+    let err = InsertedTable::<PostgresBackend>::insert(
+        ctx.v1_state.catalog.clone(),
+        NewTable::builder()
+            .warehouse(&warehouse)
+            .namespace_id(namespace_id)
+            .table_ident(&table_ident)
+            .table_metadata(&table_metadata)
+            .files(TableFiles::Write {
+                storage: &storage,
+                metadata_location: None,
+            })
+            .build(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::NOT_FOUND, "{err:?}");
+    assert_eq!(err.error.r#type, "WarehouseNotActive");
+    // Listings hide the tables of an inactive warehouse, so read the rows directly.
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tabular WHERE tabular_id = $1)")
+            .bind(*table_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!exists);
+}
+
+/// The warehouse and the id of the namespace `ns_params` names.
+async fn warehouse_and_namespace_id(
+    ctx: &ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+) -> (ArcResolvedWarehouse, NamespaceId) {
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let warehouse =
+        PostgresBackend::get_active_warehouse_by_id(warehouse_id, ctx.v1_state.catalog.clone())
+            .await
+            .unwrap()
+            .unwrap();
+    let namespace_id = PostgresBackend::get_namespace(
+        warehouse_id,
+        ns_params.namespace.clone(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .namespace_id();
+    (warehouse, namespace_id)
+}
+
+/// A request with a new idempotency key, and the record of that key for `endpoint`.
+fn with_new_key(endpoint: EndpointFlat) -> (RequestMetadata, IdempotencyInfo) {
+    let key = IdempotencyKey::parse(&Uuid::now_v7().to_string()).unwrap();
+    let mut request_metadata = RequestMetadata::new_unauthenticated();
+    request_metadata.with_idempotency_key(key);
+    let held = IdempotencyInfo::builder()
+        .key(key)
+        .endpoint(endpoint)
+        .http_status(StatusCode::OK)
+        .build();
+    (request_metadata, held)
+}
+
+/// Runs `request` while another transaction holds the idempotency key `held`, and commits that
+/// transaction once the request waits for the key.
+async fn while_the_key_is_held<T: Send + 'static>(
+    pool: &PgPool,
+    ctx: &ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    ns_params: &NamespaceParameters,
+    held: &IdempotencyInfo,
+    request: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let mut holder =
+        <PostgresBackend as CatalogStore>::Transaction::begin_write(ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    assert!(
+        PostgresBackend::try_insert_idempotency_key(warehouse_id, held, holder.transaction())
+            .await
+            .unwrap()
+    );
+    let request = tokio::spawn(request);
+    wait_for_a_lock_wait(pool).await;
+    holder.commit().await.unwrap();
+    request.await.unwrap()
+}
+
+#[track_caller]
+fn assert_request_in_progress(err: &IcebergErrorResponse) {
+    assert_eq!(err.error.code, StatusCode::CONFLICT, "{err:?}");
+    assert_eq!(err.error.r#type, "RequestInProgress", "{err:?}");
+}
+
+/// A create whose idempotency key another request holds fails before the authorizer learns of
+/// the table.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_table_with_a_held_idempotency_key_runs_no_hook(pool: PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, _, ns_params, _) = table_test_setup_with(pool.clone(), authz.clone()).await;
+    let hooks_before = authz.table_hooks().len();
+    let (request_metadata, held) = with_new_key(EndpointFlat::CatalogV1CreateTable);
+
+    let create = CatalogServer::create_table(
+        ns_params.clone(),
+        create_request(Some("created".to_string()), Some(false)),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        request_metadata,
+    );
+    let err = while_the_key_is_held(&pool, &ctx, &ns_params, &held, create)
+        .await
+        .unwrap_err();
+    assert_request_in_progress(&err);
+    assert_eq!(authz.table_hooks().split_off(hooks_before), Vec::new());
+}
+
+/// A create over a staged table removes the staged table from the authorizer.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_over_a_staged_table_removes_the_staged_table_from_the_authorizer(
+    pool: PgPool,
+) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, _, ns_params, _) = table_test_setup_with(pool, authz.clone()).await;
+    let prefix = ns_params.prefix.clone().unwrap();
+    let staged = create_table_helper(ctx.clone(), prefix.as_str(), "ns1", "t", true)
+        .await
+        .unwrap();
+    let hooks_before = authz.table_hooks().len();
+
+    let created = create_table_helper(ctx, prefix.as_str(), "ns1", "t", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        authz.table_hooks().split_off(hooks_before),
+        vec![
+            TableHook::Created(created.metadata.uuid().into()),
+            TableHook::Deleted(staged.metadata.uuid().into()),
+        ]
+    );
+}
+
+/// Registering a metadata file of a staged table under its name keeps the table and its record
+/// in the authorizer: the authorizer is neither told of it again nor told to remove it.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_registering_a_staged_table_keeps_its_authorizer_record(pool: PgPool) {
+    let (ctx, authz, ns_params, _, _) = register_table_setup(pool).await;
+    let prefix = ns_params.prefix.clone().unwrap();
+    let staged = create_table_helper(ctx.clone(), prefix.as_str(), "reg_ns", "t", true)
+        .await
+        .unwrap();
+    let metadata_location = format!(
+        "{}/metadata/00000-{}.metadata.json",
+        staged.metadata.location(),
+        Uuid::now_v7()
+    );
+    let io = memory_io_profile().file_io(None).await.unwrap();
+    io.write(
+        &metadata_location,
+        serde_json::to_vec(&*staged.metadata).unwrap().into(),
+    )
+    .await
+    .unwrap();
+    let hooks_before = authz.table_hooks().len();
+
+    let registered = register(&ctx, &ns_params, "t", metadata_location)
+        .await
+        .unwrap();
+    assert_eq!(registered.metadata.uuid(), staged.metadata.uuid());
+    assert_eq!(authz.table_hooks().split_off(hooks_before), Vec::new());
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -4744,6 +5813,44 @@ async fn test_register_table_enforces_the_format_version_policy(pg_pool: PgPool)
     register("registered_v2", FormatVersion::V2)
         .await
         .expect("a v2 file is allowed by the policy");
+}
+
+/// Register refuses a metadata file in the warehouse whose table location is outside the
+/// warehouse's storage.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_table_refuses_a_table_location_outside_the_warehouse(pool: PgPool) {
+    let (ctx, _, ns_params, _, _) = register_table_setup(pool).await;
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let mut base_location =
+        PostgresBackend::get_active_warehouse_by_id(warehouse_id, ctx.v1_state.catalog.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .storage_profile
+            .base_location()
+            .unwrap();
+    base_location.with_trailing_slash();
+    let source = dropped_table(&ctx, &ns_params, "source").await;
+    let metadata_location = format!(
+        "{}/metadata/outside.metadata.json",
+        source.metadata.location()
+    );
+    let outside = format!("memory://outside-{}/table", Uuid::now_v7());
+    write_metadata_with_location(&source.metadata, &outside, &metadata_location).await;
+
+    let err = register(&ctx, &ns_params, "registered", metadata_location)
+        .await
+        .unwrap_err();
+    assert_eq!(err.error.code, StatusCode::BAD_REQUEST, "{err:?}");
+    assert_eq!(err.error.r#type, "InvalidLocation", "{err:?}");
+    assert_eq!(
+        err.error.message,
+        format!(
+            "Location {outside} is not a valid sublocation of the storage profile {base_location}."
+        )
+    );
+    assert!(!table_exists(&ctx, warehouse_id, "reg_ns", "registered").await);
 }
 
 /// `data-access` on register is only observable against a storage profile that

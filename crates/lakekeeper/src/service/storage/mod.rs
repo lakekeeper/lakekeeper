@@ -3,13 +3,17 @@
 pub(crate) mod az;
 mod bucket_policy;
 mod cache;
+mod connection;
 mod cors;
 pub mod error;
 pub(crate) mod gcs;
 pub mod s3;
+mod settings;
 pub mod stackit;
 pub mod storage_layout;
 pub mod validation;
+#[cfg(test)]
+mod wire_format_tests;
 
 use std::{
     collections::HashMap,
@@ -17,10 +21,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub use az::{AzCredential, EndpointMode, GenericAdlsProfile, OneLakeProfile, TopLevelFolder};
+pub use az::{
+    AdlsConnection, AdlsStorageSettings, AzCredential, EndpointMode, GenericAdlsProfile,
+    OneLakeConnection, OneLakeProfile, OneLakeStorageSettings, TopLevelFolder,
+};
+pub use connection::StorageConnection;
+use connection::StorageConnectionBorrowed;
 pub(crate) use error::ValidationError;
 use error::{CredentialsError, TableConfigError, UpdateError};
-pub use gcs::{GcsCredential, GcsProfile, GcsServiceKey};
+pub use gcs::{GcsConnection, GcsCredential, GcsProfile, GcsServiceKey, GcsStorageSettings};
 use iceberg::{NamespaceIdent, TableIdent};
 // `rest::StorageCredential` is the response-side credential entry; `StorageCredential` in this
 // module is the warehouse's stored secret. Aliased to keep the two apart.
@@ -32,12 +41,14 @@ use iceberg_ext::{
 };
 use lakekeeper_io::{
     InvalidLocationError, LakekeeperStorage, Location, LocationParseError, StorageBackend,
-    adls::AdlsLocation, s3::S3Location,
+    adls::AdlsLocation,
 };
-pub use s3::{S3Credential, S3Flavor, S3Profile};
+pub use s3::{S3Connection, S3Credential, S3Flavor, S3Profile, S3StorageSettings};
 use serde::{Deserialize, Serialize};
+pub use settings::{StorageSettings, StorageSettingsPatch};
 pub use stackit::{
-    StackitAccessKeyCredential, StackitCredential, StackitProfile, StackitStorageService,
+    StackitAccessKeyCredential, StackitConnection, StackitCredential, StackitProfile,
+    StackitStorageService, StackitStorageSettings,
 };
 use uuid::Uuid;
 
@@ -122,8 +133,44 @@ enum StorageProfileBorrowed<'a> {
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub struct MemoryProfile {
+    #[serde(flatten)]
+    pub connection: MemoryConnection,
+    #[serde(flatten)]
+    pub settings: MemoryStorageSettings,
+}
+
+/// The location of an in-memory test warehouse.
+#[cfg(feature = "test-utils")]
+#[derive(
+    Debug, Hash, Clone, PartialEq, Eq, Serialize, Deserialize, typed_builder::TypedBuilder,
+)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct MemoryConnection {
     /// Base location for the local profile
     base_location: String,
+}
+
+#[cfg(feature = "test-utils")]
+impl MemoryConnection {
+    fn base_location(&self) -> Result<Location, InvalidLocationError> {
+        Location::from_str(&self.base_location).map_err(|_| {
+            InvalidLocationError::new(
+                self.base_location.clone(),
+                "Invalid base location for memory profile".to_string(),
+            )
+        })
+    }
+}
+
+/// Settings of an in-memory test warehouse.
+#[cfg(feature = "test-utils")]
+#[derive(
+    Debug, Hash, Clone, PartialEq, Eq, Serialize, Deserialize, typed_builder::TypedBuilder,
+)]
+#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub struct MemoryStorageSettings {
     /// Storage layout for namespace and tabular paths.
     #[serde(default)]
     #[builder(default, setter(strip_option))]
@@ -295,6 +342,32 @@ impl StorageProfile {
         }
     }
 
+    /// The connection part of this profile: where the warehouse stores its data and how
+    /// Lakekeeper connects to that storage.
+    #[must_use]
+    pub fn connection(&self) -> StorageConnection {
+        self.borrowed_connection().into()
+    }
+
+    /// The connection of the profile, borrowed.
+    fn borrowed_connection(&self) -> StorageConnectionBorrowed<'_> {
+        match self {
+            StorageProfile::S3(profile) => StorageConnectionBorrowed::S3(&profile.connection),
+            StorageProfile::Stackit(profile) => {
+                StorageConnectionBorrowed::Stackit(&profile.connection)
+            }
+            StorageProfile::Adls(profile) => StorageConnectionBorrowed::Adls(&profile.connection),
+            StorageProfile::OneLake(profile) => {
+                StorageConnectionBorrowed::OneLake(&profile.connection)
+            }
+            StorageProfile::Gcs(profile) => StorageConnectionBorrowed::Gcs(&profile.connection),
+            #[cfg(feature = "test-utils")]
+            StorageProfile::Memory(profile) => {
+                StorageConnectionBorrowed::Memory(&profile.connection)
+            }
+        }
+    }
+
     /// Update this profile with the other profile.
     /// Fails if this is an incompatible update, such as changing the location.
     ///
@@ -337,55 +410,12 @@ impl StorageProfile {
         secret: Option<&StorageCredential>,
     ) -> Result<StorageBackend, CredentialsError> {
         match self {
+            // An S3 profile adds the rule for `sts-role-arn` to the rules of its connection.
             StorageProfile::S3(profile) => profile
-                .lakekeeper_io(
-                    secret
-                        .map(|s| s.try_to_s3())
-                        .transpose()
-                        .map_err(CredentialsError::from)?,
-                )
+                .lakekeeper_io(credential_as(secret, StorageCredential::try_to_s3)?)
                 .await
                 .map(Into::into),
-            StorageProfile::Stackit(profile) => profile
-                .lakekeeper_io(
-                    secret
-                        .map(|s| s.try_to_stackit())
-                        .transpose()
-                        .map_err(CredentialsError::from)?,
-                )
-                .await
-                .map(Into::into),
-            StorageProfile::Adls(profile) => profile
-                .lakekeeper_io(
-                    secret
-                        .map(|s| s.try_to_az())
-                        .ok_or_else(|| CredentialsError::MissingCredential("adls".to_string()))?
-                        .map_err(CredentialsError::from)?,
-                )
-                .await
-                .map(Into::into),
-            StorageProfile::OneLake(profile) => profile
-                .lakekeeper_io(
-                    secret
-                        .map(|s| s.try_to_az())
-                        .ok_or_else(|| CredentialsError::MissingCredential("onelake".to_string()))?
-                        .map_err(CredentialsError::from)?,
-                )
-                .await
-                .map(Into::into),
-            StorageProfile::Gcs(prof) => prof
-                .lakekeeper_io(
-                    secret
-                        .map(|s| s.try_to_gcs())
-                        .ok_or_else(|| CredentialsError::MissingCredential("gcs".to_string()))?
-                        .map_err(CredentialsError::from)?,
-                )
-                .await
-                .map(Into::into),
-            #[cfg(feature = "test-utils")]
-            StorageProfile::Memory(_) => Ok(StorageBackend::Memory(
-                lakekeeper_io::memory::MemoryStorage::new(),
-            )),
+            _ => self.borrowed_connection().file_io(secret).await,
         }
     }
 
@@ -394,27 +424,15 @@ impl StorageProfile {
     /// # Errors
     /// Can fail for un-normalized profiles.
     pub fn base_location(&self) -> Result<Location, InvalidLocationError> {
-        match self {
-            StorageProfile::S3(profile) => profile.base_location().map(S3Location::into_location),
-            StorageProfile::Stackit(profile) => profile.base_location(),
-            StorageProfile::Adls(profile) => profile.base_location(),
-            StorageProfile::OneLake(profile) => profile.base_location(),
-            StorageProfile::Gcs(profile) => profile.base_location(),
-            #[cfg(feature = "test-utils")]
-            StorageProfile::Memory(profile) => Ok(Location::from_str(&profile.base_location)
-                .map_err(|_| {
-                    InvalidLocationError::new(
-                        profile.base_location.clone(),
-                        "Invalid base location for memory profile".to_string(),
-                    )
-                })?),
-        }
+        self.borrowed_connection().base_location()
     }
 
     /// Get the default location for the namespace.
     ///
     /// # Errors
-    /// Fails if the `key_prefix` is not valid for S3 URLs.
+    /// Fails if the `key_prefix` is not valid for S3 URLs, or if an ADLS or
+    /// `OneLake` location fails the ADLS path checks, such as a segment that
+    /// ends with a dot.
     pub fn default_namespace_location(
         &self,
         namespace_path: &NamespacePath,
@@ -425,20 +443,15 @@ impl StorageProfile {
 
         let segments = layout.render_namespace_path(namespace_path);
         base_location.extend(segments);
+        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_)) {
+            AdlsLocation::try_from_location(&base_location, true)?;
+        }
         Ok(base_location)
     }
 
     #[must_use]
     pub fn storage_type(&self) -> &'static str {
-        match self {
-            StorageProfile::S3(_) => "s3",
-            StorageProfile::Stackit(_) => "stackit",
-            StorageProfile::Adls(_) => "adls",
-            StorageProfile::OneLake(_) => "onelake",
-            StorageProfile::Gcs(_) => "gcs",
-            #[cfg(feature = "test-utils")]
-            StorageProfile::Memory(_) => "memory",
-        }
+        self.borrowed_connection().storage_type()
     }
 
     /// Whether [`Self::generate_table_config`] for `data_access` may vend
@@ -493,10 +506,7 @@ impl StorageProfile {
                 profile
                     .generate_table_config(
                         data_access,
-                        secret
-                            .map(|s| s.try_to_stackit())
-                            .transpose()
-                            .map_err(CredentialsError::from)?,
+                        credential_as(secret, StorageCredential::try_to_stackit)?,
                         stc_request,
                         tabular_info,
                         request_metadata,
@@ -507,10 +517,7 @@ impl StorageProfile {
                 profile
                     .generate_table_config(
                         data_access,
-                        secret
-                            .map(|s| s.try_to_s3())
-                            .transpose()
-                            .map_err(CredentialsError::from)?,
+                        credential_as(secret, StorageCredential::try_to_s3)?,
                         stc_request,
                         tabular_info,
                         request_metadata,
@@ -521,10 +528,7 @@ impl StorageProfile {
                 profile
                     .generate_table_config(
                         data_access,
-                        secret
-                            .ok_or_else(|| CredentialsError::MissingCredential("adls".to_string()))?
-                            .try_to_az()
-                            .map_err(CredentialsError::from)?,
+                        required_credential_as(secret, "adls", StorageCredential::try_to_az)?,
                         stc_request,
                         tabular_info,
                         request_metadata,
@@ -535,12 +539,7 @@ impl StorageProfile {
                 profile
                     .generate_table_config(
                         data_access,
-                        secret
-                            .ok_or_else(|| {
-                                CredentialsError::MissingCredential("onelake".to_string())
-                            })?
-                            .try_to_az()
-                            .map_err(CredentialsError::from)?,
+                        required_credential_as(secret, "onelake", StorageCredential::try_to_az)?,
                         stc_request,
                         tabular_info,
                         request_metadata,
@@ -551,13 +550,7 @@ impl StorageProfile {
                 profile
                     .generate_table_config(
                         data_access,
-                        secret
-                            .map(|s| s.try_to_gcs())
-                            .transpose()
-                            .map_err(CredentialsError::from)?
-                            .ok_or_else(|| {
-                                CredentialsError::MissingCredential("gcs".to_string())
-                            })?,
+                        required_credential_as(secret, "gcs", StorageCredential::try_to_gcs)?,
                         &stc_request,
                         tabular_info,
                         request_metadata,
@@ -583,8 +576,33 @@ impl StorageProfile {
         &mut self,
         credential: Option<&StorageCredential>,
     ) -> Result<(), ValidationError> {
+        // ------------- Profile specific validations -------------
+        match self {
+            StorageProfile::S3(profile) => {
+                profile.normalize(credential_as(credential, StorageCredential::try_to_s3)?)
+            }
+            StorageProfile::Stackit(prof) => prof.normalize(credential_as(
+                credential,
+                StorageCredential::try_to_stackit,
+            )?),
+            StorageProfile::Adls(prof) => {
+                credential_as(credential, StorageCredential::try_to_az)?;
+                prof.normalize()
+            }
+            StorageProfile::OneLake(prof) => {
+                prof.normalize(credential_as(credential, StorageCredential::try_to_az)?)
+            }
+            StorageProfile::Gcs(profile) => {
+                credential_as(credential, StorageCredential::try_to_gcs)?;
+                profile.normalize()
+            }
+            #[cfg(feature = "test-utils")]
+            StorageProfile::Memory(_) => Ok(()),
+        }?;
+
         // ------------- Common validations -------------
-        // Test if we can generate a default namespace location
+        // Test if we can generate a default namespace and tabular location from
+        // the normalized profile
         let namespace_path = NamespacePath::new(vec![NamespaceNameContext {
             name: "test_namespace".to_string(),
             uuid: Uuid::now_v7(),
@@ -594,45 +612,11 @@ impl StorageProfile {
             name: "test_tabular".to_string(),
             uuid: Uuid::now_v7(),
         };
-        let _ = self.default_tabular_location(&ns_location, &tabular_name_context);
-
-        // ------------- Profile specific validations -------------
-        match self {
-            StorageProfile::S3(profile) => profile.normalize(
-                credential
-                    .map(|s| s.try_to_s3())
-                    .transpose()
-                    .map_err(CredentialsError::from)?,
-            ),
-            StorageProfile::Stackit(prof) => prof.normalize(
-                credential
-                    .map(|s| s.try_to_stackit())
-                    .transpose()
-                    .map_err(CredentialsError::from)?,
-            ),
-            StorageProfile::Adls(prof) => {
-                credential
-                    .map(StorageCredential::try_to_az)
-                    .transpose()
-                    .map_err(CredentialsError::from)?;
-                prof.normalize()
-            }
-            StorageProfile::OneLake(prof) => prof.normalize(
-                credential
-                    .map(|s| s.try_to_az())
-                    .transpose()
-                    .map_err(CredentialsError::from)?,
-            ),
-            StorageProfile::Gcs(profile) => {
-                credential
-                    .map(StorageCredential::try_to_gcs)
-                    .transpose()
-                    .map_err(CredentialsError::from)?;
-                profile.normalize()
-            }
-            #[cfg(feature = "test-utils")]
-            StorageProfile::Memory(_) => Ok(()),
+        let tabular_location = self.default_tabular_location(&ns_location, &tabular_name_context);
+        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_)) {
+            AdlsLocation::try_from_location(&tabular_location, true)?;
         }
+        Ok(())
     }
 
     /// Checks the server's rules for `credential` with this profile, without contacting storage.
@@ -644,37 +628,11 @@ impl StorageProfile {
         &self,
         credential: Option<&StorageCredential>,
     ) -> Result<(), ValidationError> {
-        match self {
-            StorageProfile::S3(profile) => Ok(profile.check_credential(
-                credential
-                    .map(|s| s.try_to_s3())
-                    .transpose()
-                    .map_err(CredentialsError::from)?,
-            )?),
-            StorageProfile::Stackit(_) => {
-                credential
-                    .map(StorageCredential::try_to_stackit)
-                    .transpose()
-                    .map_err(CredentialsError::from)?;
-                Ok(())
-            }
-            StorageProfile::Adls(_) | StorageProfile::OneLake(_) => {
-                credential
-                    .map(StorageCredential::try_to_az)
-                    .transpose()
-                    .map_err(CredentialsError::from)?;
-                Ok(())
-            }
-            StorageProfile::Gcs(_) => {
-                credential
-                    .map(StorageCredential::try_to_gcs)
-                    .transpose()
-                    .map_err(CredentialsError::from)?;
-                Ok(())
-            }
-            #[cfg(feature = "test-utils")]
-            StorageProfile::Memory(_) => Ok(()),
+        // An S3 profile adds the rule for `sts-role-arn` to the rules of its connection.
+        if let StorageProfile::S3(profile) = self {
+            profile.check_credential(credential_as(credential, StorageCredential::try_to_s3)?)?;
         }
+        self.borrowed_connection().check_credential(credential)
     }
 
     /// Validate physical access.
@@ -839,47 +797,20 @@ impl StorageProfile {
         report.build()
     }
 
-    /// The hosts this profile sets for Lakekeeper to connect to. Hosts that the storage
-    /// type fixes, such as those of AWS, Azure and Google, are not included.
+    /// The hosts this profile sets for Lakekeeper to connect to, see
+    /// [`StorageConnection::configured_hosts`].
     fn configured_hosts(&self) -> Vec<url::Host> {
-        let host_of = |url: &Option<url::Url>| {
-            url.as_ref()
-                .and_then(url::Url::host)
-                .map(|host| host.to_owned())
-        };
-        let mut hosts: Vec<url::Host> = match self {
-            StorageProfile::S3(profile) => profile.endpoint_hosts(),
-            StorageProfile::Stackit(profile) if profile.endpoint.is_some() => profile
-                .to_s3()
-                .map(|profile| profile.endpoint_hosts())
-                .unwrap_or_default(),
-            StorageProfile::Stackit(_) => Vec::new(),
-            StorageProfile::Adls(profile) => profile
-                .custom_account_host()
-                .map(url::Host::Domain)
-                .into_iter()
-                .chain(host_of(&profile.authority_host))
-                .collect(),
-            StorageProfile::OneLake(profile) => {
-                host_of(&profile.authority_host).into_iter().collect()
-            }
-            StorageProfile::Gcs(_) => Vec::new(),
-            #[cfg(feature = "test-utils")]
-            StorageProfile::Memory(_) => Vec::new(),
-        };
-        // An S3 profile often uses the same host for the bucket, the endpoint and STS.
-        hosts.dedup();
-        hosts
+        self.borrowed_connection().configured_hosts()
     }
 
     /// Whether the profile vends temporary credentials to clients.
     fn credential_vending_enabled(&self) -> bool {
         match self {
-            StorageProfile::S3(profile) => profile.sts_enabled,
-            StorageProfile::Stackit(profile) => profile.sts_enabled,
-            StorageProfile::Adls(profile) => profile.sas_enabled,
-            StorageProfile::OneLake(profile) => profile.sas_enabled,
-            StorageProfile::Gcs(profile) => profile.sts_enabled,
+            StorageProfile::S3(profile) => profile.settings.sts_enabled,
+            StorageProfile::Stackit(profile) => profile.settings.sts_enabled,
+            StorageProfile::Adls(profile) => profile.settings.sas_enabled,
+            StorageProfile::OneLake(profile) => profile.settings.sas_enabled,
+            StorageProfile::Gcs(profile) => profile.settings.sts_enabled,
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => false,
         }
@@ -1016,7 +947,11 @@ impl StorageProfile {
             namespace_id: NamespaceId::new_random(),
             namespace_version: NamespaceVersion::new(0),
             warehouse_version: WarehouseVersion::new(0),
-            tabular_ident: TableIdent::new(
+            requested_ident: TableIdent::new(
+                NamespaceIdent::new("vended-test".to_string()),
+                "tbl".to_string(),
+            ),
+            canonical_ident: TableIdent::new(
                 NamespaceIdent::new("vended-test".to_string()),
                 "tbl".to_string(),
             ),
@@ -1159,6 +1094,7 @@ impl StorageProfile {
             StorageProfile::Adls(profile) => {
                 tracing::debug!("Building ADLS storage from vended credentials.");
                 profile
+                    .connection
                     .lakekeeper_io_from_vended_table_config(&tbl_config.config)
                     .await?
                     .into()
@@ -1172,6 +1108,7 @@ impl StorageProfile {
             StorageProfile::OneLake(profile) => {
                 tracing::debug!("Building `OneLake` storage from vended credentials.");
                 profile
+                    .connection
                     .lakekeeper_io_from_vended_table_config(&tbl_config.config)
                     .await?
                     .into()
@@ -1343,30 +1280,8 @@ impl StorageProfile {
     /// with the given storage profile.
     /// This check is only an indication and does not guarantee no overlap.
     pub fn is_overlapping_location(&self, other: &StorageProfile) -> bool {
-        match (self, other) {
-            (StorageProfile::S3(profile), StorageProfile::S3(other_profile)) => {
-                profile.is_overlapping_location(other_profile)
-            }
-            (StorageProfile::Stackit(profile), StorageProfile::Stackit(other_profile)) => {
-                profile.is_overlapping_location(other_profile)
-            }
-            // An S3 profile can name a STACKIT bucket. An un-normalized STACKIT profile cannot be
-            // proven disjoint, as between two STACKIT profiles.
-            (StorageProfile::S3(s3), StorageProfile::Stackit(stackit))
-            | (StorageProfile::Stackit(stackit), StorageProfile::S3(s3)) => stackit
-                .to_s3()
-                .map_or(true, |stackit| s3.is_overlapping_location(&stackit)),
-            (StorageProfile::Adls(profile), StorageProfile::Adls(other_profile)) => {
-                profile.is_overlapping_location(other_profile)
-            }
-            (StorageProfile::OneLake(profile), StorageProfile::OneLake(other_profile)) => {
-                profile.is_overlapping_location(other_profile)
-            }
-            (StorageProfile::Gcs(profile), StorageProfile::Gcs(other_profile)) => {
-                profile.is_overlapping_location(other_profile)
-            }
-            _ => false,
-        }
+        self.borrowed_connection()
+            .is_overlapping_location(other.borrowed_connection())
     }
 
     #[must_use]
@@ -1374,17 +1289,28 @@ impl StorageProfile {
     ///
     /// Allowed locations are sublocation of the base location.
     pub fn is_allowed_location(&self, other: &Location) -> bool {
-        let Some(mut base_location) = self.base_location().ok() else {
-            return false;
-        };
+        self.require_allowed_location(other).is_ok()
+    }
+
+    /// Require that the location is allowed for the storage profile: below its base location,
+    /// with a scheme the profile accepts and a path its storage can address.
+    ///
+    /// # Errors
+    /// Fails with `InvalidLocation`, naming the reason, if the location is not allowed.
+    pub fn require_allowed_location(&self, other: &Location) -> Result<(), ErrorModel> {
+        let invalid = |message: String| ErrorModel::bad_request(message, "InvalidLocation", None);
+        let mut base_location = self
+            .base_location()
+            .map_err(|e| ErrorModel::from(ValidationError::from(e)))?;
 
         if let StorageProfile::S3(profile) = self {
             // For s3 locations we allow optionally in addition to s3:// prefixes
             // also s3a:// and other custom variants.
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
-                tracing::debug!("Scheme {other_scheme} is not allowed for S3 profile.",);
-                return false;
+                return Err(invalid(format!(
+                    "Location {other} uses the scheme `{other_scheme}`, which the S3 storage profile does not allow."
+                )));
             }
             if other_scheme != base_location.scheme() {
                 base_location.set_scheme_unchecked_mut(other_scheme);
@@ -1394,8 +1320,9 @@ impl StorageProfile {
         if let StorageProfile::Adls(profile) = self {
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
-                tracing::debug!("Scheme {other_scheme} is not allowed for ADLS profile.",);
-                return false;
+                return Err(invalid(format!(
+                    "Location {other} uses the scheme `{other_scheme}`, which the ADLS storage profile does not allow."
+                )));
             }
             if other_scheme != base_location.scheme() {
                 base_location.set_scheme_unchecked_mut(other_scheme);
@@ -1405,8 +1332,9 @@ impl StorageProfile {
         if let StorageProfile::OneLake(profile) = self {
             let other_scheme = other.scheme();
             if !profile.is_allowed_schema(other_scheme) {
-                tracing::debug!("Scheme {other_scheme} is not allowed for `OneLake` profile.",);
-                return false;
+                return Err(invalid(format!(
+                    "Location {other} uses the scheme `{other_scheme}`, which the `OneLake` storage profile does not allow."
+                )));
             }
             // OneLake collapses any `%XX` escape in the blob path to its
             // decoded character somewhere in its request-handling pipeline.
@@ -1414,51 +1342,24 @@ impl StorageProfile {
             // collapsed form, so vended SAS for such paths fails with
             // `401 Access token validation failed`. Reject up-front rather
             // than create unreachable tables.
-            for seg in other.path_segments() {
-                if seg.contains('%') {
-                    tracing::debug!(
-                        "OneLake path segment `{seg}` contains `%` which OneLake \
-                         silently collapses, breaking vended-credentials access. \
-                         Reject up-front."
-                    );
-                    return false;
-                }
+            if let Some(segment) = other.path_segments().into_iter().find(|s| s.contains('%')) {
+                return Err(invalid(format!(
+                    "Location {other} has the path segment `{segment}` with a `%`: `OneLake` decodes `%XX` escapes, so vended credentials would not work for it."
+                )));
             }
             // Base location is always `abfss://` for OneLake; no scheme rewrite needed.
         }
 
-        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_))
-            && let Err(e) = AdlsLocation::try_from_location(other, true)
-        {
-            tracing::debug!("Location {other} is not usable on ADLS: {e}");
-            return false;
+        if matches!(self, StorageProfile::Adls(_) | StorageProfile::OneLake(_)) {
+            AdlsLocation::try_from_location(other, true)
+                .map_err(|e| ErrorModel::from(ValidationError::from(e)))?;
         }
 
         base_location.with_trailing_slash();
-        if other == &base_location {
-            return false;
-        }
-
-        other.is_sublocation_of(&base_location)
-    }
-
-    /// Require that the location is allowed for the storage profile.
-    ///
-    /// # Errors
-    /// Fails if the provided location is not a sublocation of the base location.
-    pub fn require_allowed_location(&self, other: &Location) -> Result<(), ErrorModel> {
-        if !self.is_allowed_location(other) {
-            let base_location = self
-                .base_location()
-                .ok()
-                .map_or(String::new(), |l| l.to_string());
-            return Err(ErrorModel::bad_request(
-                format!(
-                    "Provided location {other} is not a valid sublocation of the storage profile {base_location}."
-                ),
-                "InvalidLocation",
-                None,
-            ));
+        if other == &base_location || !other.is_sublocation_of(&base_location) {
+            return Err(invalid(format!(
+                "Location {other} is not a valid sublocation of the storage profile {base_location}."
+            )));
         }
         Ok(())
     }
@@ -1501,13 +1402,13 @@ impl StorageProfile {
     #[must_use]
     pub fn layout(&self) -> Option<&StorageLayout> {
         match self {
-            StorageProfile::S3(profile) => profile.storage_layout.as_ref(),
-            StorageProfile::Stackit(profile) => profile.storage_layout.as_ref(),
-            StorageProfile::Adls(profile) => profile.storage_layout.as_ref(),
-            StorageProfile::OneLake(profile) => profile.storage_layout.as_ref(),
-            StorageProfile::Gcs(profile) => profile.storage_layout.as_ref(),
+            StorageProfile::S3(profile) => profile.settings.storage_layout.as_ref(),
+            StorageProfile::Stackit(profile) => profile.settings.storage_layout.as_ref(),
+            StorageProfile::Adls(profile) => profile.settings.storage_layout.as_ref(),
+            StorageProfile::OneLake(profile) => profile.settings.storage_layout.as_ref(),
+            StorageProfile::Gcs(profile) => profile.settings.storage_layout.as_ref(),
             #[cfg(feature = "test-utils")]
-            StorageProfile::Memory(profile) => profile.storage_layout.as_ref(),
+            StorageProfile::Memory(profile) => profile.settings.storage_layout.as_ref(),
         }
     }
 }
@@ -1516,12 +1417,16 @@ impl StorageProfile {
 impl Default for MemoryProfile {
     fn default() -> Self {
         Self {
-            base_location: <Location as std::str::FromStr>::from_str(
-                format!("memory://test-{}", uuid::Uuid::new_v4()).as_str(),
-            )
-            .expect("Failed to create temporary directory location")
-            .to_string(),
-            storage_layout: None,
+            connection: MemoryConnection {
+                base_location: <Location as std::str::FromStr>::from_str(
+                    format!("memory://test-{}", uuid::Uuid::new_v4()).as_str(),
+                )
+                .expect("Failed to create temporary directory location")
+                .to_string(),
+            },
+            settings: MemoryStorageSettings {
+                storage_layout: None,
+            },
         }
     }
 }
@@ -1793,6 +1698,33 @@ impl StorageCredential {
     }
 }
 
+/// `credential` read with `as_type`, such as [`StorageCredential::try_to_s3`].
+///
+/// # Errors
+/// Fails if `credential` belongs to another storage type.
+fn credential_as<'a, T>(
+    credential: Option<&'a StorageCredential>,
+    as_type: fn(&'a StorageCredential) -> Result<&'a T, UnexpectedStorageType>,
+) -> Result<Option<&'a T>, CredentialsError> {
+    credential
+        .map(as_type)
+        .transpose()
+        .map_err(CredentialsError::from)
+}
+
+/// [`credential_as`] for a storage type that needs a credential.
+///
+/// # Errors
+/// Fails if `credential` is missing or belongs to another storage type.
+fn required_credential_as<'a, T>(
+    credential: Option<&'a StorageCredential>,
+    storage_type: &str,
+    as_type: fn(&'a StorageCredential) -> Result<&'a T, UnexpectedStorageType>,
+) -> Result<&'a T, CredentialsError> {
+    credential_as(credential, as_type)?
+        .ok_or_else(|| CredentialsError::MissingCredential(storage_type.to_string()))
+}
+
 pub fn join_location(
     prefix: &str,
     path: &str,
@@ -1835,13 +1767,17 @@ mod validate_access_report_tests {
     /// every request fails. Exercises the failure branch without a live backend.
     fn unreachable_s3_profile() -> (StorageProfile, StorageCredential) {
         let profile: StorageProfile = S3Profile::builder()
-            .bucket("test-bucket".to_string())
-            .key_prefix("validation".to_string())
-            .region("local".to_string())
-            .endpoint("http://127.0.0.1:1".parse().expect("valid url"))
-            .path_style_access(true)
-            .sts_enabled(false)
-            .flavor(S3Flavor::S3Compat)
+            .connection(
+                S3Connection::builder()
+                    .bucket("test-bucket".to_string())
+                    .key_prefix("validation".to_string())
+                    .region("local".to_string())
+                    .endpoint("http://127.0.0.1:1".parse().expect("valid url"))
+                    .path_style_access(true)
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build()
             .into();
         let credential: StorageCredential = S3Credential::AccessKey(S3AccessKeyCredential {
@@ -1876,7 +1812,7 @@ mod validate_access_report_tests {
         let StorageProfile::S3(mut profile) = profile else {
             unreachable!()
         };
-        profile.endpoint = Some(format!("http://{addr}").parse().unwrap());
+        profile.connection.endpoint = Some(format!("http://{addr}").parse().unwrap());
         (profile.into(), credential)
     }
 
@@ -1961,13 +1897,17 @@ mod validate_access_report_tests {
     fn configured_hosts_name_each_host_once() {
         let s3 = |path_style_access: bool| -> StorageProfile {
             S3Profile::builder()
-                .bucket("test-bucket".to_string())
-                .region("local".to_string())
-                .endpoint("https://minio.example.com:9000".parse().unwrap())
-                .sts_endpoint("https://minio.example.com:9000/sts".parse().unwrap())
-                .sts_enabled(true)
-                .path_style_access(path_style_access)
-                .flavor(S3Flavor::S3Compat)
+                .connection(
+                    S3Connection::builder()
+                        .bucket("test-bucket".to_string())
+                        .region("local".to_string())
+                        .endpoint("https://minio.example.com:9000".parse().unwrap())
+                        .sts_endpoint("https://minio.example.com:9000/sts".parse().unwrap())
+                        .path_style_access(path_style_access)
+                        .flavor(S3Flavor::S3Compat)
+                        .build(),
+                )
+                .settings(S3StorageSettings::builder().sts_enabled(true).build())
                 .build()
                 .into()
         };
@@ -1983,15 +1923,19 @@ mod validate_access_report_tests {
         );
 
         let adls: StorageProfile = GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: None,
-            account_name: "account".to_string(),
-            authority_host: Some("https://login.example.com".parse().unwrap()),
-            host: Some("dfs.example.com".to_string()),
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: None,
+                account_name: "account".to_string(),
+                authority_host: Some("https://login.example.com".parse().unwrap()),
+                host: Some("dfs.example.com".to_string()),
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         }
         .into();
         assert_eq!(
@@ -2026,7 +1970,7 @@ mod validate_access_report_tests {
         let (mut profile, credential) = unreachable_s3_profile();
         // The SQL page, and so the CORS check, needs vended credentials.
         if let StorageProfile::S3(s3) = &mut profile {
-            s3.sts_enabled = true;
+            s3.settings.sts_enabled = true;
         }
         profile
             .normalize(Some(&credential))
@@ -2120,12 +2064,17 @@ mod validate_access_report_tests {
     async fn backend_init_failure_skips_the_bucket_access_check() {
         let profile = StorageProfile::Stackit(
             super::stackit::StackitProfile::builder()
-                .bucket("my-bucket".to_string())
-                .region("eu01".to_string())
+                .connection(
+                    StackitConnection::builder()
+                        .bucket("my-bucket".to_string())
+                        .region("eu01".to_string())
+                        .build(),
+                )
                 .credentials_group_urn(
                     "urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3"
                         .to_string(),
                 )
+                .settings(StackitStorageSettings::builder().build())
                 .build(),
         );
         let wrong_credential: StorageCredential = AzCredential::SharedAccessKey {
@@ -2219,23 +2168,32 @@ mod tests {
     #[test]
     fn an_s3_and_a_stackit_profile_of_one_bucket_overlap() {
         let stackit: StorageProfile = StackitProfile::builder()
-            .bucket("b".to_string())
-            .region("eu01".to_string())
-            .key_prefix("wh".to_string())
+            .connection(
+                StackitConnection::builder()
+                    .bucket("b".to_string())
+                    .region("eu01".to_string())
+                    .key_prefix("wh".to_string())
+                    .build(),
+            )
+            .settings(StackitStorageSettings::builder().build())
             .build()
             .into();
         let s3 = |bucket: &str, prefix: &str| -> StorageProfile {
             S3Profile::builder()
-                .bucket(bucket.to_string())
-                .key_prefix(prefix.to_string())
-                .region("eu01".to_string())
-                .endpoint(
-                    "https://object.storage.eu01.onstackit.cloud"
-                        .parse()
-                        .unwrap(),
+                .connection(
+                    S3Connection::builder()
+                        .bucket(bucket.to_string())
+                        .key_prefix(prefix.to_string())
+                        .region("eu01".to_string())
+                        .endpoint(
+                            "https://object.storage.eu01.onstackit.cloud"
+                                .parse()
+                                .unwrap(),
+                        )
+                        .flavor(S3Flavor::S3Compat)
+                        .build(),
                 )
-                .sts_enabled(false)
-                .flavor(S3Flavor::S3Compat)
+                .settings(S3StorageSettings::builder().sts_enabled(false).build())
                 .build()
                 .into()
         };
@@ -2247,11 +2205,78 @@ mod tests {
         let StorageProfile::Stackit(mut other_region) = stackit.clone() else {
             unreachable!("a STACKIT profile");
         };
-        other_region.region = "eu02".to_string();
+        other_region.connection.region = "eu02".to_string();
         assert!(!s3("b", "wh").is_overlapping_location(&other_region.clone().into()));
         // A profile whose endpoint cannot be derived cannot be proven disjoint.
-        other_region.region = "EU01".to_string();
+        other_region.connection.region = "EU01".to_string();
         assert!(s3("c", "wh").is_overlapping_location(&other_region.into()));
+    }
+
+    #[test]
+    fn a_generic_adls_and_a_onelake_profile_of_one_folder_overlap() {
+        const WORKSPACE: &str = "c5e8a1f3-7b2d-4e8a-9f1c-3b6d8e5a2f47";
+        const LAKEHOUSE: &str = "9d3e7a1b-4c6f-4a8e-b2d5-1f8c7e3a9b04";
+        let onelake = |endpoint_mode: EndpointMode| -> StorageProfile {
+            OneLakeProfile {
+                connection: OneLakeConnection {
+                    workspace_id: Uuid::parse_str(WORKSPACE).unwrap(),
+                    lakehouse_id: Uuid::parse_str(LAKEHOUSE).unwrap(),
+                    directory_rel_path: Some("wh".to_string()),
+                    top_level_folder: TopLevelFolder::Files,
+                    endpoint_mode,
+                    authority_host: None,
+                },
+                settings: OneLakeStorageSettings {
+                    sas_token_validity_seconds: None,
+                    sas_enabled: true,
+                    storage_layout: None,
+                },
+            }
+            .into()
+        };
+        let adls = |host: Option<&str>, filesystem: &str, key_prefix: &str| -> StorageProfile {
+            GenericAdlsProfile {
+                connection: AdlsConnection {
+                    filesystem: filesystem.to_string(),
+                    key_prefix: Some(key_prefix.to_string()),
+                    account_name: "onelake".to_string(),
+                    authority_host: None,
+                    host: host.map(ToString::to_string),
+                },
+                settings: AdlsStorageSettings {
+                    sas_token_validity_seconds: None,
+                    allow_alternative_protocols: false,
+                    sas_enabled: true,
+                    storage_layout: None,
+                },
+            }
+            .into()
+        };
+        let fabric = Some("dfs.fabric.microsoft.com");
+
+        for endpoint_mode in [
+            EndpointMode::Default,
+            EndpointMode::Regional {
+                region: "westus".to_string(),
+            },
+            EndpointMode::WorkspacePrivateLink,
+        ] {
+            let onelake = onelake(endpoint_mode);
+            let inner = adls(fabric, WORKSPACE, &format!("{LAKEHOUSE}/Files/wh/inner"));
+            assert!(inner.is_overlapping_location(&onelake), "{onelake:?}");
+            assert!(onelake.is_overlapping_location(&inner), "{onelake:?}");
+        }
+
+        let onelake = onelake(EndpointMode::Default);
+        for disjoint in [
+            adls(fabric, WORKSPACE, &format!("{LAKEHOUSE}/Files/other")),
+            adls(fabric, WORKSPACE, &format!("{LAKEHOUSE}/Tables/wh")),
+            adls(fabric, LAKEHOUSE, &format!("{LAKEHOUSE}/Files/wh")),
+            adls(None, WORKSPACE, &format!("{LAKEHOUSE}/Files/wh")),
+        ] {
+            assert!(!disjoint.is_overlapping_location(&onelake), "{disjoint:?}");
+            assert!(!onelake.is_overlapping_location(&disjoint), "{disjoint:?}");
+        }
     }
 
     #[test]
@@ -2278,12 +2303,16 @@ mod tests {
     fn test_default_locations() {
         let profile = StorageProfile::S3(
             S3Profile::builder()
-                .bucket("my-bucket".to_string())
-                .endpoint("http://localhost:9000".parse().unwrap())
-                .region("us-east-1".to_string())
-                .key_prefix("subfolder".to_string())
-                .sts_enabled(false)
-                .flavor(S3Flavor::Aws)
+                .connection(
+                    S3Connection::builder()
+                        .bucket("my-bucket".to_string())
+                        .endpoint("http://localhost:9000".parse().unwrap())
+                        .region("us-east-1".to_string())
+                        .key_prefix("subfolder".to_string())
+                        .flavor(S3Flavor::Aws)
+                        .build(),
+                )
+                .settings(S3StorageSettings::builder().sts_enabled(false).build())
                 .build(),
         );
 
@@ -2375,11 +2404,15 @@ mod tests {
             profile,
             StorageProfile::S3(
                 S3Profile::builder()
-                    .bucket("my-bucket".to_string())
-                    .endpoint("http://localhost:9000".parse().unwrap())
-                    .region("us-east-1".to_string())
-                    .sts_enabled(false)
-                    .flavor(S3Flavor::Aws)
+                    .connection(
+                        S3Connection::builder()
+                            .bucket("my-bucket".to_string())
+                            .endpoint("http://localhost:9000".parse().unwrap())
+                            .region("us-east-1".to_string())
+                            .flavor(S3Flavor::Aws)
+                            .build(),
+                    )
+                    .settings(S3StorageSettings::builder().sts_enabled(false).build(),)
                     .build()
             )
         );
@@ -2426,43 +2459,60 @@ mod tests {
         let gcs_credential: StorageCredential = GcsCredential::GcpSystemIdentity {}.into();
 
         let stackit: StorageProfile = StackitProfile::builder()
-            .bucket("my-bucket".to_string())
-            .region("eu01".to_string())
+            .connection(
+                StackitConnection::builder()
+                    .bucket("my-bucket".to_string())
+                    .region("eu01".to_string())
+                    .build(),
+            )
             .credentials_group_urn(
                 "urn:sgws:identity::12345678901234567890:group/credentials-group-a1b2c3"
                     .to_string(),
             )
+            .settings(StackitStorageSettings::builder().build())
             .build()
             .into();
         let adls: StorageProfile = GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: None,
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: None,
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         }
         .into();
         let onelake: StorageProfile = OneLakeProfile {
-            workspace_id: uuid::uuid!("00000000-0000-0000-0000-000000000001"),
-            lakehouse_id: uuid::uuid!("00000000-0000-0000-0000-000000000002"),
-            directory_rel_path: None,
-            top_level_folder: TopLevelFolder::default(),
-            endpoint_mode: EndpointMode::Default,
-            sas_token_validity_seconds: None,
-            sas_enabled: true,
-            authority_host: None,
-            storage_layout: None,
+            connection: OneLakeConnection {
+                workspace_id: uuid::uuid!("00000000-0000-0000-0000-000000000001"),
+                lakehouse_id: uuid::uuid!("00000000-0000-0000-0000-000000000002"),
+                directory_rel_path: None,
+                top_level_folder: TopLevelFolder::default(),
+                endpoint_mode: EndpointMode::Default,
+                authority_host: None,
+            },
+            settings: OneLakeStorageSettings {
+                sas_token_validity_seconds: None,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         }
         .into();
         let gcs: StorageProfile = GcsProfile {
-            bucket: "my-bucket".to_string(),
-            key_prefix: None,
-            sts_enabled: false,
-            storage_layout: None,
+            connection: GcsConnection {
+                bucket: "my-bucket".to_string(),
+                key_prefix: None,
+            },
+            settings: GcsStorageSettings {
+                sts_enabled: false,
+                storage_layout: None,
+            },
         }
         .into();
 
@@ -2495,12 +2545,16 @@ mod tests {
     fn test_is_allowed_location_s3() {
         let profile = StorageProfile::S3(
             S3Profile::builder()
-                .bucket("my.bucket".to_string())
-                .endpoint("http://localhost:9000".parse().unwrap())
-                .region("us-east-1".to_string())
-                .sts_enabled(false)
-                .flavor(S3Flavor::Aws)
-                .key_prefix("my/subpath".to_string())
+                .connection(
+                    S3Connection::builder()
+                        .bucket("my.bucket".to_string())
+                        .endpoint("http://localhost:9000".parse().unwrap())
+                        .region("us-east-1".to_string())
+                        .flavor(S3Flavor::Aws)
+                        .key_prefix("my/subpath".to_string())
+                        .build(),
+                )
+                .settings(S3StorageSettings::builder().sts_enabled(false).build())
                 .build(),
         );
 
@@ -2530,15 +2584,19 @@ mod tests {
     #[test]
     fn test_is_allowed_location_wasbs() {
         let profile = StorageProfile::Adls(GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: true,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: true,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         });
 
         let cases = vec![
@@ -2565,23 +2623,16 @@ mod tests {
 
     #[test]
     fn test_is_allowed_location_adls_rejects_unparseable_paths() {
-        let profile = StorageProfile::Adls(GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
-        });
-        let base = "abfss://filesystem@account.dfs.core.windows.net/test_prefix";
+        let profile = adls_test_profile();
+        let base = ADLS_TEST_BASE;
         for (sublocation, expected_result) in [
             (format!("{base}/ns/a%5Cb"), true),
             (format!(r"{base}/ns/..\test_prefix"), false),
             (format!(r"{base}/ns\t"), false),
             (format!("{base}/ns/%2E%2E/t"), false),
+            (format!("{base}/ns/t."), false),
+            (format!("{base}/ns./t"), false),
+            (format!("{base}/ns/t.v2"), true),
         ] {
             let loc = Location::from_str(&sublocation).unwrap();
             assert_eq!(
@@ -2592,22 +2643,205 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_is_allowed_location_onelake_rejects_percent_in_segments() {
+    const ADLS_TEST_BASE: &str = "abfss://filesystem@account.dfs.core.windows.net/test_prefix";
+    const ONELAKE_TEST_BASE: &str = "abfss://0388d6cb-27fd-4dc5-948b-32ab7aab9577@onelake.dfs.fabric.microsoft.com/eb2b7644-2ae4-43ed-ad08-8cc295ffa7ac/Files/test_prefix";
+
+    /// The ADLS profile whose base is [`ADLS_TEST_BASE`].
+    fn adls_test_profile() -> StorageProfile {
+        StorageProfile::Adls(GenericAdlsProfile {
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
+        })
+    }
+
+    /// The `OneLake` profile whose base is [`ONELAKE_TEST_BASE`].
+    fn onelake_test_profile() -> StorageProfile {
         use az::{EndpointMode, OneLakeProfile, TopLevelFolder};
         use uuid::Uuid;
-        let profile = StorageProfile::OneLake(OneLakeProfile {
-            workspace_id: Uuid::parse_str("0388d6cb-27fd-4dc5-948b-32ab7aab9577").unwrap(),
-            lakehouse_id: Uuid::parse_str("eb2b7644-2ae4-43ed-ad08-8cc295ffa7ac").unwrap(),
-            directory_rel_path: Some("test_prefix".to_string()),
-            top_level_folder: TopLevelFolder::default(),
-            endpoint_mode: EndpointMode::Default,
-            sas_token_validity_seconds: None,
-            sas_enabled: true,
-            authority_host: None,
-            storage_layout: None,
-        });
-        let base = "abfss://0388d6cb-27fd-4dc5-948b-32ab7aab9577@onelake.dfs.fabric.microsoft.com/eb2b7644-2ae4-43ed-ad08-8cc295ffa7ac/Files/test_prefix";
+        StorageProfile::OneLake(OneLakeProfile {
+            connection: OneLakeConnection {
+                workspace_id: Uuid::parse_str("0388d6cb-27fd-4dc5-948b-32ab7aab9577").unwrap(),
+                lakehouse_id: Uuid::parse_str("eb2b7644-2ae4-43ed-ad08-8cc295ffa7ac").unwrap(),
+                directory_rel_path: Some("test_prefix".to_string()),
+                top_level_folder: TopLevelFolder::default(),
+                endpoint_mode: EndpointMode::Default,
+                authority_host: None,
+            },
+            settings: OneLakeStorageSettings {
+                sas_token_validity_seconds: None,
+                sas_enabled: true,
+                storage_layout: None,
+            },
+        })
+    }
+
+    /// The reason of an [`ValidationError::InvalidLocation`].
+    fn invalid_location_reason(error: ValidationError) -> String {
+        let ValidationError::InvalidLocation(error) = error else {
+            panic!("expected an invalid location, got {error:?}");
+        };
+        error.reason
+    }
+
+    fn trailing_dot_reason(segment: &str) -> String {
+        format!(
+            "ADLS path segment `{segment}` must not end with a dot: Azure drops trailing dots, so the path would address another directory."
+        )
+    }
+
+    fn with_layout(mut profile: StorageProfile, namespace: &str, tabular: &str) -> StorageProfile {
+        let layout =
+            StorageLayout::try_new_full(namespace.to_string(), tabular.to_string()).unwrap();
+        match &mut profile {
+            StorageProfile::Adls(profile) => profile.settings.storage_layout = Some(layout),
+            StorageProfile::OneLake(profile) => profile.settings.storage_layout = Some(layout),
+            _ => unreachable!("only ADLS and OneLake profiles are used here"),
+        }
+        profile
+    }
+
+    #[test]
+    fn test_normalize_refuses_a_generated_segment_that_ends_with_a_dot() {
+        let mut adls_prefix = adls_test_profile();
+        if let StorageProfile::Adls(profile) = &mut adls_prefix {
+            profile.connection.key_prefix = Some("wh./data".to_string());
+        }
+        let mut onelake_prefix = onelake_test_profile();
+        if let StorageProfile::OneLake(profile) = &mut onelake_prefix {
+            profile.connection.directory_rel_path = Some("dir. /data".to_string());
+        }
+        for (mut profile, segment) in [
+            (adls_prefix, "wh."),
+            (onelake_prefix, "dir. "),
+            (
+                with_layout(adls_test_profile(), "{name}.", "{uuid}"),
+                "test_namespace.",
+            ),
+            (
+                with_layout(adls_test_profile(), "{uuid}", "{name}."),
+                "test_tabular.",
+            ),
+        ] {
+            let error = profile.normalize(None).unwrap_err();
+            assert_eq!(invalid_location_reason(error), trailing_dot_reason(segment));
+        }
+        let mut profile = with_layout(adls_test_profile(), "{name}-{uuid}", "{name}.{uuid}");
+        profile.normalize(None).unwrap();
+    }
+
+    #[test]
+    fn test_normalize_lowercases_the_onelake_region_before_the_path_checks() {
+        let mut profile = onelake_test_profile();
+        if let StorageProfile::OneLake(profile) = &mut profile {
+            profile.connection.endpoint_mode = az::EndpointMode::Regional {
+                region: "WestUS".to_string(),
+            };
+        }
+        profile.normalize(None).unwrap();
+        let StorageProfile::OneLake(profile) = &profile else {
+            unreachable!("the profile stays a OneLake profile");
+        };
+        assert_eq!(
+            profile.connection.endpoint_mode,
+            az::EndpointMode::Regional {
+                region: "westus".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_default_namespace_location_refuses_a_template_that_ends_with_a_dot() {
+        let dotted = with_layout(adls_test_profile(), "{name}.", "{uuid}");
+        let plain = with_layout(adls_test_profile(), "{name}", "{uuid}");
+        let namespace_path = |name: &str| {
+            NamespacePath::new(vec![NamespaceNameContext {
+                name: name.to_string(),
+                uuid: Uuid::now_v7(),
+            }])
+        };
+        let error = dotted
+            .default_namespace_location(&namespace_path("sales"))
+            .unwrap_err();
+        assert_eq!(
+            invalid_location_reason(error),
+            trailing_dot_reason("sales.")
+        );
+        assert_eq!(
+            plain
+                .default_namespace_location(&namespace_path("sales"))
+                .unwrap()
+                .to_string(),
+            format!("{ADLS_TEST_BASE}/sales")
+        );
+    }
+
+    #[test]
+    fn test_require_allowed_location_names_the_reason() {
+        let dot = format!("{ADLS_TEST_BASE}/ns/t.");
+        let wasbs = "wasbs://filesystem@account.blob.core.windows.net/test_prefix/ns/t";
+        let outside = "abfss://filesystem@account.dfs.core.windows.net/other_prefix/t";
+        let percent = format!("{ONELAKE_TEST_BASE}/ns/%41bc");
+        for (profile, location, message) in [
+            (
+                adls_test_profile(),
+                dot.clone(),
+                format!(
+                    "Invalid location `{dot}`. Context: []. Source: ADLS path segment `t.` must \
+                     not end with a dot: Azure drops trailing dots, so the path would address \
+                     another directory."
+                ),
+            ),
+            (
+                adls_test_profile(),
+                wasbs.to_string(),
+                format!(
+                    "Location {wasbs} uses the scheme `wasbs`, which the ADLS storage \
+                     profile does not allow."
+                ),
+            ),
+            (
+                adls_test_profile(),
+                outside.to_string(),
+                format!(
+                    "Location {outside} is not a valid sublocation of the storage \
+                     profile {ADLS_TEST_BASE}/."
+                ),
+            ),
+            (
+                onelake_test_profile(),
+                percent.clone(),
+                format!(
+                    "Location {percent} has the path segment `%41bc` with a `%`: \
+                     `OneLake` decodes `%XX` escapes, so vended credentials would not work for it."
+                ),
+            ),
+        ] {
+            let error = profile
+                .require_allowed_location(&Location::from_str(&location).unwrap())
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.r#type.as_str(), error.message.as_str()),
+                (400, "InvalidLocation", message.as_str()),
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_allowed_location_onelake_rejects_percent_in_segments() {
+        let profile = onelake_test_profile();
+        let base = ONELAKE_TEST_BASE;
         let cases = vec![
             // Vanilla sub-locations are allowed.
             (format!("{base}/ns/t"), true),
@@ -2617,6 +2851,8 @@ mod tests {
             (format!("{base}/ns/%22/data"), false),
             (format!("{base}/ns/%41bc/data"), false),
             (format!("{base}/ns/has%percent/data"), false),
+            // A segment that ends with a dot is rejected, as on ADLS.
+            (format!("{base}/ns/t./data"), false),
             // Raw URL-safe special chars are NOT blocked (they don't go
             // through a `%` encoding on the wire).
             (format!("{base}/ns/star*name/data"), true),
@@ -2651,26 +2887,34 @@ mod tests {
             ))
         };
         let onelake = StorageProfile::OneLake(OneLakeProfile {
-            workspace_id: Uuid::from_u128(1),
-            lakehouse_id: Uuid::from_u128(2),
-            directory_rel_path: Some("test_prefix".to_string()),
-            top_level_folder: TopLevelFolder::default(),
-            endpoint_mode: EndpointMode::Default,
-            sas_token_validity_seconds: None,
-            sas_enabled: true,
-            authority_host: None,
-            storage_layout: None,
+            connection: OneLakeConnection {
+                workspace_id: Uuid::from_u128(1),
+                lakehouse_id: Uuid::from_u128(2),
+                directory_rel_path: Some("test_prefix".to_string()),
+                top_level_folder: TopLevelFolder::default(),
+                endpoint_mode: EndpointMode::Default,
+                authority_host: None,
+            },
+            settings: OneLakeStorageSettings {
+                sas_token_validity_seconds: None,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         });
         let adls = StorageProfile::Adls(GenericAdlsProfile {
-            filesystem: "filesystem".to_string(),
-            key_prefix: Some("test_prefix".to_string()),
-            account_name: "account".to_string(),
-            authority_host: None,
-            host: None,
-            sas_token_validity_seconds: None,
-            allow_alternative_protocols: false,
-            sas_enabled: true,
-            storage_layout: None,
+            connection: AdlsConnection {
+                filesystem: "filesystem".to_string(),
+                key_prefix: Some("test_prefix".to_string()),
+                account_name: "account".to_string(),
+                authority_host: None,
+                host: None,
+            },
+            settings: AdlsStorageSettings {
+                sas_token_validity_seconds: None,
+                allow_alternative_protocols: false,
+                sas_enabled: true,
+                storage_layout: None,
+            },
         });
 
         let explained = onelake.explain_vended_access_failure(unauthorized());
@@ -2740,10 +2984,14 @@ mod tests {
                 .into();
             let bucket = std::env::var("LAKEKEEPER_TEST__GCS_BUCKET").expect("Missing bucket");
             let mut profile: StorageProfile = GcsProfile {
-                bucket,
-                key_prefix: key_prefix.clone(),
-                sts_enabled: true,
-                storage_layout: None,
+                connection: GcsConnection {
+                    bucket,
+                    key_prefix: key_prefix.clone(),
+                },
+                settings: GcsStorageSettings {
+                    sts_enabled: true,
+                    storage_layout: None,
+                },
             }
             .into();
 
@@ -2776,12 +3024,16 @@ mod tests {
                     .into();
 
                     let mut profile: StorageProfile = S3Profile::builder()
-                        .bucket(bucket)
-                        .key_prefix(key_prefix.clone())
-                        .region(region)
+                        .connection(
+                            S3Connection::builder()
+                                .bucket(bucket)
+                                .key_prefix(key_prefix.clone())
+                                .region(region)
+                                .flavor(S3Flavor::Aws)
+                                .build(),
+                        )
                         .sts_role_arn(sts_role_arn)
-                        .sts_enabled(true)
-                        .flavor(S3Flavor::Aws)
+                        .settings(S3StorageSettings::builder().sts_enabled(true).build())
                         .build()
                         .into();
 
@@ -2964,21 +3216,25 @@ mod tests {
             .unwrap();
         let (downscoped1, downscoped2): (StorageBackend, StorageBackend) = match profile {
             StorageProfile::Adls(p) => (
-                p.lakekeeper_io_from_vended_table_config(&config1.config)
+                p.connection
+                    .lakekeeper_io_from_vended_table_config(&config1.config)
                     .await
                     .unwrap()
                     .into(),
-                p.lakekeeper_io_from_vended_table_config(&config2.config)
+                p.connection
+                    .lakekeeper_io_from_vended_table_config(&config2.config)
                     .await
                     .unwrap()
                     .into(),
             ),
             StorageProfile::OneLake(p) => (
-                p.lakekeeper_io_from_vended_table_config(&config1.config)
+                p.connection
+                    .lakekeeper_io_from_vended_table_config(&config1.config)
                     .await
                     .unwrap()
                     .into(),
-                p.lakekeeper_io_from_vended_table_config(&config2.config)
+                p.connection
+                    .lakekeeper_io_from_vended_table_config(&config2.config)
                     .await
                     .unwrap()
                     .into(),

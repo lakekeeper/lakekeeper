@@ -37,6 +37,8 @@ Clippy runs with multiple feature flag combinations — don't just run `cargo cl
 | lakekeeper-alloc | crates/alloc | Allocator configuration and observability |
 | lakekeeper-bin | crates/lakekeeper-bin | Server binary |
 | lakekeeper-io | crates/io | Storage I/O (S3, GCS, Azure, etc.) |
+| lakekeeper-maintenance-rules | crates/maintenance-rules | Maintenance decision rules shared by table health and Plus |
+| lakekeeper-manifest | crates/manifest | Iceberg manifest reading: decoder, reader, parse slots |
 | iceberg-ext | crates/iceberg-ext | Iceberg format extensions |
 | lakekeeper-authz-openfga | crates/authz-openfga | OpenFGA authorization |
 | lakekeeper-audit-macros | crates/audit-macros | `#[audit_part]` attribute for audit types |
@@ -98,8 +100,9 @@ Applies to `docs/docs/*.md` and `site/docs/`. Release notes: also follow `.githu
 
 Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the reference.
 
-- Validate request inputs (query parsing, `require_project_id(None)`, request shape) with `?` before authorizing; such errors emit no event. From the first authorization step on, audit every failure: role resolution, catalog fetches, authz and serialization go inside the single `Result` passed to one `event_ctx.record_authorization_result(...)?`. Report a denial found before `record_authorization_result` with `event_ctx.record_early_authorization_failure(...)`, and one found after it, on the checked context `record_authorization_result` returns, with `record_late_authorization_failure(...)`.
+- Validate request inputs (query parsing, `require_project_id(None)`, request shape) with `?` before authorizing; such errors emit no event. From the first authorization step on, audit every failure: role resolution, catalog fetches, authz and serialization go inside the single `Result` passed to one `event_ctx.record_authorization_result(...)?`, or to one `record_decided_authorization(...)?` (see below). Report a denial found before that call with `event_ctx.record_early_authorization_failure(...)`, and one found after it, on the checked context the call returns, with `record_late_authorization_failure(...)`.
 - Load the objects a request names with the `resolve_*` functions of `service::requested_objects`, and decide on them with the `require_*` methods; the decision answers for a missing object. `require_*_presence` remains for warehouses, roles and tag definitions, to fold the store's lookup result into `AuthZError`.
+- Never change the event context's action by hand. When a handler decides on another action than the one it built the context with, such as a move with its destination as stored, it returns that action in a `DecidedAuthorization` and records it with `record_decided_authorization`.
 - Match `APIEventContext::for_*` to the actual target resource — never default to `for_server`.
 - Give a check of another action on another entity (for example `modify_soft_deletion` on the warehouse of a forced drop) its own record: build an `APIEventContext` for that entity after the call's own `record_authorization_result`.
 - Never format errors into user-facing messages. Attach typed errors via `.source(Some(Box::new(e)))`.
@@ -123,6 +126,7 @@ Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the re
 - Do not modify generated or vendored files.
 - Release versioning is managed by release-please (`release-please/`).
 - Write a clear PR description of the user-visible change; optionally add a `## Release notes` section. The docs-site Release Notes page (`site/docs/about/release-notes.md`) is summarised from PR descriptions at release; `CHANGELOG.md` (release-please) stays headlines-only. See `.github/RELEASING.md`.
+- Mark a change as breaking (`!` in the PR title and in its `BEGIN_COMMIT_OVERRIDE` lines, an entry under `## Breaking changes`) when, and only when, some users or operators must act to keep what they already use working as before. Examples: the REST APIs, the CLI, configuration, defaults, metrics, images, authorization decisions, the relations a custom OpenFGA model must define, or the audit log (a `major` fragment). Never mark a change breaking when only code that builds on the crates must adapt, for example to a Rust API change or to the actions a handler checks; list it under `## Downstream follow-up`.
 - Never acquire a nested database connection. If a transaction is active, all subsequent queries must use that transaction — do not check out another connection from the read or write pool. Nested connections cause pool exhaustion and deadlocks.
 - To return updated state after a write, read it back **in the same transaction** — a follow-up query may hit a lagging read replica and miss the write.
 - Stay on the default isolation level — no `REPEATABLE READ`/`SERIALIZABLE`. Read co-dependent data in ONE statement; guard a read-then-write with a version compare-and-set that reports a mismatch as retryable. Raise the level only where one statement cannot read the data together, with a comment saying why.
@@ -136,7 +140,7 @@ Follow `crates/lakekeeper/src/api/management/v1/lakekeeper_actions.rs` as the re
 
 ## Downstream: Lakekeeper Plus
 
-Lakekeeper Plus (private repository) builds on this workspace, pinned to a git revision. It uses `lakekeeper`'s public API (`service`, `api`, `audit`, `__private`, the `test-utils` feature) and `lakekeeper-storage-postgres`'s `ExtensionMigrations`.
+Lakekeeper Plus (private repository) builds on this workspace, pinned to a git revision. It uses `lakekeeper`'s public API (`service`, `api`, `audit`, `__private`, the `test-utils` feature), `lakekeeper-storage-postgres`'s `ExtensionMigrations`, `lakekeeper-manifest` and `lakekeeper-maintenance-rules`.
 
-- Treat every `pub` item of these crates as API. A rename, removal or signature change breaks Plus at its next revision bump: name it in the PR description under `## Downstream follow-up`.
+- Treat every `pub` item of these crates, and everything they re-export, as API. A change that code building on them must adapt to breaks Plus at its next revision bump: list it in the PR description under `## Downstream follow-up`. `.github/PULL_REQUEST_TEMPLATE.md` gives examples.
 - Table names starting with `ext_` are reserved for downstream extensions.

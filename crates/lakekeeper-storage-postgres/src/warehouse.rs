@@ -15,18 +15,19 @@ use lakekeeper::{
         },
     },
     service::{
-        AllowedFormatVersions, CatalogCreateWarehouseError, CatalogCreateWarehouseRequest,
-        CatalogDeleteWarehouseError, CatalogGetWarehouseByIdError, CatalogGetWarehouseByNameError,
-        CatalogListWarehousesError, CatalogRenameWarehouseError, DatabaseIntegrityError,
-        DeletedWarehouse, EnsureWarehouseSpecMutableError, GetProjectResponse, ManagedBy,
-        OnRoleConflict, ProjectIdNotFoundError, RenamedWarehouse, ResolvedWarehouse,
-        SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
+        AllowedFormatVersions, CatalogBackendError, CatalogCreateWarehouseError,
+        CatalogCreateWarehouseRequest, CatalogDeleteWarehouseError, CatalogGetWarehouseByIdError,
+        CatalogGetWarehouseByNameError, CatalogListWarehousesError, CatalogRenameWarehouseError,
+        DatabaseIntegrityError, DeletedWarehouse, EnsureWarehouseSpecMutableError,
+        GetProjectResponse, ManagedBy, OnRoleConflict, ProjectIdNotFoundError, RenamedWarehouse,
+        ResolvedWarehouse, SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
         SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
         StorageProfileSerializationError, UpdateWarehouseStorageProfileError,
-        UpdatedWarehouseStorage, UserId, WarehouseAlreadyExists, WarehouseFormatVersionPolicy,
-        WarehouseHasUnfinishedTasks, WarehouseIdAlreadyExists, WarehouseIdNotFound,
-        WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked, WarehouseStatus,
-        WarehouseVersion, registered_system_roles, storage::StorageProfile, system_role_requests,
+        UpdatedWarehouseStorage, UserId, WarehouseAlreadyExists, WarehouseConcurrentUpdate,
+        WarehouseFormatVersionPolicy, WarehouseHasUnfinishedTasks, WarehouseIdAlreadyExists,
+        WarehouseIdNotFound, WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked,
+        WarehouseStatus, WarehouseVersion, registered_system_roles, storage::StorageProfile,
+        system_role_requests,
     },
 };
 use sqlx::{PgPool, types::Json};
@@ -635,6 +636,19 @@ pub(crate) async fn delete_warehouse(
     })
 }
 
+pub(crate) async fn warehouse_has_namespaces(
+    warehouse_id: WarehouseId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<bool, CatalogBackendError> {
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM namespace WHERE warehouse_id = $1) AS "exists!""#,
+        *warehouse_id
+    )
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)
+}
+
 /// A task inserted after [`delete_warehouse`] checked for unfinished tasks fails the DELETE
 /// on `task_warehouse_id_fk`, and gets the same error as that check.
 fn delete_warehouse_error(
@@ -908,6 +922,7 @@ pub(crate) async fn set_warehouse_format_version_policy(
 
 pub(crate) async fn update_storage_profile(
     warehouse_id: WarehouseId,
+    expected_version: WarehouseVersion,
     storage_profile: StorageProfile,
     storage_secret_id: Option<SecretId>,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -915,14 +930,19 @@ pub(crate) async fn update_storage_profile(
     let storage_profile_ser =
         serde_json::to_value(storage_profile).map_err(StorageProfileSerializationError::from)?;
 
-    let previous_secret_id = sqlx::query_scalar!(
-        "SELECT storage_secret_id FROM warehouse WHERE warehouse_id = $1 AND status = 'active' FOR NO KEY UPDATE",
+    // The row stays locked until the transaction ends, so the version cannot change
+    // between this check and the update below.
+    let current = sqlx::query!(
+        "SELECT storage_secret_id, version FROM warehouse WHERE warehouse_id = $1 AND status = 'active' FOR NO KEY UPDATE",
         *warehouse_id
     )
     .fetch_optional(&mut **transaction)
     .await
     .map_err(DBErrorHandler::into_catalog_backend_error)?
     .ok_or_else(|| WarehouseIdNotFound::new(warehouse_id))?;
+    if current.version != *expected_version {
+        return Err(WarehouseConcurrentUpdate::new(warehouse_id).into());
+    }
 
     let warehouse = sqlx::query_as!(
         WarehouseRecord,
@@ -961,7 +981,7 @@ pub(crate) async fn update_storage_profile(
 
     Ok(UpdatedWarehouseStorage {
         warehouse: warehouse.try_into()?,
-        previous_secret_id: previous_secret_id.map(Into::into),
+        previous_secret_id: current.storage_secret_id.map(Into::into),
     })
 }
 
@@ -1132,7 +1152,7 @@ pub mod test {
             CatalogStore as _, CatalogWarehouseOps as _, Transaction, WriteTransaction,
             authz::CatalogWarehouseAction,
             cache_invalidation::CacheKey,
-            storage::{S3Flavor, S3Profile},
+            storage::{S3Connection, S3Flavor, S3Profile, S3StorageSettings},
         },
     };
 
@@ -1210,10 +1230,14 @@ pub mod test {
 
         let storage_profile = storage_profile.unwrap_or(StorageProfile::S3(
             S3Profile::builder()
-                .bucket("test_bucket".to_string())
-                .region("us-east-1".to_string())
-                .flavor(S3Flavor::S3Compat)
-                .sts_enabled(false)
+                .connection(
+                    S3Connection::builder()
+                        .bucket("test_bucket".to_string())
+                        .region("us-east-1".to_string())
+                        .flavor(S3Flavor::S3Compat)
+                        .build(),
+                )
+                .settings(S3StorageSettings::builder().sts_enabled(false).build())
                 .build(),
         ));
 
@@ -1877,14 +1901,16 @@ pub mod test {
         logged.push(committed_changes(t, &pool).await);
 
         let mut t = begin().await.unwrap();
-        PostgresBackend::set_warehouse_status(warehouse_id, WarehouseStatus::Active, &mut t)
-            .await
-            .unwrap();
+        let activated =
+            PostgresBackend::set_warehouse_status(warehouse_id, WarehouseStatus::Active, &mut t)
+                .await
+                .unwrap();
         logged.push(committed_changes(t, &pool).await);
 
         let mut t = begin().await.unwrap();
         let first = PostgresBackend::update_storage_profile(
             warehouse_id,
+            activated.version,
             crate::tests::memory_io_profile(),
             Some(first_secret),
             &mut t,
@@ -1896,6 +1922,7 @@ pub mod test {
         let mut t = begin().await.unwrap();
         let second = PostgresBackend::update_storage_profile(
             warehouse_id,
+            first.warehouse.version,
             crate::tests::memory_io_profile(),
             Some(second_secret),
             &mut t,

@@ -6,7 +6,10 @@ use aws_sigv4::{
     {self},
 };
 use axum::http::{HeaderMap, HeaderValue, header};
-use lakekeeper_io::{Location, s3::S3Location};
+use lakekeeper_io::{
+    Location,
+    s3::{S3Location, S3UrlStyle},
+};
 
 use super::{super::CatalogServer, error::SignError, policy};
 use crate::{
@@ -21,9 +24,9 @@ use crate::{
     request_metadata::RequestMetadata,
     server::require_warehouse_id,
     service::{
-        AuthZTableInfo, CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId,
-        GenericTabularInfo, GetTabularInfoByLocationError, State, TableIdentOrId, TableInfo,
-        TabularListFlags, ViewOrTableInfo, WarehouseStatus,
+        CachePolicy, CatalogStore, CatalogTabularOps, GenericTableIdentOrId, GenericTabularInfo,
+        GetTabularInfoByLocationError, State, TableIdentOrId, TableInfo, TabularListFlags,
+        ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotSeeTableLocation, AuthZError, AuthZGenericTableOps, AuthZTableOps,
             Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction,
@@ -193,7 +196,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 None,
             )));
         };
-        if !s3_profile.remote_signing_enabled {
+        if !s3_profile.settings.remote_signing_enabled {
             return Err(IcebergErrorResponse::from(ErrorModel::forbidden(
                 "Remote signing is disabled for this storage profile",
                 "RemoteSigningDisabled",
@@ -285,7 +288,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     request_metadata,
                     state.v1_state.events.clone(),
                     warehouse_id,
-                    gt_info.tabular_ident.clone(),
+                    gt_info.requested_ident.clone(),
                     action,
                 );
                 let authz_result = authorize_generic_table_action_for_sign(
@@ -383,8 +386,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     }
 }
 
-/// Everything about a request to sign that is checked before its table is known: the
-/// locations it touches, its query parameters and its headers.
+/// Everything about a request to sign that is checked before its table is known: the host it
+/// goes to, the locations it touches, its query parameters and its headers.
 fn check_request(
     s3_profile: &S3Profile,
     request_url: &url::Url,
@@ -397,7 +400,7 @@ fn check_request(
     policy::require_signable_headers(
         &headers,
         request_method,
-        s3_profile.aws_kms_key_arn.as_deref(),
+        s3_profile.connection.aws_kms_key_arn.as_deref(),
     )?;
     policy::require_signable_tagging(
         request_url,
@@ -405,12 +408,79 @@ fn check_request(
         &headers,
         s3_profile.allows_object_tagging(),
     )?;
-    s3_utils::parse_sign_request(
+    let (parsed_request, operation) = s3_utils::parse_sign_request(
         &s3_utils::SignRequestUri::new(request_url.clone())?,
         s3_profile.remote_signing_url_style,
         request_method,
         request_body,
+    )?;
+    validate_endpoint(s3_profile, &parsed_request)?;
+    Ok((parsed_request, operation))
+}
+
+/// S3 takes the bucket from the host in virtual-host style and from the path in path style. The
+/// request must go to the signed host of one of the [`bucket_urls`] for the style the request was
+/// parsed in.
+///
+/// [`bucket_urls`]: crate::service::storage::S3Connection::bucket_urls
+fn validate_endpoint(
+    s3_profile: &S3Profile,
+    parsed_request: &s3_utils::ParsedSignRequest,
+) -> Result<()> {
+    let bucket_hosts = |style| {
+        s3_profile
+            .connection
+            .bucket_urls(style)
+            .iter()
+            .filter_map(|url| signed_host(url).ok())
+            .collect::<Vec<_>>()
+    };
+    let request_host = signed_host(parsed_request.uri.received())?;
+    let style = parsed_request.style;
+    let hosts = bucket_hosts(style);
+    if hosts.contains(&request_host) {
+        return Ok(());
+    }
+
+    let other_style = match style {
+        S3UrlStyle::Path => S3UrlStyle::VirtualHost,
+        S3UrlStyle::VirtualHost => S3UrlStyle::Path,
+    };
+    let hint = if bucket_hosts(other_style).contains(&request_host) {
+        let (other_name, setting) = style_names(other_style);
+        format!(
+            " As a {other_name} request, its host would be accepted: set \
+             `remote-signing-url-style` to `{setting}`."
+        )
+    } else {
+        String::new()
+    };
+    let (style_name, _) = style_names(style);
+    let message = if hosts.is_empty() {
+        format!(
+            "Lakekeeper signs no {style_name} requests for this warehouse. This request goes to \
+             `{request_host}`.{hint}"
+        )
+    } else {
+        format!(
+            "Lakekeeper signs {style_name} requests for this warehouse only to these hosts: {}. \
+             This request goes to `{request_host}`.{hint}",
+            hosts.join(", ")
+        )
+    };
+    Err(
+        ErrorModel::bad_request(message, "UriEndpointMismatch", None)
+            .append_detail(format!("Request URI: {}", parsed_request.uri.received()))
+            .into(),
     )
+}
+
+/// How errors name a URL style, and the `remote-signing-url-style` value that selects it.
+fn style_names(style: S3UrlStyle) -> (&'static str, &'static str) {
+    match style {
+        S3UrlStyle::Path => ("path-style", "path"),
+        S3UrlStyle::VirtualHost => ("virtual-host-style", "virtual_host"),
+    }
 }
 
 async fn sign(
@@ -593,7 +663,7 @@ fn signed_host(request_url: &url::Url) -> Result<String> {
 }
 
 fn validate_region(region: &str, storage_profile: &S3Profile) -> Result<()> {
-    if region != storage_profile.region {
+    if region != storage_profile.connection.region {
         return Err(ErrorModel::builder()
             .code(http::StatusCode::BAD_REQUEST.into())
             .message("Region does not match storage profile".to_string())
@@ -768,7 +838,7 @@ async fn authorize_table_action_for_sign<A: Authorizer, C: CatalogStore, S: Secr
     };
 
     // We also need to check later if the path matches the table location.
-    let requested = TableIdentOrId::from(table_info.table_ident().clone());
+    let requested = TableIdentOrId::from(table_info.requested_ident.clone());
     let table = resolve_found_tabular_in_warehouse(state, warehouse, requested, table_info).await?;
     let table = state
         .authz
@@ -787,7 +857,7 @@ async fn authorize_generic_table_action_for_sign<A: Authorizer, C: CatalogStore,
     request_metadata: &RequestMetadata,
     action: CatalogGenericTableAction,
 ) -> Result<GenericTabularInfo, AuthZError> {
-    let requested = GenericTableIdentOrId::from(gt_info.tabular_ident.clone());
+    let requested = GenericTableIdentOrId::from(gt_info.requested_ident.clone());
     let generic_table =
         resolve_found_tabular_in_warehouse(state, warehouse, requested, gt_info).await?;
     let generic_table = state
@@ -865,7 +935,7 @@ fn validate_uri(
 
 pub(super) mod s3_utils {
 
-    use lakekeeper_io::s3::S3Location;
+    use lakekeeper_io::s3::{S3Location, S3UrlStyle};
     use lazy_regex::regex;
     use serde::{Deserialize, Serialize};
 
@@ -963,11 +1033,8 @@ pub(super) mod s3_utils {
         /// `true` if `locations` are S3 list prefixes rather than object keys. S3 matches
         /// list prefixes by raw string, so they require a stricter containment check.
         pub(super) locations_are_list_prefixes: bool,
-        // Used endpoint without the bucket
-        #[allow(dead_code)]
-        pub(super) endpoint: String,
-        #[allow(dead_code)]
-        pub(super) port: u16,
+        /// Where the URL names the bucket.
+        pub(super) style: S3UrlStyle,
     }
 
     /// Represents the top-level S3 Delete request structure
@@ -1259,23 +1326,17 @@ pub(super) mod s3_utils {
             ErrorModel::bad_request("URI to sign does not have a host", "UriNoHost", None)
         })?;
         let path_segments = get_path_segments(uri, allow_no_key)?;
-        let port = uri.decoded().port_or_known_default().unwrap_or(443);
 
         let host_str = host.to_string();
 
         let re_host_pattern = regex!(r"^((.+)\.)?(s3[.-]([a-z0-9-]+)(\..*)?)");
-        let (bucket, used_endpoint) = if is_known || host_str.ends_with(".r2.cloudflarestorage.com")
-        {
+        let bucket = if is_known || host_str.ends_with(".r2.cloudflarestorage.com") {
             known_host_style(&host_str)?
-        } else if let Some((Some(bucket), Some(used_endpoint))) =
-            re_host_pattern.captures(&host_str).map(|captures| {
-                (
-                    captures.get(2).map(|m| m.as_str()),
-                    captures.get(3).map(|m| m.as_str()),
-                )
-            })
+        } else if let Some(bucket) = re_host_pattern
+            .captures(&host_str)
+            .and_then(|captures| captures.get(2))
         {
-            (bucket, used_endpoint)
+            bucket.as_str()
         } else {
             return Err(ErrorModel::bad_request(
                 "URI does not match S3 host style",
@@ -1295,21 +1356,20 @@ pub(super) mod s3_utils {
                 .map_err(ValidationError::from)?,
             ],
             locations_are_list_prefixes: false,
-            endpoint: used_endpoint.to_string(),
-            port,
+            style: S3UrlStyle::VirtualHost,
         })
     }
 
-    /// Returns bucket, string
-    fn known_host_style(host: &str) -> Result<(&str, &str)> {
-        let (bucket, endpoint) = host.split_once('.').ok_or_else(|| {
+    /// The bucket of a virtual-host style host: its first label.
+    fn known_host_style(host: &str) -> Result<&str> {
+        let (bucket, _endpoint) = host.split_once('.').ok_or_else(|| {
             ErrorModel::bad_request(
                 "Invalid virtual-host style URL: Expected at least one point in hostname",
                 "InvalidHostStyleURL",
                 None,
             )
         })?;
-        Ok((bucket, endpoint))
+        Ok(bucket)
     }
 
     fn path_style(uri: &SignRequestUri, allow_no_key: bool) -> Result<ParsedSignRequest> {
@@ -1343,14 +1403,7 @@ pub(super) mod s3_utils {
                 .map_err(ValidationError::from)?,
             ],
             locations_are_list_prefixes: false,
-            endpoint: uri
-                .decoded()
-                .host_str()
-                .ok_or_else(|| {
-                    ErrorModel::bad_request("URI to sign does not have a host", "UriNoHost", None)
-                })?
-                .to_string(),
-            port: uri.decoded().port_or_known_default().unwrap_or(443),
+            style: S3UrlStyle::Path,
         })
     }
 
@@ -1485,7 +1538,7 @@ mod test {
 
     use super::*;
     use crate::service::storage::{
-        S3Flavor,
+        S3Connection, S3Flavor, S3StorageSettings,
         s3::{S3AccessKeyCredential, S3UrlStyleDetectionMode},
     };
 
@@ -1493,10 +1546,14 @@ mod test {
     /// of the response body.
     async fn sign_put(headers: &[(&str, &str)]) -> HashMap<String, Vec<String>> {
         let profile = S3Profile::builder()
-            .region("local".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .bucket("bucket".to_string())
+            .connection(
+                S3Connection::builder()
+                    .region("local".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .bucket("bucket".to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         let credential = S3Credential::AccessKey(S3AccessKeyCredential {
             access_key_id: "access-key".to_string(),
@@ -1595,10 +1652,14 @@ mod test {
     #[tokio::test]
     async fn test_cache_control_forbids_reuse_for_every_method() {
         let profile = S3Profile::builder()
-            .region("local".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .bucket("bucket".to_string())
+            .connection(
+                S3Connection::builder()
+                    .region("local".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .bucket("bucket".to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
         let credential = S3Credential::AccessKey(S3AccessKeyCredential {
             access_key_id: "access-key".to_string(),
@@ -2437,10 +2498,14 @@ mod test {
     #[test]
     fn test_validate_region() {
         let storage_profile = S3Profile::builder()
-            .region("my-region".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .bucket("should-not-be-used".to_string())
+            .connection(
+                S3Connection::builder()
+                    .region("my-region".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .bucket("should-not-be-used".to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
 
         let result = validate_region("my-region", &storage_profile);
@@ -2470,12 +2535,17 @@ mod test {
 
     fn s3_profile(kms_key: Option<&str>) -> S3Profile {
         let mut profile = S3Profile::builder()
-            .region("my-region".to_string())
-            .flavor(S3Flavor::S3Compat)
-            .sts_enabled(false)
-            .bucket("bucket".to_string())
+            .connection(
+                S3Connection::builder()
+                    .region("my-region".to_string())
+                    .flavor(S3Flavor::S3Compat)
+                    .bucket("bucket".to_string())
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
-        profile.aws_kms_key_arn = kms_key.map(ToString::to_string);
+        profile.connection.endpoint = Some("http://s3.example.com:8333".parse().unwrap());
+        profile.connection.aws_kms_key_arn = kms_key.map(ToString::to_string);
         profile
     }
 
@@ -2558,7 +2628,7 @@ mod test {
     #[test]
     fn test_check_request_tagging_is_a_write() {
         let mut profile = s3_profile(None);
-        profile.allow_object_tagging = Some(true);
+        profile.settings.allow_object_tagging = Some(true);
         let tagging = format!("{OBJECT_URI}?tagging");
         for (method, uri, headers, expected) in [
             (
@@ -2693,6 +2763,302 @@ mod test {
             }
             validate_host_header(&url::Url::parse(uri).unwrap(), &headers(&["content-type"]))
                 .unwrap_or_else(|e| panic!("{uri} without host must be signable: {e:?}"));
+        }
+    }
+
+    fn warehouse_profile(
+        region: &str,
+        endpoint: Option<&str>,
+        mode: S3UrlStyleDetectionMode,
+    ) -> S3Profile {
+        let mut profile = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("wh-bucket".to_string())
+                    .region(region.to_string())
+                    .flavor(S3Flavor::Aws)
+                    .build(),
+            )
+            .settings(S3StorageSettings::builder().sts_enabled(false).build())
+            .remote_signing_url_style(mode)
+            .build();
+        profile.connection.endpoint = endpoint.map(|endpoint| endpoint.parse().unwrap());
+        profile
+    }
+
+    const AWS: Option<&str> = None;
+    const MINIO: Option<&str> = Some("http://minio.example.com:9000");
+    const R2: Option<&str> = Some("https://acc123.r2.cloudflarestorage.com");
+
+    /// Runs the URI checks of the sign handler on a request to `uri` for the table at
+    /// `s3://wh-bucket/t`. A request to `…?delete` deletes the key `t/x`, any other is a GET.
+    fn check_uri(profile: &S3Profile, uri: &str) -> Result<()> {
+        let (method, body) = if uri.ends_with("?delete") {
+            let body = "<Delete><Object><Key>t/x</Key></Object></Delete>";
+            (http::Method::POST, Some(body))
+        } else {
+            (http::Method::GET, None)
+        };
+        let (parsed, _) = check_request(
+            profile,
+            &url::Url::parse(uri).unwrap(),
+            &method,
+            body,
+            &HashMap::new(),
+        )?;
+        validate_uri(&parsed, &Location::from_str("s3://wh-bucket/t").unwrap())
+    }
+
+    /// Requests to a host or port at which S3 does not serve the warehouse bucket in the
+    /// parsed style are refused.
+    #[test]
+    fn test_endpoint_must_serve_the_warehouse_bucket() {
+        use S3UrlStyleDetectionMode::{Auto, Path, VirtualHost};
+        for (endpoint, mode, uri) in [
+            (
+                AWS,
+                Path,
+                "https://other.s3.us-west-2.amazonaws.com/wh-bucket/t/x",
+            ),
+            (
+                AWS,
+                Path,
+                "https://other.s3.us-west-2.amazonaws.com/wh-bucket?delete",
+            ),
+            (
+                AWS,
+                Path,
+                "https://other.s3.us-west-2.amazonaws.com/wh-bucket?list-type=2&prefix=t/",
+            ),
+            (
+                AWS,
+                Path,
+                "https://wh-bucket.s3.us-west-2.amazonaws.com/wh-bucket/t/x",
+            ),
+            (
+                AWS,
+                Auto,
+                "https://other.s3.us-west-2.amazonaws.com:x@wh-bucket.s3.us-west-2.amazonaws.com/t/x",
+            ),
+            (AWS, Auto, "http://other/wh-bucket/t/x"),
+            (AWS, Auto, "https://other.example.org/wh-bucket?delete"),
+            (
+                AWS,
+                Auto,
+                "https://s3.eu-central-1.amazonaws.com/wh-bucket/t/x",
+            ),
+            (AWS, Auto, "https://wh-bucket.s3.example.org/t/x"),
+            (AWS, VirtualHost, "https://wh-bucket.s3.example.org/t/x"),
+            (
+                MINIO,
+                Path,
+                "http://other.minio.example.com:9000/wh-bucket/t/x",
+            ),
+            (MINIO, Auto, "http://other.example.com:9000/wh-bucket/t/x"),
+            (
+                MINIO,
+                Auto,
+                "http://other.minio.example.com:x@minio.example.com:9000/wh-bucket/t/x",
+            ),
+            (MINIO, Auto, "http://minio.example.com:9001/wh-bucket/t/x"),
+            (MINIO, Auto, "https://minio.example.com/wh-bucket/t/x"),
+            (
+                Some("http://10.1.2.3:9000"),
+                Auto,
+                "http://10.1.2.3:9001/wh-bucket/t/x",
+            ),
+            (
+                MINIO,
+                VirtualHost,
+                "http://wh-bucket.minio.example.com:9001/t/x",
+            ),
+            (
+                R2,
+                Path,
+                "https://other.acc123.r2.cloudflarestorage.com/wh-bucket/t/x",
+            ),
+            (
+                R2,
+                VirtualHost,
+                "https://wh-bucket.acc999.r2.cloudflarestorage.com/t/x",
+            ),
+            (
+                R2,
+                Auto,
+                "https://wh-bucket.acc999.r2.cloudflarestorage.com/t/x",
+            ),
+        ] {
+            let err = check_uri(&warehouse_profile("us-west-2", endpoint, mode), uri)
+                .expect_err(&format!("{mode:?} {uri} must not be signable"))
+                .error;
+            assert_eq!(
+                (err.code, err.r#type.as_str()),
+                (400, "UriEndpointMismatch"),
+                "Test case: {endpoint:?} {mode:?} {uri}"
+            );
+        }
+    }
+
+    /// With a custom endpoint, `path-style-access` refuses virtual-host requests. On AWS, it
+    /// does not.
+    #[test]
+    fn test_path_style_access_with_an_endpoint_refuses_virtual_host_requests() {
+        use S3UrlStyleDetectionMode::Auto;
+        let mut store = warehouse_profile("local", Some("http://s3.example.com:9000"), Auto);
+        store.connection.path_style_access = Some(true);
+        let err = check_uri(&store, "http://wh-bucket.s3.example.com:9000/t/x")
+            .expect_err("a virtual-host request must not be signable")
+            .error;
+        assert_eq!(
+            (err.code, err.r#type.as_str()),
+            (400, "UriEndpointMismatch")
+        );
+        check_uri(&store, "http://s3.example.com:9000/wh-bucket/t/x")
+            .expect("a path-style request must be signable");
+
+        let mut aws = warehouse_profile("us-west-2", AWS, Auto);
+        aws.connection.path_style_access = Some(true);
+        check_uri(&aws, "https://wh-bucket.s3.us-west-2.amazonaws.com/t/x")
+            .expect("a virtual-host request to AWS must be signable");
+    }
+
+    /// The error names the hosts Lakekeeper signs for, and the setting to change when the host
+    /// fits the other URL style.
+    #[test]
+    fn test_endpoint_error_names_the_accepted_hosts() {
+        use S3UrlStyleDetectionMode::{Auto, Path};
+        let message = |endpoint, mode, uri| {
+            check_uri(&warehouse_profile("auto", endpoint, mode), uri)
+                .expect_err("the request must not be signable")
+                .error
+                .message
+        };
+        assert_eq!(
+            message(
+                R2,
+                Auto,
+                "https://acc123.r2.cloudflarestorage.com/wh-bucket/t/x"
+            ),
+            "Lakekeeper signs virtual-host-style requests for this warehouse only to these \
+             hosts: wh-bucket.acc123.r2.cloudflarestorage.com. This request goes to \
+             `acc123.r2.cloudflarestorage.com`. As a path-style request, its host would be \
+             accepted: set `remote-signing-url-style` to `path`."
+        );
+        assert_eq!(
+            message(
+                MINIO,
+                Path,
+                "http://other.minio.example.com:9000/wh-bucket/t/x"
+            ),
+            "Lakekeeper signs path-style requests for this warehouse only to these hosts: \
+             minio.example.com:9000. This request goes to `other.minio.example.com:9000`."
+        );
+
+        let mut store = warehouse_profile("local", Some("http://s3.example.com:9000"), Auto);
+        store.connection.path_style_access = Some(true);
+        assert_eq!(
+            check_uri(&store, "http://wh-bucket.s3.example.com:9000/t/x")
+                .expect_err("the request must not be signable")
+                .error
+                .message,
+            "Lakekeeper signs no virtual-host-style requests for this warehouse. This request \
+             goes to `wh-bucket.s3.example.com:9000`."
+        );
+    }
+
+    /// The AWS hosts at which clients reach the warehouse bucket stay signable.
+    #[test]
+    fn test_aws_hosts_of_the_warehouse_bucket_are_signable() {
+        use S3UrlStyleDetectionMode::{Auto, Path, VirtualHost};
+        for (region, mode, uri) in [
+            (
+                "us-west-2",
+                Auto,
+                "https://wh-bucket.s3.us-west-2.amazonaws.com/t/x",
+            ),
+            (
+                "us-west-2",
+                Auto,
+                "https://s3.us-west-2.amazonaws.com/wh-bucket/t/x",
+            ),
+            (
+                "us-west-2",
+                Path,
+                "https://s3.us-west-2.amazonaws.com/wh-bucket?list-type=2&prefix=t/",
+            ),
+            (
+                "us-west-2",
+                VirtualHost,
+                "https://wh-bucket.s3.us-west-2.amazonaws.com/?delete",
+            ),
+            (
+                "us-west-2",
+                Auto,
+                "https://wh-bucket.s3.dualstack.us-west-2.amazonaws.com/t/x",
+            ),
+            (
+                "us-west-2",
+                Auto,
+                "https://s3-fips.us-west-2.amazonaws.com/wh-bucket/t/x",
+            ),
+            (
+                "us-west-2",
+                Auto,
+                "https://wh-bucket.s3-accelerate.amazonaws.com/t/x",
+            ),
+            ("us-east-1", Auto, "https://wh-bucket.s3.amazonaws.com/t/x"),
+            ("us-east-1", Auto, "https://s3.amazonaws.com/wh-bucket/t/x"),
+        ] {
+            check_uri(&warehouse_profile(region, AWS, mode), uri)
+                .unwrap_or_else(|e| panic!("{mode:?} {uri} must be signable: {e:?}"));
+        }
+    }
+
+    /// The hosts of a custom endpoint at which clients reach the warehouse bucket stay
+    /// signable.
+    #[test]
+    fn test_endpoint_hosts_of_the_warehouse_bucket_are_signable() {
+        use S3UrlStyleDetectionMode::{Auto, Path, VirtualHost};
+        for (endpoint, mode, uri) in [
+            (MINIO, Auto, "http://minio.example.com:9000/wh-bucket/t/x"),
+            (
+                MINIO,
+                Path,
+                "http://minio.example.com:9000/wh-bucket?delete",
+            ),
+            (
+                MINIO,
+                VirtualHost,
+                "http://wh-bucket.minio.example.com:9000/t/x",
+            ),
+            (
+                Some("http://10.1.2.3:9000"),
+                Auto,
+                "http://10.1.2.3:9000/wh-bucket/t/x",
+            ),
+            (
+                R2,
+                Auto,
+                "https://wh-bucket.acc123.r2.cloudflarestorage.com/t/x",
+            ),
+            (
+                R2,
+                Path,
+                "https://acc123.r2.cloudflarestorage.com/wh-bucket/t/x",
+            ),
+            (
+                R2,
+                VirtualHost,
+                "https://wh-bucket.acc123.r2.cloudflarestorage.com/t/x",
+            ),
+            (
+                Some("http://s3.example.com:9000"),
+                Auto,
+                "http://wh-bucket.s3.example.com:9000/t/x",
+            ),
+        ] {
+            check_uri(&warehouse_profile("local", endpoint, mode), uri)
+                .unwrap_or_else(|e| panic!("{mode:?} {uri} must be signable: {e:?}"));
         }
     }
 

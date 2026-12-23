@@ -78,18 +78,17 @@ use crate::{
     },
     service::{
         ArcResolvedWarehouse, AuthZTableInfo, CONCURRENT_UPDATE_ERROR_TYPE, CachePolicy,
-        CatalogIdempotencyOps, CatalogStore, CatalogTableOps, CatalogTabularOps,
-        LoadTableResponse as CatalogLoadTableResult, NamedEntity, ResolvedWarehouse, State,
-        TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo, TabularId,
+        CatalogIdempotencyOps, CatalogStore, CatalogTableOps, CatalogTabularOps, InsertedTable,
+        LoadTableResponse as CatalogLoadTableResult, NamedEntity, NewTable, ResolvedWarehouse,
+        State, TableCommit, TableFiles, TableId, TableIdentOrId, TableInfo, TabularId,
         TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction, GrantResource,
-            emit_bootstrap_grants_async, write_bootstrap_grants,
+            CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction,
         },
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
-            APIEventCommitContext, APIEventContext, CommitTransactionEvent,
+            APIEventCommitContext, APIEventContext, CommitTransactionEvent, DecidedAuthorization,
             context::{ResolvedNamespace, ResolvedTable, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
@@ -100,7 +99,7 @@ use crate::{
         },
         secrets::SecretStore,
         tasks::{
-            ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
+            ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId, table_health_queue,
             tabular_expiration_queue::{TabularExpirationPayload, TabularExpirationTask},
             tabular_purge_queue::{TabularPurgePayload, TabularPurgeTask},
         },
@@ -293,7 +292,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let mut identifiers = Vec::with_capacity(table_infos.len());
         let mut protection_status = Vec::with_capacity(table_infos.len());
         for table_info in table_infos {
-            identifiers.push(table_info.tabular.tabular_ident);
+            identifiers.push(table_info.tabular.requested_ident);
             protection_status.push(table_info.tabular.protected);
         }
 
@@ -394,16 +393,16 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let warehouse = warehouse.into_warehouse();
 
         // ------------------- BUSINESS LOGIC -------------------
-        let storage_profile = &warehouse.storage_profile;
-
-        require_active_warehouse(warehouse.status)?;
         let (table_metadata, storage_secret): (TableMetadata, _) =
             read_registered_metadata(&warehouse, &metadata_location, &state.v1_state.secrets)
                 .await?;
         let storage_secret_ref = storage_secret.as_deref();
 
         // Checked before the file's contents are validated, so a caller who may not create
-        // here learns only that the file exists and parses.
+        // here learns that the file exists and parses, and nothing from the validation.
+        // What the refusal shows depends on the authorizer: one whose action type is
+        // `CatalogNamespaceAction` names the action with its context, so it shows the table id
+        // and the properties from the file.
         let action = CatalogNamespaceAction::CreateTable {
             name: Some(request.name.clone()),
             table_id: Some(TableId::from(table_metadata.uuid())),
@@ -416,27 +415,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             ),
         };
 
-        let mut event_ctx = event_ctx;
-        event_ctx.override_action(action.clone());
-
         let authz_result = authorizer
-            .require_namespace_action(event_ctx.request_metadata(), namespace.into(), action)
+            .require_namespace_action(
+                event_ctx.request_metadata(),
+                namespace.into(),
+                action.clone(),
+            )
             .await;
-        let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, namespace_scope) = event_ctx
+            .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
         let warehouse_scope = namespace_scope.to_warehouse_scope();
         let namespace = namespace_scope.namespace();
-
-        let table_location = parse_location(table_metadata.location(), StatusCode::BAD_REQUEST)?;
-        validate_table_properties(table_metadata.properties().keys())?;
-        storage_profile.require_allowed_location(&table_location)?;
-        // Register is the only way a table enters the warehouse without going
-        // through `createTable`, so without this the format-version policy is
-        // advisory: a v3 file could be registered into a v1/v2-only warehouse
-        // and only fail later, in whichever engine cannot read it.
-        create_table::ensure_format_version_allowed(
-            table_metadata.format_version(),
-            &warehouse.allowed_format_versions,
-        )?;
 
         let namespace_id = namespace.namespace_id();
         let table_metadata = Arc::new(table_metadata);
@@ -445,7 +434,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             warehouse: warehouse.clone(),
             namespace: namespace.namespace.clone(),
         });
-        let request_metadata = event_ctx.request_metadata();
 
         ensure_registered_uuid_is_free::<C>(
             warehouse_id,
@@ -470,87 +458,35 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         } else {
             None
         };
-        let mut t_write = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
-        if let Some(previous_table_to_drop) = &previous_table_to_drop {
-            // `force = false` even where the drop was authorized as forced: protection holds.
-            let _previous_table_location = C::drop_tabular(
-                warehouse_id,
-                previous_table_to_drop.table_id(),
-                false,
-                t_write.transaction(),
+        let idempotency = idempotency_key.map(|key| {
+            IdempotencyInfo::builder()
+                .key(key)
+                .endpoint(EndpointFlat::CatalogV1RegisterTable)
+                .http_status(StatusCode::OK)
+                .build()
+        });
+        // Held across the register event below, which consumes the context.
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
+        let new_table = NewTable::builder()
+            .warehouse(&warehouse)
+            .namespace_id(namespace_id)
+            .table_ident(&table_ident)
+            .table_metadata(&table_metadata)
+            .files(TableFiles::Existing {
+                metadata_location: &metadata_location,
+            })
+            .replaces(
+                previous_table_to_drop
+                    .as_ref()
+                    .map(|table| table.tabular_id),
             )
-            .await?;
-        }
-
-        let tabular_id = TableId::from(table_metadata.uuid());
-
-        let (table_info, staged_table_id) = C::create_table(
-            TableCreation {
-                warehouse_id: warehouse.warehouse_id,
-                namespace_id,
-                table_ident: &table_ident,
-                table_metadata: &table_metadata,
-                metadata_location: Some(&metadata_location),
-            },
-            t_write.transaction(),
-        )
-        .await?;
-
-        // Insert idempotency key in the same transaction.
-        if let Some(ref key) = idempotency_key
-            && !C::try_insert_idempotency_key(
-                warehouse_id,
-                &IdempotencyInfo::builder()
-                    .key(*key)
-                    .endpoint(EndpointFlat::CatalogV1RegisterTable)
-                    .http_status(StatusCode::OK)
-                    .build(),
-                t_write.transaction(),
-            )
+            .idempotency(idempotency)
+            .build();
+        let table_info = InsertedTable::<C>::insert(state.v1_state.catalog.clone(), new_table)
             .await?
-        {
-            // Concurrent request committed the same key.
-            t_write
-                .rollback()
-                .await
-                .inspect_err(|e| {
-                    tracing::warn!("Rollback failed after idempotency conflict: {e}");
-                })
-                .ok();
-            return Err(ErrorModel::request_in_progress().into());
-        }
-
-        let mut auth_needs_delete = false;
-        // Delete the previous table from authorizer if it exists and differs from the new one
-        if let Some(previous_table_to_drop) = &previous_table_to_drop {
-            if previous_table_to_drop.tabular_id != tabular_id {
-                auth_needs_delete = true;
-                authorizer
-                    .create_table(request_metadata, warehouse_id, tabular_id, namespace_id)
-                    .await?;
-            }
-        } else {
-            authorizer
-                .create_table(request_metadata, warehouse_id, tabular_id, namespace_id)
-                .await?;
-        }
-
-        // Outside the branches above on purpose. Re-registering over a table that keeps
-        // its id runs no create hook, and the drop above already took that table's grants
-        // with it, so the registered table would end up with no owner at all.
-        let bootstrap_grants = write_bootstrap_grants::<C, A>(
-            &authorizer,
-            request_metadata,
-            &GrantResource::Table {
-                warehouse_id,
-                table_id: tabular_id,
-            },
-            t_write.transaction(),
-        )
-        .await?;
-
-        // Commit the transaction
-        t_write.commit().await?;
+            .commit(&authorizer, &dispatcher, &request_metadata)
+            .await?;
 
         // Keeps the replaced metadata file findable, so an operator can register it back.
         if let Some(previous_table) = &previous_table_to_drop {
@@ -560,35 +496,11 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 previous_table_id = %previous_table.tabular_id,
                 previous_metadata_location = previous_table.metadata_location.as_ref().map(tracing::field::display),
                 previous_table_location = %previous_table.location,
-                table_id = %tabular_id,
+                table_id = %table_info.tabular_id,
                 metadata_location = %metadata_location,
-                table_location = %table_location,
+                table_location = %table_info.location,
                 "Register with overwrite replaced an existing table"
             );
-        }
-
-        // Held across the register event below, which consumes the context.
-        let grant_dispatcher = event_ctx.dispatcher().clone();
-        let grant_request_metadata = event_ctx.request_metadata_arc();
-
-        // If we need to delete the previous table from authorizer
-        if auth_needs_delete && let Some(previous_table) = &previous_table_to_drop {
-            authorizer.delete_table(warehouse_id, previous_table.tabular_id).await.map_err({
-                |e| {
-                    tracing::warn!(
-                        "Failed to delete previous table {} from authorizer on overwrite via table register endpoint: {}",
-                        previous_table.tabular_id, e.error
-                    );
-                }
-            }).ok();
-        }
-
-        // If a staged table was overwritten, delete it from authorizer
-        if let Some(staged_table_id) = staged_table_id {
-            authorizer
-                .delete_table(warehouse_id, staged_table_id.0)
-                .await
-                .ok();
         }
 
         // Fire hooks
@@ -600,18 +512,18 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             data_access,
         );
 
-        emit_bootstrap_grants_async(
-            &grant_dispatcher,
-            grant_request_metadata.clone(),
-            bootstrap_grants,
-        );
-
-        let table = resolve_created_table(&state.v1_state, &namespace_scope, table_info).await;
+        let table = resolve_created_table(
+            &state.v1_state,
+            &namespace_scope,
+            table_info,
+            table_ident.clone(),
+        )
+        .await;
         let table = table.map_err(|error| {
             let refusal = AuthZError::from(error);
             register_table::record_refused_load(
-                &grant_request_metadata,
-                &grant_dispatcher,
+                &request_metadata,
+                &dispatcher,
                 warehouse_id,
                 &table_ident,
                 refusal,
@@ -620,13 +532,13 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         register_table::registered_table_result(
             register_table::RegisteredTable::builder()
                 .authorizer(&authorizer)
-                .request_metadata(&grant_request_metadata)
-                .dispatcher(&grant_dispatcher)
+                .request_metadata(&request_metadata)
+                .dispatcher(&dispatcher)
                 .warehouse(&warehouse)
                 .table(&table)
                 .table_metadata(table_metadata)
                 .metadata_location(metadata_location_str)
-                .table_location(&table_location)
+                .table_location(&table.tabular().location)
                 .data_access(data_access)
                 .storage_secret(storage_secret_ref)
                 .build(),
@@ -902,7 +814,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         match delete_profile {
             TabularDeleteProfile::Hard {} => {
                 let location =
-                    C::drop_tabular(warehouse_id, table_id, force, t.transaction()).await?;
+                    C::drop_tabular(warehouse_id, table_id, force, None, t.transaction()).await?;
 
                 if purge_requested {
                     TabularPurgeTask::schedule_task::<C>(
@@ -1830,6 +1742,13 @@ async fn write_commits<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
             transaction.transaction(),
         )
         .await?;
+        table_health_queue::schedule_after_commit::<C>(
+            &warehouse.project_id,
+            warehouse_id,
+            &commits,
+            &mut transaction,
+        )
+        .await?;
 
         // Claim the idempotency key in the same transaction.
         claim_idempotency_key::<C>(transaction, warehouse_id, idempotency)
@@ -2140,7 +2059,7 @@ pub(crate) fn determine_table_ident(
     Ok(identifier.clone())
 }
 
-pub(super) fn parse_location(location: &str, code: StatusCode) -> Result<Location> {
+pub(crate) fn parse_location(location: &str, code: StatusCode) -> Result<Location> {
     Location::from_str(location)
         .map_err(|e| {
             ErrorModel::builder()
@@ -2244,7 +2163,7 @@ pub(crate) fn validate_table_or_view_ident(table: &TableIdent) -> Result<()> {
 
 /// Validates the identifier of a new table or view, and the destination of a table, view or
 /// generic-table rename.
-pub(crate) fn validate_table_or_view_ident_creation(table: &TableIdent) -> Result<()> {
+pub fn validate_table_or_view_ident_creation(table: &TableIdent) -> Result<()> {
     validate_table_or_view_ident(table)?;
     validate_new_tabular_name(&table.name)
 }
