@@ -1318,7 +1318,7 @@
           "items": {
             "$ref": "#/$defs/PolicyEvaluationError"
           },
-          "description": "The policies the authorizer skipped for the decision, because evaluating them failed:\neach names the policy as a determining factor does, and what failed. Empty when the\nauthorizer reports none."
+          "description": "The policies the authorizer skipped, because evaluating them failed, in its decisions on\nthis entry's action: on a denied entry only the decisions that denied it. Each names the\npolicy as a determining factor does, and what failed. Empty when the authorizer reports\nnone."
         }
       },
       "required": [

@@ -39,7 +39,8 @@ pub struct Authorization {
     /// for a default-deny where no policy matched, or for synthesised entries
     /// whose call site did not capture a trace.
     pub determined_by: Vec<DeterminingFactor>,
-    /// Policies the authorizer skipped for this decision, because evaluating them failed.
+    /// Policies the authorizer skipped, because evaluating them failed, in its decisions on
+    /// this entry's action: on a denied entry only the decisions that denied it.
     /// Empty when the authorizer reports none, and for synthesised entries.
     pub evaluation_errors: Vec<PolicyEvaluationError>,
 }

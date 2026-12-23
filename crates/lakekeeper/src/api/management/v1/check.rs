@@ -370,10 +370,13 @@ pub struct CatalogActionsBatchCheckResult {
     /// listed once. Empty when the authorizer reports none.
     #[serde(default)]
     pub determined_by: Vec<DeterminingFactor>,
-    /// The policies the authorizer skipped for this decision, because evaluating
-    /// them failed: each names the policy and what failed. A skipped `forbid`
-    /// policy can let a request through. Each identical error is listed once.
-    /// Empty when the authorizer reports none.
+    /// The policies the authorizer skipped, because evaluating them failed, in its
+    /// decisions on the action this check asks: on a denied result only the decisions
+    /// that denied it. Whether the caller may see a namespace that the action's path
+    /// names is decided apart, and the policies skipped there are not listed. Each
+    /// names the policy and what failed. A skipped `forbid` policy can let a request
+    /// through. Each identical error is listed once. Empty when the authorizer reports
+    /// none.
     #[serde(default)]
     pub evaluation_errors: Vec<PolicyEvaluationError>,
 }
@@ -940,8 +943,8 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
 }
 
 /// One structured `Authorization` per input tuple. Each entry carries its own `id`,
-/// `for-principal`, `entity`, `action` and, when the batch produced decisions, the `allowed`
-/// flag, `determined-by` and `evaluation-errors`. So the single `introspect_permissions` audit event records each
+/// `for_principal`, `entity`, `action` and, when the batch produced decisions, the `allowed`
+/// flag, `determined_by` and `evaluation_errors`. So the single `introspect_permissions` audit event records each
 /// check and its answer in the same shape as every other audit event, with no index-zipping
 /// required by log consumers. Order matches the input.
 ///

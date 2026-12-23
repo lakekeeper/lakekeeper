@@ -2,7 +2,7 @@
 level: minor
 ---
 
-**Each entry of `authorizations` carries the new field `evaluation_errors`: the policies the authorizer skipped for that decision, because evaluating them failed.**
+**Each entry of `authorizations` carries the new field `evaluation_errors`: the policies the authorizer skipped in its decisions on that entry's action, because evaluating them failed.**
 
 The field is written on every entry, `[]` when the authorizer reports no such policy. The authorizers that Lakekeeper ships, OpenFGA and allow-all, report none, so their entries carry `[]`. Each item names the policy as an item of `determined_by` does, and what failed:
 
