@@ -5999,6 +5999,99 @@ mod register_data_access {
     }
 }
 
+/// What a create answers with depends on the requested `data-access` only against a
+/// storage profile that vends, as for register above.
+mod create_data_access {
+    /// Named so nextest's default profile filters it out; CI runs it against the
+    /// store configured via `LAKEKEEPER_TEST__S3_*`.
+    pub mod s3_compat_integration_tests {
+        use iceberg_ext::catalog::rest::RemoteSigningConfig;
+        use lakekeeper::api::iceberg::v1::DataAccessMode;
+        use lakekeeper_integration_tests::s3_compatible_profile;
+
+        use super::super::*;
+
+        #[lakekeeper_storage_postgres::db_test]
+        async fn test_create_answers_with_the_requested_data_access(pool: PgPool) {
+            let (profile, cred) = s3_compatible_profile();
+            let (ctx, warehouse) = lakekeeper_integration_tests::setup_simple(
+                pool,
+                profile,
+                Some(cred),
+                AllowAllAuthorizer::default(),
+                TabularDeleteProfile::Hard {},
+                None,
+            )
+            .await;
+            let ns = create_ns(
+                ctx.clone(),
+                warehouse.warehouse_id.to_string(),
+                "ns1".to_string(),
+            )
+            .await;
+            let ns_params = NamespaceParameters {
+                prefix: Some(Prefix(warehouse.warehouse_id.to_string())),
+                namespace: ns.namespace.clone(),
+            };
+            let create = |name: &str, data_access: DataAccessMode| {
+                CatalogServer::create_table(
+                    ns_params.clone(),
+                    create_request(Some(name.to_string()), Some(false)),
+                    data_access,
+                    ctx.clone(),
+                    RequestMetadata::new_unauthenticated(),
+                )
+            };
+
+            let client_managed = create("client_managed", DataAccessMode::ClientManaged)
+                .await
+                .unwrap();
+            assert_eq!(client_managed.storage_credentials, None);
+            assert_eq!(client_managed.remote_signing_config, None);
+            let client_managed_etag = client_managed.etag.expect("a created table is taggable");
+            assert_eq!(client_managed_etag.as_str().split('.').count(), 2);
+
+            let vended = create(
+                "vended",
+                DataAccess {
+                    vended_credentials: true,
+                    remote_signing: false,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+            let credentials = vended
+                .storage_credentials
+                .expect("vended-credentials must reach the storage-credentials field");
+            assert_eq!(credentials.len(), 1);
+            assert_eq!(credentials[0].prefix, vended.metadata.location());
+            assert_eq!(vended.remote_signing_config, None);
+            // A vended credential expires, so the tag carries its revalidation point.
+            let vended_etag = vended.etag.expect("a created table is taggable");
+            assert_eq!(vended_etag.as_str().split('.').count(), 3);
+
+            let signed = create(
+                "signed",
+                DataAccess {
+                    vended_credentials: false,
+                    remote_signing: true,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(signed.storage_credentials, None);
+            assert_eq!(
+                signed.remote_signing_config,
+                Some(RemoteSigningConfig::default())
+            );
+            let signed_etag = signed.etag.expect("a created table is taggable");
+            assert_eq!(signed_etag.as_str().split('.').count(), 2);
+        }
+    }
+}
+
 #[lakekeeper_storage_postgres::db_test]
 async fn test_rename_table_refuses_invalid_destination_names(pool: sqlx::PgPool) {
     let (ctx, warehouse) = setup_simple(
