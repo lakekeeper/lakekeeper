@@ -1571,10 +1571,11 @@ impl S3Connection {
     /// Check whether the location of this connection is overlapping
     /// with the given connection.
     pub fn is_overlapping_location(&self, other: &Self) -> bool {
-        // Different bucket, region, or endpoint means no overlap
+        // Different bucket or endpoint means no overlap. Without an endpoint the region picks
+        // the endpoint, so a different region means no overlap too.
         if self.bucket != other.bucket
-            || self.region != other.region
             || self.endpoint != other.endpoint
+            || (self.endpoint.is_none() && self.region != other.region)
         {
             return false;
         }
@@ -6107,6 +6108,25 @@ mod is_overlapping_location_tests {
         );
 
         assert!(!profile1.is_overlapping_location(&profile2));
+    }
+
+    #[test]
+    fn test_overlapping_same_endpoint_different_region() {
+        let profile1 = create_profile(
+            "bucket1",
+            "us-east-1",
+            Some("http://endpoint1.com"),
+            Some("prefix"),
+        );
+        let profile2 = create_profile(
+            "bucket1",
+            "local",
+            Some("http://endpoint1.com"),
+            Some("prefix/inner"),
+        );
+
+        assert!(profile1.is_overlapping_location(&profile2));
+        assert!(profile2.is_overlapping_location(&profile1));
     }
 
     #[test]
