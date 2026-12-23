@@ -323,7 +323,7 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
         (
             TableHealthStatus::Measured,
             (Some(0), Some(0)),
-            Some(1),
+            Some(lakekeeper::service::table_health::MEASUREMENT_VERSION),
             Some(0),
             vec![],
             Some(TableHealthTask {

@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT s.enabled AS \"warehouse_enabled!\",\n               -- The task lists' rule for an id taken by a later table: a task created before\n               -- the table that holds the id belongs to an earlier table.\n               ARRAY(SELECT t.task_id\n                     FROM task t\n                     JOIN tabular tb\n                          ON tb.warehouse_id = t.warehouse_id AND tb.tabular_id = t.entity_id\n                     WHERE t.warehouse_id = $1\n                       AND t.queue_name = $3\n                       AND t.entity_type = 'table'\n                       AND t.entity_id = ANY($2::uuid[])\n                       AND t.status = 'scheduled'\n                       AND t.created_at < tb.created_at\n                     ORDER BY t.task_id) AS \"earlier_holder_tasks!\",\n               h.table_id AS \"table_id?\",\n               h.next_not_before AS \"next_not_before?\"\n        FROM (SELECT coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb\n                               FROM task_config\n                               WHERE warehouse_id = $1 AND queue_name = $3), false) AS enabled) s\n        LEFT JOIN health_iceberg_table h\n               ON h.warehouse_id = $1 AND h.table_id = ANY($2::uuid[])\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "warehouse_enabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "earlier_holder_tasks!",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "table_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "health_iceberg_table",
+            "name": "table_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "next_not_before?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "health_iceberg_table",
+            "name": "next_not_before"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "e1e2935fec6bd396a4aceb360fba0b0c2e16456c3284d5e1170a286aa7fead55"
+}

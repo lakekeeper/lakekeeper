@@ -10561,7 +10561,10 @@ components:
             - string
             - 'null'
           format: date-time
-          description: Earliest time of the next run. Not set if `status` is `not-measured`.
+          description: |-
+            Earliest time of a run that an ordinary commit schedules. A commit that replaces files or
+            removes snapshots, or a manual run, can start one earlier. Not set if `status` is
+            `not-measured`.
         not-measurable-reason:
           oneOf:
             - type: 'null'
@@ -17655,12 +17658,12 @@ components:
         reason:
           type: string
           description: |-
-            `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable` or
-            `metadata-missing`
+            `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable`,
+            `metadata-too-large` or `metadata-missing`
       additionalProperties:
         description: |-
-          The other keys of the reason. `missing-file-size`, `metadata-unreadable` and
-          `metadata-missing` have `path`, the file the reason is about.
+          The other keys of the reason. `missing-file-size`, `metadata-unreadable`,
+          `metadata-too-large` and `metadata-missing` have `path`, the file the reason is about.
     TableHealthOrderBy:
       type: string
       description: Sort order of the table health ranking.

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     WarehouseId,
-    service::{ArcProjectId, TableId},
+    service::{ArcProjectId, TableId, tasks::TaskId},
 };
 
 /// Version of the measurement code. Stored with every result and in the task's execution details.
@@ -139,6 +139,9 @@ pub enum NotMeasurableReason {
     MissingFileSize { path: String },
     /// A manifest list or manifest can't be parsed, or isn't below the table location.
     MetadataUnreadable { path: String },
+    /// A manifest list or manifest is larger than a size limit of the reader: a block or the
+    /// writer schema of the file. The file can be valid.
+    MetadataTooLarge { path: String },
     /// metadata.json, the manifest list or a manifest doesn't exist.
     MetadataMissing { path: String },
 }
@@ -261,6 +264,10 @@ pub struct HealthCommitState {
     pub warehouse_enabled: bool,
     /// `next_not_before` of the committed tables that have a stored result.
     pub next_not_before: HashMap<TableId, DateTime<Utc>>,
+    /// Waiting measurements of the tables that are older than the table holding the id: they
+    /// belong to an earlier table under the same id, such as the one a register with overwrite
+    /// replaced. Task lists for the table leave them out.
+    pub earlier_holder_tasks: Vec<TaskId>,
 }
 
 /// A waiting measurement of a table to move earlier.
@@ -292,6 +299,8 @@ pub struct WarehouseToEnumerate {
     pub warehouse_enabled: bool,
     /// The distinct values of [`PROPERTY_HEALTH_ENABLED`] on the warehouse's tables.
     pub health_properties: Vec<String>,
+    /// Waiting enumerations of the warehouse for an older measurement version.
+    pub older_enumerations: Vec<TaskId>,
 }
 
 /// Whether a run's result was stored.

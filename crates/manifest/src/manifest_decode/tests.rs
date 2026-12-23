@@ -1,11 +1,12 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Cursor,
     sync::Arc,
 };
 
 use apache_avro::{
     Codec, DeflateSettings, Reader, Schema as AvroSchema, Writer, ZstandardSettings,
+    error::Details,
     reader::datum::GenericDatumReader,
     schema::MapSchema,
     types::{Record, Value},
@@ -14,7 +15,7 @@ use apache_avro::{
 use iceberg::{
     io::FileIO,
     spec::{
-        DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
+        DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal, Manifest,
         ManifestContentType, ManifestFile, ManifestListWriter, ManifestWriterBuilder, NestedField,
         PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
     },
@@ -67,9 +68,18 @@ fn parsed(bytes: &[u8]) -> Vec<Row> {
         .collect()
 }
 
+/// The reason of a parse error about a size limit.
+fn too_large_reason(result: Result<impl std::fmt::Debug, ReadError>) -> String {
+    match result {
+        Err(ReadError::ParseError(e)) if e.kind == ParseErrorKind::TooLarge => e.reason,
+        other => panic!("expected a too large file, got {other:?}"),
+    }
+}
+
+/// The reason of a parse error about invalid content.
 fn parse_reason(result: Result<impl std::fmt::Debug, ReadError>) -> String {
     match result {
-        Err(ReadError::ParseError(e)) => e.reason,
+        Err(ReadError::ParseError(e)) if e.kind == ParseErrorKind::Invalid => e.reason,
         other => panic!("expected a parse error, got {other:?}"),
     }
 }
@@ -651,6 +661,10 @@ fn bytes_that_are_no_avro_file_are_a_parse_error() {
             "{bytes:?}"
         );
     }
+    assert_eq!(
+        parse_reason(list_entries(b"not an avro file")),
+        "the file is not an Avro object container file"
+    );
 }
 
 /// An Avro file of one record, then of 64 more, whose block count takes two bytes, and where
@@ -693,6 +707,213 @@ fn a_list_cut_inside_a_block_count_is_a_parse_error() {
         parse_reason(list_entries(&bytes[..=first_block_end])),
         CUT_SHORT
     );
+}
+
+const LIST_SCHEMA: &str = r#"{"type": "record", "name": "manifest_file", "fields": [
+    {"name": "manifest_path", "type": "string"}
+]}"#;
+
+/// `value` as an Avro long.
+fn long(value: i64) -> Vec<u8> {
+    let mut zigzag = ((value << 1) ^ (value >> 63)).cast_unsigned();
+    let mut bytes = Vec::new();
+    while zigzag >= 0x80 {
+        bytes.push(u8::try_from(zigzag & 0x7f).unwrap() | 0x80);
+        zigzag >>= 7;
+    }
+    bytes.push(u8::try_from(zigzag).unwrap());
+    bytes
+}
+
+/// `bytes` as Avro bytes or string: their length, then them.
+fn sized(bytes: &[u8]) -> Vec<u8> {
+    [long(i64::try_from(bytes.len()).unwrap()), bytes.to_vec()].concat()
+}
+
+/// An Avro file with `schema` and `codec` in its header, and `blocks` of a record count and
+/// bytes as they are.
+fn raw_avro_file(schema: &str, codec: &str, blocks: &[(i64, Vec<u8>)]) -> Vec<u8> {
+    let marker = [0x80; 16];
+    let mut file = b"Obj\x01".to_vec();
+    file.extend(long(2));
+    file.extend(sized(b"avro.schema"));
+    file.extend(sized(schema.as_bytes()));
+    file.extend(sized(b"avro.codec"));
+    file.extend(sized(codec.as_bytes()));
+    file.extend(long(0));
+    file.extend(marker);
+    for (count, bytes) in blocks {
+        file.extend(long(*count));
+        file.extend(sized(bytes));
+        file.extend(marker);
+    }
+    file
+}
+
+fn list_record(i: usize) -> Vec<u8> {
+    sized(format!("s3://b/m{i}.avro").as_bytes())
+}
+
+#[test]
+fn an_empty_block_does_not_end_the_file() {
+    let bytes = raw_avro_file(
+        LIST_SCHEMA,
+        "null",
+        &[(1, list_record(0)), (0, Vec::new()), (1, list_record(1))],
+    );
+
+    assert_eq!(
+        list_entries(&bytes).unwrap(),
+        vec![
+            listed("s3://b/m0.avro", None, None),
+            listed("s3://b/m1.avro", None, None)
+        ]
+    );
+}
+
+#[test]
+fn bytes_after_the_records_of_a_block_are_a_parse_error() {
+    let bytes = raw_avro_file(
+        LIST_SCHEMA,
+        "null",
+        &[(1, [list_record(0), list_record(1)].concat())],
+    );
+
+    assert_eq!(
+        parse_reason(list_entries(&bytes)),
+        "a block holds 15 bytes after its 1 records"
+    );
+}
+
+#[test]
+fn more_records_than_bytes_in_a_block_are_a_parse_error() {
+    let bytes = raw_avro_file(LIST_SCHEMA, "null", &[(1 << 40, list_record(0))]);
+
+    assert_eq!(
+        parse_reason(list_entries(&bytes)),
+        "a block says it holds 1099511627776 records in 15 bytes"
+    );
+}
+
+/// A deflate block of one byte more zeros than [`MAX_BLOCK_BYTES`].
+fn deflate_bomb() -> Vec<u8> {
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::copy(
+        &mut std::io::repeat(0).take(MAX_BLOCK_BYTES as u64 + 1),
+        &mut encoder,
+    )
+    .unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn a_block_that_inflates_past_the_limit_is_a_parse_error() {
+    let bomb = deflate_bomb();
+    let entry_schema = entry_schema("", PATH_FIELD, "RECORD");
+
+    let list = raw_avro_file(LIST_SCHEMA, "deflate", &[(1, bomb.clone())]);
+    let manifest = raw_avro_file(&entry_schema, "deflate", &[(1, bomb)]);
+
+    let expected = "a block decompresses to more than 33554432 bytes";
+    assert_eq!(too_large_reason(list_entries(&list)), expected);
+    assert_eq!(too_large_reason(visited(&manifest)), expected);
+}
+
+#[test]
+fn a_snappy_block_past_the_limit_is_a_parse_error() {
+    let mut bomb = vec![0; MAX_BLOCK_BYTES + 1];
+    Codec::Snappy.compress(&mut bomb).unwrap();
+    let bytes = raw_avro_file(LIST_SCHEMA, "snappy", &[(1, bomb)]);
+
+    assert_eq!(
+        too_large_reason(list_entries(&bytes)),
+        "a block decompresses to more than 33554432 bytes"
+    );
+}
+
+/// The bytes after the first ones past the limit are no zstandard data, so reading them fails
+/// with another error.
+#[test]
+fn a_zstandard_block_is_read_up_to_the_limit() {
+    let mut bomb = zstd::encode_all(
+        std::io::repeat(0).take(MAX_BLOCK_BYTES as u64 + 1),
+        zstd::DEFAULT_COMPRESSION_LEVEL,
+    )
+    .unwrap();
+    bomb.extend(b"not zstandard");
+    let bytes = raw_avro_file(LIST_SCHEMA, "zstandard", &[(1, bomb)]);
+
+    assert_eq!(
+        too_large_reason(list_entries(&bytes)),
+        "a block decompresses to more than 33554432 bytes"
+    );
+}
+
+/// The block holds only the size it says it has, so decompressing it fails with another error.
+#[test]
+fn a_snappy_block_is_refused_by_the_size_it_says_it_has() {
+    // 33554433 as a varint.
+    let block = vec![0x81, 0x80, 0x80, 0x10, 0, 0, 0, 0];
+    let bytes = raw_avro_file(LIST_SCHEMA, "snappy", &[(1, block)]);
+
+    assert_eq!(
+        too_large_reason(list_entries(&bytes)),
+        "a block decompresses to more than 33554432 bytes"
+    );
+}
+
+/// The block holds a whole record, but its deflate stream has no final block: it was cut short.
+#[test]
+fn a_deflate_block_cut_short_is_a_parse_error() {
+    let record = list_record(0);
+    let len = u16::try_from(record.len()).unwrap();
+    // One stored deflate block: a byte that says if it is the final one, the length, its
+    // complement and the bytes.
+    let stored = |is_final: u8| {
+        let mut block = vec![is_final];
+        block.extend(len.to_le_bytes());
+        block.extend((!len).to_le_bytes());
+        block.extend(&record);
+        raw_avro_file(LIST_SCHEMA, "deflate", &[(1, block)])
+    };
+
+    assert_eq!(list_entries(&stored(1)).unwrap().len(), 1);
+    assert_eq!(
+        parse_reason(list_entries(&stored(0))),
+        "a deflate block is invalid: incomplete deflate stream"
+    );
+}
+
+/// A zstandard block without its last bytes is refused, also if they hold no more records.
+#[test]
+fn a_zstandard_block_cut_short_is_a_parse_error() {
+    let mut block = zstd::encode_all(&list_record(0)[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+    block.pop();
+    let bytes = raw_avro_file(LIST_SCHEMA, "zstandard", &[(1, block)]);
+
+    assert_eq!(
+        parse_reason(list_entries(&bytes)),
+        "a zstandard block is invalid: incomplete frame"
+    );
+}
+
+#[test]
+fn a_writer_schema_past_the_limit_is_a_parse_error() {
+    let doc = "x".repeat(MAX_SCHEMA_BYTES);
+    let schema = format!(
+        r#"{{"type": "record", "name": "manifest_file", "doc": "{doc}", "fields": [
+            {{"name": "manifest_path", "type": "string"}}
+        ]}}"#
+    );
+    let bytes = raw_avro_file(&schema, "null", &[(1, list_record(0))]);
+
+    let expected = format!(
+        "the writer schema of the file is {} bytes, more than 1048576",
+        schema.len()
+    );
+    assert_eq!(too_large_reason(list_entries(&bytes)), expected);
+    assert_eq!(too_large_reason(visited(&bytes)), expected);
 }
 
 // ---------- manifests ----------
@@ -744,6 +965,117 @@ async fn reads_a_manifest_that_defines_a_named_type_twice() {
     );
 
     assert_eq!(visited(&repeated).unwrap(), parsed(&bytes));
+}
+
+/// `bytes` with its blocks, each a record count and its bytes, changed by `rewrite`.
+fn with_blocks(bytes: &[u8], rewrite: impl FnOnce(&mut Vec<(i64, Vec<u8>)>)) -> Vec<u8> {
+    let file = AvroFile::read(bytes).unwrap();
+    let mut blocks = file
+        .blocks()
+        .map(|block| {
+            let (count, block) = block.unwrap();
+            (i64::try_from(count).unwrap(), block.to_vec())
+        })
+        .collect();
+    rewrite(&mut blocks);
+    let mut rewritten = bytes[..bytes.len() - file.blocks.len()].to_vec();
+    for (count, block) in blocks {
+        rewritten.extend(long(count));
+        rewritten.extend(sized(&block));
+        rewritten.extend(file.marker);
+    }
+    rewritten
+}
+
+/// A manifest whose schema apache-avro refuses, as it defines a named type twice.
+async fn manifest_with_refused_schema(codec: Codec) -> Vec<u8> {
+    let bytes = manifest(
+        &FileIO::new_with_memory(),
+        FormatVersion::V2,
+        DataContentType::Data,
+        Partitioning::Mixed,
+        9,
+    )
+    .await;
+    with_schema(&reencoded(&bytes, codec), define_named_types_repeatedly)
+}
+
+#[tokio::test]
+async fn an_empty_block_does_not_end_a_manifest_with_a_refused_schema() {
+    let manifest = manifest_with_refused_schema(Codec::Null).await;
+    let bytes = with_blocks(&manifest, |blocks| blocks.insert(0, (0, Vec::new())));
+
+    assert_eq!(visited(&bytes).unwrap(), parsed(&manifest));
+}
+
+#[tokio::test]
+async fn different_definitions_of_a_named_type_are_a_parse_error() {
+    let manifest = manifest_with_refused_schema(Codec::Null).await;
+    let mut seen = HashSet::new();
+    let mut changed = None;
+    let bytes = with_schema(&manifest, |schema| {
+        for_each_object(schema, &mut |object| {
+            if object.get("type") == Some(&serde_json::json!("fixed")) {
+                let name = object["name"].as_str().unwrap().to_string();
+                if !seen.insert(name.clone()) && changed.is_none() {
+                    object.insert("size".to_string(), serde_json::json!(1));
+                    changed = Some(name);
+                }
+            }
+        });
+    });
+
+    assert_eq!(
+        parse_reason(visited(&bytes)),
+        format!(
+            "DataInvalid => Failure in conversion with avro, source: Two named schema defined for \
+             same fullname: {}.",
+            changed.unwrap()
+        )
+    );
+}
+
+#[tokio::test]
+async fn records_past_the_count_of_a_block_are_a_parse_error_with_a_refused_schema() {
+    let bytes = manifest(
+        &FileIO::new_with_memory(),
+        FormatVersion::V2,
+        DataContentType::Data,
+        Partitioning::Mixed,
+        9,
+    )
+    .await;
+    let invalid_names = with_schema(&reencoded(&bytes, Codec::Null), |schema| {
+        rename_fields(schema, &[("c1_day", "c1.day"), ("c5", "größe")]);
+    });
+    for manifest in [
+        manifest_with_refused_schema(Codec::Null).await,
+        invalid_names,
+    ] {
+        assert_eq!(stats(&manifest).unwrap(), parsed_stats(&bytes));
+        let mut expected = String::new();
+        let extended = with_blocks(&manifest, |blocks| {
+            let (count, block) = &mut blocks[0];
+            expected = format!(
+                "a block holds {} bytes after its {count} records",
+                block.len()
+            );
+            block.extend(block.clone());
+        });
+
+        assert_eq!(parse_reason(visited(&extended)), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_block_that_inflates_past_the_limit_is_a_parse_error_with_a_refused_schema() {
+    let manifest = manifest_with_refused_schema(Codec::Deflate(DeflateSettings::default())).await;
+    let bytes = with_blocks(&manifest, |blocks| *blocks = vec![(1, deflate_bomb())]);
+
+    assert_eq!(
+        too_large_reason(visited(&bytes)),
+        "a block decompresses to more than 33554432 bytes"
+    );
 }
 
 #[tokio::test]
@@ -1120,6 +1452,7 @@ async fn an_error_of_the_visit_stops_it() {
         visits += 1;
         if visits == 2 {
             return Err(ParseError {
+                kind: ParseErrorKind::Invalid,
                 target_type: "test".to_string(),
                 reason: "stop".to_string(),
                 path: MANIFEST_PATH.to_string(),
