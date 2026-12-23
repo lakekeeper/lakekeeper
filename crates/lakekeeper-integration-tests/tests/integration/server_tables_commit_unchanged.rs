@@ -1,6 +1,8 @@
 //! A table commit that changes nothing writes nothing: no metadata file and no change in the
 //! catalog, and Lakekeeper does not call `transaction_committed` for it. A commit that changes
-//! one table writes every table of the request.
+//! one table writes every table of the request. A retry of an `updateTable` with the same
+//! idempotency key answers from the table's current metadata: it builds no storage config and
+//! emits no `table_loaded` event.
 
 use std::{
     collections::HashMap,
@@ -20,6 +22,7 @@ use iceberg_ext::catalog::rest::{
     IcebergErrorResponse, LoadTableResult, ViewUpdate,
 };
 use lakekeeper::{
+    SecretId, WarehouseId,
     api::{
         ApiContext, RequestMetadata,
         endpoints::EndpointFlat,
@@ -34,17 +37,18 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        State, TabularId,
+        CatalogWarehouseOps as _, State, TabularId, WarehouseStatus, WriteTransaction,
         authz::AllowAllAuthorizer,
         contract_verification::{
             ContractVerification, ContractVerificationOutcome, ContractVerifiers,
         },
-        events::{CommitTransactionEvent, EventListener},
+        events::{CommitTransactionEvent, EventListener, LoadTableEvent},
         idempotency::IdempotencyKey,
     },
 };
 use lakekeeper_integration_tests::{
-    create_ns, create_table_request, memory_io_profile, setup_simple,
+    CapturingAuthzListener, create_ns, create_table_request, eventually, memory_io_profile,
+    setup_simple, stored_warehouse,
 };
 use lakekeeper_io::LakekeeperStorage as _;
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
@@ -685,6 +689,162 @@ async fn test_retry_of_an_unchanged_commit_is_replayed(pool: PgPool) {
             ),
             (EndpointFlat::CatalogV1UpdateTable.name().to_string(), 200),
         ]
+    );
+}
+
+/// Records the idempotency key of the request behind every `table_loaded` event.
+#[derive(Debug, Default)]
+struct LoadRecorder(Mutex<Vec<Option<uuid::Uuid>>>);
+
+impl LoadRecorder {
+    fn recorded(&self) -> Vec<Option<uuid::Uuid>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl std::fmt::Display for LoadRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoadRecorder")
+    }
+}
+
+#[async_trait::async_trait]
+impl EventListener for LoadRecorder {
+    async fn table_loaded(&self, event: LoadTableEvent) -> anyhow::Result<()> {
+        let key = event
+            .request_metadata
+            .idempotency_key()
+            .map(IdempotencyKey::as_uuid);
+        self.0.lock().unwrap().push(key);
+        Ok(())
+    }
+}
+
+/// Right after the commit, a retry of an `updateTable` answers with the commit's metadata
+/// location, metadata and ETag. It runs no `loadTable`: it emits no `table_loaded` event.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_retry_of_a_commit_emits_no_table_loaded_event(pool: PgPool) {
+    let (ctx, ns_params) = setup(pool).await;
+    create_table(&ctx, &ns_params, "t", false).await;
+    let loads = Arc::new(LoadRecorder::default());
+    ctx.v1_state.events.append(loads.clone()).await;
+    let key = new_key();
+    let change = || {
+        commit_as(
+            &ctx,
+            table_params(&ns_params, "t"),
+            vec![],
+            vec![set_property("v")],
+            with_key(key),
+        )
+    };
+
+    let first = change().await.unwrap();
+    let replayed = change().await.unwrap();
+    assert_eq!(replayed.metadata_location, first.metadata_location);
+    assert_eq!(replayed.etag, first.etag);
+    assert_eq!(replayed.metadata, first.metadata);
+
+    // This load carries no idempotency key. The runtime is single-threaded and runs spawned
+    // tasks in order, so once its event is recorded, so is any event the retry spawned.
+    load(&ctx, &ns_params, "t").await;
+    eventually("the load emits a table_loaded event", || async {
+        loads.recorded().contains(&None)
+    })
+    .await;
+    assert_eq!(loads.recorded(), vec![None]);
+}
+
+/// A retry of an `updateTable` builds no storage config, the step in which a load vends
+/// storage credentials. To build one, a load first reads the warehouse's storage secret. The
+/// warehouse names a secret that does not exist: a load fails, and the retry still answers.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_retry_of_a_commit_builds_no_storage_config(pool: PgPool) {
+    let (ctx, ns_params) = setup(pool).await;
+    create_table(&ctx, &ns_params, "t", false).await;
+    let key = new_key();
+    let change = || {
+        commit_as(
+            &ctx,
+            table_params(&ns_params, "t"),
+            vec![],
+            vec![set_property("v")],
+            with_key(key),
+        )
+    };
+    let first = change().await.unwrap();
+
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let before = stored_warehouse(
+        ctx.v1_state.catalog.clone(),
+        warehouse_id,
+        WarehouseStatus::active(),
+    )
+    .await;
+    let mut transaction = WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
+        .await
+        .unwrap();
+    PostgresBackend::update_storage_profile(
+        warehouse_id,
+        before.version,
+        memory_io_profile(),
+        Some(SecretId::from(uuid::Uuid::now_v7())),
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let Err(load_error) = CatalogServer::load_table(
+        table_params(&ns_params, "t"),
+        LoadTableRequest::builder().build(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    else {
+        panic!("a load reads the storage secret, which does not exist");
+    };
+    assert_eq!(
+        (load_error.error.code, load_error.error.r#type.as_str()),
+        (404, "SecretNotFound")
+    );
+
+    let replayed = change().await.unwrap();
+    assert_eq!(replayed.metadata_location, first.metadata_location);
+    assert_eq!(replayed.etag, first.etag);
+}
+
+/// A retry of an `updateTable` records two authorizations: `commit`, then `get_metadata`.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_retry_of_a_commit_records_get_metadata(pool: PgPool) {
+    let (ctx, ns_params) = setup(pool).await;
+    create_table(&ctx, &ns_params, "t", false).await;
+    let key = new_key();
+    let change = || {
+        commit_as(
+            &ctx,
+            table_params(&ns_params, "t"),
+            vec![],
+            vec![set_property("v")],
+            with_key(key),
+        )
+    };
+    change().await.unwrap();
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state.events.append(listener.clone()).await;
+
+    change().await.unwrap();
+
+    assert_eq!(listener.settled_counts(2, 0).await, (2, 0));
+    let (succeeded, _) = listener.recorded_actions();
+    let action_names: Vec<Vec<String>> = succeeded
+        .into_iter()
+        .map(|actions| actions.into_iter().map(|a| a.action_name).collect())
+        .collect();
+    assert_eq!(
+        action_names,
+        vec![vec!["commit".to_string()], vec!["get_metadata".to_string()]]
     );
 }
 
