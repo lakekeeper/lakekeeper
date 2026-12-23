@@ -6,6 +6,7 @@ use std::{
 
 use apache_avro::{
     Codec, DeflateSettings, Reader, Schema as AvroSchema, Writer, ZstandardSettings,
+    error::Details,
     reader::datum::GenericDatumReader,
     schema::MapSchema,
     types::{Record, Value},
@@ -952,7 +953,8 @@ async fn different_definitions_of_a_named_type_are_a_parse_error() {
     assert_eq!(
         parse_reason(visited(&bytes)),
         format!(
-            "the writer schema has two different definitions of `{}`",
+            "DataInvalid => Failure in conversion with avro, source: Two named schema defined for \
+             same fullname: {}.",
             changed.unwrap()
         )
     );

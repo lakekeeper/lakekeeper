@@ -6,24 +6,20 @@
 //! order; unknown fields are skipped; fields the callers can do without may be missing or of
 //! another integer type. Only a missing path fails, as the file it names would look unreferenced.
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    io::Read,
-    str::FromStr,
-};
+use std::{borrow::Cow, io::Read, str::FromStr};
 
 use apache_avro::{
-    Codec, Decimal, Reader, Schema,
-    error::Details,
+    Codec, Decimal, Schema,
     reader::datum::GenericDatumReader,
     schema::{RecordField, UnionSchema},
     types::Value,
 };
-use iceberg::spec::{
-    DataContentType, Literal, ManifestContentType, ManifestStatus, PrimitiveLiteral, Struct,
+use iceberg::{
+    avro::parse_writer_schema,
+    spec::{
+        DataContentType, Literal, ManifestContentType, ManifestStatus, PrimitiveLiteral, Struct,
+    },
 };
-use serde_json::Value as Json;
 
 use crate::error::{ParseError, ReadError};
 
@@ -241,9 +237,8 @@ pub fn visit_manifest_list_full(
 ) -> Result<(), ReadError> {
     let parse_error = parse_error("Manifest List", path);
     let file = AvroFile::read(bytes).map_err(&parse_error)?;
-    let reader = Reader::new(bytes).map_err(|e| parse_error(e.to_string()))?;
-    let layout = ListLayout::of(reader.writer_schema()).map_err(&parse_error)?;
-    file.for_each_record(reader.writer_schema(), &parse_error, |record| {
+    let layout = ListLayout::of(&file.schema).map_err(&parse_error)?;
+    file.for_each_record(&parse_error, |record| {
         let entry = layout.entry(record).map_err(&parse_error)?;
         visit(entry)
     })
@@ -279,20 +274,8 @@ pub fn visit_manifest_stats(
 ) -> Result<(), ReadError> {
     let parse_error = parse_error("Manifest (Avro)", path);
     let file = AvroFile::read(bytes).map_err(&parse_error)?;
-    let schema = match Reader::new(bytes) {
-        Ok(reader) => reader.writer_schema().clone(),
-        Err(e)
-            if matches!(
-                e.details(),
-                Details::AmbiguousSchemaDefinition(_) | Details::FieldName(_)
-            ) =>
-        {
-            file.repaired_schema().map_err(&parse_error)?
-        }
-        Err(e) => return Err(parse_error(e.to_string()).into()),
-    };
-    let layout = EntryLayout::of(&schema).map_err(&parse_error)?;
-    file.for_each_record(&schema, &parse_error, |record| {
+    let layout = EntryLayout::of(&file.schema).map_err(&parse_error)?;
+    file.for_each_record(&parse_error, |record| {
         let entry = layout.entry(record).map_err(&parse_error)?;
         visit(ManifestEntryStats {
             alive: entry.status != Some(ManifestStatus::Deleted),
@@ -321,8 +304,7 @@ const HEADER_CUT_SHORT: &str = "the header of the file is cut short";
 
 /// An Avro object container file: the writer schema and codec of its header, and its blocks.
 struct AvroFile<'a> {
-    /// The JSON of the writer schema, empty if the header has none.
-    schema: Vec<u8>,
+    schema: Schema,
     codec: Codec,
     marker: &'a [u8; 16],
     blocks: &'a [u8],
@@ -330,8 +312,9 @@ struct AvroFile<'a> {
 
 impl<'a> AvroFile<'a> {
     /// Reads the header of the Avro file in `bytes`: the magic, a map of metadata and the sync
-    /// marker. Fails if it is cut short, names an unknown codec, or its writer schema is larger
-    /// than [`MAX_SCHEMA_BYTES`].
+    /// marker. Fails if it is cut short, names an unknown codec, or its writer schema is invalid or
+    /// larger than [`MAX_SCHEMA_BYTES`]. A schema that repeats a named type, as older iceberg-rust
+    /// releases wrote, or has field names Avro does not allow is read with its names repaired.
     fn read(bytes: &'a [u8]) -> Result<Self, String> {
         const MAGIC: &[u8] = b"Obj\x01";
         let mut rest = bytes
@@ -366,7 +349,7 @@ impl<'a> AvroFile<'a> {
         };
         let (marker, blocks) = rest.split_first_chunk::<16>().ok_or(HEADER_CUT_SHORT)?;
         Ok(Self {
-            schema,
+            schema: parse_writer_schema(&schema).map_err(|e| e.to_string())?,
             codec,
             marker,
             blocks,
@@ -404,26 +387,16 @@ impl<'a> AvroFile<'a> {
         })
     }
 
-    /// The writer schema with its names repaired, for a file whose schema apache-avro refuses:
-    /// older iceberg-rust releases repeated the definitions of named types, and writers use
-    /// partition field names Avro does not allow. It reads the same bytes per record.
-    fn repaired_schema(&self) -> Result<Schema, String> {
-        let mut schema = serde_json::from_slice(&self.schema).map_err(|e| e.to_string())?;
-        repair_names(&mut schema, "", &mut HashMap::new())?;
-        Schema::parse(&schema).map_err(|e| e.to_string())
-    }
-
-    /// Decodes each record with `schema` and passes it to `visit`. A block of no records is
+    /// Decodes each record and passes it to `visit`. A block of no records is
     /// skipped. Fails as [`Self::blocks`] does, or if a block decompresses past
     /// [`MAX_BLOCK_BYTES`], or its records are not exactly its bytes: a count that is too low
     /// would drop entries without an error.
     fn for_each_record(
         &self,
-        schema: &Schema,
         parse_error: &impl Fn(String) -> ParseError,
         mut visit: impl FnMut(Value) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
-        let reader = GenericDatumReader::builder(schema)
+        let reader = GenericDatumReader::builder(&self.schema)
             .build()
             .map_err(|e| parse_error(e.to_string()))?;
         for block in self.blocks() {
@@ -454,83 +427,6 @@ impl<'a> AvroFile<'a> {
         }
         Ok(())
     }
-}
-
-/// Replaces each repeated definition of a named type in `schema` with a reference to the first,
-/// and each field name Avro does not allow with one it does. Fails if two definitions of a type
-/// differ. `namespace` is the one that encloses `schema`; `defined` holds the definitions so far.
-fn repair_names(
-    schema: &mut Json,
-    namespace: &str,
-    defined: &mut HashMap<String, Json>,
-) -> Result<(), String> {
-    if let Json::Array(branches) = schema {
-        return branches
-            .iter_mut()
-            .try_for_each(|branch| repair_names(branch, namespace, defined));
-    }
-    let Some(full_name) = full_name(schema, namespace) else {
-        for key in ["type", "items", "values"] {
-            if let Some(child) = schema.get_mut(key) {
-                repair_names(child, namespace, defined)?;
-            }
-        }
-        return Ok(());
-    };
-    if let Some(first) = defined.get(&full_name) {
-        if first != schema {
-            return Err(format!(
-                "the writer schema has two different definitions of `{full_name}`"
-            ));
-        }
-        *schema = Json::String(full_name);
-        return Ok(());
-    }
-    defined.insert(full_name.clone(), schema.clone());
-    let namespace = full_name.rsplit_once('.').map_or("", |(space, _)| space);
-    let Some(Json::Array(fields)) = schema.get_mut("fields") else {
-        return Ok(());
-    };
-    let names: HashSet<String> = fields
-        .iter()
-        .filter_map(|field| field.get("name")?.as_str().map(str::to_string))
-        .collect();
-    for (i, field) in fields.iter_mut().enumerate() {
-        if let Some(Json::String(name)) = field.get_mut("name")
-            && !is_avro_name(name)
-        {
-            let mut replacement = format!("_invalid_{i}");
-            while names.contains(&replacement) {
-                replacement.insert(0, '_');
-            }
-            *name = replacement;
-        }
-        if let Some(field_type) = field.get_mut("type") {
-            repair_names(field_type, namespace, defined)?;
-        }
-    }
-    Ok(())
-}
-
-/// The full name of the named type `schema` defines, if it defines one.
-fn full_name(schema: &Json, namespace: &str) -> Option<String> {
-    let text = |key| schema.get(key).and_then(Json::as_str);
-    if !matches!(text("type")?, "record" | "enum" | "fixed") {
-        return None;
-    }
-    let name = text("name")?;
-    let namespace = text("namespace").unwrap_or(namespace);
-    Some(if name.contains('.') || namespace.is_empty() {
-        name.to_string()
-    } else {
-        format!("{namespace}.{name}")
-    })
-}
-
-fn is_avro_name(name: &str) -> bool {
-    !name.starts_with(|c: char| c.is_ascii_digit())
-        && !name.is_empty()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The bytes of `block`, decompressed with `codec`, at most [`MAX_BLOCK_BYTES`].

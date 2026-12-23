@@ -18,7 +18,6 @@ flate2 = { workspace = true }
 futures = { workspace = true }
 iceberg = { workspace = true }
 lakekeeper-io = { path = "../io", default-features = false }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true }
@@ -29,3 +28,4 @@ tryhard = { workspace = true }
 lakekeeper-io = { path = "../io", default-features = false, features = [
     "storage-in-memory",
 ] }
+serde_json = { workspace = true }
