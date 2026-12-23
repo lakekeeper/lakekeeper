@@ -213,7 +213,24 @@
       <div class="row justify-content-center">
         <div class="col-lg-10 col-xl-8">
           <div class="cs_architecture_image wow fadeIn" data-wow-duration="1s" data-wow-delay="0.3s">
-            <img src="assets/img/Lakekeeper-Overview.png" alt="Lakekeeper Architecture Overview" class="img-fluid" />
+            <!-- Open-source console walkthrough (same clip as the README). Plays only while on screen;
+                 with reduced motion it stays on the poster and offers controls instead. -->
+            <video id="lk-tour-video" class="img-fluid" muted loop playsinline preload="none"
+                   poster="assets/img/lakekeeper-tour-poster.webp"
+                   aria-label="Lakekeeper Console: add an S3 warehouse, create and query a table with SQL in the browser, inspect schema and snapshots, upload files to a dataset, grant a role access"
+                   style="display:block;width:100%;border-radius:12px;box-shadow:0 18px 48px rgba(0,0,0,.35)">
+              <source src="assets/img/lakekeeper-tour.mp4" type="video/mp4" />
+            </video>
+            <script>
+              (function () {
+                var v = document.getElementById('lk-tour-video');
+                if (!v) return;
+                if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || !('IntersectionObserver' in window)) { v.controls = true; return; }
+                new IntersectionObserver(function (es) {
+                  es.forEach(function (e) { if (e.isIntersecting) { v.play().catch(function () { v.controls = true; }); } else { v.pause(); } });
+                }, { threshold: 0.35 }).observe(v);
+              })();
+            </script>
           </div>
         </div>
       </div>

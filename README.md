@@ -8,17 +8,14 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Unittests](https://github.com/lakekeeper/lakekeeper/actions/workflows/unittests.yml/badge.svg)](https://github.com/lakekeeper/lakekeeper/actions/workflows/unittests.yml)
-[![Spark Integration](https://github.com/lakekeeper/lakekeeper/actions/workflows/spark-integration.yml/badge.svg)](https://github.com/lakekeeper/lakekeeper/actions/workflows/spark-integration.yml)
-[![Pyiceberg Integration](https://github.com/lakekeeper/lakekeeper/actions/workflows/pyiceberg-integration.yml/badge.svg)](https://github.com/lakekeeper/lakekeeper/actions/workflows/pyiceberg-integration.yml)
-[![Trino Integration](https://github.com/lakekeeper/lakekeeper/actions/workflows/trino-integration.yml/badge.svg)](https://github.com/lakekeeper/lakekeeper/actions/workflows/trino-integration.yml)
-[![Starrocks Integration](https://github.com/lakekeeper/lakekeeper/actions/workflows/starrocks-integration.yml/badge.svg)](https://github.com/lakekeeper/lakekeeper/actions/workflows/starrocks-integration.yml)
+[![Integration Tests](https://github.com/lakekeeper/lakekeeper/actions/workflows/integration.yml/badge.svg)](https://github.com/lakekeeper/lakekeeper/actions/workflows/integration.yml)
 
 Please visit [https://docs.lakekeeper.io](https://docs.lakekeeper.io) for Documentation!
 
 This is Lakekeeper: An Apache-Licensed, **secure**, **fast** and **easy-to-use**  implementation of the [Apache Iceberg](https://iceberg.apache.org/) REST Catalog specification based on [apache/iceberg-rust](https://github.com/apache/iceberg-rust). Define access control once, in the catalog, and enforce it across every compute engine — no rules duplicated per engine. Every request is checked against your policy before any data is read, and recorded. If you have questions, feature requests or just want a chat, we are hanging around in [Discord](https://discord.gg/jkAGG8p93B)!
 
 <p align="center">
-<img src="assets/lakekeeper.gif" alt="Lakekeeper UI" width="480px">
+<img src="assets/lakekeeper-tour.webp" alt="Lakekeeper Console: add an S3 warehouse, create and query a table with SQL in the browser, inspect schema and snapshots, upload files to a dataset, grant a role access" width="800">
 </p>
 <br/>
 <p align="center">
@@ -45,7 +42,7 @@ For more information on deployment, please check the [Getting Started Guide](htt
 The Iceberg Catalog REST interface has become the standard for catalogs in open Lakehouses. It natively enables multi-table commits, server-side deconflicting and much more. It is figuratively the (**TIP**) of the Iceberg.
 
 - **Written in Rust**: Single all-in-one binary - no JVM or Python env required.
-- **Storage Access Management**: Lakekeeper secures access to your data using Vended-Credentials and remote signing for S3. All major Hyperscalers (AWS, Azure, GCP) as well as on-premise deployments with S3 are supported.
+- **Storage Access Management**: Lakekeeper secures access to your data using Vended-Credentials and remote signing for S3. AWS S3, Azure ADLS Gen2, Microsoft OneLake, Google Cloud Storage, Cloudflare R2, Alibaba Cloud OSS and on-premise S3-compatible stores (MinIO, Ceph, SeaweedFS, ...) are supported.
 - **Openid Provider Integration**: Use your own identity provider for authentication, just set `LAKEKEEPER__OPENID_PROVIDER_URI` and you are good to go.
 - **Native Kubernetes Integration**: Use our helm chart to easily deploy high available setups and natively authenticate kubernetes service accounts with Lakekeeper. Kubernetes and OpenID authentication can be used simultaneously. A [Kubernetes Operator](https://github.com/lakekeeper/lakekeeper-operator) is currently in development.
 - **Change Events**: Built-in support to emit change events (CloudEvents), which enables you to react to any change that happen to your tables.
@@ -125,7 +122,7 @@ Operations outside of the Iceberg REST specification that are supported by Lakek
 
 | UI                 | Status  | Comment |
 |--------------------|:-------:|---------|
-| [Lakekeeper Console](https://github.com/lakekeeper/console) | ![done] | Open-source web UI, bundled via the `ui` feature. Manage warehouses, namespaces, tables, views, users, roles and permissions |
+| [Lakekeeper Console](https://github.com/lakekeeper/console) | ![done] | Open-source web UI, bundled via the `ui` feature. Manage warehouses, namespaces, tables, views, datasets, users, roles and permissions; query with SQL in the browser (DuckDB) |
 
 # Contributors
 
@@ -141,9 +138,10 @@ See [DEVELOPMENT.md](./DEVELOPMENT.md) to get started, or join us on [Discord](h
 
 Community support is available on [Discord](https://discord.gg/jkAGG8p93B) and via [GitHub Issues](https://github.com/lakekeeper/lakekeeper/issues/new).
 
-Lakekeeper is maintained by [Vakamo](https://vakamo.com), which also offers Lakekeeper
-Plus — an edition adding Cedar-based authorization (see the Auth(N/Z) table above),
-audit and an SLA.
+Lakekeeper is maintained by [Vakamo](https://vakamo.com), which also offers
+[Lakekeeper+](https://vakamo.com/product/) — an edition adding permission-as-code with Cedar
+(see the Auth(N/Z) table above), autonomous table maintenance, enterprise identity providers,
+and enterprise support with Long-Term Support releases.
 
 # License
 
