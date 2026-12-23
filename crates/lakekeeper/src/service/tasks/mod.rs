@@ -556,7 +556,7 @@ pub trait TaskConfig:
     /// workers aim for, also while the config switches the queue off. Only read for queues of
     /// scope [`QueueScope::Warehouse`]. Default: no targets.
     #[must_use]
-    fn table_targets(&self) -> TableHealthTargetOverrides {
+    fn table_health_targets(&self) -> TableHealthTargetOverrides {
         TableHealthTargetOverrides::default()
     }
 }
@@ -614,7 +614,7 @@ pub trait TaskConfig: Serialize + DeserializeOwned + Clone + Send + Sync {
 
     /// See the `open-api`-enabled trait for full documentation.
     #[must_use]
-    fn table_targets(&self) -> TableHealthTargetOverrides {
+    fn table_health_targets(&self) -> TableHealthTargetOverrides {
         TableHealthTargetOverrides::default()
     }
 }

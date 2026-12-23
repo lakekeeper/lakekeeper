@@ -48,7 +48,8 @@ use lakekeeper::{
                 self, EnumeratePass, EnumeratePayload, EnumerationTask, schedule_enumeration,
             },
             table_health_queue::{
-                HealthQueuePayload, HealthRunReason, QUEUE_NAME, TableHealthTask, warehouse_targets,
+                HealthQueuePayload, HealthRunReason, QUEUE_NAME, TableHealthTask,
+                warehouse_health_targets,
             },
         },
     },
@@ -1475,7 +1476,7 @@ async fn test_manual_schedule_refuses_enumeration(pool: PgPool) {
         ScheduleTaskRequest {
             entity: WarehouseTaskEntityId::Table { table_id },
             scheduled_for: None,
-            payload: Some(serde_json::json!({ "version": 2, "pass": "first" })),
+            payload: Some(serde_json::json!({ "version": 1, "pass": "first" })),
         },
         setup.ctx.clone(),
         RequestMetadata::new_unauthenticated(),
@@ -1492,7 +1493,7 @@ async fn test_manual_schedule_refuses_enumeration(pool: PgPool) {
 static TARGETS_QUEUE_A: LazyLock<TaskQueueName> = LazyLock::new(|| "test_targets_a".into());
 static TARGETS_QUEUE_B: LazyLock<TaskQueueName> = LazyLock::new(|| "test_targets_b".into());
 
-/// The config of a queue that sets table targets, as the maintenance queues do.
+/// The config of a queue that sets table health targets, as the maintenance queues do.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(lakekeeper::utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
@@ -1509,7 +1510,7 @@ impl TaskConfig for TargetsConfig {
     fn max_time_since_last_heartbeat() -> chrono::Duration {
         chrono::Duration::seconds(60)
     }
-    fn table_targets(&self) -> TableHealthTargetOverrides {
+    fn table_health_targets(&self) -> TableHealthTargetOverrides {
         TableHealthTargetOverrides {
             file_size_bytes: self.file_size_bytes,
             max_snapshot_age_ms: self.max_snapshot_age_ms,
@@ -1572,7 +1573,7 @@ async fn save_config(setup: &Setup, queue_name: &TaskQueueName, config: serde_js
 }
 
 async fn targets(setup: &Setup, registry: &TaskQueueRegistry) -> TableHealthTargets {
-    warehouse_targets::<PostgresBackend>(
+    warehouse_health_targets::<PostgresBackend>(
         &registry.registered_task_queues(),
         setup.warehouse_id,
         setup.ctx.v1_state.catalog.clone(),
@@ -1584,7 +1585,7 @@ async fn targets(setup: &Setup, registry: &TaskQueueRegistry) -> TableHealthTarg
 /// The defaults apply without a saved config. A saved config sets the targets it declares. If two
 /// queues set the same target, the first queue by name wins.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_warehouse_targets_come_from_the_saved_queue_configs(pool: PgPool) {
+async fn test_warehouse_health_targets_come_from_the_saved_queue_configs(pool: PgPool) {
     let setup = setup(pool).await;
     let registry = registry_with_targets(&setup).await;
     assert_eq!(
@@ -1629,7 +1630,7 @@ async fn test_warehouse_targets_come_from_the_saved_queue_configs(pool: PgPool) 
 
 /// A saved config that its queue cannot parse sets nothing; the other queues still apply.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_warehouse_targets_ignore_a_config_that_cannot_be_parsed(pool: PgPool) {
+async fn test_warehouse_health_targets_ignore_a_config_that_cannot_be_parsed(pool: PgPool) {
     let setup = setup(pool).await;
     let registry = registry_with_targets(&setup).await;
     save_config(
@@ -1656,14 +1657,14 @@ async fn test_warehouse_targets_ignore_a_config_that_cannot_be_parsed(pool: PgPo
 
 /// The defaults don't stand in for a config that cannot be read from the database.
 #[lakekeeper_storage_postgres::db_test]
-async fn test_warehouse_targets_fail_on_a_database_error(pool: PgPool) {
+async fn test_warehouse_health_targets_fail_on_a_database_error(pool: PgPool) {
     let setup = setup(pool.clone()).await;
     let registry = registry_with_targets(&setup).await;
     let closed = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy_with(pool.connect_options().as_ref().clone());
     closed.close().await;
 
-    let result = warehouse_targets::<PostgresBackend>(
+    let result = warehouse_health_targets::<PostgresBackend>(
         &registry.registered_task_queues(),
         setup.warehouse_id,
         CatalogState::from_pools(closed.clone(), closed),

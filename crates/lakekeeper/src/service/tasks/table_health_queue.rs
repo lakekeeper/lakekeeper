@@ -832,7 +832,8 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
         return Ok(RunEnd::Skipped("Table health is off for the table."));
     }
 
-    let targets = warehouse_targets::<C>(queues, warehouse_id, catalog_state.clone()).await?;
+    let targets =
+        warehouse_health_targets::<C>(queues, warehouse_id, catalog_state.clone()).await?;
     let secret = maybe_get_secret(warehouse.storage_secret_id, secret_state).await?;
     let storage = warehouse
         .storage_profile
@@ -853,26 +854,26 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
 }
 
 /// The targets that table health judges the warehouse's tables by: what the saved configs of the
-/// registered queues declare ([`TaskConfig::table_targets`]), and the default where none declares
+/// registered queues declare ([`TaskConfig::table_health_targets`]), and the default where none declares
 /// a value. If two queues declare the same target, the first queue by name wins. A config that
 /// cannot be parsed declares nothing.
 ///
 /// # Errors
 /// Returns an error if a config cannot be read from the store.
-pub async fn warehouse_targets<C: CatalogStore>(
+pub async fn warehouse_health_targets<C: CatalogStore>(
     queues: &RegisteredTaskQueues,
     warehouse_id: WarehouseId,
     catalog_state: C::State,
 ) -> Result<TableHealthTargets> {
     let filter = TaskQueueConfigFilter::WarehouseId { warehouse_id };
     let mut overrides = TableHealthTargetOverrides::default();
-    for (queue_name, table_targets) in queues.table_targets_fns().await {
+    for (queue_name, table_health_targets) in queues.table_health_targets_fns().await {
         let Some(saved) =
             C::get_task_queue_config(&filter, queue_name, catalog_state.clone()).await?
         else {
             continue;
         };
-        let declared = match table_targets(saved.queue_config.config) {
+        let declared = match table_health_targets(saved.queue_config.config) {
             Ok(declared) => declared,
             Err(e) => {
                 tracing::warn!(
@@ -887,7 +888,7 @@ pub async fn warehouse_targets<C: CatalogStore>(
         if !already_set.is_empty() {
             tracing::warn!(
                 %warehouse_id,
-                "Table health ignores table targets of queue `{queue_name}` that another queue \
+                "Table health ignores table health targets of queue `{queue_name}` that another queue \
                  also sets: {}",
                 already_set.join(", ")
             );

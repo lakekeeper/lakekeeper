@@ -19,8 +19,9 @@ pub struct PropertyWarning {
     pub effect: &'static str,
 }
 
-/// Every Iceberg table property that maintenance reads and whose value isn't used as written, in
-/// a fixed order. A value is checked whether or not maintenance runs on the table.
+/// Every table property that sets a size, a retention value or the number of snapshots that
+/// makes an expiry due, and whose value isn't used as written, in a fixed order. A value is
+/// checked whether or not maintenance runs on the table.
 #[must_use]
 pub fn property_warnings<S: BuildHasher>(
     properties: &HashMap<String, String, S>,
@@ -62,6 +63,7 @@ pub fn property_warnings<S: BuildHasher>(
             effect: "below 1, so snapshot expiry refuses this table",
         });
     }
+    table_min_snapshots_to_expire(properties, &mut warnings);
     warnings
 }
 
@@ -284,6 +286,10 @@ mod tests {
                 TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES.to_string(),
                 "x".to_string(),
             ),
+            (
+                LAKEKEEPER_MIN_SNAPSHOTS_TO_EXPIRE_PROPERTY.to_string(),
+                "x".to_string(),
+            ),
         ]);
 
         let keys: Vec<_> = property_warnings(&properties)
@@ -296,6 +302,7 @@ mod tests {
             [
                 TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES,
                 TableProperties::PROPERTY_MAX_REF_AGE_MS,
+                LAKEKEEPER_MIN_SNAPSHOTS_TO_EXPIRE_PROPERTY,
             ]
         );
     }
