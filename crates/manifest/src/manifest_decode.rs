@@ -6,7 +6,12 @@
 //! order; unknown fields are skipped; fields the callers can do without may be missing or of
 //! another integer type. Only a missing path fails, as the file it names would look unreferenced.
 
-use std::{borrow::Cow, collections::HashMap, io::Read, str::FromStr};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    io::Read,
+    str::FromStr,
+};
 
 use apache_avro::{
     Codec, Decimal, Reader, Schema,
@@ -483,12 +488,22 @@ fn repair_names(
     }
     defined.insert(full_name.clone(), schema.clone());
     let namespace = full_name.rsplit_once('.').map_or("", |(space, _)| space);
-    let fields = schema.get_mut("fields").and_then(Json::as_array_mut);
-    for (i, field) in fields.into_iter().flatten().enumerate() {
+    let Some(Json::Array(fields)) = schema.get_mut("fields") else {
+        return Ok(());
+    };
+    let names: HashSet<String> = fields
+        .iter()
+        .filter_map(|field| field.get("name")?.as_str().map(str::to_string))
+        .collect();
+    for (i, field) in fields.iter_mut().enumerate() {
         if let Some(Json::String(name)) = field.get_mut("name")
             && !is_avro_name(name)
         {
-            *name = format!("_invalid_{i}");
+            let mut replacement = format!("_invalid_{i}");
+            while names.contains(&replacement) {
+                replacement.insert(0, '_');
+            }
+            *name = replacement;
         }
         if let Some(field_type) = field.get_mut("type") {
             repair_names(field_type, namespace, defined)?;

@@ -1022,6 +1022,24 @@ async fn reads_a_manifest_with_partition_field_names_avro_does_not_allow() {
     assert_eq!(visited(&renamed).unwrap(), parsed(&bytes));
 }
 
+/// The name that replaces one Avro does not allow is not the name of another field.
+#[tokio::test]
+async fn reads_a_manifest_with_a_partition_field_named_like_a_replacement() {
+    let bytes = manifest(
+        &FileIO::new_with_memory(),
+        FormatVersion::V2,
+        DataContentType::Data,
+        Partitioning::Mixed,
+        9,
+    )
+    .await;
+    let renamed = with_schema(&bytes, |schema| {
+        rename_fields(schema, &[("c1_day", "c1.day"), ("c5", "_invalid_0")]);
+    });
+
+    assert_eq!(stats(&renamed).unwrap(), parsed_stats(&bytes));
+}
+
 #[tokio::test]
 async fn finds_manifest_fields_its_writer_renamed_by_their_field_ids() {
     let file_io = FileIO::new_with_memory();
