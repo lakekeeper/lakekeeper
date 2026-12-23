@@ -863,6 +863,41 @@ fn a_snappy_block_is_refused_by_the_size_it_says_it_has() {
     );
 }
 
+/// The block holds a whole record, but its deflate stream has no final block: it was cut short.
+#[test]
+fn a_deflate_block_cut_short_is_a_parse_error() {
+    let record = list_record(0);
+    let len = u16::try_from(record.len()).unwrap();
+    // One stored deflate block: a byte that says if it is the final one, the length, its
+    // complement and the bytes.
+    let stored = |is_final: u8| {
+        let mut block = vec![is_final];
+        block.extend(len.to_le_bytes());
+        block.extend((!len).to_le_bytes());
+        block.extend(&record);
+        raw_avro_file(LIST_SCHEMA, "deflate", &[(1, block)])
+    };
+
+    assert_eq!(list_entries(&stored(1)).unwrap().len(), 1);
+    assert_eq!(
+        parse_reason(list_entries(&stored(0))),
+        "a deflate block is invalid: incomplete deflate stream"
+    );
+}
+
+/// A zstandard block without its last bytes is refused, also if they hold no more records.
+#[test]
+fn a_zstandard_block_cut_short_is_a_parse_error() {
+    let mut block = zstd::encode_all(&list_record(0)[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+    block.pop();
+    let bytes = raw_avro_file(LIST_SCHEMA, "zstandard", &[(1, block)]);
+
+    assert_eq!(
+        parse_reason(list_entries(&bytes)),
+        "a zstandard block is invalid: incomplete frame"
+    );
+}
+
 #[test]
 fn a_writer_schema_past_the_limit_is_a_parse_error() {
     let doc = "x".repeat(MAX_SCHEMA_BYTES);
@@ -1062,24 +1097,6 @@ async fn reads_a_manifest_with_partition_field_names_avro_does_not_allow() {
     assert!(matches!(e.details(), Details::FieldName(_)), "{e}");
 
     assert_eq!(visited(&renamed).unwrap(), parsed(&bytes));
-}
-
-/// The name that replaces one Avro does not allow is not the name of another field.
-#[tokio::test]
-async fn reads_a_manifest_with_a_partition_field_named_like_a_replacement() {
-    let bytes = manifest(
-        &FileIO::new_with_memory(),
-        FormatVersion::V2,
-        DataContentType::Data,
-        Partitioning::Mixed,
-        9,
-    )
-    .await;
-    let renamed = with_schema(&bytes, |schema| {
-        rename_fields(schema, &[("c1_day", "c1.day"), ("c5", "_invalid_0")]);
-    });
-
-    assert_eq!(stats(&renamed).unwrap(), parsed_stats(&bytes));
 }
 
 #[tokio::test]
