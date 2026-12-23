@@ -150,6 +150,8 @@ struct RegisteredQueue {
     legacy_names: Vec<&'static TaskQueueName>,
     /// From `TaskConfig::on_warehouse_delete` at registration time.
     on_warehouse_delete: OnWarehouseDelete,
+    /// From `TaskConfig::running_label` at registration time.
+    running_label: Option<&'static str>,
     /// From `TaskConfig::max_time_since_last_heartbeat` at registration time.
     max_time_since_last_heartbeat: chrono::Duration,
     /// Named resource demand ranges autoscalers ask for.
@@ -167,6 +169,7 @@ impl std::fmt::Debug for RegisteredQueue {
             .field("payload_validator_fn", &"Fn(...)")
             .field("legacy_names", &self.legacy_names)
             .field("on_warehouse_delete", &self.on_warehouse_delete)
+            .field("running_label", &self.running_label)
             .field(
                 "max_time_since_last_heartbeat",
                 &self.max_time_since_last_heartbeat,
@@ -414,6 +417,28 @@ impl RegisteredTaskQueues {
             .collect()
     }
 
+    /// The queues with a [`TaskConfig::running_label`](super::TaskConfig::running_label). Sorted
+    /// by queue name.
+    #[cfg(feature = "router")]
+    pub(crate) async fn running_label_targets(&self) -> Vec<RunningLabelTarget> {
+        let mut targets: Vec<_> = self
+            .queues
+            .read()
+            .await
+            .iter()
+            .filter_map(|(name, q)| {
+                q.running_label.map(|label| RunningLabelTarget {
+                    queue_name: name,
+                    legacy_queue_names: q.legacy_names.clone(),
+                    max_time_since_last_heartbeat: q.max_time_since_last_heartbeat,
+                    label: format!("lakekeeper.{label}.running"),
+                })
+            })
+            .collect();
+        targets.sort_unstable_by_key(|target| target.queue_name);
+        targets
+    }
+
     /// Queues whose tasks are cancelled when their warehouse is deleted, each with its
     /// legacy names. Sorted by name, so concurrent deletes cancel the queues in the same order.
     #[must_use]
@@ -461,6 +486,18 @@ pub(crate) struct DemandTarget {
     /// Used where no task configuration of the queue sets a heartbeat timeout.
     pub(crate) max_time_since_last_heartbeat: chrono::Duration,
     pub(crate) resource_demand: super::TaskResourceDemandRange,
+}
+
+/// A queue with a running label, and the label.
+#[cfg(feature = "router")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunningLabelTarget {
+    pub(crate) queue_name: &'static TaskQueueName,
+    pub(crate) legacy_queue_names: Vec<&'static TaskQueueName>,
+    /// Used where no task configuration of the queue sets a heartbeat timeout.
+    pub(crate) max_time_since_last_heartbeat: chrono::Duration,
+    /// `lakekeeper.<running label>.running`.
+    pub(crate) label: String,
 }
 
 #[cfg(feature = "router")]
@@ -602,6 +639,7 @@ impl TaskQueueRegistry {
                 payload_validator_fn,
                 legacy_names: T::legacy_queue_names(),
                 on_warehouse_delete: T::on_warehouse_delete(),
+                running_label: T::running_label(),
                 max_time_since_last_heartbeat: T::max_time_since_last_heartbeat(),
                 demand_classes: Vec::new(),
             },
@@ -1719,6 +1757,73 @@ mod test {
                 "{queue_name} {class:?}"
             );
         }
+    }
+
+    #[cfg(feature = "router")]
+    #[tokio::test]
+    async fn running_label_targets_list_only_queues_with_a_label() {
+        static A: LazyLock<TaskQueueName> = LazyLock::new(|| "a".into());
+        static A_LEGACY: LazyLock<TaskQueueName> = LazyLock::new(|| "old-a".into());
+        static B: LazyLock<TaskQueueName> = LazyLock::new(|| "b".into());
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+        struct ACfg {}
+        impl TaskConfig for ACfg {
+            fn queue_name() -> &'static TaskQueueName {
+                &A
+            }
+            fn legacy_queue_names() -> Vec<&'static TaskQueueName> {
+                vec![&A_LEGACY]
+            }
+            fn max_time_since_last_heartbeat() -> chrono::Duration {
+                chrono::Duration::seconds(90)
+            }
+            fn running_label() -> Option<&'static str> {
+                Some("a-label")
+            }
+        }
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+        struct BCfg {}
+        impl TaskConfig for BCfg {
+            fn queue_name() -> &'static TaskQueueName {
+                &B
+            }
+            fn max_time_since_last_heartbeat() -> chrono::Duration {
+                chrono::Duration::seconds(60)
+            }
+        }
+
+        let registration = |queue_name| QueueRegistration {
+            queue_name,
+            worker_fn: Arc::new(|_| Box::pin(async {})),
+            num_workers: 0,
+            scope: QueueScope::Warehouse,
+            user_scheduling: UserScheduling::Disabled,
+            user_configuration: UserConfiguration::Enabled,
+        };
+        let registry = TaskQueueRegistry::new();
+        registry
+            .register_queue::<ACfg, TestPayload>(registration(&A))
+            .await;
+        registry
+            .register_queue::<BCfg, TestPayload>(registration(&B))
+            .await;
+
+        assert_eq!(
+            registry
+                .registered_task_queues()
+                .running_label_targets()
+                .await,
+            vec![RunningLabelTarget {
+                queue_name: &A,
+                legacy_queue_names: vec![&A_LEGACY],
+                max_time_since_last_heartbeat: chrono::Duration::seconds(90),
+                label: "lakekeeper.a-label.running".to_string(),
+            }]
+        );
     }
 
     #[tokio::test]

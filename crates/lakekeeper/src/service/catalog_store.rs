@@ -51,9 +51,9 @@ use crate::{
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
-            ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
-            TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
-            TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
+            ProjectTaskScheduleState, RetryDecision, RunningTableTask, RunningTableTasksRequest,
+            Task, TaskAttemptId, TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInput,
+            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
             TaskScheduleFilter, TaskScheduleId, TaskScheduleStoreError, TaskScheduleUpsert,
             TriggerTaskScheduleError, UpsertTaskScheduleError,
         },
@@ -1746,6 +1746,11 @@ where
         request: TaskQueueDemandRequest<'_>,
         state: Self::State,
     ) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, CatalogBackendError>;
+
+    async fn running_table_tasks_impl(
+        request: RunningTableTasksRequest<'_>,
+        state: Self::State,
+    ) -> std::result::Result<Vec<RunningTableTask>, CatalogBackendError>;
 
     async fn resolve_tasks_impl(
         scope: TaskResolveScope,

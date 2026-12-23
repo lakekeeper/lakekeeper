@@ -1,11 +1,31 @@
+use std::time::Duration;
+
 use lakekeeper::{
     api::ErrorModel,
     service::{CatalogBackendError, CatalogBackendErrorType, DatabaseIntegrityError, UserId},
 };
-use sqlx::postgres::{PgDatabaseError, PgSeverity};
+use sqlx::{
+    Connection, PgConnection,
+    postgres::{PgDatabaseError, PgSeverity},
+};
 
 pub(crate) fn user_id_from_db(s: &str) -> Result<UserId, DatabaseIntegrityError> {
     UserId::try_from(s).map_err(|e| DatabaseIntegrityError::new(e.message))
+}
+
+/// A transaction whose statements end after `statement_timeout` on the server, started in
+/// one round trip. A transaction-scoped setting also holds behind a pooler in transaction
+/// mode.
+pub(crate) async fn begin_with_timeout(
+    conn: &mut PgConnection,
+    statement_timeout: Duration,
+) -> sqlx::Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    // At least 1 ms: `0` would turn the timeout off. An integer, so safe to format.
+    let millis = statement_timeout.as_millis().max(1);
+    conn.begin_with(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL statement_timeout = '{millis}ms'"
+    )))
+    .await
 }
 
 /// Whether a transaction whose `COMMIT` failed with `error` may have been committed. A rollback is

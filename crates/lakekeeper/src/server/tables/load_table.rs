@@ -13,7 +13,7 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     server::{
-        labels::{build_labels_from_tags, retain_schema_fields},
+        labels::{build_table_labels, retain_schema_fields},
         maybe_get_secret, require_warehouse_id,
         tables::{
             etag::{StorageAccess, TableETag, TableResponseShape},
@@ -23,8 +23,8 @@ use crate::{
     service::{
         ArcResolvedWarehouse, AuthZTableInfo as _, BasicTabularInfo, CachePolicy, CatalogStore,
         CatalogTableOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
-        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularId, TabularIdentBorrowed,
-        TabularListFlags, TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
+        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularIdentBorrowed, TabularListFlags,
+        TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
         authz::{AuthZTableOps as _, Authorizer, AuthzWarehouseOps, CatalogTableAction},
         events::{
             APIEventContext,
@@ -133,14 +133,13 @@ pub(crate) async fn load_table_with_flags<
     .await;
     let (event_ctx, (table_scope, storage_permissions)) =
         event_ctx.record_authorization_result(authz_result)?;
-    // Read with the decision, so the 304 check below covers them: a tag change on the table, a
-    // column or an ancestor changes the body while the metadata stays.
+    // The tag labels are read with the decision, and the running labels come from this process's
+    // last read of the tasks. The 304 check below covers both: a tag change on the table, a column
+    // or an ancestor, or a task that starts or ends on the table, changes the body while the
+    // metadata stays.
     let labels = match target_tags {
-        TargetTags::Read => {
-            let table_id = TabularId::Table(table_scope.tabular().table_id());
-            build_labels_from_tags(table_scope.tags(), table_scope.namespace(), table_id)
-                .map_err(ErrorModel::from)?
-        }
+        TargetTags::Read => build_table_labels(&table_scope, &state.v1_state.running_task_labels)
+            .map_err(ErrorModel::from)?,
         TargetTags::Skip => None,
     };
     let (warehouse, _, table_info) = table_scope.into_parts();

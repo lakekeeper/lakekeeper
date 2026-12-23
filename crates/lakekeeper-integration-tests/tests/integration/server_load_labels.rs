@@ -4,9 +4,12 @@
 //! load handlers against Postgres: effective object tags with inheritance and
 //! override, column tags as field labels across schema changes, the value-kind
 //! mapping, views, idempotent replays, and the conditional-load `ETag` following
-//! tag changes.
+//! tag changes. Also the running labels of tasks on a table.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 
 use iceberg::{
     NamespaceIdent, TableIdent, TableUpdate,
@@ -34,20 +37,27 @@ use lakekeeper::{
         management::v1::{
             ApiServer,
             tag::{CreateTagDefinitionRequest, Service as _, SetTagRequest},
+            warehouse::TabularDeleteProfile,
         },
     },
     server::{CatalogServer, tables::load_table::load_table},
     service::{
         CatalogNamespaceOps as _, NamespaceId, State, TableId, TagScope, TagValueKind, ViewId,
-        authz::AllowAllAuthorizer, idempotency::IdempotencyKey,
+        authz::AllowAllAuthorizer,
+        idempotency::IdempotencyKey,
         requested_objects::count_tag_statements,
+        tasks::{
+            QueueRegistration, QueueScope, SpecializedTask, TaskConfig, TaskData, TaskEntity,
+            TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration,
+            UserScheduling, WarehouseTaskEntityId, refresh_running_task_labels,
+        },
     },
 };
 use lakekeeper_integration_tests::{
-    SetupTestCatalog, TestWarehouseResponse, create_view, memory_io_profile,
-    random_request_metadata,
+    create_view, enqueue_task, memory_io_profile, random_request_metadata, setup_with_registry,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 type Ctx = ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>;
@@ -60,22 +70,28 @@ const VIEW: &str = "labelled_view";
 /// One warehouse, plus the request metadata that writes its tags.
 struct Fixture {
     ctx: Ctx,
+    /// Registers more task queues with the state of `ctx`.
+    registry: TaskQueueRegistry,
     warehouse_id: WarehouseId,
     project_id: ProjectId,
 }
 
 impl Fixture {
     async fn new(pool: PgPool) -> Self {
-        let (ctx, wh): (Ctx, TestWarehouseResponse) = SetupTestCatalog::builder()
-            .pool(pool)
-            .storage_profile(memory_io_profile())
-            .authorizer(AllowAllAuthorizer::default())
-            .number_of_warehouses(1)
-            .build()
-            .setup()
-            .await;
+        let (ctx, wh, registry) = setup_with_registry(
+            pool,
+            memory_io_profile(),
+            None,
+            AllowAllAuthorizer::default(),
+            TabularDeleteProfile::Hard {},
+            None,
+            1,
+            None,
+        )
+        .await;
         Self {
             ctx,
+            registry,
             warehouse_id: wh.warehouse_id,
             project_id: (*wh.project_id).clone(),
         }
@@ -604,4 +620,90 @@ async fn test_load_table_etag_follows_tag_changes(pool: PgPool) {
     let cleared = f.reload(&column, "removing tags").await;
     assert_eq!(cleared.labels, None);
     assert_eq!(cleared.etag(), untagged.etag());
+}
+
+static RUNNING_LABEL_QUEUE: LazyLock<TaskQueueName> = LazyLock::new(|| "running-label".into());
+static RUNNING_LABEL_QUEUE_LEGACY: LazyLock<TaskQueueName> =
+    LazyLock::new(|| "running-label-legacy".into());
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(lakekeeper::utoipa::ToSchema))]
+struct RunningLabelQueueConfig {}
+
+impl TaskConfig for RunningLabelQueueConfig {
+    fn queue_name() -> &'static TaskQueueName {
+        &RUNNING_LABEL_QUEUE
+    }
+    fn legacy_queue_names() -> Vec<&'static TaskQueueName> {
+        vec![&RUNNING_LABEL_QUEUE_LEGACY]
+    }
+    fn max_time_since_last_heartbeat() -> chrono::Duration {
+        chrono::Duration::seconds(60)
+    }
+    fn running_label() -> Option<&'static str> {
+        Some("test-label")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Empty {}
+impl TaskData for Empty {}
+impl TaskExecutionDetails for Empty {}
+
+/// A running task of a queue with a running label labels its table, also if it is stored under
+/// an earlier name of the queue. The label appears and goes as the task starts and ends, and so
+/// does a body on a conditional load.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_load_table_labels_running_tasks(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    f.registry
+        .register_queue::<RunningLabelQueueConfig, Empty>(QueueRegistration {
+            queue_name: &RUNNING_LABEL_QUEUE,
+            worker_fn: Arc::new(|_| Box::pin(async {})),
+            num_workers: 0,
+            scope: QueueScope::Warehouse,
+            user_scheduling: UserScheduling::Disabled,
+            user_configuration: UserConfiguration::Disabled,
+        })
+        .await;
+    f.create_namespace().await;
+    let table_id = f.create_table().await;
+    let idle = f.load_table().await;
+    assert_eq!(idle.labels, None);
+
+    enqueue_task(
+        f.ctx.clone(),
+        &RUNNING_LABEL_QUEUE_LEGACY,
+        &Arc::new(f.project_id.clone()),
+        TaskEntity::EntityInWarehouse {
+            warehouse_id: f.warehouse_id,
+            entity_id: WarehouseTaskEntityId::Table { table_id },
+            entity_name: vec![NS.to_string(), TABLE.to_string()],
+        },
+        None,
+    )
+    .await;
+    let task = SpecializedTask::<RunningLabelQueueConfig, Empty, Empty>::pick_new_task::<
+        PostgresBackend,
+    >(f.ctx.v1_state.catalog.clone())
+    .await
+    .unwrap()
+    .unwrap();
+    refresh_running_task_labels(&f.ctx.v1_state).await.unwrap();
+    let running = f.reload(&idle, "a task starting on the table").await;
+    assert_eq!(
+        running.labels,
+        Labels::from_maps(
+            label_map(&[("lakekeeper.test-label.running", "true")]),
+            BTreeMap::new()
+        )
+    );
+    f.assert_not_modified(&running).await;
+
+    task.record_success::<PostgresBackend>(f.ctx.v1_state.catalog.clone(), None)
+        .await;
+    refresh_running_task_labels(&f.ctx.v1_state).await.unwrap();
+    let ended = f.reload(&running, "a task ending on the table").await;
+    assert_eq!(ended.labels, None);
+    assert_eq!(ended.etag(), idle.etag());
 }

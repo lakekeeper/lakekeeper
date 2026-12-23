@@ -80,9 +80,9 @@ use lakekeeper::{
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
-            ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
-            TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
-            TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
+            ProjectTaskScheduleState, RetryDecision, RunningTableTask, RunningTableTasksRequest,
+            Task, TaskAttemptId, TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInput,
+            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
             TaskScheduleFilter, TaskScheduleId, TaskScheduleStoreError, TaskScheduleUpsert,
             TriggerTaskScheduleError, UpsertTaskScheduleError,
         },
@@ -145,8 +145,8 @@ use crate::{
         get_task_queue_config, list_project_task_schedule_states, list_task_schedules, list_tasks,
         materialize_due_task_schedules, pick_task_with_retry_policy, queue_task_batch,
         record_failure, record_success, reparent_pending_task, request_tasks_stop,
-        reschedule_tasks_for, resolve_tasks, set_task_queue_config, task_queue_demand,
-        task_queue_oldest_due, trigger_task_schedule, upsert_task_schedule,
+        reschedule_tasks_for, resolve_tasks, running_table_tasks, set_task_queue_config,
+        task_queue_demand, task_queue_oldest_due, trigger_task_schedule, upsert_task_schedule,
     },
     user::{create_or_update_user, delete_user, list_users, search_user},
     warehouse::{
@@ -1512,6 +1512,13 @@ impl CatalogStore for super::PostgresBackend {
         state: Self::State,
     ) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, CatalogBackendError> {
         task_queue_oldest_due(&state.read_pool(), request).await
+    }
+
+    async fn running_table_tasks_impl(
+        request: RunningTableTasksRequest<'_>,
+        state: Self::State,
+    ) -> std::result::Result<Vec<RunningTableTask>, CatalogBackendError> {
+        running_table_tasks(&state.read_pool(), request).await
     }
 
     async fn resolve_tasks_impl(
