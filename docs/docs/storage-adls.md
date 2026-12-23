@@ -108,6 +108,29 @@ The [SQL page](engines.md#sql) needs a [CORS policy](storage.md#cors) on the sto
 | Exposed headers | `*` |
 | Max age | `3600` |
 
+## Path Restrictions
+
+Azure drops a dot at the end of a path segment, so `abfss://…/sales.` and `abfss://…/sales` name the same folder. Lakekeeper therefore refuses a location with a path segment that ends with a dot, also when spaces follow the dot. This applies to the `key-prefix` (the `directory-rel-path` on OneLake), to the `location` of a namespace, and to the location of a table, view or generic table, in ADLS and OneLake warehouses. With a [storage layout](storage-layout.md), the same applies to the path segments that the layout builds from names and templates: under the tabular template `{name}`, the table `t.` is refused, and under `{name}-{uuid}` it is not. A dot inside a segment, as in `v1.2` or `.hidden`, is allowed. On ADLS, an encoded dot, as in `t%2E`, is allowed too: Lakekeeper keeps `%2E` as written, and Azure stores it as part of the name. OneLake refuses every `%` in a path segment.
+
+Earlier releases accepted such locations. On ADLS, SAS tokens never worked for them, so only clients with credentials of their own could write data files there, and Azure stored those files in the folder without the dot. After the upgrade Lakekeeper does not write metadata files there: commits fail, and so do loads when the warehouse vends SAS tokens. A drop with purge removes such a table from Lakekeeper, but the purge fails and leaves its files. A namespace with such a `location` keeps working, but a table created in it needs a location of its own.
+
+To keep a table at such a location, move it to the location without the dot, before or after the upgrade:
+
+1. Stop all writers to the table.
+2. Register the table's current metadata file in an Iceberg catalog of your own that reaches the storage account with its own credentials, and run the Spark procedure [`rewrite_table_path`](https://iceberg.apache.org/docs/latest/spark-procedures/#rewrite_table_path) there, with the location without the dot as the target prefix.
+3. Copy the rewritten files from the staging location to their targets. The data files are in place already.
+4. Register the table in Lakekeeper again under its name, from the rewritten metadata file, with `overwrite` set. This replaces the old entry without deleting any file. Where grants are kept in the catalog database, as with Cedar, the grants on the table go with the old entry, and the caller of the register becomes its owner: [list them](grants.md) before this step and grant them again after it. Under OpenFGA the grants stay, because the table keeps its id.
+
+Never drop the old table with purge before the upgrade: purging the location with the dot deletes the folder without it, which now holds the moved table. A drop purges unless it sets `purgeRequested=false`, and Spark's `DROP TABLE` sets nothing. To move the tables of such a namespace, create a new namespace, rename the tables into it, and move each of them as above: a rename keeps the location.
+
+A warehouse with such a `key-prefix` has to be created again, and it is unavailable meanwhile:
+
+1. Move every table to the prefix without the dot, up to step 3 above, and note its rewritten metadata file.
+2. Note the namespaces with their properties, the definitions of views and generic tables, and the grants.
+3. Drop every table, view and generic table with `purgeRequested=false` and `force=true`, so that no soft-deletion task blocks the warehouse deletion. Then drop the namespaces and delete the warehouse. A warehouse that still has namespaces cannot be deleted.
+4. Create the warehouse at the prefix without the dot. Lakekeeper refuses it while the old warehouse exists in the same project, because both name the same folder.
+5. Create the namespaces again without their old `location` property, so that Lakekeeper derives it from the new prefix. A location that you give a namespace, a view or a generic table must lie below the new prefix. Then register the tables, create the views and generic tables again, and grant again.
+
 ## Updating the Storage Profile
 
 `filesystem`, `account-name`, `key-prefix`, `host` and `authority-host` cannot change on `update-storage-profile`. An update that omits `storage-layout` keeps the current layout.

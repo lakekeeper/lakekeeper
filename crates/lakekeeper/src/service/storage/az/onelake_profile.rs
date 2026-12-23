@@ -213,6 +213,14 @@ impl OneLakeConnection {
                 }
                 .into());
             }
+            if directory_rel_path.contains('%') {
+                return Err(InvalidProfileError {
+                    source: None,
+                    reason: "`directory-rel-path` must not contain a `%`: `OneLake` decodes `%XX` escapes, so vended credentials would not work below it.".to_string(),
+                    entity: "directory-rel-path".to_string(),
+                }
+                .into());
+            }
             // Match the GenericAdlsProfile key-prefix budget so we leave room for
             // table-level path segments under it.
             if directory_rel_path.len() > 512 {
@@ -1088,6 +1096,22 @@ mod tests {
         p.connection.directory_rel_path = Some("foo/../bar".to_string());
         let err = p.normalize(None).unwrap_err();
         assert!(format!("{err:?}").contains(".."));
+    }
+
+    #[test]
+    fn test_normalize_rejects_percent_in_directory_rel_path() {
+        let mut p = sample_profile();
+        p.connection.directory_rel_path = Some("foo/b%41r".to_string());
+        let ValidationError::InvalidProfile(err) = p.normalize(None).unwrap_err() else {
+            panic!("expected an invalid profile");
+        };
+        assert_eq!(
+            (err.entity.as_str(), err.reason.as_str()),
+            (
+                "directory-rel-path",
+                "`directory-rel-path` must not contain a `%`: `OneLake` decodes `%XX` escapes, so vended credentials would not work below it."
+            )
+        );
     }
 
     #[test]
