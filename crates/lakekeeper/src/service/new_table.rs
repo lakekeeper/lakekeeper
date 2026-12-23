@@ -11,7 +11,7 @@ use crate::{
     request_metadata::ArcRequestMetadata,
     server::{
         CompressionCodec,
-        io::{cleanup_before_response, delete_files, write_file},
+        io::{cleanup_in_background, delete_files, write_file},
         tables::{
             create_table::ensure_format_version_allowed, parse_location, require_active_warehouse,
             validate_table_properties,
@@ -21,7 +21,7 @@ use crate::{
     service::{
         COMMIT_STATE_UNKNOWN_ERROR_TYPE, CatalogStore, CatalogTableOps, CatalogTabularOps,
         NamespaceId, ResolvedWarehouse, StagedTableId, TableCreation, TableId, TableInfo,
-        TabularName, Transaction,
+        TabularName, Transaction, WarehouseId,
         authz::{Authorizer, GrantResource, emit_bootstrap_grants_async, write_bootstrap_grants},
         events::EventDispatcher,
         idempotency::IdempotencyInfo,
@@ -62,7 +62,8 @@ pub enum TableFiles<'a> {
     /// writes the metadata file if there is one. Engines write the data files.
     Write {
         storage: &'a StorageBackend,
-        /// Must lie inside the table location. `None` for a staged table.
+        /// Must lie inside the table location, at a name no other request uses: after a failed
+        /// commit, its delete can end after the response. `None` for a staged table.
         metadata_location: Option<&'a Location>,
     },
     /// The table's files exist, such as those of a registered table. Creating the table reads
@@ -196,8 +197,9 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
     /// new table replaced and announces the grants. It sends no created or registered event for
     /// the table: the create and register handlers send theirs.
     ///
-    /// The actor of `request_metadata` receives the bootstrap grants of the new table. The
-    /// deletion of the metadata file after a failure stops at the deadline of that request.
+    /// The actor of `request_metadata` receives the bootstrap grants of the new table. After a
+    /// failure, the response waits for the deletion of the metadata file at most until the
+    /// deadline of that request, and the deletion continues in the background.
     ///
     /// A table that takes the id of the table it replaces keeps that table's record in the
     /// authorizer, and the hook does not run for it.
@@ -229,7 +231,7 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
             .collect();
         let authorizer_knows_table = replaced.contains(&table_id);
         let mut told_authorizer = false;
-        let committed: Result<_> = async {
+        let written: Result<_> = async {
             if let Some((storage, location)) = metadata_file {
                 let codec = CompressionCodec::try_from_metadata(metadata)?;
                 write_file(storage, location, metadata, codec).await?;
@@ -260,29 +262,44 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
                 &mut transaction,
             )
             .await?;
-            transaction.commit().await?;
             Ok(grants)
         }
         .await;
+        let committed = match written {
+            Ok(grants) => transaction.commit().await.map(|()| grants),
+            Err(e) => {
+                // Removed while the transaction holds the table's row, so that a request with
+                // the same table id cannot add its own record before this one is gone.
+                if told_authorizer {
+                    forget_table(authorizer, warehouse_id, table_id).await;
+                    told_authorizer = false;
+                }
+                transaction
+                    .rollback()
+                    .await
+                    .inspect_err(|e| {
+                        tracing::warn!(%table_id, "Failed to roll back the transaction of a table that was not created: {e}");
+                    })
+                    .ok();
+                Err(e)
+            }
+        };
         if let Err(e) = &committed {
             if e.error.r#type == COMMIT_STATE_UNKNOWN_ERROR_TYPE {
                 tracing::warn!(%table_id, metadata_location = new.files.metadata_location().map(tracing::field::display), "The table may have been created, keeping its authorizer record and metadata file");
             } else {
-                if told_authorizer
-                    && let Err(e) = authorizer.delete_table(warehouse_id, table_id).await
-                {
-                    tracing::warn!(%table_id, "Failed to remove the authorizer's record of a table that was not created: {e}");
+                if told_authorizer {
+                    forget_table(authorizer, warehouse_id, table_id).await;
                 }
-                // Also after a failed write, which may have left the file. Ends before the
-                // response, so that a retry at the same location finds it empty.
-                if let Some((storage, location)) = metadata_file
-                    && !cleanup_before_response(
-                        request_metadata.received_at(),
-                        delete_files(storage, [location]),
-                    )
-                    .await
-                {
-                    tracing::warn!(%table_id, %location, "Stopped deleting the metadata file of a table that was not created, because the request deadline passed. The file may stay in storage.");
+                // Also after a failed write, which may have left the file. The response waits for
+                // the delete until the request deadline, so that a retry at the same location
+                // finds it empty.
+                if let Some((storage, location)) = metadata_file {
+                    let (storage, location) = (storage.clone(), location.clone());
+                    cleanup_in_background(request_metadata.received_at(), async move {
+                        delete_files(&storage, [&location]).await;
+                    })
+                    .await;
                 }
             }
         }
@@ -298,5 +315,12 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
         }
         emit_bootstrap_grants_async(events, Arc::clone(request_metadata), grants);
         Ok(table)
+    }
+}
+
+/// Removes the authorizer's record of a table that was not created. Failures are logged.
+async fn forget_table<A: Authorizer>(authorizer: &A, warehouse_id: WarehouseId, table_id: TableId) {
+    if let Err(e) = authorizer.delete_table(warehouse_id, table_id).await {
+        tracing::warn!(%table_id, "Failed to remove the authorizer's record of a table that was not created: {e}");
     }
 }
