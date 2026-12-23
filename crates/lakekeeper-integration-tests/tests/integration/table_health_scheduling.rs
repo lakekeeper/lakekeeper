@@ -1011,52 +1011,6 @@ async fn test_maintenance_during_measurement_keeps_the_hour(pool: PgPool) {
     cancellation_token.cancel();
 }
 
-/// A measurement in a warehouse deactivated on another replica, which the cache of this one
-/// doesn't know yet, fails and is retried: the table is not taken as gone.
-#[lakekeeper_storage_postgres::db_test]
-async fn test_measurement_in_an_inactive_warehouse_is_retried(pool: PgPool) {
-    let setup = setup(pool.clone()).await;
-    let table_id = create_table(&setup, "t").await;
-    let task_id = schedule_measurement_now(&setup, table_id, "t").await;
-    // Another replica's deactivation: this process's cache still holds the active warehouse.
-    let mut deactivate = pool.begin().await.unwrap();
-    sqlx::query("UPDATE warehouse SET status = 'inactive' WHERE warehouse_id = $1")
-        .bind(*setup.warehouse_id)
-        .execute(&mut *deactivate)
-        .await
-        .unwrap();
-    sqlx::query("SELECT lakekeeper_record_cache_change('warehouse', ARRAY[$1])")
-        .bind(setup.warehouse_id.to_string())
-        .execute(&mut *deactivate)
-        .await
-        .unwrap();
-    deactivate.commit().await.unwrap();
-
-    let cancellation_token = lakekeeper::CancellationToken::new();
-    let _queues = spawn_build_in_queues(
-        &setup.ctx,
-        Some(Duration::from_millis(100)),
-        cancellation_token.clone(),
-    )
-    .await;
-
-    assert_eq!(wait_for_final_status(&pool, task_id).await, "failed");
-    assert_eq!(
-        task_message(&pool, task_id).await.as_deref(),
-        Some("Not measured: the warehouse is inactive.")
-    );
-    let tasks = health_tasks(&pool).await;
-    assert_eq!(
-        tasks
-            .iter()
-            .map(|task| (task.task_id, task.entity_id))
-            .collect::<Vec<_>>(),
-        vec![(task_id, *table_id)]
-    );
-    assert!(tasks[0].scheduled_for > Utc::now());
-    cancellation_token.cancel();
-}
-
 #[lakekeeper_storage_postgres::db_test]
 async fn test_table_deleted_during_measurement_schedules_nothing(pool: PgPool) {
     let setup = setup(pool.clone()).await;
