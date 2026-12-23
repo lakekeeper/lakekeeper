@@ -251,6 +251,8 @@ A fixture is compared by value, so the record must be deterministic. Pin generat
 
 **Extend the corpus test.** `crates/lakekeeper-integration-tests/tests/integration/audit_corpus.rs` drives real requests through the service layer and validates every captured record against the committed schema. It catches what the schema cannot: a handler that stops emitting. Drive one more call through `CatalogServer` or `ApiServer` and raise `EXPECTED_RECORDS` by the number of records it emits. The count is exact so that capture silently dropping to zero fails. Run it with `just test-audit-corpus`; it needs the local Postgres from the [Initial setup](#initial-setup). Keep every test in that file on a current-thread runtime: capture is thread-local, so `flavor = "multi_thread"` captures nothing.
 
+Tests switch vend records on for the whole process, so their corpus test runs in a binary of its own: `crates/lakekeeper-integration-tests/tests/audit_vended_credentials/corpus.rs`, with its own `EXPECTED_RECORDS`. It vends from an S3-compatible store: set the `LAKEKEEPER_TEST__S3_*` variables of [Test cloud storage profiles](#test-cloud-storage-profiles) and run the `s3_compat` profile.
+
 Outside `audit_format`: the fields the subscriber adds (`timestamp`, `level`, `message`, `target`, `span`, `spans`, `filename`, `line_number`) belong to `tracing-subscriber` and can change on a dependency upgrade. They are stripped before comparison, and `docs/docs/logging.md` states this as a contract.
 
 ## Debugging complex issues and prototyping using our examples

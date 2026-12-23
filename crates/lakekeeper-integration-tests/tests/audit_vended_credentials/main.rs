@@ -7,6 +7,7 @@
 //! attribute provides. The tests vend from an S3-compatible store with STS, configured
 //! through the `LAKEKEEPER_TEST__S3_*` variables.
 
+mod corpus;
 mod no_record;
 mod routes;
 
@@ -81,16 +82,21 @@ impl CapturedLogs {
             .expect("log output is utf-8")
     }
 
-    /// The vend records written so far, envelope fields stripped.
-    fn vend_records(&self) -> Vec<Value> {
+    /// The audit records written so far, envelope fields stripped.
+    fn audit_records(&self) -> Vec<Value> {
         self.text()
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|record| {
-                record["event_source"] == "audit"
-                    && record["operation"] == "storage_credentials_vended"
-            })
+            .filter(|record| record["event_source"] == "audit")
             .map(lakekeeper::audit::validate::contract_fields)
+            .collect()
+    }
+
+    /// The vend records written so far, envelope fields stripped.
+    fn vend_records(&self) -> Vec<Value> {
+        self.audit_records()
+            .into_iter()
+            .filter(|record| record["operation"] == "storage_credentials_vended")
             .collect()
     }
 

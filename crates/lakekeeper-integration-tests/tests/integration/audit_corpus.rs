@@ -30,6 +30,10 @@
 //! `random_request_metadata()` reach neither) — the OpenFGA authorizer is the cheap way in,
 //! because CI already provisions it.
 //!
+//! This binary keeps vend records off. The test switch that turns them on reaches every test
+//! in its process, so `tests/audit_vended_credentials/corpus.rs` checks them in a binary of
+//! its own.
+//!
 //! Keep every test here on a current-thread runtime. Capture is thread-local:
 //! `set_default` binds the subscriber to the calling thread, and the detached
 //! `tokio::spawn` that dispatches audit events has to be polled on that thread to be seen.
