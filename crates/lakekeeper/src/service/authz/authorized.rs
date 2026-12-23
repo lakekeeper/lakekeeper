@@ -2,7 +2,7 @@
 //! or a refusal with the decisions that refused. The record call writes these decisions on
 //! the entries of the request's `authorization` record.
 
-use super::{AuthorizationDecision, MustUse};
+use super::AuthorizationDecision;
 use crate::service::events::entry_decisions::DecisionsForEntries;
 
 /// What a decision method allowed, with the decisions that allowed it.
@@ -107,15 +107,6 @@ impl<T> Authorized<T> {
     /// The allowed value, once the record's entries carry the decisions.
     pub(crate) fn into_recorded_value(self) -> T {
         self.allowed_value
-    }
-}
-
-impl MustUse<Vec<AuthorizationDecision>> {
-    /// The verdicts with their decisions, for a handler whose allow needs the verdicts, such
-    /// as table health's `may_get_health`.
-    pub fn into_authorized_verdicts(self) -> Authorized<Vec<bool>> {
-        let verdicts = self.0.iter().map(|decision| decision.allowed).collect();
-        Authorized::new(verdicts, self.0)
     }
 }
 
