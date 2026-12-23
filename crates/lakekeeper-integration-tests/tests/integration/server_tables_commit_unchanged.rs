@@ -37,7 +37,7 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        CatalogWarehouseOps as _, State, TabularId, WriteTransaction,
+        CatalogWarehouseOps as _, State, TabularId, WarehouseStatus, WriteTransaction,
         authz::AllowAllAuthorizer,
         contract_verification::{
             ContractVerification, ContractVerificationOutcome, ContractVerifiers,
@@ -48,7 +48,7 @@ use lakekeeper::{
 };
 use lakekeeper_integration_tests::{
     CapturingAuthzListener, create_ns, create_table_request, eventually, memory_io_profile,
-    setup_simple,
+    setup_simple, stored_warehouse,
 };
 use lakekeeper_io::LakekeeperStorage as _;
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
@@ -776,11 +776,18 @@ async fn test_retry_of_a_commit_builds_no_storage_config(pool: PgPool) {
 
     let warehouse_id =
         WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let before = stored_warehouse(
+        ctx.v1_state.catalog.clone(),
+        warehouse_id,
+        WarehouseStatus::active(),
+    )
+    .await;
     let mut transaction = WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
         .await
         .unwrap();
     PostgresBackend::update_storage_profile(
         warehouse_id,
+        before.version,
         memory_io_profile(),
         Some(SecretId::from(uuid::Uuid::now_v7())),
         &mut transaction,
