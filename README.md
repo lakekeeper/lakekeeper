@@ -42,13 +42,13 @@ For more information on deployment, please check the [Getting Started Guide](htt
 The Iceberg Catalog REST interface has become the standard for catalogs in open Lakehouses. It natively enables multi-table commits, server-side deconflicting and much more. It is figuratively the (**TIP**) of the Iceberg.
 
 - **Written in Rust**: Single all-in-one binary - no JVM or Python env required.
-- **Storage Access Management**: Lakekeeper secures access to your data using Vended-Credentials and remote signing for S3. AWS S3, Azure ADLS Gen2, Microsoft OneLake, Google Cloud Storage, Cloudflare R2, Alibaba Cloud OSS and on-premise S3-compatible stores (MinIO, Ceph, SeaweedFS, ...) are supported.
+- **Storage Access Management**: Lakekeeper secures access to your data using Vended-Credentials and remote signing for S3. AWS S3, Azure ADLS Gen2, Microsoft OneLake, Google Cloud Storage, Cloudflare R2, Alibaba Cloud OSS, STACKIT Object Storage and on-premise S3-compatible stores (MinIO, Ceph, SeaweedFS, ...) are supported.
 - **Openid Provider Integration**: Use your own identity provider for authentication, just set `LAKEKEEPER__OPENID_PROVIDER_URI` and you are good to go.
 - **Native Kubernetes Integration**: Use our helm chart to easily deploy high available setups and natively authenticate kubernetes service accounts with Lakekeeper. Kubernetes and OpenID authentication can be used simultaneously. A [Kubernetes Operator](https://github.com/lakekeeper/lakekeeper-operator) is currently in development.
 - **Change Events**: Built-in support to emit change events (CloudEvents), which enables you to react to any change that happen to your tables.
 - **Change Approval**: Changes can also be prohibited by external systems. This can be used to prohibit changes to tables that would invalidate Data Contracts, Quality SLOs etc. Simply integrate with your own change approval via our `ContractVerification` trait.
 - **Multi-Tenant capable**: A single deployment of Lakekeeper can serve multiple projects - all with a single entrypoint. Each project itself supports multiple Warehouses to which compute engines can connect.
-- **Customizable**: Lakekeeper is meant to be extended. We expose the Database implementation (`Catalog`), `SecretsStore`, `Authorizer`, Events (`CloudEventBackend`) and `ContractVerification` as interfaces (Traits). This allows you to tap into any access management system of your company or stream change events to any system you like - simply by implementing a handful methods.
+- **Customizable**: Lakekeeper is meant to be extended. We expose the Database implementation (`CatalogStore`), `SecretStore`, `Authorizer`, Events (`CloudEventBackend`) and `ContractVerification` as interfaces (Traits). This allows you to tap into any access management system of your company or stream change events to any system you like - simply by implementing a handful methods.
 - **Well-Tested**: Integration-tested with `spark`, `pyiceberg`, `trino` and `starrocks`.
 - **High Available & Horizontally Scalable**: There is no local state - the catalog can be scaled horizontally easily.
 - **Fine Grained Access (FGA):** Lakekeeper's default Authorization system leverages [OpenFGA](https://openfga.dev/). If your company already has a different system in place, you can integrate with it by implementing a handful of methods in the `Authorizer` trait.
@@ -68,6 +68,7 @@ If you are missing something, we would love to hear about it in a [GitHub Issue]
 | Azure ADLS Gen2      | ![done] |                                             |
 | Microsoft OneLake    | ![done] | Microsoft Fabric / OneLake with SAS-token vending; supports regional and private-link endpoints |
 | Google Cloud Storage | ![done] | Support for GCS with and without hierarchical namespace |
+| STACKIT Object Storage | ![done] | Dedicated `stackit` profile with STS credentials groups |
 
 Details on how to configure the storage profiles can be found in the [Docs](https://docs.lakekeeper.io).
 
@@ -103,17 +104,20 @@ Operations outside of the Iceberg REST specification that are supported by Lakek
 | Deletion Protection   | ![done] | Deletion Protection for Warehouses, Namespaces, Tables and Views |
 | Recursive Drop        | ![done] | Recursively drop all items inside Namespaces |
 | Search                | ![done] | Fuzzy search for Tables on Warehouse level |
+| Generic Tables        | ![done] | Catalog non-Iceberg data (Lance, Parquet, CSV, any format) alongside Iceberg tables, with vended credentials |
+| Governance Tags       | ![done] | Tag Warehouses, Namespaces, Tables, Views, Generic Tables and columns (e.g. `pii`) |
+| View Security         | ![done] | DEFINER and INVOKER view security models |
 | Task Management       | ![done] |                                            |
 | User Management       | ![done] | User discovery and management for permission assignment. Includes fuzzy search functionality. Note: Lakekeeper does not serve as an identity provider |
 | Role Management       | ![done] |                                            |
-| Permission Management | ![done] | Table level, Requires OpenFGA              |
+| Permission Management | ![done] | Project, Warehouse, Namespace, Table, View and Generic Table level; Requires OpenFGA |
 
 ### Auth(N/Z) Handlers
 
 | Operation       | Status  | Description                                      |
 |-----------------|:-------:|--------------------------------------------------|
 | OIDC (AuthN)    | ![done] | Secure access to the catalog via OIDC            |
-| Custom (AuthZ)  | ![done] | If you are willing to implement a single rust Trait, the `AuthZHandler` can be implement to connect to your system |
+| Custom (AuthZ)  | ![done] | Implement the `Authorizer` trait to connect your own authorization system |
 | OpenFGA (AuthZ) | ![done] | Internal Authorization management                |
 | Cedar           | ![done] | Available in Lakekeeper+                         |
 | OPA bridge      | ![done] | Exposes Lakekeeper permissions via [Open Policy Agent](https://docs.lakekeeper.io/docs/nightly/opa/) so engines like Trino enforce them |
