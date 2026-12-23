@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Cursor,
     sync::Arc,
 };
@@ -14,7 +14,7 @@ use apache_avro::{
 use iceberg::{
     io::FileIO,
     spec::{
-        DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
+        DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal, Manifest,
         ManifestContentType, ManifestFile, ManifestListWriter, ManifestWriterBuilder, NestedField,
         PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
     },
@@ -911,8 +911,8 @@ fn with_blocks(bytes: &[u8], rewrite: impl FnOnce(&mut Vec<(i64, Vec<u8>)>)) -> 
     rewritten
 }
 
-/// A manifest that only iceberg-rust's parser reads, as it defines a named type twice.
-async fn parser_only_manifest(codec: Codec) -> Vec<u8> {
+/// A manifest whose schema apache-avro refuses, as it defines a named type twice.
+async fn manifest_with_refused_schema(codec: Codec) -> Vec<u8> {
     let bytes = manifest(
         &FileIO::new_with_memory(),
         FormatVersion::V2,
@@ -925,20 +925,41 @@ async fn parser_only_manifest(codec: Codec) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn an_empty_block_the_parser_stops_at_is_a_parse_error() {
-    let bytes = with_blocks(&parser_only_manifest(Codec::Null).await, |blocks| {
-        blocks.insert(0, (0, Vec::new()));
+async fn an_empty_block_does_not_end_a_manifest_with_a_refused_schema() {
+    let manifest = manifest_with_refused_schema(Codec::Null).await;
+    let bytes = with_blocks(&manifest, |blocks| blocks.insert(0, (0, Vec::new())));
+
+    assert_eq!(visited(&bytes).unwrap(), parsed(&manifest));
+}
+
+#[tokio::test]
+async fn different_definitions_of_a_named_type_are_a_parse_error() {
+    let manifest = manifest_with_refused_schema(Codec::Null).await;
+    let mut seen = HashSet::new();
+    let mut changed = None;
+    let bytes = with_schema(&manifest, |schema| {
+        for_each_object(schema, &mut |object| {
+            if object.get("type") == Some(&serde_json::json!("fixed")) {
+                let name = object["name"].as_str().unwrap().to_string();
+                if !seen.insert(name.clone()) && changed.is_none() {
+                    object.insert("size".to_string(), serde_json::json!(1));
+                    changed = Some(name);
+                }
+            }
+        });
     });
 
     assert_eq!(
         parse_reason(visited(&bytes)),
-        "the parser read 0 of the 9 entries the blocks of the file hold"
+        format!(
+            "the writer schema has two different definitions of `{}`",
+            changed.unwrap()
+        )
     );
 }
 
-/// The parser reads as many records as a block's count says, and drops the ones after them.
 #[tokio::test]
-async fn records_past_the_count_of_a_block_the_parser_reads_are_a_parse_error() {
+async fn records_past_the_count_of_a_block_are_a_parse_error_with_a_refused_schema() {
     let bytes = manifest(
         &FileIO::new_with_memory(),
         FormatVersion::V2,
@@ -950,8 +971,11 @@ async fn records_past_the_count_of_a_block_the_parser_reads_are_a_parse_error() 
     let invalid_names = with_schema(&reencoded(&bytes, Codec::Null), |schema| {
         rename_fields(schema, &[("c1_day", "c1.day"), ("c5", "größe")]);
     });
-    for manifest in [parser_only_manifest(Codec::Null).await, invalid_names] {
-        assert_eq!(visited(&manifest).unwrap(), parsed(&bytes));
+    for manifest in [
+        manifest_with_refused_schema(Codec::Null).await,
+        invalid_names,
+    ] {
+        assert_eq!(stats(&manifest).unwrap(), parsed_stats(&bytes));
         let mut expected = String::new();
         let extended = with_blocks(&manifest, |blocks| {
             let (count, block) = &mut blocks[0];
@@ -967,8 +991,8 @@ async fn records_past_the_count_of_a_block_the_parser_reads_are_a_parse_error() 
 }
 
 #[tokio::test]
-async fn a_block_the_parser_would_inflate_past_the_limit_is_a_parse_error() {
-    let manifest = parser_only_manifest(Codec::Deflate(DeflateSettings::default())).await;
+async fn a_block_that_inflates_past_the_limit_is_a_parse_error_with_a_refused_schema() {
+    let manifest = manifest_with_refused_schema(Codec::Deflate(DeflateSettings::default())).await;
     let bytes = with_blocks(&manifest, |blocks| *blocks = vec![(1, deflate_bomb())]);
 
     assert_eq!(
