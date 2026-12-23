@@ -19,7 +19,7 @@ use lakekeeper::{
             Severity, TableHealthWrite, TableHealthWriteOutcome, TableNeedingMeasurement,
             WarehouseToEnumerate,
         },
-        tasks::table_health_queue,
+        tasks::{TaskId, table_health_queue},
     },
 };
 use serde::Deserialize;
@@ -181,6 +181,19 @@ pub(crate) async fn health_not_before(
     let rows = sqlx::query!(
         r#"
         SELECT s.enabled AS "warehouse_enabled!",
+               -- The task lists' rule for an id taken by a later table: a task created before
+               -- the table that holds the id belongs to an earlier table.
+               ARRAY(SELECT t.task_id
+                     FROM task t
+                     JOIN tabular tb
+                          ON tb.warehouse_id = t.warehouse_id AND tb.tabular_id = t.entity_id
+                     WHERE t.warehouse_id = $1
+                       AND t.queue_name = $3
+                       AND t.entity_type = 'table'
+                       AND t.entity_id = ANY($2::uuid[])
+                       AND t.status = 'scheduled'
+                       AND t.created_at < tb.created_at
+                     ORDER BY t.task_id) AS "earlier_holder_tasks!",
                h.table_id AS "table_id?",
                h.next_not_before AS "next_not_before?"
         FROM (SELECT coalesce((SELECT config -> 'enable-table-health' = 'true'::jsonb
@@ -199,6 +212,13 @@ pub(crate) async fn health_not_before(
 
     Ok(HealthCommitState {
         warehouse_enabled: rows.first().is_some_and(|row| row.warehouse_enabled),
+        earlier_holder_tasks: rows.first().map_or_else(Vec::new, |row| {
+            row.earlier_holder_tasks
+                .iter()
+                .copied()
+                .map(TaskId::from)
+                .collect()
+        }),
         next_not_before: rows
             .into_iter()
             .filter_map(|row| Some((TableId::from(row.table_id?), row.next_not_before?)))

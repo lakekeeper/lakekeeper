@@ -23,7 +23,7 @@ use lakekeeper::{
         management::v1::{
             ApiServer,
             task_queue::{QueueConfig, ScheduleTaskRequest, SetTaskQueueConfigRequest},
-            tasks::Service as _,
+            tasks::{ListTasksRequest, Service as _, WarehouseTaskEntityFilter},
             warehouse::{Service as _, TabularDeleteProfile},
         },
     },
@@ -579,6 +579,60 @@ async fn test_new_tables_are_measured_at_once(pool: PgPool) {
     );
     assert!(tasks[0].scheduled_for >= before);
     assert!(tasks[0].scheduled_for <= after);
+}
+
+/// Registering a table with overwrite replaces it under the same id. The replaced table's waiting
+/// measurement is cancelled, and the new table's measurement is the one the table's task list
+/// shows.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_register_with_overwrite_replaces_the_waiting_measurement(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table_keeping_tasks(&setup, "replaced", &[], false).await;
+    let [replaced] = health_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(replaced.entity_id, *table_id);
+
+    CatalogServer::register_table(
+        setup.ns_params.clone(),
+        RegisterTableRequest::builder()
+            .name("replaced".to_string())
+            .metadata_location(metadata_location(&pool, table_id).await)
+            .overwrite(true)
+            .build(),
+        DataAccess::not_specified(),
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        final_status(&pool, replaced.task_id).await.as_deref(),
+        Some("cancelled")
+    );
+    let [waiting] = health_tasks(&pool).await.try_into().unwrap();
+    assert_eq!(
+        (waiting.entity_id, waiting.payload),
+        (*table_id, serde_json::json!({ "reason": "commit" }))
+    );
+    let listed = ApiServer::list_tasks(
+        setup.warehouse_id,
+        ListTasksRequest::builder()
+            .queue_name(Some(vec![QUEUE_NAME.clone()]))
+            .entities(Some(vec![WarehouseTaskEntityFilter::Table { table_id }]))
+            .build(),
+        setup.ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed
+            .tasks
+            .iter()
+            .map(|task| *task.task_id)
+            .collect::<Vec<_>>(),
+        vec![waiting.task_id]
+    );
 }
 
 /// Apply `updates` to the named table in one commit.

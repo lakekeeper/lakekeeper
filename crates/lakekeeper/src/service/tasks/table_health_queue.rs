@@ -25,10 +25,10 @@ use tracing::Instrument;
 use utoipa::{PartialSchema, ToSchema};
 
 use super::{
-    FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope, RetryDecision,
-    ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData, TaskEntity,
-    TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration, UserScheduling,
-    WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
+    CancelTasksFilter, FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope,
+    RetryDecision, ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData,
+    TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration,
+    UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
     table_health_enumeration_queue,
 };
 use crate::{
@@ -329,6 +329,16 @@ async fn schedule_measurements<C: CatalogStore>(
         .map(|(table, _, _)| table.tabular_id)
         .collect::<Vec<_>>();
     let state = C::health_not_before(warehouse_id, &table_ids, transaction.transaction()).await?;
+    // A waiting measurement of an earlier table under the same id would take the place of the
+    // new table's: only one task per table and queue waits.
+    if !state.earlier_holder_tasks.is_empty() {
+        TableHealthTask::cancel_scheduled_tasks::<C>(
+            CancelTasksFilter::TaskIds(state.earlier_holder_tasks.clone()),
+            transaction.transaction(),
+            false,
+        )
+        .await?;
+    }
     let now = chrono::Utc::now();
     let mut off_for_table = vec![];
     let mut tasks = vec![];

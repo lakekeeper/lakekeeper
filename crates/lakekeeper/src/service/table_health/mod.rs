@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     WarehouseId,
-    service::{ArcProjectId, TableId},
+    service::{ArcProjectId, TableId, tasks::TaskId},
 };
 
 /// Version of the measurement code. Stored with every result and in the task's execution details.
@@ -261,6 +261,10 @@ pub struct HealthCommitState {
     pub warehouse_enabled: bool,
     /// `next_not_before` of the committed tables that have a stored result.
     pub next_not_before: HashMap<TableId, DateTime<Utc>>,
+    /// Waiting measurements of the tables that are older than the table holding the id: they
+    /// belong to an earlier table under the same id, such as the one a register with overwrite
+    /// replaced. Task lists for the table leave them out.
+    pub earlier_holder_tasks: Vec<TaskId>,
 }
 
 /// A waiting measurement of a table to move earlier.
