@@ -124,8 +124,8 @@ pub type ConfigCheckFn = Arc<
 /// the config cannot be parsed.
 type EffectiveConfigFn = fn(serde_json::Value) -> Option<serde_json::Value>;
 
-/// The table health targets a saved config sets, see [`TaskConfig::table_health_targets`]. An error if the
-/// config cannot be parsed.
+/// The table health targets a saved config sets, see [`TaskConfig::table_health_targets`]. An
+/// error if the config cannot be parsed.
 pub(crate) type TableHealthTargetsFn =
     fn(serde_json::Value) -> serde_json::Result<TableHealthTargetOverrides>;
 

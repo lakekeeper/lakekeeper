@@ -286,8 +286,9 @@ pub(super) fn manifest_fragmentation(
 const MAX_VALUE_CHARS: usize = 256;
 
 /// [`FindingKind::TablePropertiesNotUnderstood`] if a table property has a value that isn't
-/// used as written, see [`property_warnings`]. The evidence names the number of such properties and the first [`MAX_EXAMPLES`]: each key, its
-/// value (cut to [`MAX_VALUE_CHARS`]) and what happens instead.
+/// used as written, see [`property_warnings`]. The evidence names the number of such properties
+/// and the first [`MAX_EXAMPLES`]: each key, its value (cut to [`MAX_VALUE_CHARS`]) and what
+/// happens instead.
 pub(super) fn table_properties_not_understood(
     properties: &HashMap<String, String>,
 ) -> Option<Finding> {

@@ -854,9 +854,9 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
 }
 
 /// The targets that table health judges the warehouse's tables by: what the saved configs of the
-/// registered queues declare ([`TaskConfig::table_health_targets`]), and the default where none declares
-/// a value. If two queues declare the same target, the first queue by name wins. A config that
-/// cannot be parsed declares nothing.
+/// registered queues declare ([`TaskConfig::table_health_targets`]), and the default where none
+/// declares a value. If two queues declare the same target, the first queue by name wins. A
+/// config that cannot be parsed declares nothing.
 ///
 /// # Errors
 /// Returns an error if a config cannot be read from the store.
