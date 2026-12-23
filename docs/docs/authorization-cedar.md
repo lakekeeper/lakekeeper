@@ -18,6 +18,12 @@ Check the [Authorization Configuration](./configuration.md#authorization) for co
 !!! note "Policies decide, and grants feed them"
     Cedar decides from policies. Lakekeeper Plus also keeps [grants](./grants.md), handed out at runtime through the Grants API. Its predefined policies turn grants into access inside projects; server actions need the five server-grant `permit`s from the schema. Your own policies can read grants as `resource.principal_privileges`. Switch the predefined policies off with `LAKEKEEPER__CEDAR__PREDEFINED_POLICIES_ENABLED=false`. Initial access comes from your policy source, or from [Instance Admins](./instance-admins.md).
 
+## Interactive Tour
+
+Click through the Lakekeeper Plus console: define a tag, tag a table and its columns, then write one Cedar policy that follows the tag. Click the highlighted spot or use the arrow keys.
+
+<iframe src="https://vakamo.com/tour/tag-policies/index.html" title="Lakekeeper Plus interactive tour: tag-driven Cedar policies" style="width:100%;aspect-ratio:16/10;border:0;border-radius:8px" loading="lazy"></iframe>
+
 ## How it Works
 
 Lakekeeper uses the built-in Cedar Authorizer to evaluate whether a request is allowed. Each Cedar authorization request consists of three components:
