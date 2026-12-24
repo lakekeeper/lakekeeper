@@ -912,37 +912,40 @@ async fn test_check_internal_existing_project_is_allowed_or_denied(pool: sqlx::P
     )
     .await;
     let project_id = test_warehouse.project_id;
-    let check = || CatalogActionCheckItem {
+    let check = |identity: Option<UserOrRole>| CatalogActionCheckItem {
         id: None,
-        identity: None,
+        identity,
         operation: CatalogActionCheckOperation::Project {
             action: CatalogProjectAction::GetMetadata,
             project_id: Some((*project_id).clone()),
         },
     };
-    let decide = |error_on_not_found: bool| {
+    let decide = |identity: Option<UserOrRole>, error_on_not_found: bool| {
         check_internal(
             api_context.clone(),
             RequestMetadata::new_unauthenticated(),
             CatalogActionsBatchCheckRequest {
-                checks: vec![check()],
+                checks: vec![check(identity)],
                 error_on_not_found,
             },
         )
     };
 
     for error_on_not_found in [false, true] {
-        let response = decide(error_on_not_found).await.unwrap();
+        let response = decide(None, error_on_not_found).await.unwrap();
         assert_eq!(response.results.len(), 1);
         assert!(response.results[0].allowed);
     }
 
     authz.hide(&format!("project:{project_id}"));
+    let other_user = UserOrRole::User(UserId::new_unchecked("oidc", "other-user"));
     for error_on_not_found in [false, true] {
-        let response = decide(error_on_not_found).await.unwrap();
-        assert_eq!(response.results.len(), 1);
-        assert!(!response.results[0].allowed);
-        assert!(response.results[0].determined_by.is_empty());
+        for identity in [None, Some(other_user.clone())] {
+            let response = decide(identity, error_on_not_found).await.unwrap();
+            assert_eq!(response.results.len(), 1);
+            assert!(!response.results[0].allowed);
+            assert!(response.results[0].determined_by.is_empty());
+        }
     }
 }
 

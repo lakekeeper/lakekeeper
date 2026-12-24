@@ -18,7 +18,8 @@ use crate::{
 /// missing.
 ///
 /// The caller runs this outside any open transaction: the function opens and commits its own
-/// read transaction.
+/// read transaction. The read transaction uses the read pool, so a project created recently
+/// is missing while a read replica lags behind the primary.
 ///
 /// # Errors
 /// The store's error if it cannot read the projects.

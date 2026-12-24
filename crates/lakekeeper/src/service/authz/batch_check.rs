@@ -184,8 +184,12 @@ pub(crate) struct CheckAnswers {
 /// first such check in request order fails the batch with the "not found" of that object,
 /// namespace or project, before any decision. `missing_project` is the earliest check on a
 /// project that is not in the catalog, with its "not found". A check whose path names a
-/// namespace the caller may not see, or on a project the caller may not see, is denied, with
-/// or without `error_on_not_found`.
+/// namespace the caller may not see is denied, with or without `error_on_not_found`. A check
+/// that names no identity on an existing project the caller may not see is denied, with or
+/// without `error_on_not_found`. A check that names an identity on an existing project
+/// requires the caller to be allowed to inspect that identity's permissions on the project;
+/// if the caller may not, the batch fails with `CannotInspectPermissions`, with or without
+/// `error_on_not_found`.
 ///
 /// # Errors
 /// "Not found" as above, or the authorizer's error.

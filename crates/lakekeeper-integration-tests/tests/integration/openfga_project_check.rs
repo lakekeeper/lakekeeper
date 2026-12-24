@@ -17,9 +17,14 @@ mod project_check {
             ProjectId,
             api::{
                 ApiContext, RequestMetadata, RequestMetadataTestBuilder,
-                management::v1::check::{
-                    CatalogActionCheckItem, CatalogActionCheckOperation,
-                    CatalogActionsBatchCheckRequest, check_internal,
+                management::v1::{
+                    ApiServer,
+                    check::{
+                        CatalogActionCheckItem, CatalogActionCheckOperation,
+                        CatalogActionsBatchCheckRequest, UserOrRole, check_internal,
+                    },
+                    grant::{ApplyGrantsRequest, GrantEntry, Service as _},
+                    project::{CreateProjectRequest, Service as _},
                 },
             },
             service::{ArcProjectId, State, UserId, authn::Actor, authz::CatalogProjectAction},
@@ -32,6 +37,7 @@ mod project_check {
         use sqlx::PgPool;
 
         type Ctx = ApiContext<State<OpenFGAAuthorizer, PostgresBackend, SecretsState>>;
+        type Server = ApiServer<PostgresBackend, OpenFGAAuthorizer, SecretsState>;
 
         /// An OpenFGA-backed context with a freshly-migrated, isolated store,
         /// bootstrapping `admin` as operator.
@@ -120,6 +126,77 @@ mod project_check {
             }
         }
 
+        /// When the check names a `project-id` and the request metadata names another
+        /// project, the check's `project-id` decides. The caller sees the metadata project
+        /// and not the body project, so an answer from the metadata project would allow.
+        #[lakekeeper_storage_postgres::db_test]
+        async fn body_project_takes_precedence_over_metadata_project(pool: PgPool) {
+            let (ctx, admin, metadata_project) = setup(pool).await;
+            let body_project = Server::create_project(
+                CreateProjectRequest {
+                    project_name: "body-project".to_string(),
+                    project_id: None,
+                },
+                ctx.clone(),
+                metadata(&admin, None),
+            )
+            .await
+            .unwrap()
+            .project_id;
+            let alice = UserId::new_unchecked("oidc", "alice");
+            Server::apply_project_grants(
+                ctx.clone(),
+                metadata(&admin, Some(metadata_project.clone())),
+                ApplyGrantsRequest {
+                    writes: vec![GrantEntry {
+                        privilege: "describe".to_string(),
+                        principal: UserOrRole::User(alice.clone()),
+                    }],
+                    deletes: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+            // Metadata project visible, body project hidden: the body decides, so denied.
+            for error_on_not_found in [false, true] {
+                let response = check_internal(
+                    ctx.clone(),
+                    metadata(&alice, Some(metadata_project.clone())),
+                    request(
+                        project_check(Some((*body_project).clone())),
+                        error_on_not_found,
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.results.len(), 1);
+                assert!(
+                    !response.results[0].allowed,
+                    "error_on_not_found: {error_on_not_found}"
+                );
+                assert!(response.results[0].determined_by.is_empty());
+
+                // Metadata project hidden, body project visible: the body decides, so allowed.
+                let response = check_internal(
+                    ctx.clone(),
+                    metadata(&alice, Some(body_project.clone())),
+                    request(
+                        project_check(Some((*metadata_project).clone())),
+                        error_on_not_found,
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.results.len(), 1);
+                assert!(
+                    response.results[0].allowed,
+                    "error_on_not_found: {error_on_not_found}"
+                );
+                assert!(response.results[0].determined_by.is_empty());
+            }
+        }
+
         /// A project that is not in the catalog resolves before OpenFGA: it is denied without
         /// `error-on-not-found`, and fails with `ProjectNotFound` with it, for an operator and
         /// for a caller with no relations alike.
@@ -187,6 +264,40 @@ mod project_check {
                     );
                     assert!(response.results[0].determined_by.is_empty());
                 }
+            }
+        }
+
+        /// A check for another identity on an existing project requires the caller to be
+        /// allowed to inspect that identity's permissions on the project. A caller without
+        /// that permission fails the batch with `CannotInspectPermissions` under both
+        /// `error-on-not-found` settings.
+        #[lakekeeper_storage_postgres::db_test]
+        async fn existing_project_for_another_identity_needs_inspect_permission(pool: PgPool) {
+            let (ctx, _admin, project_id) = setup(pool).await;
+            let nobody = UserId::new_unchecked("oidc", "nobody");
+            let other = UserId::new_unchecked("oidc", "other");
+            let check = CatalogActionCheckItem {
+                id: None,
+                identity: Some(UserOrRole::User(other)),
+                operation: CatalogActionCheckOperation::Project {
+                    action: CatalogProjectAction::GetMetadata,
+                    project_id: Some((*project_id).clone()),
+                },
+            };
+            for error_on_not_found in [false, true] {
+                let err = check_internal(
+                    ctx.clone(),
+                    metadata(&nobody, None),
+                    request(check.clone(), error_on_not_found),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.code, 403);
+                assert_eq!(err.r#type, "CannotInspectPermissions");
+                assert_eq!(
+                    err.message,
+                    format!("Not allowed to inspect permissions for object project:{project_id}")
+                );
             }
         }
     }
