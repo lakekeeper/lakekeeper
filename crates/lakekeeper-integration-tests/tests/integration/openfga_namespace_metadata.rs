@@ -29,7 +29,10 @@ mod namespace_metadata {
                 http::{Method, Request, StatusCode},
             },
             server::CatalogServer,
-            service::{NamespaceId, State, UserId},
+            service::{
+                CatalogWarehouseOps as _, NamespaceId, State, UserId, WarehouseStatus,
+                WriteTransaction,
+            },
         };
         use lakekeeper_authz_openfga::{
             OpenFGAAuthorizer, new_authorizer_in_empty_store_from_default_config,
@@ -220,8 +223,57 @@ mod namespace_metadata {
             assert_eq!(body["error"]["type"], "NoSuchNamespaceException");
         }
 
+        fn set_assignment_select_body() -> Value {
+            json!({
+                "writes": [{ "type": "select", "user": "oidc~other" }],
+                "deletes": [],
+            })
+        }
+
+        async fn assert_no_such_namespace(
+            ctx: &Ctx,
+            md: &RequestMetadata,
+            namespace_id: NamespaceId,
+        ) {
+            for uri in [
+                format!("/permissions/namespace/{namespace_id}"),
+                format!("/permissions/namespace/{namespace_id}/assignments"),
+                format!("/permissions/namespace/{namespace_id}/access"),
+                format!("/permissions/namespace/{namespace_id}/authorizer-actions"),
+            ] {
+                let (status, body) = http(ctx, Method::GET, &uri, md.clone(), None).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+                assert_eq!(
+                    body["error"]["type"], "NoSuchNamespaceException",
+                    "{uri}: {body}"
+                );
+            }
+
+            let (status, body) = http(
+                ctx,
+                Method::POST,
+                &format!("/permissions/namespace/{namespace_id}/managed-access"),
+                md.clone(),
+                Some(json!({ "managed-access": true })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(body["error"]["type"], "NoSuchNamespaceException");
+
+            let (status, body) = http(
+                ctx,
+                Method::POST,
+                &format!("/permissions/namespace/{namespace_id}/assignments"),
+                md.clone(),
+                Some(set_assignment_select_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(body["error"]["type"], "NoSuchNamespaceException");
+        }
+
         #[lakekeeper_storage_postgres::db_test]
-        async fn namespace_permission_handlers_exist_check_before_authz(pool: PgPool) {
+        async fn namespace_permission_handlers_cover_hidden_and_missing_namespaces(pool: PgPool) {
             let (ctx, admin, project_id, warehouse_id) = setup(pool).await;
             let admin_md = principal_metadata(&admin, &project_id);
             let namespace_id =
@@ -235,74 +287,111 @@ mod namespace_metadata {
             ] {
                 let (status, body) = http(&ctx, Method::GET, &uri, admin_md.clone(), None).await;
                 assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-
-                let (status, body) = http(&ctx, Method::GET, &uri, other_md.clone(), None).await;
-                assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
-                assert_eq!(body["error"]["type"], "Unauthorized", "{uri}: {body}");
             }
-
-            let missing = NamespaceId::new_random();
-            let missing_get_uris = [
-                format!("/permissions/namespace/{missing}"),
-                format!("/permissions/namespace/{missing}/assignments"),
-                format!("/permissions/namespace/{missing}/access"),
-                format!("/permissions/namespace/{missing}/authorizer-actions"),
-            ];
-            for uri in missing_get_uris {
-                let (status, body) = http(&ctx, Method::GET, &uri, admin_md.clone(), None).await;
-                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
-                assert_eq!(
-                    body["error"]["type"], "NoSuchNamespaceException",
-                    "{uri}: {body}"
-                );
-            }
-
-            let (status, body) = http(
-                &ctx,
-                Method::POST,
-                &format!("/permissions/namespace/{missing}/managed-access"),
-                admin_md.clone(),
-                Some(json!({ "managed-access": true })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-            assert_eq!(body["error"]["type"], "NoSuchNamespaceException");
-
-            let (status, body) = http(
-                &ctx,
-                Method::POST,
-                &format!("/permissions/namespace/{missing}/assignments"),
-                admin_md.clone(),
-                Some(json!({ "writes": [], "deletes": [] })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-            assert_eq!(body["error"]["type"], "NoSuchNamespaceException");
-
-            drop_namespace(&ctx, &admin_md, warehouse_id, "permission_ns").await;
 
             for uri in [
                 format!("/permissions/namespace/{namespace_id}"),
                 format!("/permissions/namespace/{namespace_id}/assignments"),
             ] {
-                let (status, body) = http(&ctx, Method::GET, &uri, admin_md.clone(), None).await;
-                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
-                assert_eq!(
-                    body["error"]["type"], "NoSuchNamespaceException",
-                    "{uri}: {body}"
-                );
+                let (status, body) = http(&ctx, Method::GET, &uri, other_md.clone(), None).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+                assert_eq!(body["error"]["type"], "Unauthorized", "{uri}: {body}");
+                assert!(!body.to_string().contains("permission_ns"), "{uri}: {body}");
+            }
+
+            for uri in [
+                format!("/permissions/namespace/{namespace_id}/access"),
+                format!("/permissions/namespace/{namespace_id}/authorizer-actions"),
+            ] {
+                let (status, body) = http(&ctx, Method::GET, &uri, other_md.clone(), None).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+                assert_eq!(body["allowed-actions"], json!([]), "{uri}: {body}");
+                assert!(!body.to_string().contains("permission_ns"), "{uri}: {body}");
             }
 
             let (status, body) = http(
                 &ctx,
                 Method::POST,
                 &format!("/permissions/namespace/{namespace_id}/managed-access"),
-                admin_md,
+                other_md.clone(),
                 Some(json!({ "managed-access": true })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"]["type"], "Unauthorized");
+            assert!(!body.to_string().contains("permission_ns"), "{body}");
+
+            let (status, body) = http(
+                &ctx,
+                Method::POST,
+                &format!("/permissions/namespace/{namespace_id}/assignments"),
+                other_md,
+                Some(set_assignment_select_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"]["type"], "Unauthorized");
+            assert!(!body.to_string().contains("permission_ns"), "{body}");
+
+            let missing = NamespaceId::new_random();
+            assert_no_such_namespace(&ctx, &admin_md, missing).await;
+
+            drop_namespace(&ctx, &admin_md, warehouse_id, "permission_ns").await;
+            assert_no_such_namespace(&ctx, &admin_md, namespace_id).await;
+        }
+
+        #[lakekeeper_storage_postgres::db_test]
+        async fn inactive_warehouse_namespace_is_missing_for_metadata_but_not_permissions(
+            pool: PgPool,
+        ) {
+            let (ctx, admin, project_id, warehouse_id) = setup(pool).await;
+            let admin_md = principal_metadata(&admin, &project_id);
+            let namespace_id = create_namespace(&ctx, &admin_md, warehouse_id, "inactive_ns").await;
+
+            let mut transaction =
+                WriteTransaction::<PostgresBackend>::begin(ctx.v1_state.catalog.clone())
+                    .await
+                    .unwrap();
+            PostgresBackend::set_warehouse_status(
+                warehouse_id,
+                WarehouseStatus::Inactive,
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+
+            let (status, body) = http(
+                &ctx,
+                Method::GET,
+                &format!("/namespace/{namespace_id}/metadata"),
+                admin_md.clone(),
+                None,
             )
             .await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
             assert_eq!(body["error"]["type"], "NoSuchNamespaceException");
+
+            for uri in [
+                format!("/permissions/namespace/{namespace_id}"),
+                format!("/permissions/namespace/{namespace_id}/assignments"),
+            ] {
+                let (status, body) = http(&ctx, Method::GET, &uri, admin_md.clone(), None).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            }
+
+            let other = UserId::new_unchecked("oidc", "other");
+            let other_md = principal_metadata(&other, &project_id);
+            let (status, body) = http(
+                &ctx,
+                Method::GET,
+                &format!("/permissions/namespace/{namespace_id}"),
+                other_md,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"]["type"], "Unauthorized");
         }
     }
 }

@@ -161,8 +161,8 @@ pub async fn resolve_namespace_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     resolve_namespace(state, cache_policy, warehouse_id, namespace_id.into()).await
 }
 
-/// Whether the namespace `namespace_id` exists in an active warehouse, returning its
-/// warehouse id. Reads the store, not the cache. A missing namespace is
+/// Whether the namespace `namespace_id` exists, returning its warehouse id. Reads the store,
+/// not the cache, and does not check the warehouse's status. A missing namespace is
 /// [`NamespaceNotFoundById`](crate::service::NamespaceNotFoundById).
 ///
 /// # Errors
@@ -179,7 +179,7 @@ pub async fn ensure_namespace_exists_by_id<C: CatalogStore>(
 }
 
 /// The namespace `namespace_id` of the active warehouse `warehouse_id`, with its parents,
-/// opened for a decision. A missing namespace is
+/// opened for a decision. A missing namespace, or one whose warehouse is not active, is
 /// [`NamespaceNotFoundById`](crate::service::NamespaceNotFoundById).
 ///
 /// # Errors

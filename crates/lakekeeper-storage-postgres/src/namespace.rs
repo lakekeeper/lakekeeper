@@ -198,6 +198,8 @@ pub(crate) async fn get_namespaces_by_id<
         .map_err(Into::into)
 }
 
+/// The warehouse of the namespace `namespace_id`, if the namespace row exists. Warehouse
+/// status is not considered: a namespace in an inactive warehouse still exists.
 pub(crate) async fn get_namespace_warehouse_id_by_id<
     'c,
     'e: 'c,
@@ -210,8 +212,7 @@ pub(crate) async fn get_namespace_warehouse_id_by_id<
         r#"
         SELECT n.warehouse_id as "warehouse_id!"
         FROM namespace n
-        JOIN warehouse w ON w.warehouse_id = n.warehouse_id
-        WHERE n.namespace_id = $1 AND w.status = 'active'
+        WHERE n.namespace_id = $1
         LIMIT 2
         "#,
         *namespace_id
@@ -6335,7 +6336,7 @@ pub mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
-    async fn test_get_namespace_warehouse_id_by_id_inactive_warehouse(pool: sqlx::PgPool) {
+    async fn test_get_namespace_warehouse_id_by_id_ignores_warehouse_status(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
         let namespace = NamespaceIdent::from_vec(vec!["ns".to_string()]).unwrap();
@@ -6358,7 +6359,7 @@ pub mod tests {
         let found = PostgresBackend::get_namespace_warehouse_id_by_id(namespace_id, state)
             .await
             .unwrap();
-        assert_eq!(found, None);
+        assert_eq!(found, Some(warehouse_id));
     }
 
     #[lakekeeper_storage_postgres::db_test]

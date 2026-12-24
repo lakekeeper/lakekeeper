@@ -4063,8 +4063,10 @@ pub mod v1 {
 
     /// Get Namespace Metadata
     ///
-    /// Retrieves metadata about a namespace by its id. Answers 404 when the namespace does
-    /// not exist or its warehouse is not active, and 403 when the caller may not see it.
+    /// Retrieves metadata about a namespace by its id. Only namespaces in active warehouses
+    /// exist for this endpoint: a missing namespace, or a namespace whose warehouse is
+    /// inactive, answers 404 `NoSuchNamespaceException`. A namespace the caller may not see
+    /// answers 403 `NamespaceActionForbidden`.
     #[cfg_attr(feature = "open-api", utoipa::path(
         get,
         tag = "warehouse",

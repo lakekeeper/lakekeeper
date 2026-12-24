@@ -534,8 +534,8 @@ impl From<NamespaceNotFound> for ErrorModel {
 }
 impl_authorization_failure_source!(NamespaceNotFound => ResourceNotFound);
 
-/// A namespace named by its id alone, across all warehouses, that does not exist or whose
-/// warehouse is not active.
+/// A namespace named by its id alone that could not be resolved. The namespace does not
+/// exist, or a lookup that requires an active warehouse found its warehouse inactive.
 #[derive(thiserror::Error, Debug, PartialEq)]
 #[error("Namespace with id '{namespace_id}' does not exist")]
 pub struct NamespaceNotFoundById {
@@ -1306,8 +1306,8 @@ where
         Ok(build_namespace_hierarchy_from_vec(&namespaces))
     }
 
-    /// The warehouse of the namespace `namespace_id`, if the namespace exists and its
-    /// warehouse is active. Read from the store, not from the cache.
+    /// The warehouse of the namespace `namespace_id`, if the namespace exists regardless of
+    /// its warehouse's status. Read from the store, not from the cache.
     async fn get_namespace_warehouse_id_by_id(
         namespace_id: NamespaceId,
         state: Self::State,

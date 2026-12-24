@@ -748,8 +748,8 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<NamespaceWithParent, CatalogCreateNamespaceError>;
 
-    /// The warehouse of the namespace `namespace_id`, if the namespace exists and its
-    /// warehouse is active.
+    /// The warehouse of the namespace `namespace_id`, if the namespace exists regardless of
+    /// its warehouse's status.
     async fn get_namespace_warehouse_id_by_id_impl(
         namespace_id: NamespaceId,
         state: Self::State,

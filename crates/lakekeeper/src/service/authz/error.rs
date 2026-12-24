@@ -814,6 +814,22 @@ mod tests {
     }
 
     #[test]
+    fn namespace_action_forbidden_by_id_uses_context_free_action_name() {
+        let namespace_id = crate::service::NamespaceId::new_random();
+        let action = CatalogNamespaceAction::Move {
+            destination: std::sync::Arc::new(vec!["secret_destination".to_string()]),
+            force: false,
+        };
+        let err = AuthZNamespaceActionForbiddenById::new(namespace_id, &action);
+        let model = err.into_error_model();
+        assert_eq!(
+            model.message,
+            format!("Namespace action `move` forbidden on namespace `{namespace_id}`")
+        );
+        assert!(!model.message.contains("secret_destination"));
+    }
+
+    #[test]
     fn backend_unavailable_stays_a_503() {
         let err = IsAllowedActionError::from(AuthorizationBackendUnavailable::new(
             std::io::Error::other("connection refused"),
