@@ -34,7 +34,7 @@ use crate::{
                 GetTaskQueueConfigResponse, SetTaskQueueConfigRequest,
                 get_task_queue_config as get_task_queue_config_authorized,
                 require_configurable_queue,
-                set_task_queue_config as set_task_queue_config_authorized,
+                set_task_queue_config as set_task_queue_config_authorized, validate_request_shape,
             },
         },
     },
@@ -2495,6 +2495,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         context: ApiContext<State<A, C, S>>,
         request_metadata: RequestMetadata,
     ) -> Result<()> {
+        validate_request_shape(&request)?;
+
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
         let request = Arc::new(request);

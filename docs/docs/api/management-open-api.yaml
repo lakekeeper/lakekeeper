@@ -16496,6 +16496,7 @@ components:
             - integer
             - 'null'
           format: int64
+          minimum: 1
         queue-config:
           $ref: '#/components/schemas/PurgeQueueConfig'
     SetSoftDeletionQueueConfig:
@@ -16508,6 +16509,7 @@ components:
             - integer
             - 'null'
           format: int64
+          minimum: 1
         queue-config:
           $ref: '#/components/schemas/SoftDeletionQueueConfig'
     SetTableHealthQueueConfig:
@@ -16520,6 +16522,7 @@ components:
             - integer
             - 'null'
           format: int64
+          minimum: 1
         queue-config:
           $ref: '#/components/schemas/TableHealthQueueConfig'
     SetTagRequest:
@@ -16542,6 +16545,7 @@ components:
             - integer
             - 'null'
           format: int64
+          minimum: 1
         queue-config:
           $ref: '#/components/schemas/TaskLogCleanupConfig'
     SetWarehouseManagedByRequest:
