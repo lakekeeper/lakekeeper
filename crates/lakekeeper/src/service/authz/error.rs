@@ -21,11 +21,11 @@ use crate::{
         authz::{
             AuthZCannotSeeAnonymousNamespace, AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace,
             AuthZCannotSeeTable, AuthZCannotSeeTableLocation, AuthZCannotSeeView,
-            AuthZCannotUseWarehouseId, AuthZTableActionForbidden, AuthZUserActionForbidden,
-            AuthZWarehouseActionForbidden, RequireGenericTableActionError,
-            RequireNamespaceActionError, RequireProjectActionError, RequireRoleActionError,
-            RequireServerActionError, RequireTableActionError, RequireTagActionError,
-            RequireViewActionError, RequireWarehouseActionError,
+            AuthZCannotUseWarehouseId, AuthZNamespaceActionForbiddenById,
+            AuthZTableActionForbidden, AuthZUserActionForbidden, AuthZWarehouseActionForbidden,
+            RequireGenericTableActionError, RequireNamespaceActionError, RequireProjectActionError,
+            RequireRoleActionError, RequireServerActionError, RequireTableActionError,
+            RequireTagActionError, RequireViewActionError, RequireWarehouseActionError,
         },
         error_chain_fmt,
         events::{
@@ -578,6 +578,8 @@ pub enum AuthZError {
     ResolveRequestedObjectsError(crate::service::requested_objects::ResolveRequestedObjectsError),
     RefusalAnsweredAsNotFound(RefusalAnsweredAsNotFound),
     AuthZCannotCancelTask(AuthZCannotCancelTask),
+    NamespaceNotFoundById(crate::service::NamespaceNotFoundById),
+    AuthZNamespaceActionForbiddenById(AuthZNamespaceActionForbiddenById),
 }
 impl From<ResolveTasksError> for AuthZError {
     fn from(err: ResolveTasksError) -> Self {
@@ -687,12 +689,15 @@ delegate_authorization_failure_source!(AuthZError => {
     ListGrantsStoreError,
     ResolveRequestedObjectsError,
     RefusalAnsweredAsNotFound,
-    AuthZCannotCancelTask
+    AuthZCannotCancelTask,
+    NamespaceNotFoundById,
+    AuthZNamespaceActionForbiddenById
 });
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::authz::CatalogNamespaceAction;
 
     fn internal_error() -> AuthorizationInternalError {
         AuthorizationInternalError::new(std::io::Error::other("secret internal detail"))
@@ -749,6 +754,63 @@ mod tests {
             assert_eq!(model.code, StatusCode::INTERNAL_SERVER_ERROR.as_u16());
             assert_eq!(model.r#type, "AuthorizationInternalError");
         }
+    }
+
+    #[test]
+    fn namespace_not_found_by_id_maps_to_404_and_resource_not_found() {
+        let namespace_id = crate::service::NamespaceId::new_random();
+        let err = crate::service::NamespaceNotFoundById::new(namespace_id);
+        assert_eq!(
+            err.to_failure_reason(),
+            AuthorizationFailureReason::ResourceNotFound
+        );
+        let model = err.into_error_model();
+        assert_eq!(model.code, StatusCode::NOT_FOUND.as_u16());
+        assert_eq!(model.r#type, "NoSuchNamespaceException");
+        assert_eq!(
+            model.message,
+            format!("Namespace with id '{namespace_id}' does not exist")
+        );
+
+        let via_authz = AuthZError::from(crate::service::NamespaceNotFoundById::new(namespace_id));
+        assert_eq!(
+            via_authz.to_failure_reason(),
+            AuthorizationFailureReason::ResourceNotFound
+        );
+        assert_eq!(
+            via_authz.into_error_model().r#type,
+            "NoSuchNamespaceException"
+        );
+    }
+
+    #[test]
+    fn namespace_action_forbidden_by_id_names_only_id_and_action() {
+        let namespace_id = crate::service::NamespaceId::new_random();
+        let action = CatalogNamespaceAction::GetMetadata;
+        let err = AuthZNamespaceActionForbiddenById::new(namespace_id, &action);
+        assert_eq!(
+            err.to_failure_reason(),
+            AuthorizationFailureReason::ActionForbidden
+        );
+        let model = err.into_error_model();
+        assert_eq!(model.code, StatusCode::FORBIDDEN.as_u16());
+        assert_eq!(model.r#type, "NamespaceActionForbidden");
+        let expected =
+            format!("Namespace action `{action}` forbidden on namespace `{namespace_id}`");
+        assert_eq!(model.message, expected);
+
+        let via_authz = AuthZError::from(AuthZNamespaceActionForbiddenById::new(
+            namespace_id,
+            &action,
+        ));
+        assert_eq!(
+            via_authz.to_failure_reason(),
+            AuthorizationFailureReason::ActionForbidden
+        );
+        assert_eq!(
+            via_authz.into_error_model().message,
+            format!("Namespace action `{action}` forbidden on namespace `{namespace_id}`")
+        );
     }
 
     #[test]

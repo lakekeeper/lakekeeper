@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT n.warehouse_id as \"warehouse_id!\"\n        FROM namespace n\n        JOIN warehouse w ON w.warehouse_id = n.warehouse_id\n        WHERE n.namespace_id = $1 AND w.status = 'active'\n        LIMIT 2\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "warehouse_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "warehouse_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0d610ccb647ed1eee7b0cbf418a22014142a91aa095a850048d54a7f71fdaa25"
+}

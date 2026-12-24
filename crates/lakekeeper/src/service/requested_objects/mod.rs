@@ -69,11 +69,11 @@ use crate::{
         CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps, CatalogStore,
         CatalogTabularOps, CatalogWarehouseOps, FoundNamespaces, GenericTableId,
         GenericTableIdentOrId, GetTabularInfoError, NamespaceHierarchy, NamespaceId,
-        NamespaceIdent, NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent,
-        ResolvedWarehouse, SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo,
-        TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId, WarehouseStatus,
-        WarehouseVersion,
-        authz::Authorizer,
+        NamespaceIdent, NamespaceIdentOrId, NamespaceNotFoundById, NamespaceVersion,
+        NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId, TableIdent,
+        TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId,
+        WarehouseStatus, WarehouseVersion,
+        authz::{AuthZError, Authorizer},
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
     },
@@ -159,6 +159,46 @@ pub async fn resolve_namespace_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     namespace_id: NamespaceId,
 ) -> Resolved<NamespaceDecisionScope> {
     resolve_namespace(state, cache_policy, warehouse_id, namespace_id.into()).await
+}
+
+/// Whether the namespace `namespace_id` exists in an active warehouse, returning its
+/// warehouse id. Reads the store, not the cache. A missing namespace is
+/// [`NamespaceNotFoundById`](crate::service::NamespaceNotFoundById).
+///
+/// # Errors
+/// The store's error if it cannot read the namespace, and `NamespaceNotFoundById` if it does
+/// not exist.
+pub async fn ensure_namespace_exists_by_id<C: CatalogStore>(
+    namespace_id: NamespaceId,
+    catalog_state: C::State,
+) -> Result<WarehouseId, AuthZError> {
+    let warehouse_id = C::get_namespace_warehouse_id_by_id(namespace_id, catalog_state)
+        .await
+        .map_err(crate::service::authz::RequireNamespaceActionError::from)?;
+    warehouse_id.ok_or_else(|| NamespaceNotFoundById::new(namespace_id).into())
+}
+
+/// The namespace `namespace_id` of the active warehouse `warehouse_id`, with its parents,
+/// opened for a decision. A missing namespace is
+/// [`NamespaceNotFoundById`](crate::service::NamespaceNotFoundById).
+///
+/// # Errors
+/// The store's error if it cannot read the warehouse or the namespace, and
+/// `NamespaceNotFoundById` if the namespace does not exist.
+pub async fn resolve_existing_namespace_by_id<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+) -> Result<NamespaceDecisionScope, AuthZError> {
+    let scope = resolve_namespace_by_id(state, cache_policy, warehouse_id, namespace_id).await?;
+    scope
+        .open_or(|_| NamespaceNotFoundById::new(namespace_id))
+        .map_err(AuthZError::from)
 }
 
 async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(

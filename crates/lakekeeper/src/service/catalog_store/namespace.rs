@@ -534,6 +534,36 @@ impl From<NamespaceNotFound> for ErrorModel {
 }
 impl_authorization_failure_source!(NamespaceNotFound => ResourceNotFound);
 
+/// A namespace named by its id alone, across all warehouses, that does not exist or whose
+/// warehouse is not active.
+#[derive(thiserror::Error, Debug, PartialEq)]
+#[error("Namespace with id '{namespace_id}' does not exist")]
+pub struct NamespaceNotFoundById {
+    pub namespace_id: NamespaceId,
+    pub stack: Vec<String>,
+}
+impl NamespaceNotFoundById {
+    #[must_use]
+    pub fn new(namespace_id: NamespaceId) -> Self {
+        Self {
+            namespace_id,
+            stack: Vec::new(),
+        }
+    }
+}
+impl_error_stack_methods!(NamespaceNotFoundById);
+impl From<NamespaceNotFoundById> for ErrorModel {
+    fn from(err: NamespaceNotFoundById) -> Self {
+        ErrorModel::builder()
+            .r#type("NoSuchNamespaceException")
+            .code(StatusCode::NOT_FOUND.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+impl_authorization_failure_source!(NamespaceNotFoundById => ResourceNotFound);
+
 // --------------------------- GET ERROR ---------------------------
 define_transparent_error! {
     pub enum CatalogGetNamespaceError,
@@ -1274,6 +1304,15 @@ where
             fetch_namespace::<Self, _>(warehouse_id, namespace, &mut state_or_transaction).await?;
         namespace_cache_insert_multiple(namespaces.clone()).await;
         Ok(build_namespace_hierarchy_from_vec(&namespaces))
+    }
+
+    /// The warehouse of the namespace `namespace_id`, if the namespace exists and its
+    /// warehouse is active. Read from the store, not from the cache.
+    async fn get_namespace_warehouse_id_by_id(
+        namespace_id: NamespaceId,
+        state: Self::State,
+    ) -> Result<Option<WarehouseId>, CatalogGetNamespaceError> {
+        Self::get_namespace_warehouse_id_by_id_impl(namespace_id, state).await
     }
 
     /// Get all namespaces including their parents.

@@ -76,6 +76,7 @@ use crate::{
         super::delete_warehouse_tag,
         super::get_endpoint_statistics,
         super::get_namespace_actions,
+        super::get_namespace_metadata,
         super::get_namespace_protection,
         super::get_project_actions,
         super::get_project_by_id_deprecated,
