@@ -340,6 +340,133 @@ mod namespace_metadata {
             assert_no_such_namespace(&ctx, &admin_md, namespace_id).await;
         }
 
+        async fn assert_namespace_reachable_for_permissions(
+            ctx: &Ctx,
+            admin_md: &RequestMetadata,
+            admin_id: &UserId,
+            other_md: &RequestMetadata,
+            namespace_id: NamespaceId,
+        ) {
+            let (status, body) = http(
+                ctx,
+                Method::GET,
+                &format!("/permissions/namespace/{namespace_id}"),
+                admin_md.clone(),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body,
+                json!({
+                    "managed-access": false,
+                    "managed-access-inherited": false,
+                })
+            );
+
+            let (status, body) = http(
+                ctx,
+                Method::GET,
+                &format!("/permissions/namespace/{namespace_id}/assignments"),
+                admin_md.clone(),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body,
+                json!({
+                    "assignments": [{
+                        "type": "ownership",
+                        "user": admin_id.to_string(),
+                    }],
+                })
+            );
+
+            for uri in [
+                format!("/permissions/namespace/{namespace_id}/access"),
+                format!("/permissions/namespace/{namespace_id}/authorizer-actions"),
+            ] {
+                let (status, body) = http(ctx, Method::GET, &uri, admin_md.clone(), None).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+                assert!(
+                    body["allowed-actions"]
+                        .as_array()
+                        .is_some_and(|actions| !actions.is_empty()),
+                    "{uri}: {body}"
+                );
+            }
+
+            let grantee = UserId::new_unchecked("oidc", "grantee");
+            let (status, body) = http(
+                ctx,
+                Method::POST,
+                &format!("/permissions/namespace/{namespace_id}/assignments"),
+                admin_md.clone(),
+                Some(json!({
+                    "writes": [{ "type": "select", "user": grantee.to_string() }],
+                    "deletes": [],
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            assert_eq!(body, Value::Null);
+
+            for uri in [
+                format!("/permissions/namespace/{namespace_id}"),
+                format!("/permissions/namespace/{namespace_id}/assignments"),
+            ] {
+                let (status, body) = http(ctx, Method::GET, &uri, other_md.clone(), None).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+                assert_eq!(body["error"]["type"], "Unauthorized", "{uri}: {body}");
+                assert!(!body.to_string().contains("inactive_ns"), "{uri}: {body}");
+            }
+
+            for uri in [
+                format!("/permissions/namespace/{namespace_id}/access"),
+                format!("/permissions/namespace/{namespace_id}/authorizer-actions"),
+            ] {
+                let (status, body) = http(ctx, Method::GET, &uri, other_md.clone(), None).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+                assert_eq!(body, json!({ "allowed-actions": [] }), "{uri}: {body}");
+            }
+
+            let (status, body) = http(
+                ctx,
+                Method::POST,
+                &format!("/permissions/namespace/{namespace_id}/managed-access"),
+                other_md.clone(),
+                Some(json!({ "managed-access": true })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"]["type"], "Unauthorized");
+            assert!(!body.to_string().contains("inactive_ns"), "{body}");
+
+            let (status, body) = http(
+                ctx,
+                Method::POST,
+                &format!("/permissions/namespace/{namespace_id}/assignments"),
+                other_md.clone(),
+                Some(set_assignment_select_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"]["type"], "Unauthorized");
+            assert!(!body.to_string().contains("inactive_ns"), "{body}");
+
+            let (status, body) = http(
+                ctx,
+                Method::POST,
+                &format!("/permissions/namespace/{namespace_id}/managed-access"),
+                admin_md.clone(),
+                Some(json!({ "managed-access": true })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, Value::Null);
+        }
+
         #[lakekeeper_storage_postgres::db_test]
         async fn inactive_warehouse_namespace_is_missing_for_metadata_but_not_permissions(
             pool: PgPool,
@@ -372,26 +499,16 @@ mod namespace_metadata {
             assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
             assert_eq!(body["error"]["type"], "NoSuchNamespaceException");
 
-            for uri in [
-                format!("/permissions/namespace/{namespace_id}"),
-                format!("/permissions/namespace/{namespace_id}/assignments"),
-            ] {
-                let (status, body) = http(&ctx, Method::GET, &uri, admin_md.clone(), None).await;
-                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-            }
-
             let other = UserId::new_unchecked("oidc", "other");
             let other_md = principal_metadata(&other, &project_id);
-            let (status, body) = http(
+            assert_namespace_reachable_for_permissions(
                 &ctx,
-                Method::GET,
-                &format!("/permissions/namespace/{namespace_id}"),
-                other_md,
-                None,
+                &admin_md,
+                &admin,
+                &other_md,
+                namespace_id,
             )
             .await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-            assert_eq!(body["error"]["type"], "Unauthorized");
         }
     }
 }
