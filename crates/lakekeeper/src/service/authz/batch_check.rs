@@ -1,10 +1,11 @@
 //! The decisions of the batch check: each check asks, for the principal it names, actions on
 //! an object it names, and answers yes or no. A check on a missing object answers no, or, with
-//! `error_on_not_found`, fails the batch with the object's "not found". A namespace that a path
-//! in a check's action names is looked up with the objects of the checks. When it is missing,
-//! the check answers no, or, with `error_on_not_found`, fails the batch with "namespace not
-//! found". When the caller may not see it, the check answers no, with or without
-//! `error_on_not_found`.
+//! `error_on_not_found`, fails the batch with the object's "not found". A check on a project
+//! that is missing from the catalog answers the same, with the project's "not found". A
+//! namespace that a path in a check's action names is looked up with the objects of the
+//! checks. When it is missing, the check answers no, or, with `error_on_not_found`, fails the
+//! batch with "namespace not found". When the caller may not see it, the check answers no,
+//! with or without `error_on_not_found`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -179,10 +180,12 @@ pub(crate) struct CheckAnswers {
 /// depend on whether the identity a check is for may see it.
 ///
 /// A check on a missing object is denied, and so is a check whose path names a missing
-/// namespace. With `error_on_not_found`, the first such check in request order fails the
-/// batch with the "not found" of that object or namespace, before any decision. A check whose
-/// path names a namespace the caller may not see is denied, with or without
-/// `error_on_not_found`.
+/// namespace or whose project is missing from the catalog. With `error_on_not_found`, the
+/// first such check in request order fails the batch with the "not found" of that object,
+/// namespace or project, before any decision. `missing_project` is the earliest check on a
+/// project that is not in the catalog, with its "not found". A check whose path names a
+/// namespace the caller may not see, or on a project the caller may not see, is denied, with
+/// or without `error_on_not_found`.
 ///
 /// # Errors
 /// "Not found" as above, or the authorizer's error.
@@ -191,18 +194,24 @@ pub(crate) async fn answer_checks<A: Authorizer>(
     metadata: &RequestMetadata,
     warehouses: Vec<ChecksInWarehouse>,
     error_on_not_found: bool,
+    missing_project: Option<(usize, AuthZError)>,
 ) -> Result<CheckAnswers, AuthZError> {
     let warehouses: Vec<_> = warehouses
         .into_iter()
         .map(|warehouse| (warehouse.objects.open_for_decision(), warehouse.checks))
         .collect();
-    if error_on_not_found
-        && let Some((_, not_found)) = warehouses
+    if error_on_not_found {
+        let missing_warehouse = warehouses
             .iter()
             .filter_map(|(objects, checks)| first_not_found(objects, checks))
+            .min_by_key(|(index, _)| *index);
+        if let Some((_, not_found)) = missing_warehouse
+            .into_iter()
+            .chain(missing_project)
             .min_by_key(|(index, _)| *index)
-    {
-        return Err(not_found);
+        {
+            return Err(not_found);
+        }
     }
     let answers = futures::future::try_join_all(
         warehouses
@@ -672,10 +681,13 @@ fn is_user(identity: Option<&UserOrRole>, owner: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        WarehouseId,
+        ProjectId, WarehouseId,
+        api::RequestMetadata,
         service::{
             GenericTableId, ResolvedWarehouse, TableId, ViewId,
-            authz::{ActionDescriptor, EventAction as _},
+            authz::{
+                ActionDescriptor, AllowAllAuthorizer, AuthZCannotSeeProject, EventAction as _,
+            },
             events::{AuthorizationFailureSource as _, context::ActionContextKey},
         },
     };
@@ -791,6 +803,70 @@ mod tests {
             assert_eq!(index, 0);
             assert_eq!(error.failure_entity_type(), missing_parent);
             assert_eq!(error.into_error_model().r#type, "NoSuchTableException");
+        }
+    }
+
+    #[tokio::test]
+    async fn error_on_not_found_answers_the_earliest_of_a_missing_project_and_warehouse() {
+        let missing_warehouse = |index: usize| {
+            let warehouse_id = WarehouseId::new_random();
+            ChecksInWarehouse {
+                objects: AwaitingAuthorization::missing(warehouse_id, warehouse_id),
+                checks: vec![PrincipalChecks {
+                    principal: None,
+                    checks: vec![(index, CheckedAction::Warehouse(CatalogWarehouseAction::Use))],
+                }],
+            }
+        };
+        let project = Arc::new(ProjectId::new_random());
+        let project_not_found = || -> AuthZError {
+            AuthZError::from(AuthZCannotSeeProject::new_not_found(project.clone()))
+        };
+        let authorizer = AllowAllAuthorizer::default();
+        let metadata = RequestMetadata::new_unauthenticated();
+
+        let err = answer_checks(
+            &authorizer,
+            &metadata,
+            vec![missing_warehouse(2)],
+            true,
+            Some((1, project_not_found())),
+        )
+        .await
+        .unwrap_err();
+        let model = err.into_error_model();
+        assert_eq!(model.code, 404);
+        assert_eq!(model.r#type, "ProjectNotFound");
+        assert_eq!(
+            model.message,
+            format!("Project with id {project} not found.")
+        );
+
+        let err = answer_checks(
+            &authorizer,
+            &metadata,
+            vec![missing_warehouse(1)],
+            true,
+            Some((2, project_not_found())),
+        )
+        .await
+        .unwrap_err();
+        let model = err.into_error_model();
+        assert_eq!(model.code, 404);
+        assert_eq!(model.r#type, "NoSuchWarehouseException");
+
+        for missing_project in [None, Some((1, project_not_found()))] {
+            let answers = answer_checks(
+                &authorizer,
+                &metadata,
+                vec![missing_warehouse(0)],
+                false,
+                missing_project,
+            )
+            .await
+            .unwrap();
+            assert!(answers.decisions.is_empty());
+            assert!(answers.stored_paths.is_empty());
         }
     }
 }

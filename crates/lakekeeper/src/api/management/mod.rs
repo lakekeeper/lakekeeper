@@ -4614,6 +4614,12 @@ pub mod v1 {
     /// permissions on the namespace, and the answer does not depend on whether that identity
     /// may see the namespace.
     ///
+    /// Project operations resolve their project from the catalog before any authorization
+    /// check. When the project does not exist, the check answers `false`, or, with
+    /// `error-on-not-found`, the whole batch fails with 404 `ProjectNotFound`. When the project
+    /// exists but the caller may not see it, the check answers `false`, with or without
+    /// `error-on-not-found`.
+    ///
     /// Each check in the request can optionally override the identity being checked.
     /// If no identity is specified, the caller's identity is used.
     #[cfg_attr(feature = "open-api", utoipa::path(
