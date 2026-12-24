@@ -148,6 +148,7 @@ pub mod v1 {
             management::v1::{
                 check::{CatalogActionsBatchCheckRequest, CatalogActionsBatchCheckResponse},
                 lakekeeper_actions::GetAccessQuery,
+                namespace::NamespaceMetadata,
                 project::{EndpointStatisticsResponse, GetEndpointStatisticsRequest},
                 role::{
                     ListRolesResponse, RoleMetadataRef, SearchRoleResponse,
@@ -4060,6 +4061,35 @@ pub mod v1 {
         .await
     }
 
+    /// Get Namespace Metadata
+    ///
+    /// Retrieves metadata about a namespace by its id. Only namespaces in active warehouses
+    /// exist for this endpoint: a missing namespace, or a namespace whose warehouse is
+    /// inactive, answers 404 `NoSuchNamespaceException`. A namespace the caller may not see
+    /// answers 403 `NamespaceActionForbidden`.
+    #[cfg_attr(feature = "open-api", utoipa::path(
+        get,
+        tag = "warehouse",
+        path = ManagementV1Endpoint::GetNamespaceMetadata.path(),
+        params(("namespace_id" = Uuid,)),
+        responses(
+            (status = 200, body = NamespaceMetadata),
+            (status = "4XX", body = IcebergErrorResponse),
+        )
+    ))]
+    async fn get_namespace_metadata<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+        Path(namespace_id): Path<uuid::Uuid>,
+        Extension(metadata): Extension<RequestMetadata>,
+        AxumState(api_context): AxumState<ApiContext<State<A, C, S>>>,
+    ) -> Result<NamespaceMetadata> {
+        ApiServer::<C, A, S>::get_namespace_metadata(
+            NamespaceId::from(namespace_id),
+            api_context,
+            metadata,
+        )
+        .await
+    }
+
     /// Get Namespace Protection
     ///
     /// Retrieves whether a namespace is protected from deletion.
@@ -5083,6 +5113,10 @@ pub mod v1 {
                 .route(
                     ManagementV1Endpoint::GetGenericTableProtection.path_in_management_v1(),
                     get(get_generic_table_protection).post(set_generic_table_protection),
+                )
+                .route(
+                    ManagementV1Endpoint::GetNamespaceMetadata.path_in_management_v1(),
+                    get(get_namespace_metadata),
                 )
                 .route(
                     ManagementV1Endpoint::GetNamespaceProtection.path_in_management_v1(),

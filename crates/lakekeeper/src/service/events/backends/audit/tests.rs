@@ -600,6 +600,9 @@ const FIXTURE_NAMES: &[&str] = &[
     "idempotent_replay",
     "admission_forbidden",
     "admission_unavailable",
+    "authz_succeeded_namespace_metadata_by_id",
+    "authz_failed_namespace_metadata_by_id_not_found",
+    "authz_failed_namespace_metadata_by_id_forbidden",
 ];
 
 fn read_fixture(name: &str) -> serde_json::Value {
@@ -1570,6 +1573,72 @@ fn fixture_authz_failed_namespace_in_missing_warehouse() {
 
     assert_matches_fixture(
         "authz_failed_namespace_in_missing_warehouse",
+        &contract_fields(record),
+    );
+}
+
+/// A namespace metadata lookup by id that succeeds: the entity carries only the namespace id.
+#[test]
+fn fixture_authz_succeeded_namespace_metadata_by_id() {
+    let namespace_id = crate::service::NamespaceId::new(
+        FIXTURE_NAMESPACE_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let record = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            namespace_id.event_entities(),
+            CatalogNamespaceAction::GetMetadata.event_actions(),
+            fixture_context(&[]),
+        ))
+    });
+
+    assert_matches_fixture(
+        "authz_succeeded_namespace_metadata_by_id",
+        &contract_fields(record),
+    );
+}
+
+/// A namespace metadata lookup by id for a namespace that does not exist: 404
+/// `NoSuchNamespaceException`, recorded as a missing resource.
+#[test]
+fn fixture_authz_failed_namespace_metadata_by_id_not_found() {
+    let namespace_id = crate::service::NamespaceId::new(
+        FIXTURE_NAMESPACE_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let record = refusal_record(
+        namespace_id.event_entities(),
+        CatalogNamespaceAction::GetMetadata.event_actions(),
+        crate::service::NamespaceNotFoundById::new(namespace_id),
+    );
+
+    assert_matches_fixture(
+        "authz_failed_namespace_metadata_by_id_not_found",
+        &contract_fields(record),
+    );
+}
+
+/// A namespace metadata lookup by id that the caller may not see: 403
+/// `NamespaceActionForbidden`, naming only the namespace id and the action.
+#[test]
+fn fixture_authz_failed_namespace_metadata_by_id_forbidden() {
+    let namespace_id = crate::service::NamespaceId::new(
+        FIXTURE_NAMESPACE_ID
+            .parse::<uuid::Uuid>()
+            .expect("fixed test uuid"),
+    );
+    let action = CatalogNamespaceAction::GetMetadata;
+    let record = refusal_record(
+        namespace_id.event_entities(),
+        action.event_actions(),
+        crate::service::authz::AuthZNamespaceActionForbiddenById::new(namespace_id, &action),
+    );
+
+    assert_matches_fixture(
+        "authz_failed_namespace_metadata_by_id_forbidden",
         &contract_fields(record),
     );
 }

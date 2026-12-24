@@ -104,8 +104,8 @@ use super::{
         select_subtree_grant_candidates,
     },
     namespace::{
-        create_namespace, drop_namespace, list_namespaces, move_namespace,
-        repair_namespace_path_casing, update_namespace_properties,
+        create_namespace, drop_namespace, get_namespace_warehouse_id_by_id, list_namespaces,
+        move_namespace, repair_namespace_path_casing, update_namespace_properties,
     },
     pagination::to_token_precision,
     role::{
@@ -248,6 +248,13 @@ impl CatalogStore for super::PostgresBackend {
                 get_namespaces_by_id(warehouse_id, namespaces, &mut ***transaction).await
             }
         }
+    }
+
+    async fn get_namespace_warehouse_id_by_id_impl(
+        namespace_id: NamespaceId,
+        state: Self::State,
+    ) -> std::result::Result<Option<WarehouseId>, CatalogGetNamespaceError> {
+        get_namespace_warehouse_id_by_id(namespace_id, &state.read_pool()).await
     }
 
     async fn get_namespaces_by_ident_impl<'a, 'b, SOT>(

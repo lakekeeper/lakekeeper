@@ -350,6 +350,7 @@ generate_endpoints! {
         GetGenericTableProtection(GET, "/management/v1/warehouse/{warehouse_id}/generic-table/{generic_table_id}/protection"),
         SetGenericTableProtection(POST, "/management/v1/warehouse/{warehouse_id}/generic-table/{generic_table_id}/protection"),
         SetNamespaceProtection(POST, "/management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/protection"),
+        GetNamespaceMetadata(GET, "/management/v1/namespace/{namespace_id}/metadata"),
         GetNamespaceProtection(GET, "/management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/protection"),
         GetNamespaceActions(GET, "/management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/actions"),
         MoveNamespace(POST, "/management/v1/warehouse/{warehouse_id}/namespace/{namespace_id}/move"),
@@ -1133,6 +1134,7 @@ mod test {
         "management-v1-get-warehouse-health-totals",
         "management-v1-get-table-health",
         "management-v1-update-storage-settings",
+        "management-v1-get-namespace-metadata",
     ];
 
     #[test]

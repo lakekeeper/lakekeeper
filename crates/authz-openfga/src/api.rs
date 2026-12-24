@@ -26,11 +26,14 @@ use lakekeeper::{
         Actor, CachePolicy, CatalogRoleOps, CatalogStore, GenericTableId,
         GetRoleAcrossProjectsError, NamespaceId, Result, RoleId, SecretStore, State, TableId,
         TagDefinitionId, ViewId,
-        authz::{ActionDescriptor, EventAction},
+        authz::{ActionDescriptor, AuthZError, EventAction},
         events::{
-            APIEventContext,
-            context::{APIEventActions, IntrospectPermissions, authz_to_error_no_audit},
+            APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
+            context::{
+                APIEventActions, EntityType, IntrospectPermissions, authz_to_error_no_audit,
+            },
         },
+        requested_objects::ensure_namespace_exists_by_id,
     },
 };
 use openfga_client::client::{
@@ -74,6 +77,49 @@ use crate::{
 };
 
 const _MAX_ASSIGNMENTS_PER_RELATION: i32 = 200;
+
+/// A refusal on a namespace named by its id alone: the catalog lookup can fail as well as
+/// the authorizer check.
+#[derive(Debug)]
+enum NamespaceByIdAuthzError {
+    Catalog(AuthZError),
+    OpenFga(OpenFGAError),
+}
+
+impl From<AuthZError> for NamespaceByIdAuthzError {
+    fn from(error: AuthZError) -> Self {
+        Self::Catalog(error)
+    }
+}
+
+impl From<OpenFGAError> for NamespaceByIdAuthzError {
+    fn from(error: OpenFGAError) -> Self {
+        Self::OpenFga(error)
+    }
+}
+
+impl AuthorizationFailureSource for NamespaceByIdAuthzError {
+    fn into_error_model(self) -> lakekeeper::api::ErrorModel {
+        match self {
+            Self::Catalog(error) => error.into_error_model(),
+            Self::OpenFga(error) => error.into_error_model(),
+        }
+    }
+
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        match self {
+            Self::Catalog(error) => error.to_failure_reason(),
+            Self::OpenFga(error) => error.to_failure_reason(),
+        }
+    }
+
+    fn failure_entity_type(&self) -> Option<EntityType> {
+        match self {
+            Self::Catalog(error) => error.failure_entity_type(),
+            Self::OpenFga(error) => error.failure_entity_type(),
+        }
+    }
+}
 
 macro_rules! access_response {
     ($name:ident, $action_type:ty) => {
@@ -1110,6 +1156,7 @@ async fn set_namespace_managed_access<C: CatalogStore, S: SecretStore>(
     Json(request): Json<SetManagedAccessRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
 
     let event_ctx = APIEventContext::for_namespace_only_id(
         Arc::new(metadata),
@@ -1119,11 +1166,13 @@ async fn set_namespace_managed_access<C: CatalogStore, S: SecretStore>(
     );
 
     // Below the warehouse, managed access cannot be evaluated for a role, as for grants.
-    let authz_result = if matches!(event_ctx.request_metadata().actor(), Actor::Role { .. }) {
-        Err(OpenFGAError::NotSupportedWithAssumedRole(
-            "Changing managed access of a namespace",
-        ))
-    } else {
+    let authz_result = async {
+        ensure_namespace_exists_by_id::<C>(namespace_id, catalog_state).await?;
+        if matches!(event_ctx.request_metadata().actor(), Actor::Role { .. }) {
+            return Err(NamespaceByIdAuthzError::OpenFga(
+                OpenFGAError::NotSupportedWithAssumedRole("Changing managed access of a namespace"),
+            ));
+        }
         authorizer
             .require_action(
                 event_ctx.request_metadata(),
@@ -1131,7 +1180,9 @@ async fn set_namespace_managed_access<C: CatalogStore, S: SecretStore>(
                 &namespace_id.to_openfga(),
             )
             .await
-    };
+            .map_err(NamespaceByIdAuthzError::OpenFga)
+    }
+    .await;
 
     let _ = event_ctx.record_authorization_result(authz_result)?;
 
@@ -1160,6 +1211,7 @@ async fn get_namespace_by_id<C: CatalogStore, S: SecretStore>(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<(StatusCode, Json<GetNamespaceAuthPropertiesResponse>)> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
 
     let event_ctx = APIEventContext::for_namespace_only_id(
         Arc::new(metadata),
@@ -1168,13 +1220,18 @@ async fn get_namespace_by_id<C: CatalogStore, S: SecretStore>(
         PermissionAction::CanGetMetadata,
     );
 
-    let authz_result = authorizer
-        .require_action(
-            event_ctx.request_metadata(),
-            AllNamespaceRelations::CanGetMetadata,
-            &namespace_id.to_openfga(),
-        )
-        .await;
+    let authz_result = async {
+        ensure_namespace_exists_by_id::<C>(namespace_id, catalog_state).await?;
+        authorizer
+            .require_action(
+                event_ctx.request_metadata(),
+                AllNamespaceRelations::CanGetMetadata,
+                &namespace_id.to_openfga(),
+            )
+            .await
+            .map_err(NamespaceByIdAuthzError::OpenFga)
+    }
+    .await;
 
     let _ = event_ctx.record_authorization_result(authz_result)?;
 
@@ -1226,6 +1283,7 @@ async fn get_namespace_access_by_id<C: CatalogStore, S: SecretStore>(
     Query(query): Query<GetAccessQuery>,
 ) -> Result<(StatusCode, Json<GetNamespaceAccessResponse>)> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
     let query = ParsedAccessQuery::try_from(query)?;
 
     let event_ctx = APIEventContext::for_namespace_only_id(
@@ -1235,12 +1293,17 @@ async fn get_namespace_access_by_id<C: CatalogStore, S: SecretStore>(
         IntrospectPermissions {},
     );
 
-    let relations = get_allowed_actions(
-        authorizer,
-        event_ctx.request_metadata().actor(),
-        &namespace_id.to_openfga(),
-        query.principal.as_ref(),
-    )
+    let relations = async {
+        ensure_namespace_exists_by_id::<C>(namespace_id, catalog_state).await?;
+        get_allowed_actions::<NamespaceAction>(
+            authorizer,
+            event_ctx.request_metadata().actor(),
+            &namespace_id.to_openfga(),
+            query.principal.as_ref(),
+        )
+        .await
+        .map_err(NamespaceByIdAuthzError::OpenFga)
+    }
     .await;
 
     let (_, relations) = event_ctx.record_authorization_result(relations)?;
@@ -1276,6 +1339,7 @@ async fn get_authorizer_namespace_actions<C: CatalogStore, S: SecretStore>(
     Query(query): Query<GetAccessQuery>,
 ) -> Result<(StatusCode, Json<GetOpenFGANamespaceActionsResponse>)> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
     let query = ParsedAccessQuery::try_from(query)?;
 
     let event_ctx = APIEventContext::for_namespace_only_id(
@@ -1285,12 +1349,17 @@ async fn get_authorizer_namespace_actions<C: CatalogStore, S: SecretStore>(
         IntrospectPermissions {},
     );
 
-    let relations = get_allowed_actions(
-        authorizer,
-        event_ctx.request_metadata().actor(),
-        &namespace_id.to_openfga(),
-        query.principal.as_ref(),
-    )
+    let relations = async {
+        ensure_namespace_exists_by_id::<C>(namespace_id, catalog_state).await?;
+        get_allowed_actions::<OpenFGANamespaceAction>(
+            authorizer,
+            event_ctx.request_metadata().actor(),
+            &namespace_id.to_openfga(),
+            query.principal.as_ref(),
+        )
+        .await
+        .map_err(NamespaceByIdAuthzError::OpenFga)
+    }
     .await;
 
     let (_, relations) = event_ctx.record_authorization_result(relations)?;
@@ -1895,6 +1964,7 @@ async fn get_namespace_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Query(query): Query<GetNamespaceAssignmentsQuery>,
 ) -> Result<(StatusCode, Json<GetNamespaceAssignmentsResponse>)> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
     let object = namespace_id.to_openfga();
 
     let event_ctx = APIEventContext::for_namespace_only_id(
@@ -1904,13 +1974,18 @@ async fn get_namespace_assignments_by_id<C: CatalogStore, S: SecretStore>(
         PermissionAction::CanReadAssignments,
     );
 
-    let authz_result = authorizer
-        .require_action(
-            event_ctx.request_metadata(),
-            AllNamespaceRelations::CanReadAssignments,
-            &object,
-        )
-        .await;
+    let authz_result = async {
+        ensure_namespace_exists_by_id::<C>(namespace_id, catalog_state).await?;
+        authorizer
+            .require_action(
+                event_ctx.request_metadata(),
+                AllNamespaceRelations::CanReadAssignments,
+                &object,
+            )
+            .await
+            .map_err(NamespaceByIdAuthzError::OpenFga)
+    }
+    .await;
 
     let _ = event_ctx.record_authorization_result(authz_result)?;
 
@@ -2223,6 +2298,7 @@ async fn update_namespace_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateNamespaceAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
 
     let event_ctx = APIEventContext::for_namespace_only_id(
         Arc::new(metadata),
@@ -2231,13 +2307,18 @@ async fn update_namespace_assignments_by_id<C: CatalogStore, S: SecretStore>(
         request.clone(),
     );
     let object = namespace_id.to_openfga();
-    let authz_result = check_assignment_writes(
-        &authorizer,
-        event_ctx.request_metadata().actor(),
-        &request.writes,
-        &request.deletes,
-        &object,
-    )
+    let authz_result = async {
+        ensure_namespace_exists_by_id::<C>(namespace_id, catalog_state).await?;
+        check_assignment_writes(
+            &authorizer,
+            event_ctx.request_metadata().actor(),
+            &request.writes,
+            &request.deletes,
+            &object,
+        )
+        .await
+        .map_err(NamespaceByIdAuthzError::OpenFga)
+    }
     .await;
     let _ = event_ctx.record_authorization_result(authz_result)?;
 
@@ -3031,6 +3112,39 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn namespace_by_id_wrapper_delegates_failure_reason_and_error_model() {
+        let namespace_id = NamespaceId::new_random();
+        let catalog = NamespaceByIdAuthzError::Catalog(
+            lakekeeper::service::NamespaceNotFoundById::new(namespace_id).into(),
+        );
+        assert_eq!(
+            catalog.to_failure_reason(),
+            AuthorizationFailureReason::ResourceNotFound
+        );
+        let model = catalog.into_error_model();
+        assert_eq!(model.code, StatusCode::NOT_FOUND.as_u16());
+        assert_eq!(model.r#type, "NoSuchNamespaceException");
+
+        let openfga = NamespaceByIdAuthzError::OpenFga(OpenFGAError::Unauthorized {
+            relation: "can_get_metadata".to_string(),
+            object: namespace_id.to_openfga(),
+        });
+        assert_eq!(
+            openfga.to_failure_reason(),
+            AuthorizationFailureReason::ActionForbidden
+        );
+        let model = openfga.into_error_model();
+        assert_eq!(model.code, StatusCode::FORBIDDEN.as_u16());
+        assert_eq!(model.r#type, "Unauthorized");
+
+        let converted: NamespaceByIdAuthzError = OpenFGAError::AuthenticationRequired.into();
+        assert_eq!(
+            converted.to_failure_reason(),
+            AuthorizationFailureReason::InvalidRequestData
+        );
+    }
 
     #[test]
     fn test_namespace_manage_access_is_equal_to_warehouse_manage_access() {

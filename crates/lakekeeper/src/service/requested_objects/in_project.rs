@@ -114,8 +114,8 @@ where
 }
 
 /// The namespace `namespace_id` of the active warehouse `warehouse_id` of the request's
-/// project `project_id`, with its parents. The warehouse loads first, through the cache, then
-/// the namespace with `cache_policy`.
+/// project `project_id`, with its parents. The warehouse loads first with `cache_policy`,
+/// then the namespace with `cache_policy`.
 ///
 /// # Errors
 /// The store's error if it cannot read the warehouse or the namespace.
@@ -134,7 +134,7 @@ where
     let requested = NamespaceIdentOrId::Id(namespace_id);
     let warehouse = load_warehouse_in_project(
         state,
-        CachePolicy::Use,
+        cache_policy,
         WarehouseStatus::active(),
         project_id,
         warehouse_id,

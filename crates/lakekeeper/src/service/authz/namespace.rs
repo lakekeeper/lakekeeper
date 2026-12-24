@@ -218,6 +218,39 @@ impl AuthorizationFailureSource for AuthZCannotSeeAnonymousNamespace {
     }
 }
 
+/// The caller may not act on the namespace named by its id alone. The message names the
+/// namespace id and the context-free action name, and nothing else.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthZNamespaceActionForbiddenById {
+    namespace_id: NamespaceId,
+    action: String,
+}
+impl AuthZNamespaceActionForbiddenById {
+    #[must_use]
+    pub fn new(namespace_id: NamespaceId, action: &CatalogNamespaceAction) -> Self {
+        Self {
+            namespace_id,
+            action: action.as_str().to_string(),
+        }
+    }
+}
+impl AuthorizationFailureSource for AuthZNamespaceActionForbiddenById {
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        AuthorizationFailureReason::ActionForbidden
+    }
+    fn into_error_model(self) -> ErrorModel {
+        let AuthZNamespaceActionForbiddenById {
+            namespace_id,
+            action,
+        } = self;
+        ErrorModel::forbidden(
+            format!("Namespace action `{action}` forbidden on namespace `{namespace_id}`"),
+            "NamespaceActionForbidden",
+            None,
+        )
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct AuthZNamespaceActionForbidden {
     warehouse_id: WarehouseId,

@@ -198,6 +198,41 @@ pub(crate) async fn get_namespaces_by_id<
         .map_err(Into::into)
 }
 
+/// The warehouse of the namespace `namespace_id`, if the namespace row exists. Warehouse
+/// status is not considered: a namespace in an inactive warehouse still exists.
+pub(crate) async fn get_namespace_warehouse_id_by_id<
+    'c,
+    'e: 'c,
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+>(
+    namespace_id: NamespaceId,
+    connection: E,
+) -> std::result::Result<Option<WarehouseId>, CatalogGetNamespaceError> {
+    let warehouse_ids: Vec<uuid::Uuid> = sqlx::query_scalar!(
+        r#"
+        SELECT n.warehouse_id as "warehouse_id!"
+        FROM namespace n
+        WHERE n.namespace_id = $1
+        LIMIT 2
+        "#,
+        *namespace_id
+    )
+    .fetch_all(connection)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    match warehouse_ids.as_slice() {
+        [] => Ok(None),
+        [warehouse_id] => Ok(Some(WarehouseId::from(*warehouse_id))),
+        _ => Err(
+            CatalogBackendError::new_unexpected(std::io::Error::other(format!(
+                "Namespace {namespace_id} resolved to more than one warehouse"
+            )))
+            .into(),
+        ),
+    }
+}
+
 pub(crate) async fn get_namespaces_by_name<
     'c,
     'e: 'c,
@@ -1705,9 +1740,10 @@ pub mod tests {
         },
         server::tables::create_table::create_table_request_into_table_metadata,
         service::{
-            AllowedFormatVersions, CachePolicy, CatalogNamespaceOps, CreateTableError,
-            CreateViewError, NamedEntity as _, ReadTransaction, RenameTabularError, TableCreation,
-            Transaction as _, ViewId, WriteTransaction, is_same_namespace_path_ignoring_ascii_case,
+            AllowedFormatVersions, CachePolicy, CatalogNamespaceOps, CatalogWarehouseOps,
+            CreateTableError, CreateViewError, NamedEntity as _, ReadTransaction,
+            RenameTabularError, TableCreation, Transaction as _, ViewId, WriteTransaction,
+            is_same_namespace_path_ignoring_ascii_case,
             tasks::{
                 ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
                 tabular_expiration_queue::{self, TabularExpirationPayload, TabularExpirationTask},
@@ -6270,5 +6306,87 @@ pub mod tests {
         .await
         .unwrap();
         assert!(at_a_version.is_none());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_get_namespace_warehouse_id_by_id_active_warehouse(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace = NamespaceIdent::from_vec(vec!["ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+
+        let found = PostgresBackend::get_namespace_warehouse_id_by_id(namespace_id, state)
+            .await
+            .unwrap();
+        assert_eq!(found, Some(warehouse_id));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_get_namespace_warehouse_id_by_id_missing_namespace(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, _) = initialize_warehouse(state.clone(), None, None, None, true).await;
+
+        let found =
+            PostgresBackend::get_namespace_warehouse_id_by_id(NamespaceId::new_random(), state)
+                .await
+                .unwrap();
+        assert_eq!(found, None);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_get_namespace_warehouse_id_by_id_ignores_warehouse_status(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace = NamespaceIdent::from_vec(vec!["ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+
+        let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::set_warehouse_status(
+            warehouse_id,
+            lakekeeper::service::WarehouseStatus::Inactive,
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let found = PostgresBackend::get_namespace_warehouse_id_by_id(namespace_id, state)
+            .await
+            .unwrap();
+        assert_eq!(found, Some(warehouse_id));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_get_namespace_warehouse_id_by_id_dropped_namespace(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace = NamespaceIdent::from_vec(vec!["ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+
+        let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::drop_namespace(
+            warehouse_id,
+            namespace_id,
+            NamespaceDropFlags::default(),
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let found = PostgresBackend::get_namespace_warehouse_id_by_id(namespace_id, state)
+            .await
+            .unwrap();
+        assert_eq!(found, None);
     }
 }

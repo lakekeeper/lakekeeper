@@ -12,8 +12,8 @@
 //! - A warehouse or namespace loaded with a tabular is brought up to the versions that
 //!   tabular carries, and a tabular's namespace that was not loaded with it loads by id.
 //!   Other loads of a warehouse or namespace take the `CachePolicy` the route passes.
-//! - The `CachePolicy` of a resolve that names a namespace is the namespace's. The warehouse
-//!   above that namespace loads through the cache.
+//! - The `CachePolicy` of a resolve that names a namespace applies to both the namespace and
+//!   the active warehouse above it.
 //! - They run inside the block whose result the record call records, so a failing store is
 //!   recorded.
 //! - They never run inside an open transaction.
@@ -69,11 +69,11 @@ use crate::{
         CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps, CatalogStore,
         CatalogTabularOps, CatalogWarehouseOps, FoundNamespaces, GenericTableId,
         GenericTableIdentOrId, GetTabularInfoError, NamespaceHierarchy, NamespaceId,
-        NamespaceIdent, NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent,
-        ResolvedWarehouse, SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo,
-        TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId, WarehouseStatus,
-        WarehouseVersion,
-        authz::Authorizer,
+        NamespaceIdent, NamespaceIdentOrId, NamespaceNotFoundById, NamespaceVersion,
+        NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId, TableIdent,
+        TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId,
+        WarehouseStatus, WarehouseVersion,
+        authz::{AuthZError, Authorizer},
         build_namespace_hierarchy,
         events::{context::EntityType, impl_authorization_failure_source},
     },
@@ -132,8 +132,7 @@ pub async fn resolve_warehouse_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
 }
 
 /// The namespace `namespace` of the active warehouse `warehouse_id`, with its parents. The
-/// warehouse and the namespace load at the same time: the namespace with `cache_policy`, the
-/// warehouse through the cache.
+/// warehouse and the namespace load at the same time with `cache_policy`.
 ///
 /// # Errors
 /// The store's error if it cannot read the warehouse or the namespace.
@@ -147,8 +146,7 @@ pub async fn resolve_namespace_by_name<A: Authorizer + Clone, C: CatalogStore, S
 }
 
 /// The namespace `namespace_id` of the active warehouse `warehouse_id`, with its parents.
-/// The warehouse and the namespace load at the same time: the namespace with `cache_policy`,
-/// the warehouse through the cache.
+/// The warehouse and the namespace load at the same time with `cache_policy`.
 ///
 /// # Errors
 /// The store's error if it cannot read the warehouse or the namespace.
@@ -161,6 +159,46 @@ pub async fn resolve_namespace_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     resolve_namespace(state, cache_policy, warehouse_id, namespace_id.into()).await
 }
 
+/// Whether the namespace `namespace_id` exists, returning its warehouse id. Reads the store,
+/// not the cache, and does not check the warehouse's status. A missing namespace is
+/// [`NamespaceNotFoundById`](crate::service::NamespaceNotFoundById).
+///
+/// # Errors
+/// The store's error if it cannot read the namespace, and `NamespaceNotFoundById` if it does
+/// not exist.
+pub async fn ensure_namespace_exists_by_id<C: CatalogStore>(
+    namespace_id: NamespaceId,
+    catalog_state: C::State,
+) -> Result<WarehouseId, AuthZError> {
+    let warehouse_id = C::get_namespace_warehouse_id_by_id(namespace_id, catalog_state)
+        .await
+        .map_err(crate::service::authz::RequireNamespaceActionError::from)?;
+    warehouse_id.ok_or_else(|| NamespaceNotFoundById::new(namespace_id).into())
+}
+
+/// The namespace `namespace_id` of the active warehouse `warehouse_id`, with its parents,
+/// opened for a decision. A missing namespace, or one whose warehouse is not active, is
+/// [`NamespaceNotFoundById`](crate::service::NamespaceNotFoundById).
+///
+/// # Errors
+/// The store's error if it cannot read the warehouse or the namespace, and
+/// `NamespaceNotFoundById` if the namespace does not exist.
+pub async fn resolve_existing_namespace_by_id<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+) -> Result<NamespaceDecisionScope, AuthZError> {
+    let scope = resolve_namespace_by_id(state, cache_policy, warehouse_id, namespace_id).await?;
+    scope
+        .open_or(|_| NamespaceNotFoundById::new(namespace_id))
+        .map_err(AuthZError::from)
+}
+
 async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
     cache_policy: CachePolicy,
@@ -168,7 +206,7 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
     requested: NamespaceIdentOrId,
 ) -> Resolved<NamespaceDecisionScope> {
     let (warehouse, namespace) = tokio::join!(
-        load_warehouse(state, CachePolicy::Use, warehouse_id),
+        load_warehouse(state, cache_policy, warehouse_id),
         C::get_namespace_cache_aware(
             warehouse_id,
             requested.clone(),

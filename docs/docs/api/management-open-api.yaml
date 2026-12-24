@@ -323,6 +323,37 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IcebergErrorResponse'
+  /management/v1/namespace/{namespace_id}/metadata:
+    get:
+      tags:
+        - warehouse
+      summary: Get Namespace Metadata
+      description: |-
+        Retrieves metadata about a namespace by its id. Only namespaces in active warehouses
+        exist for this endpoint: a missing namespace, or a namespace whose warehouse is
+        inactive, answers 404 `NoSuchNamespaceException`. A namespace the caller may not see
+        answers 403 `NamespaceActionForbidden`.
+      operationId: get_namespace_metadata
+      parameters:
+        - name: namespace_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NamespaceMetadata'
+        4XX:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IcebergErrorResponse'
   /management/v1/permissions/check:
     post:
       tags:
@@ -14905,6 +14936,35 @@ components:
               type: string
               format: uuid
       description: Identifier for a namespace, either a UUID or its name and warehouse ID
+    NamespaceMetadata:
+      type: object
+      description: Metadata of a namespace named by its id, across warehouses.
+      required:
+        - id
+        - namespace
+        - warehouse-id
+        - project-id
+        - protected
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Globally unique UUID identifier
+        namespace:
+          type: array
+          items:
+            type: string
+          description: Full namespace path as stored in the catalog.
+        project-id:
+          type: string
+          description: Project containing the warehouse.
+        protected:
+          type: boolean
+          description: Whether the namespace is protected from deletion.
+        warehouse-id:
+          type: string
+          format: uuid
+          description: Warehouse containing the namespace.
     NamespaceRelation:
       type: string
       enum:
