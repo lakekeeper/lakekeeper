@@ -4,6 +4,7 @@ use std::{fmt::Debug, marker::PhantomData, ops::Deref, time::Duration};
 
 use chrono::Utc;
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
+use lakekeeper_maintenance_rules::targets::TableHealthTargetOverrides;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use strum::EnumIter;
 use uuid::Uuid;
@@ -549,6 +550,16 @@ pub trait TaskConfig:
     fn effective(self) -> Self {
         self
     }
+
+    /// What this config sets as the desired state of the warehouse's tables. Table health judges
+    /// tables that set no value of their own by it, so declare each value that the queue's
+    /// workers aim for, also while the config switches the queue off. One queue declares each
+    /// target: no two queues may set the same one. Only read for queues of scope
+    /// [`QueueScope::Warehouse`]. Default: no targets.
+    #[must_use]
+    fn table_health_targets(&self) -> TableHealthTargetOverrides {
+        TableHealthTargetOverrides::default()
+    }
 }
 
 #[cfg(not(feature = "open-api"))]
@@ -600,6 +611,12 @@ pub trait TaskConfig: Serialize + DeserializeOwned + Clone + Send + Sync {
     #[must_use]
     fn effective(self) -> Self {
         self
+    }
+
+    /// See the `open-api`-enabled trait for full documentation.
+    #[must_use]
+    fn table_health_targets(&self) -> TableHealthTargetOverrides {
+        TableHealthTargetOverrides::default()
     }
 }
 

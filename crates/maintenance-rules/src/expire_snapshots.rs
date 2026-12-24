@@ -17,6 +17,10 @@ pub const LAKEKEEPER_EXPIRE_SNAPSHOTS_ENABLED_PROPERTY: &str = "lakekeeper.histo
 pub const LAKEKEEPER_EXPIRE_SNAPSHOTS_DISABLE_MIN_AGE_CHECK_PROPERTY: &str =
     "lakekeeper.history.expire.disable-min-age-check";
 
+/// The table's own number of expirable snapshots from which an expiry is due.
+pub const LAKEKEEPER_MIN_SNAPSHOTS_TO_EXPIRE_PROPERTY: &str =
+    "lakekeeper.history.expire.min-snapshots-to-expire";
+
 /// Floor for the table's own snapshot and ref ages: 24 hours.
 pub const MIN_AGE_MS: i64 = 86_400_000;
 

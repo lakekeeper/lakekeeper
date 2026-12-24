@@ -3,12 +3,19 @@
 //! measurement. A measurement stores its result in the same transaction that records the task's
 //! success.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use chrono::{DateTime, SubsecRound as _, Utc};
 use iceberg::{
     TableIdent, TableUpdate,
-    spec::{Operation, Snapshot, Summary},
+    io::FileIO,
+    spec::{
+        ManifestListWriter, Operation, Snapshot, SnapshotReference, SnapshotRetention, Summary,
+    },
 };
 use iceberg_ext::catalog::rest::{
     CommitTableRequest, CommitTransactionRequest, RegisterTableRequest,
@@ -29,17 +36,20 @@ use lakekeeper::{
     },
     server::CatalogServer,
     service::{
-        ArcProjectId, CatalogStore, GenericTableId, NamedEntity as _, State, TableId, Transaction,
-        ViewId, WarehouseId,
+        ArcProjectId, CatalogStore, CatalogTaskOps as _, GenericTableId, NamedEntity as _, State,
+        TableId, Transaction, ViewId, WarehouseId,
         authz::AllowAllAuthorizer,
         table_health::{MEASUREMENT_VERSION, PROPERTY_HEALTH_ENABLED},
         tasks::{
-            ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
+            QueueRegistration, QueueScope, ScheduleTaskMetadata, TaskConfig, TaskData, TaskEntity,
+            TaskQueueName, TaskQueueRegistry, UserConfiguration, UserScheduling,
+            WarehouseTaskEntityId,
             table_health_enumeration_queue::{
                 self, EnumeratePass, EnumeratePayload, EnumerationTask, schedule_enumeration,
             },
             table_health_queue::{
                 HealthQueuePayload, HealthRunReason, QUEUE_NAME, TableHealthTask,
+                warehouse_health_targets,
             },
         },
     },
@@ -48,7 +58,13 @@ use lakekeeper_integration_tests::{
     create_generic_table, create_ns, create_table_request, create_view, eventually,
     memory_file_length, memory_io_profile, setup_simple, spawn_build_in_queues,
 };
-use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
+use lakekeeper_io::LakekeeperStorage as _;
+use lakekeeper_maintenance_rules::{
+    expire_snapshots::ExpireSnapshotsSettings,
+    targets::{TableHealthTargetOverrides, TableHealthTargets},
+};
+use lakekeeper_storage_postgres::{CatalogState, PostgresBackend, SecretsState};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -1141,9 +1157,9 @@ async fn enumeration_tasks(pool: &PgPool) -> Vec<(Uuid, DateTime<Utc>, serde_jso
 }
 
 /// The measurement version the warehouse's tables were enumerated for.
-async fn enumerated_version(pool: &PgPool, warehouse_id: WarehouseId) -> Option<i32> {
+async fn queued_version(pool: &PgPool, warehouse_id: WarehouseId) -> Option<i32> {
     sqlx::query_scalar::<_, i32>(
-        "SELECT enumerated_version FROM health_warehouse WHERE warehouse_id = $1",
+        "SELECT queued_version FROM health_warehouse WHERE warehouse_id = $1",
     )
     .bind(*warehouse_id)
     .fetch_optional(pool)
@@ -1228,7 +1244,7 @@ async fn test_enumeration_schedules_the_tables_to_measure(pool: PgPool) {
     assert!(final_due >= before + chrono::TimeDelta::hours(24));
     assert!(final_due <= after + chrono::TimeDelta::hours(24));
     assert_eq!(
-        enumerated_version(&pool, setup.warehouse_id).await,
+        queued_version(&pool, setup.warehouse_id).await,
         Some(MEASUREMENT_VERSION)
     );
 }
@@ -1279,7 +1295,7 @@ async fn test_final_enumeration_follows_the_switches(pool: PgPool) {
         vec![*on]
     );
     assert_eq!(enumeration_tasks(&pool).await, vec![]);
-    assert_eq!(enumerated_version(&pool, setup.warehouse_id).await, None);
+    assert_eq!(queued_version(&pool, setup.warehouse_id).await, None);
 }
 
 /// Turning the warehouse switch on schedules the first pass of an enumeration, due at once.
@@ -1319,7 +1335,7 @@ async fn test_server_start_enumerates_warehouses(pool: PgPool) {
     let (_, enumerated, _) = warehouse.additional_warehouses[0].clone();
     let (_, off, _) = warehouse.additional_warehouses[1].clone();
     sqlx::query(
-        "INSERT INTO health_warehouse (warehouse_id, enumerated_version, enumerated_at) \
+        "INSERT INTO health_warehouse (warehouse_id, queued_version, queued_at) \
          VALUES ($1, $2, now())",
     )
     .bind(*enumerated)
@@ -1472,4 +1488,295 @@ async fn test_manual_schedule_refuses_enumeration(pool: PgPool) {
         (400, "QueueNotUserSchedulable")
     );
     assert_eq!(enumeration_tasks(&pool).await, vec![]);
+}
+
+static TARGETS_QUEUE_A: LazyLock<TaskQueueName> = LazyLock::new(|| "test_targets_a".into());
+static TARGETS_QUEUE_B: LazyLock<TaskQueueName> = LazyLock::new(|| "test_targets_b".into());
+
+/// The config of a queue that sets table health targets, as the maintenance queues do.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "open-api", derive(lakekeeper::utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+struct TargetsConfig {
+    file_size_bytes: Option<u64>,
+    max_snapshot_age_ms: Option<i64>,
+    min_snapshots_to_expire: Option<u32>,
+}
+
+impl TaskConfig for TargetsConfig {
+    fn queue_name() -> &'static TaskQueueName {
+        &TARGETS_QUEUE_A
+    }
+    fn max_time_since_last_heartbeat() -> chrono::Duration {
+        chrono::Duration::seconds(60)
+    }
+    fn table_health_targets(&self) -> TableHealthTargetOverrides {
+        TableHealthTargetOverrides {
+            file_size_bytes: self.file_size_bytes,
+            max_snapshot_age_ms: self.max_snapshot_age_ms,
+            min_snapshots_to_expire: self.min_snapshots_to_expire,
+            ..TableHealthTargetOverrides::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TargetsPayload {}
+impl TaskData for TargetsPayload {}
+
+/// The built-in queues, which declare no targets, and then two queues that do.
+async fn registry_with_targets(setup: &Setup) -> TaskQueueRegistry {
+    let registry = TaskQueueRegistry::new();
+    registry
+        .register_built_in_queues::<PostgresBackend, _, _>(
+            setup.ctx.v1_state.catalog.clone(),
+            setup.ctx.v1_state.secrets.clone(),
+            setup.ctx.v1_state.authz.clone(),
+            Duration::from_millis(100),
+        )
+        .await;
+    for queue_name in [&*TARGETS_QUEUE_B, &*TARGETS_QUEUE_A] {
+        registry
+            .register_queue::<TargetsConfig, TargetsPayload>(QueueRegistration {
+                queue_name,
+                worker_fn: Arc::new(|_| Box::pin(async {})),
+                num_workers: 0,
+                scope: QueueScope::Warehouse,
+                user_scheduling: UserScheduling::Disabled,
+                user_configuration: UserConfiguration::Enabled,
+            })
+            .await;
+    }
+    registry
+}
+
+/// Store the queue's config for the warehouse without checking it.
+async fn save_config(setup: &Setup, queue_name: &TaskQueueName, config: serde_json::Value) {
+    let mut transaction = <PostgresBackend as CatalogStore>::Transaction::begin_write(
+        setup.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    PostgresBackend::set_task_queue_config(
+        setup.project_id.clone(),
+        Some(setup.warehouse_id),
+        queue_name,
+        &SetTaskQueueConfigRequest {
+            queue_config: QueueConfig::from_json(config),
+            max_seconds_since_last_heartbeat: None,
+        },
+        transaction.transaction(),
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+}
+
+async fn targets(setup: &Setup, registry: &TaskQueueRegistry) -> TableHealthTargets {
+    warehouse_health_targets::<PostgresBackend>(
+        &registry.registered_task_queues(),
+        setup.warehouse_id,
+        setup.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap()
+}
+
+/// The defaults apply without a saved config. Each saved config sets the targets it declares.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_warehouse_health_targets_come_from_the_saved_queue_configs(pool: PgPool) {
+    let setup = setup(pool).await;
+    let registry = registry_with_targets(&setup).await;
+    assert_eq!(
+        targets(&setup, &registry).await,
+        TableHealthTargets::default()
+    );
+
+    save_config(
+        &setup,
+        &TARGETS_QUEUE_B,
+        serde_json::json!({"file-size-bytes": 1000, "min-snapshots-to-expire": 7}),
+    )
+    .await;
+    assert_eq!(
+        targets(&setup, &registry).await,
+        TableHealthTargets {
+            file_size_bytes: 1000,
+            min_snapshots_to_expire: 7,
+            ..TableHealthTargets::default()
+        }
+    );
+
+    save_config(
+        &setup,
+        &TARGETS_QUEUE_A,
+        serde_json::json!({"max-snapshot-age-ms": 3000}),
+    )
+    .await;
+    assert_eq!(
+        targets(&setup, &registry).await,
+        TableHealthTargets {
+            file_size_bytes: 1000,
+            retention: ExpireSnapshotsSettings {
+                default_max_snapshot_age_ms: 3000,
+                ..ExpireSnapshotsSettings::default()
+            },
+            min_snapshots_to_expire: 7,
+            ..TableHealthTargets::default()
+        }
+    );
+}
+
+/// The defaults don't stand in for a saved config that its queue cannot parse.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_warehouse_health_targets_fail_on_a_config_that_cannot_be_parsed(pool: PgPool) {
+    let setup = setup(pool).await;
+    let registry = registry_with_targets(&setup).await;
+    save_config(
+        &setup,
+        &TARGETS_QUEUE_A,
+        serde_json::json!({"file-size-bytes": "large"}),
+    )
+    .await;
+
+    let err = warehouse_health_targets::<PostgresBackend>(
+        &registry.registered_task_queues(),
+        setup.warehouse_id,
+        setup.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        (err.error.code, err.error.r#type.as_str()),
+        (500, "TaskConfigDeserializeError")
+    );
+}
+
+/// The defaults don't stand in for a config that cannot be read from the database.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_warehouse_health_targets_fail_on_a_database_error(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let registry = registry_with_targets(&setup).await;
+    let closed = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy_with(pool.connect_options().as_ref().clone());
+    closed.close().await;
+
+    let result = warehouse_health_targets::<PostgresBackend>(
+        &registry.registered_task_queues(),
+        setup.warehouse_id,
+        CatalogState::from_pools(closed.clone(), closed),
+    )
+    .await;
+
+    assert!(result.is_err());
+}
+
+/// A measurement judges the table by the targets of the warehouse, also those of a queue that was
+/// registered after the health queue. The stored finding names them.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_measurement_uses_the_warehouse_targets(pool: PgPool) {
+    let setup = setup(pool.clone()).await;
+    let table_id = create_table(&setup, "t").await;
+    let location = metadata_location(&pool, table_id).await;
+    let (metadata_dir, _) = location.rsplit_once('/').unwrap();
+    let list_path = format!("{metadata_dir}/snap.avro");
+    let file_io = FileIO::new_with_memory();
+    let list = file_io.new_output("memory://list.avro").unwrap();
+    ManifestListWriter::v2(list.writer().await.unwrap(), 2, Some(1), 2)
+        .close()
+        .await
+        .unwrap();
+    let bytes = list.to_input_file().read().await.unwrap();
+    memory_io_profile()
+        .file_io(None)
+        .await
+        .unwrap()
+        .write(&list_path, bytes)
+        .await
+        .unwrap();
+    let now = Utc::now().timestamp_millis();
+    // The totals of the empty manifest list, so that the summary is no finding.
+    let totals: HashMap<_, _> = [
+        "total-data-files",
+        "total-delete-files",
+        "total-records",
+        "total-files-size",
+        "total-position-deletes",
+        "total-equality-deletes",
+    ]
+    .into_iter()
+    .map(|key| (key.to_string(), "0".to_string()))
+    .collect();
+    let snapshot = |id: i64, parent| TableUpdate::AddSnapshot {
+        snapshot: Snapshot::builder()
+            .with_snapshot_id(id)
+            .with_parent_snapshot_id(parent)
+            .with_timestamp_ms(now)
+            .with_sequence_number(id)
+            .with_schema_id(0)
+            .with_manifest_list(list_path.clone())
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: totals.clone(),
+            })
+            .build(),
+    };
+    save_config(
+        &setup,
+        &TARGETS_QUEUE_A,
+        serde_json::json!({"max-snapshot-age-ms": 0, "min-snapshots-to-expire": 1}),
+    )
+    .await;
+    commit_updates(
+        &setup,
+        "t",
+        vec![
+            snapshot(1, None),
+            snapshot(2, Some(1)),
+            TableUpdate::SetSnapshotRef {
+                ref_name: "main".to_string(),
+                reference: SnapshotReference::new(
+                    2,
+                    SnapshotRetention::Branch {
+                        min_snapshots_to_keep: None,
+                        max_snapshot_age_ms: None,
+                        max_ref_age_ms: None,
+                    },
+                ),
+            },
+        ],
+    )
+    .await;
+    let [task] = health_tasks(&pool).await.try_into().unwrap();
+
+    let cancellation_token = lakekeeper::CancellationToken::new();
+    let runner = registry_with_targets(&setup)
+        .await
+        .task_queues_runner(cancellation_token.clone())
+        .await;
+    let _queues = tokio::spawn(runner.run_queue_workers(true));
+
+    assert_eq!(wait_for_final_status(&pool, task.task_id).await, "success");
+    cancellation_token.cancel();
+    let row = health_row(&pool, table_id).await.unwrap();
+    assert_eq!(
+        row.result["findings"],
+        serde_json::json!([{
+            "kind": "snapshots-past-retention",
+            "severity": "warning",
+            "evidence": {
+                "count": 1,
+                "examples": [{"snapshot-id": 1, "timestamp-ms": now}],
+                "ref-count": 0,
+                "ref-examples": [],
+            },
+            "thresholds": {
+                "max-snapshot-age-ms": 0,
+                "max-ref-age-ms": i64::MAX,
+                "min-snapshots-to-keep": 1,
+                "warning-count": 1,
+            },
+        }])
+    );
 }
