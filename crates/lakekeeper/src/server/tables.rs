@@ -98,6 +98,7 @@ use crate::{
             resolve_table_batch_by_name, resolve_table_by_name,
         },
         secrets::SecretStore,
+        storage::VendEndpoint,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId, table_health_queue,
             tabular_expiration_queue::{TabularExpirationPayload, TabularExpirationTask},
@@ -138,7 +139,7 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     data_access: DataAccessMode,
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
-    operation_name: &str,
+    replayed: ReplayedLoad,
     list_flags: TabularListFlags,
 ) -> Result<LoadTableResult> {
     let load_result = load_table::load_table_with_flags::<C, A, S>(
@@ -148,9 +149,10 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
         request_metadata,
         list_flags,
         TargetTags::Skip,
+        replayed.vend_endpoint(),
     )
     .await
-    .map_err(|e| replay_error(e, operation_name))?;
+    .map_err(|e| replay_error(e, replayed.operation_name()))?;
     match load_result {
         LoadTableResultOrNotModified::LoadTableResult(r) => Ok(r),
         LoadTableResultOrNotModified::NotModifiedResponse(_) => {
@@ -162,6 +164,31 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
                 None,
             )
             .into())
+        }
+    }
+}
+
+/// A route whose idempotent retry is answered by [`replay_load_table`].
+#[derive(Debug, Clone, Copy)]
+enum ReplayedLoad {
+    CreateTable,
+    RegisterTable,
+}
+
+impl ReplayedLoad {
+    /// The REST operation, as a replay error names it.
+    fn operation_name(self) -> &'static str {
+        match self {
+            Self::CreateTable => "createTable",
+            Self::RegisterTable => "registerTable",
+        }
+    }
+
+    /// The route whose response the replayed load's credentials are for.
+    fn vend_endpoint(self) -> VendEndpoint {
+        match self {
+            Self::CreateTable => VendEndpoint::CreateTable,
+            Self::RegisterTable => VendEndpoint::RegisterTable,
         }
     }
 }
@@ -355,7 +382,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     data_access,
                     state,
                     request_metadata,
-                    "registerTable",
+                    ReplayedLoad::RegisterTable,
                     TabularListFlags::active(),
                 )
                 .await;
@@ -636,7 +663,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 event_ctx.request_metadata(),
                 tabular_info,
             )
-            .await?;
+            .await?
+            .release(VendEndpoint::LoadTableCredentials, &state.v1_state.events);
 
         let storage_credentials = storage_config
             .storage_credentials(&tabular_info.location)

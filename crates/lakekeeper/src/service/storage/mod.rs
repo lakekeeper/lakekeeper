@@ -64,6 +64,7 @@ use crate::{
     server::{compression_codec::CompressionCodec, io::IOErrorExt},
     service::{
         BasicTabularInfo, NamespaceVersion, TabularId, TabularInfo, WarehouseVersion,
+        events::EventDispatcher,
         storage::{
             error::UnexpectedStorageType,
             storage_layout::{
@@ -236,6 +237,43 @@ impl TableConfig {
             }]
         })
     }
+}
+
+/// What [`StorageProfile::generate_table_config`] returns: a [`TableConfig`] that reaches a
+/// response only through `release`.
+#[must_use = "credentials reach a response only through `release`"]
+pub struct TableConfigHandoff {
+    table_config: TableConfig,
+}
+
+/// Prints no field, so the vended credentials inside never reach a log or a formatted string.
+impl std::fmt::Debug for TableConfigHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableConfigHandoff").finish_non_exhaustive()
+    }
+}
+
+impl TableConfigHandoff {
+    /// The config and credentials for the response of `endpoint`, once that response is final.
+    pub(crate) fn release(self, _endpoint: VendEndpoint, _events: &EventDispatcher) -> TableConfig {
+        self.table_config
+    }
+
+    /// The config and credentials for warehouse validation, which answers no route.
+    fn into_unrecorded(self) -> TableConfig {
+        self.table_config
+    }
+}
+
+/// A route whose response can carry vended credentials.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum VendEndpoint {
+    LoadTable,
+    LoadTableCredentials,
+    CreateTable,
+    RegisterTable,
+    LoadGenericTable,
+    LoadGenericTableCredentials,
 }
 
 /// Half of a credential's remaining lifetime, capped at 1h — the window during
@@ -493,7 +531,7 @@ impl StorageProfile {
         storage_permissions: StoragePermissions,
         request_metadata: &RequestMetadata,
         tabular_info: &impl BasicTabularInfo,
-    ) -> Result<TableConfig, TableConfigError> {
+    ) -> Result<TableConfigHandoff, TableConfigError> {
         let stc_request = ShortTermCredentialsRequest {
             table_location: table_location.clone(),
             storage_permissions,
@@ -501,7 +539,7 @@ impl StorageProfile {
             tabular_id: tabular_info.tabular_id(),
         };
 
-        match self {
+        let table_config = match self {
             StorageProfile::Stackit(profile) => {
                 profile
                     .generate_table_config(
@@ -564,7 +602,8 @@ impl StorageProfile {
                 credentials_expiration_ms: None,
                 remote_signing: None,
             }),
-        }
+        }?;
+        Ok(TableConfigHandoff { table_config })
     }
 
     /// Try to normalize the storage profile.
@@ -1082,7 +1121,8 @@ impl StorageProfile {
                 request_metadata,
                 tabular_info,
             )
-            .await?;
+            .await?
+            .into_unrecorded();
 
         Ok(match &self {
             StorageProfile::S3(_) => {
@@ -2166,6 +2206,23 @@ mod tests {
     };
 
     #[test]
+    fn the_debug_text_of_a_table_config_handoff_holds_no_credential() {
+        let mut creds = TableProperties::default();
+        creds.insert(&iceberg_ext::configs::table::s3::SecretAccessKey(
+            "handoff-secret-key".to_string(),
+        ));
+        let handoff = TableConfigHandoff {
+            table_config: TableConfig {
+                creds: creds.clone(),
+                config: creds,
+                credentials_expiration_ms: None,
+                remote_signing: None,
+            },
+        };
+        assert_eq!(format!("{handoff:?}"), "TableConfigHandoff { .. }");
+    }
+
+    #[test]
     fn an_s3_and_a_stackit_profile_of_one_bucket_overlap() {
         let stackit: StorageProfile = StackitProfile::builder()
             .connection(
@@ -3170,6 +3227,30 @@ mod tests {
         }
     }
 
+    /// Vended read-write-delete credentials for `location`, as warehouse validation takes them.
+    async fn vended_table_config(
+        profile: &StorageProfile,
+        cred: &StorageCredential,
+        location: &Location,
+    ) -> TableConfig {
+        profile
+            .generate_table_config(
+                DataAccess {
+                    vended_credentials: true,
+                    remote_signing: false,
+                }
+                .into(),
+                Some(cred),
+                location,
+                StoragePermissions::ReadWriteDelete,
+                &RequestMetadata::new_unauthenticated(),
+                &TableInfo::new_random(WarehouseId::new_random()),
+            )
+            .await
+            .unwrap()
+            .into_unrecorded()
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn test_profile_vended_creds(cred: &StorageCredential, profile: &mut StorageProfile) {
         profile
@@ -3183,37 +3264,8 @@ mod tests {
         let mut table_location2 = base_location.clone();
         table_location2.without_trailing_slash().push("test2");
 
-        let config1 = profile
-            .generate_table_config(
-                DataAccess {
-                    vended_credentials: true,
-                    remote_signing: false,
-                }
-                .into(),
-                Some(cred),
-                &table_location1,
-                StoragePermissions::ReadWriteDelete,
-                &RequestMetadata::new_unauthenticated(),
-                &TableInfo::new_random(WarehouseId::new_random()),
-            )
-            .await
-            .unwrap();
-
-        let config2 = profile
-            .generate_table_config(
-                DataAccess {
-                    vended_credentials: true,
-                    remote_signing: false,
-                }
-                .into(),
-                Some(cred),
-                &table_location2,
-                StoragePermissions::ReadWriteDelete,
-                &RequestMetadata::new_unauthenticated(),
-                &TableInfo::new_random(WarehouseId::new_random()),
-            )
-            .await
-            .unwrap();
+        let config1 = vended_table_config(profile, cred, &table_location1).await;
+        let config2 = vended_table_config(profile, cred, &table_location2).await;
         let (downscoped1, downscoped2): (StorageBackend, StorageBackend) = match profile {
             StorageProfile::Adls(p) => (
                 p.connection

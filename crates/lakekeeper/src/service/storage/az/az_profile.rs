@@ -365,7 +365,7 @@ impl GenericAdlsProfile {
     ///
     /// # Errors
     /// Fails if sas token cannot be generated.
-    pub async fn generate_table_config(
+    pub(in crate::service::storage) async fn generate_table_config(
         &self,
         data_access: DataAccessMode,
         credential: &AzCredential,
