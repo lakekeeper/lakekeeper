@@ -33,6 +33,7 @@ use lakekeeper::{
         tasks::{
             QueueRegistration, QueueScope, TaskConfig, TaskData, TaskEntity, TaskId, TaskQueueName,
             TaskQueueRegistry, UserConfiguration, UserScheduling, WarehouseTaskEntityId,
+            tabular_purge_queue, task_log_cleanup_queue,
         },
         warehouse_cache::WAREHOUSE_CACHE,
     },
@@ -1293,6 +1294,113 @@ async fn config_of_queue_without_user_configuration_is_not_found(pool: PgPool) {
     .await
     .unwrap();
     assert!(stored.is_none(), "project route stored {stored:?}");
+}
+
+/// A heartbeat timeout below one second is refused on both routes and stores nothing.
+#[lakekeeper_storage_postgres::db_test]
+async fn heartbeat_timeout_below_one_second_is_rejected(pool: PgPool) {
+    let (ctx, warehouse, _registry) = setup_with_registry(
+        pool,
+        memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+        1,
+        None,
+    )
+    .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let request = |seconds: i64| SetTaskQueueConfigRequest {
+        queue_config: QueueConfig::from_json(serde_json::json!({})),
+        max_seconds_since_last_heartbeat: Some(seconds),
+    };
+    let rejected = |seconds: i64| {
+        (
+            400,
+            "InvalidMaxSecondsSinceLastHeartbeat".to_string(),
+            format!("`max-seconds-since-last-heartbeat` must be at least 1, got {seconds}"),
+        )
+    };
+    let warehouse_filter = TaskQueueConfigFilter::WarehouseId { warehouse_id };
+    let project_filter = TaskQueueConfigFilter::ProjectId {
+        project_id: warehouse.project_id.clone(),
+    };
+    let stored_timeout = |filter: &TaskQueueConfigFilter, queue_name: &TaskQueueName| {
+        let (filter, queue_name, catalog) = (
+            filter.clone(),
+            queue_name.clone(),
+            ctx.v1_state.catalog.clone(),
+        );
+        async move {
+            PostgresBackend::get_task_queue_config(&filter, &queue_name, catalog)
+                .await
+                .unwrap()
+                .map(|config| config.max_seconds_since_last_heartbeat)
+        }
+    };
+
+    // Warehouse route.
+    let queue_name = &*tabular_purge_queue::QUEUE_NAME;
+    for seconds in [0, -1] {
+        let err = ApiServer::set_task_queue_config(
+            warehouse_id,
+            queue_name,
+            request(seconds),
+            ctx.clone(),
+            RequestMetadata::new_unauthenticated(),
+        )
+        .await
+        .expect_err("warehouse route must refuse the timeout");
+        assert_eq!(
+            (err.error.code, err.error.r#type, err.error.message),
+            rejected(seconds)
+        );
+    }
+    assert_eq!(stored_timeout(&warehouse_filter, queue_name).await, None);
+    ApiServer::set_task_queue_config(
+        warehouse_id,
+        queue_name,
+        request(1),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_timeout(&warehouse_filter, queue_name).await,
+        Some(Some(1))
+    );
+
+    // Project route.
+    let queue_name = &*task_log_cleanup_queue::QUEUE_NAME;
+    for seconds in [0, -1] {
+        let err = ApiServer::set_project_task_queue_config(
+            queue_name,
+            request(seconds),
+            ctx.clone(),
+            project_metadata(&warehouse.project_id),
+        )
+        .await
+        .expect_err("project route must refuse the timeout");
+        assert_eq!(
+            (err.error.code, err.error.r#type, err.error.message),
+            rejected(seconds)
+        );
+    }
+    assert_eq!(stored_timeout(&project_filter, queue_name).await, None);
+    ApiServer::set_project_task_queue_config(
+        queue_name,
+        request(1),
+        ctx.clone(),
+        project_metadata(&warehouse.project_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_timeout(&project_filter, queue_name).await,
+        Some(Some(1))
+    );
 }
 
 #[lakekeeper_storage_postgres::db_test]

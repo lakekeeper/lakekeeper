@@ -23,7 +23,23 @@ use crate::{
 #[serde(rename_all = "kebab-case")]
 pub struct SetTaskQueueConfigRequest {
     pub queue_config: QueueConfig,
+    #[cfg_attr(feature = "open-api", schema(minimum = 1))]
     pub max_seconds_since_last_heartbeat: Option<i64>,
+}
+
+/// Structural validation, independent of the queue and the authorizer.
+pub(crate) fn validate_request_shape(request: &SetTaskQueueConfigRequest) -> Result<()> {
+    if let Some(seconds) = request.max_seconds_since_last_heartbeat
+        && seconds < 1
+    {
+        return Err(ErrorModel::bad_request(
+            format!("`max-seconds-since-last-heartbeat` must be at least 1, got {seconds}"),
+            "InvalidMaxSecondsSinceLastHeartbeat",
+            None,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
