@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     CONFIG, DEFAULT_PROJECT_ID, ProjectId, WarehouseId, XXHashSet,
-    api::iceberg::v1::namespace::NamespaceIdentUrl,
+    api::{endpoints::Endpoint, iceberg::v1::namespace::NamespaceIdentUrl},
     config::MatchedEngines,
     service::{
         ArcProjectId, ArcRoleIdent, TabularId,
@@ -110,6 +110,10 @@ pub enum PrivilegeSource {
     /// Principal listed in `LAKEKEEPER__INSTANCE_ADMINS`. Control-plane bypass
     /// only; data-plane actions still route through the configured authorizer.
     InstanceAdmin,
+    /// A trusted engine configured with `skip_authorization` sent the request to a catalog
+    /// endpoint. Full bypass on that endpoint, including data-plane actions: the engine
+    /// enforces access itself.
+    TrustedEngine,
     /// Decision came from the configured authorizer (OpenFGA, Cedar, allow-all, ...).
     Authorizer,
 }
@@ -279,6 +283,25 @@ impl RequestMetadata {
         &self.engines
     }
 
+    /// Whether a trusted engine configured with `skip_authorization` sent this request to a
+    /// catalog endpoint: an Iceberg REST, generic table or signer route. The caller's actions
+    /// in such a request are allowed without asking the authorizer, including actions that
+    /// read or write data. A request to a management endpoint never qualifies.
+    #[must_use]
+    pub fn trusted_engine_skips_authorization(&self) -> bool {
+        self.engines.skips_authorization() && self.is_catalog_request()
+    }
+
+    /// Whether the request matched an Iceberg REST, generic table or signer route.
+    fn is_catalog_request(&self) -> bool {
+        self.matched_path().is_some_and(|path| {
+            matches!(
+                Endpoint::from_method_and_matched_path(&self.request_method, path),
+                Some(Endpoint::CatalogV1(_) | Endpoint::GenericTableV1(_) | Endpoint::Sign(_))
+            )
+        })
+    }
+
     /// Idempotency key from the `Idempotency-Key` request header, if present.
     #[must_use]
     pub fn idempotency_key(&self) -> Option<&IdempotencyKey> {
@@ -383,6 +406,8 @@ impl RequestMetadata {
     pub fn privilege_source(&self) -> PrivilegeSource {
         if self.is_lakekeeper_internal() {
             PrivilegeSource::Internal
+        } else if self.trusted_engine_skips_authorization() {
+            PrivilegeSource::TrustedEngine
         } else if self.is_instance_admin {
             PrivilegeSource::InstanceAdmin
         } else {
@@ -580,6 +605,27 @@ impl RequestMetadata {
             ))
             .is_instance_admin(true)
             .build()
+    }
+
+    /// A request that `user_id` sent to `endpoint` with a token that matched `engine`.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn test_trusted_engine(
+        user_id: crate::service::UserId,
+        endpoint: Endpoint,
+        engine: crate::config::TrustedEngine,
+    ) -> Self {
+        let mut metadata = RequestMetadataTestBuilder::builder()
+            .actor(Actor::Principal(user_id.clone()))
+            .authentication(Self::test_authentication(
+                user_id,
+                Some("Test User".to_string()),
+            ))
+            .matched_path(Some(Arc::from(endpoint.path())))
+            .request_method(endpoint.method())
+            .build();
+        metadata.set_engines(MatchedEngines::single(engine));
+        metadata
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -1151,6 +1197,63 @@ mod test {
         assert!(md.is_instance_admin());
         assert!(md.bypasses_control_plane_authz(None));
         assert!(!md.bypasses_control_plane_authz(Some(&bob)));
+    }
+
+    #[test]
+    fn test_a_trusted_engine_skips_authorization_only_on_catalog_endpoints() {
+        use crate::{
+            api::endpoints::{
+                CatalogV1Endpoint, GenericTableV1Endpoint, ManagementV1Endpoint, SignEndpoint,
+            },
+            config::{TrinoEngineConfig, TrustedEngine},
+            service::UserId,
+        };
+
+        let request = |endpoint: Endpoint, skip_authorization| {
+            RequestMetadata::test_trusted_engine(
+                UserId::try_from("oidc~engine").unwrap(),
+                endpoint,
+                TrustedEngine::Trino(TrinoEngineConfig {
+                    owner_property: "trino.run-as-owner".to_string(),
+                    identities: std::collections::HashMap::new(),
+                    skip_authorization,
+                }),
+            )
+        };
+
+        // (endpoint, the engine is configured to skip authorization, the request skips it)
+        let cases: [(Endpoint, bool, bool); 7] = [
+            (CatalogV1Endpoint::LoadTable.into(), true, true),
+            (CatalogV1Endpoint::TableExists.into(), true, true),
+            (GenericTableV1Endpoint::LoadGenericTable.into(), true, true),
+            (SignEndpoint::S3RequestGlobal.into(), true, true),
+            (ManagementV1Endpoint::ServerInfo.into(), true, false),
+            (ManagementV1Endpoint::CreateUser.into(), true, false),
+            (CatalogV1Endpoint::LoadTable.into(), false, false),
+        ];
+        for (endpoint, skip_authorization, expected) in cases {
+            let md = request(endpoint, skip_authorization);
+            assert_eq!(
+                md.trusted_engine_skips_authorization(),
+                expected,
+                "endpoint: {endpoint:?}, skip_authorization: {skip_authorization}"
+            );
+            let expected_source = if expected {
+                PrivilegeSource::TrustedEngine
+            } else {
+                PrivilegeSource::Authorizer
+            };
+            assert_eq!(
+                md.privilege_source(),
+                expected_source,
+                "endpoint: {endpoint:?}, skip_authorization: {skip_authorization}"
+            );
+        }
+
+        // A request that matched no route skips nothing.
+        let mut md = RequestMetadata::test_user(UserId::try_from("oidc~engine").unwrap());
+        md.set_engines(request(CatalogV1Endpoint::LoadTable.into(), true).engines);
+        assert!(!md.trusted_engine_skips_authorization());
     }
 
     #[test]

@@ -38,7 +38,8 @@ impl<'a> RequestedLoadChain<'a> {
     ///
     /// `referenced_by` is validated first: its depth, the identifier of each entry, and that
     /// no entry names `target`. Without a trusted engine the list is dropped, because the
-    /// security model of its views needs one.
+    /// security model of its views needs one. It is also dropped for a trusted engine that
+    /// skips authorization, which enforces the security model of its views itself.
     ///
     /// # Errors
     /// A bad request if `referenced_by` is not valid.
@@ -53,8 +54,11 @@ impl<'a> RequestedLoadChain<'a> {
             target.as_table_ident(),
             CONFIG.referenced_by.max_nesting_depth,
         )?;
-        let referencing_views =
-            effective_referenced_by(referenced_by, metadata.engines()).unwrap_or_default();
+        let referencing_views = if metadata.trusted_engine_skips_authorization() {
+            &[]
+        } else {
+            effective_referenced_by(referenced_by, metadata.engines()).unwrap_or_default()
+        };
         Ok(Self {
             warehouse_id,
             target,
@@ -354,6 +358,7 @@ mod tests {
             TrinoEngineConfig {
                 owner_property: "trino.owner".to_string(),
                 identities: HashMap::new(),
+                skip_authorization: false,
             },
         )));
         metadata
@@ -366,11 +371,25 @@ mod tests {
         let views = [ReferencingView::new(ident("ns", "v"))];
         let untrusted = RequestMetadata::test_user(UserId::new_unchecked("test", "caller"));
         let trusted = trusted_caller();
+        let skipping_authorization = RequestMetadata::test_trusted_engine(
+            UserId::new_unchecked("test", "caller"),
+            crate::api::endpoints::CatalogV1Endpoint::LoadTable.into(),
+            TrustedEngine::Trino(TrinoEngineConfig {
+                owner_property: "trino.owner".to_string(),
+                identities: HashMap::new(),
+                skip_authorization: true,
+            }),
+        );
 
         // (case, metadata, the views the chain keeps)
-        let cases: [(&str, &RequestMetadata, &[ReferencingView]); 2] = [
+        let cases: [(&str, &RequestMetadata, &[ReferencingView]); 3] = [
             ("no trusted engine", &untrusted, &[]),
             ("a trusted engine", &trusted, &views),
+            (
+                "a trusted engine that skips authorization",
+                &skipping_authorization,
+                &[],
+            ),
         ];
         for (case, metadata, expected) in cases {
             let chain = RequestedLoadChain::new(

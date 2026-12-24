@@ -17,6 +17,7 @@ pub fn trino_engine_request() -> RequestMetadata {
         TrinoEngineConfig {
             owner_property: OWNER_PROPERTY.to_string(),
             identities: HashMap::new(),
+            skip_authorization: false,
         },
     )));
     metadata

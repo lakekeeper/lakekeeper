@@ -8,8 +8,11 @@
 //! 3. An action of an instance admin is allowed without asking the authorizer, except for
 //!    actions that read or write data. An action of Lakekeeper's internal actor is allowed.
 //!    Neither applies to an action for another principal.
-//! 4. The remaining actions go to the authorizer in one call.
-//! 5. The authorizer returns one decision per action it was asked.
+//! 4. An action in a catalog request of a trusted engine that skips authorization is allowed
+//!    without asking the authorizer, including actions that read or write data. This does not
+//!    apply to an action for another principal.
+//! 5. The remaining actions go to the authorizer in one call.
+//! 6. The authorizer returns one decision per action it was asked.
 
 use futures::future::BoxFuture;
 
@@ -176,7 +179,8 @@ fn decide_without_authorizer(
 
     let bypass = metadata.bypasses_control_plane_authz(for_user)
         && (metadata.is_lakekeeper_internal() || !facts.data_plane);
-    bypass.then(AuthorizationDecision::allow)
+    let engine_bypass = for_user.is_none() && metadata.trusted_engine_skips_authorization();
+    (bypass || engine_bypass).then(AuthorizationDecision::allow)
 }
 
 #[cfg(test)]
@@ -329,6 +333,62 @@ mod tests {
                 "{name}, for_user: {for_user:?}, data_plane: {data_plane}"
             );
         }
+    }
+
+    #[test]
+    fn test_a_trusted_engine_that_skips_authorization_is_allowed_on_catalog_endpoints() {
+        use crate::{
+            api::endpoints::{CatalogV1Endpoint, Endpoint, ManagementV1Endpoint},
+            config::{TrinoEngineConfig, TrustedEngine},
+        };
+
+        let request = |endpoint: Endpoint, skip_authorization| {
+            RequestMetadata::test_trusted_engine(
+                caller(),
+                endpoint,
+                TrustedEngine::Trino(TrinoEngineConfig {
+                    owner_property: "trino.run-as-owner".to_string(),
+                    identities: std::collections::HashMap::new(),
+                    skip_authorization,
+                }),
+            )
+        };
+        let catalog = request(CatalogV1Endpoint::LoadTable.into(), true);
+        let management = request(ManagementV1Endpoint::ServerInfo.into(), true);
+        let checked = request(CatalogV1Endpoint::LoadTable.into(), false);
+        let other = other_user();
+
+        // (name, metadata, for user, data plane, expected)
+        let cases = [
+            ("catalog", &catalog, None, false, Some(true)),
+            ("catalog", &catalog, None, true, Some(true)),
+            ("catalog", &catalog, Some(&other), false, None),
+            ("catalog", &catalog, Some(&other), true, None),
+            ("management", &management, None, false, None),
+            ("management", &management, None, true, None),
+            ("checked engine", &checked, None, false, None),
+            ("checked engine", &checked, None, true, None),
+        ];
+        for (name, metadata, for_user, data_plane, expected) in cases {
+            let decision =
+                decide_without_authorizer(metadata, None, for_user, facts(None, data_plane))
+                    .map(|decision| decision.allowed);
+            assert_eq!(
+                decision, expected,
+                "{name}, for_user: {for_user:?}, data_plane: {data_plane}"
+            );
+        }
+
+        // An object of another warehouse than the request's stays refused.
+        let request_warehouse = WarehouseId::new_random();
+        let decision = decide_without_authorizer(
+            &catalog,
+            Some(request_warehouse),
+            None,
+            facts(Some(WarehouseId::new_random()), true),
+        )
+        .map(|decision| decision.allowed);
+        assert_eq!(decision, Some(false));
     }
 
     #[tokio::test]
