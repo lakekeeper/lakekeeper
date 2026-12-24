@@ -507,6 +507,7 @@ pub trait TaskConfig:
 
     /// The name `n` of the label `lakekeeper.<n>.running`, which `loadTable` shows with the value
     /// `true` on a table while a task of this queue runs on it or is asked to stop. Default: none.
+    /// Queues that return the same `n` share the label: it shows while a task of any of them runs.
     ///
     /// Each process that serves the API reads the running tasks of the queues registered in it, so
     /// register the queue (zero workers is fine) in every such process. It reads them every two
