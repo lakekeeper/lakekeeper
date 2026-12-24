@@ -412,6 +412,31 @@ mod namespace_metadata {
             assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
             assert_eq!(body, Value::Null);
 
+            let (status, body) = http(
+                ctx,
+                Method::GET,
+                &format!("/permissions/namespace/{namespace_id}/assignments"),
+                admin_md.clone(),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body,
+                json!({
+                    "assignments": [
+                        {
+                            "type": "ownership",
+                            "user": admin_id.to_string(),
+                        },
+                        {
+                            "type": "select",
+                            "user": grantee.to_string(),
+                        },
+                    ],
+                })
+            );
+
             for uri in [
                 format!("/permissions/namespace/{namespace_id}"),
                 format!("/permissions/namespace/{namespace_id}/assignments"),
@@ -465,6 +490,23 @@ mod namespace_metadata {
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body, Value::Null);
+
+            let (status, body) = http(
+                ctx,
+                Method::GET,
+                &format!("/permissions/namespace/{namespace_id}"),
+                admin_md.clone(),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body,
+                json!({
+                    "managed-access": true,
+                    "managed-access-inherited": true,
+                })
+            );
         }
 
         #[lakekeeper_storage_postgres::db_test]

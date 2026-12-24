@@ -1,5 +1,7 @@
 //! `GET /management/v1/namespace/{namespace_id}/metadata` against a Postgres catalog.
 
+use std::sync::Arc;
+
 use iceberg::NamespaceIdent;
 use lakekeeper::{
     WarehouseId,
@@ -26,6 +28,7 @@ use lakekeeper::{
     service::{
         CatalogWarehouseOps as _, NamespaceId, WarehouseStatus, WriteTransaction,
         authz::AllowAllAuthorizer,
+        warehouse_cache::{CachedWarehouse, WAREHOUSE_CACHE},
     },
 };
 use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile, random_request_metadata};
@@ -189,6 +192,37 @@ async fn namespace_in_inactive_warehouse_answers_404(pool: PgPool) {
     let (status, body) = get_metadata(&ctx, *namespace_id).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["type"], "NoSuchNamespaceException");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn metadata_skips_stale_inactive_warehouse_cache(pool: PgPool) {
+    let (ctx, warehouse_id, _) = setup(pool).await;
+    let namespace_id = create_namespace(&ctx, warehouse_id, "stale_cache").await;
+
+    let active = PostgresBackend::get_warehouse_by_id(
+        warehouse_id,
+        WarehouseStatus::active(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .expect("read warehouse")
+    .expect("warehouse is active");
+    let mut inactive = active.as_ref().clone();
+    inactive.status = WarehouseStatus::Inactive;
+    WAREHOUSE_CACHE
+        .insert(
+            warehouse_id,
+            CachedWarehouse {
+                warehouse: Arc::new(inactive),
+            },
+        )
+        .await;
+
+    let (status, body) = get_metadata(&ctx, *namespace_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], namespace_id.to_string());
+    assert_eq!(body["namespace"], json!(["stale_cache"]));
+    assert_eq!(body["warehouse-id"], warehouse_id.to_string());
 }
 
 #[lakekeeper_storage_postgres::db_test]

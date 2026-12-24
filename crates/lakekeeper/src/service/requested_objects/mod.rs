@@ -12,8 +12,8 @@
 //! - A warehouse or namespace loaded with a tabular is brought up to the versions that
 //!   tabular carries, and a tabular's namespace that was not loaded with it loads by id.
 //!   Other loads of a warehouse or namespace take the `CachePolicy` the route passes.
-//! - The `CachePolicy` of a resolve that names a namespace is the namespace's. The warehouse
-//!   above that namespace loads through the cache.
+//! - The `CachePolicy` of a resolve that names a namespace applies to both the namespace and
+//!   the active warehouse above it.
 //! - They run inside the block whose result the record call records, so a failing store is
 //!   recorded.
 //! - They never run inside an open transaction.
@@ -132,8 +132,7 @@ pub async fn resolve_warehouse_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
 }
 
 /// The namespace `namespace` of the active warehouse `warehouse_id`, with its parents. The
-/// warehouse and the namespace load at the same time: the namespace with `cache_policy`, the
-/// warehouse through the cache.
+/// warehouse and the namespace load at the same time with `cache_policy`.
 ///
 /// # Errors
 /// The store's error if it cannot read the warehouse or the namespace.
@@ -147,8 +146,7 @@ pub async fn resolve_namespace_by_name<A: Authorizer + Clone, C: CatalogStore, S
 }
 
 /// The namespace `namespace_id` of the active warehouse `warehouse_id`, with its parents.
-/// The warehouse and the namespace load at the same time: the namespace with `cache_policy`,
-/// the warehouse through the cache.
+/// The warehouse and the namespace load at the same time with `cache_policy`.
 ///
 /// # Errors
 /// The store's error if it cannot read the warehouse or the namespace.
@@ -208,7 +206,7 @@ async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStor
     requested: NamespaceIdentOrId,
 ) -> Resolved<NamespaceDecisionScope> {
     let (warehouse, namespace) = tokio::join!(
-        load_warehouse(state, CachePolicy::Use, warehouse_id),
+        load_warehouse(state, cache_policy, warehouse_id),
         C::get_namespace_cache_aware(
             warehouse_id,
             requested.clone(),
