@@ -1009,10 +1009,9 @@ async fn read_running_table_tasks(
             -- Never null for a task on a table.
             t.warehouse_id AS "warehouse_id!",
             t.entity_id AS "table_id!",
-            -- The heartbeat timeout as in `fail_timed_out_attempt`, from now.
-            t.last_heartbeat_at
-                + COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat)
-                - now() AS "heartbeat_expires_in!"
+            -- The time left until the heartbeat timeout of `fail_timed_out_attempt`.
+            COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat)
+                - (now() - t.last_heartbeat_at) AS "heartbeat_expires_in!"
         FROM task t
         JOIN queue q ON q.name = t.queue_name
         LEFT JOIN LATERAL (
@@ -1028,9 +1027,8 @@ async fn read_running_table_tasks(
         -- Repeats the join on the names, so that `task_queue_name_status_idx` finds them.
         WHERE t.queue_name = ANY($2) AND t.status IN ('running', 'should-stop')
             AND t.entity_type = 'table'
-            AND t.last_heartbeat_at
-                + COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat)
-                > now()
+            AND now() - t.last_heartbeat_at
+                < COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat)
         "#,
         &current_names as &[&str],
         &names,
@@ -6756,6 +6754,68 @@ mod test {
         );
     }
 
+    /// A heartbeat timeout that ends after the latest timestamp Postgres can store.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn running_table_tasks_accept_the_longest_stored_heartbeat_timeout(pool: PgPool) {
+        use chrono::SubsecRound;
+
+        // The longest timeout the management API stores: the whole seconds in `i64::MAX`
+        // microseconds.
+        let timeout_seconds = i64::MAX / 1_000_000;
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let q = generate_tq_name();
+        let mut conn = pool.acquire().await.unwrap();
+        set_task_queue_config(
+            &mut conn,
+            &q,
+            project_id.clone(),
+            Some(warehouse_id),
+            &SetTaskQueueConfigRequest {
+                queue_config: QueueConfig::from_json(serde_json::json!({})),
+                max_seconds_since_last_heartbeat: Some(timeout_seconds),
+            },
+        )
+        .await
+        .unwrap();
+        let last_heartbeat_at = Utc::now().trunc_subsecs(6) - chrono::Duration::minutes(1);
+        let table_id = TableId::new_random();
+        let task = queue_task(
+            &mut conn,
+            &q,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            in_warehouse(warehouse_id, WarehouseTaskEntityId::Table { table_id }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_picked(&pool, task, "running", last_heartbeat_at).await;
+
+        let mut transaction = pool.begin().await.unwrap();
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        let tasks = read_running_table_tasks(&mut transaction, &[queue(&q, &[])])
+            .await
+            .unwrap();
+        transaction.rollback().await.unwrap();
+
+        let heartbeat_expires_in =
+            chrono::Duration::seconds(timeout_seconds) - (now - last_heartbeat_at);
+        assert_eq!(
+            tasks,
+            vec![RunningTableTask {
+                queue_name: q.clone(),
+                warehouse_id,
+                table_id,
+                heartbeat_expires_in: heartbeat_expires_in.to_std().unwrap(),
+            }]
+        );
+    }
+
     #[lakekeeper_storage_postgres::db_test]
     async fn running_table_tasks_include_legacy_queue_names(pool: PgPool) {
         use chrono::SubsecRound;
@@ -7083,9 +7143,8 @@ mod test {
                  AS q(queue_name, name, default_max_time_since_last_heartbeat) \
              ) \
              SELECT q.queue_name, t.warehouse_id, t.entity_id, \
-             t.last_heartbeat_at \
-                 + COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat) \
-                 - now() \
+             COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat) \
+                 - (now() - t.last_heartbeat_at) \
              FROM task t \
              JOIN queue q ON q.name = t.queue_name \
              LEFT JOIN LATERAL ( \
@@ -7097,9 +7156,8 @@ mod test {
              ) tc ON true \
              WHERE t.queue_name = ANY($2) AND t.status IN ('running', 'should-stop') \
              AND t.entity_type = 'table' \
-             AND t.last_heartbeat_at \
-                 + COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat) \
-                 > now()",
+             AND now() - t.last_heartbeat_at \
+                 < COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat)",
             "('{compaction}', '{compaction}', '{5 minutes}')",
         )
         .await;
