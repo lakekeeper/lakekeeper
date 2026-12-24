@@ -200,13 +200,9 @@ where
         Self::task_queue_oldest_due_impl(request, state).await
     }
 
-    /// The tasks of the request's queue that work on a table, are running or asked to stop, and
-    /// whose heartbeat has not timed out.
-    #[tracing::instrument(
-        name = "catalog_running_table_tasks",
-        skip(request, state),
-        fields(queue_name = %request.queue_name)
-    )]
+    /// The tasks of the request's queues that work on a table, are running or asked to stop,
+    /// and whose heartbeat has not timed out.
+    #[tracing::instrument(name = "catalog_running_table_tasks", skip(request, state))]
     async fn running_table_tasks(
         request: RunningTableTasksRequest<'_>,
         state: Self::State,

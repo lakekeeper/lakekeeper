@@ -1,15 +1,15 @@
 //! Labels that `loadTable` shows on a table while a task of a queue with a
 //! [`TaskConfig::running_label`](super::TaskConfig::running_label) works on it.
 
-#[cfg(feature = "router")]
-use std::time::Duration;
 use std::{
     collections::HashMap,
     sync::{Arc, PoisonError, RwLock},
+    time::Duration,
 };
 
 #[cfg(feature = "router")]
 use futures::future::BoxFuture;
+use tokio::time::Instant;
 
 use super::TaskQueueName;
 #[cfg(feature = "router")]
@@ -23,12 +23,12 @@ use crate::{
 };
 use crate::{WarehouseId, service::TableId};
 
-/// How often [`RunningLabelSampler`] reads the running tasks of each queue, and the longest each
-/// read may run on the server.
+/// How often [`RunningLabelSampler`] reads the running tasks, and the longest a read may run in
+/// the database.
 #[cfg(feature = "router")]
 const RUNNING_LABEL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
-/// How long [`RunningLabelSampler`] waits for the read of one queue: the statement timeout
+/// How long [`RunningLabelSampler`] waits for a read: the statement timeout
 /// ([`RUNNING_LABEL_REFRESH_INTERVAL`]) plus one second to get a connection.
 #[cfg(feature = "router")]
 const RUNNING_LABEL_READ_DEADLINE: Duration =
@@ -36,48 +36,65 @@ const RUNNING_LABEL_READ_DEADLINE: Duration =
 
 #[cfg(feature = "router")]
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "Reading the running tasks of the queue `{0}` took longer than {RUNNING_LABEL_READ_DEADLINE:?}"
-)]
-struct ReadTimedOut(&'static TaskQueueName);
+#[error("Reading the running tasks took longer than {RUNNING_LABEL_READ_DEADLINE:?}")]
+struct ReadTimedOut;
+
+#[cfg(feature = "router")]
+#[derive(Debug, thiserror::Error)]
+#[error("The catalog returned a running task of the queue `{0}`, which the read did not ask for")]
+struct UnrequestedQueue(TaskQueueName);
 
 /// Which tasks [`crate::service::CatalogTaskOps::running_table_tasks`] reads.
 #[derive(Debug, Clone, typed_builder::TypedBuilder)]
 pub struct RunningTableTasksRequest<'a> {
+    /// The queues whose tasks are read, in one read.
+    pub queues: &'a [RunningTableTasksQueue<'a>],
+    /// The read fails after this time.
+    pub statement_timeout: Duration,
+}
+
+/// A queue whose tasks a [`RunningTableTasksRequest`] reads.
+#[derive(Debug, Clone, typed_builder::TypedBuilder)]
+pub struct RunningTableTasksQueue<'a> {
     pub queue_name: &'a TaskQueueName,
     /// Earlier names of the queue; their tasks are read too.
     #[builder(default)]
-    pub legacy_queue_names: &'a [&'static TaskQueueName],
+    pub legacy_queue_names: &'a [&'a TaskQueueName],
     /// Used where no task configuration of the queue sets a heartbeat timeout.
     pub default_max_time_since_last_heartbeat: chrono::Duration,
-    /// The read fails after this time.
-    pub statement_timeout: std::time::Duration,
 }
 
 /// A task that works on a table, running or asked to stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningTableTask {
+    /// The `queue_name` of the task's [`RunningTableTasksQueue`], also for a task stored under
+    /// an earlier name.
+    pub queue_name: TaskQueueName,
     pub warehouse_id: WarehouseId,
     pub table_id: TableId,
-    /// When the heartbeat times out, unless the worker sends another.
-    pub heartbeat_expires_at: chrono::DateTime<chrono::Utc>,
+    /// The time from the read until the heartbeat times out, unless the worker sends another.
+    /// Measured on the clock that stamps the heartbeats, such as the database clock: the clock
+    /// of this process may differ.
+    pub heartbeat_expires_in: Duration,
 }
 
-/// The running label of one queue, and the tables its tasks work on, each with the latest time
-/// a heartbeat of its tasks on that table times out.
+/// The running labels of tables from one read.
 #[derive(Debug)]
-struct QueueRunningLabel {
-    label: String,
-    tables: HashMap<(WarehouseId, TableId), chrono::DateTime<chrono::Utc>>,
+struct LastRead {
+    /// When the read returned.
+    read_at: Instant,
+    /// For each table, the running labels of its tasks, each with how long after `read_at` the
+    /// heartbeat of its task times out.
+    tables: HashMap<(WarehouseId, TableId), Vec<(String, Duration)>>,
 }
 
-/// The running labels of tables, as last read for each queue. Clones share the labels.
+/// The running labels of tables, as last read. Clones share the labels.
 ///
 /// The sampler of each process that serves the API fills it, unless the process starts in
 /// read-only maintenance. Tests fill it with `refresh_running_task_labels`.
 #[derive(Clone, Debug, Default)]
 pub struct RunningTaskLabels {
-    queues: Arc<RwLock<HashMap<&'static TaskQueueName, QueueRunningLabel>>>,
+    last_read: Arc<RwLock<Option<LastRead>>>,
 }
 
 impl RunningTaskLabels {
@@ -88,55 +105,52 @@ impl RunningTaskLabels {
         &self,
         warehouse_id: WarehouseId,
         table_id: TableId,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Instant,
     ) -> Vec<String> {
-        let mut labels: Vec<_> = self
-            .queues
+        let last_read = self
+            .last_read
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter(|queue| {
-                queue
-                    .tables
-                    .get(&(warehouse_id, table_id))
-                    .is_some_and(|expires_at| *expires_at > now)
-            })
-            .map(|queue| queue.label.clone())
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(last_read) = last_read.as_ref() else {
+            return Vec::new();
+        };
+        let since_read = now.saturating_duration_since(last_read.read_at);
+        let mut labels: Vec<_> = last_read
+            .tables
+            .get(&(warehouse_id, table_id))
+            .into_iter()
+            .flatten()
+            .filter(|(_, heartbeat_expires_in)| *heartbeat_expires_in > since_read)
+            .map(|(label, _)| label.clone())
             .collect();
         labels.sort_unstable();
         labels.dedup();
         labels
     }
 
-    /// Replaces the labels of `queue_name` with `label` on the tables of `tasks`.
+    /// Replaces the labels with `entries`, each a label and the task it comes from, of a read
+    /// that returned at `read_at`.
     #[cfg(any(test, feature = "router"))]
-    pub(crate) fn replace_queue(
-        &self,
-        queue_name: &'static TaskQueueName,
-        label: String,
-        tasks: Vec<RunningTableTask>,
-    ) {
-        let mut tables = HashMap::with_capacity(tasks.len());
-        for task in tasks {
+    pub(crate) fn replace(&self, read_at: Instant, entries: Vec<(String, RunningTableTask)>) {
+        let mut tables: HashMap<_, Vec<_>> = HashMap::new();
+        for (label, task) in entries {
             tables
                 .entry((task.warehouse_id, task.table_id))
-                .and_modify(|expires_at: &mut chrono::DateTime<chrono::Utc>| {
-                    *expires_at = (*expires_at).max(task.heartbeat_expires_at);
-                })
-                .or_insert(task.heartbeat_expires_at);
+                .or_default()
+                .push((label, task.heartbeat_expires_in));
         }
-        self.queues
+        *self
+            .last_read
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(queue_name, QueueRunningLabel { label, tables });
+            .unwrap_or_else(PoisonError::into_inner) = Some(LastRead { read_at, tables });
     }
 }
 
 #[cfg(feature = "router")]
 type RunningTableTasksFn = Arc<
-    dyn Fn(
-            RunningLabelTarget,
-        ) -> BoxFuture<'static, Result<Vec<RunningTableTask>, CatalogBackendError>>
+    dyn for<'a> Fn(
+            &'a [RunningLabelTarget],
+        ) -> BoxFuture<'a, Result<Vec<RunningTableTask>, CatalogBackendError>>
         + Send
         + Sync,
 >;
@@ -157,13 +171,23 @@ impl RunningLabelSampler {
     ) -> Self {
         let catalog_state = state.catalog.clone();
         let running_table_tasks: RunningTableTasksFn =
-            Arc::new(move |target: RunningLabelTarget| {
+            Arc::new(move |targets: &[RunningLabelTarget]| {
                 let catalog_state = catalog_state.clone();
                 Box::pin(async move {
+                    let queues: Vec<_> = targets
+                        .iter()
+                        .map(|target| {
+                            RunningTableTasksQueue::builder()
+                                .queue_name(target.queue_name)
+                                .legacy_queue_names(&target.legacy_queue_names)
+                                .default_max_time_since_last_heartbeat(
+                                    target.max_time_since_last_heartbeat,
+                                )
+                                .build()
+                        })
+                        .collect();
                     let request = RunningTableTasksRequest::builder()
-                        .queue_name(target.queue_name)
-                        .legacy_queue_names(&target.legacy_queue_names)
-                        .default_max_time_since_last_heartbeat(target.max_time_since_last_heartbeat)
+                        .queues(&queues)
                         .statement_timeout(RUNNING_LABEL_REFRESH_INTERVAL)
                         .build();
                     C::running_table_tasks(request, catalog_state).await
@@ -183,57 +207,63 @@ impl RunningLabelSampler {
         loop {
             tokio::select! {
                 () = cancellation_token.cancelled() => break,
-                () = async {
+                refreshed = async {
                     ticker.tick().await;
-                    // `refresh` logs each failed read.
-                    let _ = self.refresh().await;
-                } => {}
+                    self.refresh().await
+                } => {
+                    if let Err(error) = refreshed {
+                        tracing::warn!(
+                            ?error,
+                            "Failed to read the running tasks for table labels, keeping the last \
+                             labels"
+                        );
+                    }
+                }
             }
         }
         tracing::info!("Running task label sampler cancelled");
     }
 
-    /// Reads the running table tasks of each queue and replaces the labels of the queue with
-    /// them. A queue whose read fails or passes [`RUNNING_LABEL_READ_DEADLINE`] keeps its last
-    /// labels; the failure is logged.
+    /// Reads the running table tasks of all queues with a running label in one read and
+    /// replaces the labels with them. Reads nothing if no queue has a running label.
     ///
     /// # Errors
-    /// The first failed read, after all queues are read.
+    /// If the read fails or passes [`RUNNING_LABEL_READ_DEADLINE`]. The labels stay as they were.
     async fn refresh(&self) -> Result<(), CatalogBackendError> {
-        let mut first_error = None;
-        for target in self.queues.running_label_targets().await {
-            let (queue_name, label) = (target.queue_name, target.label.clone());
-            let read = (self.running_table_tasks)(target);
-            let read = tokio::time::timeout(RUNNING_LABEL_READ_DEADLINE, read)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(CatalogBackendError::new_unexpected(ReadTimedOut(
-                        queue_name,
-                    )))
-                });
-            match read {
-                Ok(tasks) => self.labels.replace_queue(queue_name, label, tasks),
-                Err(error) => {
-                    tracing::warn!(
-                        %queue_name,
-                        ?error,
-                        "Failed to read the running tasks of the queue for table labels, keeping \
-                         its last labels"
-                    );
-                    first_error.get_or_insert(error);
-                }
-            }
+        let targets = self.queues.running_label_targets().await;
+        if targets.is_empty() {
+            return Ok(());
         }
-        first_error.map_or(Ok(()), Err)
+        let read = (self.running_table_tasks)(&targets);
+        let tasks = tokio::time::timeout(RUNNING_LABEL_READ_DEADLINE, read)
+            .await
+            .unwrap_or_else(|_| Err(CatalogBackendError::new_unexpected(ReadTimedOut)))?;
+        // Taken after the read, so a slow read keeps a label longer, not shorter.
+        let read_at = Instant::now();
+        let entries = tasks
+            .into_iter()
+            .map(|task| {
+                let target = targets
+                    .iter()
+                    .find(|target| *target.queue_name == task.queue_name)
+                    .ok_or_else(|| {
+                        CatalogBackendError::new_unexpected(UnrequestedQueue(
+                            task.queue_name.clone(),
+                        ))
+                    })?;
+                Ok((target.label.clone(), task))
+            })
+            .collect::<Result<_, CatalogBackendError>>()?;
+        self.labels.replace(read_at, entries);
+        Ok(())
     }
 }
 
 /// Reads the running table tasks once into the running labels of `state`, as the sampler of an
-/// API process does every [`RUNNING_LABEL_REFRESH_INTERVAL`]. A queue whose read fails keeps its
-/// labels.
+/// API process does every [`RUNNING_LABEL_REFRESH_INTERVAL`].
 ///
 /// # Errors
-/// The first failed read, after all queues are read.
+/// If the read fails. The labels stay as they were.
 #[cfg(all(feature = "test-utils", feature = "router"))]
 pub async fn refresh_running_task_labels<A: Authorizer, C: CatalogStore, S: SecretStore>(
     state: &State<A, C, S>,
@@ -249,25 +279,20 @@ mod tests {
 
     static QUEUE_A: LazyLock<TaskQueueName> = LazyLock::new(|| "a".into());
     static QUEUE_B: LazyLock<TaskQueueName> = LazyLock::new(|| "b".into());
-    static QUEUE_C: LazyLock<TaskQueueName> = LazyLock::new(|| "c".into());
 
-    /// 2026-01-01 at `hour`:`minute` UTC.
-    fn at(hour: u32, minute: u32) -> chrono::DateTime<chrono::Utc> {
-        chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
-            .and_then(|date| date.and_hms_opt(hour, minute, 0))
-            .unwrap()
-            .and_utc()
-    }
+    const SECOND: Duration = Duration::from_secs(1);
 
     fn task(
+        queue_name: &TaskQueueName,
         warehouse_id: WarehouseId,
         table_id: TableId,
-        heartbeat_expires_at: chrono::DateTime<chrono::Utc>,
+        heartbeat_expires_in: Duration,
     ) -> RunningTableTask {
         RunningTableTask {
+            queue_name: queue_name.clone(),
             warehouse_id,
             table_id,
-            heartbeat_expires_at,
+            heartbeat_expires_in,
         }
     }
 
@@ -275,59 +300,53 @@ mod tests {
     fn labels_of_ignores_expired_heartbeats() {
         let (warehouse_id, table_id) = (WarehouseId::new_random(), TableId::new_random());
         let labels = RunningTaskLabels::default();
-        labels.replace_queue(
-            &QUEUE_A,
-            "lakekeeper.a.running".to_string(),
-            vec![task(warehouse_id, table_id, at(10, 1))],
+        let read_at = Instant::now();
+        assert_eq!(
+            labels.labels_of(warehouse_id, table_id, read_at),
+            Vec::<String>::new()
         );
 
+        labels.replace(
+            read_at,
+            vec![(
+                "lakekeeper.a.running".to_string(),
+                task(&QUEUE_A, warehouse_id, table_id, 60 * SECOND),
+            )],
+        );
         assert_eq!(
-            labels.labels_of(warehouse_id, table_id, at(10, 0)),
+            labels.labels_of(warehouse_id, table_id, read_at + 59 * SECOND),
             vec!["lakekeeper.a.running".to_string()]
         );
         assert_eq!(
-            labels.labels_of(warehouse_id, table_id, at(10, 1)),
+            labels.labels_of(warehouse_id, table_id, read_at + 60 * SECOND),
             Vec::<String>::new()
         );
     }
 
     #[test]
-    fn labels_of_lists_every_queue_on_the_table() {
+    fn labels_of_lists_every_label_on_the_table() {
         let warehouse_id = WarehouseId::new_random();
         let [t, u, unknown] = std::array::from_fn(|_| TableId::new_random());
         let labels = RunningTaskLabels::default();
-        labels.replace_queue(
-            &QUEUE_B,
-            "lakekeeper.b.running".to_string(),
-            vec![task(warehouse_id, t, at(11, 0))],
-        );
-        labels.replace_queue(
-            &QUEUE_A,
-            "lakekeeper.a.running".to_string(),
-            // Two tasks of the queue on a table, for example one under an earlier name of the
-            // queue. The later heartbeat counts, in either order.
+        let read_at = Instant::now();
+        let a = || "lakekeeper.a.running".to_string();
+        let b = || "lakekeeper.b.running".to_string();
+        labels.replace(
+            read_at,
             vec![
-                task(warehouse_id, t, at(11, 0)),
-                task(warehouse_id, t, at(10, 30)),
-                task(warehouse_id, u, at(10, 30)),
-                task(warehouse_id, u, at(11, 0)),
+                (b(), task(&QUEUE_B, warehouse_id, t, 60 * SECOND)),
+                // Two tasks with the same label on a table: the label shows while either
+                // runs, in either order.
+                (a(), task(&QUEUE_A, warehouse_id, t, 60 * SECOND)),
+                (a(), task(&QUEUE_A, warehouse_id, t, 30 * SECOND)),
+                (a(), task(&QUEUE_A, warehouse_id, u, 30 * SECOND)),
+                (a(), task(&QUEUE_A, warehouse_id, u, 60 * SECOND)),
             ],
         );
-        // A queue that shares the label of `a` and has no tasks.
-        labels.replace_queue(&QUEUE_C, "lakekeeper.a.running".to_string(), vec![]);
 
-        let now = at(10, 45);
-        assert_eq!(
-            labels.labels_of(warehouse_id, t, now),
-            vec![
-                "lakekeeper.a.running".to_string(),
-                "lakekeeper.b.running".to_string()
-            ]
-        );
-        assert_eq!(
-            labels.labels_of(warehouse_id, u, now),
-            vec!["lakekeeper.a.running".to_string()]
-        );
+        let now = read_at + 45 * SECOND;
+        assert_eq!(labels.labels_of(warehouse_id, t, now), vec![a(), b()]);
+        assert_eq!(labels.labels_of(warehouse_id, u, now), vec![a()]);
         assert_eq!(
             labels.labels_of(warehouse_id, unknown, now),
             Vec::<String>::new()
@@ -337,18 +356,18 @@ mod tests {
             Vec::<String>::new()
         );
 
-        labels.replace_queue(&QUEUE_A, "lakekeeper.a.running".to_string(), vec![]);
-        assert_eq!(
-            labels.labels_of(warehouse_id, t, now),
-            vec!["lakekeeper.b.running".to_string()]
+        labels.replace(
+            read_at,
+            vec![(b(), task(&QUEUE_B, warehouse_id, t, 60 * SECOND))],
         );
+        assert_eq!(labels.labels_of(warehouse_id, t, now), vec![b()]);
     }
 
     #[cfg(feature = "router")]
     mod sampler {
         use std::sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
         use serde::{Deserialize, Serialize};
@@ -362,9 +381,12 @@ mod tests {
             },
         };
 
+        static QUEUE_WITHOUT_LABEL: LazyLock<TaskQueueName> =
+            LazyLock::new(|| "without-label".into());
+
         /// A task configuration of the queue `$queue` with the running label `$label`.
         macro_rules! config {
-            ($config:ident, $queue:ident, $label:literal) => {
+            ($config:ident, $queue:ident, $label:expr) => {
                 #[derive(Clone, Debug, Serialize, Deserialize)]
                 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
                 struct $config {}
@@ -379,38 +401,45 @@ mod tests {
                     }
 
                     fn running_label() -> Option<&'static str> {
-                        Some($label)
+                        $label
                     }
                 }
             };
         }
-        config!(ConfigA, QUEUE_A, "a");
-        config!(ConfigB, QUEUE_B, "b");
+        config!(ConfigA, QUEUE_A, Some("a"));
+        config!(ConfigB, QUEUE_B, Some("b"));
+        config!(ConfigWithoutLabel, QUEUE_WITHOUT_LABEL, None);
 
         #[derive(Clone, Debug, Serialize, Deserialize)]
         struct Payload {}
         impl TaskData for Payload {}
 
-        /// A sampler of the queues `a` and `b` that reads with `running_table_tasks` into
-        /// `labels`.
-        async fn sampler(
-            running_table_tasks: RunningTableTasksFn,
-            labels: &RunningTaskLabels,
-        ) -> RunningLabelSampler {
-            let registration = |queue_name| QueueRegistration {
+        fn registration(queue_name: &'static TaskQueueName) -> QueueRegistration {
+            QueueRegistration {
                 queue_name,
                 worker_fn: Arc::new(|_| Box::pin(async {})),
                 num_workers: 0,
                 scope: QueueScope::Warehouse,
                 user_scheduling: UserScheduling::Disabled,
                 user_configuration: UserConfiguration::Enabled,
-            };
+            }
+        }
+
+        /// A sampler of the queues `a`, `b` and `without-label` that reads with
+        /// `running_table_tasks` into `labels`.
+        async fn sampler(
+            running_table_tasks: RunningTableTasksFn,
+            labels: &RunningTaskLabels,
+        ) -> RunningLabelSampler {
             let registry = TaskQueueRegistry::new();
             registry
                 .register_queue::<ConfigA, Payload>(registration(&QUEUE_A))
                 .await;
             registry
                 .register_queue::<ConfigB, Payload>(registration(&QUEUE_B))
+                .await;
+            registry
+                .register_queue::<ConfigWithoutLabel, Payload>(registration(&QUEUE_WITHOUT_LABEL))
                 .await;
             RunningLabelSampler {
                 queues: registry.registered_task_queues(),
@@ -419,102 +448,126 @@ mod tests {
             }
         }
 
-        /// A read that fails or passes the deadline keeps the labels of its queue, the queue
-        /// after it is still read, and `refresh` returns the error.
+        fn queue_names(targets: &[RunningLabelTarget]) -> Vec<&'static TaskQueueName> {
+            targets.iter().map(|target| target.queue_name).collect()
+        }
+
+        /// One read covers both queues with a label. A read that fails or passes the deadline
+        /// keeps the labels until the heartbeats of the last read time out, and `refresh`
+        /// returns the error.
         #[tokio::test(start_paused = true)]
-        async fn a_failed_or_hanging_read_keeps_the_labels_of_its_queue() {
+        async fn a_failed_or_hanging_read_keeps_the_labels() {
             let (warehouse_id, table_id) = (WarehouseId::new_random(), TableId::new_random());
             let database_down =
                 || CatalogBackendError::new_unexpected(std::io::Error::other("database down"));
-            let [a_fails, a_hangs, b_runs] =
-                std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let [fails, hangs] = std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
             let running_table_tasks: RunningTableTasksFn = {
-                let [a_fails, a_hangs, b_runs] = [&a_fails, &a_hangs, &b_runs].map(Arc::clone);
-                Arc::new(move |target: RunningLabelTarget| {
-                    let [a_fails, a_hangs, b_runs] =
-                        [&a_fails, &a_hangs, &b_runs].map(|flag| flag.load(Ordering::SeqCst));
+                let reads = Arc::clone(&reads);
+                let [fails, hangs] = [&fails, &hangs].map(Arc::clone);
+                Arc::new(move |targets: &[RunningLabelTarget]| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(queue_names(targets), vec![&*QUEUE_A, &*QUEUE_B]);
+                    let [fails, hangs] = [&fails, &hangs].map(|flag| flag.load(Ordering::SeqCst));
                     Box::pin(async move {
-                        let running = vec![task(warehouse_id, table_id, at(10, 1))];
-                        match target.queue_name.as_str() {
-                            "a" if a_hangs => std::future::pending().await,
-                            "a" if a_fails => Err(database_down()),
-                            "a" => Ok(running),
-                            _ if b_runs => Ok(running),
-                            _ => Ok(vec![]),
+                        if hangs {
+                            std::future::pending().await
+                        } else if fails {
+                            Err(database_down())
+                        } else {
+                            Ok(vec![
+                                task(&QUEUE_A, warehouse_id, table_id, 60 * SECOND),
+                                task(&QUEUE_B, warehouse_id, table_id, 60 * SECOND),
+                            ])
                         }
                     })
                 })
             };
             let labels = RunningTaskLabels::default();
             let sampler = sampler(running_table_tasks, &labels).await;
-            let labels_of_the_table = |now| labels.labels_of(warehouse_id, table_id, now);
+            let read_at = Instant::now();
+            let labels_of_the_table = || labels.labels_of(warehouse_id, table_id, Instant::now());
             let both = vec![
                 "lakekeeper.a.running".to_string(),
                 "lakekeeper.b.running".to_string(),
             ];
 
-            b_runs.store(true, Ordering::SeqCst);
             assert_eq!(sampler.refresh().await, Ok(()));
-            assert_eq!(labels_of_the_table(at(10, 0)), both);
+            assert_eq!(labels_of_the_table(), both);
 
-            a_fails.store(true, Ordering::SeqCst);
-            b_runs.store(false, Ordering::SeqCst);
+            fails.store(true, Ordering::SeqCst);
             assert_eq!(sampler.refresh().await, Err(database_down()));
-            assert_eq!(
-                labels_of_the_table(at(10, 0)),
-                vec!["lakekeeper.a.running".to_string()]
-            );
-            assert_eq!(labels_of_the_table(at(10, 1)), Vec::<String>::new());
+            assert_eq!(labels_of_the_table(), both);
 
-            a_hangs.store(true, Ordering::SeqCst);
-            b_runs.store(true, Ordering::SeqCst);
-            let started = tokio::time::Instant::now();
+            hangs.store(true, Ordering::SeqCst);
+            let started = Instant::now();
             let hung = tokio::time::timeout(Duration::from_secs(60), sampler.refresh())
                 .await
-                .expect("the read of `a` ends at the deadline");
+                .expect("the read ends at the deadline");
             assert_eq!(started.elapsed(), RUNNING_LABEL_READ_DEADLINE);
+            assert_eq!(hung, Err(CatalogBackendError::new_unexpected(ReadTimedOut)));
+            assert_eq!(labels_of_the_table(), both);
+            assert_eq!(reads.load(Ordering::SeqCst), 3);
+            // The kept labels still go when the heartbeats of the last read time out.
             assert_eq!(
-                hung,
-                Err(CatalogBackendError::new_unexpected(ReadTimedOut(&QUEUE_A)))
+                labels.labels_of(warehouse_id, table_id, read_at + 60 * SECOND),
+                Vec::<String>::new()
             );
-            assert_eq!(labels_of_the_table(at(10, 0)), both);
         }
 
-        /// Reads of two queues that together take longer than [`RUNNING_LABEL_READ_DEADLINE`]
-        /// both replace the labels of their queues.
+        /// A label goes when the heartbeat of its task times out, counted on the clock of this
+        /// process from the end of the read.
         #[tokio::test(start_paused = true)]
-        async fn slow_reads_of_two_queues_both_count() {
+        async fn a_label_goes_when_the_heartbeat_times_out_after_the_read() {
             let (warehouse_id, table_id) = (WarehouseId::new_random(), TableId::new_random());
-            let read_time = RUNNING_LABEL_READ_DEADLINE * 3 / 5;
             let running_table_tasks: RunningTableTasksFn =
-                Arc::new(move |_: RunningLabelTarget| {
+                Arc::new(move |_: &[RunningLabelTarget]| {
                     Box::pin(async move {
-                        tokio::time::sleep(read_time).await;
-                        Ok(vec![task(warehouse_id, table_id, at(10, 1))])
+                        tokio::time::sleep(SECOND).await;
+                        Ok(vec![task(&QUEUE_A, warehouse_id, table_id, 60 * SECOND)])
                     })
                 });
             let labels = RunningTaskLabels::default();
-            let cancellation_token = CancellationToken::new();
-            let run = tokio::spawn(
-                sampler(running_table_tasks, &labels)
-                    .await
-                    .run(cancellation_token.clone()),
-            );
-
-            tokio::time::sleep(read_time * 2 + Duration::from_millis(1)).await;
-            assert_eq!(
-                labels.labels_of(warehouse_id, table_id, at(10, 0)),
-                vec![
-                    "lakekeeper.a.running".to_string(),
-                    "lakekeeper.b.running".to_string()
-                ]
-            );
-
-            cancellation_token.cancel();
-            tokio::time::timeout(Duration::from_secs(60), run)
+            let started = Instant::now();
+            sampler(running_table_tasks, &labels)
                 .await
-                .expect("cancelling ends `run`")
+                .refresh()
+                .await
                 .unwrap();
+
+            assert_eq!(
+                labels.labels_of(warehouse_id, table_id, started + 60 * SECOND),
+                vec!["lakekeeper.a.running".to_string()]
+            );
+            assert_eq!(
+                labels.labels_of(warehouse_id, table_id, started + 61 * SECOND),
+                Vec::<String>::new()
+            );
+        }
+
+        /// Without a queue with a running label, `refresh` reads nothing.
+        #[tokio::test(start_paused = true)]
+        async fn no_queue_with_a_label_reads_nothing() {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let running_table_tasks: RunningTableTasksFn = {
+                let reads = Arc::clone(&reads);
+                Arc::new(move |_: &[RunningLabelTarget]| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(vec![]) })
+                })
+            };
+            let registry = TaskQueueRegistry::new();
+            registry
+                .register_queue::<ConfigWithoutLabel, Payload>(registration(&QUEUE_WITHOUT_LABEL))
+                .await;
+            let sampler = RunningLabelSampler {
+                queues: registry.registered_task_queues(),
+                running_table_tasks,
+                labels: RunningTaskLabels::default(),
+            };
+
+            assert_eq!(sampler.refresh().await, Ok(()));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
         }
 
         /// `run` reads at once and then every interval, each read replacing the labels, until
@@ -525,10 +578,9 @@ mod tests {
             let running = Arc::new(AtomicBool::new(true));
             let running_table_tasks: RunningTableTasksFn = {
                 let running = Arc::clone(&running);
-                Arc::new(move |target: RunningLabelTarget| {
-                    let tasks = if running.load(Ordering::SeqCst) && *target.queue_name == *QUEUE_A
-                    {
-                        vec![task(warehouse_id, table_id, at(10, 1))]
+                Arc::new(move |_: &[RunningLabelTarget]| {
+                    let tasks = if running.load(Ordering::SeqCst) {
+                        vec![task(&QUEUE_A, warehouse_id, table_id, 60 * SECOND)]
                     } else {
                         vec![]
                     };
@@ -542,7 +594,7 @@ mod tests {
                     .await
                     .run(cancellation_token.clone()),
             );
-            let labels_of_the_table = || labels.labels_of(warehouse_id, table_id, at(10, 0));
+            let labels_of_the_table = || labels.labels_of(warehouse_id, table_id, Instant::now());
 
             // The first tick is at once.
             tokio::time::sleep(Duration::from_millis(1)).await;

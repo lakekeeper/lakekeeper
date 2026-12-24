@@ -59,7 +59,8 @@ pub(crate) fn build_table_labels(
     let table_id = scope.tabular().tabular_id;
     let labels = build_labels_from_tags(scope.tags(), namespace, TabularId::Table(table_id))?;
     let warehouse_id = namespace.namespace.warehouse_id();
-    let running = running_task_labels.labels_of(warehouse_id, table_id, chrono::Utc::now());
+    let running =
+        running_task_labels.labels_of(warehouse_id, table_id, tokio::time::Instant::now());
     Ok(with_running_task_labels(labels, running))
 }
 

@@ -36,7 +36,9 @@ pub use queue_metrics::record_timed_out_attempt;
 pub(crate) use running_labels::RunningLabelSampler;
 #[cfg(all(feature = "test-utils", feature = "router"))]
 pub use running_labels::refresh_running_task_labels;
-pub use running_labels::{RunningTableTask, RunningTableTasksRequest, RunningTaskLabels};
+pub use running_labels::{
+    RunningTableTask, RunningTableTasksQueue, RunningTableTasksRequest, RunningTaskLabels,
+};
 pub use task_queues_runner::{TaskQueueWorkerFn, TaskQueuesRunner};
 pub use task_registry::{
     ConfigCheckFn, QueueApiConfig, QueueRegistration, QueueScope, RegisteredTaskQueues,
