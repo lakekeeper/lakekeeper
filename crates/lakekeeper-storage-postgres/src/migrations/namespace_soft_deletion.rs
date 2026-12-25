@@ -339,6 +339,19 @@ async fn test_task_entity_type_and_checks_accept_namespace_deletion_batch(pool: 
         &mut conn,
         Uuid::new_v4(),
         &project_id,
+        Some(warehouse_id),
+        "namespace-deletion-batch",
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_check_violation(&err, "task_entity_check");
+
+    let err = insert_task_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
         None,
         "namespace-deletion-batch",
         Some(Uuid::new_v4()),
@@ -360,6 +373,19 @@ async fn test_task_entity_type_and_checks_accept_namespace_deletion_batch(pool: 
     .await
     .unwrap_err();
     assert_check_violation(&err, "task_entity_check");
+
+    // A project task may carry its schedule id in entity_id, but still has no entity_name.
+    insert_task_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        None,
+        "project",
+        Some(Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap();
 
     insert_task_log_row(
         &mut conn,
@@ -390,6 +416,19 @@ async fn test_task_entity_type_and_checks_accept_namespace_deletion_batch(pool: 
         &mut conn,
         Uuid::new_v4(),
         &project_id,
+        Some(warehouse_id),
+        "namespace-deletion-batch",
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_check_violation(&err, "task_log_entity_check");
+
+    let err = insert_task_log_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
         None,
         "namespace-deletion-batch",
         Some(Uuid::new_v4()),
@@ -411,6 +450,18 @@ async fn test_task_entity_type_and_checks_accept_namespace_deletion_batch(pool: 
     .await
     .unwrap_err();
     assert_check_violation(&err, "task_log_entity_check");
+
+    insert_task_log_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        None,
+        "project",
+        Some(Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap();
 
     let api_endpoint_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_enum WHERE enumtypid = 'api_endpoints'::regtype",

@@ -1,5 +1,8 @@
 -- Namespace soft deletion tasks: allow tasks for a namespace deletion batch.
 
+-- The checks and partial index below reference the old entity_type values, so they are
+-- dropped before the enum swap and recreated with the same predicates afterwards.
+
 ALTER TABLE task
     DROP CONSTRAINT IF EXISTS task_warehouse_id_check,
     DROP CONSTRAINT IF EXISTS task_entity_check;
@@ -26,6 +29,7 @@ CREATE INDEX task_warehouse_entity_id_queue_idx
     ON task (warehouse_id, entity_id, queue_name)
     WHERE entity_type IN ('table', 'view', 'generic-table');
 
+-- The entity checks keep the NOT VALID state from 20261015120000; they still apply to new rows.
 ALTER TABLE task
     ADD CONSTRAINT task_warehouse_id_check CHECK (
         (entity_type = 'project' AND warehouse_id IS NULL)
@@ -35,12 +39,12 @@ ALTER TABLE task
     ),
     ADD CONSTRAINT task_entity_check CHECK (
         (entity_type IN ('project', 'warehouse')
-            AND entity_id IS NULL AND entity_name IS NULL)
+            AND entity_name IS NULL)
         OR (entity_type IN ('table', 'view', 'generic-table')
             AND entity_id IS NOT NULL AND entity_name IS NOT NULL)
         OR (entity_type = 'namespace-deletion-batch'
             AND entity_id IS NOT NULL AND entity_name IS NULL)
-    );
+    ) NOT VALID;
 
 ALTER TABLE task_log
     ADD CONSTRAINT task_log_warehouse_id_check CHECK (
@@ -51,9 +55,9 @@ ALTER TABLE task_log
     ),
     ADD CONSTRAINT task_log_entity_check CHECK (
         (entity_type IN ('project', 'warehouse')
-            AND entity_id IS NULL AND entity_name IS NULL)
+            AND entity_name IS NULL)
         OR (entity_type IN ('table', 'view', 'generic-table')
             AND entity_id IS NOT NULL AND entity_name IS NOT NULL)
         OR (entity_type = 'namespace-deletion-batch'
             AND entity_id IS NOT NULL AND entity_name IS NULL)
-    );
+    ) NOT VALID;
