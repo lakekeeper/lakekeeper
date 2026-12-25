@@ -7116,7 +7116,7 @@ mod test {
     }
 
     /// The read of the running table tasks finds the queue and the statuses in
-    /// `task_queue_name_status_idx`, and the configuration by the names of each queue in the
+    /// `task_queue_name_status_idx`, and the configurations of the task's warehouse in the
     /// unique key of `task_config`, also in a generic plan.
     #[lakekeeper_storage_postgres::db_test]
     async fn test_running_table_tasks_read_the_queue_status_index(pool: PgPool) {
@@ -7174,8 +7174,16 @@ mod test {
         );
         assert!(
             plan.contains(
-                "Index Cond: ((project_id = t.project_id) AND (warehouse_id = t.warehouse_id) AND \
-                 (queue_name = ANY ((array_agg(q.name) OVER (?)))))"
+                "Index Scan using task_config_project_id_warehouse_id_queue_name_key \
+                 on task_config cfg"
+            ),
+            "{plan}"
+        );
+        // Depending on the Postgres version, the queue names are part of this condition or
+        // filter the configurations of the warehouse.
+        assert!(
+            plan.contains(
+                "Index Cond: ((project_id = t.project_id) AND (warehouse_id = t.warehouse_id)"
             ),
             "{plan}"
         );
