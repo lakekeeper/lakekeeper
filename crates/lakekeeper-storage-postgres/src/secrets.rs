@@ -13,9 +13,61 @@ use sqlx::PgPool;
 use super::ReadWrite;
 use crate::config::CONFIG;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SecretsState {
     read_write: ReadWrite,
+    current_key: String,
+    previous_key: Option<String>,
+}
+
+impl std::fmt::Debug for SecretsState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretsState")
+            .field("read_write", &self.read_write)
+            .field("current_key", &"<REDACTED>")
+            .field(
+                "previous_key",
+                &self.previous_key.as_ref().map(|_| "<REDACTED>"),
+            )
+            .finish()
+    }
+}
+
+struct SecretRow {
+    secret: Option<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn fetch_secret_row(
+    pool: &PgPool,
+    secret_id: SecretId,
+    encryption_key: &str,
+) -> Result<Option<SecretRow>, sqlx::Error> {
+    sqlx::query_as!(
+        SecretRow,
+        r#"
+            SELECT 
+                pgp_sym_decrypt(secret, $2, 'cipher-algo=aes256') as secret,
+                created_at,
+                updated_at
+            FROM secret
+            WHERE secret_id = $1
+            "#,
+        secret_id.as_uuid(),
+        encryption_key
+    )
+    .fetch_optional(pool)
+    .await
+}
+
+fn secret_fetch_error(secret_id: SecretId, error: sqlx::Error) -> ErrorModel {
+    ErrorModel::builder()
+        .code(StatusCode::INTERNAL_SERVER_ERROR.into())
+        .message("Error fetching secret".to_string())
+        .r#type("SecretFetchError".to_string())
+        .stack(vec![format!("secret_id: {secret_id}"), error.to_string()])
+        .build()
 }
 
 #[async_trait]
@@ -32,8 +84,25 @@ impl HealthExt for SecretsState {
 impl SecretsState {
     #[must_use]
     pub fn from_pools(read_pool: PgPool, write_pool: PgPool) -> Self {
+        Self::from_pools_with_keys(
+            read_pool,
+            write_pool,
+            CONFIG.pg_encryption_key.clone(),
+            CONFIG.pg_encryption_key_previous.clone(),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn from_pools_with_keys(
+        read_pool: PgPool,
+        write_pool: PgPool,
+        current_key: String,
+        previous_key: Option<String>,
+    ) -> Self {
         Self {
             read_write: ReadWrite::from_pools(read_pool, write_pool),
+            current_key,
+            previous_key: previous_key.filter(|key| !key.is_empty()),
         }
     }
 
@@ -55,35 +124,14 @@ impl SecretStore for SecretsState {
         &self,
         secret_id: SecretId,
     ) -> Result<Option<Secret<S>>> {
-        struct SecretRow {
-            secret: Option<String>,
-            created_at: chrono::DateTime<chrono::Utc>,
-            updated_at: Option<chrono::DateTime<chrono::Utc>>,
+        let mut result =
+            fetch_secret_row(&self.read_write.read_pool, secret_id, &self.current_key).await;
+        if matches!(result, Err(sqlx::Error::Database(_)))
+            && let Some(previous_key) = self.previous_key.as_deref()
+        {
+            result = fetch_secret_row(&self.read_write.read_pool, secret_id, previous_key).await;
         }
-
-        let secret = sqlx::query_as!(
-            SecretRow,
-            r#"
-            SELECT 
-                pgp_sym_decrypt(secret, $2, 'cipher-algo=aes256') as secret,
-                created_at,
-                updated_at
-            FROM secret
-            WHERE secret_id = $1
-            "#,
-            secret_id.as_uuid(),
-            CONFIG.pg_encryption_key
-        )
-        .fetch_optional(&self.read_write.read_pool)
-        .await
-        .map_err(|e| {
-            ErrorModel::builder()
-                .code(StatusCode::INTERNAL_SERVER_ERROR.into())
-                .message("Error fetching secret".to_string())
-                .r#type("SecretFetchError".to_string())
-                .stack(vec![format!("secret_id: {}", secret_id), e.to_string()])
-                .build()
-        })?;
+        let secret = result.map_err(|e| secret_fetch_error(secret_id, e))?;
 
         let Some(secret) = secret else {
             return Ok(None);
@@ -131,7 +179,7 @@ impl SecretStore for SecretsState {
             RETURNING secret_id
             "#,
             secret_str,
-            CONFIG.pg_encryption_key,
+            &self.current_key,
         )
         .fetch_one(&self.write_pool())
         .await
@@ -180,6 +228,24 @@ mod tests {
 
     use super::*;
 
+    fn test_credential() -> StorageCredential {
+        S3Credential::AccessKey(S3AccessKeyCredential {
+            access_key_id: "my access key".to_string(),
+            secret_access_key: "my secret key".to_string(),
+            external_id: None,
+        })
+        .into()
+    }
+
+    fn secrets_state(pool: &sqlx::PgPool, current: &str, previous: Option<&str>) -> SecretsState {
+        SecretsState::from_pools_with_keys(
+            pool.clone(),
+            pool.clone(),
+            current.to_string(),
+            previous.map(str::to_string),
+        )
+    }
+
     #[lakekeeper_storage_postgres::db_test]
     async fn test_write_read_secret(pool: sqlx::PgPool) {
         let state = SecretsState::from_pools(pool.clone(), pool);
@@ -226,5 +292,147 @@ mod tests {
         let read_secret = state.require_storage_secret_by_id(secret_id).await;
 
         assert!(read_secret.is_err());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_read_secret_with_previous_key_fallback(pool: sqlx::PgPool) {
+        let credential = test_credential();
+        let old_state = secrets_state(&pool, "old-key", None);
+        let secret_id = old_state
+            .create_secret_impl(credential.clone())
+            .await
+            .unwrap();
+        let new_state = secrets_state(&pool, "new-key", Some("old-key"));
+
+        let read = new_state
+            .get_secret_by_id_impl::<StorageCredential>(secret_id)
+            .await
+            .unwrap()
+            .expect("secret is readable with the previous key");
+        assert_eq!(read.secret_id, secret_id);
+        assert_eq!(read.secret, credential);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_read_missing_secret_with_previous_key_returns_none(pool: sqlx::PgPool) {
+        let state = secrets_state(&pool, "new-key", Some("old-key"));
+        let missing = SecretId::from(uuid::Uuid::new_v4());
+        let read = state
+            .get_secret_by_id_impl::<StorageCredential>(missing)
+            .await
+            .unwrap();
+        assert!(read.is_none());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_read_secret_with_current_key_ignores_invalid_previous_key(pool: sqlx::PgPool) {
+        let credential = test_credential();
+        let state = secrets_state(&pool, "new-key", Some("wrong-key"));
+        let id = state.create_secret_impl(credential.clone()).await.unwrap();
+        let read = state
+            .get_secret_by_id_impl::<StorageCredential>(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.secret, credential);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_read_secret_with_previous_key_equal_to_current_key(pool: sqlx::PgPool) {
+        let credential = test_credential();
+        let state = secrets_state(&pool, "same-key", Some("same-key"));
+        let id = state.create_secret_impl(credential.clone()).await.unwrap();
+        let read = state
+            .get_secret_by_id_impl::<StorageCredential>(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.secret, credential);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_read_secret_with_unknown_key_returns_fetch_error(pool: sqlx::PgPool) {
+        let other_state = secrets_state(&pool, "third-key", None);
+        let id = other_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let reader = secrets_state(&pool, "new-key", Some("old-key"));
+        let error = reader
+            .get_secret_by_id_impl::<StorageCredential>(id)
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(error.r#type, "SecretFetchError");
+        assert_eq!(error.message, "Error fetching secret");
+        assert_eq!(error.code, 500);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_empty_previous_key_is_unset(pool: sqlx::PgPool) {
+        let credential = test_credential();
+        let state = secrets_state(&pool, "new-key", Some(""));
+        assert_eq!(state.previous_key, None);
+        let current_id = state.create_secret_impl(credential.clone()).await.unwrap();
+        let read = state
+            .get_secret_by_id_impl::<StorageCredential>(current_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.secret, credential);
+
+        let old_state = secrets_state(&pool, "old-key", None);
+        let old_id = old_state.create_secret_impl(credential).await.unwrap();
+        let error = state
+            .get_secret_by_id_impl::<StorageCredential>(old_id)
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(error.r#type, "SecretFetchError");
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_secret_keys_with_sql_special_characters_round_trip(pool: sqlx::PgPool) {
+        let old_key = "old'key\\; --";
+        let new_key = "new'key\\; --";
+        let credential = test_credential();
+        let old_state = secrets_state(&pool, old_key, None);
+        let old_id = old_state
+            .create_secret_impl(credential.clone())
+            .await
+            .unwrap();
+        let new_state = secrets_state(&pool, new_key, Some(old_key));
+        let read = new_state
+            .get_secret_by_id_impl::<StorageCredential>(old_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.secret, credential);
+        let new_id = new_state
+            .create_secret_impl(credential.clone())
+            .await
+            .unwrap();
+        let read = new_state
+            .get_secret_by_id_impl::<StorageCredential>(new_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.secret, credential);
+    }
+
+    #[tokio::test]
+    async fn test_secrets_state_debug_redacts_encryption_keys() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let state = SecretsState::from_pools_with_keys(
+            pool.clone(),
+            pool,
+            "secret-current-key".to_string(),
+            Some("secret-previous-key".to_string()),
+        );
+        let debug = format!("{state:?}");
+        assert!(debug.contains("current_key: \"<REDACTED>\""));
+        assert!(debug.contains("previous_key: Some(\"<REDACTED>\")"));
+        assert!(!debug.contains("secret-current-key"));
+        assert!(!debug.contains("secret-previous-key"));
     }
 }
