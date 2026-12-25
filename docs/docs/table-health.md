@@ -47,6 +47,7 @@ If Lakekeeper cannot measure a table, it stores a reason and no sizes. The table
 - `time-limit`: the measurement took longer than `max-run-seconds` (see [Configuration](#configuration)).
 - `missing-file-size`: a file in the metadata has no valid file size.
 - `metadata-unreadable`: Lakekeeper cannot parse a manifest list or a manifest, or the file is not in the table location.
+- `metadata-too-large`: a manifest list or a manifest is larger than Lakekeeper reads. The file can be valid.
 - `metadata-missing`: the metadata file, the manifest list or a manifest does not exist.
 
 ## Turn Table Health On or Off
@@ -101,3 +102,5 @@ To see the health of one table, a user needs the `describe` grant on the table. 
 ## Workers
 
 Each Lakekeeper process runs 2 table health workers by default. Set [`LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS`](./configuration.md#task-queues) to change the number. With `0`, the process measures no tables.
+
+To keep measurements apart from the API, run them on headless workers (`LAKEKEEPER__SERVE_HTTP_API=false`) and set `LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS` to `0` on the API pods. `lakekeeper_task_queue_timed_out_attempts_total{queue_name="table_health"}` counts measurements whose process stopped, for example because it ran out of memory. See [Task Queue Metrics](./monitoring.md#task-queue-metrics).
