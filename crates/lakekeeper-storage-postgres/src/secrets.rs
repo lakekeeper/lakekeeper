@@ -34,6 +34,7 @@ impl std::fmt::Debug for SecretsState {
     }
 }
 
+// Serializes the startup secret re-encryption pass; do not reuse this key for another lock.
 const SECRET_REENCRYPT_LOCK_KEY: i64 = 0x6c6b_7372_6f74_0001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
