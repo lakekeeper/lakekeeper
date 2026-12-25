@@ -4,12 +4,14 @@
 //!
 //! * [`rebuild_hierarchy_tuples_from_catalog`] — additive only. Reads the
 //!   catalog, idempotently writes any hierarchy tuple the catalog implies.
-//!   Never deletes. Safe under concurrent writes (no lock required).
-//! * [`reconcile_hierarchy_tuples_from_catalog`] — additive **plus** drift
-//!   deletion. The caller passes a lock guard to serialize concurrent
+//!   Never deletes and takes no lock guard.
+//! * [`reconcile_hierarchy_tuples_from_catalog`] — additive, and in
+//!   `AddMissingAndDeleteDrift` mode also deletes drift. The caller passes
+//!   a lock guard to serialize concurrent
 //!   reconciles; this module is agnostic to which lock primitive backs it.
 //!   For Postgres deployments use [`lakekeeper_storage_postgres::PostgresAdvisoryLock`]
-//!   with [`RECONCILE_LOCK_KEY`]; single-replica deployments may pass `()`.
+//!   with [`RECONCILE_LOCK_KEY`]; single-replica deployments may pass
+//!   [`lakekeeper::service::maintenance::NoMaintenanceLock`].
 //!
 //! The shape of every emitted tuple comes from the `hierarchy_tuples_for_*`
 //! helpers in [`crate::tuples`] — the same helpers the authorizer's
@@ -23,44 +25,40 @@
 //!    server / warehouse / namespace).
 //! 2. Both `user_type(A)` and `object_type(B)` are in the *managed* set:
 //!    `server, project, warehouse, namespace, lakekeeper_table,
-//!    lakekeeper_view, role`. `user`, retired pre-v4 `table`/`view`, and
-//!    migration bookkeeping types are left alone.
+//!    lakekeeper_view, lakekeeper_generic_table, role`. `user`, retired
+//!    pre-v4 `table`/`view`, and migration bookkeeping types are left alone.
 //! 3. At least one of `A` or `B` exists in the catalog. Tuples whose
 //!    endpoints are *both* unknown are left alone — no anchor to interpret.
-//! 4. The catalog state contradicts the relationship.
+//!    Deactivated warehouses and everything in them count as existing.
+//! 4. The catalog does not imply the tuple.
 //!
 //! Ownership tuples (`actor -[ownership]-> *`), grants, role assignments,
 //! and bootstrap admin tuples are **never** touched.
 //!
-//! # Operational notes (deletion mode)
+//! # Operational notes
 //!
 //! * The caller-provided lock guard serializes concurrent reconciles for
 //!   the chosen backend. It does **not** block API writes — operators
 //!   should run during low-traffic windows.
-//! * Total runtime scales with OpenFGA store size at ~80k tuples/sec for
-//!   the global Read scan, plus catalog read time.
+//! * Runtime grows with catalog size, and in delete mode also with OpenFGA
+//!   store size, which it scans at ~80k tuples/sec.
 //!
-//! ## Concurrency model — eventual consistency
+//! ## Concurrency model
 //!
-//! This entry point does **not** stop API writes. The catalog snapshot is
-//! built before the OpenFGA walk; concurrent renames or creates between
-//! those two reads can cause **transient** inconsistencies:
+//! Reconcile does **not** stop API writes. It builds the catalog snapshot
+//! first and works from it until the run ends, so API writes during the run
+//! can leave OpenFGA out of line with the catalog:
 //!
-//! * The catalog snapshot may be missing edges that the API committed
-//!   after the snapshot — reconcile won't add them this run.
-//! * The catalog snapshot may have edges the API removed after the
-//!   snapshot — reconcile may issue a wrong-direction delete.
-//! * A rename racing with the walk can cause the diff to add the old
-//!   edge back (from the snapshot) while the new edge is also present.
+//! * Objects the API moved or deleted after the snapshot are still in it at
+//!   their old place. In both modes, reconcile can write their old tuples
+//!   back, so a moved object stays linked to its old parent.
+//! * In delete mode, an object the API created or moved after the snapshot
+//!   can also lose the tuples that link it to its new parent.
 //!
-//! All of these self-heal on the **next** reconcile run, which sees the
-//! up-to-date catalog. If strict consistency during the run is required,
-//! quiesce API writes externally for the duration.
-//!
-//! A future revision will add a shared advisory lock on the authorizer's
-//! write paths so reconcile can drain in-flight writes and block new ones
-//! for the duration. That makes reconcile strictly correct at the cost of
-//! a brief API block (~30-60s on a large store).
+//! A later run in `AddMissingAndDeleteDrift` mode repairs these, except
+//! tuples of a deleted object whose two endpoints are both gone. If strict
+//! consistency during the run is required, quiesce API writes externally
+//! for the duration.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -71,7 +69,7 @@ use lakekeeper::{
         ArcProjectId, CatalogListRolesByIdFilter, CatalogNamespaceOps, CatalogRoleOps,
         CatalogStore, CatalogTabularOps, CatalogWarehouseOps, GenericTableId, NamespaceId,
         ReadTransaction, ServerId, TableId, TabularId, TabularListFlags, Transaction, ViewId,
-        authz::NamespaceParent, maintenance::MaintenanceLockGuard,
+        WarehouseStatus, authz::NamespaceParent, maintenance::MaintenanceLockGuard,
     },
 };
 use openfga_client::client::{
@@ -92,11 +90,10 @@ use crate::{
 const WRITE_BATCH_SIZE: usize = 100;
 /// OpenFGA hard-caps Read page size at 100 (proto-level).
 const READ_PAGE_SIZE: i32 = 100;
-/// Lock scope for OpenFGA reconcile-with-deletion. Pass this to the
-/// backend's lock primitive (e.g.
+/// Lock scope for OpenFGA reconcile. Pass this to the backend's lock
+/// primitive (e.g.
 /// `lakekeeper_storage_postgres::PostgresAdvisoryLock::try_acquire`)
-/// when calling [`reconcile_hierarchy_tuples_from_catalog`] in
-/// `AddMissingAndDeleteDrift` mode.
+/// when calling [`reconcile_hierarchy_tuples_from_catalog`], in either mode.
 ///
 /// **Contract identifier only.** This key is the agreed-upon namespace
 /// between callers of `reconcile_hierarchy_tuples_from_catalog` and the
@@ -113,9 +110,9 @@ pub const RECONCILE_LOCK_KEY: i64 = 0x5f8e_2d63_a4b1_00ff;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconcileMode {
     /// Add missing hierarchy edges, never delete. Equivalent to
-    /// [`rebuild_hierarchy_tuples_from_catalog`]. The advisory lock is
-    /// still acquired (so a concurrent delete-mode run can't race), but
-    /// nothing is deleted.
+    /// [`rebuild_hierarchy_tuples_from_catalog`], but holds the caller's lock
+    /// guard, so it does not overlap with a delete-mode run that uses the
+    /// same lock.
     AddMissingOnly,
     /// Add missing + delete drift. See module docs for full semantics.
     AddMissingAndDeleteDrift,
@@ -253,9 +250,8 @@ where
 /// In-memory snapshot of the catalog hierarchy used to answer "should this
 /// edge exist?" without further DB queries during the OpenFGA walk.
 ///
-/// Snapshot consistency is best-effort — the build runs across multiple
-/// short-lived read transactions. Per-delete revalidation in the deletion
-/// path is the safety net.
+/// The build runs across several short read transactions, so the snapshot
+/// may not show the catalog at a single point in time.
 #[derive(Debug)]
 struct CatalogIndex {
     server_id: ServerId,
@@ -299,9 +295,10 @@ impl CatalogIndex {
             let pid: ProjectId = (*project.project_id).clone();
             idx.projects.insert(pid.clone());
 
-            let warehouses = C::list_warehouses(&pid, None, state.clone())
-                .await
-                .map_err(|e| anyhow::anyhow!("reconcile: list_warehouses: {e}"))?;
+            let warehouses =
+                C::list_warehouses(&pid, WarehouseStatus::active_and_inactive(), state.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("reconcile: list_warehouses: {e}"))?;
             for w in warehouses {
                 idx.warehouses.insert(w.warehouse_id, pid.clone());
                 Self::index_warehouse_contents::<C>(state, &mut idx, w.warehouse_id).await?;
@@ -346,6 +343,7 @@ impl CatalogIndex {
             let pagination = PaginationQuery::new(page_token.clone(), None);
             let page = C::list_tabulars(
                 warehouse_id,
+                WarehouseStatus::active_and_inactive(),
                 None,
                 TabularListFlags::all(),
                 tx.transaction(),
@@ -405,9 +403,14 @@ impl CatalogIndex {
                 return_uuids: true,
                 return_protection_status: false,
             };
-            let response = C::list_namespaces(warehouse_id, &query, tx.committed_reads())
-                .await
-                .map_err(|e| anyhow::anyhow!("reconcile: list_namespaces: {e}"))?;
+            let response = C::list_namespaces(
+                warehouse_id,
+                WarehouseStatus::active_and_inactive(),
+                &query,
+                tx.committed_reads(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("reconcile: list_namespaces: {e}"))?;
             tx.commit()
                 .await
                 .map_err(|e| anyhow::anyhow!("reconcile: commit namespace tx: {e}"))?;
@@ -850,8 +853,14 @@ mod openfga_integration_tests {
 
     use lakekeeper::{
         api::{
-            CreateNamespaceRequest, RequestMetadata,
-            iceberg::v1::{Prefix, namespace::NamespaceService},
+            ApiContext, CreateNamespaceRequest, RequestMetadata,
+            data::v1::generic_tables::{
+                CreateGenericTableRequest, GenericTableService as _, ListGenericTablesQuery,
+            },
+            iceberg::v1::{
+                Prefix,
+                namespace::{NamespaceParameters, NamespaceService},
+            },
             management::v1::{
                 ApiServer,
                 role::{CreateRoleRequest, Service as RoleService},
@@ -859,13 +868,15 @@ mod openfga_integration_tests {
         },
         server::{CatalogServer, NAMESPACE_ID_PROPERTY},
         service::{
-            NamespaceIdent, RoleId,
+            GenericTableFormat, NamespaceIdent, RoleId, State, WriteTransaction,
             authn::UserId,
             authz::{Authorizer as _, NamespaceParent},
         },
     };
     use lakekeeper_integration_tests::SetupTestCatalog;
-    use lakekeeper_storage_postgres::{CatalogState, PostgresAdvisoryLock, PostgresBackend};
+    use lakekeeper_storage_postgres::{
+        CatalogState, PostgresAdvisoryLock, PostgresBackend, SecretsState,
+    };
     use openfga_client::client::{
         BasicOpenFgaClient, ConsistencyPreference, ReadRequestTupleKey, TupleKey,
         TupleKeyWithoutCondition,
@@ -878,6 +889,7 @@ mod openfga_integration_tests {
     };
 
     type TupleIdent = (String, String, String);
+    type TestContext = ApiContext<State<OpenFGAAuthorizer, PostgresBackend, SecretsState>>;
 
     fn ident(t: &TupleKey) -> TupleIdent {
         (t.user.clone(), t.relation.clone(), t.object.clone())
@@ -911,6 +923,7 @@ mod openfga_integration_tests {
         pool: &sqlx::PgPool,
         operator_id: &UserId,
     ) -> (
+        TestContext,
         lakekeeper_integration_tests::TestWarehouseResponse,
         NamespaceId,
         NamespaceId,
@@ -981,7 +994,63 @@ mod openfga_integration_tests {
         .unwrap();
 
         let _ = authorizer;
-        (warehouse, root_ns_id, child_ns_id, role.id)
+        (ctx, warehouse, root_ns_id, child_ns_id, role.id)
+    }
+
+    /// Create a generic table through the server, which writes its tuples, and return its id.
+    async fn create_generic_table(
+        ctx: &TestContext,
+        warehouse_id: WarehouseId,
+        namespace: &NamespaceIdent,
+        name: &str,
+        operator_id: &UserId,
+    ) -> GenericTableId {
+        let parameters = NamespaceParameters {
+            prefix: Some(Prefix::from(warehouse_id.to_string())),
+            namespace: namespace.clone(),
+        };
+        CatalogServer::create_generic_table(
+            parameters.clone(),
+            CreateGenericTableRequest {
+                name: name.to_string(),
+                format: GenericTableFormat::Unknown("lance".to_string()),
+                base_location: None,
+                doc: None,
+                properties: HashMap::default(),
+                schema: None,
+                statistics: None,
+            },
+            ctx.clone(),
+            RequestMetadata::test_user(operator_id.clone()),
+        )
+        .await
+        .unwrap();
+
+        // The id isn't returned from create; list to discover it.
+        let listed = CatalogServer::list_generic_tables(
+            parameters,
+            ListGenericTablesQuery::default(),
+            ctx.clone(),
+            RequestMetadata::test_user(operator_id.clone()),
+        )
+        .await
+        .unwrap();
+        listed
+            .identifiers
+            .iter()
+            .find(|i| i.name == name)
+            .and_then(|i| i.id)
+            .expect("generic table id present in list response")
+    }
+
+    async fn deactivate_warehouse(pool: &sqlx::PgPool, warehouse_id: WarehouseId) {
+        let mut t = WriteTransaction::<PostgresBackend>::begin(pg_state(pool))
+            .await
+            .unwrap();
+        PostgresBackend::set_warehouse_status(warehouse_id, WarehouseStatus::Inactive, &mut t)
+            .await
+            .unwrap();
+        t.commit().await.unwrap();
     }
 
     fn pg_state(pool: &sqlx::PgPool) -> CatalogState {
@@ -1076,7 +1145,7 @@ mod openfga_integration_tests {
         let operator_id = UserId::new_unchecked("oidc", &Uuid::now_v7().to_string());
         let (_svc_client, authorizer) = authorizer_for_empty_store().await;
         let server_id = authorizer.server_id();
-        let (warehouse, root_ns_id, _child, _role) =
+        let (_ctx, warehouse, root_ns_id, _child, _role) =
             populate(&authorizer, &pool, &operator_id).await;
 
         let parent_edge = hierarchy_tuples_for_namespace(
@@ -1120,7 +1189,7 @@ mod openfga_integration_tests {
         let operator_id = UserId::new_unchecked("oidc", &Uuid::now_v7().to_string());
         let (_client, source_authorizer) = authorizer_for_empty_store().await;
         let server_id = source_authorizer.server_id();
-        let (warehouse, root_ns_id, child_ns_id, role_id) =
+        let (_ctx, warehouse, root_ns_id, child_ns_id, role_id) =
             populate(&source_authorizer, &pool, &operator_id).await;
 
         let sink = empty_sink_store().await;
@@ -1184,7 +1253,7 @@ mod openfga_integration_tests {
         let operator_id = UserId::new_unchecked("oidc", &Uuid::now_v7().to_string());
         let (_svc_client, authorizer) = authorizer_for_empty_store().await;
         let server_id = authorizer.server_id();
-        let (warehouse, root_ns_id, _child, _role) =
+        let (_ctx, warehouse, root_ns_id, _child, _role) =
             populate(&authorizer, &pool, &operator_id).await;
 
         // Inject a stale namespace→table parent edge as if a table that is
@@ -1319,7 +1388,7 @@ mod openfga_integration_tests {
         let operator_id = UserId::new_unchecked("oidc", &Uuid::now_v7().to_string());
         let (_svc_client, authorizer) = authorizer_for_empty_store().await;
         let server_id = authorizer.server_id();
-        let (warehouse, root_ns_id, _child, _role) =
+        let (_ctx, warehouse, root_ns_id, _child, _role) =
             populate(&authorizer, &pool, &operator_id).await;
 
         // Plant drift the same way the deletion test does — a stale parent
@@ -1372,18 +1441,6 @@ mod openfga_integration_tests {
 
     #[lakekeeper_storage_postgres::db_test]
     async fn test_rebuild_restores_missing_generic_table_parent_edge(pool: sqlx::PgPool) {
-        use std::collections::HashMap;
-
-        use lakekeeper::{
-            api::{
-                data::v1::generic_tables::{
-                    CreateGenericTableRequest, GenericTableService as _, ListGenericTablesQuery,
-                },
-                iceberg::v1::namespace::NamespaceParameters,
-            },
-            service::{GenericTableFormat, GenericTableId},
-        };
-
         let operator_id = UserId::new_unchecked("oidc", &Uuid::now_v7().to_string());
         let (_svc_client, authorizer) = authorizer_for_empty_store().await;
         let server_id = authorizer.server_id();
@@ -1418,46 +1475,14 @@ mod openfga_integration_tests {
         )
         .unwrap();
 
-        // Create generic table via the full server path so authz tuples are
-        // written through `authorizer.create_generic_table`.
-        CatalogServer::create_generic_table(
-            NamespaceParameters {
-                prefix: Some(Prefix::from(warehouse.warehouse_id.to_string())),
-                namespace: NamespaceIdent::from_vec(vec![ns_name.clone()]).unwrap(),
-            },
-            CreateGenericTableRequest {
-                name: "my_gt".to_string(),
-                format: GenericTableFormat::Unknown("lance".to_string()),
-                base_location: None,
-                doc: None,
-                properties: HashMap::default(),
-                schema: None,
-                statistics: None,
-            },
-            ctx.clone(),
-            RequestMetadata::test_user(operator_id.clone()),
+        let gt_id = create_generic_table(
+            &ctx,
+            warehouse.warehouse_id,
+            &NamespaceIdent::from_vec(vec![ns_name]).unwrap(),
+            "my_gt",
+            &operator_id,
         )
-        .await
-        .unwrap();
-
-        // The id isn't returned from create; list to discover it.
-        let listed = CatalogServer::list_generic_tables(
-            NamespaceParameters {
-                prefix: Some(Prefix::from(warehouse.warehouse_id.to_string())),
-                namespace: NamespaceIdent::from_vec(vec![ns_name.clone()]).unwrap(),
-            },
-            ListGenericTablesQuery::default(),
-            ctx.clone(),
-            RequestMetadata::test_user(operator_id.clone()),
-        )
-        .await
-        .unwrap();
-        let gt_id: GenericTableId = listed
-            .identifiers
-            .iter()
-            .find(|i| i.name == "my_gt")
-            .and_then(|i| i.id)
-            .expect("generic table id present in list response");
+        .await;
 
         // Delete one hierarchy edge — rebuild must restore it.
         let parent_edge =
@@ -1501,7 +1526,7 @@ mod openfga_integration_tests {
         let operator_id = UserId::new_unchecked("oidc", &Uuid::now_v7().to_string());
         let (_svc_client, authorizer) = authorizer_for_empty_store().await;
         let server_id = authorizer.server_id();
-        let (warehouse, root_ns_id, _child, _role) =
+        let (_ctx, warehouse, root_ns_id, _child, _role) =
             populate(&authorizer, &pool, &operator_id).await;
 
         // Inject a stale namespace→generic_table parent edge with a generic_table
@@ -1565,5 +1590,107 @@ mod openfga_integration_tests {
             !state_after.contains(&ident(&stale_inverse)),
             "stale inverse generic-table edge must be deleted"
         );
+    }
+
+    // ---- Deactivated warehouses ------------------------------------------
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reconcile_keeps_tuples_of_deactivated_warehouse(pool: sqlx::PgPool) {
+        let operator_id = UserId::new_unchecked("oidc", &Uuid::now_v7().to_string());
+        let (_svc_client, authorizer) = authorizer_for_empty_store().await;
+        let server_id = authorizer.server_id();
+        let (ctx, warehouse, _root, _child, _role) =
+            populate(&authorizer, &pool, &operator_id).await;
+        create_generic_table(
+            &ctx,
+            warehouse.warehouse_id,
+            &NamespaceIdent::from_vec(vec!["ns_root".to_string()]).unwrap(),
+            "my_gt",
+            &operator_id,
+        )
+        .await;
+        deactivate_warehouse(&pool, warehouse.warehouse_id).await;
+
+        let state_before = read_all_tuples(&authorizer.client).await;
+
+        let state = pg_state(&pool);
+        let lock = PostgresAdvisoryLock::try_acquire(&state, RECONCILE_LOCK_KEY)
+            .await
+            .expect("acquire lock")
+            .expect("lock free");
+        let report = reconcile_hierarchy_tuples_from_catalog::<PostgresBackend>(
+            state,
+            lock,
+            &authorizer.client,
+            server_id,
+            ReconcileMode::AddMissingAndDeleteDrift,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.tuples_deleted, 0, "report={report:?}");
+        assert_eq!(read_all_tuples(&authorizer.client).await, state_before);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_add_missing_into_fresh_store_includes_deactivated_warehouse(pool: sqlx::PgPool) {
+        let operator_id = UserId::new_unchecked("oidc", &Uuid::now_v7().to_string());
+        let (_client, source_authorizer) = authorizer_for_empty_store().await;
+        let server_id = source_authorizer.server_id();
+        let (ctx, warehouse, root_ns_id, child_ns_id, role_id) =
+            populate(&source_authorizer, &pool, &operator_id).await;
+        let gt_id = create_generic_table(
+            &ctx,
+            warehouse.warehouse_id,
+            &NamespaceIdent::from_vec(vec!["ns_root".to_string()]).unwrap(),
+            "my_gt",
+            &operator_id,
+        )
+        .await;
+        deactivate_warehouse(&pool, warehouse.warehouse_id).await;
+
+        let sink = empty_sink_store().await;
+        let sink_before = read_all_tuples(&sink).await;
+
+        let state = pg_state(&pool);
+        let lock = PostgresAdvisoryLock::try_acquire(&state, RECONCILE_LOCK_KEY)
+            .await
+            .expect("acquire lock")
+            .expect("lock free");
+        let report = reconcile_hierarchy_tuples_from_catalog::<PostgresBackend>(
+            state,
+            lock,
+            &sink,
+            server_id,
+            ReconcileMode::AddMissingOnly,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let expect_per_type: BTreeMap<&'static str, u64> = [
+            ("project", 2),
+            ("warehouse", 2),
+            ("namespace", 4),
+            ("generic_table", 2),
+            ("role", 1),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(report.per_type, expect_per_type);
+
+        let mut expected = sink_before;
+        let wh = warehouse.warehouse_id;
+        let hierarchy = [
+            hierarchy_tuples_for_project(&server_id.to_openfga(), &warehouse.project_id),
+            hierarchy_tuples_for_warehouse(&warehouse.project_id, wh),
+            hierarchy_tuples_for_namespace(&NamespaceParent::Warehouse(wh), root_ns_id),
+            hierarchy_tuples_for_namespace(&NamespaceParent::Namespace(root_ns_id), child_ns_id),
+            hierarchy_tuples_for_generic_table(wh, gt_id, root_ns_id),
+            hierarchy_tuples_for_role(&warehouse.project_id, role_id),
+        ];
+        expected.extend(hierarchy.iter().flatten().map(ident));
+        assert_eq!(read_all_tuples(&sink).await, expected);
     }
 }

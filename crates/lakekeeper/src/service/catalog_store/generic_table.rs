@@ -315,6 +315,8 @@ where
         Self::load_generic_table_by_id_impl(warehouse_id, generic_table_id, transaction).await
     }
 
+    /// List the generic tables of a namespace. Returns no generic tables if the warehouse is not
+    /// active.
     async fn list_generic_tables<'a>(
         warehouse_id: WarehouseId,
         namespace_id: NamespaceId,

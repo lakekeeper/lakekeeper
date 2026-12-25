@@ -435,10 +435,9 @@ pub(crate) async fn list_warehouses<
     E: sqlx::Executor<'c, Database = sqlx::Postgres>,
 >(
     project_id: &ProjectId,
-    include_status: Option<Vec<WarehouseStatus>>,
+    status_filter: &[WarehouseStatus],
     catalog_state: E,
 ) -> Result<Vec<ResolvedWarehouse>, CatalogListWarehousesError> {
-    let include_status = include_status.unwrap_or_else(|| vec![WarehouseStatus::Active]);
     let warehouses = sqlx::query_as!(
         WarehouseRecord,
         r#"
@@ -462,7 +461,7 @@ pub(crate) async fn list_warehouses<
             AND status = ANY($2)
             "#,
         project_id,
-        include_status as Vec<WarehouseStatus>
+        status_filter as &[WarehouseStatus]
     )
     .fetch_all(catalog_state)
     .await
@@ -1149,7 +1148,9 @@ pub mod test {
     use lakekeeper::{
         api::iceberg::types::PageToken,
         service::{
-            CatalogStore as _, CatalogWarehouseOps as _, Transaction, WriteTransaction,
+            CatalogNamespaceOps as _, CatalogStore as _, CatalogTabularOps as _,
+            CatalogWarehouseOps as _, ListNamespacesQuery, NamespaceId, NamespaceIdent,
+            ReadTransaction, TabularId, TabularListFlags, Transaction, WriteTransaction,
             authz::CatalogWarehouseAction,
             cache_invalidation::CacheKey,
             storage::{S3Connection, S3Flavor, S3Profile, S3StorageSettings},
@@ -1159,6 +1160,8 @@ pub mod test {
     use super::*;
     use crate::{
         PostgresBackend, PostgresTransaction,
+        namespace::tests::initialize_namespace,
+        tabular::table::tests::initialize_table,
         test_utils::{change, change_log_head, committed_changes},
     };
 
@@ -1480,9 +1483,10 @@ pub mod test {
         let project_id = ProjectId::from(uuid::Uuid::new_v4());
         let (_, warehouse_id_1) =
             initialize_warehouse(state.clone(), None, Some(&project_id), None, true).await;
-        let warehouses = PostgresBackend::list_warehouses(&project_id, None, state)
-            .await
-            .unwrap();
+        let warehouses =
+            PostgresBackend::list_warehouses(&project_id, WarehouseStatus::active(), state)
+                .await
+                .unwrap();
         assert_eq!(warehouses.len(), 1);
         // Check ids
         assert!(warehouses.iter().any(|w| w.warehouse_id == warehouse_id_1));
@@ -1518,7 +1522,7 @@ pub mod test {
         // Assert active whs
         let warehouses = PostgresBackend::list_warehouses(
             &project_id,
-            Some(vec![WarehouseStatus::Active, WarehouseStatus::Inactive]),
+            WarehouseStatus::active_and_inactive(),
             state.clone(),
         )
         .await
@@ -1529,11 +1533,126 @@ pub mod test {
 
         // Assert only active whs
 
-        let warehouses = PostgresBackend::list_warehouses(&project_id, None, state)
-            .await
-            .unwrap();
+        let warehouses =
+            PostgresBackend::list_warehouses(&project_id, WarehouseStatus::active(), state)
+                .await
+                .unwrap();
         assert_eq!(warehouses.len(), 1);
         assert!(warehouses.iter().any(|w| w.warehouse_id == warehouse_id_2));
+    }
+
+    async fn list_namespace_ids(
+        state: &CatalogState,
+        warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
+        parent: Option<NamespaceIdent>,
+    ) -> Vec<NamespaceId> {
+        let mut t = ReadTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let response = PostgresBackend::list_namespaces(
+            warehouse_id,
+            warehouse_status,
+            &ListNamespacesQuery {
+                page_token: PageToken::NotSpecified,
+                page_size: None,
+                parent,
+                return_uuids: true,
+                return_protection_status: false,
+            },
+            t.committed_reads(),
+        )
+        .await
+        .unwrap();
+        t.commit().await.unwrap();
+        response.namespaces.into_iter().map(|(id, _)| id).collect()
+    }
+
+    async fn list_tabular_ids(
+        state: &CatalogState,
+        warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
+    ) -> Vec<TabularId> {
+        let mut t = PostgresTransaction::begin_read(state.clone())
+            .await
+            .unwrap();
+        let tabulars = PostgresBackend::list_tabulars(
+            warehouse_id,
+            warehouse_status,
+            None,
+            TabularListFlags::all(),
+            t.transaction(),
+            None,
+            PaginationQuery::empty(),
+        )
+        .await
+        .unwrap();
+        t.commit().await.unwrap();
+        tabulars.into_iter().map(|(id, _)| id).collect()
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_list_contents_of_inactive_warehouse(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let root = NamespaceIdent::from_vec(vec!["root".to_string()]).unwrap();
+        let child =
+            NamespaceIdent::from_vec(vec!["root".to_string(), "child".to_string()]).unwrap();
+        let root_id = initialize_namespace(state.clone(), warehouse_id, &root, None)
+            .await
+            .namespace_id();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &child, None)
+            .await
+            .namespace_id();
+        let table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(root.clone()),
+            None,
+            None,
+        )
+        .await;
+
+        let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::set_warehouse_status(
+            warehouse_id,
+            WarehouseStatus::Inactive,
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let active = WarehouseStatus::active();
+        assert_eq!(
+            list_namespace_ids(&state, warehouse_id, active, None).await,
+            Vec::<NamespaceId>::new()
+        );
+        assert_eq!(
+            list_namespace_ids(&state, warehouse_id, active, Some(root.clone())).await,
+            Vec::<NamespaceId>::new()
+        );
+        assert_eq!(
+            list_tabular_ids(&state, warehouse_id, active).await,
+            Vec::<TabularId>::new()
+        );
+
+        let all = WarehouseStatus::active_and_inactive();
+        assert_eq!(
+            list_namespace_ids(&state, warehouse_id, all, None).await,
+            vec![root_id]
+        );
+        assert_eq!(
+            list_namespace_ids(&state, warehouse_id, all, Some(root)).await,
+            vec![child_id]
+        );
+        assert_eq!(
+            list_tabular_ids(&state, warehouse_id, all).await,
+            vec![TabularId::Table(table.table_id)]
+        );
     }
 
     #[lakekeeper_storage_postgres::db_test]

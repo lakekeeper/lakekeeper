@@ -315,10 +315,13 @@ async fn test_list_warehouses(pool: PgPool) {
     let project_id = ProjectId::from(Uuid::nil());
 
     // List all active warehouses
-    let warehouses =
-        PostgresBackend::list_warehouses(&project_id, None, ctx.v1_state.catalog.clone())
-            .await
-            .unwrap();
+    let warehouses = PostgresBackend::list_warehouses(
+        &project_id,
+        WarehouseStatus::active(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(warehouses.len(), 3);
 
@@ -364,10 +367,13 @@ async fn test_list_warehouses_include_inactive(pool: PgPool) {
     transaction.commit().await.unwrap();
 
     // List only active warehouses
-    let active_warehouses =
-        PostgresBackend::list_warehouses(&project_id, None, ctx.v1_state.catalog.clone())
-            .await
-            .unwrap();
+    let active_warehouses = PostgresBackend::list_warehouses(
+        &project_id,
+        WarehouseStatus::active(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(active_warehouses.len(), 1);
     assert!(
@@ -379,7 +385,7 @@ async fn test_list_warehouses_include_inactive(pool: PgPool) {
     // List all warehouses (active and inactive)
     let all_warehouses = PostgresBackend::list_warehouses(
         &project_id,
-        Some(vec![WarehouseStatus::Active, WarehouseStatus::Inactive]),
+        WarehouseStatus::active_and_inactive(),
         ctx.v1_state.catalog.clone(),
     )
     .await
@@ -450,7 +456,7 @@ async fn test_set_warehouse_status(pool: PgPool) {
     // Verify the status persisted
     let warehouses = PostgresBackend::list_warehouses(
         &updated_warehouse.project_id,
-        Some(vec![WarehouseStatus::Inactive]),
+        WarehouseStatus::inactive(),
         ctx.v1_state.catalog.clone(),
     )
     .await
@@ -918,10 +924,13 @@ async fn test_warehouse_cache_populated_by_list(pool: PgPool) {
     }
 
     // List warehouses - should populate cache
-    let warehouses =
-        PostgresBackend::list_warehouses(&project_id, None, ctx.v1_state.catalog.clone())
-            .await
-            .unwrap();
+    let warehouses = PostgresBackend::list_warehouses(
+        &project_id,
+        WarehouseStatus::active(),
+        ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(warehouses.len(), 2);
 

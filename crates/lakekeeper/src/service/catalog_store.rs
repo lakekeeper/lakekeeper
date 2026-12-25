@@ -648,12 +648,10 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<RenamedWarehouse, CatalogRenameWarehouseError>;
 
-    /// Return a list of all warehouse in a project
+    /// Return the warehouses of a project whose status is in `status_filter`.
     async fn list_warehouses_impl(
         project_id: &ProjectId,
-        // If None, return only active warehouses
-        // If Some, return only warehouses with any of the statuses in the set
-        status_filter: Option<Vec<WarehouseStatus>>,
+        status_filter: &[WarehouseStatus],
         state: Self::State,
     ) -> std::result::Result<Vec<ResolvedWarehouse>, CatalogListWarehousesError>;
 
@@ -734,9 +732,10 @@ where
     ) -> std::result::Result<(), EnsureWarehouseSpecMutableError>;
 
     // ---------------- Namespace Management ----------------
-    // Should only return namespaces if the warehouse is active.
+    /// Return namespaces only if the status of the warehouse is in `warehouse_status`.
     async fn list_namespaces_impl<'a>(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         query: &ListNamespacesQuery,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<CatalogListNamespacesResponse, CatalogListNamespaceError>;
@@ -871,8 +870,10 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> std::result::Result<u64, CatalogBackendError>;
 
+    /// Return tabulars only if the status of the warehouse is in `warehouse_status`.
     async fn list_tabulars_impl(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         namespace_id: Option<NamespaceId>, // Filter by namespace
         list_flags: TabularListFlags,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,

@@ -4,14 +4,13 @@ use futures::FutureExt;
 use http::StatusCode;
 use iceberg::NamespaceIdent;
 use iceberg_ext::configs::{ConfigProperty as _, namespace::NamespaceProperties};
-use itertools::Itertools;
 use lakekeeper_io::{LakekeeperStorage as _, Location, RemoveEmptyDirectoryOutcome};
 use serde::Deserialize as _;
 
 mod create;
 mod list;
 
-use super::{CatalogServer, UnfilteredPage, maybe_get_secret, require_warehouse_id};
+use super::{CatalogServer, maybe_get_secret, require_warehouse_id};
 use crate::{
     CONFIG, WarehouseId,
     api::{
@@ -29,7 +28,7 @@ use crate::{
     service::{
         CachePolicy, CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTaskOps,
         DroppedTabular, DroppedTabularState, NamedEntity, NamespaceHierarchy, NamespaceId,
-        ResolvedWarehouse, State, TabularId, Transaction, WriteTransaction,
+        ResolvedWarehouse, State, TabularId, Transaction, WarehouseStatus, WriteTransaction,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
             CatalogWarehouseAction, GrantResource, NamespaceParent, emit_bootstrap_grants_async,
@@ -37,12 +36,10 @@ use crate::{
         },
         events::{
             APIEventContext, EventDispatcher, NamespaceOrWarehouseAPIContext,
-            context::{ResolvedNamespace, Unresolved, authz_to_error_no_audit},
+            context::{ResolvedNamespace, Unresolved},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
-        requested_objects::{
-            NamespaceDecisionScope, resolve_namespace_by_name, resolve_namespace_page,
-        },
+        requested_objects::{NamespaceDecisionScope, resolve_namespace_by_name},
         secrets::SecretStore,
         storage::storage_layout::{NamespaceNameContext, NamespacePath},
         tasks::{
@@ -65,7 +62,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     crate::api::iceberg::v1::namespace::NamespaceService<State<A, C, S>>
     for CatalogServer<C, A, S>
 {
-    #[allow(clippy::too_many_lines)]
     async fn list_namespaces(
         prefix: Option<Prefix>,
         query: ListNamespacesQuery,
@@ -102,7 +98,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
         let v1_state = state.v1_state.clone();
-        let authorizer = state.v1_state.authz;
 
         let (event_ctx, (can_list_everything, warehouse)) =
             event_ctx.record_authorization_result(authz_result)?;
@@ -122,74 +117,25 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                         return_uuids: true,
                         return_protection_status: true,
                     };
-                    Ok(C::list_namespaces(warehouse_id, &query, trx.committed_reads()).await?)
+                    Ok(C::list_namespaces(
+                        warehouse_id,
+                        WarehouseStatus::active(),
+                        &query,
+                        trx.committed_reads(),
+                    )
+                    .await?)
                 }
                 .boxed()
             },
-            |ps, list_namespaces| {
-                let authorizer = authorizer.clone();
-                let v1_state = v1_state.clone();
-                let warehouse = warehouse.clone();
-                let request_metadata = event_ctx.request_metadata().clone();
-                async move {
-                    let request_metadata = &request_metadata;
-                    // list_namespaces gives us a HashMap<Id, Ident> and a Vec<(Id, Token)>, in order
-                    // to do sane pagination, we need to rely on the order of the Vec<(Id, Token)> to
-                    // return the correct next page token which is why we do these unholy things here.
-                    let parent_namespaces = list_namespaces.parent_namespaces;
-                    let (ids, responses, tokens): (Vec<_>, Vec<_>, Vec<_>) = list_namespaces
-                        .namespaces
-                        .into_iter_with_page_tokens()
-                        .multiunzip();
-
-                    let masks = if can_list_everything {
-                        // No need to check individual permissions if everything in namespace can
-                        // be listed.
-                        vec![true; ids.len()]
-                    } else {
-                        let batch = resolve_namespace_page(
-                            &v1_state,
-                            &warehouse,
-                            parent_namespaces,
-                            &responses,
-                        )
-                        .await
-                        .map_err(ErrorModel::from)?;
-                        authorizer
-                            .are_allowed_namespace_actions_in_batch(
-                                request_metadata,
-                                &batch,
-                                &responses,
-                                CatalogNamespaceAction::IncludeInList,
-                            )
-                            .await
-                            .map_err(authz_to_error_no_audit)?
-                            .into_allowed()
-                    };
-
-                    let (next_namespaces, next_ids, next_page_tokens, mask): (
-                        Vec<_>,
-                        Vec<_>,
-                        Vec<_>,
-                        Vec<bool>,
-                    ) = masks
-                        .into_iter()
-                        .zip(responses)
-                        .zip(tokens)
-                        .map(|((allowed, namespace), token)| {
-                            let namespace_id = namespace.namespace_id();
-                            (namespace, namespace_id, token, allowed)
-                        })
-                        .multiunzip();
-
-                    Ok(UnfilteredPage::new(
-                        next_namespaces,
-                        next_ids,
-                        next_page_tokens,
-                        mask,
-                        ps.clamp(0, i64::MAX).try_into().expect("We clamped it"),
-                    ))
-                }
+            |page_size, page| {
+                list::authorize_namespace_page(
+                    &v1_state,
+                    event_ctx.request_metadata(),
+                    &warehouse,
+                    can_list_everything,
+                    page_size,
+                    page,
+                )
                 .boxed()
             },
         )

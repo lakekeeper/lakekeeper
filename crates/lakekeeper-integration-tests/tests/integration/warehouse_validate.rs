@@ -106,7 +106,7 @@ async fn test_validate_warehouse_passes_and_persists_nothing(pool: PgPool) {
     let project_id = ProjectId::from(Uuid::nil());
     let before = PostgresBackend::list_warehouses(
         &project_id,
-        Some(WarehouseStatus::active_and_inactive().to_vec()),
+        WarehouseStatus::active_and_inactive(),
         ctx.v1_state.catalog.clone(),
     )
     .await
@@ -160,7 +160,7 @@ async fn test_validate_warehouse_passes_and_persists_nothing(pool: PgPool) {
 
     let after = PostgresBackend::list_warehouses(
         &project_id,
-        Some(WarehouseStatus::active_and_inactive().to_vec()),
+        WarehouseStatus::active_and_inactive(),
         ctx.v1_state.catalog.clone(),
     )
     .await
@@ -784,7 +784,7 @@ async fn test_validate_warehouse_id_availability(pool: PgPool) {
     let project_id = ProjectId::from(Uuid::nil());
     let existing = PostgresBackend::list_warehouses(
         &project_id,
-        Some(WarehouseStatus::active_and_inactive().to_vec()),
+        WarehouseStatus::active_and_inactive(),
         ctx.v1_state.catalog.clone(),
     )
     .await
@@ -852,7 +852,7 @@ async fn test_validate_warehouse_id_availability(pool: PgPool) {
     // Nothing was created by any of the three dry runs.
     let after = PostgresBackend::list_warehouses(
         &project_id,
-        Some(WarehouseStatus::active_and_inactive().to_vec()),
+        WarehouseStatus::active_and_inactive(),
         ctx.v1_state.catalog.clone(),
     )
     .await
