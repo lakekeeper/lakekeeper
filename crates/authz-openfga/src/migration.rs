@@ -24,7 +24,7 @@ pub(super) static V4_0_MODEL_VERSION: LazyLock<AuthorizationModelVersion> =
     LazyLock::new(|| AuthorizationModelVersion::new(4, 0));
 
 pub(super) static V4_CURRENT_MODEL_VERSION: LazyLock<AuthorizationModelVersion> =
-    LazyLock::new(|| AuthorizationModelVersion::new(4, 17));
+    LazyLock::new(|| AuthorizationModelVersion::new(4, 18));
 
 const V4_0_MODEL_JSON: &str = include_str!(
     // Change this for backward compatible changes.
@@ -35,7 +35,7 @@ const V4_0_MODEL_JSON: &str = include_str!(
 const V4_CURRENT_MODEL_JSON: &str = include_str!(
     // Change this for backward compatible changes.
     // For non-backward compatible changes that require tuple migrations, add another `add_model` call.
-    "../../../authz/openfga/v4.17/schema.json"
+    "../../../authz/openfga/v4.18/schema.json"
 );
 
 #[cfg(test)]
@@ -102,7 +102,7 @@ pub(crate) fn add_model_v4_current(
     manager.add_model(
         serde_json::from_str(V4_CURRENT_MODEL_JSON)
             // Change also the model version in this string:
-            .expect("Model v4.17 is a valid AuthorizationModel in JSON format."),
+            .expect("Model v4.18 is a valid AuthorizationModel in JSON format."),
         *V4_CURRENT_MODEL_VERSION,
         // For major version upgrades, this is where tuple migrations go.
         None::<MigrationFn<_, _>>,
@@ -391,6 +391,20 @@ pub(crate) mod tests {
             missing_model_entries(&to_model(model_json(V4_CURRENT_MODEL_JSON))),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn current_model_managed_access_accepts_only_the_user_wildcard() {
+        let mut model = model_json(V4_CURRENT_MODEL_JSON);
+        for type_name in ["warehouse", "namespace"] {
+            let definition = type_definition(&mut model, type_name);
+            assert_eq!(
+                definition["metadata"]["relations"]["managed_access"]
+                    ["directly_related_user_types"],
+                serde_json::json!([{ "type": "user", "wildcard": {} }]),
+                "{type_name}.managed_access must accept only user:*"
+            );
+        }
     }
 
     #[test]

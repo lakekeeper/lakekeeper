@@ -4,6 +4,15 @@
 
 `ADDS_TUPLES` indicates whether new tuples are added to the store during the migration.
 
+## `v4.18`
+
+```text
+MODIFIES_TUPLES: FALSE
+ADDS_TUPLES:     FALSE
+```
+
+`managed_access` accepts only `user:*` on `warehouse` and `namespace`. Lakekeeper resolves a role check through a fresh synthetic user plus a contextual `assignee` tuple, so managed access applies to roles. The server no longer refuses moves, grants below the warehouse, or namespace managed-access changes under an assumed role. Existing `role:*` managed-access tuples have no effect and can be removed in OpenFGA.
+
 ## `v4.17`
 
 ```text
@@ -123,7 +132,7 @@ Both are relations of their own, so a later change to namespace moves does not c
 
 - `can_accept_moved_namespace` follows the same rule as `can_accept_moved_tabular`: `create_effective`, plus `manage_grants` when the destination is under managed access. A moved object arrives with its grants; outside managed access, anyone with `create` may already grant there through ownership of what they create, so grant authority is required only where managed access withholds it. `can_move` on the source is unchanged.
 
-Managed access is stored as `user:*` and `role:*`, which a role's `assignee` userset does not match, so for a role the model sees no managed access. The relaxed acceptance therefore assumes no assumed-role session: the server denies `can_move`, `can_accept_moved_tabular` and `can_accept_moved_namespace` for a role, and refuses changing a namespace's managed access under an assumed role, as it refuses grants below the warehouse.
+Managed access is stored as `user:*` and `role:*`, which a role's `assignee` userset does not match, so for a role the model sees no managed access. The relaxed acceptance therefore assumes no assumed-role session: the server denies `can_move`, `can_accept_moved_tabular` and `can_accept_moved_namespace` for a role, and refuses changing a namespace's managed access under an assumed role, as it refuses grants below the warehouse. `v4.18` supersedes this restriction.
 
 ### Subtree grant relations
 
