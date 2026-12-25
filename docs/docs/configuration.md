@@ -135,7 +135,7 @@ Every Lakekeeper process runs the built-in task-queue workers by default, includ
 
 To scale workers independently of the API, run additional headless instances with `LAKEKEEPER__SERVE_HTTP_API=false` (see [General](#general)). They need the same configuration as the API pods, including `LAKEKEEPER__PG_ENCRYPTION_KEY`, and process tasks without serving the API. To start them only when tasks wait, see [Task Queue Demand](./monitoring.md#task-queue-demand).
 
-A task that fails is tried up to ten times in total; a try whose worker stops responding counts as failed. Each new try waits twice as long as the one before, starting at about 30 seconds and at most about an hour, so a task keeps being retried for about three hours.
+A task that fails is tried up to ten times in total; a try whose worker stops responding counts as failed. Each new try waits twice as long as the one before, starting at about 30 seconds and at most about an hour, so a task keeps being retried for about three hours. Table health measurements are tried again without a limit, see [Table Health](./table-health.md#when-lakekeeper-measures-a-table).
 
 Some jobs run on a fixed cadence, such as the cleanup of old task logs. Every Lakekeeper instance that serves the HTTP API queues these jobs when they are due, including instances that run no task-queue workers. Headless workers do not queue them. A job never runs twice at the same time: if its previous run has not finished when the next one is due, the next one starts once the previous run has finished. Runs that fall due in the meantime are combined into that one run.
 
