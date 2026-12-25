@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::Cursor,
+    io::{Cursor, Write},
     sync::Arc,
 };
 
@@ -795,6 +795,31 @@ fn more_records_than_bytes_in_a_block_are_a_parse_error() {
     );
 }
 
+/// A block of exactly [`MAX_BLOCK_BYTES`] is read: some writers put a whole manifest list into one
+/// block.
+#[test]
+fn a_list_in_one_block_of_128_mib_is_read() {
+    // 32,768 records of 4,096 bytes each: a path of 4,094 bytes after its length.
+    let record = sized(&[b'a'; 4094]);
+    let mut encoder = zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL).unwrap();
+    for _ in 0..32_768 {
+        encoder.write_all(&record).unwrap();
+    }
+    let bytes = raw_avro_file(
+        LIST_SCHEMA,
+        "zstandard",
+        &[(32_768, encoder.finish().unwrap())],
+    );
+
+    let mut read = 0;
+    visit_manifest_list(&bytes, LIST_PATH, |_| {
+        read += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read, 32_768);
+}
+
 /// A deflate block of one byte more zeros than [`MAX_BLOCK_BYTES`].
 fn deflate_bomb() -> Vec<u8> {
     let mut encoder =
@@ -815,7 +840,7 @@ fn a_block_that_inflates_past_the_limit_is_a_parse_error() {
     let list = raw_avro_file(LIST_SCHEMA, "deflate", &[(1, bomb.clone())]);
     let manifest = raw_avro_file(&entry_schema, "deflate", &[(1, bomb)]);
 
-    let expected = "a block decompresses to more than 33554432 bytes";
+    let expected = "a block decompresses to more than 134217728 bytes";
     assert_eq!(too_large_reason(list_entries(&list)), expected);
     assert_eq!(too_large_reason(visited(&manifest)), expected);
 }
@@ -828,7 +853,7 @@ fn a_snappy_block_past_the_limit_is_a_parse_error() {
 
     assert_eq!(
         too_large_reason(list_entries(&bytes)),
-        "a block decompresses to more than 33554432 bytes"
+        "a block decompresses to more than 134217728 bytes"
     );
 }
 
@@ -846,20 +871,20 @@ fn a_zstandard_block_is_read_up_to_the_limit() {
 
     assert_eq!(
         too_large_reason(list_entries(&bytes)),
-        "a block decompresses to more than 33554432 bytes"
+        "a block decompresses to more than 134217728 bytes"
     );
 }
 
 /// The block holds only the size it says it has, so decompressing it fails with another error.
 #[test]
 fn a_snappy_block_is_refused_by_the_size_it_says_it_has() {
-    // 33554433 as a varint.
-    let block = vec![0x81, 0x80, 0x80, 0x10, 0, 0, 0, 0];
+    // 134217729 as a varint.
+    let block = vec![0x81, 0x80, 0x80, 0x40, 0, 0, 0, 0];
     let bytes = raw_avro_file(LIST_SCHEMA, "snappy", &[(1, block)]);
 
     assert_eq!(
         too_large_reason(list_entries(&bytes)),
-        "a block decompresses to more than 33554432 bytes"
+        "a block decompresses to more than 134217728 bytes"
     );
 }
 
@@ -1074,7 +1099,7 @@ async fn a_block_that_inflates_past_the_limit_is_a_parse_error_with_a_refused_sc
 
     assert_eq!(
         too_large_reason(visited(&bytes)),
-        "a block decompresses to more than 33554432 bytes"
+        "a block decompresses to more than 134217728 bytes"
     );
 }
 
