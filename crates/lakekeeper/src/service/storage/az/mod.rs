@@ -808,8 +808,9 @@ pub(crate) mod test {
         );
         let profile = adls_profile();
         let tabular_info = table_below(&profile);
+        // Signing decodes the key as base64; this one is three zero bytes.
         let credential = AzCredential::SharedAccessKey {
-            key: "ZmFrZS1hY2NvdW50LWtleQ==".to_string(),
+            key: "AAAA".to_string(),
         };
         for from_cache in [false, true] {
             assert_eq!(

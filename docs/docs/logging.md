@@ -790,7 +790,7 @@ Revoked grants are deleted with no history, so a `grant_revoked` record is the o
 
 So a `grant_created` with no matching `grant_revoked` does **not** mean the grant is still held. For current access, call `GET .../grants`. Use these records for attribution and change history, not to rebuild the current state.
 
-**Delivery is best-effort.** Records are written after the commit. If a listener fails, or the process stops between commit and dispatch, the record is lost; the failure is logged and not retried. The grant itself still stands. Expect that a record can be missing, and do not treat these records as the authoritative list of changes.
+**Delivery is best-effort.** Records are written after the commit. If a listener fails, or the process stops between commit and dispatch, the record is lost and is not retried. The grant itself still stands. Expect that a record can be missing, and do not treat these records as the authoritative list of changes.
 
 **Admission rejections (`operation = "admission_decided"`):**
 
@@ -858,7 +858,7 @@ For a load through [views](./view-security.md#chained-views), the storage permis
 
 The record never holds a secret: no secret key, no session token, no SAS token and no OAuth token.
 
-**Delivery is best-effort.** Lakekeeper writes the record when it puts the credentials into the response: after it has fetched the credentials and, for a create or a register, after the table is committed. A request that stops before this point, for example because the client disconnected, writes no record. If writing the record fails, or the process stops before the record is written, the record is lost. Lakekeeper logs a failed write and does not retry it, and the response still goes out.
+**Delivery is best-effort.** Lakekeeper writes the record when it puts the credentials into the response: after it has fetched the credentials and, for a create or a register, after the table is committed. A request that stops before this point, for example because the client disconnected, writes no record. If writing the record fails, or the process stops before the record is written, the record is lost and is not retried. The response still goes out.
 
 **Callers can share credentials.** Lakekeeper caches vended credentials. Callers with the same storage permissions on the same table get the same credentials while they are in the cache. So a storage request made with these credentials can come from any caller whose record has the same `credential_id`. `from_cache` shows which responses reused cached credentials.
 
