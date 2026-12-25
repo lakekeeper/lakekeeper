@@ -577,7 +577,8 @@ pub trait TaskConfig:
     /// tables that set no value of their own by it, so declare each value that the queue's
     /// workers aim for, also while the config switches the queue off. One queue declares each
     /// target: no two queues may set the same one. Only read for queues of scope
-    /// [`QueueScope::Warehouse`]. Default: no targets.
+    /// [`QueueScope::Warehouse`]. Table health reads them in each process that registers the queue
+    /// or calls [`TaskQueueRegistry::register_table_health_targets`] for it. Default: no targets.
     #[must_use]
     fn table_health_targets(&self) -> TableHealthTargetOverrides {
         TableHealthTargetOverrides::default()

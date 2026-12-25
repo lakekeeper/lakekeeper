@@ -1627,6 +1627,44 @@ async fn test_warehouse_health_targets_come_from_the_saved_queue_configs(pool: P
     );
 }
 
+/// A process that does not register a queue reads the targets of its saved config after
+/// `register_table_health_targets`, also through a `RegisteredTaskQueues` taken before the call.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_warehouse_health_targets_of_a_queue_that_is_not_registered(pool: PgPool) {
+    let setup = setup(pool).await;
+    save_config(
+        &setup,
+        &TARGETS_QUEUE_A,
+        serde_json::json!({"file-size-bytes": 1000}),
+    )
+    .await;
+    let registry = TaskQueueRegistry::new();
+    let queues = registry.registered_task_queues();
+    let read_targets = async || {
+        warehouse_health_targets::<PostgresBackend>(
+            &queues,
+            setup.warehouse_id,
+            setup.ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(read_targets().await, TableHealthTargets::default());
+
+    registry
+        .register_table_health_targets::<TargetsConfig>()
+        .await;
+
+    assert_eq!(
+        read_targets().await,
+        TableHealthTargets {
+            file_size_bytes: 1000,
+            ..TableHealthTargets::default()
+        }
+    );
+    assert_eq!(queues.queue_names().await, Vec::<&TaskQueueName>::new());
+}
+
 /// The defaults don't stand in for a saved config that its queue cannot parse.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_warehouse_health_targets_fail_on_a_config_that_cannot_be_parsed(pool: PgPool) {
