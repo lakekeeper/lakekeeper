@@ -3,12 +3,10 @@
 mod reader;
 mod retention;
 
-use std::time::Duration;
-
 use lakekeeper::service::cache_invalidation::{self, ChangeSet};
 pub(crate) use reader::PostgresCacheChangeLog;
 pub(crate) use retention::prune;
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 
 /// The most keys one change-log row carries. A larger key set is split into several rows.
 const KEYS_PER_ROW: usize = 1000;
@@ -62,21 +60,6 @@ pub(crate) async fn record_cache_changes(
     .execute(conn)
     .await?;
     Ok(())
-}
-
-/// A transaction whose statements end after `statement_timeout` on the server, started in
-/// one round trip. A transaction-scoped setting also holds behind a pooler in transaction
-/// mode.
-async fn begin_with_timeout(
-    conn: &mut PgConnection,
-    statement_timeout: Duration,
-) -> sqlx::Result<sqlx::Transaction<'_, sqlx::Postgres>> {
-    // At least 1 ms: `0` would turn the timeout off. An integer, so safe to format.
-    let millis = statement_timeout.as_millis().max(1);
-    conn.begin_with(sqlx::AssertSqlSafe(format!(
-        "BEGIN; SET LOCAL statement_timeout = '{millis}ms'"
-    )))
-    .await
 }
 
 #[cfg(test)]

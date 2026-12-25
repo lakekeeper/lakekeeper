@@ -14,7 +14,7 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     server::{
-        labels::{build_labels_from_tags, retain_schema_fields},
+        labels::{build_table_labels, retain_schema_fields},
         maybe_get_secret, require_warehouse_id,
         tables::{
             etag::{StorageAccess, TableETag, TableResponseShape},
@@ -24,8 +24,8 @@ use crate::{
     service::{
         ArcResolvedWarehouse, AuthZTableInfo as _, BasicTabularInfo, CachePolicy, CatalogStore,
         CatalogTableOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
-        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularId, TabularIdentBorrowed,
-        TabularListFlags, TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
+        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularIdentBorrowed, TabularListFlags,
+        TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
         authz::{AuthZTableOps as _, Authorizer, AuthzWarehouseOps, CatalogTableAction},
         events::{
             APIEventContext,
@@ -207,8 +207,10 @@ struct AuthorizedTableLoad {
         CatalogTableAction,
         AuthzChecked,
     >,
-    /// Read with the decision, so the 304 check covers them: a tag change on the table, a
-    /// column or an ancestor changes the body while the metadata stays.
+    /// The tag labels are read with the decision, and the running labels come from this process's
+    /// last read of the tasks. The 304 check covers both: a tag change on the table, a column or an
+    /// ancestor, or a task that starts or ends on the table, changes the body while the metadata
+    /// stays.
     labels: Option<Labels>,
     /// Whether the read may return a staged table. It comes from the flags that authorization
     /// resolved the table with, so both gates agree.
@@ -285,11 +287,8 @@ async fn authorize_table_load<C: CatalogStore, A: Authorizer + Clone, S: SecretS
     let (event_ctx, (table_scope, storage_permissions)) =
         event_ctx.record_authorization_result(authz_result)?;
     let labels = match target_tags {
-        TargetTags::Read => {
-            let table_id = TabularId::Table(table_scope.tabular().table_id());
-            build_labels_from_tags(table_scope.tags(), table_scope.namespace(), table_id)
-                .map_err(ErrorModel::from)?
-        }
+        TargetTags::Read => build_table_labels(&table_scope, &state.running_task_labels)
+            .map_err(ErrorModel::from)?,
         TargetTags::Skip => None,
     };
     let (warehouse, _, table_info) = table_scope.into_parts();

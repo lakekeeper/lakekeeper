@@ -22,11 +22,12 @@ use crate::{
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
-            ProjectTaskScheduleState, ResolvedTaskEntity, RetryDecision, Task, TaskAttemptId,
-            TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInfo, TaskInput,
-            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
-            TaskScheduleFilter, TaskScheduleId, TaskScheduleStoreError, TaskScheduleUpsert,
-            TriggerTaskScheduleError, UpsertTaskScheduleError,
+            ProjectTaskScheduleState, ResolvedTaskEntity, RetryDecision, RunningTableTask,
+            RunningTableTasksRequest, Task, TaskAttemptId, TaskCheckState, TaskDetailsScope,
+            TaskFilter, TaskId, TaskInfo, TaskInput, TaskQueueDemand, TaskQueueDemandRequest,
+            TaskQueueName, TaskResolveScope, TaskSchedule, TaskScheduleFilter, TaskScheduleId,
+            TaskScheduleStoreError, TaskScheduleUpsert, TriggerTaskScheduleError,
+            UpsertTaskScheduleError,
             task_schedule::{validate_task_schedule_interval, validate_task_schedule_key},
         },
     },
@@ -197,6 +198,16 @@ where
         state: Self::State,
     ) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, CatalogBackendError> {
         Self::task_queue_oldest_due_impl(request, state).await
+    }
+
+    /// The tasks of the request's queues that work on a table, are running or asked to stop,
+    /// and whose heartbeat has not timed out.
+    #[tracing::instrument(name = "catalog_running_table_tasks", skip(request, state))]
+    async fn running_table_tasks(
+        request: RunningTableTasksRequest<'_>,
+        state: Self::State,
+    ) -> std::result::Result<Vec<RunningTableTask>, CatalogBackendError> {
+        Self::running_table_tasks_impl(request, state).await
     }
 
     async fn record_task_success(

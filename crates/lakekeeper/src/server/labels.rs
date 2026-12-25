@@ -1,4 +1,5 @@
-//! Governance Tags as Iceberg REST Catalog labels on `loadTable` and `loadView`.
+//! Governance Tags as Iceberg REST Catalog labels on `loadTable` and `loadView`, and the running
+//! labels of the tasks that work on a table.
 
 use std::collections::BTreeMap;
 
@@ -7,7 +8,10 @@ use iceberg_ext::catalog::rest::Labels;
 
 use crate::service::{
     EffectiveTagCandidate, NamespaceHierarchy, TabularId, TagTarget, TagWithName,
-    requested_objects::{TagTargetNotRead, TagsOfRequestedObjects, tag_ancestors},
+    requested_objects::{
+        TableDecisionScope, TagTargetNotRead, TagsOfRequestedObjects, tag_ancestors,
+    },
+    tasks::RunningTaskLabels,
 };
 
 /// Label value for a marker tag, which has no value of its own.
@@ -42,6 +46,24 @@ pub(crate) fn build_labels_from_tags(
     Ok(governance_tags_to_labels(effective, &column_tags))
 }
 
+/// The labels of a loaded table: those [`build_labels_from_tags`] builds from the tags the
+/// load read, and the running labels of the table as this process last read them.
+///
+/// # Errors
+/// As [`build_labels_from_tags`].
+pub(crate) fn build_table_labels(
+    scope: &TableDecisionScope,
+    running_task_labels: &RunningTaskLabels,
+) -> Result<Option<Labels>, TagTargetNotRead> {
+    let namespace = scope.namespace();
+    let table_id = scope.tabular().tabular_id;
+    let labels = build_labels_from_tags(scope.tags(), namespace, TabularId::Table(table_id))?;
+    let warehouse_id = namespace.namespace.warehouse_id();
+    let running =
+        running_task_labels.labels_of(warehouse_id, table_id, tokio::time::Instant::now());
+    Ok(with_running_task_labels(labels, running))
+}
+
 /// Project resolved effective tags and direct column tags onto [`Labels`].
 ///
 /// Tag names are label keys unchanged. A marker tag maps to `"true"`; free-text
@@ -70,6 +92,21 @@ fn governance_tags_to_labels(
 
 fn label_value(value: Option<String>) -> String {
     value.unwrap_or_else(|| MARKER_VALUE.to_string())
+}
+
+/// `labels` with the running labels `names` of a table's tasks as object labels with value
+/// `"true"`.
+fn with_running_task_labels(labels: Option<Labels>, names: Vec<String>) -> Option<Labels> {
+    if names.is_empty() {
+        return labels;
+    }
+    let mut labels = labels.unwrap_or_default();
+    labels.object_labels.extend(
+        names
+            .into_iter()
+            .map(|name| (name, MARKER_VALUE.to_string())),
+    );
+    Some(labels)
 }
 
 /// Drop field labels whose field id is in no schema of `metadata`, keeping labels
@@ -250,6 +287,27 @@ mod tests {
     #[test]
     fn test_no_tags_give_no_labels() {
         assert_eq!(labels_of(vec![], &[]), None);
+    }
+
+    #[test]
+    fn running_task_labels_join_the_tag_labels() {
+        let running = vec!["lakekeeper.q.running".to_string()];
+        let tags = Labels::from_maps(label_map(&[("pii", "true")]), BTreeMap::new());
+        assert_eq!(
+            with_running_task_labels(tags, running.clone()),
+            Labels::from_maps(
+                label_map(&[("lakekeeper.q.running", "true"), ("pii", "true")]),
+                BTreeMap::new()
+            )
+        );
+        assert_eq!(
+            with_running_task_labels(None, running),
+            Labels::from_maps(
+                label_map(&[("lakekeeper.q.running", "true")]),
+                BTreeMap::new()
+            )
+        );
+        assert_eq!(with_running_task_labels(None, vec![]), None);
     }
 
     /// Metadata whose first schema has fields 1 and 2 and whose current schema has

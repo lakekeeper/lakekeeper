@@ -30,7 +30,7 @@ pub use identifier::tabular::{TabularId, TabularIdentBorrowed, TabularIdentOwned
 pub use lakekeeper_io::Location;
 pub use new_table::{InsertedTable, NewTable, TableFiles};
 pub use secrets::{SecretId, SecretStore};
-use tasks::RegisteredTaskQueues;
+use tasks::{RegisteredTaskQueues, RunningTaskLabels};
 
 use self::authz::Authorizer;
 pub use crate::api::{ErrorModel, IcebergErrorResponse};
@@ -58,6 +58,9 @@ pub struct State<A: Authorizer + Clone, C: CatalogStore, S: SecretStore> {
     pub contract_verifiers: ContractVerifiers,
     pub events: EventDispatcher,
     pub registered_task_queues: RegisteredTaskQueues,
+    /// The labels `loadTable` shows on a table while tasks of queues with a
+    /// [`TaskConfig::running_label`](tasks::TaskConfig::running_label) work on it.
+    pub running_task_labels: RunningTaskLabels,
     pub license_status: &'static LicenseStatus,
     pub build_info: &'static BuildInfo,
     /// Whether this server authenticates requests. The view owner property rules apply only if

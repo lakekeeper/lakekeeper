@@ -36,7 +36,7 @@ use lakekeeper::{
             S3Connection, S3Credential, S3Flavor, S3Profile, S3StorageSettings, StorageCredential,
             StorageProfile, s3::S3AccessKeyCredential,
         },
-        tasks::TaskQueueRegistry,
+        tasks::{RunningTaskLabels, TaskQueueRegistry},
         warehouse_cache::WarehouseCacheEventListener,
     },
 };
@@ -391,6 +391,7 @@ pub async fn get_api_context_with_registry<T: Authorizer>(
                 Arc::new(RoleCacheEventListener {}),
             ]),
             registered_task_queues,
+            running_task_labels: RunningTaskLabels::default(),
             license_status: &APACHE_LICENSE_STATUS,
             build_info: &DEFAULT_BUILD_INFO,
             // Tests send the requests an authenticated server receives.

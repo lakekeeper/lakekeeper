@@ -14,7 +14,8 @@ use lakekeeper::{
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, MovedTask,
-            RetryDecision, RetryPolicy, ScheduleTaskMetadata,
+            RetryDecision, RetryPolicy, RunningTableTask, RunningTableTasksQueue,
+            RunningTableTasksRequest, ScheduleTaskMetadata,
             TASK_ATTEMPT_ALREADY_COMPLETED_ERROR_TYPE, TASK_ATTEMPT_ALREADY_FAILED_ERROR_TYPE,
             Task, TaskAttemptId, TaskCheckState, TaskEntity, TaskId, TaskInput,
             TaskIntermediateStatus, TaskMetadata, TaskOutcome, TaskQueueDemand,
@@ -26,7 +27,7 @@ use lakekeeper::{
 use sqlx::{PgConnection, PgPool, postgres::types::PgInterval};
 use uuid::Uuid;
 
-use crate::dbutils::DBErrorHandler;
+use crate::dbutils::{DBErrorHandler, begin_with_timeout};
 
 mod cleanup_task_logs_older_than;
 mod get_task_details;
@@ -941,6 +942,116 @@ pub(crate) async fn task_queue_oldest_due(
             "Failed to find the oldest due '{queue_name}' task"
         ))
     })
+}
+
+/// The tasks of the queues that work on a table, are running or asked to stop, and whose
+/// heartbeat has not timed out, each with the time until it times out.
+pub(crate) async fn running_table_tasks(
+    pool: &PgPool,
+    request: RunningTableTasksRequest<'_>,
+) -> Result<Vec<RunningTableTask>, CatalogBackendError> {
+    let RunningTableTasksRequest {
+        queues,
+        statement_timeout,
+    } = request;
+    let read = async {
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(DBErrorHandler::into_catalog_backend_error)?;
+        let mut transaction = begin_with_timeout(&mut conn, statement_timeout)
+            .await
+            .map_err(DBErrorHandler::into_catalog_backend_error)?;
+        let tasks = read_running_table_tasks(&mut transaction, queues).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(DBErrorHandler::into_catalog_backend_error)?;
+        Ok(tasks)
+    };
+    read.await.map_err(|e: CatalogBackendError| {
+        e.append_detail("Failed to read the running tasks on tables")
+    })
+}
+
+/// [`running_table_tasks`] on `conn`. The time until a heartbeat times out is measured from the
+/// start of the transaction, on the clock of the database `conn` reads. On a read replica,
+/// replication lag shortens it.
+async fn read_running_table_tasks(
+    conn: &mut PgConnection,
+    queues: &[RunningTableTasksQueue<'_>],
+) -> Result<Vec<RunningTableTask>, CatalogBackendError> {
+    // One row for each name of each queue: the queue's current name, the name, and the queue's
+    // default heartbeat timeout.
+    let mut current_names = Vec::new();
+    let mut names = Vec::new();
+    let mut default_max_times_since_last_heartbeat = Vec::new();
+    for queue in queues {
+        let default_max_time_since_last_heartbeat =
+            pg_interval(queue.default_max_time_since_last_heartbeat)
+                .map_err(CatalogBackendError::new_unexpected)?;
+        for name in all_queue_names(queue.queue_name.as_str(), queue.legacy_queue_names) {
+            current_names.push(queue.queue_name.as_str());
+            names.push(name);
+            default_max_times_since_last_heartbeat.push(default_max_time_since_last_heartbeat);
+        }
+    }
+    let tasks = sqlx::query!(
+        r#"
+        WITH queue AS (
+            -- Each row also carries all names of its queue.
+            SELECT q.*, array_agg(q.name) OVER (PARTITION BY q.queue_name) AS names
+            FROM unnest($1::text[], $2::text[], $3::interval[])
+                AS q(queue_name, name, default_max_time_since_last_heartbeat)
+        )
+        SELECT
+            q.queue_name AS "queue_name!",
+            -- Never null for a task on a table.
+            t.warehouse_id AS "warehouse_id!",
+            t.entity_id AS "table_id!",
+            -- The time left until the heartbeat timeout of `fail_timed_out_attempt`.
+            COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat)
+                - (now() - t.last_heartbeat_at) AS "heartbeat_expires_in!"
+        FROM task t
+        JOIN queue q ON q.name = t.queue_name
+        LEFT JOIN LATERAL (
+            SELECT cfg.max_time_since_last_heartbeat
+            FROM task_config cfg
+            -- A task on a table always has a warehouse.
+            WHERE cfg.queue_name = ANY(q.names)
+                AND cfg.warehouse_id = t.warehouse_id
+                AND cfg.project_id = t.project_id
+            ORDER BY (cfg.queue_name = q.queue_name) DESC
+            LIMIT 1
+        ) tc ON true
+        -- Repeats the join on the names, so that `task_queue_name_status_idx` finds them.
+        WHERE t.queue_name = ANY($2) AND t.status IN ('running', 'should-stop')
+            AND t.entity_type = 'table'
+            AND now() - t.last_heartbeat_at
+                < COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat)
+        "#,
+        &current_names as &[&str],
+        &names,
+        &default_max_times_since_last_heartbeat,
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    tasks
+        .into_iter()
+        .map(|task| {
+            let heartbeat_expires_in = pg_interval_to_duration(task.heartbeat_expires_in)
+                .map_err(CatalogBackendError::new_unexpected)?
+                .to_std()
+                .map_err(CatalogBackendError::new_unexpected)?;
+            Ok(RunningTableTask {
+                queue_name: task.queue_name.into(),
+                warehouse_id: task.warehouse_id.into(),
+                table_id: task.table_id.into(),
+                heartbeat_expires_in,
+            })
+        })
+        .collect()
 }
 
 /// Record one attempt of the queue whose heartbeat timed out as failed, including one that was
@@ -6412,6 +6523,499 @@ mod test {
         assert_eq!(oldest_due_in(empty, vec![legacy.clone()]).await, None);
     }
 
+    fn in_warehouse(warehouse_id: WarehouseId, entity_id: WarehouseTaskEntityId) -> TaskEntity {
+        TaskEntity::EntityInWarehouse {
+            warehouse_id,
+            entity_id,
+            entity_name: vec!["ns".to_string(), "t".to_string()],
+        }
+    }
+
+    /// A queue with the default heartbeat timeout of 5 minutes.
+    fn queue<'a>(
+        queue_name: &'a TaskQueueName,
+        legacy_queue_names: &'a [&'a TaskQueueName],
+    ) -> RunningTableTasksQueue<'a> {
+        RunningTableTasksQueue::builder()
+            .queue_name(queue_name)
+            .legacy_queue_names(legacy_queue_names)
+            .default_max_time_since_last_heartbeat(chrono::Duration::minutes(5))
+            .build()
+    }
+
+    /// A [`RunningTableTask`] with the time its heartbeat times out on the database clock.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Running {
+        queue_name: TaskQueueName,
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        heartbeat_expires_at: DateTime<Utc>,
+    }
+
+    /// The running table tasks of `queues`, sorted by table id.
+    async fn running_in(pool: &PgPool, queues: &[RunningTableTasksQueue<'_>]) -> Vec<Running> {
+        let mut transaction = pool.begin().await.unwrap();
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        let mut tasks: Vec<_> = read_running_table_tasks(&mut transaction, queues)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|task| Running {
+                queue_name: task.queue_name,
+                warehouse_id: task.warehouse_id,
+                table_id: task.table_id,
+                heartbeat_expires_at: now
+                    + chrono::Duration::from_std(task.heartbeat_expires_in).unwrap(),
+            })
+            .collect();
+        transaction.rollback().await.unwrap();
+        tasks.sort_unstable_by_key(|task| task.table_id);
+        tasks
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn running_table_tasks_returns_running_tasks_on_tables(pool: PgPool) {
+        use chrono::SubsecRound;
+
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let q = generate_tq_name();
+        let other = generate_tq_name();
+        // Postgres keeps microseconds.
+        let now = Utc::now().trunc_subsecs(6);
+        let minutes_ago = |m| now - chrono::Duration::minutes(m);
+        let [t1, t2, t3, t4, t5] = std::array::from_fn(|_| TableId::new_random());
+        let table =
+            |table_id| in_warehouse(warehouse_id, WarehouseTaskEntityId::Table { table_id });
+
+        let mut conn = pool.acquire().await.unwrap();
+        let running = queue_task(
+            &mut conn,
+            &q,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            table(t1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_picked(&pool, running, "running", minutes_ago(1)).await;
+        let stopping = queue_task(
+            &mut conn,
+            &q,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            table(t2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_picked(&pool, stopping, "should-stop", minutes_ago(2)).await;
+        // Scheduled, not running.
+        queue_task(
+            &mut conn,
+            &q,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            table(t3),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Running on a view, a generic table, the warehouse and the project.
+        for entity in [
+            in_warehouse(
+                warehouse_id,
+                WarehouseTaskEntityId::View {
+                    view_id: Uuid::now_v7().into(),
+                },
+            ),
+            in_warehouse(
+                warehouse_id,
+                WarehouseTaskEntityId::GenericTable {
+                    generic_table_id: Uuid::now_v7().into(),
+                },
+            ),
+            TaskEntity::Warehouse { warehouse_id },
+            TaskEntity::Project,
+        ] {
+            let task = queue_task(&mut conn, &q, None, project_id.clone(), None, None, entity)
+                .await
+                .unwrap()
+                .unwrap();
+            set_picked(&pool, task, "running", minutes_ago(1)).await;
+        }
+        // Running in another queue.
+        let other_queue = queue_task(
+            &mut conn,
+            &other,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            table(t4),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_picked(&pool, other_queue, "running", minutes_ago(1)).await;
+        // Running, with a heartbeat older than the default timeout of 5 minutes.
+        let expired = queue_task(
+            &mut conn,
+            &q,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            table(t5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_picked(&pool, expired, "running", minutes_ago(6)).await;
+
+        let mut expected = vec![
+            Running {
+                queue_name: q.clone(),
+                warehouse_id,
+                table_id: t1,
+                heartbeat_expires_at: minutes_ago(1) + chrono::Duration::minutes(5),
+            },
+            Running {
+                queue_name: q.clone(),
+                warehouse_id,
+                table_id: t2,
+                heartbeat_expires_at: minutes_ago(2) + chrono::Duration::minutes(5),
+            },
+        ];
+        expected.sort_unstable_by_key(|task| task.table_id);
+        assert_eq!(running_in(&pool, &[queue(&q, &[])]).await, expected);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn running_table_tasks_use_the_warehouse_heartbeat_timeout(pool: PgPool) {
+        use chrono::SubsecRound;
+
+        let (project_id, warehouse_id, other_warehouse_id) =
+            setup_two_warehouses(pool.clone()).await;
+        let q = generate_tq_name();
+        let mut conn = pool.acquire().await.unwrap();
+        set_task_queue_config(
+            &mut conn,
+            &q,
+            project_id.clone(),
+            Some(warehouse_id),
+            &SetTaskQueueConfigRequest {
+                queue_config: QueueConfig::from_json(serde_json::json!({})),
+                max_seconds_since_last_heartbeat: Some(600),
+            },
+        )
+        .await
+        .unwrap();
+        // Timed out with the default of 5 minutes, not with the warehouse's 10 minutes. The task
+        // in the other warehouse times out with the default.
+        let last_heartbeat_at = Utc::now().trunc_subsecs(6) - chrono::Duration::minutes(7);
+        let table_id = TableId::new_random();
+        for (warehouse_id, table_id) in [
+            (warehouse_id, table_id),
+            (other_warehouse_id, TableId::new_random()),
+        ] {
+            let task = queue_task(
+                &mut conn,
+                &q,
+                None,
+                project_id.clone(),
+                None,
+                None,
+                in_warehouse(warehouse_id, WarehouseTaskEntityId::Table { table_id }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            set_picked(&pool, task, "running", last_heartbeat_at).await;
+        }
+
+        assert_eq!(
+            running_in(&pool, &[queue(&q, &[])]).await,
+            vec![Running {
+                queue_name: q.clone(),
+                warehouse_id,
+                table_id,
+                heartbeat_expires_at: last_heartbeat_at + chrono::Duration::minutes(10),
+            }]
+        );
+    }
+
+    /// A heartbeat timeout that ends after the latest timestamp Postgres can store.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn running_table_tasks_accept_the_longest_stored_heartbeat_timeout(pool: PgPool) {
+        use chrono::SubsecRound;
+
+        // The longest timeout the management API stores: the whole seconds in `i64::MAX`
+        // microseconds.
+        let timeout_seconds = i64::MAX / 1_000_000;
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let q = generate_tq_name();
+        let mut conn = pool.acquire().await.unwrap();
+        set_task_queue_config(
+            &mut conn,
+            &q,
+            project_id.clone(),
+            Some(warehouse_id),
+            &SetTaskQueueConfigRequest {
+                queue_config: QueueConfig::from_json(serde_json::json!({})),
+                max_seconds_since_last_heartbeat: Some(timeout_seconds),
+            },
+        )
+        .await
+        .unwrap();
+        let last_heartbeat_at = Utc::now().trunc_subsecs(6) - chrono::Duration::minutes(1);
+        let table_id = TableId::new_random();
+        let task = queue_task(
+            &mut conn,
+            &q,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            in_warehouse(warehouse_id, WarehouseTaskEntityId::Table { table_id }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_picked(&pool, task, "running", last_heartbeat_at).await;
+
+        let mut transaction = pool.begin().await.unwrap();
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        let tasks = read_running_table_tasks(&mut transaction, &[queue(&q, &[])])
+            .await
+            .unwrap();
+        transaction.rollback().await.unwrap();
+
+        let heartbeat_expires_in =
+            chrono::Duration::seconds(timeout_seconds) - (now - last_heartbeat_at);
+        assert_eq!(
+            tasks,
+            vec![RunningTableTask {
+                queue_name: q.clone(),
+                warehouse_id,
+                table_id,
+                heartbeat_expires_in: heartbeat_expires_in.to_std().unwrap(),
+            }]
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn running_table_tasks_include_legacy_queue_names(pool: PgPool) {
+        use chrono::SubsecRound;
+
+        static QUEUE_NAME: LazyLock<TaskQueueName> =
+            LazyLock::new(|| "test-running-table-tasks".into());
+        static LEGACY_QUEUE_NAME: LazyLock<TaskQueueName> =
+            LazyLock::new(|| "test-running-table-tasks-legacy".into());
+
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let last_heartbeat_at = Utc::now().trunc_subsecs(6) - chrono::Duration::minutes(1);
+        let table_id = TableId::new_random();
+        let mut conn = pool.acquire().await.unwrap();
+        let task = queue_task(
+            &mut conn,
+            &LEGACY_QUEUE_NAME,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            in_warehouse(warehouse_id, WarehouseTaskEntityId::Table { table_id }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_picked(&pool, task, "running", last_heartbeat_at).await;
+
+        assert_eq!(running_in(&pool, &[queue(&QUEUE_NAME, &[])]).await, vec![]);
+        assert_eq!(
+            running_in(&pool, &[queue(&QUEUE_NAME, &[&LEGACY_QUEUE_NAME])]).await,
+            vec![Running {
+                queue_name: QUEUE_NAME.clone(),
+                warehouse_id,
+                table_id,
+                heartbeat_expires_at: last_heartbeat_at + chrono::Duration::minutes(5),
+            }]
+        );
+    }
+
+    /// The configuration stored under the queue's current name wins over one stored under an
+    /// earlier name, also for a task stored under the earlier name.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn running_table_tasks_prefer_the_configuration_of_the_current_queue_name(pool: PgPool) {
+        use chrono::SubsecRound;
+
+        static QUEUE_NAME: LazyLock<TaskQueueName> =
+            LazyLock::new(|| "test-running-table-tasks-renamed".into());
+        static LEGACY_QUEUE_NAME: LazyLock<TaskQueueName> =
+            LazyLock::new(|| "test-running-table-tasks-original".into());
+
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let mut conn = pool.acquire().await.unwrap();
+        for (queue_name, minutes) in [(&*LEGACY_QUEUE_NAME, 5), (&*QUEUE_NAME, 10)] {
+            set_task_queue_config(
+                &mut conn,
+                queue_name,
+                project_id.clone(),
+                Some(warehouse_id),
+                &SetTaskQueueConfigRequest {
+                    queue_config: QueueConfig::from_json(serde_json::json!({})),
+                    max_seconds_since_last_heartbeat: Some(minutes * 60),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let last_heartbeat_at = Utc::now().trunc_subsecs(6) - chrono::Duration::minutes(1);
+        let table_id = TableId::new_random();
+        // Stored under the earlier name, as a task enqueued before the rename.
+        let task = queue_task(
+            &mut conn,
+            &LEGACY_QUEUE_NAME,
+            None,
+            project_id.clone(),
+            None,
+            None,
+            in_warehouse(warehouse_id, WarehouseTaskEntityId::Table { table_id }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_picked(&pool, task, "running", last_heartbeat_at).await;
+
+        assert_eq!(
+            running_in(&pool, &[queue(&QUEUE_NAME, &[&LEGACY_QUEUE_NAME])]).await,
+            vec![Running {
+                queue_name: QUEUE_NAME.clone(),
+                warehouse_id,
+                table_id,
+                heartbeat_expires_at: last_heartbeat_at + chrono::Duration::minutes(10),
+            }]
+        );
+    }
+
+    /// One read of two queues applies to each task the heartbeat timeout of its own queue.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn running_table_tasks_use_the_heartbeat_timeout_of_each_queue(pool: PgPool) {
+        use chrono::SubsecRound;
+
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let (long, short) = (generate_tq_name(), generate_tq_name());
+        let mut conn = pool.acquire().await.unwrap();
+        set_task_queue_config(
+            &mut conn,
+            &long,
+            project_id.clone(),
+            Some(warehouse_id),
+            &SetTaskQueueConfigRequest {
+                queue_config: QueueConfig::from_json(serde_json::json!({})),
+                max_seconds_since_last_heartbeat: Some(600),
+            },
+        )
+        .await
+        .unwrap();
+        let now = Utc::now().trunc_subsecs(6);
+        let [t1, t2, t3] = std::array::from_fn(|_| TableId::new_random());
+        for (queue_name, table_id, last_heartbeat_at) in [
+            (&long, t1, now - chrono::Duration::minutes(2)),
+            (&short, t2, now - chrono::Duration::seconds(30)),
+            // Timed out with the 1 minute of `short`, not with the timeouts of `long`.
+            (&short, t3, now - chrono::Duration::minutes(2)),
+        ] {
+            let task = queue_task(
+                &mut conn,
+                queue_name,
+                None,
+                project_id.clone(),
+                None,
+                None,
+                in_warehouse(warehouse_id, WarehouseTaskEntityId::Table { table_id }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            set_picked(&pool, task, "running", last_heartbeat_at).await;
+        }
+
+        let queues = [
+            queue(&long, &[]),
+            RunningTableTasksQueue::builder()
+                .queue_name(&short)
+                .default_max_time_since_last_heartbeat(chrono::Duration::minutes(1))
+                .build(),
+        ];
+        let mut expected = vec![
+            Running {
+                queue_name: long.clone(),
+                warehouse_id,
+                table_id: t1,
+                heartbeat_expires_at: now + chrono::Duration::minutes(8),
+            },
+            Running {
+                queue_name: short.clone(),
+                warehouse_id,
+                table_id: t2,
+                heartbeat_expires_at: now + chrono::Duration::seconds(30),
+            },
+        ];
+        expected.sort_unstable_by_key(|task| task.table_id);
+        assert_eq!(running_in(&pool, &queues).await, expected);
+    }
+
+    /// A read that a lock on `task` blocks ends on the server after its statement timeout.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn running_table_tasks_end_after_the_statement_timeout(pool: PgPool) {
+        let queue_name = generate_tq_name();
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE task IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+
+        let queues = [queue(&queue_name, &[])];
+        let read = running_table_tasks(
+            &pool,
+            RunningTableTasksRequest::builder()
+                .queues(&queues)
+                .statement_timeout(std::time::Duration::from_millis(200))
+                .build(),
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("the server ends the read")
+            .unwrap_err();
+        lock.rollback().await.unwrap();
+
+        assert_eq!(error.r#type, CatalogBackendErrorType::Unexpected);
+        assert_eq!(
+            error.stack,
+            vec!["Failed to read the running tasks on tables".to_string()]
+        );
+        // `query_canceled`, which a statement timeout raises.
+        let code = error
+            .source
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|e| e.code());
+        assert_eq!(code.as_deref(), Some("57014"));
+    }
+
     /// Plan of `sql` as a generic plan, with sequential and bitmap scans off.
     async fn generic_plan(pool: &PgPool, sql: &str, args: &str) -> String {
         let mut transaction = pool.begin().await.unwrap();
@@ -6509,5 +7113,79 @@ mod test {
         assert!(oldest.contains("Limit"), "{oldest}");
         assert!(!oldest.contains("Sort"), "{oldest}");
         assert!(!oldest.contains("Filter:"), "{oldest}");
+    }
+
+    /// The read of the running table tasks finds the queue and the statuses in
+    /// `task_queue_name_status_idx`, and the configurations of the task's warehouse in the
+    /// unique key of `task_config`, also in a generic plan.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_running_table_tasks_read_the_queue_status_index(pool: PgPool) {
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        // Statistics of a filled table. With an empty one, the planner takes any index that
+        // fits as cheapest.
+        sqlx::query(
+            "INSERT INTO task (task_id, warehouse_id, project_id, queue_name, status, task_data, \
+             entity_type, entity_id, entity_name) \
+             SELECT gen_random_uuid(), $1, $2, 'queue-' || (g % 20), 'scheduled', '{}', \
+             'table', gen_random_uuid(), ARRAY['ns', 't'] FROM generate_series(1, 2000) g",
+        )
+        .bind(*warehouse_id)
+        .bind(project_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE task").execute(&pool).await.unwrap();
+        let plan = generic_plan(
+            &pool,
+            "WITH queue AS ( \
+                 SELECT q.*, array_agg(q.name) OVER (PARTITION BY q.queue_name) AS names \
+                 FROM unnest($1::text[], $2::text[], $3::interval[]) \
+                 AS q(queue_name, name, default_max_time_since_last_heartbeat) \
+             ) \
+             SELECT q.queue_name, t.warehouse_id, t.entity_id, \
+             COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat) \
+                 - (now() - t.last_heartbeat_at) \
+             FROM task t \
+             JOIN queue q ON q.name = t.queue_name \
+             LEFT JOIN LATERAL ( \
+                 SELECT cfg.max_time_since_last_heartbeat FROM task_config cfg \
+                 WHERE cfg.queue_name = ANY(q.names) \
+                 AND cfg.warehouse_id = t.warehouse_id \
+                 AND cfg.project_id = t.project_id \
+                 ORDER BY (cfg.queue_name = q.queue_name) DESC LIMIT 1 \
+             ) tc ON true \
+             WHERE t.queue_name = ANY($2) AND t.status IN ('running', 'should-stop') \
+             AND t.entity_type = 'table' \
+             AND now() - t.last_heartbeat_at \
+                 < COALESCE(tc.max_time_since_last_heartbeat, q.default_max_time_since_last_heartbeat)",
+            "('{compaction}', '{compaction}', '{5 minutes}')",
+        )
+        .await;
+        assert!(
+            plan.contains("Index Scan using task_queue_name_status_idx on task t"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "Index Cond: ((queue_name = ANY ($2)) AND (status = ANY \
+                 ('{running,should-stop}'::task_intermediate_status[])))"
+            ),
+            "{plan}"
+        );
+        assert!(
+            plan.contains(
+                "Index Scan using task_config_project_id_warehouse_id_queue_name_key \
+                 on task_config cfg"
+            ),
+            "{plan}"
+        );
+        // Depending on the Postgres version, the queue names are part of this condition or
+        // filter the configurations of the warehouse.
+        assert!(
+            plan.contains(
+                "Index Cond: ((project_id = t.project_id) AND (warehouse_id = t.warehouse_id)"
+            ),
+            "{plan}"
+        );
     }
 }
