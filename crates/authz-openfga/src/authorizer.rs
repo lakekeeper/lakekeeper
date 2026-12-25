@@ -4143,10 +4143,10 @@ pub(crate) mod tests {
             let role_id = RoleId::new(Uuid::now_v7());
             let warehouse_id = WarehouseId::new_random();
             let namespace_id = NamespaceId::new_random();
-            let role_md = RequestMetadata::test_user_assumed_role(owner.clone(), role_id);
+            let actor_md = RequestMetadata::test_user_assumed_role(owner.clone(), role_id);
             authorizer
                 .create_namespace(
-                    &role_md,
+                    &actor_md,
                     namespace_id,
                     NamespaceParent::Warehouse(warehouse_id),
                 )
@@ -4211,8 +4211,8 @@ pub(crate) mod tests {
             let authorizer = new_authorizer_in_empty_store().await;
             let admin = UserId::new_unchecked("oidc", "admin");
             let admin_md = RequestMetadata::test_user(admin);
-            let role_a_id = RoleId::new(Uuid::now_v7());
-            let role_b_id = RoleId::new(Uuid::now_v7());
+            let granted_role_id = RoleId::new(Uuid::now_v7());
+            let unrelated_role_id = RoleId::new(Uuid::now_v7());
             let warehouse_id = WarehouseId::new_random();
             let namespace_id = NamespaceId::new_random();
             authorizer
@@ -4223,8 +4223,8 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap();
-            let role_a = format!("{}#assignee", role_a_id.to_openfga());
-            let role_b = format!("{}#assignee", role_b_id.to_openfga());
+            let role_a = format!("{}#assignee", granted_role_id.to_openfga());
+            let role_b = format!("{}#assignee", unrelated_role_id.to_openfga());
             authorizer
                 .write(
                     Some(vec![

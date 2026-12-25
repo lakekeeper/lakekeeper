@@ -399,8 +399,7 @@ pub(crate) mod tests {
         for type_name in ["warehouse", "namespace"] {
             let definition = type_definition(&mut model, type_name);
             assert_eq!(
-                definition["metadata"]["relations"]["managed_access"]
-                    ["directly_related_user_types"],
+                definition["metadata"]["relations"]["managed_access"]["directly_related_user_types"],
                 serde_json::json!([{ "type": "user", "wildcard": {} }]),
                 "{type_name}.managed_access must accept only user:*"
             );
