@@ -1,3 +1,4 @@
+use anyhow::Context;
 use async_trait::async_trait;
 use http::StatusCode;
 use lakekeeper::{
@@ -33,10 +34,38 @@ impl std::fmt::Debug for SecretsState {
     }
 }
 
+const SECRET_REENCRYPT_LOCK_KEY: i64 = 0x6c6b_7372_6f74_0001;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReencryptReport {
+    pub scanned: u64,
+    pub reencrypted: u64,
+    pub unreadable: u64,
+}
+
+struct EncryptedSecretRow {
+    secret_id: uuid::Uuid,
+    secret: Vec<u8>,
+}
+
 struct SecretRow {
     secret: Option<String>,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn decrypt_secret(
+    pool: &PgPool,
+    ciphertext: &[u8],
+    encryption_key: &str,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"SELECT pgp_sym_decrypt($1, $2, 'cipher-algo=aes256') AS "plaintext!""#,
+        ciphertext,
+        encryption_key
+    )
+    .fetch_one(pool)
+    .await
 }
 
 async fn fetch_secret_row(
@@ -114,6 +143,106 @@ impl SecretsState {
     #[must_use]
     pub fn write_pool(&self) -> PgPool {
         self.read_write.write_pool.clone()
+    }
+
+    /// Re-encrypt secrets that decrypt with the previous key using the current
+    /// key.
+    ///
+    /// Returns `Ok(None)` when another instance holds the advisory lock. Returns
+    /// an empty report without scanning when no previous key is configured or
+    /// the previous key equals the current key.
+    ///
+    /// The write pool needs at least 2 connections because the advisory lock
+    /// guard holds one connection for the whole pass.
+    ///
+    /// # Errors
+    /// Database errors other than a failed decryption abort the pass.
+    pub async fn reencrypt_secrets_with_previous_key(
+        &self,
+    ) -> anyhow::Result<Option<ReencryptReport>> {
+        let Some(previous_key) = self.previous_key.as_deref() else {
+            return Ok(Some(ReencryptReport::default()));
+        };
+        if previous_key == self.current_key {
+            return Ok(Some(ReencryptReport::default()));
+        }
+
+        let catalog_state = crate::CatalogState::from_pools(self.read_pool(), self.write_pool());
+        let Some(_lock) =
+            crate::PostgresAdvisoryLock::try_acquire(&catalog_state, SECRET_REENCRYPT_LOCK_KEY)
+                .await?
+        else {
+            return Ok(None);
+        };
+
+        let rows = sqlx::query_as!(
+            EncryptedSecretRow,
+            r#"SELECT secret_id, secret FROM secret"#
+        )
+        .fetch_all(&self.write_pool())
+        .await
+        .context("failed to load secrets for re-encryption")?;
+
+        let mut report = ReencryptReport::default();
+        for row in rows {
+            report.scanned += 1;
+            let plaintext = match decrypt_secret(&self.write_pool(), &row.secret, &self.current_key)
+                .await
+            {
+                Ok(_) => continue,
+                Err(error) if error.as_database_error().is_some() => {
+                    match decrypt_secret(&self.write_pool(), &row.secret, previous_key).await {
+                        Ok(plaintext) => plaintext,
+                        Err(error) if error.as_database_error().is_some() => {
+                            report.unreadable += 1;
+                            tracing::warn!(
+                                secret_id = %row.secret_id,
+                                "Secret cannot be decrypted with the current or previous encryption key; skipping"
+                            );
+                            continue;
+                        }
+                        Err(error) => {
+                            return Err(anyhow::Error::new(error).context(format!(
+                                "failed to decrypt secret {} with the previous key",
+                                row.secret_id
+                            )));
+                        }
+                    }
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "failed to decrypt secret {} with the current key",
+                        row.secret_id
+                    )));
+                }
+            };
+
+            let result = sqlx::query!(
+                r#"
+                UPDATE secret
+                SET secret = pgp_sym_encrypt($2, $3, 'cipher-algo=aes256')
+                WHERE secret_id = $1 AND secret = $4
+                "#,
+                row.secret_id,
+                plaintext,
+                &self.current_key,
+                row.secret,
+            )
+            .execute(&self.write_pool())
+            .await
+            .with_context(|| format!("failed to re-encrypt secret {}", row.secret_id))?;
+            if result.rows_affected() == 1 {
+                report.reencrypted += 1;
+            }
+        }
+
+        tracing::info!(
+            scanned = report.scanned,
+            reencrypted = report.reencrypted,
+            unreadable = report.unreadable,
+            "Secret re-encryption pass finished"
+        );
+        Ok(Some(report))
     }
 }
 
@@ -244,6 +373,27 @@ mod tests {
             current.to_string(),
             previous.map(str::to_string),
         )
+    }
+
+    async fn ciphertext(pool: &sqlx::PgPool, secret_id: SecretId) -> Vec<u8> {
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT secret FROM secret WHERE secret_id = $1")
+            .bind(secret_id.as_uuid())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn updated_at(
+        pool: &sqlx::PgPool,
+        secret_id: SecretId,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT updated_at FROM secret WHERE secret_id = $1",
+        )
+        .bind(secret_id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap()
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -418,6 +568,358 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(read.secret, credential);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_converts_previous_key_rows_and_skips_current_key_rows(
+        pool: sqlx::PgPool,
+    ) {
+        let credential = test_credential();
+        let old_state = secrets_state(&pool, "old-key", None);
+        let new_state = secrets_state(&pool, "new-key", Some("old-key"));
+        let old_id_1 = old_state
+            .create_secret_impl(credential.clone())
+            .await
+            .unwrap();
+        let old_id_2 = old_state
+            .create_secret_impl(credential.clone())
+            .await
+            .unwrap();
+        let current_id = new_state
+            .create_secret_impl(credential.clone())
+            .await
+            .unwrap();
+        let old_before_1 = ciphertext(&pool, old_id_1).await;
+        let old_before_2 = ciphertext(&pool, old_id_2).await;
+        let current_before = ciphertext(&pool, current_id).await;
+
+        let report = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            report,
+            ReencryptReport {
+                scanned: 3,
+                reencrypted: 2,
+                unreadable: 0
+            }
+        );
+        assert_ne!(ciphertext(&pool, old_id_1).await, old_before_1);
+        assert_ne!(ciphertext(&pool, old_id_2).await, old_before_2);
+        assert!(updated_at(&pool, old_id_1).await.is_some());
+        assert_eq!(ciphertext(&pool, current_id).await, current_before);
+        assert_eq!(updated_at(&pool, current_id).await, None);
+
+        let new_only = secrets_state(&pool, "new-key", None);
+        for id in [old_id_1, old_id_2, current_id] {
+            let read = new_only
+                .get_secret_by_id_impl::<StorageCredential>(id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.secret, credential);
+        }
+
+        let after_first = ciphertext(&pool, old_id_1).await;
+        let second_report = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second_report,
+            ReencryptReport {
+                scanned: 3,
+                reencrypted: 0,
+                unreadable: 0
+            }
+        );
+        assert_eq!(ciphertext(&pool, old_id_1).await, after_first);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_returns_none_when_advisory_lock_held(pool: sqlx::PgPool) {
+        let old_state = secrets_state(&pool, "old-key", None);
+        let new_state = secrets_state(&pool, "new-key", Some("old-key"));
+        let id = old_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let before = ciphertext(&pool, id).await;
+        let catalog_state = crate::CatalogState::from_pools(pool.clone(), pool.clone());
+        let guard =
+            crate::PostgresAdvisoryLock::try_acquire(&catalog_state, SECRET_REENCRYPT_LOCK_KEY)
+                .await
+                .unwrap()
+                .expect("test lock must be acquired");
+
+        let result = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap();
+
+        assert!(result.is_none());
+        assert_eq!(ciphertext(&pool, id).await, before);
+        drop(guard);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    #[cfg_attr(test, tracing_test::traced_test)]
+    async fn test_reencrypt_skips_and_counts_unreadable_rows(pool: sqlx::PgPool) {
+        let old_state = secrets_state(&pool, "old-key", None);
+        let third_state = secrets_state(&pool, "third-key", None);
+        let new_state = secrets_state(&pool, "new-key", Some("old-key"));
+        let old_id = old_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let third_id = third_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let corrupt_bytes = b"not a pgp message".to_vec();
+        let corrupt_id = SecretId::from(
+            sqlx::query_scalar::<_, uuid::Uuid>(
+                "INSERT INTO secret (secret) VALUES ($1) RETURNING secret_id",
+            )
+            .bind(corrupt_bytes.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        );
+        let third_before = ciphertext(&pool, third_id).await;
+
+        let report = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            report,
+            ReencryptReport {
+                scanned: 3,
+                reencrypted: 1,
+                unreadable: 2
+            }
+        );
+        let new_only = secrets_state(&pool, "new-key", None);
+        let read = new_only
+            .get_secret_by_id_impl::<StorageCredential>(old_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.secret, test_credential());
+        assert_eq!(ciphertext(&pool, third_id).await, third_before);
+        assert_eq!(ciphertext(&pool, corrupt_id).await, corrupt_bytes);
+        assert!(logs_contain(
+            "Secret cannot be decrypted with the current or previous encryption key; skipping"
+        ));
+        assert!(logs_contain(&third_id.to_string()));
+        assert!(logs_contain(&corrupt_id.to_string()));
+        assert!(logs_contain("Secret re-encryption pass finished"));
+        assert!(logs_contain("reencrypted=1"));
+        assert!(!logs_contain("old-key"));
+        assert!(!logs_contain("new-key"));
+        assert!(!logs_contain("third-key"));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_with_previous_key_equal_to_current_key_does_nothing(
+        pool: sqlx::PgPool,
+    ) {
+        let state = secrets_state(&pool, "same-key", Some("same-key"));
+        let id = state.create_secret_impl(test_credential()).await.unwrap();
+        let before = ciphertext(&pool, id).await;
+
+        let report = state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            report,
+            ReencryptReport {
+                scanned: 0,
+                reencrypted: 0,
+                unreadable: 0
+            }
+        );
+        assert_eq!(ciphertext(&pool, id).await, before);
+        assert_eq!(updated_at(&pool, id).await, None);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_without_previous_key_does_nothing(pool: sqlx::PgPool) {
+        let old_state = secrets_state(&pool, "old-key", None);
+        let id = old_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let before = ciphertext(&pool, id).await;
+        for state in [
+            secrets_state(&pool, "new-key", None),
+            secrets_state(&pool, "new-key", Some("")),
+        ] {
+            let report = state
+                .reencrypt_secrets_with_previous_key()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                report,
+                ReencryptReport {
+                    scanned: 0,
+                    reencrypted: 0,
+                    unreadable: 0
+                }
+            );
+        }
+        assert_eq!(ciphertext(&pool, id).await, before);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_converts_row_written_with_previous_key_after_pass(pool: sqlx::PgPool) {
+        let old_state = secrets_state(&pool, "old-key", None);
+        let new_state = secrets_state(&pool, "new-key", Some("old-key"));
+        let first_id = old_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let first_report = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first_report,
+            ReencryptReport {
+                scanned: 1,
+                reencrypted: 1,
+                unreadable: 0
+            }
+        );
+
+        let late_id = old_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let read = new_state
+            .get_secret_by_id_impl::<StorageCredential>(late_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.secret, test_credential());
+
+        let second_report = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second_report,
+            ReencryptReport {
+                scanned: 2,
+                reencrypted: 1,
+                unreadable: 0
+            }
+        );
+        let new_only = secrets_state(&pool, "new-key", None);
+        for id in [first_id, late_id] {
+            let read = new_only
+                .get_secret_by_id_impl::<StorageCredential>(id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.secret, test_credential());
+        }
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_preserves_rows_created_concurrently_with_current_key(
+        pool: sqlx::PgPool,
+    ) {
+        let old_state = secrets_state(&pool, "old-key", None);
+        let new_state = secrets_state(&pool, "new-key", Some("old-key"));
+        let mut old_ids = Vec::new();
+        for _ in 0..10 {
+            old_ids.push(
+                old_state
+                    .create_secret_impl(test_credential())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let writer_state = new_state.clone();
+        let writer = async move {
+            let mut ids = Vec::new();
+            for _ in 0..10 {
+                ids.push(
+                    writer_state
+                        .create_secret_impl(test_credential())
+                        .await
+                        .unwrap(),
+                );
+            }
+            ids
+        };
+        let (result, new_ids) =
+            tokio::join!(new_state.reencrypt_secrets_with_previous_key(), writer);
+        let report = result.unwrap().unwrap();
+        assert_eq!(report.reencrypted, 10);
+        assert_eq!(report.unreadable, 0);
+        for id in &new_ids {
+            assert_eq!(updated_at(&pool, *id).await, None);
+        }
+        let new_only = secrets_state(&pool, "new-key", None);
+        for id in old_ids.into_iter().chain(new_ids) {
+            let read = new_only
+                .get_secret_by_id_impl::<StorageCredential>(id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.secret, test_credential());
+        }
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_binds_keys_with_sql_special_characters(pool: sqlx::PgPool) {
+        let old_key = "old'key\\; --";
+        let new_key = "new'key\\; --";
+        let old_state = secrets_state(&pool, old_key, None);
+        let new_state = secrets_state(&pool, new_key, Some(old_key));
+        let id = old_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let before = ciphertext(&pool, id).await;
+
+        let report = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            report,
+            ReencryptReport {
+                scanned: 1,
+                reencrypted: 1,
+                unreadable: 0
+            }
+        );
+        assert_ne!(ciphertext(&pool, id).await, before);
+        let new_only = secrets_state(&pool, new_key, None);
+        let read = new_only
+            .get_secret_by_id_impl::<StorageCredential>(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.secret, test_credential());
     }
 
     #[tokio::test]
