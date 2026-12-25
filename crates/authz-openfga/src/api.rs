@@ -2966,7 +2966,7 @@ async fn get_managed_access<T: OpenFgaEntity>(
         .read(
             2,
             ReadRequestTupleKey {
-                user: String::new(),
+                user: "user:*".to_string(),
                 relation: AllNamespaceRelations::ManagedAccess.to_string(),
                 object: entity.to_openfga(),
             },
@@ -2987,20 +2987,12 @@ async fn set_managed_access<T: OpenFgaEntity>(
         return Ok(());
     }
 
-    let tuples = vec![
-        TupleKey {
-            user: "user:*".to_string(),
-            relation: AllNamespaceRelations::ManagedAccess.to_string(),
-            object: entity.to_openfga(),
-            condition: None,
-        },
-        TupleKey {
-            user: "role:*".to_string(),
-            relation: AllNamespaceRelations::ManagedAccess.to_string(),
-            object: entity.to_openfga(),
-            condition: None,
-        },
-    ];
+    let tuples = vec![TupleKey {
+        user: "user:*".to_string(),
+        relation: AllNamespaceRelations::ManagedAccess.to_string(),
+        object: entity.to_openfga(),
+        condition: None,
+    }];
 
     if managed {
         authorizer.write(Some(tuples), None).await?;
@@ -3687,6 +3679,49 @@ mod tests {
             set_managed_access(authorizer.clone(), &warehouse_id, true)
                 .await
                 .unwrap();
+        }
+
+        async fn stored_managed_access_users(
+            authorizer: &OpenFGAAuthorizer,
+            namespace_id: NamespaceId,
+        ) -> Vec<String> {
+            authorizer
+                .read_all(Some(ReadRequestTupleKey {
+                    user: String::new(),
+                    relation: AllNamespaceRelations::ManagedAccess.to_string(),
+                    object: namespace_id.to_openfga(),
+                }))
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|t| t.key)
+                .map(|k| k.user)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn managed_access_is_stored_only_as_the_user_wildcard() {
+            let (_, authorizer) = authorizer_for_empty_store().await;
+            let namespace_id = NamespaceId::from(Uuid::now_v7());
+            set_managed_access(authorizer.clone(), &namespace_id, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_managed_access_users(&authorizer, namespace_id).await,
+                vec!["user:*".to_string()]
+            );
+            set_managed_access(authorizer.clone(), &namespace_id, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_managed_access_users(&authorizer, namespace_id).await,
+                Vec::<String>::new()
+            );
+            assert!(
+                !get_managed_access(&authorizer, &namespace_id)
+                    .await
+                    .unwrap()
+            );
         }
 
         /// Test batch warehouse authorization with mixed permissions
