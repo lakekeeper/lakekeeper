@@ -298,9 +298,10 @@ pub fn visit_manifest_stats(
     })
 }
 
-/// The most bytes a compressed block of a file may decompress to. Writers end blocks far below
-/// this; a block past it is unreadable, so that a small file can't make the reader hold gigabytes.
-const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+/// The most bytes a compressed block of a file may decompress to. Some writers put a whole manifest
+/// list into one block, so this leaves room for a list of several hundred thousand manifests. A
+/// block past it is unreadable, so that one file can't make the reader hold gigabytes.
+const MAX_BLOCK_BYTES: usize = 128 * 1024 * 1024;
 /// The most bytes of a file's writer schema. A manifest's schema holds the entry fields and the
 /// partition fields; a larger one is unreadable, as parsing a schema takes many times its size.
 const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
