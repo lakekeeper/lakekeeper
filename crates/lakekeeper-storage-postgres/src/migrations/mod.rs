@@ -33,6 +33,8 @@ use crate::{
     migrations::split_table_metadata::SplitTableMetadataHook,
 };
 
+#[cfg(test)]
+mod namespace_soft_deletion;
 mod normalize_fs_location;
 pub(crate) mod normalize_schema;
 mod patch_migration_hash;
