@@ -5,10 +5,7 @@ use lakekeeper::{
 use sqlx::{PgPool, Postgres, pool::PoolConnection};
 use uuid::Uuid;
 
-use super::migrate_core_only;
-
 async fn setup_warehouse(pool: &PgPool) -> Uuid {
-    migrate_core_only(pool).await.unwrap();
     let (_ctx, warehouse) = crate::tests::setup(
         pool.clone(),
         crate::tests::memory_io_profile(),
@@ -44,7 +41,7 @@ fn assert_constraint(err: &sqlx::Error, expected: &str) {
     );
 }
 
-fn assert_check_violation(err: &sqlx::Error) {
+fn assert_check_violation(err: &sqlx::Error, expected_constraint: &str) {
     let db_err = err
         .as_database_error()
         .unwrap_or_else(|| panic!("expected a database error, got: {err:?}"));
@@ -52,6 +49,11 @@ fn assert_check_violation(err: &sqlx::Error) {
         db_err.code().as_deref(),
         Some("23514"),
         "unexpected SQLSTATE in error: {err}"
+    );
+    assert_eq!(
+        db_err.constraint(),
+        Some(expected_constraint),
+        "unexpected constraint in error: {err}"
     );
 }
 
@@ -145,7 +147,7 @@ async fn test_namespace_deletion_batch_schema_constraints_and_partial_unique_ind
     .execute(&mut *conn)
     .await
     .unwrap_err();
-    assert_check_violation(&err);
+    assert_check_violation(&err, "namespace_deletion_batch_state_check");
 
     let err = sqlx::query(
         "INSERT INTO namespace_deletion_batch \
@@ -157,7 +159,7 @@ async fn test_namespace_deletion_batch_schema_constraints_and_partial_unique_ind
     .execute(&mut *conn)
     .await
     .unwrap_err();
-    assert_check_violation(&err);
+    assert_check_violation(&err, "namespace_deletion_batch_check");
 
     // 7. Batched tabulars must be deleted rows.
     let definition: String = sqlx::query_scalar(
