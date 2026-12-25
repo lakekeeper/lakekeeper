@@ -38,7 +38,7 @@ Clippy runs with multiple feature flag combinations — don't just run `cargo cl
 | lakekeeper-bin | crates/lakekeeper-bin | Server binary |
 | lakekeeper-io | crates/io | Storage I/O (S3, GCS, Azure, etc.) |
 | lakekeeper-maintenance-rules | crates/maintenance-rules | Maintenance decision rules shared by table health and Plus |
-| lakekeeper-manifest | crates/manifest | Iceberg manifest reading: decoder, reader, parse slots |
+| lakekeeper-manifest | crates/manifest | Iceberg manifest reading and rewriting: decoder, reader, parse slots, rewriters |
 | iceberg-ext | crates/iceberg-ext | Iceberg format extensions |
 | lakekeeper-authz-openfga | crates/authz-openfga | OpenFGA authorization |
 | lakekeeper-audit-macros | crates/audit-macros | `#[audit_part]` attribute for audit types |
