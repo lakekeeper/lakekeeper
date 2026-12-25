@@ -12,6 +12,7 @@ pub mod render;
 pub mod schema;
 pub mod shapes;
 pub mod sink;
+pub mod snapshots;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod validate;
 
@@ -35,6 +36,7 @@ pub use render::{AuditJson, log_format};
 pub use shapes::{
     ArcAuditFields, AuditFields, AuthorizationRecord, OperationRecord, RecordOrigin, ReplayRecord,
 };
+pub use snapshots::{IdentitySnapshotRecord, ResourceSnapshotRecord};
 
 use self::sink::AuditDispatch;
 use crate::{
