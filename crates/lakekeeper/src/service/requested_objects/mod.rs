@@ -537,8 +537,13 @@ where
     )
 }
 
-/// The scope of `table`, which the request has just created in the namespace of `namespace`
-/// and named `requested`, with the tags a decision on it needs.
+/// The scope of `table`, which the request has just created in the namespace of `namespace`,
+/// with the tags a decision on it needs.
+///
+/// `table` must name the table as the request names it. The table that
+/// [`InsertedTable::commit`] returns does.
+///
+/// [`InsertedTable::commit`]: crate::service::InsertedTable::commit
 ///
 /// # Errors
 /// The store's error if it cannot read the tags.
@@ -546,7 +551,6 @@ pub async fn resolve_created_table<A, C, S>(
     state: &State<A, C, S>,
     namespace: &NamespaceDecisionScope,
     table: TableInfo,
-    requested: TableIdent,
 ) -> Result<TableDecisionScope, ResolveRequestedObjectsError>
 where
     A: Authorizer + Clone,
@@ -562,12 +566,7 @@ where
         .into_iter()
         .chain([table_target]);
     let tags = read_decision_tags(state, Some(namespace.tags()), targets).await?;
-    // The created row names the namespace as stored.
-    let table = TableInfo {
-        requested_ident: requested.clone(),
-        ..table
-    };
-    let requested = TableIdentOrId::from(requested);
+    let requested = TableIdentOrId::from(table.requested_ident.clone());
     let warehouse = namespace.warehouse().clone();
     Ok(
         TableDecisionScope::new(warehouse, namespace.namespace().clone(), table, requested)

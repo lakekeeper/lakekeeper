@@ -176,46 +176,18 @@ impl Mappable for Node<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        sync::{Arc, Mutex},
-    };
-
     use serde_json::json;
-    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
-
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().expect("lock").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Captured {
-        type Writer = Self;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
+    use crate::audit::capture::CapturedLogs;
 
     /// Emit `value` through the bridge under the binary's log format, and
     /// return what the subscriber wrote for the field.
     fn through_subscriber(value: &serde_json::Value) -> serde_json::Value {
-        let logs = Captured::default();
-        let subscriber = log_format(false).with_writer(logs.clone()).finish();
         let bridged = AuditJson::from(value.clone());
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(probe = tracing::field::valuable(&bridged), "probe");
-        });
-        let line = String::from_utf8(logs.0.lock().expect("lock").clone()).expect("utf-8");
+        let logs = CapturedLogs::install();
+        tracing::info!(probe = tracing::field::valuable(&bridged), "probe");
+        let line = logs.text();
         let record: serde_json::Value = serde_json::from_str(line.trim()).expect("one JSON line");
         record["probe"].clone()
     }

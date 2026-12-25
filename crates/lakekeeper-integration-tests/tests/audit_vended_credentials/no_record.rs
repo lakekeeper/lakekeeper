@@ -81,7 +81,7 @@ mod s3_compat_integration_tests {
             LoadTableResultOrNotModified::NotModifiedResponse(etag)
         );
 
-        fixture.logs.exactly(1).await;
+        fixture.vend_records_exactly(1).await;
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -94,7 +94,7 @@ mod s3_compat_integration_tests {
             .await;
         assert_eq!(loaded.storage_credentials, None);
 
-        fixture.logs.exactly(0).await;
+        fixture.vend_records_exactly(0).await;
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -108,7 +108,7 @@ mod s3_compat_integration_tests {
         let loaded = fixture.load_table("orders", vended_credentials()).await;
         assert_eq!(loaded.storage_credentials, None);
 
-        fixture.logs.exactly(0).await;
+        fixture.vend_records_exactly(0).await;
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -131,7 +131,7 @@ mod s3_compat_integration_tests {
         );
         assert_eq!(loaded.storage_credentials, None);
 
-        fixture.logs.exactly(0).await;
+        fixture.vend_records_exactly(0).await;
     }
 
     /// Validating a warehouse, creating one and checking its storage each vend credentials to
@@ -167,7 +167,7 @@ mod s3_compat_integration_tests {
         .expect("validate storage access");
         assert!(checked.valid, "{:?}", checked.checks);
 
-        fixture.logs.exactly(0).await;
+        fixture.vend_records_exactly(0).await;
     }
 
     /// The retry is recognised by its idempotency key and answered with the table's current
@@ -201,7 +201,7 @@ mod s3_compat_integration_tests {
             "the retry is answered with the committed table"
         );
 
-        fixture.logs.exactly(0).await;
+        fixture.vend_records_exactly(0).await;
     }
 
     /// The authorizer refuses the new table after its credentials are vended, so the create
@@ -225,7 +225,7 @@ mod s3_compat_integration_tests {
             (409, "TableRefused")
         );
 
-        fixture.logs.exactly(0).await;
+        fixture.vend_records_exactly(0).await;
     }
 
     /// Postgres commits the new table, but its reply never reaches the server. The commit is
@@ -256,7 +256,7 @@ mod s3_compat_integration_tests {
         );
         assert_eq!(reply_rx.await.expect("the proxy kept a reply"), COMMITTED);
 
-        fixture.logs.exactly(0).await;
+        fixture.vend_records_exactly(0).await;
     }
 
     /// With vend records switched on, a vend while [`lakekeeper::audit::enabled`] is false

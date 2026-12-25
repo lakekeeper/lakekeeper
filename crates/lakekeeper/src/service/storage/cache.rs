@@ -17,7 +17,7 @@ use crate::{
         cache_metrics::{record_cache_hit, record_cache_miss, set_cache_size},
         storage::{
             ShortTermCredentialsRequest, StorageCredentialBorrowed, StorageProfileBorrowed,
-            gcs::CachedSTSResponse,
+            az::MintedSas, gcs::CachedSTSResponse, s3::TemporaryS3Credential,
         },
     },
 };
@@ -91,6 +91,16 @@ impl<V> CachedStc<V> {
     }
 }
 
+/// A value [`get_or_load_stc`] serves.
+#[derive(Debug)]
+pub(super) struct ServedStc<V> {
+    pub(super) value: V,
+    /// Whether another request fetched the value: a cache hit, or a wait for another
+    /// request's fetch. `false` for the request that fetched it, and whenever the cache is
+    /// off.
+    pub(super) from_cache: bool,
+}
+
 /// Per-entry expiry: cache until half the credential's remaining lifetime, capped
 /// at 1 hour. Generic over the key and the credential type `V` so one impl serves every cache.
 #[derive(Debug)]
@@ -133,12 +143,10 @@ where
 // the full `CONFIG.cache.stc.capacity` ceiling, so a server can hold up to that many
 // entries in each cache it uses. `max_capacity` is a ceiling, not a reservation, so
 // unused caches stay near-empty.
-pub(super) static S3_STC_CACHE: LazyLock<
-    Cache<STCCacheKey, CachedStc<aws_sdk_sts::types::Credentials>>,
-> = LazyLock::new(build_stc_cache);
-pub(super) static ADLS_STC_CACHE: LazyLock<
-    Cache<STCCacheKey, CachedStc<(String, time::OffsetDateTime)>>,
-> = LazyLock::new(build_stc_cache);
+pub(super) static S3_STC_CACHE: LazyLock<Cache<STCCacheKey, CachedStc<TemporaryS3Credential>>> =
+    LazyLock::new(build_stc_cache);
+pub(super) static ADLS_STC_CACHE: LazyLock<Cache<STCCacheKey, CachedStc<MintedSas>>> =
+    LazyLock::new(build_stc_cache);
 pub(super) static GCS_STC_CACHE: LazyLock<Cache<STCCacheKey, CachedStc<CachedSTSResponse>>> =
     LazyLock::new(build_stc_cache);
 /// Identities that S3 remote signing signs with when it assumes a role or uses the system
@@ -194,16 +202,12 @@ impl CredentialCacheType {
 /// Generic over the cached value type `V` (each provider's concrete credential),
 /// so each provider caches and returns its own type — no shared enum, no runtime
 /// variant check.
-///
-/// Returns the value and whether it came from the cache: `true` on a hit and for a
-/// caller that waited for another caller's fetch, `false` for the caller that fetched
-/// and whenever the cache is off.
 pub(super) async fn get_or_load_stc<K, V, F, Fut, E>(
     cache: &Cache<K, CachedStc<V>>,
     cache_type: CredentialCacheType,
     key: K,
     load: F,
-) -> Result<(V, bool), E>
+) -> Result<ServedStc<V>, E>
 where
     K: Hash + Eq + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
@@ -221,7 +225,7 @@ async fn get_or_load_stc_with<K, V, F, Fut, E>(
     cache_type: CredentialCacheType,
     key: K,
     load: F,
-) -> Result<(V, bool), E>
+) -> Result<ServedStc<V>, E>
 where
     K: Hash + Eq + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
@@ -237,7 +241,10 @@ where
     // its callers) stays under `clippy::large_futures`; on a miss the one
     // allocation is negligible against the STS/SAS network round-trip.
     if !cache_enabled {
-        return Ok((Box::pin(load()).await?.value, false));
+        return Ok(ServedStc {
+            value: Box::pin(load()).await?.value,
+            from_cache: false,
+        });
     }
 
     // Fast path records a hit/miss. Under contention a coalesced waiter records a
@@ -246,7 +253,10 @@ where
     if let Some(cached) = cache.get(&key).await {
         record_cache_hit(cache_type.metric_label());
         cache_type.update_size_metric();
-        return Ok((cached.value, true));
+        return Ok(ServedStc {
+            value: cached.value,
+            from_cache: true,
+        });
     }
     record_cache_miss(cache_type.metric_label());
 
@@ -263,10 +273,14 @@ where
     cache_type.update_size_metric();
 
     Ok(match outcome {
-        CompResult::Inserted(entry) | CompResult::ReplacedWith(entry) => {
-            (entry.into_value().value, false)
-        }
-        CompResult::Unchanged(entry) => (entry.into_value().value, true),
+        CompResult::Inserted(entry) | CompResult::ReplacedWith(entry) => ServedStc {
+            value: entry.into_value().value,
+            from_cache: false,
+        },
+        CompResult::Unchanged(entry) => ServedStc {
+            value: entry.into_value().value,
+            from_cache: true,
+        },
         // Unreachable: the closure returns `Op::Nop` only when an entry already
         // exists (→ `Unchanged`) or `Op::Put` (→ `Inserted`/`ReplacedWith`). STC has
         // no not-found case, so the result always carries a value.
@@ -294,7 +308,7 @@ mod tests {
         WarehouseId,
         service::{
             TableId, TabularId,
-            storage::{ShortTermCredentialsRequest, StoragePermissions},
+            storage::{ShortTermCredentialsRequest, StoragePermissions, VendedCredentialType},
         },
     };
 
@@ -337,11 +351,7 @@ mod tests {
                         for _ in 0..100 {
                             tokio::task::yield_now().await;
                         }
-                        let valid_until = Instant::now().checked_add(Duration::from_hours(1));
-                        Ok::<_, std::convert::Infallible>(CachedStc::new(
-                            ("sas-token".to_string(), time::OffsetDateTime::now_utc()),
-                            valid_until,
-                        ))
+                        Ok::<_, std::convert::Infallible>(sas_entry("sas-token"))
                     },
                 )
                 .await
@@ -350,8 +360,7 @@ mod tests {
 
         let mut fetched_here = 0;
         for h in handles {
-            let (_, from_cache) = h.await.unwrap().unwrap();
-            if !from_cache {
+            if !h.await.unwrap().unwrap().from_cache {
                 fetched_here += 1;
             }
         }
@@ -367,10 +376,14 @@ mod tests {
         );
     }
 
-    fn sas_entry(sas: &str) -> CachedStc<(String, time::OffsetDateTime)> {
+    fn sas_entry(sas: &str) -> CachedStc<MintedSas> {
         let valid_until = Instant::now().checked_add(Duration::from_hours(1));
         CachedStc::new(
-            (sas.to_string(), time::OffsetDateTime::now_utc()),
+            MintedSas {
+                sas: sas.to_string(),
+                expiration: time::OffsetDateTime::now_utc(),
+                credential_type: VendedCredentialType::AdlsServiceSas,
+            },
             valid_until,
         )
     }
@@ -379,7 +392,7 @@ mod tests {
     async fn get_or_load_stc_reports_whether_it_served_a_cached_value() {
         let key = test_key("from-cache");
 
-        let (first, first_from_cache) = get_or_load_stc(
+        let first = get_or_load_stc(
             &ADLS_STC_CACHE,
             CredentialCacheType::ShortTermCredentials,
             key.clone(),
@@ -387,13 +400,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(first.0, "fetched");
+        assert_eq!(first.value.sas, "fetched");
         assert!(
-            !first_from_cache,
+            !first.from_cache,
             "the request's own fetch is not from the cache"
         );
 
-        let (second, second_from_cache) = get_or_load_stc(
+        let second = get_or_load_stc(
             &ADLS_STC_CACHE,
             CredentialCacheType::ShortTermCredentials,
             key,
@@ -401,8 +414,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(second.0, "fetched");
-        assert!(second_from_cache, "a hit is from the cache");
+        assert_eq!(second.value.sas, "fetched");
+        assert!(second.from_cache, "a hit is from the cache");
     }
 
     #[tokio::test]
@@ -418,7 +431,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (value, from_cache) = get_or_load_stc_with(
+        let served = get_or_load_stc_with(
             false,
             &ADLS_STC_CACHE,
             CredentialCacheType::ShortTermCredentials,
@@ -427,8 +440,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(value.0, "fetched");
-        assert!(!from_cache, "with the cache off every value is fetched");
+        assert_eq!(served.value.sas, "fetched");
+        assert!(
+            !served.from_cache,
+            "with the cache off every value is fetched"
+        );
     }
 
     #[derive(Debug)]
@@ -462,7 +478,7 @@ mod tests {
                         for _ in 0..50 {
                             tokio::task::yield_now().await;
                         }
-                        Err::<CachedStc<(String, time::OffsetDateTime)>, _>(TestError)
+                        Err::<CachedStc<MintedSas>, _>(TestError)
                     },
                 )
                 .await
@@ -484,17 +500,13 @@ mod tests {
         );
 
         // A subsequent success populates the cache (the error left no entry behind).
-        let valid_until = Instant::now().checked_add(Duration::from_hours(1));
         let ok = get_or_load_stc(
             &ADLS_STC_CACHE,
             CredentialCacheType::ShortTermCredentials,
             key.clone(),
             || async {
                 loads.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, TestError>(CachedStc::new(
-                    ("sas-token".to_string(), time::OffsetDateTime::now_utc()),
-                    valid_until,
-                ))
+                Ok::<_, TestError>(sas_entry("sas-token"))
             },
         )
         .await;
@@ -508,10 +520,7 @@ mod tests {
             key,
             || async {
                 loads.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, TestError>(CachedStc::new(
-                    ("unused".to_string(), time::OffsetDateTime::now_utc()),
-                    valid_until,
-                ))
+                Ok::<_, TestError>(sas_entry("unused"))
             },
         )
         .await;

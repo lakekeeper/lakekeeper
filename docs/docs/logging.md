@@ -828,7 +828,7 @@ There is one record per answer from the control plane, not per request. The gate
 
 **Vended storage credentials (`operation = "storage_credentials_vended"`):**
 
-Written when a response hands out temporary storage credentials for a table or a generic table: when a client loads a table or a generic table, loads their credentials, or creates or registers a table. A retry of a create or a register that the server answers with new credentials writes one too. The record is off by default. To turn it on, set:
+Written when a response hands out temporary storage credentials for a table or a generic table: when a client loads a table or a generic table, loads their credentials, or creates or registers a table. A retry of a create or a register that the server answers with credentials writes one too. The record is off by default. To turn it on, set:
 
 ```bash
 LAKEKEEPER__AUDIT__TRACING__RECORD_VENDED_CREDENTIALS=true
@@ -838,7 +838,9 @@ Lakekeeper 0.16.0 and later write this record. There is one record for each resp
 
 `outcome` is always `success`. The record means that credentials were prepared for a response. It does not mean that the client received them or used them. Lakekeeper does not see what a client reads or writes with the credentials; only the storage provider's own logs show that.
 
-A response without credentials writes no record. This includes client-managed access, a caller who may not read or write the table's data, a request that fails, and a response that offers only remote signing. With remote signing, each signed request writes its own `read_data` or `write_data` authorization record.
+A response without credentials writes no record. This includes client-managed access, a load or a register for which the authorizer does not allow reading the table's data, a request that fails, and a response that offers only remote signing. With remote signing, each signed request writes its own `read_data` or `write_data` authorization record.
+
+For a load through [views](./view-security.md#chained-views), the storage permissions are those of the user that the table is checked as. If the view that references the table directly is a DEFINER view, that is the view's owner. The record's `actor` still names the caller.
 
 | Context field | Description |
 |---------------|-------------|
@@ -847,7 +849,7 @@ A response without credentials writes no record. This includes client-managed ac
 | `resource_id` | The id of the table |
 | `namespace`, `name` | The table as the request named it. `namespace` is written as on authorization records (`"sales"`) |
 | `location` | The location the credentials cover: the table's location |
-| `storage_permissions` | What the credentials allow below `location`: `read`, `read_write` or `read_write_delete` |
+| `storage_permissions` | The storage permissions that Lakekeeper decided on and vended the credentials for, below `location`: `read`, `read_write` or `read_write_delete` |
 | `credential_type` | The kind of credential: `s3_sts` (AWS STS, or the STS of an S3-compatible store such as MinIO or STACKIT), `r2_temporary_credentials` (Cloudflare R2), `aliyun_sts` (Alibaba Cloud STS), `adls_service_sas` (an ADLS SAS signed with the storage account's shared key), `adls_user_delegation_sas` (an ADLS SAS signed with a key delegated to an Entra ID identity), `onelake_user_delegation_sas` (a SAS for Microsoft Fabric OneLake) or `gcs_downscoped_token` (a GCS access token downscoped by Google STS) |
 | `credential_id` | The temporary access key ID, for `s3_sts` and `aliyun_sts` only. It is an identifier, not a secret |
 | `expires_at` | When the credentials expire, in the format of `time`. Absent when the expiry is not known |
@@ -856,7 +858,7 @@ A response without credentials writes no record. This includes client-managed ac
 
 The record never holds a secret: no secret key, no session token, no SAS token and no OAuth token.
 
-**Delivery is best-effort.** Lakekeeper writes the record while it builds the response, before sending it, so a client that disconnects still leaves a record. If a listener fails, or the process stops before the record reaches the sinks, the record is lost; the failure is logged and not retried, and the response still goes out.
+**Delivery is best-effort.** Lakekeeper writes the record when it puts the credentials into the response: after it has fetched the credentials and, for a create or a register, after the table is committed. A request that stops before this point, for example because the client disconnected, writes no record. If writing the record fails, or the process stops before the record is written, the record is lost. Lakekeeper logs a failed write and does not retry it, and the response still goes out.
 
 **Callers can share credentials.** Lakekeeper caches vended credentials. Callers with the same storage permissions on the same table get the same credentials while they are in the cache. So a storage request made with these credentials can come from any caller whose record has the same `credential_id`. `from_cache` shows which responses reused cached credentials.
 

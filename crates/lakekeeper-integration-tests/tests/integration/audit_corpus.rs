@@ -83,6 +83,7 @@ use lakekeeper::{
             },
         },
     },
+    audit::capture::CapturedLogs,
     server::CatalogServer,
     service::{
         RoleId, UserId,
@@ -94,9 +95,14 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
-    SetupTestCatalog, create_table_request, create_view_request, memory_io_profile,
-    random_request_metadata, trino_engine_request, user_request,
+    SetupTestCatalog,
+    audit_log::{
+        CAPTURE_DEADLINE, SETTLE_WINDOW, committed_schema, settled_records, wait_for_records,
+    },
+    create_table_request, create_view_request, memory_io_profile, random_request_metadata,
+    trino_engine_request, user_request,
 };
+use sqlx::PgPool;
 
 /// How many audit records the request sequence in the test below emits.
 ///
@@ -109,67 +115,12 @@ use lakekeeper_integration_tests::{
 /// best-effort ceiling.
 const EXPECTED_RECORDS: usize = 41;
 
-/// How long to wait for [`EXPECTED_RECORDS`] before failing.
-///
-/// Generous on purpose: it is reached only when the test is already failing, so a large
-/// value costs nothing on a green run and buys tolerance on a loaded machine.
-pub(super) const CAPTURE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How often to re-read while waiting. Short, because each poll is a cheap buffer read and
-/// the `await` is what lets the detached dispatch tasks run at all.
-pub(super) const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
-
-/// How long to keep watching after the expected count arrives, to notice an extra record.
-///
-/// A warning, not a failure: an extra record is not a contract violation — it is checked by
-/// the same rules as the others — it just means [`EXPECTED_RECORDS`] is stale.
-pub(super) const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
-use sqlx::PgPool;
-
-#[derive(Clone, Default)]
-pub(super) struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer poisoned").extend(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
-    type Writer = Self;
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Every audit record captured so far, envelope fields stripped.
-pub(super) fn audit_records(logs: &CapturedLogs) -> Vec<serde_json::Value> {
-    let bytes = logs.0.lock().expect("log buffer poisoned").clone();
-    String::from_utf8(bytes)
-        .expect("log output is utf-8")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|record| record.get("event_source").and_then(|v| v.as_str()) == Some("audit"))
-        .map(lakekeeper::audit::validate::contract_fields)
-        .collect()
-}
-
 #[lakekeeper_storage_postgres::db_test]
 async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: PgPool) {
-    let logs = CapturedLogs::default();
     // Thread-local, not global: `sqlx::test` runs on a current-thread runtime, so the
     // detached `tokio::spawn` that dispatches audit events is polled on this same thread
     // and sees this subscriber. A global subscriber would race with other test binaries.
-    // The binary's log format, so the captured records are shaped like production's.
-    let _guard = tracing::subscriber::set_default(
-        lakekeeper::audit::log_format(false)
-            .with_writer(logs.clone())
-            .finish(),
-    );
+    let logs = CapturedLogs::install();
 
     let (ctx, warehouse_response) = SetupTestCatalog::builder()
         .pool(pool.clone())
@@ -657,12 +608,7 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
     .await;
 
     // Wait for the expected number rather than for a fixed interval. See EXPECTED_RECORDS.
-    let deadline = std::time::Instant::now() + CAPTURE_DEADLINE;
-    let mut records = audit_records(&logs);
-    while records.len() < EXPECTED_RECORDS && std::time::Instant::now() < deadline {
-        tokio::time::sleep(POLL_INTERVAL).await;
-        records = audit_records(&logs);
-    }
+    let records = wait_for_records(EXPECTED_RECORDS, || logs.audit_records()).await;
 
     assert!(
         records.len() >= EXPECTED_RECORDS,
@@ -684,7 +630,7 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
     // Everything expected is here. Keep watching briefly: an extra record means the count
     // above is stale, and it is better to hear about it than to have it pass unmentioned.
     tokio::time::sleep(SETTLE_WINDOW).await;
-    let settled = audit_records(&logs);
+    let settled = logs.audit_records();
     if settled.len() > EXPECTED_RECORDS {
         eprintln!(
             "\n!! audit corpus: WARNING — {} record(s) arrived, EXPECTED_RECORDS says \
@@ -699,17 +645,10 @@ async fn audit_records_from_a_real_request_sequence_satisfy_the_contract(pool: P
     }
     let records = settled;
 
-    let committed_schema: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../docs/docs/audit/schema.json"),
-        )
-        .expect("the committed audit schema; generate it with `just update-audit-schema`"),
-    )
-    .expect("the committed schema is JSON");
+    let schema = committed_schema();
     for (index, record) in records.iter().enumerate() {
         lakekeeper::audit::validate::assert_valid_record(
-            &committed_schema,
+            &schema,
             record,
             &format!("record {index}"),
         );
@@ -912,13 +851,8 @@ async fn audit_records_of_a_view_register_refused_on_the_warehouse_satisfy_the_c
 ) {
     use lakekeeper::service::authz::{CatalogWarehouseAction, tests::HidingAuthorizer};
 
-    let logs = CapturedLogs::default();
     // Thread-local, as in the corpus above.
-    let _guard = tracing::subscriber::set_default(
-        lakekeeper::audit::log_format(false)
-            .with_writer(logs.clone())
-            .finish(),
-    );
+    let logs = CapturedLogs::install();
     let authz = HidingAuthorizer::new();
     let (ctx, warehouse_response) = SetupTestCatalog::builder()
         .pool(pool.clone())
@@ -989,14 +923,7 @@ async fn audit_records_of_a_view_register_refused_on_the_warehouse_satisfy_the_c
 
     // The namespace and the template view write one record each, the refusal two.
     let expected_records = 4;
-    let deadline = std::time::Instant::now() + CAPTURE_DEADLINE;
-    let mut records = audit_records(&logs);
-    while records.len() < expected_records && std::time::Instant::now() < deadline {
-        tokio::time::sleep(POLL_INTERVAL).await;
-        records = audit_records(&logs);
-    }
-    tokio::time::sleep(SETTLE_WINDOW).await;
-    let records = audit_records(&logs);
+    let records = settled_records(expected_records, || logs.audit_records()).await;
     assert_eq!(
         records.len(),
         expected_records,
@@ -1004,17 +931,10 @@ async fn audit_records_of_a_view_register_refused_on_the_warehouse_satisfy_the_c
         describe(&records)
     );
 
-    let committed_schema: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../docs/docs/audit/schema.json"),
-        )
-        .expect("the committed audit schema; generate it with `just update-audit-schema`"),
-    )
-    .expect("the committed schema is JSON");
+    let schema = committed_schema();
     for (index, record) in records.iter().enumerate() {
         lakekeeper::audit::validate::assert_valid_record(
-            &committed_schema,
+            &schema,
             record,
             &format!("record {index}"),
         );

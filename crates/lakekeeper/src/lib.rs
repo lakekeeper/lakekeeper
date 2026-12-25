@@ -127,7 +127,7 @@ pub mod audit {
         warn_on_retired_audit_filter,
     };
     #[cfg(any(test, feature = "test-utils"))]
-    pub use crate::service::events::backends::audit::{schema, validate};
+    pub use crate::service::events::backends::audit::{capture, schema, validate};
 }
 
 /// Re-exports the expansions of `#[audit_part]` and `define_id_type!` rely on. Not part of the

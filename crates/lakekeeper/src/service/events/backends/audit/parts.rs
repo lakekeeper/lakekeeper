@@ -42,10 +42,12 @@ pub struct ActorRecord {
 }
 
 impl ActorRecord {
-    /// The request's resolved actor. The one way to put a request's caller on a record, so
-    /// every record raised while serving it agrees on who the caller is.
+    /// The request's resolved actor. Use it to put a request's caller on a record, so every
+    /// record raised while serving the request names the same principal.
     ///
-    /// With emails enabled, carries the email from the caller's token when it has one.
+    /// With emails enabled, carries the email from the caller's token when it has one. The
+    /// records of one request can still differ in their email: authorization, replay and
+    /// grant records also look the email up when the token has none.
     #[must_use]
     pub fn from_request(request_metadata: &RequestMetadata) -> Self {
         Self::from_internal_actor(request_metadata.internal_actor())
@@ -173,16 +175,17 @@ fn record_vended_credentials() -> bool {
 /// Whether a vend builds its audit record: records of vended credentials are enabled, and the
 /// audit trail reaches a sink. The switch is asked first, so a vend with the switch off does
 /// not ask the `tracing` filter.
-pub(crate) fn vend_recording() -> bool {
+pub(crate) fn vend_records_enabled() -> bool {
     record_vended_credentials() && crate::audit::enabled()
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 static RECORD_VENDED_CREDENTIALS_IN_TESTS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
-/// Make every response in this process that carries vended credentials write its audit record,
-/// whatever the configuration says. For a test binary of its own: it cannot be undone, and it
-/// reaches every test in the process.
+/// Switch on records of vended credentials in this process, whatever the configuration says.
+/// While the audit trail reaches a sink, every response that carries vended credentials then
+/// writes its audit record. For a test binary of its own: it cannot be undone, and it reaches
+/// every test in the process.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn record_vended_credentials_in_tests() {
     let _ = RECORD_VENDED_CREDENTIALS_IN_TESTS.set(());

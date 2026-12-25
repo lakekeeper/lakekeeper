@@ -16,27 +16,19 @@ mod s3_compat_integration_tests {
             },
             management::v1::warehouse::TabularDeleteProfile,
         },
+        audit::capture::CapturedLogs,
         server::CatalogServer,
         service::{authz::AllowAllAuthorizer, events::backends::audit::AuditEventListener},
     };
     use lakekeeper_integration_tests::{
-        create_ns, create_table_request, random_request_metadata, s3_compatible_profile,
-        setup_simple,
+        audit_log::settled_records, create_ns, create_table_request, random_request_metadata,
+        s3_compatible_profile, setup_simple,
     };
     use sqlx::PgPool;
 
-    use crate::audit_corpus::{
-        CAPTURE_DEADLINE, CapturedLogs, POLL_INTERVAL, SETTLE_WINDOW, audit_records,
-    };
-
     #[lakekeeper_storage_postgres::db_test]
     async fn vended_credentials_switch_off_writes_no_vend_record(pool: PgPool) {
-        let logs = CapturedLogs::default();
-        let _guard = tracing::subscriber::set_default(
-            lakekeeper::audit::log_format(false)
-                .with_writer(logs.clone())
-                .finish(),
-        );
+        let logs = CapturedLogs::install();
         let (profile, credential) = s3_compatible_profile();
         let (ctx, warehouse) = setup_simple(
             pool,
@@ -96,15 +88,7 @@ mod s3_compat_integration_tests {
             Some(1)
         );
 
-        tokio::time::timeout(CAPTURE_DEADLINE, async {
-            while audit_records(&logs).is_empty() {
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .expect("the load writes its authorization record");
-        tokio::time::sleep(SETTLE_WINDOW).await;
-        let records = audit_records(&logs);
+        let records = settled_records(1, || logs.audit_records()).await;
         let kinds: Vec<(&str, &str)> = records
             .iter()
             .map(|record| {

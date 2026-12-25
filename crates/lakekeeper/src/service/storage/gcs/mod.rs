@@ -27,8 +27,12 @@ use crate::{
     service::{
         BasicTabularInfo,
         storage::{
-            CredentialType, ShortTermCredentialsRequest, TableConfig, VendSource,
-            cache::{CachedStc, CredentialCacheType, GCS_STC_CACHE, STCCacheKey, get_or_load_stc},
+            ShortTermCredentialsRequest, TableConfig, VendSource, VendedCredential,
+            VendedCredentialType,
+            cache::{
+                CachedStc, CredentialCacheType, GCS_STC_CACHE, STCCacheKey, ServedStc,
+                get_or_load_stc,
+            },
             error::{
                 CredentialsError, InvalidProfileError, TableConfigError, UpdateError,
                 ValidationError,
@@ -389,11 +393,9 @@ impl GcsProfile {
                 self.settings.sts_enabled
             );
             return Ok(TableConfig {
-                creds: table_properties.clone(),
+                vended_credential: None,
                 config: table_properties,
-                credentials_expiration_ms: None,
                 remote_signing: None,
-                vend_source: None,
             });
         }
 
@@ -402,7 +404,10 @@ impl GcsProfile {
         // Single-flight read-through: concurrent identical requests coalesce onto
         // one STS downscope (the most expensive miss in the system) per cache key.
         // The typed cache returns the `CachedSTSResponse` directly — no variant check.
-        let (response, from_cache) = get_or_load_stc(
+        let ServedStc {
+            value: response,
+            from_cache,
+        } = get_or_load_stc(
             &GCS_STC_CACHE,
             CredentialCacheType::ShortTermCredentials,
             cache_key,
@@ -477,15 +482,14 @@ impl GcsProfile {
         ));
 
         Ok(TableConfig {
-            // Due to backwards compat reasons we still return creds within config too
-            config: table_properties.clone(),
-            creds: table_properties,
-            credentials_expiration_ms,
-            remote_signing: None,
-            vend_source: Some(VendSource {
-                credential_type: CredentialType::GcsDownscopedToken,
-                from_cache,
+            config: TableProperties::default(),
+            vended_credential: Some(VendedCredential {
+                repeated_in_config: table_properties.clone(),
+                properties: table_properties,
+                expiration_ms: credentials_expiration_ms,
+                source: VendSource::new(VendedCredentialType::GcsDownscopedToken, None, from_cache),
             }),
+            remote_signing: None,
         })
     }
 
@@ -995,20 +999,16 @@ mod vend_tests {
     use super::*;
     use crate::{
         api::iceberg::v1::tables::DataAccess,
-        audit::RecordTime,
         service::{
             TableInfo,
-            storage::{
-                CredentialType, StorageCredential, StoragePermissions, StorageProfile,
-                VendRecordDraft, VendSource,
-            },
+            storage::{StorageCredential, StoragePermissions, StorageProfile},
         },
     };
 
     const SEEDED_TOKEN_EXPIRES_AT_MS: u64 = 1_900_000_000_000;
 
-    /// A vend served from the cache reports a downscoped token and that it came from the
-    /// cache. Its draft names no key ID, and the seeded expiry.
+    /// A vend served from the cache reports a downscoped token, that it came from the cache,
+    /// no key ID, and the seeded expiry.
     #[tokio::test]
     async fn a_cached_gcs_vend_reports_a_downscoped_token() {
         let gcs = GcsProfile {
@@ -1051,9 +1051,8 @@ mod vend_tests {
             )
             .await;
 
-        let request_metadata = RequestMetadata::new_unauthenticated();
-        let table_config = StorageProfile::Gcs(gcs)
-            .generate_table_config(
+        let vended = StorageProfile::Gcs(gcs)
+            .generate_backend_table_config(
                 DataAccess {
                     vended_credentials: true,
                     remote_signing: false,
@@ -1062,38 +1061,21 @@ mod vend_tests {
                 Some(&StorageCredential::Gcs(credential)),
                 &tabular_info.location,
                 StoragePermissions::Read,
-                &request_metadata,
+                &RequestMetadata::new_unauthenticated(),
                 &tabular_info,
             )
             .await
-            .expect("generate_table_config failed")
-            .into_unrecorded();
+            .expect("generate_backend_table_config failed")
+            .vended_credential
+            .expect("a token is vended");
 
         assert_eq!(
-            table_config.vend_source,
-            Some(VendSource {
-                credential_type: CredentialType::GcsDownscopedToken,
-                from_cache: true,
-            })
+            vended.source,
+            VendSource::new(VendedCredentialType::GcsDownscopedToken, None, true)
         );
-        let draft = VendRecordDraft::build(
-            true,
-            &table_config,
-            &tabular_info.location,
-            StoragePermissions::Read,
-            &request_metadata,
-            &tabular_info,
-        )
-        .expect("a vended token gives a draft");
-        assert_eq!(draft.credential_id, None);
         assert_eq!(
-            draft.expires_at,
-            Some(RecordTime::from(
-                chrono::DateTime::from_timestamp_millis(
-                    i64::try_from(SEEDED_TOKEN_EXPIRES_AT_MS).expect("fits an i64")
-                )
-                .expect("a valid timestamp")
-            ))
+            vended.expiration_ms,
+            Some(i64::try_from(SEEDED_TOKEN_EXPIRES_AT_MS).expect("fits an i64"))
         );
     }
 }

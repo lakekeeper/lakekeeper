@@ -13,7 +13,7 @@ use crate::{
         check::UserOrRole as AuthzUserOrRole,
         grant::{ApplyGrants, ApplyGrantsRequest, RevokeSubtreeGrants, RevokeSubtreeGrantsRequest},
     },
-    audit::validate::contract_fields,
+    audit::{capture::CapturedLogs, validate::contract_fields},
     request_metadata::{RequestMetadata, RequestMetadataTestBuilder, UserAgent},
     server::views::{
         owner_property::{
@@ -46,35 +46,11 @@ use crate::{
         },
         idempotency::IdempotencyKey,
         storage::{
-            CredentialType, StoragePermissions, TableConfig, TableConfigHandoff, VendEndpoint,
-            VendSource,
+            StoragePermissions, TableConfig, TableConfigHandoff, VendEndpoint, VendSource,
+            VendedCredential, VendedCredentialType,
         },
     },
 };
-
-/// Collects rendered log lines so a test can assert on the JSON a consumer
-/// actually receives.
-#[derive(Clone, Default)]
-struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer poisoned").extend(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
-    type Writer = Self;
-
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
-}
 
 /// The listener as the binary installs it with emails off.
 static LISTENER: LazyLock<AuditEventListener> = LazyLock::new(AuditEventListener::new);
@@ -95,20 +71,11 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    let logs = CapturedLogs::default();
-    // The binary's log format, without file and line numbers, which would leak into a
-    // captured record.
-    let subscriber = crate::audit::log_format(false)
-        .with_writer(logs.clone())
-        .finish();
+    let logs = CapturedLogs::install();
+    futures::executor::block_on(emit()).expect("emitting an audit event must not fail");
 
-    tracing::subscriber::with_default(subscriber, || {
-        futures::executor::block_on(emit()).expect("emitting an audit event must not fail");
-    });
-
-    let bytes = logs.0.lock().expect("log buffer poisoned").clone();
-    let text = String::from_utf8(bytes).expect("log output must be utf-8");
-    text.lines()
+    logs.text()
+        .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("log line must be valid json"))
         .collect()
@@ -2311,29 +2278,31 @@ fn fixture_vend_table() -> crate::service::TableInfo {
     }
 }
 
-/// A response's table config with an S3-family credential, as the S3 backend builds it.
-fn fixture_vended_config(credential_type: CredentialType, from_cache: bool) -> TableConfig {
+/// A response's table config with an S3-family credential, as the S3 backend builds it: it
+/// reports the temporary access key ID for a credential type that has one of its own.
+fn fixture_vended_config(credential_type: VendedCredentialType, from_cache: bool) -> TableConfig {
     use iceberg_ext::configs::table::{TableProperties, creds, s3};
 
-    let mut creds = TableProperties::default();
-    creds.insert(&s3::AccessKeyId(FIXTURE_TEMPORARY_KEY_ID.to_string()));
-    creds.insert(&s3::SecretAccessKey(FIXTURE_SECRET_ACCESS_KEY.to_string()));
-    creds.insert(&s3::SessionToken(FIXTURE_SESSION_TOKEN.to_string()));
+    let mut repeated_in_config = TableProperties::default();
+    repeated_in_config.insert(&s3::AccessKeyId(FIXTURE_TEMPORARY_KEY_ID.to_string()));
+    repeated_in_config.insert(&s3::SecretAccessKey(FIXTURE_SECRET_ACCESS_KEY.to_string()));
+    repeated_in_config.insert(&s3::SessionToken(FIXTURE_SESSION_TOKEN.to_string()));
+    let mut creds = repeated_in_config.clone();
     creds.insert(&creds::ExpirationTimeMs(FIXTURE_CREDENTIALS_EXPIRE_AT_MS));
-    TableConfig {
-        config: creds.clone(),
+    TableConfig::with_vended_credential(VendedCredential::new(
         creds,
-        credentials_expiration_ms: Some(FIXTURE_CREDENTIALS_EXPIRE_AT_MS),
-        remote_signing: None,
-        vend_source: Some(VendSource {
+        repeated_in_config,
+        Some(FIXTURE_CREDENTIALS_EXPIRE_AT_MS),
+        VendSource::new(
             credential_type,
+            Some(FIXTURE_TEMPORARY_KEY_ID.to_string()),
             from_cache,
-        }),
-    }
+        ),
+    ))
 }
 
-/// Release `table_config` for `endpoint` as `generate_table_config` hands it out while vend
-/// records are recorded, and return every record that reaches the log.
+/// Release `table_config` for `endpoint` as `generate_table_config` hands it out while
+/// [`parts::vend_records_enabled`] holds, and return every record that reaches the log.
 fn release_vended_config(
     table_config: TableConfig,
     storage_permissions: StoragePermissions,
@@ -2341,7 +2310,7 @@ fn release_vended_config(
     dispatcher: &EventDispatcher,
 ) -> Vec<serde_json::Value> {
     let table = fixture_vend_table();
-    let handoff = TableConfigHandoff::recording(
+    let handoff = TableConfigHandoff::with_vend_record(
         table_config,
         &table.location,
         storage_permissions,
@@ -2370,7 +2339,7 @@ fn emit_vend_record(
 #[test]
 fn fixture_storage_credentials_vended_s3_sts() {
     let record = emit_vend_record(
-        fixture_vended_config(CredentialType::S3Sts, false),
+        fixture_vended_config(VendedCredentialType::S3Sts, false),
         StoragePermissions::ReadWriteDelete,
         VendEndpoint::LoadTable,
     );
@@ -2382,7 +2351,7 @@ fn fixture_storage_credentials_vended_s3_sts() {
 #[test]
 fn fixture_storage_credentials_vended_r2() {
     let record = emit_vend_record(
-        fixture_vended_config(CredentialType::R2TemporaryCredentials, true),
+        fixture_vended_config(VendedCredentialType::R2TemporaryCredentials, true),
         StoragePermissions::Read,
         VendEndpoint::CreateTable,
     );
@@ -2396,7 +2365,7 @@ fn a_vend_record_reaches_every_listener_with_every_field() {
     let capture = Arc::new(CapturingListener::default());
     let dispatcher = EventDispatcher::new(vec![capture.clone()]);
     release_vended_config(
-        fixture_vended_config(CredentialType::AliyunSts, true),
+        fixture_vended_config(VendedCredentialType::AliyunSts, true),
         StoragePermissions::ReadWrite,
         VendEndpoint::LoadGenericTableCredentials,
         &dispatcher,
@@ -2432,33 +2401,12 @@ fn a_vend_record_reaches_every_listener_with_every_field() {
     );
 }
 
-/// A response without a vended credential gets no draft, so its release dispatches nothing.
-#[test]
-fn a_release_without_a_vended_credential_dispatches_nothing() {
-    let capture = Arc::new(CapturingListener::default());
-    let dispatcher = EventDispatcher::new(vec![capture.clone()]);
-    let mut table_config = fixture_vended_config(CredentialType::S3Sts, false);
-    table_config.creds = iceberg_ext::configs::table::TableProperties::default();
-    release_vended_config(
-        table_config,
-        StoragePermissions::Read,
-        VendEndpoint::LoadTable,
-        &dispatcher,
-    );
-
-    let operations = capture.operations.lock().expect("capture poisoned");
-    assert!(
-        operations.is_empty(),
-        "expected no operation record, got {operations:?}"
-    );
-}
-
 /// The record names the temporary access key ID, an identifier, and none of the secrets
 /// the response carries.
 #[test]
 fn a_vend_record_holds_no_secret() {
     let record = emit_vend_record(
-        fixture_vended_config(CredentialType::S3Sts, false),
+        fixture_vended_config(VendedCredentialType::S3Sts, false),
         StoragePermissions::ReadWriteDelete,
         VendEndpoint::LoadTable,
     )

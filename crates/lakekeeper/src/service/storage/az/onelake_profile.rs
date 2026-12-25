@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use super::{
     AdlsStorageRoot, AdlsTableConfigContext, AzCredential, MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS,
-    SasMintContext, adls_catalog_config, adls_lakekeeper_io, generate_adls_table_config,
-    iceberg_expiration_property_key, iceberg_sas_property_key,
+    SasMintContext, SasService, adls_catalog_config, adls_lakekeeper_io,
+    generate_adls_table_config, iceberg_expiration_property_key, iceberg_sas_property_key,
     lakekeeper_io_from_vended_adls_table_config, validate_sas_token_validity_seconds,
 };
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
     service::{
         BasicTabularInfo,
         storage::{
-            CredentialType, ShortTermCredentialsRequest, TableConfig,
+            ShortTermCredentialsRequest, TableConfig,
             cache::STCCacheKey,
             error::{
                 CredentialsError, InvalidProfileError, TableConfigError, UpdateError,
@@ -645,11 +645,9 @@ impl OneLakeProfile {
                 self.settings.sas_enabled
             );
             return Ok(TableConfig {
-                creds: TableProperties::default(),
+                vended_credential: None,
                 config: TableProperties::default(),
-                credentials_expiration_ms: None,
                 remote_signing: None,
-                vend_source: None,
             });
         }
 
@@ -659,6 +657,7 @@ impl OneLakeProfile {
         generate_adls_table_config(AdlsTableConfigContext {
             cache_key,
             sas_mint: SasMintContext {
+                service: SasService::OneLake,
                 account_name: self.connection.sas_account(),
                 filesystem: &filesystem,
                 user_ttl: self.settings.sas_token_validity_seconds,
@@ -670,7 +669,6 @@ impl OneLakeProfile {
             sas_expires_at_property_key: self.connection.iceberg_sas_expires_at_property_key(),
             tabular_info,
             request_metadata,
-            credential_type: CredentialType::OnelakeUserDelegationSas,
             extra_config: vec![("adls.account-host".to_string(), self.connection.blob_host())],
         })
         .await

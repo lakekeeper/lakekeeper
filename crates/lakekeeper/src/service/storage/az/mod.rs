@@ -28,9 +28,12 @@ use crate::{
     service::{
         BasicTabularInfo,
         storage::{
-            CredentialType, ShortTermCredentialsRequest, StoragePermissions, TableConfig,
-            VendSource,
-            cache::{ADLS_STC_CACHE, CachedStc, CredentialCacheType, STCCacheKey, get_or_load_stc},
+            ShortTermCredentialsRequest, StoragePermissions, TableConfig, VendSource,
+            VendedCredential, VendedCredentialType,
+            cache::{
+                ADLS_STC_CACHE, CachedStc, CredentialCacheType, STCCacheKey, ServedStc,
+                get_or_load_stc,
+            },
             error::{CredentialsError, InvalidProfileError, TableConfigError, ValidationError},
         },
     },
@@ -342,28 +345,55 @@ async fn mint_sas_via_delegation_key(
     Ok((sas, signed_expiry))
 }
 
+/// The storage service a SAS is for.
+#[derive(Debug, Clone, Copy)]
+enum SasService {
+    /// Azure Data Lake Storage Gen2.
+    Adls,
+    /// Microsoft Fabric `OneLake`.
+    OneLake,
+}
+
+impl SasService {
+    /// The kind of a user delegation SAS for this service.
+    fn user_delegation_sas(self) -> VendedCredentialType {
+        match self {
+            Self::Adls => VendedCredentialType::AdlsUserDelegationSas,
+            Self::OneLake => VendedCredentialType::OnelakeUserDelegationSas,
+        }
+    }
+}
+
 /// Description of an ADLS-compatible storage profile sufficient for shared SAS
 /// minting + cache plumbing. Both `GenericAdlsProfile` and `OneLakeProfile`
 /// build one of these and hand it to [`get_or_mint_sas`].
-pub(super) struct SasMintContext<'a> {
-    pub(super) account_name: &'a str,
-    pub(super) filesystem: &'a str,
-    pub(super) user_ttl: Option<u64>,
-    pub(super) settings: &'a AzureSettings,
+struct SasMintContext<'a> {
+    service: SasService,
+    account_name: &'a str,
+    filesystem: &'a str,
+    user_ttl: Option<u64>,
+    settings: &'a AzureSettings,
+}
+
+/// A SAS and the kind of SAS it is.
+#[derive(Debug, Clone)]
+pub(super) struct MintedSas {
+    pub(super) sas: String,
+    pub(super) expiration: OffsetDateTime,
+    pub(super) credential_type: VendedCredentialType,
 }
 
 /// Get a SAS token from the cache, or mint a new one on a miss.
 ///
 /// Concurrent identical requests are coalesced onto one mint per cache key
 /// (see [`get_or_load_stc`]); the closure constructs a `BlobServiceClient` only
-/// on a miss. The cache stores the `(sas, expiration)` pair directly; it is returned
-/// with whether it came from the cache, as [`get_or_load_stc`] reports it.
-pub(super) async fn get_or_mint_sas(
+/// on a miss. The cache stores the [`MintedSas`] directly.
+async fn get_or_mint_sas(
     cache_key: STCCacheKey,
     ctx: SasMintContext<'_>,
     credential: &AzCredential,
     stc_request: &ShortTermCredentialsRequest,
-) -> Result<((String, OffsetDateTime), bool), CredentialsError> {
+) -> Result<ServedStc<MintedSas>, CredentialsError> {
     let effective = effective_ttl_seconds(ctx.user_ttl);
     let valid_until = cache_valid_until(effective);
 
@@ -380,14 +410,23 @@ pub(super) async fn get_or_mint_sas(
                 canonical_resource(ctx.account_name, ctx.filesystem, stc_request)?;
             let permissions: BlobSasPermissions = stc_request.storage_permissions.into();
 
-            let (sas, expiration) = match credential {
+            let (sas, expiration, credential_type) = match credential {
                 AzCredential::ClientCredentials { .. } => {
                     let auth = AzureAuth::try_from(credential.clone())?;
                     let client = ctx.settings.get_blob_service_client(&auth).await?;
-                    mint_sas_via_delegation_key(client, start, end, canonical, permissions, depth)
-                        .await?
+                    let (sas, expiration) = mint_sas_via_delegation_key(
+                        client,
+                        start,
+                        end,
+                        canonical,
+                        permissions,
+                        depth,
+                    )
+                    .await?;
+                    (sas, expiration, ctx.service.user_delegation_sas())
                 }
                 AzCredential::SharedAccessKey { key } => {
+                    // `OneLake` refuses a shared key before it mints, so this SAS is for ADLS.
                     let sas = build_directory_sas(
                         canonical,
                         permissions,
@@ -395,23 +434,38 @@ pub(super) async fn get_or_mint_sas(
                         depth,
                         azure_core::auth::Secret::new(key.clone()),
                     )?;
-                    (sas, end)
+                    (sas, end, VendedCredentialType::AdlsServiceSas)
                 }
                 AzCredential::AzureSystemIdentity {} => {
                     let auth = AzureAuth::try_from(credential.clone())?;
                     let client = ctx.settings.get_blob_service_client(&auth).await?;
-                    mint_sas_via_delegation_key(client, start, end, canonical, permissions, depth)
-                        .await
-                        .map_err(|e| {
-                            tracing::debug!("Failed to get azure system identity token: {e}");
-                            CredentialsError::ShortTermCredential {
-                                reason: "Failed to get azure system identity token".to_string(),
-                                source: Some(Box::new(e)),
-                            }
-                        })?
+                    let (sas, expiration) = mint_sas_via_delegation_key(
+                        client,
+                        start,
+                        end,
+                        canonical,
+                        permissions,
+                        depth,
+                    )
+                    .await
+                    .map_err(|e| {
+                        tracing::debug!("Failed to get azure system identity token: {e}");
+                        CredentialsError::ShortTermCredential {
+                            reason: "Failed to get azure system identity token".to_string(),
+                            source: Some(Box::new(e)),
+                        }
+                    })?;
+                    (sas, expiration, ctx.service.user_delegation_sas())
                 }
             };
-            Ok::<_, CredentialsError>(CachedStc::new((sas, expiration), valid_until))
+            Ok::<_, CredentialsError>(CachedStc::new(
+                MintedSas {
+                    sas,
+                    expiration,
+                    credential_type,
+                },
+                valid_until,
+            ))
         },
     )
     .await
@@ -547,22 +601,20 @@ pub(super) fn should_emit_sas_expires_at_key(request_metadata: &RequestMetadata)
 /// All inputs both ADLS profile types need to produce a `TableConfig` for a
 /// vended-credentials response. The profile types build one of these from
 /// their own fields and hand it to [`generate_adls_table_config`].
-pub(super) struct AdlsTableConfigContext<'a, T: BasicTabularInfo> {
-    pub(super) cache_key: STCCacheKey,
-    pub(super) sas_mint: SasMintContext<'a>,
-    pub(super) credential: &'a AzCredential,
-    pub(super) stc_request: ShortTermCredentialsRequest,
-    pub(super) sas_property_key: String,
-    pub(super) sas_expires_at_property_key: String,
-    pub(super) tabular_info: &'a T,
-    pub(super) request_metadata: &'a RequestMetadata,
-    /// The kind of SAS the profile vends with `credential`.
-    pub(super) credential_type: CredentialType,
+struct AdlsTableConfigContext<'a, T: BasicTabularInfo> {
+    cache_key: STCCacheKey,
+    sas_mint: SasMintContext<'a>,
+    credential: &'a AzCredential,
+    stc_request: ShortTermCredentialsRequest,
+    sas_property_key: String,
+    sas_expires_at_property_key: String,
+    tabular_info: &'a T,
+    request_metadata: &'a RequestMetadata,
     /// Extra `(key, value)` pairs to emit into the vended-creds config.
     /// `OneLake` uses this to publish `adls.account-host` so that pyiceberg /
     /// `adlfs.AzureBlobFileSystem` targets `*.fabric.microsoft.com` instead
     /// of defaulting to `<account>.blob.core.windows.net`.
-    pub(super) extra_config: Vec<(String, String)>,
+    extra_config: Vec<(String, String)>,
 }
 
 /// Mint (or look up cached) SAS + build the iceberg `TableConfig` for it.
@@ -572,10 +624,18 @@ pub(super) struct AdlsTableConfigContext<'a, T: BasicTabularInfo> {
 ///
 /// # Errors
 /// Fails if a SAS token cannot be obtained from cache or Azure.
-pub(super) async fn generate_adls_table_config<T: BasicTabularInfo>(
+async fn generate_adls_table_config<T: BasicTabularInfo>(
     ctx: AdlsTableConfigContext<'_, T>,
 ) -> Result<TableConfig, TableConfigError> {
-    let ((sas, expiration), from_cache) = get_or_mint_sas(
+    let ServedStc {
+        value:
+            MintedSas {
+                sas,
+                expiration,
+                credential_type,
+            },
+        from_cache,
+    } = get_or_mint_sas(
         ctx.cache_key,
         ctx.sas_mint,
         ctx.credential,
@@ -614,15 +674,14 @@ pub(super) async fn generate_adls_table_config<T: BasicTabularInfo>(
     }
 
     Ok(TableConfig {
-        // Back-compat: clients still expect creds duplicated in config.
-        config: creds.clone(),
-        creds,
-        credentials_expiration_ms: Some(expiration_ms),
-        remote_signing: None,
-        vend_source: Some(VendSource {
-            credential_type: ctx.credential_type,
-            from_cache,
+        config: TableProperties::default(),
+        vended_credential: Some(VendedCredential {
+            repeated_in_config: creds.clone(),
+            properties: creds,
+            expiration_ms: Some(expiration_ms),
+            source: VendSource::new(credential_type, None, from_cache),
         }),
+        remote_signing: None,
     })
 }
 
@@ -672,110 +731,19 @@ pub(crate) mod test {
     use crate::{
         WarehouseId,
         api::iceberg::v1::tables::DataAccess,
-        audit::RecordTime,
         service::{
             TableInfo,
             storage::{
-                AdlsConnection, AdlsStorageSettings, GenericAdlsProfile, OneLakeProfile,
-                StorageCredential, StorageProfile, StorageProfileBorrowed, VendRecordDraft,
+                AdlsConnection, AdlsStorageSettings, GenericAdlsProfile, StorageCredential,
+                StorageProfile,
                 az::DEFAULT_AUTHORITY_HOST,
                 storage_layout::{NamespaceNameContext, NamespacePath, TabularNameContext},
             },
         },
     };
 
-    const SEEDED_SAS_EXPIRES_AT_SECONDS: i64 = 1_900_000_000;
-
-    /// The table config and the vend record draft of a vend with `credential` that the SAS
-    /// cache serves, seeded with a SAS expiring at `SEEDED_SAS_EXPIRES_AT_SECONDS`.
-    async fn vend_from_seeded_sas_cache(
-        profile: &StorageProfile,
-        credential: AzCredential,
-    ) -> (TableConfig, Option<VendRecordDraft>) {
-        // A random table keeps the key unique in the process-wide cache.
-        let tabular_info = TableInfo::new_random(WarehouseId::new_random());
-        let stc_request = ShortTermCredentialsRequest {
-            table_location: tabular_info.location.clone(),
-            storage_permissions: StoragePermissions::Read,
-            warehouse_id: tabular_info.warehouse_id(),
-            tabular_id: tabular_info.tabular_id(),
-        };
-        let profile_key: StorageProfileBorrowed<'_> = match profile {
-            StorageProfile::Adls(adls) => adls.into(),
-            StorageProfile::OneLake(onelake) => onelake.into(),
-            other => unreachable!("not an ADLS profile: {other:?}"),
-        };
-        let seeded_expiry = OffsetDateTime::from_unix_timestamp(SEEDED_SAS_EXPIRES_AT_SECONDS)
-            .expect("a valid timestamp");
-        ADLS_STC_CACHE
-            .insert(
-                STCCacheKey::new(stc_request, profile_key, Some((&credential).into())),
-                CachedStc::new(
-                    ("seeded-sas".to_string(), seeded_expiry),
-                    Instant::now().checked_add(Duration::from_hours(1)),
-                ),
-            )
-            .await;
-
-        let request_metadata = RequestMetadata::new_unauthenticated();
-        let table_config = profile
-            .generate_table_config(
-                DataAccess {
-                    vended_credentials: true,
-                    remote_signing: false,
-                }
-                .into(),
-                Some(&StorageCredential::Az(credential)),
-                &tabular_info.location,
-                StoragePermissions::Read,
-                &request_metadata,
-                &tabular_info,
-            )
-            .await
-            .expect("generate_table_config failed")
-            .into_unrecorded();
-        let draft = VendRecordDraft::build(
-            true,
-            &table_config,
-            &tabular_info.location,
-            StoragePermissions::Read,
-            &request_metadata,
-            &tabular_info,
-        );
-        (table_config, draft)
-    }
-
-    /// Assert that a vend from the seeded SAS cache reports `credential_type` and that it came
-    /// from the cache, and that its draft names no key ID and the seeded expiry.
-    fn assert_cached_sas_vend(
-        (table_config, draft): (TableConfig, Option<VendRecordDraft>),
-        credential_type: CredentialType,
-    ) {
-        assert_eq!(
-            table_config.vend_source,
-            Some(VendSource {
-                credential_type,
-                from_cache: true,
-            }),
-            "({credential_type:?})"
-        );
-        let draft = draft.expect("a vended SAS gives a draft");
-        assert_eq!(draft.credential_id, None, "({credential_type:?})");
-        assert_eq!(
-            draft.expires_at,
-            Some(RecordTime::from(
-                chrono::DateTime::from_timestamp(SEEDED_SAS_EXPIRES_AT_SECONDS, 0)
-                    .expect("a valid timestamp")
-            )),
-            "({credential_type:?})"
-        );
-    }
-
-    /// A generic ADLS vend served from the cache reports the kind of SAS its credential mints:
-    /// a service SAS for a shared key, a user delegation SAS otherwise.
-    #[tokio::test]
-    async fn a_cached_adls_vend_reports_the_sas_kind_of_its_credential() {
-        let profile = StorageProfile::Adls(GenericAdlsProfile {
+    fn adls_profile() -> GenericAdlsProfile {
+        GenericAdlsProfile {
             connection: AdlsConnection {
                 filesystem: "filesystem".to_string(),
                 key_prefix: Some("prefix".to_string()),
@@ -789,66 +757,114 @@ pub(crate) mod test {
                 sas_enabled: true,
                 storage_layout: None,
             },
-        });
-        for (credential, credential_type) in [
-            (
-                AzCredential::SharedAccessKey {
-                    key: "fake-key".to_string(),
-                },
-                CredentialType::AdlsServiceSas,
-            ),
-            (
-                AzCredential::ClientCredentials {
-                    client_id: "client-id".to_string(),
-                    tenant_id: "tenant-id".to_string(),
-                    client_secret: "client-secret".to_string(),
-                },
-                CredentialType::AdlsUserDelegationSas,
-            ),
-            (
-                AzCredential::AzureSystemIdentity {},
-                CredentialType::AdlsUserDelegationSas,
-            ),
-        ] {
-            assert_cached_sas_vend(
-                vend_from_seeded_sas_cache(&profile, credential).await,
-                credential_type,
+        }
+    }
+
+    /// A table below `profile`'s base location. Its random id keeps the key unique in the
+    /// process-wide cache.
+    fn table_below(profile: &GenericAdlsProfile) -> TableInfo {
+        let mut tabular_info = TableInfo::new_random(WarehouseId::new_random());
+        let mut location = profile.base_location().expect("a base location");
+        location
+            .without_trailing_slash()
+            .push(&tabular_info.tabular_id.to_string());
+        tabular_info.location = location;
+        tabular_info
+    }
+
+    /// The credential an ADLS vend with `credential` hands out for read access to
+    /// `tabular_info`.
+    async fn vend_read(
+        profile: &GenericAdlsProfile,
+        credential: AzCredential,
+        tabular_info: &TableInfo,
+    ) -> VendedCredential {
+        StorageProfile::Adls(profile.clone())
+            .generate_backend_table_config(
+                DataAccess {
+                    vended_credentials: true,
+                    remote_signing: false,
+                }
+                .into(),
+                Some(&StorageCredential::Az(credential)),
+                &tabular_info.location,
+                StoragePermissions::Read,
+                &RequestMetadata::new_unauthenticated(),
+                tabular_info,
+            )
+            .await
+            .expect("generate_backend_table_config failed")
+            .vended_credential
+            .expect("a SAS is vended")
+    }
+
+    /// A shared key mints a service SAS, which the next vend for the same table takes from
+    /// the cache.
+    #[tokio::test]
+    async fn a_shared_key_mints_a_service_sas() {
+        assert!(
+            crate::CONFIG.cache.stc.enabled,
+            "the second vend takes the SAS from the cache"
+        );
+        let profile = adls_profile();
+        let tabular_info = table_below(&profile);
+        let credential = AzCredential::SharedAccessKey {
+            key: "ZmFrZS1hY2NvdW50LWtleQ==".to_string(),
+        };
+        for from_cache in [false, true] {
+            assert_eq!(
+                vend_read(&profile, credential.clone(), &tabular_info)
+                    .await
+                    .source,
+                VendSource::new(VendedCredentialType::AdlsServiceSas, None, from_cache),
+                "(from_cache: {from_cache})"
             );
         }
     }
 
-    /// A `OneLake` vend served from the cache reports a `OneLake` user delegation SAS, whatever
-    /// credential mints it.
+    /// A vend the SAS cache serves reports the kind of SAS the cache holds, its expiry, and
+    /// that it came from the cache.
     #[tokio::test]
-    async fn a_cached_onelake_vend_reports_a_onelake_user_delegation_sas() {
-        let profile = StorageProfile::OneLake(OneLakeProfile {
-            connection: OneLakeConnection {
-                workspace_id: uuid::Uuid::now_v7(),
-                lakehouse_id: uuid::Uuid::now_v7(),
-                directory_rel_path: None,
-                top_level_folder: super::onelake_profile::TopLevelFolder::Files,
-                endpoint_mode: super::onelake_profile::EndpointMode::Default,
-                authority_host: None,
-            },
-            settings: OneLakeStorageSettings {
-                sas_token_validity_seconds: None,
-                sas_enabled: true,
-                storage_layout: None,
-            },
-        });
-        for credential in [
-            AzCredential::ClientCredentials {
-                client_id: "client-id".to_string(),
-                tenant_id: "tenant-id".to_string(),
-                client_secret: "client-secret".to_string(),
-            },
-            AzCredential::AzureSystemIdentity {},
-        ] {
-            assert_cached_sas_vend(
-                vend_from_seeded_sas_cache(&profile, credential).await,
-                CredentialType::OnelakeUserDelegationSas,
-            );
-        }
+    async fn a_cached_sas_vend_reports_the_cached_sas() {
+        const SEEDED_SAS_EXPIRES_AT_SECONDS: i64 = 1_900_000_000;
+        let profile = adls_profile();
+        let tabular_info = table_below(&profile);
+        let credential = AzCredential::AzureSystemIdentity {};
+        ADLS_STC_CACHE
+            .insert(
+                STCCacheKey::new(
+                    ShortTermCredentialsRequest {
+                        table_location: tabular_info.location.clone(),
+                        storage_permissions: StoragePermissions::Read,
+                        warehouse_id: tabular_info.warehouse_id(),
+                        tabular_id: tabular_info.tabular_id(),
+                    },
+                    (&profile).into(),
+                    Some((&credential).into()),
+                ),
+                CachedStc::new(
+                    MintedSas {
+                        sas: "seeded-sas".to_string(),
+                        expiration: OffsetDateTime::from_unix_timestamp(
+                            SEEDED_SAS_EXPIRES_AT_SECONDS,
+                        )
+                        .expect("a valid timestamp"),
+                        credential_type: VendedCredentialType::AdlsUserDelegationSas,
+                    },
+                    Instant::now().checked_add(Duration::from_hours(1)),
+                ),
+            )
+            .await;
+
+        let vended = vend_read(&profile, credential, &tabular_info).await;
+        assert_eq!(
+            vended.source,
+            VendSource::new(VendedCredentialType::AdlsUserDelegationSas, None, true)
+        );
+        assert_eq!(
+            vended.expiration_ms,
+            Some(SEEDED_SAS_EXPIRES_AT_SECONDS * 1000)
+        );
     }
 
     #[test]

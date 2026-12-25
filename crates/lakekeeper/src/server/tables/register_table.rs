@@ -24,7 +24,8 @@ use crate::{
         events::{APIEventContext, AuthorizationFailureSource, EventDispatcher},
         requested_objects::TableDecisionScope,
         storage::{
-            StorageCredential, StoragePermissions, VendEndpoint, credential_revalidate_after_ms,
+            StorageCredential, StoragePermissions, TableConfig, VendEndpoint,
+            credential_revalidate_after_ms,
         },
     },
 };
@@ -74,7 +75,7 @@ pub(super) async fn registered_table_result<A: Authorizer>(
         .and_then(|c| c.storage_credentials(table.table_location));
     let credentials_revalidate_after_ms = storage_config
         .as_ref()
-        .and_then(|c| c.credentials_expiration_ms)
+        .and_then(TableConfig::credentials_expiration_ms)
         .map(credential_revalidate_after_ms);
     // The full snapshot list of the metadata file, tagged with the storage access the
     // config was built for, so a later `loadTable` by the same caller matches it.
@@ -99,7 +100,9 @@ pub(super) async fn registered_table_result<A: Authorizer>(
         remote_signing_config: storage_config
             .as_ref()
             .and_then(|c| c.remote_signing.clone()),
-        config: Some(load_response_config(storage_config.map(|c| c.config))),
+        config: Some(load_response_config(
+            storage_config.map(TableConfig::into_response_config),
+        )),
         storage_credentials,
         labels: None,
         etag: Some(etag),

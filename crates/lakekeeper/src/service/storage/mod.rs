@@ -32,12 +32,10 @@ pub(crate) use error::ValidationError;
 use error::{CredentialsError, TableConfigError, UpdateError};
 pub use gcs::{GcsConnection, GcsCredential, GcsProfile, GcsServiceKey, GcsStorageSettings};
 use iceberg::{NamespaceIdent, TableIdent};
-// `rest::StorageCredential` is the response-side credential entry; `StorageCredential` in this
-// module is the warehouse's stored secret. Aliased to keep the two apart.
+// `rest::StorageCredential` is the `storage-credentials` entry of a response; `StorageCredential`
+// in this module is the warehouse's stored secret. Aliased to keep the two apart.
 use iceberg_ext::{
-    catalog::rest::{
-        ErrorModel, RemoteSigningConfig, StorageCredential as VendedStorageCredential,
-    },
+    catalog::rest::{ErrorModel, RemoteSigningConfig, StorageCredential as RestStorageCredential},
     configs::table::TableProperties,
 };
 use lakekeeper_io::{
@@ -53,7 +51,7 @@ pub use stackit::{
 };
 use uuid::Uuid;
 use vend_record::VendRecordDraft;
-pub(crate) use vend_record::{CredentialType, VendEndpoint, VendSource};
+pub(crate) use vend_record::{VendEndpoint, VendSource, VendedCredentialType};
 
 use super::{NamespaceId, TableId, secrets::SecretInStorage};
 use crate::{
@@ -67,7 +65,7 @@ use crate::{
     server::{compression_codec::CompressionCodec, io::IOErrorExt},
     service::{
         BasicTabularInfo, NamespaceVersion, TabularId, TabularInfo, WarehouseVersion,
-        events::{EventDispatcher, backends::audit::parts::vend_recording},
+        events::{EventDispatcher, backends::audit::parts::vend_records_enabled},
         storage::{
             error::UnexpectedStorageType,
             storage_layout::{
@@ -181,7 +179,7 @@ pub struct MemoryStorageSettings {
     pub storage_layout: Option<StorageLayout>,
 }
 
-/// What vended storage credentials allow below the location they cover.
+/// Access to the objects below a table's location.
 #[crate::audit::audit_part(field = "storage_permissions")]
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Copy, strum_macros::Display)]
 pub enum StoragePermissions {
@@ -208,27 +206,60 @@ impl StoragePermissions {
 
 #[derive(Debug)]
 pub struct TableConfig {
-    /// The vended credential plus the properties qualifying it (region, endpoint,
-    /// refresh endpoint, ...), or empty when no credential was vended.
-    ///
-    /// Empty exactly when nothing was vended — backends must not park properties
-    /// here that make sense without a credential. [`Self::storage_credentials`]
-    /// relies on it.
-    pub(crate) creds: TableProperties,
-    pub(crate) config: TableProperties,
-    /// Actual expiry (epoch ms) of the vended credentials in [`Self::creds`], or
-    /// `None` if none expire. Set wherever a backend vends an expiring
-    /// credential; the source for the `loadTable` `ETag`'s revalidation point.
-    pub(crate) credentials_expiration_ms: Option<i64>,
+    /// The credential the backend vended, or `None` when it vended none.
+    vended_credential: Option<VendedCredential>,
+    /// The table config without secrets. A response sends [`Self::into_response_config`].
+    config: TableProperties,
     /// Signer settings to advertise, or `None` when the backend does not use
     /// remote signing. Emitting it tells the client to sign against the table's
     /// standard `/sign` path rather than the deprecated `signer.*` config keys.
     pub(crate) remote_signing: Option<RemoteSigningConfig>,
-    /// What the backend vended into [`Self::creds`], or `None` when it vended nothing.
-    pub(crate) vend_source: Option<VendSource>,
+}
+
+/// A storage credential a backend vended for a table.
+#[derive(Debug)]
+pub(crate) struct VendedCredential {
+    /// The credential plus the properties qualifying it (region, endpoint, refresh
+    /// endpoint, ...). The client receives them as the storage credential.
+    properties: TableProperties,
+    /// The entries of `properties` that the response repeats in `config`, for clients that
+    /// read credentials only from there.
+    repeated_in_config: TableProperties,
+    /// Actual expiry (epoch ms) of the credential, or `None` when its expiry is not known.
+    expiration_ms: Option<i64>,
+    /// What the backend reports about the credential.
+    source: VendSource,
+}
+
+#[cfg(test)]
+impl VendedCredential {
+    /// A credential built from its parts, for tests outside this module.
+    pub(super) fn new(
+        properties: TableProperties,
+        repeated_in_config: TableProperties,
+        expiration_ms: Option<i64>,
+        source: VendSource,
+    ) -> Self {
+        Self {
+            properties,
+            repeated_in_config,
+            expiration_ms,
+            source,
+        }
+    }
 }
 
 impl TableConfig {
+    /// The `config` a response sends: the table config plus the entries of the vended credential
+    /// it repeats.
+    pub(crate) fn into_response_config(self) -> TableProperties {
+        let mut config = self.config;
+        if let Some(vended) = self.vended_credential {
+            config.extend(vended.repeated_in_config);
+        }
+        config
+    }
+
     /// The `storage-credentials` entry to return for a tabular at `prefix`, or
     /// `None` if no credential was vended.
     ///
@@ -239,13 +270,33 @@ impl TableConfig {
     pub(crate) fn storage_credentials(
         &self,
         prefix: &Location,
-    ) -> Option<Vec<VendedStorageCredential>> {
-        (!self.creds.inner().is_empty()).then(|| {
-            vec![VendedStorageCredential {
+    ) -> Option<Vec<RestStorageCredential>> {
+        self.vended_credential.as_ref().map(|vended| {
+            vec![RestStorageCredential {
                 prefix: prefix.to_string(),
-                config: self.creds.clone().into(),
+                config: vended.properties.clone().into(),
             }]
         })
+    }
+
+    /// Actual expiry (epoch ms) of the vended credential, or `None` if none was vended or its
+    /// expiry is not known. The source for the `loadTable` `ETag`'s revalidation point.
+    pub(crate) fn credentials_expiration_ms(&self) -> Option<i64> {
+        self.vended_credential
+            .as_ref()
+            .and_then(|vended| vended.expiration_ms)
+    }
+}
+
+#[cfg(test)]
+impl TableConfig {
+    /// A config that holds `vended_credential` and nothing else.
+    pub(crate) fn with_vended_credential(vended_credential: VendedCredential) -> Self {
+        Self {
+            vended_credential: Some(vended_credential),
+            config: TableProperties::default(),
+            remote_signing: None,
+        }
     }
 }
 
@@ -254,7 +305,7 @@ impl TableConfig {
 #[must_use = "credentials reach a response only through `release`"]
 pub struct TableConfigHandoff {
     table_config: TableConfig,
-    /// The vend record, built only while vend records are recorded and a credential was
+    /// The vend record, built only while [`vend_records_enabled`] holds and a credential was
     /// vended.
     vend: Option<VendRecordDraft>,
 }
@@ -267,6 +318,27 @@ impl std::fmt::Debug for TableConfigHandoff {
 }
 
 impl TableConfigHandoff {
+    /// The handoff of `table_config`, with the vend record of its vended credential when it
+    /// holds one.
+    pub(super) fn with_vend_record(
+        table_config: TableConfig,
+        location: &Location,
+        storage_permissions: StoragePermissions,
+        request_metadata: &RequestMetadata,
+        tabular_info: &impl BasicTabularInfo,
+    ) -> Self {
+        let vend = table_config.vended_credential.as_ref().map(|vended| {
+            VendRecordDraft::build(
+                vended,
+                location,
+                storage_permissions,
+                request_metadata,
+                tabular_info,
+            )
+        });
+        Self { table_config, vend }
+    }
+
     /// The config and credentials for the response of `endpoint`, once that response is final.
     /// Dispatches the vend record to `events` first, when there is one.
     pub(crate) fn release(self, endpoint: VendEndpoint, events: &EventDispatcher) -> TableConfig {
@@ -274,33 +346,6 @@ impl TableConfigHandoff {
             vend.dispatch(endpoint, events);
         }
         self.table_config
-    }
-
-    /// The config and credentials for warehouse validation, which answers no route.
-    fn into_unrecorded(self) -> TableConfig {
-        self.table_config
-    }
-}
-
-#[cfg(test)]
-impl TableConfigHandoff {
-    /// The handoff `generate_table_config` returns while vend records are recorded.
-    pub(crate) fn recording(
-        table_config: TableConfig,
-        location: &Location,
-        storage_permissions: StoragePermissions,
-        request_metadata: &RequestMetadata,
-        tabular_info: &impl BasicTabularInfo,
-    ) -> Self {
-        let vend = VendRecordDraft::build(
-            true,
-            &table_config,
-            location,
-            storage_permissions,
-            request_metadata,
-            tabular_info,
-        );
-        Self { table_config, vend }
     }
 }
 
@@ -550,7 +595,6 @@ impl StorageProfile {
     ///
     /// # Errors
     /// Fails if the underlying storage profile's generation fails.
-    #[allow(clippy::too_many_arguments)]
     pub async fn generate_table_config(
         &self,
         data_access: DataAccessMode,
@@ -560,47 +604,48 @@ impl StorageProfile {
         request_metadata: &RequestMetadata,
         tabular_info: &impl BasicTabularInfo,
     ) -> Result<TableConfigHandoff, TableConfigError> {
+        let table_config = self
+            .generate_backend_table_config(
+                data_access,
+                secret,
+                table_location,
+                storage_permissions,
+                request_metadata,
+                tabular_info,
+            )
+            .await?;
+        Ok(if vend_records_enabled() {
+            TableConfigHandoff::with_vend_record(
+                table_config,
+                table_location,
+                storage_permissions,
+                request_metadata,
+                tabular_info,
+            )
+        } else {
+            TableConfigHandoff {
+                table_config,
+                vend: None,
+            }
+        })
+    }
+
+    /// The table config of the profile's backend, with the credential it vended.
+    async fn generate_backend_table_config(
+        &self,
+        data_access: DataAccessMode,
+        secret: Option<&StorageCredential>,
+        table_location: &Location,
+        storage_permissions: StoragePermissions,
+        request_metadata: &RequestMetadata,
+        tabular_info: &impl BasicTabularInfo,
+    ) -> Result<TableConfig, TableConfigError> {
         let stc_request = ShortTermCredentialsRequest {
             table_location: table_location.clone(),
             storage_permissions,
             warehouse_id: tabular_info.warehouse_id(),
             tabular_id: tabular_info.tabular_id(),
         };
-
-        let table_config = self
-            .generate_backend_table_config(
-                data_access,
-                secret,
-                stc_request,
-                request_metadata,
-                tabular_info,
-            )
-            .await?;
-        debug_assert_eq!(
-            table_config.creds.inner().is_empty(),
-            table_config.vend_source.is_none(),
-            "a backend reports what it vended exactly when it vended a credential"
-        );
-        let vend = VendRecordDraft::build(
-            vend_recording(),
-            &table_config,
-            table_location,
-            storage_permissions,
-            request_metadata,
-            tabular_info,
-        );
-        Ok(TableConfigHandoff { table_config, vend })
-    }
-
-    /// The table config of the profile's backend, with the credentials it vended.
-    async fn generate_backend_table_config(
-        &self,
-        data_access: DataAccessMode,
-        secret: Option<&StorageCredential>,
-        stc_request: ShortTermCredentialsRequest,
-        request_metadata: &RequestMetadata,
-        tabular_info: &impl BasicTabularInfo,
-    ) -> Result<TableConfig, TableConfigError> {
         match self {
             StorageProfile::Stackit(profile) => {
                 profile
@@ -659,11 +704,9 @@ impl StorageProfile {
             }
             #[cfg(feature = "test-utils")]
             StorageProfile::Memory(_) => Ok(TableConfig {
-                creds: TableProperties::default(),
+                vended_credential: None,
                 config: TableProperties::default(),
-                credentials_expiration_ms: None,
                 remote_signing: None,
-                vend_source: None,
             }),
         }
     }
@@ -1168,8 +1211,8 @@ impl StorageProfile {
         request_metadata: &RequestMetadata,
         tabular_info: &TabularInfo<TableId>,
     ) -> Result<StorageBackend, ValidationError> {
-        let tbl_config = self
-            .generate_table_config(
+        let vended_config = self
+            .generate_backend_table_config(
                 DataAccess {
                     remote_signing: false,
                     vended_credentials: true,
@@ -1184,12 +1227,12 @@ impl StorageProfile {
                 tabular_info,
             )
             .await?
-            .into_unrecorded();
+            .into_response_config();
 
         Ok(match &self {
             StorageProfile::S3(_) => {
                 tracing::debug!("Building S3 storage from vended credentials.");
-                s3::lakekeeper_io_from_vended_table_config(&tbl_config.config)
+                s3::lakekeeper_io_from_vended_table_config(&vended_config)
                     .await?
                     .into()
             }
@@ -1197,13 +1240,13 @@ impl StorageProfile {
                 tracing::debug!("Building ADLS storage from vended credentials.");
                 profile
                     .connection
-                    .lakekeeper_io_from_vended_table_config(&tbl_config.config)
+                    .lakekeeper_io_from_vended_table_config(&vended_config)
                     .await?
                     .into()
             }
             StorageProfile::Stackit(_) => {
                 tracing::debug!("Building STACKIT storage from vended credentials.");
-                s3::lakekeeper_io_from_vended_table_config(&tbl_config.config)
+                s3::lakekeeper_io_from_vended_table_config(&vended_config)
                     .await?
                     .into()
             }
@@ -1211,13 +1254,13 @@ impl StorageProfile {
                 tracing::debug!("Building `OneLake` storage from vended credentials.");
                 profile
                     .connection
-                    .lakekeeper_io_from_vended_table_config(&tbl_config.config)
+                    .lakekeeper_io_from_vended_table_config(&vended_config)
                     .await?
                     .into()
             }
             StorageProfile::Gcs(_) => {
                 tracing::debug!("Building GCS storage from vended credentials.");
-                gcs::lakekeeper_io_from_vended_table_config(&tbl_config.config)
+                gcs::lakekeeper_io_from_vended_table_config(&vended_config)
                     .await?
                     .into()
             }
@@ -2274,13 +2317,12 @@ mod tests {
             "handoff-secret-key".to_string(),
         ));
         let handoff = TableConfigHandoff {
-            table_config: TableConfig {
-                creds: creds.clone(),
-                config: creds,
-                credentials_expiration_ms: None,
-                remote_signing: None,
-                vend_source: None,
-            },
+            table_config: TableConfig::with_vended_credential(VendedCredential {
+                properties: creds.clone(),
+                repeated_in_config: creds,
+                expiration_ms: None,
+                source: VendSource::new(VendedCredentialType::S3Sts, None, false),
+            }),
             vend: None,
         };
         assert_eq!(format!("{handoff:?}"), "TableConfigHandoff { .. }");
@@ -3058,11 +3100,11 @@ mod tests {
             for (cred, credential_type) in [
                 (
                     super::az::test::azure_integration_tests::client_creds(),
-                    CredentialType::AdlsUserDelegationSas,
+                    VendedCredentialType::AdlsUserDelegationSas,
                 ),
                 (
                     super::az::test::azure_integration_tests::shared_key(),
-                    CredentialType::AdlsServiceSas,
+                    VendedCredentialType::AdlsServiceSas,
                 ),
             ] {
                 let mut profile: StorageProfile =
@@ -3089,7 +3131,7 @@ mod tests {
             assert_vended_credential_type(
                 &cred,
                 &mut profile,
-                CredentialType::OnelakeUserDelegationSas,
+                VendedCredentialType::OnelakeUserDelegationSas,
             )
             .await;
             test_profile_vended_creds(&cred, &mut profile).await;
@@ -3123,8 +3165,12 @@ mod tests {
             }
             .into();
 
-            assert_vended_credential_type(&cred, &mut profile, CredentialType::GcsDownscopedToken)
-                .await;
+            assert_vended_credential_type(
+                &cred,
+                &mut profile,
+                VendedCredentialType::GcsDownscopedToken,
+            )
+            .await;
             test_profile_vended_creds(&cred, &mut profile).await;
             test_profile_io(&cred, &mut profile).await;
         }
@@ -3167,7 +3213,8 @@ mod tests {
                         .build()
                         .into();
 
-                    assert_vended_credential_type(&cred, &mut profile, CredentialType::S3Sts).await;
+                    assert_vended_credential_type(&cred, &mut profile, VendedCredentialType::S3Sts)
+                        .await;
                     test_profile_vended_creds(&cred, &mut profile).await;
                     test_profile_io(&cred, &mut profile).await;
                 },
@@ -3207,7 +3254,8 @@ mod tests {
                     let mut profile: StorageProfile = profile.into();
                     let cred: StorageCredential = cred.into();
 
-                    assert_vended_credential_type(&cred, &mut profile, CredentialType::S3Sts).await;
+                    assert_vended_credential_type(&cred, &mut profile, VendedCredentialType::S3Sts)
+                        .await;
                     test_profile_vended_creds(&cred, &mut profile).await;
                     test_profile_io(&cred, &mut profile).await;
                 },
@@ -3227,7 +3275,7 @@ mod tests {
                     assert_vended_credential_type(
                         &cred.into(),
                         &mut profile.into(),
-                        CredentialType::R2TemporaryCredentials,
+                        VendedCredentialType::R2TemporaryCredentials,
                     )
                     .await;
                 },
@@ -3247,7 +3295,7 @@ mod tests {
                     assert_vended_credential_type(
                         &cred.into(),
                         &mut profile.into(),
-                        CredentialType::AliyunSts,
+                        VendedCredentialType::AliyunSts,
                     )
                     .await;
                 },
@@ -3271,7 +3319,7 @@ mod tests {
                     assert_vended_credential_type(
                         &StorageCredential::Stackit(cred),
                         &mut StorageProfile::Stackit(profile),
-                        CredentialType::S3Sts,
+                        VendedCredentialType::S3Sts,
                     )
                     .await;
                 },
@@ -3366,14 +3414,15 @@ mod tests {
         }
     }
 
-    /// Vended read-write-delete credentials for `location`, as warehouse validation takes them.
+    /// The response config with vended read-write-delete credentials for `location`, as
+    /// warehouse validation takes it.
     async fn vended_table_config(
         profile: &StorageProfile,
         cred: &StorageCredential,
         location: &Location,
-    ) -> TableConfig {
+    ) -> TableProperties {
         profile
-            .generate_table_config(
+            .generate_backend_table_config(
                 DataAccess {
                     vended_credentials: true,
                     remote_signing: false,
@@ -3387,16 +3436,16 @@ mod tests {
             )
             .await
             .unwrap()
-            .into_unrecorded()
+            .into_response_config()
     }
 
     /// Vend a credential for a table below `profile`'s base location, and assert that the
-    /// backend reports `credential_type`, and that the vend record names the access key ID the
-    /// response carries exactly for the STS types.
+    /// backend reports `credential_type`, with the access key ID the response carries where the
+    /// type has one of its own.
     async fn assert_vended_credential_type(
         cred: &StorageCredential,
         profile: &mut StorageProfile,
-        credential_type: CredentialType,
+        credential_type: VendedCredentialType,
     ) {
         profile
             .normalize(Some(cred))
@@ -3405,10 +3454,8 @@ mod tests {
             .base_location()
             .expect("Failed to get base location");
         table_location.without_trailing_slash().push("vend-record");
-        let tabular_info = TableInfo::new_random(WarehouseId::new_random());
-        let request_metadata = RequestMetadata::new_unauthenticated();
-        let table_config = profile
-            .generate_table_config(
+        let vended = profile
+            .generate_backend_table_config(
                 DataAccess {
                     vended_credentials: true,
                     remote_signing: false,
@@ -3417,39 +3464,21 @@ mod tests {
                 Some(cred),
                 &table_location,
                 StoragePermissions::Read,
-                &request_metadata,
-                &tabular_info,
+                &RequestMetadata::new_unauthenticated(),
+                &TableInfo::new_random(WarehouseId::new_random()),
             )
             .await
-            .expect("generate_table_config failed")
-            .into_unrecorded();
+            .expect("generate_backend_table_config failed")
+            .vended_credential
+            .expect("a credential is vended");
 
+        let key_id = vended
+            .properties
+            .get_prop_opt::<iceberg_ext::configs::table::s3::AccessKeyId>();
         assert_eq!(
-            table_config
-                .vend_source
-                .map(|source| source.credential_type),
-            Some(credential_type)
+            vended.source,
+            VendSource::new(credential_type, key_id, false)
         );
-        let draft = VendRecordDraft::build(
-            true,
-            &table_config,
-            &table_location,
-            StoragePermissions::Read,
-            &request_metadata,
-            &tabular_info,
-        )
-        .expect("a vended credential gives a draft");
-        let expected_credential_id = matches!(
-            credential_type,
-            CredentialType::S3Sts | CredentialType::AliyunSts
-        )
-        .then(|| {
-            table_config
-                .creds
-                .get_prop_opt::<iceberg_ext::configs::table::s3::AccessKeyId>()
-                .expect("an STS credential carries its access key ID")
-        });
-        assert_eq!(draft.credential_id, expected_credential_id);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3470,44 +3499,44 @@ mod tests {
         let (downscoped1, downscoped2): (StorageBackend, StorageBackend) = match profile {
             StorageProfile::Adls(p) => (
                 p.connection
-                    .lakekeeper_io_from_vended_table_config(&config1.config)
+                    .lakekeeper_io_from_vended_table_config(&config1)
                     .await
                     .unwrap()
                     .into(),
                 p.connection
-                    .lakekeeper_io_from_vended_table_config(&config2.config)
+                    .lakekeeper_io_from_vended_table_config(&config2)
                     .await
                     .unwrap()
                     .into(),
             ),
             StorageProfile::OneLake(p) => (
                 p.connection
-                    .lakekeeper_io_from_vended_table_config(&config1.config)
+                    .lakekeeper_io_from_vended_table_config(&config1)
                     .await
                     .unwrap()
                     .into(),
                 p.connection
-                    .lakekeeper_io_from_vended_table_config(&config2.config)
+                    .lakekeeper_io_from_vended_table_config(&config2)
                     .await
                     .unwrap()
                     .into(),
             ),
             StorageProfile::S3(_) | StorageProfile::Stackit(_) => (
-                s3::lakekeeper_io_from_vended_table_config(&config1.config)
+                s3::lakekeeper_io_from_vended_table_config(&config1)
                     .await
                     .unwrap()
                     .into(),
-                s3::lakekeeper_io_from_vended_table_config(&config2.config)
+                s3::lakekeeper_io_from_vended_table_config(&config2)
                     .await
                     .unwrap()
                     .into(),
             ),
             StorageProfile::Gcs(_) => (
-                gcs::lakekeeper_io_from_vended_table_config(&config1.config)
+                gcs::lakekeeper_io_from_vended_table_config(&config1)
                     .await
                     .unwrap()
                     .into(),
-                gcs::lakekeeper_io_from_vended_table_config(&config2.config)
+                gcs::lakekeeper_io_from_vended_table_config(&config2)
                     .await
                     .unwrap()
                     .into(),

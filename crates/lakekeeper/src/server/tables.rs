@@ -537,13 +537,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             data_access,
         );
 
-        let table = resolve_created_table(
-            &state.v1_state,
-            &namespace_scope,
-            table_info,
-            table_ident.clone(),
-        )
-        .await;
+        let table = resolve_created_table(&state.v1_state, &namespace_scope, table_info).await;
         let table = table.map_err(|error| {
             let refusal = AuthZError::from(error);
             register_table::record_refused_load(

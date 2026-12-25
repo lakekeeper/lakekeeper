@@ -84,7 +84,7 @@ mod s3_compat_integration_tests {
                 .storage_credentials,
         );
 
-        let records = fixture.logs.exactly(2).await;
+        let records = fixture.vend_records_exactly(2).await;
         for record in &records {
             assert_eq!(
                 route_of(record),
@@ -109,7 +109,7 @@ mod s3_compat_integration_tests {
             first.config["s3.access-key-id"]
         );
 
-        let log = fixture.logs.text();
+        let log = fixture.logs().text();
         for secret in [
             &first.config["s3.secret-access-key"],
             &first.config["s3.session-token"],
@@ -139,7 +139,7 @@ mod s3_compat_integration_tests {
             "the response enables remote signing"
         );
 
-        let records = fixture.logs.exactly(1).await;
+        let records = fixture.vend_records_exactly(1).await;
         assert_eq!(
             route_of(&records[0]),
             ("load_table", "table", "read_write_delete")
@@ -157,7 +157,7 @@ mod s3_compat_integration_tests {
 
         fixture.load_table("orders", vended_credentials()).await;
 
-        let records = fixture.logs.exactly(1).await;
+        let records = fixture.vend_records_exactly(1).await;
         assert_eq!(route_of(&records[0]), ("load_table", "table", "read"));
     }
 
@@ -177,7 +177,7 @@ mod s3_compat_integration_tests {
         .expect("load table credentials");
         single_credential(Some(response.storage_credentials));
 
-        let records = fixture.logs.exactly(1).await;
+        let records = fixture.vend_records_exactly(1).await;
         assert_eq!(
             route_of(&records[0]),
             ("load_table_credentials", "table", "read_write_delete")
@@ -211,7 +211,7 @@ mod s3_compat_integration_tests {
             "the retry is answered with the created table"
         );
 
-        let records = fixture.logs.exactly(2).await;
+        let records = fixture.vend_records_exactly(2).await;
         for record in &records {
             assert_eq!(
                 route_of(record),
@@ -222,6 +222,32 @@ mod s3_compat_integration_tests {
         }
         assert_eq!(records[0]["context"]["from_cache"], false);
         assert_eq!(records[1]["context"]["from_cache"], true);
+    }
+
+    /// A create answers with credentials that refresh at the table as the request names it,
+    /// here with the namespace in other upper and lower case than stored.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_create_answers_with_the_refresh_endpoint_of_the_requested_table(pool: PgPool) {
+        let fixture = Fixture::new(pool, AllowAllAuthorizer::default()).await;
+
+        let response = CatalogServer::create_table(
+            fixture.requested_namespace(),
+            create_table_request(Some("Orders".to_string()), Some(false)),
+            vended_credentials(),
+            fixture.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .expect("create table");
+
+        let credential = single_credential(response.storage_credentials);
+        assert_eq!(
+            credential.config["client.refresh-credentials-endpoint"],
+            format!(
+                "http://localhost:8181/catalog/v1/{}/namespaces/VEND%5FNS/tables/Orders/credentials",
+                fixture.prefix
+            )
+        );
     }
 
     /// A register writes one record, and its retry, answered from the idempotency record by
@@ -261,7 +287,7 @@ mod s3_compat_integration_tests {
             single_credential(response.storage_credentials);
         }
 
-        let records = fixture.logs.exactly(2).await;
+        let records = fixture.vend_records_exactly(2).await;
         for record in &records {
             assert_eq!(
                 route_of(record),
@@ -320,7 +346,7 @@ mod s3_compat_integration_tests {
         .expect("load generic table credentials");
         single_credential(Some(credentials.storage_credentials));
 
-        let records = fixture.logs.exactly(2).await;
+        let records = fixture.vend_records_exactly(2).await;
         assert_eq!(
             route_of(&records[0]),
             ("load_generic_table", "generic-table", "read_write_delete")

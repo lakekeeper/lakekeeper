@@ -11,7 +11,7 @@ mod corpus;
 mod no_record;
 mod routes;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_ext::catalog::rest::LoadTableResult;
@@ -27,7 +27,10 @@ use lakekeeper::{
         },
         management::v1::warehouse::TabularDeleteProfile,
     },
-    audit::record_vended_credentials_in_tests,
+    audit::{
+        capture::{CapturedLogs, LogCapture},
+        record_vended_credentials_in_tests,
+    },
     server::CatalogServer,
     service::{
         State, authz::Authorizer, events::backends::audit::AuditEventListener,
@@ -35,6 +38,7 @@ use lakekeeper::{
     },
 };
 use lakekeeper_integration_tests::{
+    audit_log::{SETTLE_WINDOW, settled_records},
     create_ns, create_table_request, random_request_metadata, s3_compatible_profile, setup_simple,
 };
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
@@ -46,101 +50,18 @@ type Ctx<A> = ApiContext<State<A, PostgresBackend, SecretsState>>;
 /// The namespace every fixture creates.
 const NAMESPACE: &str = "vend_ns";
 
-/// How long to wait for the expected vend records before failing.
-const CAPTURE_DEADLINE: Duration = Duration::from_secs(10);
-
-/// How often to read the log again while waiting.
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// How long to keep watching after the expected count arrives, for a record too many.
-const SETTLE_WINDOW: Duration = Duration::from_millis(250);
-
-#[derive(Clone, Default)]
-struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLogs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer poisoned").extend(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
-    type Writer = Self;
-    fn make_writer(&self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-impl CapturedLogs {
-    /// Everything written to the log so far.
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().expect("log buffer poisoned").clone())
-            .expect("log output is utf-8")
-    }
-
-    /// The audit records written so far, envelope fields stripped.
-    fn audit_records(&self) -> Vec<Value> {
-        self.text()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|record| record["event_source"] == "audit")
-            .map(lakekeeper::audit::validate::contract_fields)
-            .collect()
-    }
-
-    /// The vend records written so far, envelope fields stripped.
-    fn vend_records(&self) -> Vec<Value> {
-        self.audit_records()
-            .into_iter()
-            .filter(|record| record["operation"] == "storage_credentials_vended")
-            .collect()
-    }
-
-    /// The vend records once there are exactly `count`: waits for them, then watches for
-    /// [`SETTLE_WINDOW`] that no other arrives.
-    async fn exactly(&self, count: usize) -> Vec<Value> {
-        tokio::time::timeout(CAPTURE_DEADLINE, async {
-            while self.vend_records().len() < count {
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "fewer than {count} vend records: {:#?}",
-                self.vend_records()
-            )
-        });
-        tokio::time::sleep(SETTLE_WINDOW).await;
-        let records = self.vend_records();
-        assert_eq!(records.len(), count, "vend records: {records:#?}");
-        records
-    }
-}
-
 struct Fixture<A: Authorizer> {
     ctx: Ctx<A>,
     prefix: String,
-    logs: CapturedLogs,
-    /// The audit log's subscriber on this thread, or `None` while audit is disabled.
-    _guard: Option<tracing::subscriber::DefaultGuard>,
+    /// The audit log captured on this thread, or `None` while audit is disabled.
+    capture: Option<LogCapture>,
 }
 
 impl<A: Authorizer> Fixture<A> {
     /// A warehouse on the S3-compatible store with STS, the namespace [`NAMESPACE`], and an
     /// audit listener whose log this fixture captures, with vend records switched on.
     async fn new(pool: PgPool, authorizer: A) -> Self {
-        let logs = CapturedLogs::default();
-        let guard = tracing::subscriber::set_default(
-            lakekeeper::audit::log_format(false)
-                .with_writer(logs.clone())
-                .finish(),
-        );
-        let fixture = Self::set_up(pool, authorizer, logs, Some(guard)).await;
+        let fixture = Self::set_up(pool, authorizer, Some(CapturedLogs::install())).await;
         fixture
             .ctx
             .v1_state
@@ -153,15 +74,10 @@ impl<A: Authorizer> Fixture<A> {
     /// As [`Self::new`], but with no subscriber on this thread and no audit listener. No
     /// subscriber keeps the audit target, so [`lakekeeper::audit::enabled`] is false.
     async fn with_audit_disabled(pool: PgPool, authorizer: A) -> Self {
-        Self::set_up(pool, authorizer, CapturedLogs::default(), None).await
+        Self::set_up(pool, authorizer, None).await
     }
 
-    async fn set_up(
-        pool: PgPool,
-        authorizer: A,
-        logs: CapturedLogs,
-        guard: Option<tracing::subscriber::DefaultGuard>,
-    ) -> Self {
+    async fn set_up(pool: PgPool, authorizer: A, capture: Option<LogCapture>) -> Self {
         record_vended_credentials_in_tests();
         let (profile, credential) = s3_compatible_profile();
         let (ctx, warehouse) = setup_simple(
@@ -178,9 +94,32 @@ impl<A: Authorizer> Fixture<A> {
         Self {
             ctx,
             prefix,
-            logs,
-            _guard: guard,
+            capture,
         }
+    }
+
+    /// The log this fixture captures.
+    fn logs(&self) -> &CapturedLogs {
+        self.capture
+            .as_deref()
+            .expect("a fixture with audit disabled captures no log")
+    }
+
+    /// The vend records written so far, envelope fields stripped.
+    fn vend_records(&self) -> Vec<Value> {
+        self.logs()
+            .audit_records()
+            .into_iter()
+            .filter(|record| record["operation"] == "storage_credentials_vended")
+            .collect()
+    }
+
+    /// The vend records once there are exactly `count`: waits for them, then watches for
+    /// [`SETTLE_WINDOW`] that no other arrives.
+    async fn vend_records_exactly(&self, count: usize) -> Vec<Value> {
+        let records = settled_records(count, || self.vend_records()).await;
+        assert_eq!(records.len(), count, "vend records: {records:#?}");
+        records
     }
 
     fn namespace(&self) -> NamespaceParameters {
