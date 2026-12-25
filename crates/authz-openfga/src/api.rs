@@ -1118,20 +1118,13 @@ async fn set_namespace_managed_access<C: CatalogStore, S: SecretStore>(
         PermissionAction::CanSetManagedAccess,
     );
 
-    // Below the warehouse, managed access cannot be evaluated for a role, as for grants.
-    let authz_result = if matches!(event_ctx.request_metadata().actor(), Actor::Role { .. }) {
-        Err(OpenFGAError::NotSupportedWithAssumedRole(
-            "Changing managed access of a namespace",
-        ))
-    } else {
-        authorizer
-            .require_action(
-                event_ctx.request_metadata(),
-                AllNamespaceRelations::CanSetManagedAccess,
-                &namespace_id.to_openfga(),
-            )
-            .await
-    };
+    let authz_result = authorizer
+        .require_action(
+            event_ctx.request_metadata(),
+            AllNamespaceRelations::CanSetManagedAccess,
+            &namespace_id.to_openfga(),
+        )
+        .await;
 
     let _ = event_ctx.record_authorization_result(authz_result)?;
 
@@ -2889,21 +2882,6 @@ async fn check_assignment_writes<RA: Assignment>(
         )
         .collect::<HashSet<_>>();
 
-    if matches!(
-        actor,
-        Actor::Role {
-            principal: _,
-            assumed_role: _
-        }
-    ) && (object.starts_with("namespace:")
-        || object.starts_with("lakekeeper_table")
-        || object.starts_with("lakekeeper_view")
-        || object.starts_with("lakekeeper_generic_table"))
-    {
-        // Currently not supported as we are missing public usersets for managed access
-        return Err(OpenFGAError::GrantRoleWithAssumedRole);
-    }
-
     futures::future::try_join_all(grant_relations.iter().map(|relation| async {
         let key = CheckRequestTupleKey {
             user: openfga_actor.clone(),
@@ -4084,21 +4062,18 @@ mod tests {
                 .await
                 .unwrap();
 
-            // // User A grants select on namespace- should succeed (no managed access yet)
-            // Currently unsupported as the userset check for ownership does not support the public tuple
-            // role:*
-            // This worked with OpenFGA < 1.8.13
-            // checked_write(
-            //     authorizer.clone(),
-            //     &actor,
-            //     vec![NamespaceAssignment::Select(
-            //         UserId::new_unchecked("oidc", &Uuid::now_v7().to_string()).into(),
-            //     )],
-            //     vec![],
-            //     &namespace_id.to_openfga(),
-            // )
-            // .await
-            // .unwrap();
+            // User A grants select on namespace - should succeed (no managed access yet)
+            checked_write(
+                authorizer.clone(),
+                &actor,
+                vec![NamespaceAssignment::Select(
+                    UserId::new_unchecked("oidc", &Uuid::now_v7().to_string()).into(),
+                )],
+                vec![],
+                &namespace_id.to_openfga(),
+            )
+            .await
+            .expect("a role owner may grant select before managed access is enabled");
 
             // Set warehouse to managed access
             set_managed_access(authorizer.clone(), &warehouse_id, true)
@@ -4126,7 +4101,7 @@ mod tests {
                 result.is_err(),
                 "User A should NOT be able to grant select when warehouse has managed access enabled"
             );
-            let result = checked_write(
+            let err = checked_write(
                 authorizer.clone(),
                 &actor,
                 vec![NamespaceAssignment::Select(
@@ -4135,10 +4110,12 @@ mod tests {
                 vec![],
                 &namespace_id.to_openfga(),
             )
-            .await;
+            .await
+            .expect_err("managed access denies the grant for the role");
             assert!(
-                result.is_err(),
-                "User A with assumed role should NOT be able to grant select when warehouse has managed access enabled"
+                matches!(&err, OpenFGAError::Unauthorized { relation, .. }
+                    if relation == &AllNamespaceRelations::CanGrantSelect.to_string()),
+                "the model must deny can_grant_select once managed access applies to the role: {err:?}"
             );
         }
 

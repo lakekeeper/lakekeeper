@@ -203,10 +203,6 @@ pub enum OpenFGAError {
     SelfAssignment(String),
     #[error("Invalid OpenFGA query: {0}")]
     InvalidQuery(String),
-    #[error("Cannot grant permissions while role is assumed in OpenFGA Authorizer")]
-    GrantRoleWithAssumedRole,
-    #[error("{0} is not supported while acting under an assumed role")]
-    NotSupportedWithAssumedRole(&'static str),
 }
 
 impl From<OpenFGAClientError> for OpenFGAError {
@@ -264,12 +260,6 @@ impl AuthorizationFailureSource for OpenFGAError {
             OpenFGAError::MissingItemInBatchCheck(e) => {
                 OpenFGABackendUnavailable::from(e).into_error_model()
             }
-            OpenFGAError::GrantRoleWithAssumedRole => {
-                ErrorModel::bad_request(err_msg, "GrantRoleWithAssumedRole", None)
-            }
-            OpenFGAError::NotSupportedWithAssumedRole(_) => {
-                ErrorModel::bad_request(err_msg, "NotSupportedWithAssumedRole", None)
-            }
             e @ (OpenFGAError::ActiveAuthModelNotFound(_)
             | OpenFGAError::AuthModel(_)
             | OpenFGAError::TokenFile(_)
@@ -302,8 +292,6 @@ impl AuthorizationFailureSource for OpenFGAError {
             | OpenFGAError::AuthenticationRequired
             | OpenFGAError::SelfAssignment { .. }
             | OpenFGAError::InvalidQuery(_)
-            | OpenFGAError::GrantRoleWithAssumedRole
-            | OpenFGAError::NotSupportedWithAssumedRole(_)
             | OpenFGAError::CannotWriteTupleAlreadyExists(_) => {
                 AuthorizationFailureReason::InvalidRequestData
             }

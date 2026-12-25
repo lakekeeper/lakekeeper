@@ -365,16 +365,18 @@ mod move_namespace {
             );
         }
 
-        /// Under an assumed role, managed access cannot be evaluated, so moving a namespace
-        /// is refused. A user holding the same grants may move it.
+        /// A role with the same grants as a user moves a namespace the same way.
         #[lakekeeper_storage_postgres::db_test]
-        async fn an_assumed_role_cannot_move_a_namespace(pool: PgPool) {
+        async fn an_assumed_role_moves_a_namespace_like_a_user(pool: PgPool) {
             let (ctx, admin, project_id, warehouse_id) = setup(pool).await;
             let admin_md = metadata(&admin, &project_id);
 
             let src = create_ns(&ctx, &admin_md, warehouse_id, &["src"]).await;
             let dst = create_ns(&ctx, &admin_md, warehouse_id, &["dst"]).await;
-            let movable = create_ns(&ctx, &admin_md, warehouse_id, &["src", "movable"]).await;
+            let movable_by_role =
+                create_ns(&ctx, &admin_md, warehouse_id, &["src", "movable_role"]).await;
+            let movable_by_user =
+                create_ns(&ctx, &admin_md, warehouse_id, &["src", "movable_user"]).await;
 
             let role = ApiServer::create_role(
                 CreateRoleRequest::builder()
@@ -402,12 +404,12 @@ mod move_namespace {
                         .await;
                 }
             }
-            let move_as = |md: RequestMetadata| {
+            let move_as = |namespace: NamespaceId, name: &'static str, md: RequestMetadata| {
                 ApiServer::move_namespace(
-                    movable,
+                    namespace,
                     warehouse_id,
                     MoveNamespaceRequest {
-                        destination: ns_ident(&["dst", "movable"]),
+                        destination: ns_ident(&["dst", name]),
                         force: false,
                     },
                     ctx.clone(),
@@ -415,15 +417,107 @@ mod move_namespace {
                 )
             };
 
-            let err = move_as(assumed_role_metadata(&user, role, &project_id))
+            move_as(
+                movable_by_role,
+                "movable_role",
+                assumed_role_metadata(&user, role, &project_id),
+            )
+            .await
+            .expect("the role's grants permit the move");
+            move_as(
+                movable_by_user,
+                "movable_user",
+                metadata(&user, &project_id),
+            )
+            .await
+            .expect("the same grants held by the user permit the move");
+        }
+
+        /// Moving a namespace into a managed parent requires `manage_grants` there, for a
+        /// role exactly as for a user. Ownership supplies it at an unmanaged destination and
+        /// managed access takes it away at a managed one.
+        #[lakekeeper_storage_postgres::db_test]
+        async fn an_assumed_role_needs_grant_authority_at_a_managed_parent(pool: PgPool) {
+            let (ctx, admin, project_id, warehouse_id) = setup(pool).await;
+            let admin_md = metadata(&admin, &project_id);
+
+            create_ns(&ctx, &admin_md, warehouse_id, &["src"]).await;
+            let open = create_ns(&ctx, &admin_md, warehouse_id, &["open"]).await;
+            let managed = create_ns(&ctx, &admin_md, warehouse_id, &["managed"]).await;
+            set_namespace_managed_access(&ctx, &admin_md, managed, true).await;
+
+            let role = ApiServer::create_role(
+                CreateRoleRequest::builder()
+                    .name("movers".to_string())
+                    .build(),
+                ctx.clone(),
+                admin_md.clone(),
+            )
+            .await
+            .unwrap()
+            .id;
+            let role_md =
+                assumed_role_metadata(&UserId::new_unchecked("oidc", "mover"), role, &project_id);
+            for namespace in [open, managed] {
+                for privilege in ["describe", "create"] {
+                    grant_on_namespace_to(
+                        &ctx,
+                        &admin_md,
+                        warehouse_id,
+                        namespace,
+                        privilege,
+                        UserOrRole::Role(RoleAssignee::from_role(role)),
+                    )
+                    .await;
+                }
+            }
+            let mine = create_ns(&ctx, &role_md, warehouse_id, &["src", "mine"]).await;
+            let move_to = |parent: &'static str| {
+                ApiServer::move_namespace(
+                    mine,
+                    warehouse_id,
+                    MoveNamespaceRequest {
+                        destination: ns_ident(&[parent, "mine"]),
+                        force: false,
+                    },
+                    ctx.clone(),
+                    role_md.clone(),
+                )
+            };
+
+            move_to("open")
                 .await
-                .unwrap_err();
+                .expect("the role may move the namespace where it can create");
+
+            let err = move_to("managed").await.unwrap_err();
             assert_eq!(err.error.code, 403, "{err:?}");
             assert_eq!(err.error.r#type, "NamespaceActionForbidden");
 
-            move_as(metadata(&user, &project_id))
+            grant_on_namespace_to(
+                &ctx,
+                &admin_md,
+                warehouse_id,
+                managed,
+                "manage_grants",
+                UserOrRole::Role(RoleAssignee::from_role(role)),
+            )
+            .await;
+            move_to("managed")
                 .await
-                .expect("the same grants held by the user permit the move");
+                .expect("manage_grants at the managed parent permits the move");
+            let reloaded = PostgresBackend::get_namespace_cache_aware(
+                warehouse_id,
+                mine,
+                CachePolicy::Skip,
+                ctx.v1_state.catalog.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                reloaded.requested_namespace_ident(),
+                &ns_ident(&["managed", "mine"])
+            );
         }
     }
 }
