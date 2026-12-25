@@ -1353,6 +1353,7 @@ pub(crate) struct AuditConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // Each flag is its own environment variable.
 pub(crate) struct AuditTracingConfig {
     pub enabled: bool,
     /// Put the email of a user principal on audit records, best-effort: the actor's, a
@@ -1365,6 +1366,9 @@ pub(crate) struct AuditTracingConfig {
     /// provider and may be a free-form name, so it might hold personal data.
     #[serde(default = "include_role_source_id_default")]
     pub include_role_source_id: bool,
+    /// Write an audit record for every response that carries vended storage credentials.
+    #[serde(default)]
+    pub record_vended_credentials: bool,
 }
 
 fn include_role_source_id_default() -> bool {
@@ -1774,6 +1778,7 @@ impl Default for DynAppConfig {
                     enabled: true,
                     include_user_email: false,
                     include_role_source_id: true,
+                    record_vended_credentials: false,
                 },
             },
             maintenance_mode: MaintenanceMode::Off,

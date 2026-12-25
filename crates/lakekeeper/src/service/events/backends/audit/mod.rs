@@ -3,6 +3,8 @@ use std::fmt::Display;
 use crate::audit::audit_part;
 
 pub mod assemble;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod capture;
 pub mod emitter;
 pub mod enrichment;
 pub mod part;
@@ -138,6 +140,7 @@ pub enum AuditOperation {
     AdmissionDecided,
     GrantCreated,
     GrantRevoked,
+    StorageCredentialsVended,
 }
 
 /// The `outcome` value on the operational records this crate emits. Open to other crates in

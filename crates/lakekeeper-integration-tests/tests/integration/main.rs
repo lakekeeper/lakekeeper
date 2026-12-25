@@ -78,6 +78,7 @@ mod tasks;
 mod user_cache;
 mod user_lifecycle_events;
 mod user_stub_backfill;
+mod vended_credentials_switch_off;
 mod view_owner_router;
 mod view_security_mode;
 mod warehouse_ops;

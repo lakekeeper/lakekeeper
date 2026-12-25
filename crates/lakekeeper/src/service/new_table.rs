@@ -167,7 +167,9 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
             table_metadata: new.table_metadata,
             metadata_location: new.files.metadata_location(),
         };
-        let (table, staged) = C::create_table(creation, transaction.transaction()).await?;
+        let (mut table, staged) = C::create_table(creation, transaction.transaction()).await?;
+        // The store returns the namespace as stored; the response keeps the request's spelling.
+        table.requested_ident = new.table_ident.clone();
         let transaction =
             claim_idempotency_key::<C>(transaction, warehouse_id, new.idempotency.as_ref()).await?;
         if let TableFiles::Write { storage, .. } = new.files {
@@ -183,7 +185,7 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
         })
     }
 
-    /// The table as the store holds it.
+    /// The table as the store holds it, named as the request names it.
     #[must_use]
     pub fn table(&self) -> &TableInfo {
         &self.table
@@ -203,6 +205,8 @@ impl<'a, C: CatalogStore> InsertedTable<'a, C> {
     ///
     /// A table that takes the id of the table it replaces keeps that table's record in the
     /// authorizer, and the hook does not run for it.
+    ///
+    /// The returned table is named as the request names it.
     pub async fn commit<A: Authorizer>(
         self,
         authorizer: &A,

@@ -36,8 +36,8 @@ use crate::{
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
         secrets::SecretStore,
         storage::{
-            StoragePermissions, TableConfigHandoff, VendEndpoint, credential_revalidate_after_ms,
-            now_epoch_ms,
+            StoragePermissions, TableConfig, TableConfigHandoff, VendEndpoint,
+            credential_revalidate_after_ms, now_epoch_ms,
         },
     },
 };
@@ -382,7 +382,7 @@ async fn build_load_table_result<C: CatalogStore, A: Authorizer + Clone, S: Secr
         .and_then(|c| c.storage_credentials(&table_location));
     let credentials_revalidate_after_ms = storage_config
         .as_ref()
-        .and_then(|c| c.credentials_expiration_ms)
+        .and_then(TableConfig::credentials_expiration_ms)
         .map(credential_revalidate_after_ms);
 
     let labels = retain_schema_fields(labels, &metadata);
@@ -397,7 +397,9 @@ async fn build_load_table_result<C: CatalogStore, A: Authorizer + Clone, S: Secr
     Ok(LoadTableResult {
         metadata_location: metadata_location_ref.as_ref().map(ToString::to_string),
         metadata: metadata_ref,
-        config: Some(load_response_config(storage_config.map(|c| c.config))),
+        config: Some(load_response_config(
+            storage_config.map(TableConfig::into_response_config),
+        )),
         storage_credentials,
         remote_signing_config,
         labels,

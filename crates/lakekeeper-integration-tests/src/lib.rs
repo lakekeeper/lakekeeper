@@ -13,9 +13,11 @@
 //! [`lakekeeper_storage_postgres::test_utils`] so that crate's own inline
 //! tests can use them without a dev-dep cycle.
 
+pub mod audit_log;
 mod authz_helper;
 mod internal_helper;
 mod pagination_macro; // exports `impl_pagination_tests!` via `#[macro_export]`
+pub mod postgres_proxy;
 mod view_owner_helper;
 pub use authz_helper::*;
 pub use internal_helper::*;

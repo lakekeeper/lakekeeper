@@ -261,6 +261,12 @@ macro_rules! impl_properties {
             pub fn inner(&self) -> &std::collections::HashMap<String, String> {
                 &self.props
             }
+
+            /// Moves the properties of `other` into this configuration. A key in both takes the
+            /// value of `other`.
+            pub fn extend(&mut self, other: Self) {
+                self.props.extend(other.props);
+            }
         }
     };
 }

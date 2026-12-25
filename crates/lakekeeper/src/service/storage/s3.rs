@@ -45,10 +45,10 @@ use crate::{
     service::{
         BasicTabularInfo,
         storage::{
-            StoragePermissions, TableConfig,
+            StoragePermissions, TableConfig, VendSource, VendedCredential, VendedCredentialType,
             cache::{
                 CachedStc, CredentialCacheType, S3_SIGNING_IDENTITY_CACHE, S3_STC_CACHE,
-                STCCacheKey, StorageContextKey, get_or_load_stc,
+                STCCacheKey, ServedStc, StorageContextKey, get_or_load_stc,
             },
             error::{
                 CredentialsError, InvalidProfileError, StsRejection, TableConfigError, UpdateError,
@@ -590,6 +590,28 @@ impl S3Profile {
         }
     }
 
+    /// Properties that qualify a credential: which endpoint, region and encryption it is for.
+    fn credential_qualifiers(&self) -> TableProperties {
+        let mut qualifiers = TableProperties::default();
+        if let Some(true) = self.connection.path_style_access {
+            qualifiers.insert(&s3::PathStyleAccess(true));
+        }
+        qualifiers.insert(&s3::Region(self.connection.region.clone()));
+        qualifiers.insert(&client::Region(self.connection.region.clone()));
+        if let Some(endpoint) = &self.connection.endpoint {
+            qualifiers.insert(&s3::Endpoint(endpoint.clone()));
+        }
+        // When the warehouse is configured with a KMS key, advertise SSE-KMS to clients so
+        // their own writes (vended credentials or remote signing) encrypt with the same key,
+        // independent of any S3 bucket-default-encryption configuration. Lakekeeper's own writes
+        // already set this header via lakekeeper-io.
+        if let Some(kms_key_arn) = self.connection.aws_kms_key_arn.as_ref() {
+            qualifiers.insert(&s3::SseType("kms".to_string()));
+            qualifiers.insert(&s3::SseKey(kms_key_arn.clone()));
+        }
+        qualifiers
+    }
+
     /// Generate the table configuration for S3.
     ///
     /// # Errors
@@ -604,57 +626,23 @@ impl S3Profile {
     ) -> Result<TableConfig, TableConfigError> {
         let (remote_signing, vended_credentials) = self.access_methods(data_access, s3_credential);
 
-        let mut config = TableProperties::default();
-        // Properties that qualify a credential — which endpoint, region and encryption it is for.
-        // Always emitted into `config`; they reach the client as `storage-credentials` only
-        // alongside an actual credential, which is why they are accumulated separately.
-        let mut credential_qualifiers = TableProperties::default();
-        let mut credentials_expiration_ms: Option<i64> = None;
+        // The qualifiers go into `config` for every client, and into `storage-credentials` only
+        // alongside an actual credential: a client honouring an entry that holds no credential
+        // builds a key-less secret for the table prefix and then sends unsigned requests for
+        // every file below it, which the storage rejects with 403.
+        let credential_qualifiers = self.credential_qualifiers();
 
-        if let Some(true) = self.connection.path_style_access {
-            config.insert(&s3::PathStyleAccess(true));
-            credential_qualifiers.insert(&s3::PathStyleAccess(true));
-        }
-
-        config.insert(&s3::Region(self.connection.region.clone()));
-        credential_qualifiers.insert(&s3::Region(self.connection.region.clone()));
-        config.insert(&custom::CustomConfig {
-            key: "region".to_string(),
-            value: self.connection.region.clone(),
-        });
-        config.insert(&client::Region(self.connection.region.clone()));
-        credential_qualifiers.insert(&client::Region(self.connection.region.clone()));
-
-        if let Some(endpoint) = &self.connection.endpoint {
-            config.insert(&s3::Endpoint(endpoint.clone()));
-            credential_qualifiers.insert(&s3::Endpoint(endpoint.clone()));
-        }
-
-        // When the warehouse is configured with a KMS key, advertise SSE-KMS to clients so
-        // their own writes (vended credentials or remote signing) encrypt with the same key,
-        // independent of any S3 bucket-default-encryption configuration. Lakekeeper's own writes
-        // already set this header via lakekeeper-io.
-        if let Some(kms_key_arn) = self.connection.aws_kms_key_arn.as_ref() {
-            config.insert(&s3::SseType("kms".to_string()));
-            config.insert(&s3::SseKey(kms_key_arn.clone()));
-            credential_qualifiers.insert(&s3::SseType("kms".to_string()));
-            credential_qualifiers.insert(&s3::SseKey(kms_key_arn.clone()));
-        }
-
-        // Only a vended credential may populate `creds`: callers turn a non-empty `creds` into a
-        // `storage-credentials` entry scoped to the table prefix, and a client honouring an entry
-        // that holds no credential builds a key-less secret for that prefix and then sends
-        // unsigned requests for every file below it, which the storage rejects with 403.
-        let creds = if vended_credentials {
-            let mut creds = credential_qualifiers;
-            let cache_key = STCCacheKey::new(
-                stc_request.clone(),
-                self.into(),
-                s3_credential.map(Into::into),
-            );
-
-            let temporary_credential = self
-                .get_or_fetch_temporary_credentials(&stc_request, s3_credential, cache_key)
+        let vended_credential = if vended_credentials {
+            let mut creds = credential_qualifiers.clone();
+            let ServedStc {
+                value:
+                    TemporaryS3Credential {
+                        credentials,
+                        credential_type,
+                    },
+                from_cache,
+            } = self
+                .get_or_fetch_temporary_credentials(&stc_request, s3_credential)
                 .await?;
 
             let aws_sdk_sts::types::Credentials {
@@ -663,7 +651,7 @@ impl S3Profile {
                 session_token,
                 expiration,
                 ..
-            } = temporary_credential;
+            } = credentials;
             let expiration_ms_since_epoch = expiration
                 .to_millis()
                 .inspect_err(|e| {
@@ -673,16 +661,18 @@ impl S3Profile {
                 })
                 .ok();
 
-            config.insert(&s3::AccessKeyId(access_key_id.clone()));
-            config.insert(&s3::SecretAccessKey(secret_access_key.clone()));
-            config.insert(&s3::SessionToken(session_token.clone()));
-            creds.insert(&s3::AccessKeyId(access_key_id));
-            creds.insert(&s3::SecretAccessKey(secret_access_key));
-            creds.insert(&s3::SessionToken(session_token));
+            let access_key_id = s3::AccessKeyId(access_key_id);
+            let secret_access_key = s3::SecretAccessKey(secret_access_key);
+            let session_token = s3::SessionToken(session_token);
+            let mut repeated_in_config = TableProperties::default();
+            for properties in [&mut repeated_in_config, &mut creds] {
+                properties.insert(&access_key_id);
+                properties.insert(&secret_access_key);
+                properties.insert(&session_token);
+            }
             if let Some(expiration) = expiration_ms_since_epoch {
                 creds.insert(&s3::SesionTokenExpiresAtMs(expiration));
                 creds.insert(&creds::ExpirationTimeMs(expiration));
-                credentials_expiration_ms = Some(expiration);
             }
             if tabular_info.tabular_id().is_table() {
                 creds.insert(&client::RefreshClientCredentialsEndpoint(
@@ -692,10 +682,21 @@ impl S3Profile {
                     ),
                 ));
             }
-            creds
+            Some(VendedCredential {
+                properties: creds,
+                repeated_in_config,
+                expiration_ms: expiration_ms_since_epoch,
+                source: VendSource::new(credential_type, Some(access_key_id.0), from_cache),
+            })
         } else {
-            TableProperties::default()
+            None
         };
+
+        let mut config = credential_qualifiers;
+        config.insert(&custom::CustomConfig {
+            key: "region".to_string(),
+            value: self.connection.region.clone(),
+        });
 
         let remote_signing_config = if remote_signing {
             let warehouse_id = stc_request.warehouse_id;
@@ -726,19 +727,23 @@ impl S3Profile {
         };
 
         Ok(TableConfig {
-            creds,
+            vended_credential,
             config,
-            credentials_expiration_ms,
             remote_signing: remote_signing_config,
         })
     }
 
+    /// The temporary credential for `sts_request`.
     async fn get_or_fetch_temporary_credentials(
         &self,
         sts_request: &ShortTermCredentialsRequest,
         s3_credential: Option<&S3Credential>,
-        cache_key: STCCacheKey,
-    ) -> Result<aws_sdk_sts::types::Credentials, TableConfigError> {
+    ) -> Result<ServedStc<TemporaryS3Credential>, TableConfigError> {
+        let cache_key = STCCacheKey::new(
+            sts_request.clone(),
+            self.into(),
+            s3_credential.map(Into::into),
+        );
         // Single-flight read-through: concurrent identical requests coalesce onto
         // one STS fetch (the most expensive miss in the system) per cache key. The
         // typed cache returns the S3 credential directly — no variant check.
@@ -764,16 +769,20 @@ impl S3Profile {
         &self,
         sts_request: &ShortTermCredentialsRequest,
         s3_credential: Option<&S3Credential>,
-    ) -> Result<aws_sdk_sts::types::Credentials, TableConfigError> {
+    ) -> Result<TemporaryS3Credential, TableConfigError> {
         match s3_credential.cloned() {
-            Some(S3Credential::CloudflareR2(c)) => self
-                .get_cloudflare_r2_temporary_credentials(sts_request, c)
-                .await
-                .map_err(Into::into),
-            Some(S3Credential::AliyunOss(c)) => self
-                .get_aliyun_oss_temporary_credentials(sts_request, c)
-                .await
-                .map_err(Into::into),
+            Some(S3Credential::CloudflareR2(c)) => Ok(TemporaryS3Credential {
+                credentials: self
+                    .get_cloudflare_r2_temporary_credentials(sts_request, c)
+                    .await?,
+                credential_type: VendedCredentialType::R2TemporaryCredentials,
+            }),
+            Some(S3Credential::AliyunOss(c)) => Ok(TemporaryS3Credential {
+                credentials: self
+                    .get_aliyun_oss_temporary_credentials(sts_request, c)
+                    .await?,
+                credential_type: VendedCredentialType::AliyunSts,
+            }),
             c
             @ (Some(S3Credential::AccessKey(..) | S3Credential::AwsSystemIdentity(..)) | None) => {
                 let sts_arn = self
@@ -788,9 +797,10 @@ impl S3Profile {
                     ));
                 }
 
-                self.get_sts_token(sts_request, c.as_ref(), sts_arn)
-                    .await
-                    .map_err(Into::into)
+                Ok(TemporaryS3Credential {
+                    credentials: self.get_sts_token(sts_request, c.as_ref(), sts_arn).await?,
+                    credential_type: VendedCredentialType::S3Sts,
+                })
             }
         }
     }
@@ -1317,6 +1327,7 @@ impl S3Profile {
             },
         )
         .await
+        .map(|served| served.value)
     }
 
     async fn load_signing_identity(
@@ -1977,6 +1988,13 @@ fn connection_to_s3_settings(connection: &S3Connection) -> S3Settings {
         // Currently set per-credential by `lakekeeper_io` for Alibaba OSS; see `S3Settings`.
         s3_compat_checksums: false,
     }
+}
+
+/// A temporary credential for S3, and the kind of credential the API that issued it hands out.
+#[derive(Debug, Clone)]
+pub(super) struct TemporaryS3Credential {
+    credentials: aws_sdk_sts::types::Credentials,
+    credential_type: VendedCredentialType,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -3821,15 +3839,23 @@ pub(crate) mod test {
         assert_eq!(body, vec![b'y'; CREDENTIALS_ERROR_BODY_LIMIT]);
     }
 
-    /// Requests Alibaba Cloud STS credentials from a local server running `router`.
-    async fn aliyun_sts_credentials_from(
-        router: axum::Router,
-    ) -> Result<aws_sdk_sts::types::Credentials, CredentialsError> {
+    /// A request for read access to a table in `test-bucket`.
+    fn test_bucket_read_request() -> ShortTermCredentialsRequest {
+        ShortTermCredentialsRequest {
+            table_location: Location::from_str("s3://test-bucket/wh/table").unwrap(),
+            storage_permissions: StoragePermissions::Read,
+            warehouse_id: crate::WarehouseId::new_random(),
+            tabular_id: crate::service::TabularId::Table(crate::service::TableId::new_random()),
+        }
+    }
+
+    /// A profile whose Alibaba Cloud STS is a local server running `router`.
+    async fn aliyun_sts_profile(router: axum::Router) -> S3Profile {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-        let profile = S3Profile::builder()
+        S3Profile::builder()
             .connection(
                 S3Connection::builder()
                     .bucket("test-bucket".to_string())
@@ -3840,22 +3866,24 @@ pub(crate) mod test {
             )
             .sts_role_arn("acs:ram::123456789012:role/lakekeeper".to_string())
             .settings(S3StorageSettings::builder().sts_enabled(true).build())
-            .build();
-        let request = ShortTermCredentialsRequest {
-            table_location: Location::from_str("s3://test-bucket/wh/table").unwrap(),
-            storage_permissions: StoragePermissions::Read,
-            warehouse_id: crate::WarehouseId::new_random(),
-            tabular_id: crate::service::TabularId::Table(crate::service::TableId::new_random()),
-        };
-        profile
-            .get_aliyun_oss_temporary_credentials(
-                &request,
-                S3AccessKeyCredential {
-                    access_key_id: "ak".to_string(),
-                    secret_access_key: "sk".to_string(),
-                    external_id: None,
-                },
-            )
+            .build()
+    }
+
+    fn aliyun_parent_key() -> S3AccessKeyCredential {
+        S3AccessKeyCredential {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            external_id: None,
+        }
+    }
+
+    /// Requests Alibaba Cloud STS credentials from a local server running `router`.
+    async fn aliyun_sts_credentials_from(
+        router: axum::Router,
+    ) -> Result<aws_sdk_sts::types::Credentials, CredentialsError> {
+        aliyun_sts_profile(router)
+            .await
+            .get_aliyun_oss_temporary_credentials(&test_bucket_read_request(), aliyun_parent_key())
             .await
     }
 
@@ -3883,6 +3911,40 @@ pub(crate) mod test {
         assert_eq!(credentials.access_key_id(), "STS.id");
         assert_eq!(credentials.secret_access_key(), "secret");
         assert_eq!(credentials.session_token(), "token");
+    }
+
+    #[tokio::test]
+    async fn an_aliyun_oss_credential_mints_an_aliyun_sts_credential() {
+        use axum::{Router, routing::any};
+
+        let router = Router::new().route(
+            "/",
+            any(|| async { axum::Json(aliyun_sts_credentials_body("")) }),
+        );
+        let minted = aliyun_sts_profile(router)
+            .await
+            .get_temporary_credentials(
+                &test_bucket_read_request(),
+                Some(&S3Credential::AliyunOss(aliyun_parent_key())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(minted.credential_type, VendedCredentialType::AliyunSts);
+        assert_eq!(minted.credentials.access_key_id(), "STS.id");
+    }
+
+    #[tokio::test]
+    async fn an_access_key_with_an_sts_role_mints_an_s3_sts_credential() {
+        let (sts, _calls) = counting_sts().await;
+        let minted = assume_role_profile(sts)
+            .get_temporary_credentials(
+                &test_bucket_read_request(),
+                Some(&access_key("external-id-1")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(minted.credential_type, VendedCredentialType::S3Sts);
+        assert_eq!(minted.credentials.access_key_id(), "test-access-key");
     }
 
     /// A success body that is not valid UTF-8 does not parse.
@@ -4923,7 +4985,8 @@ pub(crate) mod test {
                     let sts_creds = profile
                         .get_temporary_credentials(&sts_request, Some(&cred))
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .credentials;
 
                     let s3_creds = aws_credential_types::Credentials::new(
                         sts_creds.access_key_id(),
@@ -5030,10 +5093,10 @@ pub(crate) mod test {
         .expect("generate_table_config failed")
     }
 
-    /// Without STS there is nothing to vend, so `creds` must stay empty — whatever the client
-    /// asked for and whether or not remote signing takes over. A non-empty `creds` becomes a
-    /// `storage-credentials` entry scoped to the table prefix, and one holding no actual
-    /// credential makes clients stop signing requests for every file below that prefix.
+    /// Without STS there is nothing to vend, so the config holds no vended credential — whatever
+    /// the client asked for and whether or not remote signing takes over. A vended credential
+    /// becomes a `storage-credentials` entry scoped to the table prefix, and an entry holding no
+    /// actual credential makes clients stop signing requests for every file below that prefix.
     #[test]
     fn test_no_vendable_credential_yields_no_creds() {
         for remote_signing_enabled in [false, true] {
@@ -5070,9 +5133,9 @@ pub(crate) mod test {
                     format!("remote_signing_enabled={remote_signing_enabled}, {data_access:?}");
 
                 assert!(
-                    table_config.creds.inner().is_empty(),
-                    "creds must be empty when no credential is vended, got {:?} ({context})",
-                    table_config.creds.inner()
+                    table_config.vended_credential.is_none(),
+                    "no credential may be vended, got {:?} ({context})",
+                    table_config.vended_credential
                 );
                 assert!(
                     table_config
@@ -5080,29 +5143,32 @@ pub(crate) mod test {
                         .is_none(),
                     "no storage-credentials entry may be emitted ({context})"
                 );
+                let advertises_remote_signing = table_config.remote_signing.is_some();
                 // The client still needs the qualifying properties to reach the storage itself and
-                // to encrypt its writes with the warehouse's key — they only lose the `creds` copy.
+                // to encrypt its writes with the warehouse's key. Only the credential entries are
+                // missing from `config`.
+                let config = table_config.into_response_config();
                 assert_eq!(
-                    table_config.config.get_prop_opt::<s3::Region>().as_deref(),
+                    config.get_prop_opt::<s3::Region>().as_deref(),
                     Some("local"),
                     "({context})"
                 );
                 assert!(
-                    table_config.config.get_prop_opt::<s3::Endpoint>().is_some(),
+                    config.get_prop_opt::<s3::Endpoint>().is_some(),
                     "({context})"
                 );
                 assert_eq!(
-                    table_config.config.get_prop_opt::<s3::PathStyleAccess>(),
+                    config.get_prop_opt::<s3::PathStyleAccess>(),
                     Some(true),
                     "({context})"
                 );
                 assert_eq!(
-                    table_config.config.get_prop_opt::<s3::SseType>().as_deref(),
+                    config.get_prop_opt::<s3::SseType>().as_deref(),
                     Some("kms"),
                     "({context})"
                 );
                 assert_eq!(
-                    table_config.config.get_prop_opt::<s3::SseKey>().as_deref(),
+                    config.get_prop_opt::<s3::SseKey>().as_deref(),
                     Some("arn:aws:kms:local:0:key/abcd-1234"),
                     "({context})"
                 );
@@ -5110,32 +5176,22 @@ pub(crate) mod test {
                 let signs_remotely = matches!(data_access, DataAccessMode::ServerDelegated(_))
                     && remote_signing_enabled;
                 assert_eq!(
-                    table_config
-                        .config
-                        .get_prop_opt::<s3::RemoteSigningEnabled>(),
+                    config.get_prop_opt::<s3::RemoteSigningEnabled>(),
                     signs_remotely.then_some(true),
                     "({context})"
                 );
                 // Advertised only when we actually sign: it points the client at the per-table
                 // `/sign` route, which rejects requests for a table we do not sign for.
-                assert_eq!(
-                    table_config.remote_signing.is_some(),
-                    signs_remotely,
-                    "({context})"
-                );
+                assert_eq!(advertises_remote_signing, signs_remotely, "({context})");
             }
         }
     }
 
     /// The counterpart: a vended credential must travel *with* the properties that qualify it.
-    /// The credential-refresh response carries `creds` alone — no `config` — so a client that
-    /// refreshes loses region, endpoint and the SSE-KMS key unless they are mirrored here.
+    /// The credential-refresh response carries the credential alone — no `config` — so a client
+    /// that refreshes loses region, endpoint and the SSE-KMS key unless they are mirrored here.
     #[test]
     fn test_vended_credential_carries_qualifying_properties() {
-        assert!(
-            CONFIG.cache.stc.enabled,
-            "test seeds the STC cache to keep STS out of a unit test"
-        );
         let arn = "arn:aws:kms:us-east-1:123456789012:key/abcd-1234";
         let profile = S3Profile::builder()
             .connection(
@@ -5157,60 +5213,22 @@ pub(crate) mod test {
             )
             .build();
 
-        let warehouse_id = WarehouseId::new_random();
-        let tabular_info = crate::service::TableInfo::new_random(warehouse_id);
-        let table_location: Location = "s3://bucket-name/path/to/table".parse().unwrap();
-        let stc_request = ShortTermCredentialsRequest {
-            table_location: table_location.clone(),
-            storage_permissions: StoragePermissions::ReadWriteDelete,
-            warehouse_id,
-            tabular_id: tabular_info.tabular_id(),
-        };
         let expires_at_ms = 1_900_000_000_000_i64;
-
-        let table_config = test_block_on(
-            async {
-                // Seed the STC cache under this request's key: the read-through loader only runs
-                // on a miss, so no STS call is made. Random ids keep the key unique in the
-                // process-wide cache.
-                S3_STC_CACHE
-                    .insert(
-                        STCCacheKey::new(stc_request.clone(), (&profile).into(), None),
-                        CachedStc::new(
-                            aws_sdk_sts::types::Credentials::builder()
-                                .access_key_id("AKIAEXAMPLE")
-                                .secret_access_key("secret")
-                                .session_token("token")
-                                .expiration(aws_sdk_sts::primitives::DateTime::from_millis(
-                                    expires_at_ms,
-                                ))
-                                .build()
-                                .unwrap(),
-                            Instant::now().checked_add(Duration::from_hours(1)),
-                        ),
-                    )
-                    .await;
-                profile
-                    .generate_table_config(
-                        DataAccessMode::ServerDelegated(DataAccess {
-                            vended_credentials: true,
-                            remote_signing: false,
-                        }),
-                        None,
-                        stc_request,
-                        &tabular_info,
-                        &RequestMetadata::new_unauthenticated(),
-                    )
-                    .await
-                    .expect("generate_table_config failed")
-            },
-            false,
+        let table_config = table_config_from_seeded_cache(
+            &profile,
+            None,
+            VendedCredentialType::S3Sts,
+            expires_at_ms,
         );
 
-        let creds = &table_config.creds;
+        let vended = table_config
+            .vended_credential
+            .as_ref()
+            .expect("a credential is vended");
+        let creds = &vended.properties;
         assert_eq!(
             creds.get_prop_opt::<s3::AccessKeyId>().as_deref(),
-            Some("AKIAEXAMPLE")
+            Some("ASIASEEDEDKEY")
         );
         assert_eq!(
             creds.get_prop_opt::<s3::Region>().as_deref(),
@@ -5220,13 +5238,145 @@ pub(crate) mod test {
         assert_eq!(creds.get_prop_opt::<s3::PathStyleAccess>(), Some(true));
         assert_eq!(creds.get_prop_opt::<s3::SseType>().as_deref(), Some("kms"));
         assert_eq!(creds.get_prop_opt::<s3::SseKey>().as_deref(), Some(arn));
-        assert_eq!(table_config.credentials_expiration_ms, Some(expires_at_ms));
+        assert_eq!(vended.expiration_ms, Some(expires_at_ms));
         assert_eq!(
             table_config
-                .storage_credentials(&table_location)
+                .storage_credentials(&"s3://bucket-name/path/to/table".parse().unwrap())
                 .map(|c| c.len()),
             Some(1)
         );
+        // The response `config` repeats the secrets for clients that read credentials only
+        // from there.
+        assert_eq!(
+            table_config.into_response_config().inner(),
+            &HashMap::from(
+                [
+                    ("s3.region", "us-east-1"),
+                    ("client.region", "us-east-1"),
+                    ("region", "us-east-1"),
+                    ("s3.endpoint", "http://s3-compatible:8333/"),
+                    ("s3.path-style-access", "true"),
+                    ("s3.sse.type", "kms"),
+                    ("s3.sse.key", arn),
+                    ("s3.access-key-id", "ASIASEEDEDKEY"),
+                    ("s3.secret-access-key", "secret"),
+                    ("s3.session-token", "token"),
+                ]
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+            )
+        );
+    }
+
+    /// The table config a vend with `s3_credential` returns when the STC cache serves it,
+    /// seeded with the temporary credential `ASIASEEDEDKEY` (secret `secret`, session token
+    /// `token`) of `credential_type` that expires at `expires_at_ms`.
+    fn table_config_from_seeded_cache(
+        profile: &S3Profile,
+        s3_credential: Option<&S3Credential>,
+        credential_type: VendedCredentialType,
+        expires_at_ms: i64,
+    ) -> TableConfig {
+        assert!(
+            CONFIG.cache.stc.enabled,
+            "test seeds the STC cache to keep STS out of a unit test"
+        );
+        let warehouse_id = WarehouseId::new_random();
+        // A random table keeps the key unique in the process-wide cache.
+        let tabular_info = crate::service::TableInfo::new_random(warehouse_id);
+        let stc_request = ShortTermCredentialsRequest {
+            table_location: tabular_info.location.clone(),
+            storage_permissions: StoragePermissions::Read,
+            warehouse_id,
+            tabular_id: tabular_info.tabular_id(),
+        };
+        let seeded = TemporaryS3Credential {
+            credentials: aws_sdk_sts::types::Credentials::builder()
+                .access_key_id("ASIASEEDEDKEY")
+                .secret_access_key("secret")
+                .session_token("token")
+                .expiration(aws_sdk_sts::primitives::DateTime::from_millis(
+                    expires_at_ms,
+                ))
+                .build()
+                .unwrap(),
+            credential_type,
+        };
+
+        test_block_on(
+            async {
+                S3_STC_CACHE
+                    .insert(
+                        STCCacheKey::new(
+                            stc_request.clone(),
+                            profile.into(),
+                            s3_credential.map(Into::into),
+                        ),
+                        CachedStc::new(seeded, Instant::now().checked_add(Duration::from_hours(1))),
+                    )
+                    .await;
+                profile
+                    .generate_table_config(
+                        DataAccessMode::ServerDelegated(DataAccess {
+                            vended_credentials: true,
+                            remote_signing: false,
+                        }),
+                        s3_credential,
+                        stc_request,
+                        &tabular_info,
+                        &RequestMetadata::new_unauthenticated(),
+                    )
+                    .await
+                    .expect("generate_table_config failed")
+            },
+            false,
+        )
+    }
+
+    /// A vend served from the cache reports that it came from the cache, with the type, key ID
+    /// and expiry of the cached credential.
+    #[test]
+    fn a_cached_credential_is_reported_from_cache_with_its_key_id_and_expiry() {
+        let profile = S3Profile::builder()
+            .connection(
+                S3Connection::builder()
+                    .bucket("bucket-name".to_string())
+                    .region("us-east-1".to_string())
+                    .endpoint("http://s3-compatible:8333".parse().unwrap())
+                    .flavor(S3Flavor::S3Compat)
+                    .build(),
+            )
+            .sts_role_arn("arn:aws:iam::123456789012:role/lakekeeper".to_string())
+            .settings(
+                S3StorageSettings::builder()
+                    .sts_enabled(true)
+                    .remote_signing_enabled(false)
+                    .build(),
+            )
+            .build();
+        let aliyun = S3Credential::AliyunOss(S3AccessKeyCredential {
+            access_key_id: "LTAIPARENTKEY".to_string(),
+            secret_access_key: "parent-secret".to_string(),
+            external_id: None,
+        });
+        let expires_at_ms = 1_900_000_000_000_i64;
+
+        let vended = table_config_from_seeded_cache(
+            &profile,
+            Some(&aliyun),
+            VendedCredentialType::AliyunSts,
+            expires_at_ms,
+        )
+        .vended_credential
+        .expect("a credential is vended");
+        assert_eq!(
+            vended.source,
+            VendSource::new(
+                VendedCredentialType::AliyunSts,
+                Some("ASIASEEDEDKEY".to_string()),
+                true
+            )
+        );
+        assert_eq!(vended.expiration_ms, Some(expires_at_ms));
     }
 
     #[test]
@@ -5244,17 +5394,15 @@ pub(crate) mod test {
             )
             .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
-        let config = client_managed_table_config(&profile);
+        let table_config = client_managed_table_config(&profile);
+        // This profile vends nothing, so `config` holds the SSE properties without credential entries.
+        assert!(table_config.vended_credential.is_none());
+        let config = table_config.into_response_config();
         assert_eq!(
-            config.config.get_prop_opt::<s3::SseType>(),
+            config.get_prop_opt::<s3::SseType>(),
             Some("kms".to_string())
         );
-        assert_eq!(
-            config.config.get_prop_opt::<s3::SseKey>(),
-            Some(arn.to_string())
-        );
-        // This profile vends nothing, so the SSE properties get no `creds` copy.
-        assert!(config.creds.inner().is_empty());
+        assert_eq!(config.get_prop_opt::<s3::SseKey>(), Some(arn.to_string()));
     }
 
     #[test]
@@ -5354,9 +5502,9 @@ pub(crate) mod test {
             )
             .settings(S3StorageSettings::builder().sts_enabled(false).build())
             .build();
-        let config = client_managed_table_config(&profile);
-        assert_eq!(config.config.get_prop_opt::<s3::SseType>(), None);
-        assert_eq!(config.config.get_prop_opt::<s3::SseKey>(), None);
+        let config = client_managed_table_config(&profile).into_response_config();
+        assert_eq!(config.get_prop_opt::<s3::SseType>(), None);
+        assert_eq!(config.get_prop_opt::<s3::SseKey>(), None);
     }
 
     #[test]
