@@ -681,7 +681,7 @@ pub mod tests {
         api::{iceberg::v1::PaginationQuery, management::v1::DeleteKind},
         service::{
             ArcProjectId, CommitViewError, CreateViewError, DropTabularError, LoadViewError,
-            TabularId, TabularIdentBorrowed, TabularListFlags, ViewId,
+            TabularId, TabularIdentBorrowed, TabularListFlags, ViewId, WarehouseStatus,
             tasks::{
                 ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
                 tabular_expiration_queue::{TabularExpirationPayload, TabularExpirationTask},
@@ -876,6 +876,7 @@ pub mod tests {
 
         let views = super::super::list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),

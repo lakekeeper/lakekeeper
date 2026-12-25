@@ -70,6 +70,7 @@ async fn test_queue_expiration_queue_task(pool: PgPool) {
         .unwrap();
     let _ = PostgresBackend::list_tabulars(
         warehouse_id,
+        WarehouseStatus::active(),
         None,
         TabularListFlags {
             include_active: true,
@@ -126,6 +127,7 @@ async fn test_queue_expiration_queue_task(pool: PgPool) {
 
     let deletion_info = PostgresBackend::list_tabulars(
         warehouse_id,
+        WarehouseStatus::active(),
         None,
         TabularListFlags {
             include_active: false,
@@ -151,6 +153,7 @@ async fn test_queue_expiration_queue_task(pool: PgPool) {
             .unwrap();
         let gone = PostgresBackend::list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             None,
             TabularListFlags {
                 include_active: false,
@@ -179,6 +182,7 @@ async fn test_queue_expiration_queue_task(pool: PgPool) {
     assert!(
         PostgresBackend::list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             None,
             TabularListFlags {
                 include_active: false,
@@ -293,6 +297,7 @@ async fn test_expiration_queue_drops_generic_table(pool: PgPool) {
             .unwrap();
         let still_there = PostgresBackend::list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             None,
             TabularListFlags {
                 include_active: false,

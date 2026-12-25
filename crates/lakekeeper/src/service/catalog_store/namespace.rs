@@ -15,7 +15,7 @@ use crate::{
         CachePolicy, CatalogBackendError, CatalogStore, CommittedReads, InternalParseLocationError,
         InvalidPaginationToken, ListNamespacesQuery, NamespaceId, SerializationError,
         StateOrTransaction, StateOrTransactionEnum, TableIdent, TabularId, Transaction,
-        WarehouseIdNotFound, WriteTransaction,
+        WarehouseIdNotFound, WarehouseStatus, WriteTransaction,
         cache_invalidation::{CacheDomain, CacheKey},
         define_transparent_error, define_version_newtype,
         events::impl_authorization_failure_source,
@@ -1477,15 +1477,23 @@ where
         Ok(namespace)
     }
 
+    /// List the namespaces directly under `query.parent`, or the top-level namespaces if it is
+    /// `None`. Returns no namespaces if the status of the warehouse is not in `warehouse_status`.
     async fn list_namespaces<'a>(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         query: &ListNamespacesQuery,
         transaction: CommittedReads<
             <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
         >,
     ) -> Result<CatalogListNamespacesResponse, CatalogListNamespaceError> {
-        let list_response =
-            Self::list_namespaces_impl(warehouse_id, query, transaction.into_inner()).await?;
+        let list_response = Self::list_namespaces_impl(
+            warehouse_id,
+            warehouse_status,
+            query,
+            transaction.into_inner(),
+        )
+        .await?;
 
         let namespaces_for_cache = list_response
             .namespaces

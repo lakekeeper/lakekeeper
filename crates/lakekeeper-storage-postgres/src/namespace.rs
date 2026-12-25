@@ -17,7 +17,8 @@ use lakekeeper::{
         NamespaceHasChildren, NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent,
         NamespaceNotEmpty, NamespaceNotFound, NamespacePropertiesSerializationError,
         NamespaceProtected, NamespaceWithParent, Result, SerializationError, TabularId,
-        UpdatedNamespaceProperties, WarehouseIdNotFound, storage::join_location, tasks::TaskId,
+        UpdatedNamespaceProperties, WarehouseIdNotFound, WarehouseStatus, storage::join_location,
+        tasks::TaskId,
     },
 };
 use lakekeeper_io::Location;
@@ -377,9 +378,9 @@ fn list_rows_into_hierarchy(
     })
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn list_namespaces(
     warehouse_id: WarehouseId,
+    warehouse_status: &[WarehouseStatus],
     ListNamespacesQuery {
         page_token,
         page_size,
@@ -425,7 +426,7 @@ pub(crate) async fn list_namespaces(
                 FROM namespace n
                 INNER JOIN warehouse w ON w.warehouse_id = $1
                 WHERE n.warehouse_id = $1
-                AND w.status = 'active'
+                AND w.status = ANY($7)
                 AND n.depth = $2 + 1
                 AND "namespace_name"[1:$2] = $3
                 --- PAGINATION
@@ -475,7 +476,8 @@ pub(crate) async fn list_namespaces(
             &*parent,
             token_ts,
             token_id,
-            page_size
+            page_size,
+            warehouse_status as &[WarehouseStatus]
         )
         .fetch_all(&mut **transaction)
         .await
@@ -494,7 +496,7 @@ pub(crate) async fn list_namespaces(
                 INNER JOIN warehouse w ON w.warehouse_id = $1
                 WHERE n.warehouse_id = $1
                 AND n.depth = 1
-                AND w.status = 'active'
+                AND w.status = ANY($5)
                 AND ((n.created_at > $2 OR $2 IS NULL) OR (n.created_at = $2 AND n.namespace_id > $3))
                 ORDER BY n.created_at, n.namespace_id ASC
                 LIMIT $4
@@ -539,7 +541,8 @@ pub(crate) async fn list_namespaces(
             *warehouse_id,
             token_ts,
             token_id,
-            page_size
+            page_size,
+            warehouse_status as &[WarehouseStatus]
         )
         .fetch_all(&mut **transaction)
         .await
@@ -1827,6 +1830,7 @@ pub mod tests {
 
         let response = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: lakekeeper::api::iceberg::v1::PageToken::NotSpecified,
                 page_size: None,
@@ -1967,6 +1971,7 @@ pub mod tests {
 
         let namespaces = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: lakekeeper::api::iceberg::v1::PageToken::NotSpecified,
                 page_size: Some(1),
@@ -1996,6 +2001,7 @@ pub mod tests {
 
         let namespaces = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: next_page_token.map_or(
                     lakekeeper::api::iceberg::v1::PageToken::Empty,
@@ -2032,6 +2038,7 @@ pub mod tests {
         // last page is empty
         let namespaces = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: next_page_token.map_or(
                     lakekeeper::api::iceberg::v1::PageToken::Empty,
@@ -2872,6 +2879,7 @@ pub mod tests {
             .unwrap();
         let ns = list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: Some(100),
@@ -3849,6 +3857,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: None,
@@ -3878,6 +3887,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: None,
@@ -3907,6 +3917,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: None,
@@ -3960,6 +3971,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: None,
@@ -3988,6 +4000,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: None,
@@ -4019,6 +4032,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: None,
@@ -4072,6 +4086,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: Some(2),
@@ -4114,6 +4129,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: next_token.map_or(PageToken::Empty, PageToken::Present),
                 page_size: Some(2),
@@ -4177,6 +4193,7 @@ pub mod tests {
 
         let result = PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: None,
@@ -4228,6 +4245,7 @@ pub mod tests {
 
         let result = list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: PageToken::NotSpecified,
                 page_size: Some(100),
@@ -4880,6 +4898,7 @@ pub mod tests {
         evict().await;
         PostgresBackend::list_namespaces(
             warehouse_id,
+            WarehouseStatus::active(),
             &ListNamespacesQuery {
                 page_token: lakekeeper::api::iceberg::v1::PageToken::NotSpecified,
                 page_size: None,

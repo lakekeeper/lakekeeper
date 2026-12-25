@@ -19,7 +19,7 @@ use lakekeeper::{
         ProtectedTabularDeletionWithoutForce, RenameTabularError, SearchTabularError,
         SerializationError, TableDeletionInfo, TableIdent, TableInfo, TabularAlreadyExists,
         TabularHasRunningExpiration, TabularId, TabularIdentBorrowed, TabularName, TabularNotFound,
-        ViewDeletionInfo, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
+        ViewDeletionInfo, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo, WarehouseStatus,
         storage::join_location, tasks::TaskId,
     },
 };
@@ -990,9 +990,9 @@ impl From<FromTabularRowError> for ListTabularsError {
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) async fn list_tabulars<'e, 'c, E>(
     warehouse_id: WarehouseId,
+    warehouse_status: &[WarehouseStatus],
     namespace_id: Option<NamespaceId>,
     list_flags: lakekeeper::service::TabularListFlags,
     catalog_state: E,
@@ -1050,7 +1050,7 @@ where
             -- and decides to not use the index, degrading query performance.
             WHERE t.warehouse_id = $1
                 AND (t.namespace_id = $2 OR $2 IS NULL)
-                AND w.status = 'active'
+                AND w.status = ANY($10)
                 AND (t.typ = $3 OR $3 IS NULL)
                 -- active tabulars: not deleted AND (has metadata_location OR is generic-table)
                 AND (
@@ -1126,7 +1126,8 @@ where
         list_flags.include_staged,
         token_ts,
         token_id,
-        page_size
+        page_size,
+        warehouse_status as &[WarehouseStatus]
     )
     .fetch_all(catalog_state)
     .await
@@ -3399,6 +3400,7 @@ mod tests {
 
         let listed = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             lakekeeper::service::TabularListFlags::active(),
             &pool,

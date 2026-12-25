@@ -210,10 +210,11 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_namespaces_impl<'a>(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         query: &ListNamespacesQuery,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> std::result::Result<CatalogListNamespacesResponse, CatalogListNamespaceError> {
-        list_namespaces(warehouse_id, query, transaction).await
+        list_namespaces(warehouse_id, warehouse_status, query, transaction).await
     }
 
     async fn create_namespace_impl<'a>(
@@ -1261,7 +1262,7 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_warehouses_impl(
         project_id: &ProjectId,
-        status_filter: Option<Vec<WarehouseStatus>>,
+        status_filter: &[WarehouseStatus],
         catalog_state: Self::State,
     ) -> std::result::Result<Vec<ResolvedWarehouse>, CatalogListWarehousesError> {
         list_warehouses(project_id, status_filter, &catalog_state.read_pool()).await
@@ -1404,6 +1405,7 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_tabulars_impl(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         namespace_id: Option<NamespaceId>,
         list_flags: TabularListFlags,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
@@ -1413,6 +1415,7 @@ impl CatalogStore for super::PostgresBackend {
     {
         list_tabulars(
             warehouse_id,
+            warehouse_status,
             namespace_id,
             list_flags,
             &mut **transaction,

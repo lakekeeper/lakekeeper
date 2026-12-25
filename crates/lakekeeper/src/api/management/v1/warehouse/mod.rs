@@ -58,13 +58,13 @@ use crate::{
         events::{
             APIEventContext,
             context::{
-                APIEventActions, AuthzChecked, EntityType, ResolutionState, TabularAction,
-                UserProvidedEntity, authz_to_error_no_audit,
+                APIEventActions, AuthzChecked, EntityType, ResolutionState, Resolved,
+                TabularAction, UserProvidedEntity, authz_to_error_no_audit,
             },
         },
         requested_objects::{
-            resolve_listed_warehouses, resolve_namespace_by_id, resolve_parents_of_tabulars,
-            resolve_warehouse_by_id,
+            WarehouseDecisionScope, resolve_listed_warehouses, resolve_namespace_by_id,
+            resolve_parents_of_tabulars, resolve_warehouse_by_id,
         },
         secrets::SecretStore,
         storage::validation::{
@@ -901,7 +901,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // location-overlap checks; fetch it once, alongside the storage probes.
         let listing = C::list_warehouses(
             project_id,
-            Some(WarehouseStatus::active_and_inactive().to_vec()),
+            WarehouseStatus::active_and_inactive(),
             context.v1_state.catalog.clone(),
         );
         let probes = async {
@@ -1215,7 +1215,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // ------------------- Business Logic -------------------
         let warehouses = C::list_warehouses(
             event_ctx.user_provided_entity(),
-            request.warehouse_status,
+            request
+                .warehouse_status
+                .as_deref()
+                .unwrap_or(WarehouseStatus::active()),
             context.v1_state.catalog.clone(),
         )
         .await?;
@@ -2296,7 +2299,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn list_soft_deleted_tabulars(
         warehouse_id: WarehouseId,
         query: ListDeletedTabularsQuery,
@@ -2352,7 +2354,6 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // ------------------- Business Logic -------------------
         let pagination_query = query.pagination_query();
         let namespace_id = query.namespace_id;
-        let request_metadata = event_ctx.request_metadata().clone();
         let v1_state = &context.v1_state;
         let (tabulars, ids, next_page_token) = crate::server::fetch_until_full_page::<_, _, _, C>(
             pagination_query.page_size,
@@ -2367,6 +2368,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
                     let page = C::list_tabulars(
                         warehouse_id,
+                        WarehouseStatus::active(),
                         namespace_id,
                         TabularListFlags::only_deleted(),
                         t.transaction(),
@@ -2380,78 +2382,16 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 }
                 .boxed()
             },
-            |page_size, (ids, items, tokens): (Vec<_>, Vec<ViewOrTableDeletionInfo>, Vec<_>)| {
-                let request_metadata = request_metadata.clone();
-                let warehouse = &warehouse;
-                let event_ctx = &event_ctx;
-                async move {
-                    let authz_decisions = if can_list_everything {
-                        vec![true; ids.len()]
-                    } else {
-                        let tabulars = items
-                            .iter()
-                            .map(ViewOrTableDeletionInfo::to_table_or_view_info)
-                            .collect_vec();
-                        let batch = resolve_parents_of_tabulars(v1_state, warehouse, &tabulars)
-                            .await
-                            .map_err(ErrorModel::from)?
-                            .ok_or_else(|| {
-                                event_ctx.record_late_authorization_failure(
-                                    AuthZCannotUseWarehouseId::new_not_found(warehouse_id),
-                                )
-                            })?;
-                        // The namespace the listing is narrowed to, still older after the
-                        // reload, answers like a missing one.
-                        if let Some(namespace_id) = namespace_id
-                            && batch.is_outdated(namespace_id)
-                        {
-                            let missing =
-                                AuthZCannotSeeNamespace::new_not_found(warehouse_id, namespace_id);
-                            return Err(event_ctx
-                                .record_late_authorization_failure(refusal_on(
-                                    EntityType::Namespace,
-                                    missing.into(),
-                                ))
-                                .into());
-                        }
-                        authorizer
-                            .are_allowed_tabular_actions_in_batch(
-                                &request_metadata,
-                                &batch,
-                                &tabulars,
-                                CatalogTableAction::IncludeInList,
-                                CatalogViewAction::IncludeInList,
-                                CatalogGenericTableAction::IncludeInList,
-                            )
-                            .await
-                            .map_err(authz_to_error_no_audit)?
-                            .into_allowed()
-                    };
-
-                    let (next_idents, next_uuids, next_page_tokens, mask): (
-                        Vec<_>,
-                        Vec<_>,
-                        Vec<_>,
-                        Vec<bool>,
-                    ) = authz_decisions
-                        .into_iter()
-                        .zip(items.into_iter().zip(ids))
-                        .zip(tokens)
-                        .map(|((allowed, namespace), token)| {
-                            (namespace.0, namespace.1, token, allowed)
-                        })
-                        .multiunzip();
-                    Ok(UnfilteredPage::new(
-                        next_idents,
-                        next_uuids,
-                        next_page_tokens,
-                        mask,
-                        page_size
-                            .clamp(0, i64::MAX)
-                            .try_into()
-                            .expect("We clamped."),
-                    ))
-                }
+            |page_size, page| {
+                authorize_deleted_tabulars_page(
+                    v1_state,
+                    &event_ctx,
+                    &warehouse,
+                    namespace_id,
+                    can_list_everything,
+                    page_size,
+                    page,
+                )
                 .boxed()
             },
         )
@@ -2460,26 +2400,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let tabulars = ids
             .into_iter()
             .zip(tabulars)
-            .filter_map(|(k, info)| {
-                let deleted_at = info.deleted_at()?;
-                let Some(expiration_task) = info.expiration_task() else {
-                    tracing::error!(
-                        "Did not find expiration task for soft-deleted tabular with id '{k}'"
-                    );
-                    return None;
-                };
-                let tabular_ident = info.requested_tabular_ident().clone();
-                Some(DeletedTabularResponse {
-                    id: *k,
-                    name: tabular_ident.name,
-                    namespace: tabular_ident.namespace.inner(),
-                    typ: k.into(),
-                    warehouse_id,
-                    created_at: info.created_at(),
-                    deleted_at,
-                    expiration_date: expiration_task.expiration_date,
-                })
-            })
+            .filter_map(|(id, info)| deleted_tabular_response(warehouse_id, id, &info))
             .collect::<Vec<_>>();
 
         Ok(ListDeletedTabularsResponse {
@@ -2669,6 +2590,103 @@ pub(crate) fn update_storage_settings_actions() -> Vec<CatalogWarehouseAction> {
     ]
 }
 
+/// Marks the soft-deleted tabulars of one page that the caller may see in the listing.
+async fn authorize_deleted_tabulars_page<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(
+    state: &State<A, C, S>,
+    event_ctx: &APIEventContext<WarehouseId, Resolved<()>, CatalogWarehouseAction, AuthzChecked>,
+    warehouse: &WarehouseDecisionScope,
+    namespace_id: Option<NamespaceId>,
+    can_list_everything: bool,
+    page_size: i64,
+    (ids, items, tokens): (Vec<TabularId>, Vec<ViewOrTableDeletionInfo>, Vec<String>),
+) -> Result<UnfilteredPage<ViewOrTableDeletionInfo, TabularId>> {
+    let warehouse_id = warehouse.warehouse().warehouse_id;
+    let authz_decisions = if can_list_everything {
+        vec![true; ids.len()]
+    } else {
+        let tabulars = items
+            .iter()
+            .map(ViewOrTableDeletionInfo::to_table_or_view_info)
+            .collect_vec();
+        let batch = resolve_parents_of_tabulars(state, warehouse, &tabulars)
+            .await
+            .map_err(ErrorModel::from)?
+            .ok_or_else(|| {
+                event_ctx.record_late_authorization_failure(
+                    AuthZCannotUseWarehouseId::new_not_found(warehouse_id),
+                )
+            })?;
+        // The namespace the listing is narrowed to, still older after the
+        // reload, answers like a missing one.
+        if let Some(namespace_id) = namespace_id
+            && batch.is_outdated(namespace_id)
+        {
+            let missing = AuthZCannotSeeNamespace::new_not_found(warehouse_id, namespace_id);
+            return Err(event_ctx
+                .record_late_authorization_failure(refusal_on(
+                    EntityType::Namespace,
+                    missing.into(),
+                ))
+                .into());
+        }
+        state
+            .authz
+            .are_allowed_tabular_actions_in_batch(
+                event_ctx.request_metadata(),
+                &batch,
+                &tabulars,
+                CatalogTableAction::IncludeInList,
+                CatalogViewAction::IncludeInList,
+                CatalogGenericTableAction::IncludeInList,
+            )
+            .await
+            .map_err(authz_to_error_no_audit)?
+            .into_allowed()
+    };
+
+    let (next_idents, next_uuids, next_page_tokens, mask): (Vec<_>, Vec<_>, Vec<_>, Vec<bool>) =
+        authz_decisions
+            .into_iter()
+            .zip(items.into_iter().zip(ids))
+            .zip(tokens)
+            .map(|((allowed, namespace), token)| (namespace.0, namespace.1, token, allowed))
+            .multiunzip();
+    Ok(UnfilteredPage::new(
+        next_idents,
+        next_uuids,
+        next_page_tokens,
+        mask,
+        page_size
+            .clamp(0, i64::MAX)
+            .try_into()
+            .expect("We clamped."),
+    ))
+}
+
+/// The listing entry of tabular `id`, if it has a deletion time and an expiration task.
+fn deleted_tabular_response(
+    warehouse_id: WarehouseId,
+    id: TabularId,
+    info: &ViewOrTableDeletionInfo,
+) -> Option<DeletedTabularResponse> {
+    let deleted_at = info.deleted_at()?;
+    let Some(expiration_task) = info.expiration_task() else {
+        tracing::error!("Did not find expiration task for soft-deleted tabular with id '{id}'");
+        return None;
+    };
+    let tabular_ident = info.requested_tabular_ident().clone();
+    Some(DeletedTabularResponse {
+        id: *id,
+        name: tabular_ident.name,
+        namespace: tabular_ident.namespace.inner(),
+        typ: id.into(),
+        warehouse_id,
+        created_at: info.created_at(),
+        deleted_at,
+        expiration_date: expiration_task.expiration_date,
+    })
+}
+
 /// Map the spec-mutability guard's error to an API error. A [`WarehouseSpecLocked`]
 /// rejection is the *actual* authorization outcome — the resource authorizer already
 /// allowed the action, so the lock is the decision that denied it — and is recorded
@@ -2722,7 +2740,7 @@ async fn ensure_no_storage_overlap<C: CatalogStore>(
     // storage location, so a new warehouse overlapping it is still a conflict.
     let warehouses = C::list_warehouses(
         project_id,
-        Some(WarehouseStatus::active_and_inactive().to_vec()),
+        WarehouseStatus::active_and_inactive(),
         catalog_state,
     )
     .await?;

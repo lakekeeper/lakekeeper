@@ -151,8 +151,8 @@ enum OpenfgaCommands {
     /// catalog. Catalog is the source of truth: missing edges are added,
     /// and (in `add-and-delete-drift` mode) drift is removed.
     ///
-    /// Run during a low-traffic window — concurrent API writes can produce
-    /// transient inconsistencies that self-heal on the next run.
+    /// Run during a low-traffic window: a change made during a run can leave
+    /// wrong links until a later `add-and-delete-drift` run.
     Reconcile {
         #[clap(
             long,

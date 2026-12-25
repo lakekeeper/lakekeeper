@@ -14,9 +14,10 @@ use crate::{
     service::{
         CatalogBackendError, CatalogStore, GenericTableId, InvalidNamespaceIdentifier,
         InvalidPaginationToken, NamespaceId, NamespaceNotFound, NamespaceVersion, Result, TableId,
-        TabularId, TabularIdentBorrowed, TabularIdentOwned, Transaction, ViewId, WarehouseVersion,
-        define_simple_error, define_transparent_error, events::impl_authorization_failure_source,
-        impl_error_stack_methods, impl_from_with_detail, tasks::TaskId,
+        TabularId, TabularIdentBorrowed, TabularIdentOwned, Transaction, ViewId, WarehouseStatus,
+        WarehouseVersion, define_simple_error, define_transparent_error,
+        events::impl_authorization_failure_source, impl_error_stack_methods, impl_from_with_detail,
+        tasks::TaskId,
     },
 };
 
@@ -1902,8 +1903,11 @@ where
         Self::set_tabular_protected_impl(warehouse_id, tabular_id, protect, transaction).await
     }
 
+    /// List the tabulars of a warehouse. Returns no tabulars if the status of the warehouse is not
+    /// in `warehouse_status`.
     async fn list_tabulars(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         namespace_id: Option<NamespaceId>, // Filter by namespace
         list_flags: TabularListFlags,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
@@ -1912,6 +1916,7 @@ where
     ) -> Result<PaginatedMapping<TabularId, ViewOrTableDeletionInfo>, ListTabularsError> {
         Self::list_tabulars_impl(
             warehouse_id,
+            warehouse_status,
             namespace_id,
             list_flags,
             transaction,
@@ -1921,6 +1926,7 @@ where
         .await
     }
 
+    /// List the views of a warehouse. Returns no views if the warehouse is not active.
     async fn list_views<'a>(
         warehouse_id: WarehouseId,
         namespace_id: Option<NamespaceId>,
@@ -1930,6 +1936,7 @@ where
     ) -> Result<PaginatedMapping<ViewId, ViewDeletionInfo>, ListViewsError> {
         let page = Self::list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             namespace_id,
             list_flags,
             transaction,
@@ -1961,6 +1968,7 @@ where
         Ok(views)
     }
 
+    /// List the tables of a warehouse. Returns no tables if the warehouse is not active.
     async fn list_tables<'a>(
         warehouse_id: WarehouseId,
         namespace_id: Option<NamespaceId>,
@@ -1970,6 +1978,7 @@ where
     ) -> Result<PaginatedMapping<TableId, TableDeletionInfo>, ListTablesError> {
         let page = Self::list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             namespace_id,
             list_flags,
             transaction,

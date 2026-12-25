@@ -938,15 +938,13 @@ where
         Ok(Arc::new(warehouse))
     }
 
-    /// Return a list of all warehouse in a project
+    /// Return the warehouses of a project whose status is in `status_filter`.
     async fn list_warehouses(
         project_id: &ProjectId,
-        // If None, returns active warehouses
-        // If Some, returns warehouses with any of the statuses in the set
-        include_inactive: Option<Vec<WarehouseStatus>>,
+        status_filter: &[WarehouseStatus],
         state: Self::State,
     ) -> Result<Vec<ArcResolvedWarehouse>, CatalogListWarehousesError> {
-        let warehouses = Self::list_warehouses_impl(project_id, include_inactive, state)
+        let warehouses = Self::list_warehouses_impl(project_id, status_filter, state)
             .await?
             .into_iter()
             .map(Arc::new)

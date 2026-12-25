@@ -2379,6 +2379,7 @@ pub mod tests {
             .namespace_id();
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2393,6 +2394,7 @@ pub mod tests {
 
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(table1.namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2413,6 +2415,7 @@ pub mod tests {
         let table2 = initialize_table(warehouse_id, state.clone(), true, None, None, None).await;
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(table2.namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2424,6 +2427,7 @@ pub mod tests {
         assert_eq!(tables.len(), 0);
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(table2.namespace_id),
             TabularListFlags {
                 include_staged: true,
@@ -2456,6 +2460,7 @@ pub mod tests {
             .namespace_id();
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2496,6 +2501,7 @@ pub mod tests {
 
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags {
                 include_staged: true,
@@ -2522,6 +2528,7 @@ pub mod tests {
 
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags {
                 include_staged: true,
@@ -2548,6 +2555,7 @@ pub mod tests {
 
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags {
                 include_staged: true,
@@ -2858,6 +2866,7 @@ pub mod tests {
         // The stored name should be the new case
         let listed = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(table.namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2926,6 +2935,7 @@ pub mod tests {
         // Listing by namespace_id should return original case
         let listed = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
