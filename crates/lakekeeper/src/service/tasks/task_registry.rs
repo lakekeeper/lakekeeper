@@ -131,6 +131,10 @@ pub(crate) type TableHealthTargetsFn =
         serde_json::Value,
     ) -> Result<TableHealthTargetOverrides, iceberg_ext::catalog::rest::ErrorModel>;
 
+fn table_health_targets_fn<T: TaskConfig>() -> TableHealthTargetsFn {
+    |raw_config| Ok(parse_queue_config::<T>(raw_config)?.table_health_targets())
+}
+
 #[derive(Clone)]
 struct RegisteredQueue {
     /// API configuration for this queue
@@ -142,8 +146,6 @@ struct RegisteredQueue {
     config_check_fn: ConfigCheckFn,
     /// Used by the config GET. Wraps `T::effective` into a type-erased dispatch.
     effective_config_fn: EffectiveConfigFn,
-    /// Used by table health. Wraps `T::table_health_targets` into a type-erased dispatch.
-    table_health_targets_fn: TableHealthTargetsFn,
     /// Pre-check called by the schedule endpoint. Wraps
     /// `T::check_schedule_eligibility` into a type-erased dispatch.
     schedule_eligibility_fn: ScheduleEligibilityFn,
@@ -175,7 +177,6 @@ impl std::fmt::Debug for RegisteredQueue {
             .field("schema_validator_fn", &"Fn(...)")
             .field("config_check_fn", &"Fn(...)")
             .field("effective_config_fn", &"Fn(...)")
-            .field("table_health_targets_fn", &"Fn(...)")
             .field("schedule_eligibility_fn", &"Fn(...)")
             .field("payload_validator_fn", &"Fn(...)")
             .field("legacy_names", &self.legacy_names)
@@ -190,12 +191,16 @@ impl std::fmt::Debug for RegisteredQueue {
     }
 }
 
-/// A container for registered task queues that can be used for validation and API configuration.
+/// A container for registered task queues that can be used for validation and API configuration,
+/// and for the queues whose table health targets this process reads.
 /// This can be included in the Axum application state.
 #[derive(Clone, Default, Debug)]
 pub struct RegisteredTaskQueues {
     // Mapping of queue names to their configurations
     queues: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredQueue>>>,
+    // Queues whose config belongs to a warehouse, each with the function that reads the table
+    // health targets from its config
+    table_health_targets: Arc<RwLock<HashMap<&'static TaskQueueName, TableHealthTargetsFn>>>,
 }
 
 impl RegisteredTaskQueues {
@@ -240,22 +245,19 @@ impl RegisteredTaskQueues {
         effective_config_fn(raw_config)
     }
 
-    /// The registered queues whose config belongs to a warehouse, each with the function that
-    /// reads the table health targets from its config. Sorted by name.
+    /// The queues whose table health targets this process reads, each with the function that
+    /// reads them from its config: the registered queues of scope [`QueueScope::Warehouse`] and
+    /// those of [`TaskQueueRegistry::register_table_health_targets`]. Sorted by name.
     #[must_use]
     pub(crate) async fn table_health_targets_fns(
         &self,
     ) -> Vec<(&'static TaskQueueName, TableHealthTargetsFn)> {
         let mut v: Vec<_> = self
-            .queues
+            .table_health_targets
             .read()
             .await
             .iter()
-            .filter(|(_, q)| match q.api_config.scope {
-                QueueScope::Warehouse => true,
-                QueueScope::Project => false,
-            })
-            .map(|(name, q)| (*name, q.table_health_targets_fn))
+            .map(|(name, f)| (*name, *f))
             .collect();
         v.sort_unstable_by_key(|(name, _)| *name);
         v
@@ -563,6 +565,10 @@ pub struct TaskQueueRegistry {
     // Mapping of queue names to their configurations
     registered_queues: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredQueue>>>,
 
+    // Queues whose config belongs to a warehouse, each with the function that reads the table
+    // health targets from its config
+    table_health_targets: Arc<RwLock<HashMap<&'static TaskQueueName, TableHealthTargetsFn>>>,
+
     // Mapping of queue names to their worker configuration
     task_workers: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredTaskQueueWorker>>>,
 }
@@ -608,6 +614,7 @@ impl TaskQueueRegistry {
     pub fn new() -> Self {
         Self {
             registered_queues: Arc::new(RwLock::new(HashMap::new())),
+            table_health_targets: Arc::new(RwLock::new(HashMap::new())),
             task_workers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -638,8 +645,6 @@ impl TaskQueueRegistry {
             let config = parse_queue_config::<T>(raw_config).ok()?;
             serde_json::to_value(config.effective()).ok()
         };
-        let table_health_targets_fn: TableHealthTargetsFn =
-            |raw_config| Ok(parse_queue_config::<T>(raw_config)?.table_health_targets());
         let schedule_eligibility_fn: ScheduleEligibilityFn =
             Arc::new(|raw_config, entity_props, entity| {
                 let config = parse_queue_config::<T>(raw_config)?;
@@ -669,7 +674,6 @@ impl TaskQueueRegistry {
                 schema_validator_fn,
                 config_check_fn,
                 effective_config_fn,
-                table_health_targets_fn,
                 schedule_eligibility_fn,
                 payload_validator_fn,
                 legacy_names: T::legacy_queue_names(),
@@ -681,6 +685,12 @@ impl TaskQueueRegistry {
         ) {
             tracing::warn!("Overwriting registration for queue `{queue_name}`");
         }
+        if let QueueScope::Warehouse = scope {
+            self.table_health_targets
+                .write()
+                .await
+                .insert(queue_name, table_health_targets_fn::<T>());
+        }
 
         self.task_workers.write().await.insert(
             queue_name,
@@ -689,6 +699,19 @@ impl TaskQueueRegistry {
                 num_workers,
             },
         );
+        self
+    }
+
+    /// Makes table health in this process read the targets ([`TaskConfig::table_health_targets`])
+    /// from the warehouse configs saved for the queue [`TaskConfig::queue_name`] of `T`, without
+    /// registering the queue. Registering the queue with scope [`QueueScope::Warehouse`] does this
+    /// too. Call it in each process that runs table health workers but does not register the
+    /// queue, so that every process judges the tables by the same targets.
+    pub async fn register_table_health_targets<T: TaskConfig>(&self) -> &Self {
+        self.table_health_targets
+            .write()
+            .await
+            .insert(T::queue_name(), table_health_targets_fn::<T>());
         self
     }
 
@@ -838,6 +861,7 @@ impl TaskQueueRegistry {
             // so that tasks that register later are reflected to the state
             // that previously registered tasks have a reference to.
             queues: self.registered_queues.clone(),
+            table_health_targets: self.table_health_targets.clone(),
         }
     }
 
