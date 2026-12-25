@@ -239,3 +239,184 @@ async fn test_namespace_deletion_trigger_bumps_version_on_deletion_columns(pool:
         "restore update must bump updated_at: before={updated_at}, after={cleared_updated_at}"
     );
 }
+
+async fn insert_task_row(
+    conn: &mut PoolConnection<Postgres>,
+    task_id: Uuid,
+    project_id: &str,
+    warehouse_id: Option<Uuid>,
+    entity_type: &str,
+    entity_id: Option<Uuid>,
+    entity_name: Option<Vec<String>>,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO task (task_id, project_id, warehouse_id, entity_type, entity_id, \
+             entity_name, queue_name, status, scheduled_for, task_data) \
+         VALUES ($1, $2, $3, $4::entity_type, $5, $6, 'namespace_expiration', 'scheduled', \
+             now(), '{}'::jsonb)",
+    )
+    .bind(task_id)
+    .bind(project_id)
+    .bind(warehouse_id)
+    .bind(entity_type)
+    .bind(entity_id)
+    .bind(entity_name)
+    .execute(&mut **conn)
+    .await
+}
+
+async fn insert_task_log_row(
+    conn: &mut PoolConnection<Postgres>,
+    task_id: Uuid,
+    project_id: &str,
+    warehouse_id: Option<Uuid>,
+    entity_type: &str,
+    entity_id: Option<Uuid>,
+    entity_name: Option<Vec<String>>,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO task_log (task_id, attempt, project_id, warehouse_id, queue_name, \
+             task_data, status, entity_id, entity_type, entity_name, attempt_scheduled_for, \
+             task_created_at) \
+         VALUES ($1, 1, $2, $3, 'namespace_expiration', '{}'::jsonb, 'success', $4, \
+             $5::entity_type, $6, now(), now())",
+    )
+    .bind(task_id)
+    .bind(project_id)
+    .bind(warehouse_id)
+    .bind(entity_id)
+    .bind(entity_type)
+    .bind(entity_name)
+    .execute(&mut **conn)
+    .await
+}
+
+#[sqlx::test(migrations = false)]
+async fn test_task_entity_type_and_checks_accept_namespace_deletion_batch(pool: PgPool) {
+    let warehouse_id = setup_warehouse(&pool).await;
+    let mut conn = raw_sql_connection(&pool).await;
+    let project_id: String =
+        sqlx::query_scalar("SELECT project_id FROM warehouse WHERE warehouse_id = $1")
+            .bind(warehouse_id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+
+    let entity_type_text: String =
+        sqlx::query_scalar("SELECT 'namespace-deletion-batch'::entity_type::text")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(entity_type_text, "namespace-deletion-batch");
+
+    // A batch task carries warehouse, entity_id and no entity_name.
+    insert_task_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        Some(warehouse_id),
+        "namespace-deletion-batch",
+        Some(Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let err = insert_task_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        Some(warehouse_id),
+        "namespace-deletion-batch",
+        Some(Uuid::new_v4()),
+        Some(vec!["x".to_string()]),
+    )
+    .await
+    .unwrap_err();
+    assert_check_violation(&err, "task_entity_check");
+
+    let err = insert_task_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        None,
+        "namespace-deletion-batch",
+        Some(Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_check_violation(&err, "task_warehouse_id_check");
+
+    let err = insert_task_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        Some(warehouse_id),
+        "table",
+        Some(Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_check_violation(&err, "task_entity_check");
+
+    insert_task_log_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        Some(warehouse_id),
+        "namespace-deletion-batch",
+        Some(Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let err = insert_task_log_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        Some(warehouse_id),
+        "namespace-deletion-batch",
+        Some(Uuid::new_v4()),
+        Some(vec!["x".to_string()]),
+    )
+    .await
+    .unwrap_err();
+    assert_check_violation(&err, "task_log_entity_check");
+
+    let err = insert_task_log_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        None,
+        "namespace-deletion-batch",
+        Some(Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_check_violation(&err, "task_log_warehouse_id_check");
+
+    let err = insert_task_log_row(
+        &mut conn,
+        Uuid::new_v4(),
+        &project_id,
+        Some(warehouse_id),
+        "table",
+        Some(Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_check_violation(&err, "task_log_entity_check");
+
+    let api_endpoint_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_enum WHERE enumtypid = 'api_endpoints'::regtype",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(api_endpoint_count, 189);
+}
