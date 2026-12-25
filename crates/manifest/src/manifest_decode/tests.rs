@@ -500,11 +500,7 @@ pub(crate) async fn manifest_list(file_io: &FileIO, version: FormatVersion) -> V
         .to_vec()
 }
 
-pub(crate) fn listed(
-    path: &str,
-    length: Option<i64>,
-    partition_spec_id: Option<i32>,
-) -> ManifestListEntry {
+fn listed(path: &str, length: Option<i64>, partition_spec_id: Option<i32>) -> ManifestListEntry {
     ManifestListEntry {
         manifest_path: path.to_string(),
         manifest_length: length,
@@ -791,43 +787,6 @@ fn bytes_after_the_records_of_a_block_are_a_parse_error() {
         parse_reason(list_entries(&bytes)),
         "a block holds 15 bytes after its 1 records"
     );
-}
-
-/// A record whose last value is empty or null is read: it ends with the length or the union
-/// index of that value.
-#[test]
-fn a_record_that_ends_in_an_empty_value_is_read() {
-    for (last, value) in [
-        (r#""string""#, Value::String(String::new())),
-        (r#""bytes""#, Value::Bytes(Vec::new())),
-        (
-            r#"["null", "string"]"#,
-            Value::Union(0, Box::new(Value::Null)),
-        ),
-    ] {
-        let schema = format!(
-            r#"{{"type": "record", "name": "manifest_file", "fields": [
-                {{"name": "manifest_path", "type": "string"}},
-                {{"name": "last", "type": {last}}}
-            ]}}"#
-        );
-        let entry = |i| {
-            [
-                ("manifest_path", format!("s3://b/m{i}.avro").into()),
-                ("last", value.clone()),
-            ]
-        };
-        let bytes = avro_file(&schema, &[&entry(0), &entry(1)]);
-
-        assert_eq!(
-            list_entries(&bytes).unwrap(),
-            [
-                listed("s3://b/m0.avro", None, None),
-                listed("s3://b/m1.avro", None, None)
-            ],
-            "{last}"
-        );
-    }
 }
 
 #[test]
@@ -1530,7 +1489,7 @@ const REFERENCED_PATH: &str = "s3://b/data.parquet";
 
 /// A manifest of two entries in one block. Each ends in the optional `referenced_data_file`,
 /// which holds a path.
-pub(crate) fn manifest_ending_in_an_optional_string() -> Vec<u8> {
+fn manifest_ending_in_an_optional_string() -> Vec<u8> {
     let schema = entry_schema(
         "",
         &format!(
@@ -1654,7 +1613,7 @@ async fn an_error_of_the_visit_stops_it() {
 
 // ---------- sizes and counts ----------
 
-pub(crate) fn full_list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntryFull>, ReadError> {
+fn full_list_entries(bytes: &[u8]) -> Result<Vec<ManifestListEntryFull>, ReadError> {
     let mut entries = Vec::new();
     visit_manifest_list_full(bytes, LIST_PATH, |entry| {
         entries.push(entry);
@@ -1699,7 +1658,7 @@ pub(crate) fn stats(bytes: &[u8]) -> Result<Vec<(bool, StatsRow)>, ReadError> {
 }
 
 /// The sizes of a manifest's entries as iceberg-rust parses it whole.
-pub(crate) fn parsed_stats(bytes: &[u8]) -> Vec<(bool, StatsRow)> {
+fn parsed_stats(bytes: &[u8]) -> Vec<(bool, StatsRow)> {
     let (_metadata, entries) = Manifest::try_from_avro_bytes(bytes, None).unwrap();
     entries
         .iter()

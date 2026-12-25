@@ -77,6 +77,10 @@ pub fn rewrite_manifest<E: From<ParseError>>(
 /// returns the new file. `path` names the file in errors. The `file_path` field of a delete is
 /// found by its field id, else by its name.
 ///
+/// The deletes keep their order. The spec requires them sorted by file path, then position, so an
+/// edit that changes the order of two paths, or gives two paths the same new path, returns a file
+/// that does not follow the spec.
+///
 /// # Errors
 /// Returns a [`ParseError`], converted into `E`, if the Avro container of the file fails the
 /// checks of the readers in [`crate::manifest_decode`], a delete has no `file_path` string or a

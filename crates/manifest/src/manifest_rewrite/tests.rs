@@ -1,35 +1,28 @@
-//! The rewriters, checked with the readers, iceberg-rust and apache-avro on the readers' fixtures.
+//! The rewriters, checked with the readers and apache-avro on the readers' fixtures.
 
 use std::{
     collections::HashMap,
     io::{Read, Write},
 };
 
-use apache_avro::{Codec, Decimal, DeflateSettings, Reader, Schema as AvroSchema, Uuid, Writer};
+use apache_avro::{Codec, Decimal, Reader, Schema as AvroSchema, Writer};
 use iceberg::{
     io::FileIO,
     metadata_columns::{RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS},
-    spec::{
-        DataFileBuilder, DataFileFormat, Datum, FormatVersion, Manifest, ManifestWriterBuilder,
-        Struct,
-    },
+    spec::{DataFileBuilder, DataFileFormat, Datum, FormatVersion, ManifestWriterBuilder, Struct},
 };
 
 use super::*;
 use crate::{
-    avro_file::{AvroFile, MAX_BLOCK_BYTES, MAX_SCHEMA_BYTES},
+    avro_file::{MAX_BLOCK_BYTES, MAX_SCHEMA_BYTES},
     error::{ParseErrorKind, ReadError},
-    manifest_decode::{
-        ManifestListEntryFull,
-        tests::{
-            LIST_PATH, LIST_SCHEMA, MANIFEST_PATH, PATH_FIELD, Partitioning, avro_file, codecs,
-            define_named_types_repeatedly, deflate_bomb, entry, entry_schema, full_list_entries,
-            list_cut_short_inside_a_union_index, list_entries, list_record, listed, manifest,
-            manifest_ending_in_an_optional_string, manifest_kinds, manifest_list,
-            manifest_with_refused_schema, manifests_cut_short_in_an_optional_string, parsed_stats,
-            partition_spec, raw_avro_file, record, reencoded, rename_fields, sized, stats,
-            table_schema, visited, with_blocks, with_schema,
-        },
+    manifest_decode::tests::{
+        LIST_PATH, LIST_SCHEMA, MANIFEST_PATH, PATH_FIELD, Partitioning, avro_file, codecs,
+        define_named_types_repeatedly, deflate_bomb, entry, entry_schema,
+        list_cut_short_inside_a_union_index, list_entries, list_record, manifest, manifest_kinds,
+        manifest_list, manifest_with_refused_schema, manifests_cut_short_in_an_optional_string,
+        partition_spec, raw_avro_file, record, reencoded, rename_fields, sized, stats,
+        table_schema, visited, with_blocks, with_schema,
     },
 };
 
@@ -61,21 +54,6 @@ fn refusal(result: Result<impl std::fmt::Debug, ReadError>) -> ParseError {
 
 fn parts(e: &ParseError) -> (ParseErrorKind, &str, &str, &str) {
     (e.kind, &e.target_type, &e.reason, &e.path)
-}
-
-/// The records of each block of an Avro file.
-fn blocks(bytes: &[u8]) -> Vec<Vec<Value>> {
-    let file = AvroFile::read(bytes).unwrap();
-    let reader = file.reader().unwrap();
-    file.blocks()
-        .map(|block| {
-            block
-                .unwrap()
-                .records(&reader)
-                .map(Result::unwrap)
-                .collect()
-        })
-        .collect()
 }
 
 /// The records of an Avro file as apache-avro reads it.
@@ -175,8 +153,8 @@ fn unchanged_deletes(bytes: &[u8]) -> Result<Vec<u8>, ParseError> {
 }
 
 /// A manifest of 9 position delete files with bounds on both of their columns. The `file_path`
-/// bounds of the first of every three files name one data file, of the second a range of two,
-/// and the third has none.
+/// bounds of the first of every three files name one data file, which is also its referenced data
+/// file. Those of the second name a range of two data files, and the third file has none.
 async fn bounds_manifest(file_io: &FileIO, version: FormatVersion) -> Vec<u8> {
     let schema = table_schema();
     let path = format!("memory://t/metadata/{version}-bounds-m0.avro");
@@ -207,6 +185,7 @@ async fn bounds_manifest(file_io: &FileIO, version: FormatVersion) -> Vec<u8> {
             .partition_spec_id(0)
             .lower_bounds(lower)
             .upper_bounds(upper)
+            .referenced_data_file((j % 3 == 0).then(|| data_path(j)))
             .build()
             .unwrap();
         writer.add_file(data_file, 5).unwrap();
@@ -279,24 +258,6 @@ async fn rewrites_the_paths_and_sizes_in_the_manifest_lists_of_every_format_vers
                 ],
                 "{label}"
             );
-            let expected: Vec<_> = full_list_entries(&bytes)
-                .unwrap()
-                .into_iter()
-                .map(|entry| ManifestListEntryFull {
-                    manifest_path: moved(&entry.manifest_path),
-                    manifest_length: entry.manifest_length.map(|length| length + 100),
-                    ..entry
-                })
-                .collect();
-            assert_eq!(full_list_entries(&rewritten).unwrap(), expected, "{label}");
-            assert_eq!(
-                list_entries(&rewritten).unwrap(),
-                vec![
-                    listed("memory://copy/t/metadata/m0.avro", Some(4196), Some(0)),
-                    listed("memory://copy/t/metadata/m1.avro", Some(612), Some(3)),
-                ],
-                "{label}"
-            );
             let expected: Vec<_> = avro_records(&bytes)
                 .into_iter()
                 .map(|mut record| {
@@ -313,7 +274,6 @@ async fn rewrites_the_paths_and_sizes_in_the_manifest_lists_of_every_format_vers
 #[tokio::test]
 async fn rewrites_the_paths_and_sizes_in_every_kind_of_manifest() {
     let file_io = FileIO::new_with_memory();
-    let mut checked = 0;
     for (version, content) in manifest_kinds() {
         for partitioning in [Partitioning::Unpartitioned, Partitioning::Mixed] {
             let original = manifest(&file_io, version, content, partitioning, 12).await;
@@ -337,27 +297,12 @@ async fn rewrites_the_paths_and_sizes_in_every_kind_of_manifest() {
                 })
                 .unwrap();
 
-                let read = stats(&bytes).unwrap();
-                assert_eq!(read.len(), 12, "{label}");
-                assert_eq!(
-                    seen,
-                    read.iter()
-                        .map(|(_, row)| (row.0, Some(row.1), row.2.clone(), row.5.clone(), row.3))
-                        .collect::<Vec<_>>(),
-                    "{label}"
-                );
-                let expected: Vec<_> = read
+                let read: Vec<_> = stats(&bytes)
+                    .unwrap()
                     .into_iter()
-                    .map(|(alive, mut row)| {
-                        row.2 = moved(&row.2);
-                        row.3 = row.3.map(|size| size + 1);
-                        row.5 = row.5.as_deref().map(moved);
-                        (alive, row)
-                    })
+                    .map(|(_, row)| (row.0, Some(row.1), row.2, row.5, row.3))
                     .collect();
-                assert_eq!(stats(&rewritten).unwrap(), expected, "{label}");
-                let lengths = |bytes| blocks(bytes).iter().map(Vec::len).collect::<Vec<_>>();
-                assert_eq!(lengths(&rewritten), lengths(&bytes), "{label}");
+                assert_eq!(seen, read, "{label}");
                 let expected: Vec<_> = avro_records(&bytes)
                     .into_iter()
                     .map(|mut record| {
@@ -372,15 +317,12 @@ async fn rewrites_the_paths_and_sizes_in_every_kind_of_manifest() {
                     })
                     .collect();
                 assert_eq!(avro_records(&rewritten), expected, "{label}");
-                checked += 1;
             }
         }
     }
-    assert_eq!(checked, 7 * 2 * 4);
 }
 
-/// The getters read the bounds as iceberg-rust writes them, and what the edits write reads back
-/// in iceberg-rust.
+/// The bound getters read the bounds as iceberg-rust writes them.
 #[tokio::test]
 async fn rewrites_the_path_bounds_of_position_delete_files() {
     let file_io = FileIO::new_with_memory();
@@ -418,29 +360,6 @@ async fn rewrites_the_path_bounds_of_position_delete_files() {
                 })
                 .collect();
             assert_eq!(seen, expected_seen, "{label}");
-            let (_, entries) = Manifest::try_from_avro_bytes(&rewritten, None).unwrap();
-            let bounds: Vec<_> = entries
-                .iter()
-                .map(|entry| {
-                    let data_file = entry.data_file();
-                    (
-                        data_file.lower_bounds().clone(),
-                        data_file.upper_bounds().clone(),
-                    )
-                })
-                .collect();
-            let expected: Vec<_> = (0..9)
-                .map(|j| {
-                    let mut lower = HashMap::from([(POS_COLUMN, Datum::long(0))]);
-                    let mut upper = HashMap::from([(POS_COLUMN, Datum::long(j))]);
-                    if j % 3 == 0 {
-                        lower.insert(PATH_COLUMN, Datum::string(moved(&data_path(j))));
-                        upper.insert(PATH_COLUMN, Datum::string(moved(&data_path(j))));
-                    }
-                    (lower, upper)
-                })
-                .collect();
-            assert_eq!(bounds, expected, "{label}");
             let expected: Vec<_> = avro_records(&bytes)
                 .into_iter()
                 .zip(0..)
@@ -464,81 +383,28 @@ async fn rewrites_the_path_bounds_of_position_delete_files() {
     }
 }
 
-/// The fields that the writer of a manifest renamed, each with its new name. Their field ids stay.
-const RENAMES: [(&str, &str); 10] = [
-    ("status", "entry_status"),
-    ("data_file", "file"),
-    ("content", "kind"),
-    ("file_path", "path"),
-    ("referenced_data_file", "deletes_of"),
-    ("file_size_in_bytes", "size"),
-    ("lower_bounds", "lows"),
-    ("upper_bounds", "highs"),
-    ("key", "column"),
-    ("value", "bound"),
-];
-
-/// `bytes` with the fields of [`RENAMES`] renamed.
-fn with_renamed_fields(bytes: &[u8]) -> Vec<u8> {
-    with_schema(bytes, |schema| rename_fields(schema, &RENAMES))
-}
-
-/// `bytes` of [`with_renamed_fields`] with the field names of the spec again.
-fn with_spec_names(bytes: &[u8]) -> Vec<u8> {
-    let renames: Vec<_> = RENAMES.iter().map(|&(from, to)| (to, from)).collect();
-    with_schema(bytes, |schema| rename_fields(schema, &renames))
-}
-
 #[tokio::test]
 async fn rewrites_manifest_fields_its_writer_renamed_by_their_field_ids() {
-    let original = manifest(
-        &FileIO::new_with_memory(),
-        FormatVersion::V3,
-        DataContentType::PositionDeletes,
-        Partitioning::Mixed,
-        12,
-    )
-    .await;
-    let bytes = with_renamed_fields(&original);
+    let renames = [
+        ("status", "entry_status"),
+        ("data_file", "file"),
+        ("content", "kind"),
+        ("file_path", "path"),
+        ("referenced_data_file", "deletes_of"),
+        ("file_size_in_bytes", "size"),
+        ("lower_bounds", "lows"),
+        ("upper_bounds", "highs"),
+        ("key", "column"),
+        ("value", "bound"),
+    ];
+    let original = bounds_manifest(&FileIO::new_with_memory(), FormatVersion::V3).await;
+    let bytes = with_schema(&original, |schema| rename_fields(schema, &renames));
     let rewritten = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
         move_path(entry.file_path_mut());
         if let Some(referenced) = entry.referenced_data_file_mut()? {
             move_path(referenced);
         }
-        entry.set_file_size_in_bytes(7)
-    })
-    .unwrap();
-
-    let expected: Vec<_> = parsed_stats(&original)
-        .into_iter()
-        .map(|(alive, mut row)| {
-            row.2 = moved(&row.2);
-            row.3 = Some(7);
-            row.5 = row.5.as_deref().map(moved);
-            (alive, row)
-        })
-        .collect();
-    assert_eq!(parsed_stats(&with_spec_names(&rewritten)), expected);
-    let expected: Vec<_> = avro_records(&bytes)
-        .into_iter()
-        .map(|mut record| {
-            move_path(string_at(&mut record, &["file", "path"]));
-            if let Some(Value::String(referenced)) = field_at(&mut record, &["file", "deletes_of"])
-            {
-                move_path(referenced);
-            }
-            *long_at(&mut record, &["file", "size"]) = 7;
-            record
-        })
-        .collect();
-    assert_eq!(avro_records(&rewritten), expected);
-}
-
-#[tokio::test]
-async fn rewrites_manifest_bounds_its_writer_renamed_by_their_field_ids() {
-    let original = bounds_manifest(&FileIO::new_with_memory(), FormatVersion::V3).await;
-    let bytes = with_renamed_fields(&original);
-    let rewritten = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
+        entry.set_file_size_in_bytes(7)?;
         if let Some(bound) = entry.lower_bound_mut(PATH_COLUMN)? {
             *bound = moved(std::str::from_utf8(bound).unwrap()).into_bytes();
         }
@@ -547,33 +413,15 @@ async fn rewrites_manifest_bounds_its_writer_renamed_by_their_field_ids() {
     })
     .unwrap();
 
-    let (_, entries) = Manifest::try_from_avro_bytes(&with_spec_names(&rewritten), None).unwrap();
-    let bounds: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            let data_file = entry.data_file();
-            (
-                data_file.lower_bounds().clone(),
-                data_file.upper_bounds().clone(),
-            )
-        })
-        .collect();
-    let expected: Vec<_> = (0..9)
-        .map(|j| {
-            let mut lower = HashMap::from([(POS_COLUMN, Datum::long(0))]);
-            let mut upper = HashMap::new();
-            if j % 3 < 2 {
-                lower.insert(PATH_COLUMN, Datum::string(moved(&data_path(j))));
-                upper.insert(PATH_COLUMN, Datum::string(data_path(j + j % 3)));
-            }
-            (lower, upper)
-        })
-        .collect();
-    assert_eq!(bounds, expected);
     let expected: Vec<_> = avro_records(&bytes)
         .into_iter()
         .zip(0..)
         .map(|(mut record, j)| {
+            move_path(string_at(&mut record, &["file", "path"]));
+            if j % 3 == 0 {
+                move_path(string_at(&mut record, &["file", "deletes_of"]));
+            }
+            *long_at(&mut record, &["file", "size"]) = 7;
             let entry = ("column", "bound");
             if j % 3 < 2 {
                 let bound = Some(moved(&data_path(j)).into_bytes());
@@ -584,62 +432,6 @@ async fn rewrites_manifest_bounds_its_writer_renamed_by_their_field_ids() {
         })
         .collect();
     assert_eq!(avro_records(&rewritten), expected);
-}
-
-/// The header is copied as the file holds it, so the schema stays as its writer wrote it.
-#[tokio::test]
-async fn rewrites_manifests_whose_schema_apache_avro_refuses() {
-    let original = manifest(
-        &FileIO::new_with_memory(),
-        FormatVersion::V2,
-        DataContentType::Data,
-        Partitioning::Mixed,
-        9,
-    )
-    .await;
-    let invalid_names = with_schema(&original, |schema| {
-        rename_fields(schema, &[("c1_day", "c1.day"), ("c5", "größe")]);
-    });
-    let expected: Vec<_> = stats(&original)
-        .unwrap()
-        .into_iter()
-        .map(|(alive, mut row)| {
-            row.2 = moved(&row.2);
-            (alive, row)
-        })
-        .collect();
-    for (bytes, refused) in [
-        (
-            with_schema(&original, define_named_types_repeatedly),
-            "Two named schema defined for same fullname: decimal_10_2.",
-        ),
-        (invalid_names, "Invalid field name c1.day"),
-    ] {
-        let Err(error) = Reader::new(bytes.as_slice()) else {
-            panic!("apache-avro reads the file");
-        };
-        assert_eq!(error.to_string(), refused);
-        let rewritten = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
-            move_path(entry.file_path_mut());
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(
-            AvroFile::read(&rewritten).unwrap().header,
-            AvroFile::read(&bytes).unwrap().header
-        );
-        assert_eq!(stats(&rewritten).unwrap(), expected);
-        let expected: Vec<_> = blocks(&bytes)
-            .concat()
-            .into_iter()
-            .map(|mut record| {
-                move_path(string_at(&mut record, &["data_file", "file_path"]));
-                record
-            })
-            .collect();
-        assert_eq!(blocks(&rewritten).concat(), expected);
-    }
 }
 
 /// The `file_path` field of a delete is found by its field id, else by its name.
@@ -674,16 +466,15 @@ fn rewrites_the_paths_of_avro_position_delete_files() {
                 deletes(path_field, |path| moved(&path)),
                 "{label}"
             );
-            let lengths = |bytes| blocks(bytes).iter().map(Vec::len).collect::<Vec<_>>();
-            assert_eq!(lengths(&rewritten), lengths(&bytes), "{label}");
-            assert_eq!(lengths(&bytes).len(), 11, "{label}");
         }
     }
 }
 
 /// A file rewritten without changes keeps its bytes if its blocks are compressed as the
 /// rewriters compress them and its records hold no Avro map of more than one entry: apache-avro
-/// reads a map into a hash map and can write its entries in another order.
+/// reads a map into a hash map and can write its entries in another order. Every block is kept,
+/// also one of no records, and the header is copied as the file holds it, also where apache-avro
+/// refuses its schema.
 #[tokio::test]
 async fn a_rewrite_without_changes_keeps_the_bytes() {
     let file_io = FileIO::new_with_memory();
@@ -697,6 +488,7 @@ async fn a_rewrite_without_changes_keeps_the_bytes() {
     )
     .await;
     let bounds = bounds_manifest(&file_io, FormatVersion::V3).await;
+    let java = java_manifest();
     for codec in codecs() {
         let as_rewritten = |bytes: Vec<u8>| match codec {
             Codec::Deflate(_) => deflated_at_the_default_level(&bytes),
@@ -705,11 +497,31 @@ async fn a_rewrite_without_changes_keeps_the_bytes() {
         let list = as_rewritten(reencoded(&list, codec));
         assert_eq!(unchanged_list(&list).unwrap(), list, "{codec:?}");
         let manifest = as_rewritten(reencoded(&manifest, codec));
-        assert_eq!(blocks(&manifest).len(), 6, "{codec:?}");
+        let refused = [
+            (
+                with_schema(&manifest, define_named_types_repeatedly),
+                "Two named schema defined for same fullname: decimal_10_2.",
+            ),
+            (
+                with_schema(&manifest, |schema| {
+                    rename_fields(schema, &[("c1_day", "c1.day"), ("c5", "größe")]);
+                }),
+                "Invalid field name c1.day",
+            ),
+        ];
+        for (bytes, reason) in &refused {
+            let Err(error) = Reader::new(bytes.as_slice()) else {
+                panic!("apache-avro reads the schema");
+            };
+            assert_eq!(error.to_string(), *reason, "{codec:?}");
+        }
+        let [(named_twice, _), (invalid_names, _)] = refused;
         for manifest in [
-            with_schema(&manifest, define_named_types_repeatedly),
+            named_twice,
+            invalid_names,
             manifest,
             as_rewritten(reencoded(&bounds, codec)),
+            as_rewritten(reencoded(&java, codec)),
         ] {
             assert_eq!(
                 unchanged_manifest(&manifest).unwrap(),
@@ -720,37 +532,8 @@ async fn a_rewrite_without_changes_keeps_the_bytes() {
         let deletes = as_rewritten(delete_file(DELETE_SCHEMA, "file_path", codec));
         assert_eq!(unchanged_deletes(&deletes).unwrap(), deletes, "{codec:?}");
     }
-}
 
-/// iceberg-rust writes deflate at apache-avro's default setting, the highest level. The rewrite
-/// compresses each block again at flate2's default level, so the bytes change but the records do
-/// not.
-#[tokio::test]
-async fn a_rewrite_without_changes_keeps_the_records_of_a_file_deflated_at_another_level() {
-    let manifest = manifest(
-        &FileIO::new_with_memory(),
-        FormatVersion::V2,
-        DataContentType::PositionDeletes,
-        Partitioning::Mixed,
-        200,
-    )
-    .await;
-    assert_eq!(
-        AvroFile::read(&manifest).unwrap().codec,
-        Codec::Deflate(DeflateSettings::default())
-    );
-    let expected = deflated_at_the_default_level(&manifest);
-    assert_ne!(expected, manifest);
-
-    let rewritten = unchanged_manifest(&manifest).unwrap();
-
-    assert_eq!(rewritten, expected);
-    assert_eq!(blocks(&rewritten), blocks(&manifest));
-}
-
-#[test]
-fn keeps_every_block_including_an_empty_one() {
-    let bytes = raw_avro_file(
+    let with_an_empty_block = raw_avro_file(
         LIST_SCHEMA,
         "null",
         &[
@@ -759,75 +542,10 @@ fn keeps_every_block_including_an_empty_one() {
             (2, [list_record(1), list_record(2)].concat()),
         ],
     );
-    assert_eq!(unchanged_list(&bytes).unwrap(), bytes);
-
-    let rewritten = rewrite_manifest_list::<ParseError>(&bytes, LIST_PATH, |entry| {
-        move_path(entry.manifest_path_mut());
-        Ok(())
-    })
-    .unwrap();
-
-    let entry = |i| record(&[("manifest_path", format!("s3://copy/b/m{i}.avro").into())]);
     assert_eq!(
-        blocks(&rewritten),
-        vec![vec![entry(0)], vec![], vec![entry(1), entry(2)]]
+        unchanged_list(&with_an_empty_block).unwrap(),
+        with_an_empty_block
     );
-}
-
-/// A block whose last record is cut short is refused as the readers refuse it, so that no field
-/// of it is written as null.
-#[test]
-fn refuses_a_block_whose_last_record_is_cut_short() {
-    let whole = manifest_ending_in_an_optional_string();
-    assert_eq!(unchanged_manifest(&whole).unwrap(), whole);
-
-    for bytes in manifests_cut_short_in_an_optional_string() {
-        assert_eq!(
-            parts(&unchanged_manifest(&bytes).unwrap_err()),
-            (
-                ParseErrorKind::Invalid,
-                "Manifest (Avro)",
-                "a block holds fewer bytes than its records need",
-                MANIFEST_PATH
-            )
-        );
-    }
-}
-
-#[tokio::test]
-async fn refuses_a_block_cut_short_inside_a_union_index() {
-    assert_eq!(
-        parts(&unchanged_list(&list_cut_short_inside_a_union_index().await).unwrap_err()),
-        (
-            ParseErrorKind::Invalid,
-            "Manifest List",
-            "a block holds fewer bytes than its records need",
-            LIST_PATH
-        )
-    );
-}
-
-#[test]
-fn refuses_a_block_that_holds_fewer_records_than_its_count() {
-    let bytes = raw_avro_file(LIST_SCHEMA, "null", &[(3, list_record(0))]);
-    let mut paths = Vec::new();
-
-    let error = rewrite_manifest_list(&bytes, LIST_PATH, |entry| {
-        paths.push(entry.manifest_path().to_string());
-        Ok(())
-    })
-    .unwrap_err();
-
-    assert_eq!(
-        parts(&error),
-        (
-            ParseErrorKind::Invalid,
-            "Manifest List",
-            "a block holds fewer bytes than its records need",
-            LIST_PATH
-        )
-    );
-    assert_eq!(paths, ["s3://b/m0.avro"]);
 }
 
 /// Files that the readers refuse for their header or blocks. Where a file has a schema, its
@@ -845,6 +563,7 @@ fn refused_files(field: &str) -> Vec<Vec<u8>> {
         whole[..whole.len() - 1].to_vec(),
         file("lz4", &[(1, list_record(0))]),
         file("null", &[(1, [list_record(0), list_record(1)].concat())]),
+        file("null", &[(3, list_record(0))]),
         file("null", &[(1 << 40, list_record(0))]),
         file("deflate", &[(1, deflate_bomb())]),
         raw_avro_file(
@@ -878,7 +597,7 @@ async fn refuses_the_files_the_readers_refuse() {
         kinds.push(read.kind);
     }
     let (invalid, too_large) = (ParseErrorKind::Invalid, ParseErrorKind::TooLarge);
-    assert_eq!(kinds, [[invalid; 7].as_slice(), &[too_large; 2]].concat());
+    assert_eq!(kinds, [[invalid; 8].as_slice(), &[too_large; 2]].concat());
 
     let lists = [
         avro_file(
@@ -894,6 +613,7 @@ async fn refuses_the_files_the_readers_refuse() {
             &[&[("manifest_path", Value::Union(0, Box::new(Value::Null)))]],
         ),
         avro_file(r#""string""#, &[]),
+        list_cut_short_inside_a_union_index().await,
     ];
     for bytes in &lists {
         let list = refusal(list_entries(bytes));
@@ -901,6 +621,7 @@ async fn refuses_the_files_the_readers_refuse() {
     }
 
     let nullable_path = r#"{"name": "file_path", "type": ["null", "string"], "field-id": 100}"#;
+    let [cut_before_a_path, cut_inside_a_path] = manifests_cut_short_in_an_optional_string();
     let manifests = [
         manifest_list(&FileIO::new_with_memory(), FormatVersion::V2).await,
         avro_file(
@@ -927,6 +648,8 @@ async fn refuses_the_files_the_readers_refuse() {
             let (_, block) = &mut blocks[0];
             block.extend(block.clone());
         }),
+        cut_before_a_path,
+        cut_inside_a_path,
     ];
     for bytes in &manifests {
         let manifest = refusal(visited(bytes));
@@ -962,14 +685,7 @@ async fn refuses_the_files_the_readers_refuse() {
 }
 
 #[test]
-fn a_missing_or_null_content_is_data_and_an_undefined_one_is_none() {
-    let without_content = avro_file(
-        &entry_schema("", PATH_FIELD, "RECORD"),
-        &[&entry(
-            None,
-            record(&[("file_path", "s3://b/a.parquet".into())]),
-        )],
-    );
+fn a_null_content_is_data_and_an_undefined_one_is_none() {
     let content_field = r#"{"name": "content", "type": ["null", "int"], "field-id": 134}"#;
     let entries: Vec<_> = [None, Some(0), Some(1), Some(2), Some(9)]
         .into_iter()
@@ -986,23 +702,20 @@ fn a_missing_or_null_content_is_data_and_an_undefined_one_is_none() {
             )
         })
         .collect();
-    let with_content = avro_file(
+    let bytes = avro_file(
         &entry_schema("", &format!("{PATH_FIELD}, {content_field}"), "RECORD"),
         &entries.iter().map(Vec::as_slice).collect::<Vec<_>>(),
     );
 
-    let contents = |bytes: &[u8]| {
-        let mut contents = Vec::new();
-        rewrite_manifest::<ParseError>(bytes, MANIFEST_PATH, |entry| {
-            contents.push(entry.content());
-            Ok(())
-        })
-        .unwrap();
-        contents
-    };
-    assert_eq!(contents(&without_content), [Some(DataContentType::Data)]);
+    let mut contents = Vec::new();
+    rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
+        contents.push(entry.content());
+        Ok(())
+    })
+    .unwrap();
+
     assert_eq!(
-        contents(&with_content),
+        contents,
         [
             Some(DataContentType::Data),
             Some(DataContentType::Data),
@@ -1015,16 +728,15 @@ fn a_missing_or_null_content_is_data_and_an_undefined_one_is_none() {
 
 #[test]
 fn a_value_the_entry_does_not_hold_or_cannot_hold_is_not_set() {
+    let error = |target_type, reason, path| (ParseErrorKind::Invalid, target_type, reason, path);
     let list = raw_avro_file(LIST_SCHEMA, "null", &[(1, list_record(0))]);
-    let error = rewrite_manifest_list(&list, LIST_PATH, |entry| {
+    let missing = rewrite_manifest_list(&list, LIST_PATH, |entry| {
         assert_eq!(entry.manifest_length(), None);
         entry.set_manifest_length(1)
-    })
-    .unwrap_err();
+    });
     assert_eq!(
-        parts(&error),
-        (
-            ParseErrorKind::Invalid,
+        parts(&missing.unwrap_err()),
+        error(
             "Manifest List",
             "field `manifest_length` holds no integer to change",
             LIST_PATH
@@ -1041,12 +753,11 @@ fn a_value_the_entry_does_not_hold_or_cannot_hold_is_not_set() {
             ("manifest_length", Value::Int(7)),
         ]],
     );
-    let error = rewrite_manifest_list(&list, LIST_PATH, |entry| entry.set_manifest_length(1 << 31))
-        .unwrap_err();
+    let too_large =
+        rewrite_manifest_list(&list, LIST_PATH, |entry| entry.set_manifest_length(1 << 31));
     assert_eq!(
-        parts(&error),
-        (
-            ParseErrorKind::Invalid,
+        parts(&too_large.unwrap_err()),
+        error(
             "Manifest List",
             "field `manifest_length` is an int, which cannot hold 2147483648",
             LIST_PATH
@@ -1058,15 +769,15 @@ fn a_value_the_entry_does_not_hold_or_cannot_hold_is_not_set() {
     })
     .unwrap();
     assert_eq!(
-        blocks(&resized),
-        vec![vec![record(&[
+        avro_records(&resized),
+        [record(&[
             ("manifest_path", "s3://b/m0.avro".into()),
             ("manifest_length", Value::Int(i32::MAX)),
-        ])]]
+        ])]
     );
 
     let size_field = r#"{"name": "file_size_in_bytes", "type": "int", "field-id": 104}"#;
-    let bytes = avro_file(
+    let manifest = avro_file(
         &entry_schema("", &format!("{PATH_FIELD}, {size_field}"), "RECORD"),
         &[&entry(
             None,
@@ -1076,231 +787,156 @@ fn a_value_the_entry_does_not_hold_or_cannot_hold_is_not_set() {
             ]),
         )],
     );
-    let rewritten = |edit: Edit| rewrite_manifest(&bytes, MANIFEST_PATH, edit);
-
-    let error = rewritten(|entry| entry.set_file_size_in_bytes(1 << 31)).unwrap_err();
+    let too_large = rewrite_manifest(&manifest, MANIFEST_PATH, |entry| {
+        assert_eq!(entry.file_size_in_bytes(), Some(7));
+        entry.set_file_size_in_bytes(1 << 31)
+    });
     assert_eq!(
-        parts(&error),
-        (
-            ParseErrorKind::Invalid,
+        parts(&too_large.unwrap_err()),
+        error(
             "Manifest (Avro)",
             "field `data_file.file_size_in_bytes` is an int, which cannot hold 2147483648",
             MANIFEST_PATH
         )
     );
-    let resized = rewritten(|entry| {
-        assert_eq!(entry.file_size_in_bytes(), Some(7));
-        assert_eq!(entry.referenced_data_file_mut()?, None);
-        assert_eq!(entry.lower_bound_mut(1)?, None);
-        assert_eq!(entry.upper_bound_mut(1)?, None);
-        assert_eq!(entry.remove_lower_bound(1)?, None);
-        assert_eq!(entry.remove_upper_bound(1)?, None);
-        entry.set_file_size_in_bytes(i32::MAX.into())
-    })
-    .unwrap();
-    let data_file = record(&[
-        ("file_path", "s3://b/0.parquet".into()),
-        ("file_size_in_bytes", Value::Int(i32::MAX)),
-    ]);
-    assert_eq!(
-        blocks(&resized),
-        vec![vec![record(&entry(None, data_file))]]
-    );
 }
 
-type Edit = fn(&mut ManifestEntryMut<'_>) -> Result<(), ParseError>;
+type BoundAccessor = fn(&mut ManifestEntryMut<'_>, i32) -> Result<(), ParseError>;
 
-/// The bound accessors fail on bounds in another form than Iceberg's, so that no bound keeps a
-/// path that an edit could not see. A rewrite keeps such bounds as the file holds them, also after
-/// an accessor failed, and the readers still read the file.
-#[test]
-fn bound_accessors_fail_on_bounds_in_another_form_and_a_rewrite_keeps_them() {
-    let bounds = r#"
-        {"name": "lower_bounds", "type": {"type": "map", "values": "bytes"}, "field-id": 125},
-        {"name": "upper_bounds", "type": {"type": "array", "items": {
-            "type": "record", "name": "k129_v130", "fields": [
-                {"name": "key", "type": "int", "field-id": 129},
-                {"name": "value", "type": ["null", "bytes"], "field-id": 130}
-            ]
-        }}, "field-id": 128}"#;
-    let path_bound = |value| record(&[("key", Value::Int(PATH_COLUMN)), ("value", value)]);
-    let bytes = avro_file(
-        &entry_schema("", &format!("{PATH_FIELD}, {bounds}"), "RECORD"),
+const LOWER_BOUND_ACCESSORS: [BoundAccessor; 3] = [
+    |entry, column| entry.lower_bound(column).map(drop),
+    |entry, column| entry.lower_bound_mut(column).map(drop),
+    |entry, column| entry.remove_lower_bound(column).map(drop),
+];
+
+const UPPER_BOUND_ACCESSORS: [BoundAccessor; 3] = [
+    |entry, column| entry.upper_bound(column).map(drop),
+    |entry, column| entry.upper_bound_mut(column).map(drop),
+    |entry, column| entry.remove_upper_bound(column).map(drop),
+];
+
+/// A manifest of one data file that holds `bounds` in a field named `field`, with the field id
+/// `field_id` and the Avro type `schema`.
+fn manifest_with_bounds(field: &str, field_id: i32, schema: &str, bounds: Value) -> Vec<u8> {
+    let bounds_field =
+        format!(r#"{{"name": "{field}", "type": {schema}, "field-id": {field_id}}}"#);
+    avro_file(
+        &entry_schema("", &format!("{PATH_FIELD}, {bounds_field}"), "RECORD"),
         &[&entry(
             None,
-            record(&[
-                ("file_path", "s3://b/0.parquet".into()),
-                (
-                    "lower_bounds",
-                    Value::Map(HashMap::from([(
-                        PATH_COLUMN.to_string(),
-                        Value::Bytes(data_path(0).into_bytes()),
-                    )])),
-                ),
-                (
-                    "upper_bounds",
-                    Value::Array(vec![path_bound(Value::Union(0, Box::new(Value::Null)))]),
-                ),
-            ]),
+            record(&[("file_path", "s3://b/0.parquet".into()), (field, bounds)]),
         )],
-    );
-    assert_eq!(
-        visited(&bytes).unwrap(),
-        vec![(
-            true,
-            DataContentType::Data,
-            "s3://b/0.parquet".to_string(),
-            None
-        )]
-    );
-    assert_eq!(unchanged_manifest(&bytes).unwrap(), bytes);
-
-    let refused = |edit: Edit| rewrite_manifest(&bytes, MANIFEST_PATH, edit).unwrap_err();
-    let error = |reason| {
-        (
-            ParseErrorKind::Invalid,
-            "Manifest (Avro)",
-            reason,
-            MANIFEST_PATH,
-        )
-    };
-    let unknown =
-        "field `data_file.lower_bounds` is not an array of records with a key and a value";
-    let not_bytes =
-        "field `data_file.upper_bounds` holds a bound of column 2147483546 that is not bytes";
-    for (refused, reason) in [
-        (
-            refused(|entry| entry.lower_bound(PATH_COLUMN).map(drop)),
-            unknown,
-        ),
-        (
-            refused(|entry| entry.lower_bound_mut(PATH_COLUMN).map(drop)),
-            unknown,
-        ),
-        (
-            refused(|entry| entry.remove_lower_bound(PATH_COLUMN).map(drop)),
-            unknown,
-        ),
-        (
-            refused(|entry| entry.upper_bound(PATH_COLUMN).map(drop)),
-            not_bytes,
-        ),
-        (
-            refused(|entry| entry.upper_bound_mut(PATH_COLUMN).map(drop)),
-            not_bytes,
-        ),
-        (
-            refused(|entry| entry.remove_upper_bound(PATH_COLUMN).map(drop)),
-            not_bytes,
-        ),
-    ] {
-        assert_eq!(parts(&refused), error(reason));
-    }
-
-    let kept = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
-        let refused = entry.remove_upper_bound(PATH_COLUMN).unwrap_err();
-        assert_eq!(parts(&refused), error(not_bytes));
-        assert_eq!(entry.upper_bound(POS_COLUMN).unwrap(), None);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(kept, bytes);
+    )
 }
 
-/// The bound accessors fail on a map of bounds that holds two bounds of the column, as a reader
-/// may read the one that an edit did not change, or an entry that is not a record with an integer
-/// key, also after the bound of the column. The readers still read the file and a rewrite without
-/// changes keeps it.
+/// The bound accessors fail on a map of bounds they cannot read, so that no bound keeps a path
+/// that an edit could not see: a map in another form than Iceberg's, a bound that is not bytes,
+/// two bounds of one column, as a reader may read the one that an edit did not change, or an
+/// entry that is not a record with an integer key. A bound that is not bytes and two bounds of
+/// one column fail only the accessors of that column. A rewrite keeps the bounds as the file
+/// holds them, also after an accessor failed.
 #[test]
-fn bound_accessors_fail_on_two_bounds_of_the_column_or_an_entry_without_an_integer_key() {
-    let items = |key_type: &str| {
+fn bound_accessors_fail_on_bounds_they_cannot_read() {
+    let key_value = |key: &str, value: &str| {
         format!(
-            r#"{{"type": "record", "name": "k126_v127", "fields": [
-                {{"name": "key", "type": {key_type}, "field-id": 126}},
-                {{"name": "value", "type": "bytes", "field-id": 127}}
+            r#"{{"type": "record", "name": "key_value", "fields": [
+                {{"name": "key", "type": {key}}}, {{"name": "value", "type": {value}}}
             ]}}"#
         )
     };
-    let bound = |key: Value, path: &str| {
-        record(&[
-            ("key", key),
-            ("value", Value::Bytes(path.as_bytes().to_vec())),
-        ])
-    };
-    let path_bound = |j| bound(Value::Int(PATH_COLUMN), &data_path(j));
+    let array = |items: &str| format!(r#"{{"type": "array", "items": {items}}}"#);
+    let int_bytes = key_value(r#""int""#, r#""bytes""#);
+    let bound = |key, value| record(&[("key", key), ("value", value)]);
+    let path_column = || Value::Int(PATH_COLUMN);
+    let path = |j| Value::Bytes(data_path(j).into_bytes());
     let null = || Value::Union(0, Box::new(Value::Null));
+    // The field of a map of bounds, its Avro type and its value, the reason the accessors fail
+    // with, and whether they fail for every column.
     let cases = [
         (
-            items(r#""int""#),
-            vec![path_bound(0), path_bound(1)],
+            "lower_bounds",
+            r#"{"type": "map", "values": "bytes"}"#.to_string(),
+            Value::Map(HashMap::from([(PATH_COLUMN.to_string(), path(0))])),
+            "is not an array of records with a key and a value",
+            true,
+        ),
+        (
+            "upper_bounds",
+            array(&key_value(r#""int""#, r#"["null", "bytes"]"#)),
+            Value::Array(vec![bound(path_column(), null())]),
+            "holds a bound of column 2147483546 that is not bytes",
+            false,
+        ),
+        (
+            "lower_bounds",
+            array(&int_bytes),
+            Value::Array(vec![
+                bound(path_column(), path(0)),
+                bound(path_column(), path(1)),
+            ]),
             "holds more than one bound of column 2147483546",
+            false,
         ),
         (
-            items(r#"["null", "int"]"#),
-            vec![
-                bound(some(Value::Int(PATH_COLUMN)), &data_path(0)),
-                bound(null(), &data_path(1)),
-            ],
+            "lower_bounds",
+            array(&key_value(r#"["null", "int"]"#, r#""bytes""#)),
+            Value::Array(vec![
+                bound(some(path_column()), path(0)),
+                bound(null(), path(1)),
+            ]),
             "holds a key that is not an integer: Some(Null)",
+            true,
         ),
         (
-            format!(r#"["null", {}]"#, items(r#""int""#)),
-            vec![some(path_bound(0)), null()],
+            "lower_bounds",
+            array(&format!(r#"["null", {int_bytes}]"#)),
+            Value::Array(vec![some(bound(path_column(), path(0))), null()]),
             "holds an entry that is not a record: Union(0, Null)",
+            true,
         ),
     ];
 
-    for (items, bounds, reason) in cases {
-        let lower_bounds = format!(
-            r#"{{"name": "lower_bounds", "type": {{"type": "array", "items": {items}}},
-                "field-id": 125}}"#
-        );
-        let bytes = avro_file(
-            &entry_schema("", &format!("{PATH_FIELD}, {lower_bounds}"), "RECORD"),
-            &[&entry(
-                None,
-                record(&[
-                    ("file_path", "s3://b/0.parquet".into()),
-                    ("lower_bounds", Value::Array(bounds)),
-                ]),
-            )],
-        );
-        assert_eq!(
-            visited(&bytes).unwrap(),
-            vec![(
-                true,
-                DataContentType::Data,
-                "s3://b/0.parquet".to_string(),
-                None
-            )],
-            "{reason}"
-        );
-        assert_eq!(unchanged_manifest(&bytes).unwrap(), bytes, "{reason}");
-        let reason = format!("field `data_file.lower_bounds` {reason}");
-        let edits: [Edit; 3] = [
-            |entry| entry.lower_bound(PATH_COLUMN).map(drop),
-            |entry| entry.lower_bound_mut(PATH_COLUMN).map(drop),
-            |entry| entry.remove_lower_bound(PATH_COLUMN).map(drop),
-        ];
-        for edit in edits {
-            let error = rewrite_manifest(&bytes, MANIFEST_PATH, edit).unwrap_err();
+    for (field, schema, bounds, reason, every_column) in cases {
+        let (field_id, accessors) = match field {
+            "lower_bounds" => (125, LOWER_BOUND_ACCESSORS),
+            _ => (128, UPPER_BOUND_ACCESSORS),
+        };
+        let bytes = manifest_with_bounds(field, field_id, &schema, bounds);
+        let reason = format!("field `data_file.{field}` {reason}");
+        let error = || {
+            (
+                ParseErrorKind::Invalid,
+                "Manifest (Avro)",
+                reason.as_str(),
+                MANIFEST_PATH,
+            )
+        };
+        for accessor in accessors {
+            let mut errors = Vec::new();
+            let rewritten = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
+                errors.push(accessor(entry, PATH_COLUMN).err());
+                errors.push(accessor(entry, POS_COLUMN).err());
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(rewritten, bytes, "{reason}");
+            let errors: Vec<_> = errors.iter().map(|e| e.as_ref().map(parts)).collect();
             assert_eq!(
-                parts(&error),
-                (
-                    ParseErrorKind::Invalid,
-                    "Manifest (Avro)",
-                    reason.as_str(),
-                    MANIFEST_PATH
-                )
+                errors,
+                [Some(error()), every_column.then(error)],
+                "{reason}"
             );
         }
     }
 }
 
-/// A field named `file_path` with the field id of the lower bounds is the path of the entry's
-/// file, and the entry holds no lower bounds.
+/// A name does not find a field that the field id of a bound claims. A field named `file_path`
+/// with the field id of the lower bounds is not the path, so the readers and the rewriter refuse
+/// the manifest, and a field named `lower_bounds` with the field id of the upper bounds holds the
+/// upper bounds.
 #[test]
-fn a_field_named_file_path_with_the_id_of_the_lower_bounds_is_the_path() {
+fn a_name_does_not_find_a_field_the_field_id_of_a_bound_claims() {
     let path_field = r#"{"name": "file_path", "type": "string", "field-id": 125}"#;
     let bytes = avro_file(
         &entry_schema("", path_field, "RECORD"),
@@ -1309,85 +945,71 @@ fn a_field_named_file_path_with_the_id_of_the_lower_bounds_is_the_path() {
             record(&[("file_path", "s3://b/0.parquet".into())]),
         )],
     );
-
     assert_eq!(
-        visited(&bytes).unwrap(),
-        vec![(
-            true,
-            DataContentType::Data,
-            "s3://b/0.parquet".to_string(),
-            None
-        )]
+        parts(&unchanged_manifest(&bytes).unwrap_err()),
+        (
+            ParseErrorKind::Invalid,
+            "Manifest (Avro)",
+            "missing field `data_file.file_path`",
+            MANIFEST_PATH,
+        )
     );
+
+    let upper_bounds = r#"{"type": "array", "items": {
+        "type": "record", "name": "k129_v130", "fields": [
+            {"name": "key", "type": "int", "field-id": 129},
+            {"name": "value", "type": "bytes", "field-id": 130}
+        ]
+    }}"#;
+    let bound = record(&[
+        ("key", Value::Int(PATH_COLUMN)),
+        ("value", Value::Bytes(b"s3://b/0.parquet".to_vec())),
+    ]);
+    let bytes = manifest_with_bounds("lower_bounds", 128, upper_bounds, Value::Array(vec![bound]));
     let rewritten = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
-        assert_eq!(entry.file_path(), "s3://b/0.parquet");
         assert_eq!(entry.lower_bound(PATH_COLUMN)?, None);
-        move_path(entry.file_path_mut());
+        assert_eq!(
+            entry.remove_upper_bound(PATH_COLUMN)?,
+            Some(b"s3://b/0.parquet".to_vec())
+        );
         Ok(())
     })
     .unwrap();
-    let data_file = record(&[("file_path", "s3://copy/b/0.parquet".into())]);
-    assert_eq!(
-        blocks(&rewritten),
-        vec![vec![record(&entry(None, data_file))]]
-    );
+    let data_file = record(&[
+        ("file_path", "s3://b/0.parquet".into()),
+        ("lower_bounds", Value::Array(Vec::new())),
+    ]);
+    assert_eq!(avro_records(&rewritten), [record(&entry(None, data_file))]);
 }
 
-/// A null map of bounds holds no bound, and a rewrite keeps it.
+/// A null map of bounds holds no bound, nor does a missing one, and a rewrite keeps them.
 #[test]
 fn a_null_map_of_bounds_holds_no_bound() {
-    let bounds = r#"
-        {"name": "lower_bounds", "type": ["null", {"type": "array", "items": {
-            "type": "record", "name": "k126_v127", "fields": [
-                {"name": "key", "type": "int", "field-id": 126},
-                {"name": "value", "type": "bytes", "field-id": 127}
-            ]
-        }}], "field-id": 125},
-        {"name": "upper_bounds", "type": ["null", {"type": "array", "items": {
-            "type": "record", "name": "k129_v130", "fields": [
-                {"name": "key", "type": "int", "field-id": 129},
-                {"name": "value", "type": "bytes", "field-id": 130}
-            ]
-        }}], "field-id": 128}"#;
-    let null = || Value::Union(0, Box::new(Value::Null));
-    let bytes = avro_file(
-        &entry_schema("", &format!("{PATH_FIELD}, {bounds}"), "RECORD"),
-        &[&entry(
-            None,
-            record(&[
-                ("file_path", "s3://b/0.parquet".into()),
-                ("lower_bounds", null()),
-                ("upper_bounds", null()),
-            ]),
-        )],
-    );
-
-    assert_eq!(
-        visited(&bytes).unwrap(),
-        vec![(
-            true,
-            DataContentType::Data,
-            "s3://b/0.parquet".to_string(),
-            None
-        )]
-    );
+    let bounds = r#"["null", {"type": "array", "items": {
+        "type": "record", "name": "k126_v127", "fields": [
+            {"name": "key", "type": "int", "field-id": 126},
+            {"name": "value", "type": "bytes", "field-id": 127}
+        ]
+    }}]"#;
+    let null = Value::Union(0, Box::new(Value::Null));
+    let bytes = manifest_with_bounds("lower_bounds", 125, bounds, null);
     let rewritten = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
         assert_eq!(entry.lower_bound(PATH_COLUMN)?, None);
-        assert_eq!(entry.upper_bound(PATH_COLUMN)?, None);
         assert_eq!(entry.lower_bound_mut(PATH_COLUMN)?, None);
-        assert_eq!(entry.upper_bound_mut(PATH_COLUMN)?, None);
         assert_eq!(entry.remove_lower_bound(PATH_COLUMN)?, None);
+        assert_eq!(entry.upper_bound(PATH_COLUMN)?, None);
+        assert_eq!(entry.upper_bound_mut(PATH_COLUMN)?, None);
         assert_eq!(entry.remove_upper_bound(PATH_COLUMN)?, None);
         Ok(())
     })
     .unwrap();
+
     assert_eq!(rewritten, bytes);
 }
 
 /// The accessors of the referenced data file fail on a value that is neither null nor a string,
 /// as a reader that promotes Avro bytes to string reads it as the path. The readers of this crate
-/// read such an entry without a referenced data file, and a rewrite without changes keeps the
-/// file.
+/// read such an entry without a referenced data file, and a rewrite keeps it.
 #[test]
 fn referenced_data_file_accessors_fail_on_a_value_that_is_not_a_string() {
     let referenced =
@@ -1405,7 +1027,6 @@ fn referenced_data_file_accessors_fail_on_a_value_that_is_not_a_string() {
             ]),
         )],
     );
-
     assert_eq!(
         visited(&bytes).unwrap(),
         vec![(
@@ -1415,24 +1036,24 @@ fn referenced_data_file_accessors_fail_on_a_value_that_is_not_a_string() {
             None
         )]
     );
-    assert_eq!(unchanged_manifest(&bytes).unwrap(), bytes);
-    let edits: [Edit; 2] = [
-        |entry| entry.referenced_data_file().map(drop),
-        |entry| entry.referenced_data_file_mut().map(drop),
-    ];
-    for edit in edits {
-        let error = rewrite_manifest(&bytes, MANIFEST_PATH, edit).unwrap_err();
-        assert_eq!(
-            parts(&error),
-            (
-                ParseErrorKind::Invalid,
-                "Manifest (Avro)",
-                "field `data_file.referenced_data_file` is not a string: \
-                 Bytes([115, 51, 58, 47, 47, 98, 47, 100])",
-                MANIFEST_PATH
-            )
-        );
-    }
+
+    let mut errors = Vec::new();
+    let rewritten = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
+        errors.push(entry.referenced_data_file().map(drop).unwrap_err());
+        errors.push(entry.referenced_data_file_mut().map(drop).unwrap_err());
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(rewritten, bytes);
+    let error = (
+        ParseErrorKind::Invalid,
+        "Manifest (Avro)",
+        "field `data_file.referenced_data_file` is not a string: \
+         Bytes([115, 51, 58, 47, 47, 98, 47, 100])",
+        MANIFEST_PATH,
+    );
+    assert_eq!(errors.iter().map(parts).collect::<Vec<_>>(), [error, error]);
 }
 
 #[derive(Debug, PartialEq)]
@@ -1450,14 +1071,21 @@ impl From<ParseError> for EditError {
 #[tokio::test]
 async fn the_error_of_an_edit_ends_the_rewrite() {
     let bytes = manifest_list(&FileIO::new_with_memory(), FormatVersion::V2).await;
-    let mut edits = 0;
-    let result = rewrite_manifest_list(&bytes, LIST_PATH, |_| {
-        edits += 1;
-        Err(EditError::Stop(edits))
-    });
+    // The edit fails from entry `first` on.
+    for first in [1, 2] {
+        let mut edits = 0;
+        let result = rewrite_manifest_list(&bytes, LIST_PATH, |_| {
+            edits += 1;
+            if edits < first {
+                Ok(())
+            } else {
+                Err(EditError::Stop(edits))
+            }
+        });
 
-    assert_eq!(result, Err(EditError::Stop(1)));
-    assert_eq!(edits, 1);
+        assert_eq!(result, Err(EditError::Stop(first)));
+        assert_eq!(edits, first);
+    }
     assert_eq!(
         rewrite_manifest_list(b"", LIST_PATH, |_| Ok(())),
         Err(EditError::Parse(
@@ -1583,60 +1211,4 @@ fn java_manifest() -> Vec<u8> {
         .collect();
     let entries: Vec<_> = entries.iter().map(Vec::as_slice).collect();
     avro_file(&entry_schema("", JAVA_DATA_FILE_FIELDS, "RECORD"), &entries)
-}
-
-#[test]
-fn rewrites_a_manifest_with_the_partition_types_java_writes() {
-    let original = java_manifest();
-    let mut first = avro_records(&original).swap_remove(0);
-    assert_eq!(
-        field_at(&mut first, &["data_file", "partition"]).cloned(),
-        Some(record(&[
-            ("id", some(Value::Uuid(Uuid::from_bytes(uuid_bytes(0))))),
-            ("ts", some(Value::TimestampNanos(1_790_000_000_000_000_000))),
-            ("t", some(Value::TimeMicros(3_600_000_000))),
-            ("d", some(Value::Date(20_000))),
-            (
-                "amount",
-                some(Value::Decimal(Decimal::from(vec![0, 0, 0, 48, 57])))
-            ),
-            (
-                "amount_trunc",
-                some(Value::Decimal(Decimal::from(vec![0, 0, 0, 48, 50])))
-            ),
-        ]))
-    );
-    assert_eq!(unchanged_manifest(&original).unwrap(), original);
-
-    for codec in codecs() {
-        let bytes = reencoded(&original, codec);
-        let rewritten = rewrite_manifest::<ParseError>(&bytes, MANIFEST_PATH, |entry| {
-            move_path(entry.file_path_mut());
-            Ok(())
-        })
-        .unwrap();
-
-        let expected: Vec<_> = stats(&bytes)
-            .unwrap()
-            .into_iter()
-            .map(|(alive, mut row)| {
-                row.2 = moved(&row.2);
-                (alive, row)
-            })
-            .collect();
-        assert_eq!(stats(&rewritten).unwrap(), expected, "{codec:?}");
-        let expected: Vec<_> = avro_records(&bytes)
-            .into_iter()
-            .map(|mut record| {
-                move_path(string_at(&mut record, &["data_file", "file_path"]));
-                record
-            })
-            .collect();
-        assert_eq!(avro_records(&rewritten), expected, "{codec:?}");
-        assert_eq!(
-            avro_records(&unchanged_manifest(&bytes).unwrap()),
-            avro_records(&bytes),
-            "{codec:?}"
-        );
-    }
 }

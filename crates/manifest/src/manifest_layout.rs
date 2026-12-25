@@ -339,6 +339,8 @@ impl EntryLayout {
                 CONTENT_OFFSET,
                 CONTENT_SIZE_IN_BYTES,
                 PARTITION,
+                LOWER_BOUNDS,
+                UPPER_BOUNDS,
             ],
         );
         Ok(Self {
@@ -380,8 +382,6 @@ impl EntryLayout {
         let Some(Value::Record(data_file)) = data_file else {
             return Err("field `data_file` is not a record".to_string());
         };
-        // A position named twice goes to its first slot. The bounds come last, so that a field
-        // another slot names is never read as bounds.
         let [
             content,
             file_path,
@@ -632,7 +632,8 @@ fn array_items(schema: &Schema) -> Option<&Schema> {
 }
 
 /// The fields of a writer's record. `claimed` holds the positions whose field id belongs to one of
-/// the spec fields passed to [`Fields::new`]; a lookup by name skips them.
+/// the spec fields passed to [`Fields::new`]; a lookup by name skips them. Pass every spec field a
+/// layout looks up, so that a name never finds the field of another one's id.
 struct Fields<'a> {
     fields: &'a [RecordField],
     claimed: Vec<usize>,
@@ -673,8 +674,7 @@ fn field_id(field: &RecordField) -> Option<i64> {
 }
 
 /// The values at `positions` among the fields of a record, unwrapped from their unions. Each is
-/// borrowed on its own, so that the fields of one record can be changed together. A position
-/// named twice goes to its first slot.
+/// borrowed on its own, so that the fields of one record can be changed together.
 fn values_mut<const N: usize>(
     fields: &mut [(String, Value)],
     positions: [Option<usize>; N],
