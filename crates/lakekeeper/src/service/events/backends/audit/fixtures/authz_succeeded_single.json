@@ -37,7 +37,8 @@
         "table": "sales.orders"
       },
       "allowed": true,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ],
   "decision": "allowed"

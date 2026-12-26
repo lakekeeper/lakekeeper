@@ -119,9 +119,9 @@ Every audit record carries `audit_format`, a `MAJOR.MINOR` string. It is present
 - **MINOR** goes up when fields are added and nothing existing changes. Ignore keys you do not know.
 - **MAJOR** goes up when an existing field is renamed, changes type, or moves. This includes a scalar becoming an object, an object becoming an array, or a key changing case or separator. Every major change is called out in the release notes.
 
-**Open value sets.** Most fields with a fixed list of values are open: `action_name`, `entity_type`, `actor_type`, `record_type`, `outcome`, `operation`, `privilege_source`, `resource_type`, `failure_reason`, and the entries of an action's `update_kinds` list. A new value may appear in any release, including a patch release, without a version change. **Treat a value you do not know as opaque: log it, send it to a default branch, and do not fail.** An existing value is renamed or removed only in a MAJOR version.
+**Open value sets.** Most fields with a fixed list of values are open: `action_name`, `entity_type`, `actor_type`, `record_type`, `outcome`, `operation`, `privilege_source`, `resource_type`, `failure_reason`, the entries of an action's `update_kinds` list, and the `kind` of an `evaluation_errors` entry. A new value may appear in any release, including a patch release, without a version change. **Treat a value you do not know as opaque: log it, send it to a default branch, and do not fail.** An existing value is renamed or removed only in a MAJOR version.
 
-**Closed value sets.** These sets are fixed: `decision`, `privilege_scope`, `root_level`, a policy's `effect` under `determined_by`, and the kind of a `determined_by` entry (its `type`). A new value in any of them is a MAJOR change.
+**Closed value sets.** These sets are fixed: `decision`, `privilege_scope`, `root_level`, a policy's `effect` under `determined_by` and `evaluation_errors`, and the kind of a `determined_by` entry (its `type`). A new value in any of them is a MAJOR change.
 
 In the [schema](audit/schema.md), every value set has its own definition. An open set lists its values under `x-audit-values`, so a validator accepts a value newer than your copy of the schema. A closed set lists its values as an `enum`, which a validator enforces.
 
@@ -208,10 +208,10 @@ One exception: the `target` **key** belongs to the subscriber, but its **value**
 
 | Name | Paths | Meaning |
 |---|---|---|
-| `name` | `actions[].name` · `authorizations[].determined_by[].name` | A resource name · a policy name |
+| `name` | `actions[].name` · `authorizations[].determined_by[].name` · `authorizations[].evaluation_errors[].name` | A resource name · a policy name · a policy name |
 | `type` | `authorizations[].determined_by[].type` · `error.type` | The kind of deciding factor · the error type |
 | `principal` | `actor.principal` · `context.principal` · `actions[].principal` | Who acted (string) · who holds the grant (object) · whose grants a subtree request reaches (object) |
-| `source` | `actions[].source` · `authorizations[].determined_by[].source` | The namespace path an entity moves from (array) · where a policy came from (string) |
+| `source` | `actions[].source` · `authorizations[].determined_by[].source` · `authorizations[].evaluation_errors[].source` | The namespace path an entity moves from (array) · where a policy came from (string) · where a policy came from (string) |
 | `message` | `message` · `context.message` | The subscriber's log message · on an admission record, the gate's own text |
 
 Other repeated names mean the same thing at every path. `authorizations[].action` and `authorizations[].entity` have the same shape as the entries of `actions` and `entities`, so `entity_type`, `action_name`, `table` or `warehouse_id` mean the same inside and outside `authorizations[]`. `error_id` sits under `context` on an admission record and under `error` on a denied authorization, and means the same in both.
@@ -220,7 +220,7 @@ Other repeated names mean the same thing at every path. `authorizations[].action
 
 - `entity_type` and `resource_type` use the management API spelling: `generic-table`, `tag-definition`.
 - `update_kinds` uses Iceberg's table-update names, such as `add-schema`.
-- The objects inside `determined_by` use the management API shape (`policy-id`), so one parser reads both a `/check` response and an audit record.
+- The objects inside `determined_by` and `evaluation_errors` use the management API shape (`policy-id`, `attribute-does-not-exist`), so one parser reads both a `/check` response and an audit record.
 
 Values that come from the request, such as a name, an id or a location, are whatever the caller sent.
 
@@ -474,7 +474,8 @@ Each entry stands on its own; you do not need to combine it with the top-level f
 | `action`        | Object  | One action, in the same shape as an entry of `actions`.                              |
 | `entity`        | Object  | One entity, in the same shape as an entry of `entities`.                             |
 | `allowed`       | Boolean | Whether this check was permitted. `false` means a definite refusal, by the authorizer or by a rule outside it (see [What counts as a denial](#authorization-events)); `error.type` tells which, and a refusal by rule has an empty `determined_by`. Absent when no verdict was reached, as with `internal_authorization_error`, `internal_catalog_error` or `invalid_request_data`. On a record denied with `action_forbidden`, `resource_not_found` or `cannot_see_resource`, every entry is normally `false`; an endpoint that records its own checks gives each entry its own verdict, so a denied record can have an entry with `true`. |
-| `determined_by` | Array   | What decided this entry. Always present; `[]` when the authorizer reports nothing (OpenFGA and allow-all never do). Each element is one of the kinds below. This is about one decision; `privilege_source` is about the caller. `POST /management/v1/action/batch-check` returns the same elements, under the name `determined-by`. |
+| `determined_by` | Array   | What decided this entry. Always present; `[]` when the authorizer reports nothing (OpenFGA and allow-all never do). Each element is one of the kinds below. It covers the same decisions as `evaluation_errors`; `privilege_source` is about the caller. `POST /management/v1/action/batch-check` returns the same elements, under the name `determined-by`. |
+| `evaluation_errors` | Array | The policies the authorizer skipped in its decisions on this entry's action, because evaluating them failed. On a denied entry, only the decisions that denied it count. On an entry of `POST /management/v1/action/batch-check`, whether the caller may see a namespace that the action's path names is decided apart, and the policies skipped there are not listed. Always present; `[]` when the authorizer reports none (OpenFGA and allow-all never do). A skipped `forbid` policy can let a request through. `POST /management/v1/action/batch-check` returns the same elements, under the name `evaluation-errors`. |
 
 Each `determined_by` element is a flat object. Its `type` names the kind:
 
@@ -495,6 +496,20 @@ Each `determined_by` element is a flat object. Its `type` names the kind:
 
 ```json
 {"type": "policy", "policy-id": "policy-42", "name": "deny-stale-namespaces", "effect": "forbid", "source": "cedar"}
+```
+
+Each `evaluation_errors` element names the policy as a `policy` element of `determined_by` does, and says what failed. It never carries the authorizer's error message, because that message can hold entity ids, attribute names and values.
+
+| Field       | Type   | Description                                                                                                  |
+|-------------|--------|--------------------------------------------------------------------------------------------------------------|
+| `policy-id` | String | Authorizer-assigned identifier of the policy. Always present.                                                |
+| `effect`    | String | `permit` or `forbid`. Always present.                                                                        |
+| `name`      | String | Name the policy author gave. Absent when there is none. Not guaranteed unique.                               |
+| `source`    | String | Opaque origin of the policy. Absent when unknown.                                                            |
+| `kind`      | String | What failed. Always present. One of `entity-does-not-exist`, `attribute-does-not-exist` (of an entity or a record), `type-error`, `integer-overflow`, `extension-function-failed`, `recursion-limit` and `other`. A new kind may appear in any release. |
+
+```json
+{"policy-id": "policy-7", "effect": "forbid", "source": "cedar", "kind": "attribute-does-not-exist"}
 ```
 
 A field with no value is left out, never written as `null`. This holds everywhere in a record.
@@ -551,7 +566,8 @@ A field with no value is left out, never written as `null`. This holds everywher
         "project_id": "00000000-0000-0000-0000-000000000000"
       },
       "allowed": true,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ]
 }
@@ -609,7 +625,8 @@ A field with no value is left out, never written as `null`. This holds everywher
         "table": "sensitive_data"
       },
       "allowed": false,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ],
   "failure_reason": "action_forbidden",
@@ -683,7 +700,8 @@ A single `POST /management/v1/action/batch-check` call from `oidc~94eb1d88-…` 
         "warehouse_id": "255a8f5c-32ab-11f1-889e-4706b6f66241"
       },
       "allowed": true,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     },
     {
       "id": "1",
@@ -700,7 +718,8 @@ A single `POST /management/v1/action/batch-check` call from `oidc~94eb1d88-…` 
         "table": "events"
       },
       "allowed": false,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ]
 }

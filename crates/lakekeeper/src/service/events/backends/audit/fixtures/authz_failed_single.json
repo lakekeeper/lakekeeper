@@ -51,6 +51,14 @@
           "effect": "forbid",
           "source": "cedar"
         }
+      ],
+      "evaluation_errors": [
+        {
+          "policy-id": "policy-7",
+          "effect": "forbid",
+          "source": "cedar",
+          "kind": "attribute-does-not-exist"
+        }
       ]
     }
   ],

@@ -43,7 +43,8 @@
         "view": "orders_by_day"
       },
       "allowed": false,
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ],
   "decision": "denied",
