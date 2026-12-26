@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use iceberg::TableIdent;
 use iceberg_ext::catalog::{TableUpdateKind, rest::ErrorModel};
 use lakekeeper_io::s3::S3Location;
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
 use crate::{
@@ -191,6 +192,67 @@ pub const ENTITY_TYPE_USER: EntityType = EntityType::User;
 pub const ENTITY_TYPE_GENERIC_TABLE: EntityType = EntityType::GenericTable;
 pub const ENTITY_TYPE_TAG: EntityType = EntityType::Tag;
 
+/// The assignment relations the assignments API writes, spelled as the `OpenFGA` model writes
+/// them.
+///
+/// The variants are the union of the relation strings the assignment types write, so a value
+/// here is the same string the authorizer stores. The names follow the model's spelling, which
+/// is why they are marked `external_values`.
+#[audit_part(field = "relation", external_values)]
+#[audit(rename_all = "snake_case")]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::VariantArray,
+    strum::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum AssignmentRelation {
+    /// The `admin` relation on a server.
+    Admin,
+    /// The `operator` relation on a server.
+    Operator,
+    /// Membership of a role.
+    Assignee,
+    /// Owning the resource.
+    Ownership,
+    /// Applying a governance tag.
+    Apply,
+    /// Administration of a project.
+    ProjectAdmin,
+    /// Management of a project's security settings.
+    SecurityAdmin,
+    /// Management of a project's data.
+    DataAdmin,
+    /// Creating roles in a project.
+    RoleCreator,
+    /// Creating tag definitions in a project.
+    TagCreator,
+    /// Passing grants on a resource to other principals.
+    PassGrants,
+    /// Managing grants on a resource.
+    ManageGrants,
+    /// Reading a resource's metadata.
+    Describe,
+    /// Reading a resource's data.
+    Select,
+    /// Creating a resource.
+    Create,
+    /// Writing a resource's data.
+    Write,
+    /// Modifying a resource.
+    Modify,
+    /// Managing governance tags on a resource.
+    ManageTags,
+}
+
 /// A field that can appear in an `action` object's context in an audit record.
 ///
 /// A closed set: `#[audit_part]` names every variant on the wire, and the tests require every
@@ -204,7 +266,7 @@ pub enum ActionContextKey {
     BaseLocation(String),
     /// RFC 3339 time: only grants created before it are in range. Absent when the request does not narrow on it.
     CreatedBefore(String),
-    /// The number of entries the request asked to revoke, before deduplication.
+    /// The number of entries the request asked to delete, before deduplication.
     Deletes(i64),
     /// Where the entity is being moved to: for a namespace, its full new path; for a table,
     /// view or generic table, the path of the destination namespace, without the new name.
@@ -227,7 +289,7 @@ pub enum ActionContextKey {
     Principal(SubjectRecord<'static>),
     /// `every` when the request reaches the grants of every principal, `one` when it names one in `principal`.
     PrincipalScope(Wire<PrincipalScope>),
-    /// The distinct principals the grants are for, as `{"user": …}` or `{"role": …}`. A user also carries `email` when audit records carry emails and it is known.
+    /// The distinct principals the request names, as `{"user": …}` or `{"role": …}`. A user also carries `email` when audit records carry emails and it is known.
     Principals(Vec<SubjectRecord<'static>>),
     /// `every` when the request reaches every privilege a matching grant can carry, `only` when it names a set.
     PrivilegeScope(Wire<PrivilegeScope>),
@@ -241,6 +303,8 @@ pub enum ActionContextKey {
     Purge(bool),
     /// `true` when the client asked for a recursive delete.
     Recursive(bool),
+    /// The assignment relations the request names, from the relation vocabulary.
+    Relations(Vec<Wire<AssignmentRelation>>),
     /// The property keys being removed.
     RemovedProperties(Vec<String>),
     /// The role provider the client named.
@@ -264,7 +328,7 @@ pub enum ActionContextKey {
     UpdatedProperties(BTreeMap<String, String>),
     /// The view id from the metadata file a view is registered from.
     ViewId(String),
-    /// The number of entries the request asked to grant, before deduplication.
+    /// The number of entries the request asked to write, before deduplication.
     Writes(i64),
 }
 
@@ -1633,6 +1697,24 @@ where
             authorizations_override: context.authorizations_override,
             for_principal_override: context.for_principal_override,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relations_context_value_is_the_wire_names() {
+        let key = ActionContextKey::Relations(vec![
+            AssignmentRelation::PassGrants.as_wire(),
+            AssignmentRelation::ProjectAdmin.as_wire(),
+            AssignmentRelation::ManageTags.as_wire(),
+        ]);
+        assert_eq!(
+            key.value(),
+            serde_json::json!(["pass_grants", "project_admin", "manage_tags"])
+        );
     }
 }
 

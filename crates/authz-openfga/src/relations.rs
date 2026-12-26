@@ -2882,7 +2882,42 @@ impl RevocableRelation for APITagRelation {
 
 #[cfg(test)]
 pub(crate) mod test {
+    use std::collections::BTreeSet;
+
+    use lakekeeper::audit::AssignmentRelation;
+    use strum::VariantArray;
+
     use super::*;
+
+    #[test]
+    fn assignment_relation_covers_every_relation_the_assignment_enums_write() {
+        fn relations<A: Assignment>() -> impl Iterator<Item = String> {
+            <A::Relation as IntoEnumIterator>::iter()
+                .map(|relation| relation.to_openfga().to_string())
+        }
+
+        let mut written: BTreeSet<String> = BTreeSet::new();
+        written.extend(relations::<RoleAssignment>());
+        written.extend(relations::<TagAssignment>());
+        written.extend(relations::<ServerAssignment>());
+        written.extend(relations::<ProjectAssignment>());
+        written.extend(relations::<WarehouseAssignment>());
+        written.extend(relations::<NamespaceAssignment>());
+        written.extend(relations::<TableAssignment>());
+        written.extend(relations::<ViewAssignment>());
+        written.extend(relations::<GenericTableAssignment>());
+        let covered: BTreeSet<String> = AssignmentRelation::VARIANTS
+            .iter()
+            .map(|variant| {
+                serde_json::to_value(variant)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(written, covered);
+    }
 
     #[test]
     fn test_assignment_serialization() {

@@ -107,9 +107,6 @@ pub type XXHashSet<T> = std::collections::HashSet<T, xxhash_rust::xxh3::Xxh3Buil
 pub mod audit {
     pub use lakekeeper_audit_macros::audit_part;
 
-    pub use crate::service::events::backends::audit::parts::{
-        Emitters, EventId, RecordTime, include_role_source_id,
-    };
     #[cfg(any(test, feature = "test-utils"))]
     pub use crate::service::events::backends::audit::parts::{
         include_user_email_in_tests, omit_role_source_id_in_tests,
@@ -123,10 +120,12 @@ pub mod audit {
         IdentitySnapshotRecord, Kind, OperationRecord, OperationValues, OutcomeValues,
         RecordContextKey, RecordOrigin, Registration, ResourceSnapshotRecord, Vocabulary, Wire,
         WireKey, WireName, enabled, is_emitter_name, is_major_minor, log_enabled, log_format,
+        parts::{Emitters, EventId, RecordTime, include_role_source_id},
         principal_with_known_email, warn_on_retired_audit_filter,
     };
     #[cfg(any(test, feature = "test-utils"))]
     pub use crate::service::events::backends::audit::{schema, validate};
+    pub use crate::service::events::context::AssignmentRelation;
 }
 
 /// Re-exports the expansions of `#[audit_part]` and `define_id_type!` rely on. Not part of the
