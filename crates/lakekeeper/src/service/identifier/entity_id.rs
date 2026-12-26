@@ -166,6 +166,7 @@ define_id_type!(WarehouseId);
 define_id_type!(ViewId);
 define_id_type!(TableId);
 define_id_type!(NamespaceId);
+define_id_type!(NamespaceDeletionBatchId);
 define_id_type!(RoleId);
 define_id_type!(GenericTableId);
 define_id_type!(TagDefinitionId);

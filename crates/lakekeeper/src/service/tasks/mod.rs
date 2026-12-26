@@ -13,8 +13,9 @@ use crate::{
     ProjectId,
     api::management::v1::tasks::TaskStatus,
     service::{
-        ArcProjectId, CatalogStore, CatalogTaskOps, GenericTableId, GenericTableNamed, TableId,
-        TableNamed, TabularId, ViewId, ViewNamed,
+        ArcProjectId, CatalogStore, CatalogTaskOps, GenericTableId, GenericTableNamed,
+        NamespaceDeletionBatchId, NamespaceId, NamespaceIdent, TableId, TableNamed, TabularId,
+        ViewId, ViewNamed,
         maintenance_mode::{MAINTENANCE, WaitOutcome, wait_until_writable},
         task_configs::TaskQueueConfigFilter,
     },
@@ -415,11 +416,21 @@ pub enum WarehouseTaskEntityId {
     },
 }
 
+/// A namespace deletion batch task resolved to its root namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceDeletionBatchNamed {
+    pub warehouse_id: WarehouseId,
+    pub batch_id: NamespaceDeletionBatchId,
+    pub root_namespace_id: NamespaceId,
+    pub root_namespace: NamespaceIdent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::From)]
 pub enum ResolvedTaskEntity {
     Table(TableNamed),
     View(ViewNamed),
     GenericTable(GenericTableNamed),
+    NamespaceDeletionBatch(NamespaceDeletionBatchNamed),
     Warehouse(WarehouseId),
     Project,
 }
@@ -431,6 +442,7 @@ impl ResolvedTaskEntity {
             ResolvedTaskEntity::Table(t) => Some(t.warehouse_id),
             ResolvedTaskEntity::View(v) => Some(v.warehouse_id),
             ResolvedTaskEntity::GenericTable(g) => Some(g.warehouse_id),
+            ResolvedTaskEntity::NamespaceDeletionBatch(b) => Some(b.warehouse_id),
             ResolvedTaskEntity::Warehouse(w) => Some(*w),
             ResolvedTaskEntity::Project => None,
         }
@@ -786,6 +798,11 @@ pub enum TaskEntity {
         entity_id: WarehouseTaskEntityId,
         entity_name: Vec<String>,
     },
+    NamespaceDeletionBatch {
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        root_namespace: Option<NamespaceIdent>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -821,7 +838,8 @@ impl TaskMetadata {
     pub fn warehouse_id(&self) -> Option<WarehouseId> {
         match &self.entity {
             TaskEntity::Warehouse { warehouse_id }
-            | TaskEntity::EntityInWarehouse { warehouse_id, .. } => Some(*warehouse_id),
+            | TaskEntity::EntityInWarehouse { warehouse_id, .. }
+            | TaskEntity::NamespaceDeletionBatch { warehouse_id, .. } => Some(*warehouse_id),
             TaskEntity::Project => None,
         }
     }
@@ -856,7 +874,9 @@ impl TaskMetadata {
                 entity_id,
                 entity_name,
             } => Some((*warehouse_id, entity_id, entity_name)),
-            TaskEntity::Warehouse { .. } | TaskEntity::Project => None,
+            TaskEntity::Warehouse { .. }
+            | TaskEntity::Project
+            | TaskEntity::NamespaceDeletionBatch { .. } => None,
         }
     }
 
@@ -864,7 +884,9 @@ impl TaskMetadata {
     pub fn entity_name(&self) -> Option<&Vec<String>> {
         match &self.entity {
             TaskEntity::EntityInWarehouse { entity_name, .. } => Some(entity_name),
-            TaskEntity::Warehouse { .. } | TaskEntity::Project => None,
+            TaskEntity::Warehouse { .. }
+            | TaskEntity::Project
+            | TaskEntity::NamespaceDeletionBatch { .. } => None,
         }
     }
 
@@ -872,7 +894,9 @@ impl TaskMetadata {
     pub fn entity_id(&self) -> Option<WarehouseTaskEntityId> {
         match &self.entity {
             TaskEntity::EntityInWarehouse { entity_id, .. } => Some(*entity_id),
-            TaskEntity::Warehouse { .. } | TaskEntity::Project => None,
+            TaskEntity::Warehouse { .. }
+            | TaskEntity::Project
+            | TaskEntity::NamespaceDeletionBatch { .. } => None,
         }
     }
 }

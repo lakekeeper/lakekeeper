@@ -1,0 +1,95 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH RECURSIVE selected AS (\n            SELECT\n                n.namespace_id,\n                n.namespace_name,\n                n.warehouse_id,\n                n.protected,\n                n.namespace_properties,\n                n.created_at,\n                n.updated_at,\n                n.version,\n                n.deleted_at,\n                n.deletion_batch_id\n            FROM namespace n\n            INNER JOIN warehouse w ON w.warehouse_id = $1\n            WHERE n.warehouse_id = $1\n              AND w.status = 'active'\n              AND n.namespace_id = ANY($2)\n              AND (\n                ($3::int = 0 AND n.deleted_at IS NULL)\n                OR $3::int = 1\n                OR ($3::int = 2 AND n.deleted_at IS NOT NULL)\n              )\n            UNION\n            SELECT\n                p.namespace_id,\n                p.namespace_name,\n                p.warehouse_id,\n                p.protected,\n                p.namespace_properties,\n                p.created_at,\n                p.updated_at,\n                p.version,\n                p.deleted_at,\n                p.deletion_batch_id\n            FROM selected n\n            LEFT JOIN namespace_deletion_batch b ON b.batch_id = n.deletion_batch_id\n            INNER JOIN namespace p ON p.warehouse_id = n.warehouse_id\n              AND (\n                (n.deleted_at IS NULL\n                  AND array_length(n.namespace_name, 1) > 1\n                  AND p.deleted_at IS NULL\n                  AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1])\n                OR (n.deleted_at IS NOT NULL\n                  AND n.namespace_id <> b.root_namespace_id\n                  AND p.deletion_batch_id = n.deletion_batch_id\n                  AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1])\n                OR (n.deleted_at IS NOT NULL\n                  AND n.namespace_id = b.root_namespace_id\n                  AND p.namespace_id = b.root_parent_namespace_id)\n              )\n              AND (\n                ($3::int = 0 AND p.deleted_at IS NULL)\n                OR $3::int = 1\n                OR ($3::int = 2 AND p.deleted_at IS NOT NULL)\n              )\n        )\n        SELECT\n            n.namespace_id as \"namespace_id!\",\n            n.namespace_name as \"namespace_name!: Vec<String>\",\n            -- Id-based lookup: no user-requested name, return canonical.\n            n.namespace_name as \"requested_name!: Vec<String>\",\n            n.warehouse_id as \"warehouse_id!\",\n            n.protected as \"protected!\",\n            n.namespace_properties as \"properties!: Json<Option<HashMap<String, String>>>\",\n            n.created_at as \"created_at!\",\n            n.updated_at,\n            n.version as \"version!\",\n            p.namespace_id as \"parent_namespace_id?\",\n            p.version as \"parent_version?\"\n        FROM selected n\n        LEFT JOIN namespace_deletion_batch b ON b.batch_id = n.deletion_batch_id\n        LEFT JOIN selected p ON\n            (n.deleted_at IS NULL\n              AND p.deleted_at IS NULL\n              AND array_length(n.namespace_name, 1) > 1\n              AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1])\n            OR (n.deleted_at IS NOT NULL\n              AND b.root_namespace_id IS DISTINCT FROM n.namespace_id\n              AND p.deletion_batch_id = n.deletion_batch_id\n              AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1])\n            OR (n.deleted_at IS NOT NULL\n              AND n.namespace_id = b.root_namespace_id\n              AND p.namespace_id = b.root_parent_namespace_id)\n        ORDER BY n.deleted_at DESC NULLS LAST, n.namespace_id ASC\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "namespace_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "namespace_name!: Vec<String>",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "requested_name!: Vec<String>",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "warehouse_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "protected!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "properties!: Json<Option<HashMap<String, String>>>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "created_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "version!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "parent_namespace_id?",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "parent_version?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "6e60305ba147f68c6a932e6c1b2ed7bc292fda6b01c4dd401be7969a1fce4cc6"
+}

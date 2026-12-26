@@ -772,6 +772,27 @@ where
             >,
         'a: 'b;
 
+    /// Return the specified namespaces and all parents, seeing rows in `scope`.
+    async fn get_namespaces_by_id_in_scope_impl<'a, 'b, SOT>(
+        warehouse_id: WarehouseId,
+        namespaces: &[NamespaceId],
+        scope: NamespaceRowScope,
+        state_or_transaction: &'b mut SOT,
+    ) -> std::result::Result<Vec<NamespaceWithParent>, CatalogGetNamespaceError>
+    where
+        SOT: StateOrTransaction<
+                Self::State,
+                <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+            >,
+        'a: 'b;
+
+    /// Return every namespace of the warehouse, live and soft-deleted, with the parent used by
+    /// reconciliation.
+    async fn list_namespaces_for_reconcile_snapshot_impl<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Vec<NamespaceReconcileRow>, CatalogListNamespaceError>;
+
     /// Drops the namespace and, if `recursive`, everything below it.
     ///
     /// `child_tables` lists every dropped tabular except staged tables. Soft-deleted ones carry

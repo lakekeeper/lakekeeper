@@ -10,7 +10,7 @@ use lakekeeper::{
     },
     service::{
         ArcProjectId, CatalogBackendError, CatalogBackendErrorType, DatabaseIntegrityError,
-        TableId, ViewId,
+        NamespaceDeletionBatchId, TableId, ViewId,
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, FailedAttempt, FailureKind, MovedTask,
@@ -79,6 +79,7 @@ enum TaskEntityTypeDB {
     GenericTable,
     Project,
     Warehouse,
+    NamespaceDeletionBatch,
 }
 
 impl From<WarehouseTaskEntityId> for TaskEntityTypeDB {
@@ -116,7 +117,10 @@ fn task_schedule_id_from_db(
         TaskEntityTypeDB::Project | TaskEntityTypeDB::Warehouse => {
             entity_id.map(TaskScheduleId::from)
         }
-        TaskEntityTypeDB::Table | TaskEntityTypeDB::View | TaskEntityTypeDB::GenericTable => None,
+        TaskEntityTypeDB::Table
+        | TaskEntityTypeDB::View
+        | TaskEntityTypeDB::GenericTable
+        | TaskEntityTypeDB::NamespaceDeletionBatch => None,
     }
 }
 
@@ -251,6 +255,15 @@ fn task_entity_columns(entity: &TaskEntity) -> (Option<Uuid>, TaskEntityTypeDB, 
             (*entity_id).into(),
             Some(entity_id.as_uuid()),
         ),
+        TaskEntity::NamespaceDeletionBatch {
+            warehouse_id,
+            batch_id,
+            ..
+        } => (
+            Some(**warehouse_id),
+            TaskEntityTypeDB::NamespaceDeletionBatch,
+            Some(**batch_id),
+        ),
     }
 }
 
@@ -372,6 +385,32 @@ fn task_entity_from_db(
                 .map(WarehouseId::from)?;
             Ok(TaskEntity::Warehouse { warehouse_id })
         }
+        TaskEntityTypeDB::NamespaceDeletionBatch => {
+            let warehouse_id = warehouse_id
+                .ok_or_else(|| {
+                    DatabaseIntegrityError::new(
+                        "WarehouseId is missing for namespace deletion batch task.",
+                    )
+                })
+                .map(WarehouseId::from)?;
+            let batch_id = entity_id
+                .ok_or_else(|| {
+                    DatabaseIntegrityError::new(
+                        "EntityId is missing for namespace deletion batch task.",
+                    )
+                })
+                .map(NamespaceDeletionBatchId::from)?;
+            if entity_name.is_some() {
+                return Err(DatabaseIntegrityError::new(
+                    "EntityName is set for namespace deletion batch task.",
+                ));
+            }
+            Ok(TaskEntity::NamespaceDeletionBatch {
+                warehouse_id,
+                batch_id,
+                root_namespace: None,
+            })
+        }
     }
 }
 
@@ -426,7 +465,9 @@ impl TaskInsertColumns {
                         )
                     })?,
                 ),
-                TaskEntity::Project | TaskEntity::Warehouse { .. } => None,
+                TaskEntity::Project
+                | TaskEntity::Warehouse { .. }
+                | TaskEntity::NamespaceDeletionBatch { .. } => None,
             };
             columns.task_ids.push(Uuid::now_v7());
             columns
@@ -581,7 +622,9 @@ pub(crate) async fn queue_task_batch(
                     TaskEntityTypeDB::GenericTable => Some(WarehouseTaskEntityId::GenericTable {
                         generic_table_id: record.entity_id.unwrap().into(),
                     }),
-                    TaskEntityTypeDB::Project | TaskEntityTypeDB::Warehouse => None,
+                    TaskEntityTypeDB::Project
+                    | TaskEntityTypeDB::Warehouse
+                    | TaskEntityTypeDB::NamespaceDeletionBatch => None,
                 },
             })
             .collect_vec()
@@ -2120,6 +2163,56 @@ mod test {
         .unwrap();
 
         assert_ne!(id, id3);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_task_entity_round_trips_namespace_deletion_batch(pool: PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+        let (warehouse_id, project_id) = setup_warehouse(pool.clone()).await;
+        let batch_id = lakekeeper::service::NamespaceDeletionBatchId::new_random();
+        let tq_name = generate_tq_name();
+
+        let queued = queue_task(
+            &mut conn,
+            &tq_name,
+            None,
+            project_id,
+            None,
+            Some(serde_json::json!({"format_version": 1})),
+            TaskEntity::NamespaceDeletionBatch {
+                warehouse_id,
+                batch_id,
+                root_namespace: None,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("task should be queued");
+
+        let picked = pick_task(&pool, &tq_name, &[], DEFAULT_MAX_TIME_SINCE_LAST_HEARTBEAT)
+            .await
+            .unwrap()
+            .expect("queued task should be picked");
+
+        assert_eq!(picked.id.task_id, queued);
+        assert_eq!(picked.task_metadata.schedule_id, None);
+        assert_eq!(
+            picked.task_metadata.entity,
+            TaskEntity::NamespaceDeletionBatch {
+                warehouse_id,
+                batch_id,
+                root_namespace: None,
+            }
+        );
+
+        let error = task_entity_from_db(
+            TaskEntityTypeDB::NamespaceDeletionBatch,
+            Some(*warehouse_id),
+            Some(*batch_id),
+            Some(vec!["not-allowed".to_string()]),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("EntityName"));
     }
 
     #[lakekeeper_storage_postgres::db_test]

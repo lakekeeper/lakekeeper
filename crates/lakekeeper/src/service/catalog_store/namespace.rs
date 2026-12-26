@@ -13,9 +13,9 @@ use crate::{
     api::iceberg::v1::{PaginatedMapping, namespace::NamespaceDropFlags},
     service::{
         CachePolicy, CatalogBackendError, CatalogStore, CommittedReads, InternalParseLocationError,
-        InvalidPaginationToken, ListNamespacesQuery, NamespaceId, SerializationError,
-        StateOrTransaction, StateOrTransactionEnum, TableIdent, TabularId, Transaction,
-        WarehouseIdNotFound, WriteTransaction,
+        InvalidPaginationToken, ListNamespacesQuery, NamespaceDeletionBatchId, NamespaceId,
+        SerializationError, StateOrTransaction, StateOrTransactionEnum, TableIdent, TabularId,
+        Transaction, WarehouseIdNotFound, WriteTransaction,
         cache_invalidation::{CacheDomain, CacheKey},
         define_transparent_error, define_version_newtype,
         events::impl_authorization_failure_source,
@@ -174,6 +174,71 @@ impl NamespaceWithParent {
     pub fn is_root(&self) -> bool {
         self.parent.is_none()
     }
+}
+
+/// Which namespace rows a lookup or list sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceRowScope {
+    /// Live rows only; a soft-deleted namespace is invisible.
+    Live,
+    /// Live and soft-deleted rows.
+    LiveOrDeleted,
+    /// Soft-deleted rows only.
+    DeletedOnly,
+}
+
+impl NamespaceRowScope {
+    /// Whether the scope sees soft-deleted rows.
+    #[must_use]
+    pub fn includes_deleted(self) -> bool {
+        matches!(self, Self::LiveOrDeleted | Self::DeletedOnly)
+    }
+
+    /// Whether the scope sees only soft-deleted rows.
+    #[must_use]
+    pub fn only_deleted(self) -> bool {
+        matches!(self, Self::DeletedOnly)
+    }
+}
+
+/// The state of a namespace deletion batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceDeletionBatchState {
+    Pending,
+    Expiring,
+}
+
+/// The row owning one namespace soft-deletion batch.
+#[derive(Debug, Clone)]
+pub struct NamespaceDeletionBatch {
+    pub batch_id: NamespaceDeletionBatchId,
+    pub warehouse_id: WarehouseId,
+    pub root_namespace_id: NamespaceId,
+    pub root_parent_namespace_id: Option<NamespaceId>,
+    pub deleted_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub purge: bool,
+    pub state: NamespaceDeletionBatchState,
+    pub task_id: Option<TaskId>,
+}
+
+/// A soft-deleted namespace with the batch data that describes its recovery window.
+#[derive(Debug, Clone)]
+pub struct DeletedNamespace {
+    pub namespace: Namespace,
+    pub batch_id: NamespaceDeletionBatchId,
+    pub root_namespace_id: NamespaceId,
+    pub deleted_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One namespace row in the deletion-aware reconcile snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceReconcileRow {
+    pub namespace_id: NamespaceId,
+    pub ident: NamespaceIdent,
+    pub parent: Option<NamespaceId>,
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -717,6 +782,143 @@ impl From<NamespaceBusy> for ErrorModel {
     }
 }
 
+define_simple_namespace_err!(NamespaceExpired, "Namespace with {namespace} has expired.");
+
+impl From<NamespaceExpired> for ErrorModel {
+    fn from(err: NamespaceExpired) -> Self {
+        ErrorModel::builder()
+            .r#type("NamespaceExpired")
+            .code(StatusCode::CONFLICT.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
+define_simple_namespace_err!(
+    NamespaceNameTaken,
+    "Namespace with {namespace} cannot be restored because its name is taken."
+);
+
+impl From<NamespaceNameTaken> for ErrorModel {
+    fn from(err: NamespaceNameTaken) -> Self {
+        ErrorModel::builder()
+            .r#type("NamespaceNameTaken")
+            .code(StatusCode::CONFLICT.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
+define_simple_namespace_err!(
+    NamespaceAncestorNotLive,
+    "Namespace with {namespace} cannot be restored because its ancestor is not live."
+);
+
+impl From<NamespaceAncestorNotLive> for ErrorModel {
+    fn from(err: NamespaceAncestorNotLive) -> Self {
+        ErrorModel::builder()
+            .r#type("NamespaceAncestorNotLive")
+            .code(StatusCode::CONFLICT.as_u16())
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
+/// Failure of an atomic namespace undrop.
+#[derive(thiserror::Error, Debug)]
+pub enum UndropNamespacesError {
+    #[error(transparent)]
+    CatalogBackendError(CatalogBackendError),
+    #[error(transparent)]
+    Missing(NamespaceNotFound),
+    #[error(transparent)]
+    Expired(NamespaceExpired),
+    #[error(transparent)]
+    NameTaken(NamespaceNameTaken),
+    #[error(transparent)]
+    AncestorNotLive(NamespaceAncestorNotLive),
+    #[error(transparent)]
+    Busy(NamespaceBusy),
+    #[error(transparent)]
+    InvalidNamespaceIdentifier(InvalidNamespaceIdentifier),
+}
+
+impl UndropNamespacesError {
+    #[must_use]
+    pub fn append_detail(mut self, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        match &mut self {
+            Self::CatalogBackendError(e) => e.append_detail_mut(detail),
+            Self::Missing(e) => e.append_detail_mut(detail),
+            Self::Expired(e) => e.append_detail_mut(detail),
+            Self::NameTaken(e) => e.append_detail_mut(detail),
+            Self::AncestorNotLive(e) => e.append_detail_mut(detail),
+            Self::Busy(e) => e.append_detail_mut(detail),
+            Self::InvalidNamespaceIdentifier(e) => e.append_detail_mut(detail),
+        }
+        self
+    }
+}
+
+impl From<CatalogBackendError> for UndropNamespacesError {
+    fn from(e: CatalogBackendError) -> Self {
+        Self::CatalogBackendError(e)
+    }
+}
+impl From<NamespaceNotFound> for UndropNamespacesError {
+    fn from(e: NamespaceNotFound) -> Self {
+        Self::Missing(e)
+    }
+}
+impl From<NamespaceExpired> for UndropNamespacesError {
+    fn from(e: NamespaceExpired) -> Self {
+        Self::Expired(e)
+    }
+}
+impl From<NamespaceNameTaken> for UndropNamespacesError {
+    fn from(e: NamespaceNameTaken) -> Self {
+        Self::NameTaken(e)
+    }
+}
+impl From<NamespaceAncestorNotLive> for UndropNamespacesError {
+    fn from(e: NamespaceAncestorNotLive) -> Self {
+        Self::AncestorNotLive(e)
+    }
+}
+impl From<NamespaceBusy> for UndropNamespacesError {
+    fn from(e: NamespaceBusy) -> Self {
+        Self::Busy(e)
+    }
+}
+impl From<InvalidNamespaceIdentifier> for UndropNamespacesError {
+    fn from(e: InvalidNamespaceIdentifier) -> Self {
+        Self::InvalidNamespaceIdentifier(e)
+    }
+}
+
+impl From<UndropNamespacesError> for ErrorModel {
+    fn from(err: UndropNamespacesError) -> Self {
+        match err {
+            UndropNamespacesError::CatalogBackendError(e) => e.into(),
+            UndropNamespacesError::Missing(e) => e.into(),
+            UndropNamespacesError::Expired(e) => e.into(),
+            UndropNamespacesError::NameTaken(e) => e.into(),
+            UndropNamespacesError::AncestorNotLive(e) => e.into(),
+            UndropNamespacesError::Busy(e) => e.into(),
+            UndropNamespacesError::InvalidNamespaceIdentifier(e) => e.into(),
+        }
+    }
+}
+
+impl From<UndropNamespacesError> for iceberg_ext::catalog::rest::IcebergErrorResponse {
+    fn from(err: UndropNamespacesError) -> Self {
+        ErrorModel::from(err).into()
+    }
+}
+
 // --------------------------- Update Properties Error ---------------------------
 define_transparent_error! {
     pub enum CatalogUpdateNamespacePropertiesError,
@@ -849,6 +1051,33 @@ fn build_namespace_hierarchy_from_vec(
         .iter()
         .max_by_key(|ns| ns.canonical_ident().len())?;
     Some(build_namespace_hierarchy(target_namespace, &parent_lookup))
+}
+
+/// Builds the hierarchy of `leaf_id` from loaded rows, stopping when a parent is absent. A
+/// deleted namespace's root may have an absent parent, so the chain need not reach the
+/// warehouse root.
+pub(crate) fn build_namespace_hierarchy_for_id(
+    namespaces: &HashMap<NamespaceId, NamespaceWithParent>,
+    leaf_id: NamespaceId,
+) -> Option<NamespaceHierarchy> {
+    let leaf = namespaces.get(&leaf_id)?.clone();
+    let mut parents = Vec::new();
+    let mut seen = HashSet::from([leaf_id]);
+    let mut current_parent_id = leaf.parent_namespaces_id();
+    while let Some(parent_id) = current_parent_id {
+        let Some(parent) = namespaces.get(&parent_id) else {
+            break;
+        };
+        if !seen.insert(parent_id) {
+            break;
+        }
+        parents.push(parent.clone());
+        current_parent_id = parent.parent_namespaces_id();
+    }
+    Some(NamespaceHierarchy {
+        namespace: leaf,
+        parents,
+    })
 }
 
 /// Serve a single namespace from cache, applying the caller's case for by-name
@@ -1307,6 +1536,40 @@ where
         .map(|(namespaces, _)| namespaces)
     }
 
+    /// Get all namespaces in `scope`, including their parents.
+    ///
+    /// Only [`NamespaceRowScope::Live`] reads through and fills the shared namespace cache.
+    /// Scopes that include soft-deleted rows read from the store directly: a deleted row is
+    /// never inserted into the shared cache.
+    async fn get_namespaces_by_id_in_scope<'a, SOT>(
+        warehouse_id: WarehouseId,
+        namespaces: &[NamespaceId],
+        scope: NamespaceRowScope,
+        mut state_or_transaction: SOT,
+    ) -> Result<HashMap<NamespaceId, NamespaceWithParent>, CatalogGetNamespaceError>
+    where
+        SOT: StateOrTransaction<
+                Self::State,
+                <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+            >,
+    {
+        if scope == NamespaceRowScope::Live {
+            return Self::get_namespaces_by_id(warehouse_id, namespaces, state_or_transaction)
+                .await;
+        }
+        let found = Self::get_namespaces_by_id_in_scope_impl(
+            warehouse_id,
+            namespaces,
+            scope,
+            &mut state_or_transaction,
+        )
+        .await?;
+        Ok(found
+            .into_iter()
+            .map(|namespace| (namespace.namespace_id(), namespace))
+            .collect())
+    }
+
     /// The namespaces `namespaces` names, with their parents, and the id each name found. A
     /// name that finds no namespace has no id. Several names may find one namespace, such as
     /// `Sales` and `sales`.
@@ -1495,6 +1758,15 @@ where
         namespace_cache_insert_multiple(namespaces_for_cache).await;
 
         Ok(list_response)
+    }
+
+    /// Every namespace of the warehouse, live and soft-deleted, with the parent used to place
+    /// it in the hierarchy for reconciliation.
+    async fn list_namespaces_for_reconcile_snapshot<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Vec<NamespaceReconcileRow>, CatalogListNamespaceError> {
+        Self::list_namespaces_for_reconcile_snapshot_impl(warehouse_id, transaction).await
     }
 
     async fn create_namespace<'a>(

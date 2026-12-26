@@ -53,7 +53,8 @@
                 "role",
                 "user",
                 "server",
-                "generic-table"
+                "generic-table",
+                "namespace-deletion-batch"
               ]
             }
           }

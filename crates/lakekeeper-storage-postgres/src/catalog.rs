@@ -45,24 +45,25 @@ use lakekeeper::{
         ListTagAttachmentsError, ListTagAttachmentsResponse, ListTagDefinitionsError,
         ListTagDefinitionsResponse, ListUserRoleAssignmentsResult, LoadGenericTableError,
         LoadTableError, LoadTableResponse, LoadViewError, ManagedBy, MarkTabularAsDeletedError,
-        MovedNamespace, NamespaceDropInfo, NamespaceId, NamespaceWithParent, ProjectId,
-        ReboundRole, RemoveRoleMembersError, RemoveRoleMembersResult, RemoveTagError,
-        RemoveUserRoleAssignmentsError, RemoveUserRoleAssignmentsResult, RenameTabularError,
-        RenamedWarehouse, ResolveTasksError, ResolvedTask, ResolvedWarehouse, Result,
-        RevokeSubtreeGrantsStoreError, Role, RoleId, RoleIdent, RoleMemberKind,
-        RoleMembershipDirection, RoleMembershipEntry, RoleProviderId, SearchRoleResponse,
-        SearchRolesError, SearchTabularError, ServerId, ServerInfo, SetTabularProtectionError,
-        SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
-        SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
-        StagedTableId, SyncFor, SyncRoleMembersError, SyncRoleMembersResult,
-        SyncUserRoleAssignmentsError, SyncUserRoleAssignmentsResult, TableCommit, TableCreation,
-        TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags, Tag,
-        TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource, TagTarget,
-        TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles,
-        UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
-        UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
-        UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
-        ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
+        MovedNamespace, NamespaceDropInfo, NamespaceId, NamespaceReconcileRow, NamespaceRowScope,
+        NamespaceWithParent, ProjectId, ReboundRole, RemoveRoleMembersError,
+        RemoveRoleMembersResult, RemoveTagError, RemoveUserRoleAssignmentsError,
+        RemoveUserRoleAssignmentsResult, RenameTabularError, RenamedWarehouse, ResolveTasksError,
+        ResolvedTask, ResolvedWarehouse, Result, RevokeSubtreeGrantsStoreError, Role, RoleId,
+        RoleIdent, RoleMemberKind, RoleMembershipDirection, RoleMembershipEntry, RoleProviderId,
+        SearchRoleResponse, SearchRolesError, SearchTabularError, ServerId, ServerInfo,
+        SetTabularProtectionError, SetWarehouseDeletionProfileError,
+        SetWarehouseFormatVersionPolicyError, SetWarehouseManagedByError,
+        SetWarehouseProtectedError, SetWarehouseStatusError, StagedTableId, SyncFor,
+        SyncRoleMembersError, SyncRoleMembersResult, SyncUserRoleAssignmentsError,
+        SyncUserRoleAssignmentsResult, TableCommit, TableCreation, TableId, TableIdent, TableInfo,
+        TabularId, TabularIdentBorrowed, TabularListFlags, Tag, TagAttachmentFilter, TagDefinition,
+        TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, TagsToRead, TaskDetails,
+        TaskList, Transaction, UniqueMembers, UniqueRoles, UpdateRoleError,
+        UpdateTagDefinitionError, UpdateTagDefinitionRequest, UpdateWarehouseStorageProfileError,
+        UpdatedNamespaceProperties, UpdatedWarehouseStorage, UserMembershipEntry, UserUpsertMode,
+        ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
+        WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
             AppliedGrants, GrantCandidate, GrantFilter, GrantResource, GrantRevokeCandidates,
@@ -128,7 +129,10 @@ use super::{
 };
 use crate::{
     endpoint_statistics::list::list_statistics,
-    namespace::{get_namespaces_by_id, get_namespaces_by_name, set_namespace_protected},
+    namespace::{
+        get_namespaces_by_id, get_namespaces_by_id_in_scope, get_namespaces_by_name,
+        list_namespaces_for_reconcile_snapshot, set_namespace_protected,
+    },
     role::{search_role, update_role_source_system},
     tabular::{
         clear_tabular_deleted_at, clear_tabular_deleted_at_for_tasks, drop_tabular,
@@ -247,6 +251,41 @@ impl CatalogStore for super::PostgresBackend {
                 get_namespaces_by_id(warehouse_id, namespaces, &mut ***transaction).await
             }
         }
+    }
+
+    async fn get_namespaces_by_id_in_scope_impl<'a, 'b, SOT>(
+        warehouse_id: WarehouseId,
+        namespaces: &[NamespaceId],
+        scope: NamespaceRowScope,
+        state_or_transaction: &'b mut SOT,
+    ) -> std::result::Result<Vec<NamespaceWithParent>, CatalogGetNamespaceError>
+    where
+        SOT: lakekeeper::service::StateOrTransaction<
+                Self::State,
+                <Self::Transaction as lakekeeper::service::Transaction<Self::State>>::Transaction<
+                    'a,
+                >,
+            >,
+        'a: 'b,
+    {
+        use lakekeeper::service::StateOrTransactionEnum;
+        match state_or_transaction.as_enum_mut() {
+            StateOrTransactionEnum::State(state) => {
+                get_namespaces_by_id_in_scope(warehouse_id, namespaces, scope, &state.read_pool())
+                    .await
+            }
+            StateOrTransactionEnum::Transaction(transaction) => {
+                get_namespaces_by_id_in_scope(warehouse_id, namespaces, scope, &mut ***transaction)
+                    .await
+            }
+        }
+    }
+
+    async fn list_namespaces_for_reconcile_snapshot_impl<'a>(
+        warehouse_id: WarehouseId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Vec<NamespaceReconcileRow>, CatalogListNamespaceError> {
+        list_namespaces_for_reconcile_snapshot(warehouse_id, transaction).await
     }
 
     async fn get_namespaces_by_ident_impl<'a, 'b, SOT>(

@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH live_parents AS (\n            SELECT n.namespace_id, p.namespace_id AS parent_id\n            FROM namespace n\n            LEFT JOIN namespace p\n              ON p.warehouse_id = n.warehouse_id\n             AND p.deleted_at IS NULL\n             AND array_length(n.namespace_name, 1) > 1\n             AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1]\n            WHERE n.warehouse_id = $1 AND n.deleted_at IS NULL\n        ),\n        deleted_parents AS (\n            SELECT\n                n.namespace_id,\n                CASE\n                    WHEN n.namespace_id = b.root_namespace_id THEN b.root_parent_namespace_id\n                    ELSE p.namespace_id\n                END AS parent_id\n            FROM namespace n\n            JOIN namespace_deletion_batch b ON b.batch_id = n.deletion_batch_id\n            LEFT JOIN namespace p\n              ON p.warehouse_id = n.warehouse_id\n             AND p.deletion_batch_id = n.deletion_batch_id\n             AND n.namespace_id <> b.root_namespace_id\n             AND array_length(n.namespace_name, 1) > 1\n             AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1]\n            WHERE n.warehouse_id = $1 AND n.deleted_at IS NOT NULL\n        ),\n        parents AS (\n            SELECT namespace_id, parent_id FROM live_parents\n            UNION ALL\n            SELECT namespace_id, parent_id FROM deleted_parents\n        )\n        SELECT\n            n.namespace_id,\n            n.namespace_name as \"namespace_name: Vec<String>\",\n            p.parent_id,\n            (n.deleted_at IS NOT NULL) as \"deleted!\"\n        FROM namespace n\n        INNER JOIN warehouse w ON w.warehouse_id = $1\n        LEFT JOIN parents p ON p.namespace_id = n.namespace_id\n        WHERE n.warehouse_id = $1\n          AND w.status = 'active'\n        ORDER BY (n.deleted_at IS NOT NULL), n.namespace_id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "namespace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "namespace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "namespace_name: Vec<String>",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "namespace_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "parent_id",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "deleted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "1b53a9d847ec5078129e448395d07ea26c6a4671035fb055c3955c5a5850d0a3"
+}

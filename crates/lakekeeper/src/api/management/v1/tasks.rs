@@ -164,7 +164,8 @@ impl TryFrom<TaskInfo> for WarehouseTaskInfo {
                     None,
                 ));
             }
-            TaskEntity::Warehouse { warehouse_id } => (warehouse_id, None),
+            TaskEntity::Warehouse { warehouse_id }
+            | TaskEntity::NamespaceDeletionBatch { warehouse_id, .. } => (warehouse_id, None),
             TaskEntity::EntityInWarehouse {
                 warehouse_id,
                 entity_id,
@@ -1342,6 +1343,14 @@ async fn authorize_control_tasks<A: Authorizer + Clone, C: CatalogStore, S: Secr
                 tasks.push(RequestedTask::Refused(refusal.into()));
                 continue;
             }
+            Some(ResolvedTaskEntity::NamespaceDeletionBatch(batch)) => {
+                let refusal = AuthZWarehouseActionForbidden::new(
+                    batch.warehouse_id,
+                    &CONTROL_TASK_WAREHOUSE_PERMISSION,
+                );
+                tasks.push(RequestedTask::Refused(refusal.into()));
+                continue;
+            }
             Some(ResolvedTaskEntity::Project) => {
                 return Err(AuthZError::ProjectIdMissing(ProjectIdMissing));
             }
@@ -1439,7 +1448,9 @@ async fn check_control_tasks_authorization<
                     ResolvedTaskEntity::GenericTable(g) => {
                         Some(TabularId::GenericTable(g.generic_table_id))
                     }
-                    ResolvedTaskEntity::Warehouse(_) | ResolvedTaskEntity::Project => None, // Project not returned due to scope
+                    ResolvedTaskEntity::Warehouse(_)
+                    | ResolvedTaskEntity::Project
+                    | ResolvedTaskEntity::NamespaceDeletionBatch(_) => None, // Project not returned due to scope
                 };
                 tabular_id.map(|tabular_id| (resolved_task.task_id, tabular_id))
             } else {

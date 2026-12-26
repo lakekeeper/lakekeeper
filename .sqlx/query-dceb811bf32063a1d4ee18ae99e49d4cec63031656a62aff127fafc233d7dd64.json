@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT namespace_id, namespace_name\n            FROM namespace\n            WHERE warehouse_id = $1 AND namespace_name = $2\n            FOR KEY SHARE\n            ",
+  "query": "\n            SELECT namespace_id, namespace_name\n            FROM namespace\n            WHERE warehouse_id = $1 AND namespace_name = $2 AND deleted_at IS NULL\n            FOR KEY SHARE\n            ",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       false
     ]
   },
-  "hash": "8dd220f88a5c2152174cf325d95a9730623059a41131bf63779d3ced22314463"
+  "hash": "dceb811bf32063a1d4ee18ae99e49d4cec63031656a62aff127fafc233d7dd64"
 }

@@ -1,4 +1,8 @@
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::Arc,
+};
 
 use iceberg::TableIdent;
 use itertools::izip;
@@ -16,8 +20,9 @@ use lakekeeper::{
         NamespaceAlreadyExists, NamespaceBusy, NamespaceCannotMoveIntoSelf, NamespaceDropInfo,
         NamespaceHasChildren, NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent,
         NamespaceNotEmpty, NamespaceNotFound, NamespacePropertiesSerializationError,
-        NamespaceProtected, NamespaceWithParent, Result, SerializationError, TabularId,
-        UpdatedNamespaceProperties, WarehouseIdNotFound, storage::join_location, tasks::TaskId,
+        NamespaceProtected, NamespaceReconcileRow, NamespaceRowScope, NamespaceWithParent, Result,
+        SerializationError, TabularId, UpdatedNamespaceProperties, WarehouseIdNotFound,
+        storage::join_location, tasks::TaskId,
     },
 };
 use lakekeeper_io::Location;
@@ -131,6 +136,193 @@ impl NamespaceWithParentVersionRow {
     }
 }
 
+fn namespace_scope_code(scope: NamespaceRowScope) -> i32 {
+    match scope {
+        NamespaceRowScope::Live => 0,
+        NamespaceRowScope::LiveOrDeleted => 1,
+        NamespaceRowScope::DeletedOnly => 2,
+    }
+}
+
+/// Keeps only rows that form a complete live chain to a warehouse-root namespace. A live row
+/// whose parent is absent (for example because the parent is soft-deleted) is dropped so it is
+/// never served or cached as a top-level namespace.
+fn complete_live_namespaces(rows: Vec<NamespaceWithParent>) -> Vec<NamespaceWithParent> {
+    fn is_complete(
+        id: NamespaceId,
+        by_id: &HashMap<NamespaceId, &NamespaceWithParent>,
+        cache: &mut HashMap<NamespaceId, bool>,
+        visiting: &mut HashSet<NamespaceId>,
+    ) -> bool {
+        if let Some(result) = cache.get(&id) {
+            return *result;
+        }
+        if !visiting.insert(id) {
+            return false;
+        }
+        let result = match by_id.get(&id) {
+            None => false,
+            Some(namespace) => match namespace.parent {
+                None => namespace.canonical_ident().len() == 1,
+                Some((parent_id, expected_version)) => {
+                    by_id.get(&parent_id).is_some_and(|parent| {
+                        let child_parts: &[String] = namespace.canonical_ident().as_ref();
+                        let parent_parts: &[String] = parent.canonical_ident().as_ref();
+                        parent.version() >= expected_version
+                            && parent_parts.len() + 1 == child_parts.len()
+                            && child_parts[..parent_parts.len()] == *parent_parts
+                            && is_complete(parent_id, by_id, cache, visiting)
+                    })
+                }
+            },
+        };
+        visiting.remove(&id);
+        cache.insert(id, result);
+        result
+    }
+
+    let by_id: HashMap<NamespaceId, &NamespaceWithParent> = rows
+        .iter()
+        .map(|namespace| (namespace.namespace_id(), namespace))
+        .collect();
+    let mut cache = HashMap::new();
+    let mut visiting = HashSet::new();
+    for namespace in &rows {
+        let _ = is_complete(namespace.namespace_id(), &by_id, &mut cache, &mut visiting);
+    }
+    rows.into_iter()
+        .filter(|namespace| {
+            cache
+                .get(&namespace.namespace_id())
+                .copied()
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)] // One SQL statement reads the scoped hierarchy and its parents.
+pub(crate) async fn get_namespaces_by_id_in_scope<
+    'c,
+    'e: 'c,
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+>(
+    warehouse_id: WarehouseId,
+    namespace_ids: &[NamespaceId],
+    scope: NamespaceRowScope,
+    connection: E,
+) -> std::result::Result<Vec<NamespaceWithParent>, CatalogGetNamespaceError> {
+    let rows = sqlx::query_as!(
+        NamespaceWithParentVersionRow,
+        r#"
+        WITH RECURSIVE selected AS (
+            SELECT
+                n.namespace_id,
+                n.namespace_name,
+                n.warehouse_id,
+                n.protected,
+                n.namespace_properties,
+                n.created_at,
+                n.updated_at,
+                n.version,
+                n.deleted_at,
+                n.deletion_batch_id
+            FROM namespace n
+            INNER JOIN warehouse w ON w.warehouse_id = $1
+            WHERE n.warehouse_id = $1
+              AND w.status = 'active'
+              AND n.namespace_id = ANY($2)
+              AND (
+                ($3::int = 0 AND n.deleted_at IS NULL)
+                OR $3::int = 1
+                OR ($3::int = 2 AND n.deleted_at IS NOT NULL)
+              )
+            UNION
+            SELECT
+                p.namespace_id,
+                p.namespace_name,
+                p.warehouse_id,
+                p.protected,
+                p.namespace_properties,
+                p.created_at,
+                p.updated_at,
+                p.version,
+                p.deleted_at,
+                p.deletion_batch_id
+            FROM selected n
+            LEFT JOIN namespace_deletion_batch b ON b.batch_id = n.deletion_batch_id
+            INNER JOIN namespace p ON p.warehouse_id = n.warehouse_id
+              AND (
+                (n.deleted_at IS NULL
+                  AND array_length(n.namespace_name, 1) > 1
+                  AND p.deleted_at IS NULL
+                  AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1])
+                OR (n.deleted_at IS NOT NULL
+                  AND n.namespace_id <> b.root_namespace_id
+                  AND p.deletion_batch_id = n.deletion_batch_id
+                  AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1])
+                OR (n.deleted_at IS NOT NULL
+                  AND n.namespace_id = b.root_namespace_id
+                  AND p.namespace_id = b.root_parent_namespace_id)
+              )
+              AND (
+                ($3::int = 0 AND p.deleted_at IS NULL)
+                OR $3::int = 1
+                OR ($3::int = 2 AND p.deleted_at IS NOT NULL)
+              )
+        )
+        SELECT
+            n.namespace_id as "namespace_id!",
+            n.namespace_name as "namespace_name!: Vec<String>",
+            -- Id-based lookup: no user-requested name, return canonical.
+            n.namespace_name as "requested_name!: Vec<String>",
+            n.warehouse_id as "warehouse_id!",
+            n.protected as "protected!",
+            n.namespace_properties as "properties!: Json<Option<HashMap<String, String>>>",
+            n.created_at as "created_at!",
+            n.updated_at,
+            n.version as "version!",
+            p.namespace_id as "parent_namespace_id?",
+            p.version as "parent_version?"
+        FROM selected n
+        LEFT JOIN namespace_deletion_batch b ON b.batch_id = n.deletion_batch_id
+        LEFT JOIN selected p ON
+            (n.deleted_at IS NULL
+              AND p.deleted_at IS NULL
+              AND array_length(n.namespace_name, 1) > 1
+              AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1])
+            OR (n.deleted_at IS NOT NULL
+              AND b.root_namespace_id IS DISTINCT FROM n.namespace_id
+              AND p.deletion_batch_id = n.deletion_batch_id
+              AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1])
+            OR (n.deleted_at IS NOT NULL
+              AND n.namespace_id = b.root_namespace_id
+              AND p.namespace_id = b.root_parent_namespace_id)
+        ORDER BY n.deleted_at DESC NULLS LAST, n.namespace_id ASC
+        "#,
+        *warehouse_id,
+        &namespace_ids
+            .iter()
+            .copied()
+            .map(Into::into)
+            .collect::<Vec<Uuid>>(),
+        namespace_scope_code(scope),
+    )
+    .fetch_all(connection)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    let namespaces = rows
+        .into_iter()
+        .map(|row| row.into_namespace_with_parent_version(warehouse_id))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(CatalogGetNamespaceError::from)?;
+    Ok(if scope == NamespaceRowScope::Live {
+        complete_live_namespaces(namespaces)
+    } else {
+        namespaces
+    })
+}
+
 pub(crate) async fn get_namespaces_by_id<
     'c,
     'e: 'c,
@@ -140,62 +332,13 @@ pub(crate) async fn get_namespaces_by_id<
     namespace_ids: &[NamespaceId],
     connection: E,
 ) -> std::result::Result<Vec<NamespaceWithParent>, CatalogGetNamespaceError> {
-    let rows = sqlx::query_as!(
-        NamespaceWithParentVersionRow,
-        r#"
-        with selected_ns as (
-            select namespace_name
-            from namespace
-            where warehouse_id = $1 AND namespace_id = ANY($2)
-        ),
-        parent_paths as (
-            SELECT DISTINCT namespace_name[1:generate_series(1, array_length(namespace_name, 1))] as parent_name
-            FROM selected_ns
-        ),
-        relevant_namespaces AS (
-            SELECT
-                n.namespace_id,
-                n.namespace_name,
-                n.warehouse_id,
-                n.protected,
-                n.namespace_properties,
-                n.created_at,
-                n.updated_at,
-                n.version
-            FROM namespace n
-            INNER JOIN warehouse w ON w.warehouse_id = $1
-            WHERE n.warehouse_id = $1
-            AND w.status = 'active'
-            AND n.namespace_name IN (SELECT parent_name FROM parent_paths)
-        )
-        SELECT
-                n.namespace_id,
-                n.namespace_name as "namespace_name: Vec<String>",
-                -- Id-based lookup: no user-requested name, return canonical.
-                n.namespace_name as "requested_name!: Vec<String>",
-                n.warehouse_id,
-                n.protected,
-                n.namespace_properties as "properties: Json<Option<HashMap<String, String>>>",
-                n.created_at,
-                n.updated_at,
-                n.version,
-                p.namespace_id as "parent_namespace_id?",
-                p.version as "parent_version?"
-        FROM relevant_namespaces n
-        LEFT JOIN relevant_namespaces p ON array_length(n.namespace_name, 1) = array_length(p.namespace_name, 1) + 1
-            AND n.namespace_name[1:array_length(p.namespace_name, 1)] = p.namespace_name
-        "#,
-        *warehouse_id,
-        &namespace_ids.iter().copied().map(Into::into).collect::<Vec<Uuid>>()
+    get_namespaces_by_id_in_scope(
+        warehouse_id,
+        namespace_ids,
+        NamespaceRowScope::Live,
+        connection,
     )
-    .fetch_all(connection)
     .await
-    .map_err(DBErrorHandler::into_catalog_backend_error)?;
-
-    rows.into_iter()
-        .map(|row| row.into_namespace_with_parent_version(warehouse_id))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
 }
 
 pub(crate) async fn get_namespaces_by_name<
@@ -234,7 +377,9 @@ pub(crate) async fn get_namespaces_by_name<
         selected_ns as (
             select namespace_name
             from namespace
-            where warehouse_id = $1 AND namespace_name = ANY(SELECT namespace_name FROM requested_namespaces)
+            where warehouse_id = $1
+              AND deleted_at IS NULL
+              AND namespace_name = ANY(SELECT namespace_name FROM requested_namespaces)
         ),
         parent_paths as (
             SELECT DISTINCT namespace_name[1:generate_series(1, array_length(namespace_name, 1))] as parent_name
@@ -254,6 +399,7 @@ pub(crate) async fn get_namespaces_by_name<
             INNER JOIN warehouse w ON w.warehouse_id = $1
             WHERE n.warehouse_id = $1
             AND w.status = 'active'
+            AND n.deleted_at IS NULL
             -- Every `parent_paths` entry is a prefix of a stored name that matched a
             -- requested one, so it is also a `requested_parent_paths` entry and this
             -- conjunct removes no rows. It is here because the planner can estimate
@@ -293,10 +439,11 @@ pub(crate) async fn get_namespaces_by_name<
     .await
     .map_err(DBErrorHandler::into_catalog_backend_error)?;
 
-    rows.into_iter()
+    let namespaces = rows
+        .into_iter()
         .map(|row| row.into_namespace_with_parent_version(warehouse_id))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(complete_live_namespaces(namespaces))
 }
 
 struct ListNamespaceRow {
@@ -426,6 +573,7 @@ pub(crate) async fn list_namespaces(
                 INNER JOIN warehouse w ON w.warehouse_id = $1
                 WHERE n.warehouse_id = $1
                 AND w.status = 'active'
+                AND n.deleted_at IS NULL
                 AND n.depth = $2 + 1
                 AND "namespace_name"[1:$2] = $3
                 --- PAGINATION
@@ -451,6 +599,7 @@ pub(crate) async fn list_namespaces(
                     n.namespace_id in (SELECT namespace_id FROM list_entries) AS "include_in_list"
                 FROM namespace n
                 WHERE n.warehouse_id = $1
+                AND n.deleted_at IS NULL
                 AND n.namespace_name IN (SELECT parent_name FROM parent_paths)
             )
             SELECT
@@ -493,6 +642,7 @@ pub(crate) async fn list_namespaces(
                 FROM namespace n
                 INNER JOIN warehouse w ON w.warehouse_id = $1
                 WHERE n.warehouse_id = $1
+                AND n.deleted_at IS NULL
                 AND n.depth = 1
                 AND w.status = 'active'
                 AND ((n.created_at > $2 OR $2 IS NULL) OR (n.created_at = $2 AND n.namespace_id > $3))
@@ -517,6 +667,7 @@ pub(crate) async fn list_namespaces(
                     n.namespace_id in (SELECT namespace_id FROM list_entries) AS "include_in_list"
                 FROM namespace n
                 WHERE n.warehouse_id = $1
+                AND n.deleted_at IS NULL
                 AND n.namespace_name IN (SELECT parent_name FROM parent_paths)
             )
             SELECT
@@ -553,6 +704,88 @@ pub(crate) async fn list_namespaces(
     Ok(namespace_map)
 }
 
+#[derive(Debug)]
+struct NamespaceReconcileSnapshotRow {
+    namespace_id: NamespaceId,
+    namespace_name: Vec<String>,
+    parent_id: Option<Uuid>,
+    deleted: bool,
+}
+
+pub(crate) async fn list_namespaces_for_reconcile_snapshot(
+    warehouse_id: WarehouseId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<Vec<NamespaceReconcileRow>, CatalogListNamespaceError> {
+    let rows = sqlx::query_as!(
+        NamespaceReconcileSnapshotRow,
+        r#"
+        WITH live_parents AS (
+            SELECT n.namespace_id, p.namespace_id AS parent_id
+            FROM namespace n
+            LEFT JOIN namespace p
+              ON p.warehouse_id = n.warehouse_id
+             AND p.deleted_at IS NULL
+             AND array_length(n.namespace_name, 1) > 1
+             AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1]
+            WHERE n.warehouse_id = $1 AND n.deleted_at IS NULL
+        ),
+        deleted_parents AS (
+            SELECT
+                n.namespace_id,
+                CASE
+                    WHEN n.namespace_id = b.root_namespace_id THEN b.root_parent_namespace_id
+                    ELSE p.namespace_id
+                END AS parent_id
+            FROM namespace n
+            JOIN namespace_deletion_batch b ON b.batch_id = n.deletion_batch_id
+            LEFT JOIN namespace p
+              ON p.warehouse_id = n.warehouse_id
+             AND p.deletion_batch_id = n.deletion_batch_id
+             AND n.namespace_id <> b.root_namespace_id
+             AND array_length(n.namespace_name, 1) > 1
+             AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1]
+            WHERE n.warehouse_id = $1 AND n.deleted_at IS NOT NULL
+        ),
+        parents AS (
+            SELECT namespace_id, parent_id FROM live_parents
+            UNION ALL
+            SELECT namespace_id, parent_id FROM deleted_parents
+        )
+        SELECT
+            n.namespace_id,
+            n.namespace_name as "namespace_name: Vec<String>",
+            p.parent_id,
+            (n.deleted_at IS NOT NULL) as "deleted!"
+        FROM namespace n
+        INNER JOIN warehouse w ON w.warehouse_id = $1
+        LEFT JOIN parents p ON p.namespace_id = n.namespace_id
+        WHERE n.warehouse_id = $1
+          AND w.status = 'active'
+        ORDER BY (n.deleted_at IS NOT NULL), n.namespace_id
+        "#,
+        *warehouse_id,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    rows.into_iter()
+        .map(|row| {
+            Ok(NamespaceReconcileRow {
+                namespace_id: row.namespace_id,
+                ident: parse_namespace_identifier_from_vec(
+                    &row.namespace_name,
+                    warehouse_id,
+                    Some(row.namespace_id),
+                )?,
+                parent: row.parent_id.map(Into::into),
+                deleted: row.deleted,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, InvalidNamespaceIdentifier>>()
+        .map_err(Into::into)
+}
+
 /// The parent row a namespace is about to be written under, locked `FOR KEY SHARE` for the
 /// remainder of the transaction.
 #[derive(Debug)]
@@ -584,7 +817,7 @@ async fn lock_parent_namespace(
         r#"
             SELECT namespace_id, namespace_name
             FROM namespace
-            WHERE warehouse_id = $1 AND namespace_name = $2
+            WHERE warehouse_id = $1 AND namespace_name = $2 AND deleted_at IS NULL
             FOR KEY SHARE
             "#,
         *warehouse_id,
@@ -675,6 +908,7 @@ pub(crate) async fn create_namespace(
             WHERE warehouse_id = $1
             AND $6
             AND namespace_name = $5
+            AND deleted_at IS NULL
         )
         SELECT
             i.namespace_id as "namespace_id!",
@@ -812,9 +1046,10 @@ pub(crate) async fn move_namespace(
                 ON n.warehouse_id = w.warehouse_id AND w.status = 'active'
             LEFT JOIN namespace p
                 ON p.warehouse_id = n.warehouse_id
+                AND p.deleted_at IS NULL
                 AND array_length(n.namespace_name, 1) > 1
                 AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1]
-        WHERE n.warehouse_id = $1 AND n.namespace_id = $2
+        WHERE n.warehouse_id = $1 AND n.namespace_id = $2 AND n.deleted_at IS NULL
         FOR UPDATE OF n
         "#,
         *warehouse_id,
@@ -870,8 +1105,9 @@ pub(crate) async fn move_namespace(
     // rewrites only this row, so descendants would keep their old absolute paths and stop
     // resolving. Check if the moving/renaming namespace has children.
     //
-    // Any descendant counts, not just direct children. Descendants of P are contiguous in the
-    // `unique_namespace_per_warehouse` btree immediately after P.
+    // Any descendant counts, not just direct children. Descendants of P share P's
+    // `namespace_name` prefix and sort immediately after P in the
+    // `namespace_namespace_name_idx` btree.
     //
     // Deliberately a separate statement, issued only after the `FOR UPDATE` above returned:
     // under READ COMMITTED each statement takes a fresh snapshot, so a concurrent
@@ -884,6 +1120,7 @@ pub(crate) async fn move_namespace(
             SELECT namespace_name[1:$2] = $3
             FROM namespace
             WHERE warehouse_id = $1
+                AND deleted_at IS NULL
                 AND namespace_name > $3
             ORDER BY namespace_name
             LIMIT 1
@@ -961,9 +1198,10 @@ pub(crate) async fn move_namespace(
         .as_ref()
         .map(|r| r.namespace_name.as_slice());
 
-    // Collisions are caught by the `unique_namespace_per_warehouse` constraint rather
-    // than by a probe, so there is no window between checking and writing. Renaming a row
-    // to a name only it holds — e.g. a case-only rename — does not violate it.
+    // Collisions among live rows are caught by the partial `namespace_live_name_uq` index
+    // rather than by a probe, so there is no window between checking and writing. Renaming a
+    // row to a name only it holds — e.g. a case-only rename — does not violate it; a path
+    // held only by soft-deleted rows does not either.
     //
     // `version` and `updated_at` are set explicitly rather than left to the
     // `set_updated_at_and_increment_version` trigger: its `WHEN` clause compares
@@ -981,7 +1219,7 @@ pub(crate) async fn move_namespace(
             SET namespace_name = $3,
                 version = version + 1,
                 updated_at = now()
-            WHERE warehouse_id = $1 AND namespace_id = $2
+            WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL
             RETURNING
                 namespace_id,
                 namespace_name,
@@ -996,6 +1234,7 @@ pub(crate) async fn move_namespace(
             SELECT namespace_id, version
             FROM namespace
             WHERE warehouse_id = $1
+                AND deleted_at IS NULL
                 AND $5
                 AND namespace_name = $4
         )
@@ -1535,7 +1774,7 @@ pub(crate) async fn set_namespace_protected(
         WITH updated_ns AS (
             UPDATE namespace
             SET protected = $1
-            WHERE namespace_id = $2 AND warehouse_id IN (
+            WHERE namespace_id = $2 AND deleted_at IS NULL AND warehouse_id IN (
                 SELECT warehouse_id FROM warehouse WHERE status = 'active'
             )
             RETURNING
@@ -1554,6 +1793,7 @@ pub(crate) async fn set_namespace_protected(
                 p.version
             FROM updated_ns u
             INNER JOIN namespace p ON p.warehouse_id = u.warehouse_id
+                AND p.deleted_at IS NULL
                 AND p.namespace_name = u.namespace_name[1:array_length(u.namespace_name, 1) - 1]
             WHERE array_length(u.namespace_name, 1) > 1
         )
@@ -1612,6 +1852,7 @@ pub(crate) async fn update_namespace_properties(
         SELECT namespace_properties as "properties: Json<Option<HashMap<String, String>>>"
         FROM namespace
         WHERE warehouse_id = $1 AND namespace_id = $2
+        AND deleted_at IS NULL
         AND warehouse_id IN (
             SELECT warehouse_id FROM warehouse WHERE status = 'active'
         )
@@ -1637,7 +1878,7 @@ pub(crate) async fn update_namespace_properties(
                     ELSE '{}'::jsonb
                 END - $4::text[]
             ) || $3::jsonb
-            WHERE warehouse_id = $1 AND namespace_id = $2
+            WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL
             RETURNING
                 namespace_id,
                 namespace_name,
@@ -1654,6 +1895,7 @@ pub(crate) async fn update_namespace_properties(
                 p.version
             FROM updated_ns u
             INNER JOIN namespace p ON p.warehouse_id = u.warehouse_id
+                AND p.deleted_at IS NULL
                 AND p.namespace_name = u.namespace_name[1:array_length(u.namespace_name, 1) - 1]
             WHERE array_length(u.namespace_name, 1) > 1
         )
@@ -1755,6 +1997,359 @@ pub mod tests {
         transaction.commit().await.unwrap();
 
         response
+    }
+
+    async fn seed_namespace_deletion_batch(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        root_namespace_id: NamespaceId,
+        root_parent_namespace_id: Option<NamespaceId>,
+        namespace_ids: &[NamespaceId],
+        deleted_at: chrono::DateTime<chrono::Utc>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> lakekeeper::service::NamespaceDeletionBatchId {
+        let batch_id = lakekeeper::service::NamespaceDeletionBatchId::new_random();
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO namespace_deletion_batch (batch_id, warehouse_id, root_namespace_id, root_parent_namespace_id, deleted_at, expires_at, purge, state)
+             VALUES ($1, $2, $3, $4, $5, $6, false, 'pending')",
+        )
+        .bind(*batch_id)
+        .bind(*warehouse_id)
+        .bind(*root_namespace_id)
+        .bind(root_parent_namespace_id.map(|id| *id))
+        .bind(deleted_at)
+        .bind(expires_at)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2
+             WHERE warehouse_id = $3 AND namespace_id = ANY($4)",
+        )
+        .bind(deleted_at)
+        .bind(*batch_id)
+        .bind(*warehouse_id)
+        .bind(namespace_ids.iter().map(|id| **id).collect::<Vec<_>>())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        batch_id
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_soft_deleted_namespace_hidden_from_live_lookups_and_list(pool: sqlx::PgPool) {
+        use lakekeeper::service::NamespaceRowScope;
+
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let parent_ident = NamespaceIdent::from_vec(vec!["soft_parent".to_string()]).unwrap();
+        let child_ident =
+            NamespaceIdent::from_vec(vec!["soft_parent".to_string(), "soft_child".to_string()])
+                .unwrap();
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &parent_ident, None)
+            .await
+            .namespace_id();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+        let now = chrono::Utc::now();
+        let _batch_id = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            parent_id,
+            None,
+            &[parent_id, child_id],
+            now,
+            now + chrono::Duration::hours(1),
+        )
+        .await;
+
+        let live = PostgresBackend::get_namespaces_by_id_in_scope(
+            warehouse_id,
+            &[parent_id, child_id],
+            NamespaceRowScope::Live,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            live.is_empty(),
+            "deleted rows must be hidden from live scope: {live:?}"
+        );
+
+        let all = PostgresBackend::get_namespaces_by_id_in_scope(
+            warehouse_id,
+            &[parent_id, child_id],
+            NamespaceRowScope::LiveOrDeleted,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[&parent_id].parent, None);
+        assert_eq!(all[&child_id].parent_namespaces_id(), Some(parent_id));
+
+        let mut transaction = ReadTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let listed = PostgresBackend::list_namespaces(
+            warehouse_id,
+            &ListNamespacesQuery {
+                page_token: lakekeeper::api::iceberg::v1::PageToken::NotSpecified,
+                page_size: None,
+                parent: None,
+                return_uuids: false,
+                return_protection_status: false,
+            },
+            transaction.committed_reads(),
+        )
+        .await
+        .unwrap()
+        .namespaces
+        .into_hashmap();
+        transaction.commit().await.unwrap();
+        assert!(
+            listed.is_empty(),
+            "deleted rows must be hidden from list_namespaces: {listed:?}"
+        );
+
+        let by_name = get_namespaces_by_name(
+            warehouse_id,
+            &[&parent_ident, &child_ident],
+            &state.read_pool(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            by_name.is_empty(),
+            "deleted rows must be hidden from name lookups: {by_name:?}"
+        );
+        let lookup = PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            child_id,
+            CachePolicy::Skip,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(lookup.is_none(), "deleted namespace must not resolve");
+
+        let new_parent =
+            initialize_namespace(state.clone(), warehouse_id, &parent_ident, None).await;
+        assert_ne!(new_parent.namespace_id(), parent_id);
+        let new_child = initialize_namespace(state.clone(), warehouse_id, &child_ident, None).await;
+        assert_ne!(new_child.namespace_id(), child_id);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_repeated_path_generations_are_independent(pool: sqlx::PgPool) {
+        use std::collections::HashSet;
+
+        use lakekeeper::service::NamespaceRowScope;
+
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let gen_ident = NamespaceIdent::from_vec(vec!["gen".to_string()]).unwrap();
+        let now = chrono::Utc::now();
+        let expires_at = now + chrono::Duration::hours(1);
+
+        let id1 = initialize_namespace(state.clone(), warehouse_id, &gen_ident, None)
+            .await
+            .namespace_id();
+        let _ = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            id1,
+            None,
+            &[id1],
+            now - chrono::Duration::minutes(2),
+            expires_at,
+        )
+        .await;
+        let id2 = initialize_namespace(state.clone(), warehouse_id, &gen_ident, None)
+            .await
+            .namespace_id();
+        let _ = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            id2,
+            None,
+            &[id2],
+            now - chrono::Duration::minutes(1),
+            expires_at,
+        )
+        .await;
+        let id3 = initialize_namespace(state.clone(), warehouse_id, &gen_ident, None)
+            .await
+            .namespace_id();
+
+        let live = get_namespaces_by_id_in_scope(
+            warehouse_id,
+            &[id1, id2, id3],
+            NamespaceRowScope::Live,
+            &state.read_pool(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            live.iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<Vec<_>>(),
+            vec![id3]
+        );
+
+        let deleted = get_namespaces_by_id_in_scope(
+            warehouse_id,
+            &[id1, id2, id3],
+            NamespaceRowScope::DeletedOnly,
+            &state.read_pool(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            deleted
+                .iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<Vec<_>>(),
+            vec![id2, id1]
+        );
+
+        let all = get_namespaces_by_id_in_scope(
+            warehouse_id,
+            &[id1, id2, id3],
+            NamespaceRowScope::LiveOrDeleted,
+            &state.read_pool(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            all.iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<HashSet<_>>(),
+            HashSet::from([id1, id2, id3])
+        );
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let error = PostgresBackend::create_namespace(
+            warehouse_id,
+            NamespaceId::new_random(),
+            CreateNamespaceRequest {
+                namespace: gen_ident,
+                properties: None,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap_err();
+        transaction.rollback().await.unwrap();
+        assert!(
+            matches!(
+                error,
+                CatalogCreateNamespaceError::NamespaceAlreadyExists(_)
+            ),
+            "expected NamespaceAlreadyExists against the live generation, got {error:?}"
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_namespace_cache_rejects_a_deleted_parent_on_rebuild(pool: sqlx::PgPool) {
+        use lakekeeper::service::namespace_cache::{IDENT_TO_ID_CACHE, NAMESPACE_CACHE};
+
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let parent_ident = NamespaceIdent::from_vec(vec!["cache_parent".to_string()]).unwrap();
+        let child_ident =
+            NamespaceIdent::from_vec(vec!["cache_parent".to_string(), "cache_child".to_string()])
+                .unwrap();
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &parent_ident, None)
+            .await
+            .namespace_id();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+
+        let warmed = PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            child_id,
+            CachePolicy::Use,
+            state.clone(),
+        )
+        .await
+        .unwrap()
+        .expect("namespace chain should resolve and warm the cache");
+        assert_eq!(warmed.namespace_id(), child_id);
+        assert!(NAMESPACE_CACHE.get(&parent_id).await.is_some());
+        assert!(NAMESPACE_CACHE.get(&child_id).await.is_some());
+
+        let evict = || async {
+            NAMESPACE_CACHE.invalidate(&parent_id).await;
+            NAMESPACE_CACHE.invalidate(&child_id).await;
+            IDENT_TO_ID_CACHE
+                .invalidate(&(warehouse_id, vec!["cache_parent".to_string()]))
+                .await;
+            IDENT_TO_ID_CACHE
+                .invalidate(&(
+                    warehouse_id,
+                    vec!["cache_parent".to_string(), "cache_child".to_string()],
+                ))
+                .await;
+        };
+
+        let now = chrono::Utc::now();
+        let expires_at = now + chrono::Duration::hours(1);
+        let batch_id = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            parent_id,
+            None,
+            &[parent_id],
+            now,
+            expires_at,
+        )
+        .await;
+        evict().await;
+
+        let live_child = PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            child_id,
+            CachePolicy::Use,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            live_child.is_none(),
+            "a child whose parent is deleted must not resolve: {live_child:?}"
+        );
+        assert!(NAMESPACE_CACHE.get(&child_id).await.is_none());
+        assert!(NAMESPACE_CACHE.get(&parent_id).await.is_none());
+
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 WHERE namespace_id = $3",
+        )
+        .bind(now)
+        .bind(*batch_id)
+        .bind(*child_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        evict().await;
+
+        let deleted_child = PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            child_id,
+            CachePolicy::Use,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(deleted_child.is_none());
+        assert!(NAMESPACE_CACHE.get(&child_id).await.is_none());
+        assert!(NAMESPACE_CACHE.get(&parent_id).await.is_none());
     }
 
     #[lakekeeper_storage_postgres::db_test]

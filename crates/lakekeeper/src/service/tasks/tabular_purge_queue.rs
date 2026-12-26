@@ -177,7 +177,9 @@ where
     let tabular_location_str = &task.data.tabular_location;
 
     let warehouse_id = match &task.task_metadata.entity {
-        TaskEntity::Warehouse { .. } | TaskEntity::Project => {
+        TaskEntity::Warehouse { .. }
+        | TaskEntity::Project
+        | TaskEntity::NamespaceDeletionBatch { .. } => {
             return Err(ErrorModel::internal(
                 format!("Unexpected task scope for `{QN_STR}` task. Task must have a table or view scope."),
                 "UnexpectedTaskScopeForPurge",

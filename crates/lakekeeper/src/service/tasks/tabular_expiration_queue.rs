@@ -181,7 +181,9 @@ where
         })?;
 
     let (warehouse_id, entity_id) = match &task.task_metadata.entity {
-        TaskEntity::Warehouse { .. } | TaskEntity::Project => {
+        TaskEntity::Warehouse { .. }
+        | TaskEntity::Project
+        | TaskEntity::NamespaceDeletionBatch { .. } => {
             return Err(ErrorModel::internal(
                 format!("Unexpected task scope for `{QN_STR}` task. Task must have a table or view scope."),
                 "UnexpectedTaskScopeForExpiration",

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            n.namespace_id as \"namespace_id!\",\n            n.namespace_name as \"namespace_name!\",\n            -- Addressed by id, so there is no user-requested case to preserve.\n            n.namespace_name as \"requested_name!\",\n            n.warehouse_id as \"warehouse_id!\",\n            n.protected as \"protected!\",\n            n.namespace_properties as \"properties!: Json<Option<HashMap<String, String>>>\",\n            n.created_at as \"created_at!\",\n            n.updated_at,\n            n.version as \"version!\",\n            p.namespace_id as \"parent_namespace_id?\",\n            p.version as \"parent_version?\"\n        FROM namespace n\n            INNER JOIN warehouse w\n                ON n.warehouse_id = w.warehouse_id AND w.status = 'active'\n            LEFT JOIN namespace p\n                ON p.warehouse_id = n.warehouse_id\n                AND array_length(n.namespace_name, 1) > 1\n                AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1]\n        WHERE n.warehouse_id = $1 AND n.namespace_id = $2\n        FOR UPDATE OF n\n        ",
+  "query": "\n        WITH updated_ns AS (\n            UPDATE namespace\n            SET namespace_name = $3,\n                version = version + 1,\n                updated_at = now()\n            WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL\n            RETURNING\n                namespace_id,\n                namespace_name,\n                warehouse_id,\n                protected,\n                namespace_properties,\n                created_at,\n                updated_at,\n                version\n        ),\n        parent_ns AS (\n            SELECT namespace_id, version\n            FROM namespace\n            WHERE warehouse_id = $1\n                AND deleted_at IS NULL\n                AND $5\n                AND namespace_name = $4\n        )\n        SELECT\n            u.namespace_id as \"namespace_id!\",\n            u.namespace_name as \"namespace_name!\",\n            -- What was written is canonical by construction (see `written_name`), so there is\n            -- no separate requested spelling to carry.\n            u.namespace_name as \"requested_name!\",\n            u.warehouse_id as \"warehouse_id!\",\n            u.protected as \"protected!\",\n            u.namespace_properties as \"properties!: Json<Option<HashMap<String, String>>>\",\n            u.created_at as \"created_at!\",\n            u.updated_at,\n            u.version as \"version!\",\n            p.namespace_id as \"parent_namespace_id?\",\n            p.version as \"parent_version?\"\n        FROM updated_ns u\n        LEFT JOIN parent_ns p ON $5\n        ",
   "describe": {
     "columns": [
       {
@@ -128,7 +128,10 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "Bool"
       ]
     },
     "nullable": [
@@ -141,9 +144,9 @@
       false,
       true,
       false,
-      false,
-      false
+      true,
+      true
     ]
   },
-  "hash": "5e503068657b00e84ebdb319f70bc6de552a5ed49fdda39afd955a563392b384"
+  "hash": "f5858c478ea25560eed0a62ccf9f812bbbaec4fbfc67b7ea05fa8d73384aa30d"
 }

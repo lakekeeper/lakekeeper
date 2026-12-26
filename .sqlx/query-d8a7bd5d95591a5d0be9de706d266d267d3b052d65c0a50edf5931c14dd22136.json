@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        WITH updated_ns AS (\n            UPDATE namespace\n            SET protected = $1\n            WHERE namespace_id = $2 AND warehouse_id IN (\n                SELECT warehouse_id FROM warehouse WHERE status = 'active'\n            )\n            RETURNING\n                namespace_id,\n                namespace_name,\n                warehouse_id,\n                protected,\n                namespace_properties,\n                created_at,\n                updated_at,\n                version\n        ),\n        parent_ns AS (\n            SELECT\n                p.namespace_id,\n                p.version\n            FROM updated_ns u\n            INNER JOIN namespace p ON p.warehouse_id = u.warehouse_id\n                AND p.namespace_name = u.namespace_name[1:array_length(u.namespace_name, 1) - 1]\n            WHERE array_length(u.namespace_name, 1) > 1\n        )\n        SELECT\n            u.namespace_id as \"namespace_id!\",\n            u.namespace_name as \"namespace_name!\",\n            -- No user-requested case in protection update path; return canonical.\n            u.namespace_name as \"requested_name!\",\n            u.warehouse_id as \"warehouse_id!\",\n            u.protected as \"protected!\",\n            u.namespace_properties as \"properties!: Json<Option<HashMap<String, String>>>\",\n            u.created_at as \"created_at!\",\n            u.updated_at,\n            u.version as \"version!\",\n            p.namespace_id as \"parent_namespace_id?\",\n            p.version as \"parent_version?\"\n        FROM updated_ns u\n        LEFT JOIN parent_ns p ON TRUE\n        ",
+  "query": "\n        SELECT\n            n.namespace_id as \"namespace_id!\",\n            n.namespace_name as \"namespace_name!\",\n            -- Addressed by id, so there is no user-requested case to preserve.\n            n.namespace_name as \"requested_name!\",\n            n.warehouse_id as \"warehouse_id!\",\n            n.protected as \"protected!\",\n            n.namespace_properties as \"properties!: Json<Option<HashMap<String, String>>>\",\n            n.created_at as \"created_at!\",\n            n.updated_at,\n            n.version as \"version!\",\n            p.namespace_id as \"parent_namespace_id?\",\n            p.version as \"parent_version?\"\n        FROM namespace n\n            INNER JOIN warehouse w\n                ON n.warehouse_id = w.warehouse_id AND w.status = 'active'\n            LEFT JOIN namespace p\n                ON p.warehouse_id = n.warehouse_id\n                AND p.deleted_at IS NULL\n                AND array_length(n.namespace_name, 1) > 1\n                AND p.namespace_name = n.namespace_name[1:array_length(n.namespace_name, 1) - 1]\n        WHERE n.warehouse_id = $1 AND n.namespace_id = $2 AND n.deleted_at IS NULL\n        FOR UPDATE OF n\n        ",
   "describe": {
     "columns": [
       {
@@ -127,7 +127,7 @@
     ],
     "parameters": {
       "Left": [
-        "Bool",
+        "Uuid",
         "Uuid"
       ]
     },
@@ -141,9 +141,9 @@
       false,
       true,
       false,
-      true,
-      true
+      false,
+      false
     ]
   },
-  "hash": "9f25b4c1ec0e8b957922d23fec3d9eb01234ccd926961554ae25c238d1d990fa"
+  "hash": "d8a7bd5d95591a5d0be9de706d266d267d3b052d65c0a50edf5931c14dd22136"
 }

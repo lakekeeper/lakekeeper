@@ -128,6 +128,12 @@ where
                 lakekeeper::service::tasks::TaskEntity::Warehouse { warehouse_id } => {
                     warehouse_id.into()
                 }
+                lakekeeper::service::tasks::TaskEntity::NamespaceDeletionBatch { .. } => {
+                    return Err(DatabaseIntegrityError::new(
+                        "Namespace deletion batch task requires its batch root to resolve.",
+                    )
+                    .into());
+                }
                 lakekeeper::service::tasks::TaskEntity::EntityInWarehouse {
                     warehouse_id,
                     entity_id,
@@ -366,7 +372,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
 
         // Verify second task
@@ -379,7 +388,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
     }
 
@@ -537,7 +549,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
 
         // Verify second task
@@ -549,7 +564,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
     }
 
@@ -730,7 +748,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
     }
 
@@ -808,7 +829,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
 
         match entity_result2 {
@@ -818,7 +842,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
     }
 
@@ -881,7 +908,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
     }
 
@@ -954,7 +984,10 @@ mod tests {
             ResolvedTaskEntity::View(_)
             | ResolvedTaskEntity::GenericTable(_)
             | ResolvedTaskEntity::Project
-            | ResolvedTaskEntity::Warehouse(_) => panic!("Expected TaskEntity::Table"),
+            | ResolvedTaskEntity::Warehouse(_)
+            | ResolvedTaskEntity::NamespaceDeletionBatch(_) => {
+                panic!("Expected TaskEntity::Table")
+            }
         }
     }
 

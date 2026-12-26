@@ -69,12 +69,12 @@ use crate::{
         CatalogGetNamespaceError, CatalogGetWarehouseByIdError, CatalogNamespaceOps, CatalogStore,
         CatalogTabularOps, CatalogWarehouseOps, FoundNamespaces, GenericTableId,
         GenericTableIdentOrId, GetTabularInfoError, NamespaceHierarchy, NamespaceId,
-        NamespaceIdent, NamespaceIdentOrId, NamespaceVersion, NamespaceWithParent,
-        ResolvedWarehouse, SecretStore, State, TableId, TableIdent, TableIdentOrId, TableInfo,
-        TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId, WarehouseStatus,
-        WarehouseVersion,
+        NamespaceIdent, NamespaceIdentOrId, NamespaceRowScope, NamespaceVersion,
+        NamespaceWithParent, ResolvedWarehouse, SecretStore, State, TableId, TableIdent,
+        TableIdentOrId, TableInfo, TabularId, TabularListFlags, TagTarget, ViewId, ViewIdentOrId,
+        WarehouseStatus, WarehouseVersion,
         authz::Authorizer,
-        build_namespace_hierarchy,
+        build_namespace_hierarchy, build_namespace_hierarchy_for_id,
         events::{context::EntityType, impl_authorization_failure_source},
     },
 };
@@ -159,6 +159,53 @@ pub async fn resolve_namespace_by_id<A: Authorizer + Clone, C: CatalogStore, S: 
     namespace_id: NamespaceId,
 ) -> Resolved<NamespaceDecisionScope> {
     resolve_namespace(state, cache_policy, warehouse_id, namespace_id.into()).await
+}
+
+/// The namespace `namespace_id` of the active warehouse `warehouse_id`, with its parents, in
+/// `scope`. The live scope loads through the namespace cache; scopes that include deleted rows
+/// read the store directly and leave the shared cache untouched.
+///
+/// # Errors
+/// The store's error if it cannot read the warehouse or the namespace.
+pub async fn resolve_namespace_by_id_in_scope<
+    A: Authorizer + Clone,
+    C: CatalogStore,
+    S: SecretStore,
+>(
+    state: &State<A, C, S>,
+    cache_policy: CachePolicy,
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+    scope: NamespaceRowScope,
+) -> Resolved<NamespaceDecisionScope> {
+    let requested = NamespaceIdentOrId::Id(namespace_id);
+    if scope == NamespaceRowScope::Live {
+        return resolve_namespace(state, cache_policy, warehouse_id, requested).await;
+    }
+    let namespace_ids = [namespace_id];
+    let (warehouse, namespaces) = tokio::join!(
+        load_warehouse(state, CachePolicy::Use, warehouse_id),
+        C::get_namespaces_by_id_in_scope(
+            warehouse_id,
+            &namespace_ids,
+            scope,
+            state.catalog.clone(),
+        ),
+    );
+    let Some(warehouse) = warehouse? else {
+        return Ok(AwaitingAuthorization::missing_parent(
+            EntityType::Warehouse,
+            warehouse_id,
+            requested,
+        ));
+    };
+    let Some(namespace) = build_namespace_hierarchy_for_id(&namespaces?, namespace_id) else {
+        return Ok(AwaitingAuthorization::missing(warehouse_id, requested));
+    };
+    let tags = read_decision_tags(state, None, tag_ancestors(&namespace)).await?;
+    Ok(NamespaceDecisionScope::new(warehouse, namespace, requested)
+        .with_tags(tags)
+        .into())
 }
 
 async fn resolve_namespace<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>(

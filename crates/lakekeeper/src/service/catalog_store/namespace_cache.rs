@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -160,6 +161,26 @@ pub(super) async fn namespace_cache_insert(namespace: NamespaceWithParent) {
         let namespace_id = namespace.namespace.namespace_id;
         let warehouse_id = namespace.namespace.warehouse_id;
 
+        // A namespace with a parent is cached only when its parent is cached and still
+        // describes that parent. A soft-deleted parent is absent from the cache after
+        // eviction, so its children are not rebuilt into a partial path.
+        if let Some((parent_id, expected_version)) = namespace.parent {
+            let Some(parent) = NAMESPACE_CACHE.get(&parent_id).await else {
+                tracing::debug!(
+                    "Skipping insert of namespace id {namespace_id} into cache: parent {parent_id} is absent"
+                );
+                return;
+            };
+            if parent.namespace.version < expected_version
+                || !is_parent_ident(namespace.canonical_ident(), parent.canonical_ident())
+            {
+                tracing::debug!(
+                    "Skipping insert of namespace id {namespace_id} into cache: cached parent {parent_id} is stale or not its parent"
+                );
+                return;
+            }
+        }
+
         let current_entry = NAMESPACE_CACHE.get(&namespace_id).await;
         if let Some(existing) = &current_entry {
             let current_version = existing.namespace.version;
@@ -214,12 +235,13 @@ pub(super) async fn namespace_cache_insert(namespace: NamespaceWithParent) {
 pub(super) async fn namespace_cache_insert_multiple(
     namespaces: impl IntoIterator<Item = NamespaceWithParent>,
 ) {
-    let futures = namespaces
-        .into_iter()
-        .map(namespace_cache_insert)
-        .collect::<Vec<_>>();
-
-    futures::future::join_all(futures).await;
+    // Insert ancestors before descendants so a child's parent is present when the child is
+    // checked.
+    let mut namespaces: Vec<NamespaceWithParent> = namespaces.into_iter().collect();
+    namespaces.sort_by_key(|namespace| namespace.canonical_ident().len());
+    for namespace in namespaces {
+        namespace_cache_insert(namespace).await;
+    }
 }
 
 /// Update the cache size metric with the current number of entries
@@ -311,6 +333,41 @@ fn leaf_namespace_id(chain: &[NamespaceWithParent]) -> Option<NamespaceId> {
         .map(NamespaceWithParent::namespace_id)
 }
 
+/// The hierarchy of `leaf_id` if `chain` holds every ancestor with the expected versions and
+/// matching path prefixes, and the ancestors lead to a warehouse-root namespace. A missing
+/// parent (for example a soft-deleted parent) rejects the whole chain.
+fn complete_chain_hierarchy(
+    chain: &[NamespaceWithParent],
+    leaf_id: NamespaceId,
+) -> Option<NamespaceHierarchy> {
+    let by_id: HashMap<NamespaceId, &NamespaceWithParent> = chain
+        .iter()
+        .map(|namespace| (namespace.namespace_id(), namespace))
+        .collect();
+    let leaf = *by_id.get(&leaf_id)?;
+    let mut parents = Vec::new();
+    let mut seen = HashSet::from([leaf.namespace_id()]);
+    let mut current = leaf;
+    while let Some((parent_id, expected_version)) = current.parent {
+        let parent = *by_id.get(&parent_id)?;
+        if parent.version() < expected_version
+            || !is_parent_ident(current.canonical_ident(), parent.canonical_ident())
+            || !seen.insert(parent.namespace_id())
+        {
+            return None;
+        }
+        parents.push(parent.clone());
+        current = parent;
+    }
+    if current.canonical_ident().len() != 1 {
+        return None;
+    }
+    Some(NamespaceHierarchy {
+        namespace: leaf.clone(),
+        parents,
+    })
+}
+
 /// Single-flight read-through for the `(warehouse, namespace_ident) → id`
 /// resolution.
 ///
@@ -342,7 +399,13 @@ where
         // (no leaf) means "not found".
         async move {
             let chain = load.await?;
-            Ok(leaf_namespace_id(&chain).map(|leaf| (leaf, chain)))
+            let Some(leaf) = leaf_namespace_id(&chain) else {
+                return Ok(None);
+            };
+            if complete_chain_hierarchy(&chain, leaf).is_none() {
+                return Ok(None);
+            }
+            Ok(Some((leaf, chain)))
         },
         |(leaf, _chain): &(NamespaceId, Vec<NamespaceWithParent>)| *leaf,
         // Cache the whole hierarchy (leaf + parents + ident mappings) so every
@@ -371,7 +434,7 @@ where
 {
     if !CONFIG.cache.namespace.enabled {
         let chain = load.await?;
-        let found = chain.iter().any(|n| n.namespace_id() == namespace_id);
+        let found = complete_chain_hierarchy(&chain, namespace_id).is_some();
         if found {
             namespace_cache_insert_multiple(chain).await;
         }
@@ -397,8 +460,9 @@ where
                 return Ok::<_, E>(Op::Nop);
             }
             let chain = load.await?;
-            if !chain.iter().any(|n| n.namespace_id() == namespace_id) {
-                // Namespace not found — never negative-cached.
+            if complete_chain_hierarchy(&chain, namespace_id).is_none() {
+                // Namespace not found, or its loaded chain has a missing parent — never
+                // negative-cached and never inserted as a partial path.
                 return Ok(Op::Nop);
             }
             found_signal.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -473,6 +537,15 @@ async fn build_hierarchy_from_cache(namespace: &NamespaceWithParent) -> Option<N
         current_namespace = parent_cached;
     }
 
+    if current_namespace.canonical_ident().len() != 1 {
+        tracing::debug!(
+            "Cached hierarchy for namespace {} stops below the warehouse root. Skipping cache use.",
+            namespace.canonical_ident()
+        );
+        namespace_cache_invalidate(namespace.namespace_id()).await;
+        return None;
+    }
+
     Some(NamespaceHierarchy {
         namespace: namespace.clone(),
         parents,
@@ -485,7 +558,10 @@ pub(crate) fn namespace_ident_to_cache_key(ident: &NamespaceIdent) -> Vec<String
     ident.as_ref().clone()
 }
 
-fn is_parent_ident(child_ident: &NamespaceIdent, found_parent_ident: &NamespaceIdent) -> bool {
+pub(crate) fn is_parent_ident(
+    child_ident: &NamespaceIdent,
+    found_parent_ident: &NamespaceIdent,
+) -> bool {
     let child = child_ident.as_ref();
     let parent = found_parent_ident.as_ref();
 
