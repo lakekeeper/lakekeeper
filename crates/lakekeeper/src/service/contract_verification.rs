@@ -191,6 +191,25 @@ pub trait ContractVerification: Debug {
         table_ident_uuid: TabularId,
     ) -> Result<ContractVerificationOutcome, ErrorModel>;
 
+    /// Checks whether dropping every tabular in `tabular_ids` is allowed.
+    ///
+    /// Verifiers may override this method to verify a batch in fewer round-trips.
+    /// The default implementation delegates each item to [`Self::check_drop`].
+    async fn check_drop_batch(
+        &self,
+        tabular_ids: &[TabularId],
+    ) -> Result<ContractVerificationOutcome, ErrorModel> {
+        for &tabular_id in tabular_ids {
+            match self.check_drop(tabular_id).await? {
+                ContractVerificationOutcome::Clear {} => {}
+                violation @ ContractVerificationOutcome::Violation { .. } => {
+                    return Ok(violation);
+                }
+            }
+        }
+        Ok(ContractVerificationOutcome::Clear {})
+    }
+
     async fn check_rename(
         &self,
         source: TabularId,
@@ -391,6 +410,33 @@ impl ContractVerification for ContractVerifiers {
         Ok(ContractVerificationOutcome::Clear {})
     }
 
+    async fn check_drop_batch(
+        &self,
+        tabular_ids: &[TabularId],
+    ) -> Result<ContractVerificationOutcome, ErrorModel> {
+        if tabular_ids.is_empty() {
+            return Ok(ContractVerificationOutcome::Clear {});
+        }
+        for checker in &self.checkers {
+            match checker.check_drop_batch(tabular_ids).await {
+                Ok(ContractVerificationOutcome::Clear {}) => {}
+                Ok(block_result @ ContractVerificationOutcome::Violation { error_model: _ }) => {
+                    tracing::info!(
+                        "ContractVerifier '{}' blocked recursive drop of {} tabulars",
+                        checker.name(),
+                        tabular_ids.len()
+                    );
+                    return Ok(block_result);
+                }
+                Err(error) => {
+                    tracing::warn!("ContractVerifier '{}' failed", checker.name());
+                    return Err(error);
+                }
+            }
+        }
+        Ok(ContractVerificationOutcome::Clear {})
+    }
+
     async fn check_rename(
         &self,
         source: TabularId,
@@ -415,5 +461,186 @@ impl ContractVerification for ContractVerifiers {
             }
         }
         Ok(ContractVerificationOutcome::Clear {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+    };
+
+    use async_trait::async_trait;
+    use iceberg::{
+        TableIdent, TableUpdate,
+        spec::{TableMetadata, ViewMetadata},
+    };
+    use iceberg_ext::catalog::rest::{ErrorModel, ViewUpdate};
+    use uuid::Uuid;
+
+    use super::{ContractVerification, ContractVerificationOutcome, ContractVerifiers};
+    use crate::service::{TableId, TabularId, ViewId};
+
+    #[derive(Debug, Default)]
+    struct MockDropVerifier {
+        deny_ids: HashSet<TabularId>,
+        seen_single: Mutex<Vec<TabularId>>,
+    }
+
+    #[async_trait]
+    impl ContractVerification for MockDropVerifier {
+        fn name(&self) -> &'static str {
+            "MockDropVerifier"
+        }
+
+        async fn check_table_updates(
+            &self,
+            _: &[TableUpdate],
+            _: &TableMetadata,
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            Ok(ContractVerificationOutcome::Clear {})
+        }
+
+        async fn check_view_updates(
+            &self,
+            _: &[ViewUpdate],
+            _: &ViewMetadata,
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            Ok(ContractVerificationOutcome::Clear {})
+        }
+
+        async fn check_drop(
+            &self,
+            tabular_id: TabularId,
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            self.seen_single.lock().unwrap().push(tabular_id);
+            if self.deny_ids.contains(&tabular_id) {
+                Ok(ContractVerificationOutcome::Violation {
+                    error_model: ErrorModel::conflict(
+                        "Protected by contract",
+                        "ContractViolation",
+                        None,
+                    ),
+                })
+            } else {
+                Ok(ContractVerificationOutcome::Clear {})
+            }
+        }
+
+        async fn check_rename(
+            &self,
+            _: TabularId,
+            _: &TableIdent,
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            Ok(ContractVerificationOutcome::Clear {})
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockBatchDropVerifier {
+        deny_ids: HashSet<TabularId>,
+        seen_batches: Mutex<Vec<Vec<TabularId>>>,
+    }
+
+    #[async_trait]
+    impl ContractVerification for MockBatchDropVerifier {
+        fn name(&self) -> &'static str {
+            "MockBatchDropVerifier"
+        }
+
+        async fn check_table_updates(
+            &self,
+            _: &[TableUpdate],
+            _: &TableMetadata,
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            Ok(ContractVerificationOutcome::Clear {})
+        }
+
+        async fn check_view_updates(
+            &self,
+            _: &[ViewUpdate],
+            _: &ViewMetadata,
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            Ok(ContractVerificationOutcome::Clear {})
+        }
+
+        async fn check_drop(
+            &self,
+            _: TabularId,
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            unreachable!("batch verifier overrides check_drop_batch")
+        }
+
+        async fn check_drop_batch(
+            &self,
+            tabular_ids: &[TabularId],
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            self.seen_batches.lock().unwrap().push(tabular_ids.to_vec());
+            if tabular_ids.iter().any(|id| self.deny_ids.contains(id)) {
+                Ok(ContractVerificationOutcome::Violation {
+                    error_model: ErrorModel::conflict(
+                        "Protected by contract batch",
+                        "ContractViolation",
+                        None,
+                    ),
+                })
+            } else {
+                Ok(ContractVerificationOutcome::Clear {})
+            }
+        }
+
+        async fn check_rename(
+            &self,
+            _: TabularId,
+            _: &TableIdent,
+        ) -> Result<ContractVerificationOutcome, ErrorModel> {
+            Ok(ContractVerificationOutcome::Clear {})
+        }
+    }
+
+    #[tokio::test]
+    async fn test_check_drop_batch_default_delegates_and_short_circuits() {
+        let t1 = TabularId::Table(TableId::from(Uuid::from_u128(1)));
+        let v1 = TabularId::View(ViewId::from(Uuid::from_u128(2)));
+        let t2 = TabularId::Table(TableId::from(Uuid::from_u128(3)));
+        let verifier = Arc::new(MockDropVerifier {
+            deny_ids: HashSet::from([v1]),
+            ..Default::default()
+        });
+        let verifiers = ContractVerifiers::new(vec![verifier.clone()]);
+
+        let outcome = verifiers.check_drop_batch(&[t1, v1, t2]).await.unwrap();
+        assert!(matches!(
+            outcome,
+            ContractVerificationOutcome::Violation { .. }
+        ));
+        assert_eq!(*verifier.seen_single.lock().unwrap(), vec![t1, v1]);
+    }
+
+    #[tokio::test]
+    async fn test_contract_verifiers_check_drop_batch_uses_override_and_stops_on_violation() {
+        let t1 = TabularId::Table(TableId::from(Uuid::from_u128(10)));
+        let v1 = TabularId::View(ViewId::from(Uuid::from_u128(11)));
+        let first = Arc::new(MockBatchDropVerifier {
+            deny_ids: HashSet::from([v1]),
+            ..Default::default()
+        });
+        let second = Arc::new(MockDropVerifier::default());
+        let verifiers = ContractVerifiers::new(vec![first.clone(), second.clone()]);
+
+        assert!(matches!(
+            verifiers.check_drop_batch(&[]).await.unwrap(),
+            ContractVerificationOutcome::Clear {}
+        ));
+        assert!(first.seen_batches.lock().unwrap().is_empty());
+
+        let outcome = verifiers.check_drop_batch(&[t1, v1]).await.unwrap();
+        assert!(matches!(
+            outcome,
+            ContractVerificationOutcome::Violation { .. }
+        ));
+        assert_eq!(*first.seen_batches.lock().unwrap(), vec![vec![t1, v1]]);
+        assert!(second.seen_single.lock().unwrap().is_empty());
     }
 }
