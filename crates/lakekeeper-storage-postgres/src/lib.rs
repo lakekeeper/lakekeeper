@@ -50,7 +50,7 @@ use lakekeeper::{
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use lakekeeper_test_macros::db_test;
-pub use secrets::SecretsState;
+pub use secrets::{ReencryptReport, SecretsState};
 use sqlx::{
     ConnectOptions, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
