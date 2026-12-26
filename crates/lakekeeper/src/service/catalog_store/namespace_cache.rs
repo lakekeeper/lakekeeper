@@ -161,6 +161,13 @@ pub(super) async fn namespace_cache_insert(namespace: NamespaceWithParent) {
         let namespace_id = namespace.namespace.namespace_id;
         let warehouse_id = namespace.namespace.warehouse_id;
 
+        if namespace.parent.is_none() && namespace.canonical_ident().len() > 1 {
+            tracing::debug!(
+                "Skipping insert of namespace id {namespace_id} into cache: a multi-segment path has no parent"
+            );
+            return;
+        }
+
         // A namespace with a parent is cached only when its parent is cached and still
         // describes that parent. A soft-deleted parent is absent from the cache after
         // eviction, so its children are not rebuilt into a partial path.
@@ -1079,11 +1086,23 @@ mod tests {
     #[tokio::test]
     async fn namespace_cache_get_by_id_misses_when_child_prefix_disagrees_with_parent() {
         let warehouse_id = WarehouseId::new_random();
+        let root_id = NamespaceId::new_random();
         let parent_id = NamespaceId::new_random();
         let child_id = NamespaceId::new_random();
 
-        // Parent stored as `a/B`, child holding `a/b/c` — what a caller-cased create used to store.
+        // Root `a`, parent stored as `a/B`, child holding `a/b/c` — what a caller-cased create
+        // used to store.
         namespace_cache_insert_multiple(vec![
+            test_namespace_with_parent(
+                test_namespace(
+                    root_id,
+                    NamespaceIdent::from_vec(vec!["a".to_string()]).unwrap(),
+                    warehouse_id,
+                    Some(Utc::now()),
+                    0,
+                ),
+                None,
+            ),
             test_namespace_with_parent(
                 test_namespace(
                     parent_id,
@@ -1092,7 +1111,7 @@ mod tests {
                     Some(Utc::now()),
                     0,
                 ),
-                None,
+                Some((root_id, 0)),
             ),
             test_namespace_with_parent(
                 test_namespace(

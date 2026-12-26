@@ -1198,10 +1198,10 @@ pub(crate) async fn move_namespace(
         .as_ref()
         .map(|r| r.namespace_name.as_slice());
 
-    // Collisions among live rows are caught by the partial `namespace_live_name_uq` index
-    // rather than by a probe, so there is no window between checking and writing. Renaming a
-    // row to a name only it holds — e.g. a case-only rename — does not violate it; a path
-    // held only by soft-deleted rows does not either.
+    // Live-name collisions are caught by the partial `namespace_live_name_uq` index, with no
+    // separate probe and so no window between checking and writing. Renaming a row to a name
+    // only it holds — e.g. a case-only rename — does not violate it; a path held only by
+    // soft-deleted rows does not either.
     //
     // `version` and `updated_at` are set explicitly rather than left to the
     // `set_updated_at_and_increment_version` trigger: its `WHEN` clause compares
@@ -2256,6 +2256,77 @@ pub mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
+    async fn test_reconcile_snapshot_names_deleted_parents_and_orders_by_deleted_id(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let p_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["p"]), None)
+            .await
+            .namespace_id();
+        let q_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["q"]), None)
+            .await
+            .namespace_id();
+        let a_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["p", "a"]), None)
+            .await
+            .namespace_id();
+        let b_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["p", "a", "b"]), None)
+                .await
+                .namespace_id();
+        let d_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["p", "a", "b", "d"]),
+            None,
+        )
+        .await
+        .namespace_id();
+
+        let now = chrono::Utc::now();
+        let _ = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            a_id,
+            Some(p_id),
+            &[a_id, b_id, d_id],
+            now,
+            now + chrono::Duration::hours(1),
+        )
+        .await;
+
+        let mut transaction = PostgresTransaction::begin_read(state.clone())
+            .await
+            .unwrap();
+        let rows = PostgresBackend::list_namespaces_for_reconcile_snapshot(
+            warehouse_id,
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let row = |namespace_id, parts: &[&str], parent, deleted| NamespaceReconcileRow {
+            namespace_id,
+            ident: ident(parts),
+            parent,
+            deleted,
+        };
+        let mut expected = vec![
+            row(p_id, &["p"], None, false),
+            row(q_id, &["q"], None, false),
+            row(a_id, &["p", "a"], Some(p_id), true),
+            row(b_id, &["p", "a", "b"], Some(a_id), true),
+            row(d_id, &["p", "a", "b", "d"], Some(b_id), true),
+        ];
+        expected.sort_by_key(|row| (row.deleted, *row.namespace_id));
+        assert_eq!(rows, expected);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
     async fn test_namespace_cache_rejects_a_deleted_parent_on_rebuild(pool: sqlx::PgPool) {
         use lakekeeper::service::namespace_cache::{IDENT_TO_ID_CACHE, NAMESPACE_CACHE};
 
@@ -2312,6 +2383,35 @@ pub mod tests {
         )
         .await;
         evict().await;
+
+        let mut transaction = ReadTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let listed = PostgresBackend::list_namespaces(
+            warehouse_id,
+            &ListNamespacesQuery {
+                page_token: PageToken::NotSpecified,
+                page_size: None,
+                parent: Some(parent_ident.clone()),
+                return_uuids: false,
+                return_protection_status: false,
+            },
+            transaction.committed_reads(),
+        )
+        .await
+        .unwrap()
+        .namespaces
+        .into_hashmap();
+        transaction.commit().await.unwrap();
+        assert!(
+            listed.contains_key(&child_id),
+            "precondition: listing under the deleted parent returns the live child: {listed:?}"
+        );
+        assert!(
+            NAMESPACE_CACHE.get(&child_id).await.is_none(),
+            "listing must not cache a child whose parent is deleted"
+        );
+        assert!(NAMESPACE_CACHE.get(&parent_id).await.is_none());
 
         let live_child = PostgresBackend::get_namespace_cache_aware(
             warehouse_id,
