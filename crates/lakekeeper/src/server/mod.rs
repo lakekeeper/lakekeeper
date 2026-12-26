@@ -32,7 +32,7 @@ use crate::{
     request_metadata::ArcRequestMetadata,
     service::{
         CatalogStore, ReadTransaction,
-        authz::{Authorizer, CatalogWarehouseAction, require_soft_deletion_skip},
+        authz::{Authorized, Authorizer, CatalogWarehouseAction, require_soft_deletion_skip},
         events::{APIEventContext, EventDispatcher},
         requested_objects::WarehouseDecisionScope,
         secrets::SecretStore,
@@ -134,7 +134,7 @@ pub(crate) async fn authorize_soft_deletion_skip<A: Authorizer>(
     );
     let result =
         require_soft_deletion_skip(authorizer, event_ctx.request_metadata(), warehouse).await;
-    event_ctx.record_authorization_result(result)?;
+    event_ctx.record_authorization_result(result.map(Authorized::decisions_not_carried))?;
     Ok(())
 }
 

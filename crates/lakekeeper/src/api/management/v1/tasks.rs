@@ -26,9 +26,9 @@ use crate::{
         ViewOrTableDeletionInfo, ViewOrTableInfo, WarehouseStatus,
         authz::{
             AuthZCannotListAllTasks, AuthZError, AuthZGenericTableOps as _, AuthZProjectOps,
-            AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden, Authorizer,
-            AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction, CatalogTableAction,
-            CatalogViewAction, CatalogWarehouseAction, ObjectBelowWarehouse,
+            AuthZTableOps as _, AuthZViewOps as _, AuthZWarehouseActionForbidden, Authorized,
+            Authorizer, AuthzWarehouseOps, CatalogGenericTableAction, CatalogProjectAction,
+            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, ObjectBelowWarehouse,
             RefusalAnsweredAsNotFound, RequestedTask, RequireTableActionError,
             RequireWarehouseActionError, answer_for_task,
         },
@@ -747,7 +747,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
 
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         let event_ctx = Arc::new(event_ctx.resolve(warehouse));
 
@@ -788,7 +789,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
 
-        let (event_ctx, task_details) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, task_details) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let event_ctx = Arc::new(event_ctx.resolve(task_details));
 
         Ok(event_ctx.resolved().clone())
@@ -824,8 +826,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authorizer = context.v1_state.authz;
         let catalog_state = context.v1_state.catalog;
 
-        let (event_ctx, (warehouse, tabular_expiration_entities)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, tabular_expiration_entities)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         // Running a soft-deletion task early hard-deletes its tabular before the window ends,
         // whatever task permissions the caller holds.
         if matches!(
@@ -931,8 +933,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await;
 
-        let (event_ctx, (warehouse, tabular_info)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, tabular_info)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // -------------------- Business Logic --------------------
@@ -989,7 +991,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .require_project_action(&request_metadata, &project_id, event_ctx.action().clone())
             .await;
 
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let project_id = event_ctx.user_provided_entity_arc();
@@ -1024,7 +1027,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let authz_result = authorizer
             .require_project_action(&request_metadata, &project_id, event_ctx.action().clone())
             .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic --------------------
         let project_id = event_ctx.user_provided_entity_arc();
@@ -1074,7 +1078,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .require_project_action(&request_metadata, &project_id, event_ctx.action().clone())
             .await;
 
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         let project_id = event_ctx.user_provided_entity_arc();
 

@@ -13,8 +13,8 @@ use crate::{
         CachePolicy, CatalogSearchTabularInfo, CatalogStore, CatalogTabularOps, SecretStore, State,
         TabularId, TabularListFlags, WarehouseStatus,
         authz::{
-            AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps,
-            CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
+            AuthZCannotUseWarehouseId, AuthZError, AuthZTableOps, Authorized, Authorizer,
+            AuthzWarehouseOps, CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
             CatalogWarehouseAction,
         },
         events::{
@@ -63,7 +63,8 @@ where
                 warehouse,
                 authz_list_all,
             },
-        ) = event_ctx.record_authorization_result(authz_result)?;
+        ) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // -------------------- Business Logic & Tabular level AuthZ filters --------------------
         let all_matches = if let Ok(location) = Location::from_str(&request.search)

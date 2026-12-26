@@ -20,8 +20,8 @@ use crate::{
     service::{
         UserId,
         authz::{
-            Authorizer, AuthzBadRequest, CatalogViewAction, RequireViewActionError, UserOrRole,
-            UserOrRoleId, may_change_security_mode,
+            Authorized, Authorizer, AuthzBadRequest, CatalogViewAction, RequireViewActionError,
+            UserOrRole, UserOrRoleId, may_change_security_mode,
         },
         events::{
             APIEventContext, EventDispatcher,
@@ -95,7 +95,9 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
                 RefusedIdentity::Sender(sender),
             )
         });
-    records.record(None).record_authorization_result(decision)?;
+    records
+        .record(None)
+        .record_authorization_result(decision.map(Authorized::decisions_not_carried))?;
 
     let token_idp_id = request_metadata
         .authentication()
@@ -132,7 +134,7 @@ pub(super) async fn authorize_security_mode_switches<A: Authorizer>(
         };
         records
             .record(for_principal)
-            .record_authorization_result(decision)?;
+            .record_authorization_result(decision.map(Authorized::decisions_not_carried))?;
     }
     Ok(())
 }

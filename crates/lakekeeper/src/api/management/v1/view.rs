@@ -7,7 +7,7 @@ use crate::{
     service::{
         CachePolicy, CatalogStore, CatalogTabularOps, SecretStore, State, TabularId,
         TabularListFlags, Transaction, ViewId,
-        authz::{AuthZError, AuthZViewOps, Authorizer, CatalogViewAction},
+        authz::{AuthZError, AuthZViewOps, Authorized, Authorizer, CatalogViewAction},
         events::APIEventContext,
         requested_objects::resolve_view_by_id,
     },
@@ -60,7 +60,8 @@ where
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, _view) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, _view) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
@@ -114,7 +115,8 @@ where
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, view) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, view) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let (_, _, view) = view.into_parts();
 
         Ok(ProtectionResponse {

@@ -14,7 +14,7 @@ use crate::{
     service::{
         AuthZViewInfo as _, CachePolicy, CatalogStore, CatalogViewOps, Result, SecretStore, State,
         TabularId, TabularIdentBorrowed, TabularListFlags, Transaction,
-        authz::{AuthZViewOps as _, Authorizer, CatalogViewAction},
+        authz::{AuthZViewOps as _, Authorized, Authorizer, CatalogViewAction},
         events::{APIEventContext, context::ResolvedView},
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
     },
@@ -71,7 +71,8 @@ pub async fn load_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
             .await
     }
     .await;
-    let (event_ctx, view_scope) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, view_scope) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
     let view_id = TabularId::View(view_scope.tabular().view_id());
     let labels = build_labels_from_tags(view_scope.tags(), view_scope.namespace(), view_id)
         .map_err(ErrorModel::from)?;

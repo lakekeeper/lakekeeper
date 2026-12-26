@@ -19,6 +19,8 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use limes::{AuthenticatorEnum, Subject, cache::CachedAuthenticator};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "router")]
+use crate::service::authz::Authorized;
 use crate::{CONFIG, api, service::ArcRole};
 #[cfg(feature = "router")]
 use crate::{
@@ -1034,7 +1036,12 @@ async fn admit_then_check_actor<A: super::authz::Authorizer>(
         );
 
         event_ctx
-            .record_authorization_result(authorizer.check_actor(actor, request_metadata).await)
+            .record_authorization_result(
+                authorizer
+                    .check_actor(actor, request_metadata)
+                    .await
+                    .map(Authorized::decisions_not_carried),
+            )
             .map(|_| ())
     } else {
         authorizer

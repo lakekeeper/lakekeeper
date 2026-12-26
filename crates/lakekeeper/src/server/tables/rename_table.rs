@@ -21,8 +21,8 @@ use crate::{
         CatalogStore, CatalogTabularOps, NamespaceHierarchy, State, TableInfo, TabularId,
         TabularListFlags, Transaction,
         authz::{
-            AuthZError, AuthZTableOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogTableAction, refusal_on,
+            AuthZError, AuthZTableOps, Authorized, Authorizer, AuthzNamespaceOps,
+            CatalogNamespaceAction, CatalogTableAction, refusal_on,
         },
         contract_verification::ContractVerification,
         events::{
@@ -87,8 +87,10 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
     .await;
     let authorizer = state.v1_state.authz;
 
-    let (event_ctx, (warehouse, destination_namespace, source_table_info)) =
-        event_ctx.record_decided_authorization(decided)?;
+    let (event_ctx, (warehouse, destination_namespace, source_table_info)) = event_ctx
+        .record_decided_authorization(
+            decided.map(|decided| decided.map(Authorized::decisions_not_carried)),
+        )?;
 
     let source_table_id = source_table_info.table_id();
     let source_namespace_id = source_table_info.namespace_id();

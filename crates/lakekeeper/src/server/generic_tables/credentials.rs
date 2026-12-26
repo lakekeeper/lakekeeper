@@ -14,8 +14,8 @@ use crate::{
     service::{
         CachePolicy, CatalogStore, SecretStore, State, TabularIdentBorrowed, TabularListFlags,
         authz::{
-            AuthZCannotSeeGenericTable, AuthZError, AuthZGenericTableOps as _, Authorizer,
-            CatalogGenericTableAction,
+            AuthZCannotSeeGenericTable, AuthZError, AuthZGenericTableOps as _, Authorized,
+            Authorizer, CatalogGenericTableAction,
         },
         events::{APIEventContext, context::ResolvedNamespace},
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
@@ -82,8 +82,8 @@ pub(super) async fn load_generic_table_credentials<
     }
     .await;
 
-    let (event_ctx, ((warehouse, ns_hierarchy, gt_info), storage_permissions)) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ((warehouse, ns_hierarchy, gt_info), storage_permissions)) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let _event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),

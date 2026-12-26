@@ -7,7 +7,7 @@ use crate::{
     service::{
         CachePolicy, CatalogStore, CatalogTabularOps, SecretStore, State, TableId, TabularId,
         TabularListFlags, Transaction,
-        authz::{AuthZError, AuthZTableOps, Authorizer, CatalogTableAction},
+        authz::{AuthZError, AuthZTableOps, Authorized, Authorizer, CatalogTableAction},
         events::APIEventContext,
         requested_objects::resolve_table_by_id,
     },
@@ -60,7 +60,8 @@ where
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, _table) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, _table) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         // ------------------- BUSINESS LOGIC -------------------
         let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
         let status = C::set_tabular_protected(
@@ -113,7 +114,8 @@ where
                 .map_err(AuthZError::from)
         }
         .await;
-        let (_event_ctx, table) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, table) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         let (_, _, table) = table.into_parts();
 
         Ok(ProtectionResponse {

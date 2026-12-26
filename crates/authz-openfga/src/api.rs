@@ -26,7 +26,7 @@ use lakekeeper::{
         Actor, CachePolicy, CatalogRoleOps, CatalogStore, GenericTableId,
         GetRoleAcrossProjectsError, NamespaceId, Result, RoleId, SecretStore, State, TableId,
         TagDefinitionId, ViewId,
-        authz::{ActionDescriptor, EventAction},
+        authz::{ActionDescriptor, Authorized, EventAction},
         events::{
             APIEventContext,
             context::{APIEventActions, IntrospectPermissions, authz_to_error_no_audit},
@@ -589,7 +589,8 @@ async fn get_role_access_by_id<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetRoleAccessResponse {
@@ -638,7 +639,8 @@ async fn get_authorizer_role_actions<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetOpenFGARoleActionsResponse {
@@ -688,7 +690,8 @@ async fn get_server_access<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetServerAccessResponse {
@@ -734,7 +737,8 @@ async fn get_authorizer_server_actions<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetOpenFGAServerActionsResponse {
@@ -787,7 +791,8 @@ async fn get_project_access<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetProjectAccessResponse {
@@ -836,7 +841,8 @@ async fn get_authorizer_project_actions<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetOpenFGAProjectActionsResponse {
@@ -889,7 +895,8 @@ async fn get_project_access_by_id<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetProjectAccessResponse {
@@ -942,7 +949,8 @@ async fn get_warehouse_access_by_id<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetWarehouseAccessResponse {
@@ -991,7 +999,8 @@ async fn get_authorizer_warehouse_actions<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
     Ok((
         StatusCode::OK,
         Json(GetOpenFGAWarehouseActionsResponse {
@@ -1034,7 +1043,8 @@ async fn get_warehouse_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let managed_access = get_managed_access(&authorizer, &warehouse_id)
         .await
@@ -1081,7 +1091,8 @@ async fn set_warehouse_managed_access<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     set_managed_access(authorizer, &warehouse_id, request.managed_access)
         .await
@@ -1133,7 +1144,8 @@ async fn set_namespace_managed_access<C: CatalogStore, S: SecretStore>(
             .await
     };
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     set_managed_access(authorizer, &namespace_id, request.managed_access)
         .await
@@ -1176,7 +1188,8 @@ async fn get_namespace_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let managed_access = get_managed_access(&authorizer, &namespace_id)
         .await
@@ -1243,7 +1256,8 @@ async fn get_namespace_access_by_id<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
 
     Ok((
         StatusCode::OK,
@@ -1293,7 +1307,8 @@ async fn get_authorizer_namespace_actions<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
 
     Ok((
         StatusCode::OK,
@@ -1349,7 +1364,8 @@ async fn get_table_access_by_id<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
 
     Ok((
         StatusCode::OK,
@@ -1401,7 +1417,8 @@ async fn get_authorizer_table_actions<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
 
     Ok((
         StatusCode::OK,
@@ -1457,7 +1474,8 @@ async fn get_view_access_by_id<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
 
     Ok((
         StatusCode::OK,
@@ -1509,7 +1527,8 @@ async fn get_authorizer_view_actions<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
 
     Ok((
         StatusCode::OK,
@@ -1561,7 +1580,8 @@ async fn get_authorizer_generic_table_actions<C: CatalogStore, S: SecretStore>(
     )
     .await;
 
-    let (_, relations) = event_ctx.record_authorization_result(relations)?;
+    let (_, relations) =
+        event_ctx.record_authorization_result(relations.map(Authorized::decisions_not_carried))?;
 
     Ok((
         StatusCode::OK,
@@ -1607,7 +1627,8 @@ async fn get_role_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &role_id.to_openfga())
         .await
@@ -1655,7 +1676,8 @@ async fn get_tag_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &tag_definition_id.to_openfga())
         .await
@@ -1704,7 +1726,8 @@ async fn get_server_assignments<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &server_id)
         .await
@@ -1753,7 +1776,8 @@ async fn get_project_assignments<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &project_id_openfga)
         .await
@@ -1811,7 +1835,8 @@ async fn get_project_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &project_id_openfga)
         .await
@@ -1863,7 +1888,8 @@ async fn get_warehouse_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &object)
         .await
@@ -1912,7 +1938,8 @@ async fn get_namespace_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &object)
         .await
@@ -1963,7 +1990,8 @@ async fn get_table_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &object)
         .await
@@ -2014,7 +2042,8 @@ async fn get_view_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &object)
         .await
@@ -2058,7 +2087,8 @@ async fn update_server_assignments<C: CatalogStore, S: SecretStore>(
         &server_id,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &server_id)
         .await
@@ -2104,7 +2134,8 @@ async fn update_project_assignments<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
@@ -2149,7 +2180,8 @@ async fn update_project_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
@@ -2194,7 +2226,8 @@ async fn update_warehouse_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
@@ -2239,7 +2272,8 @@ async fn update_namespace_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
@@ -2286,7 +2320,8 @@ async fn update_table_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
@@ -2333,7 +2368,8 @@ async fn update_view_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
@@ -2381,7 +2417,8 @@ async fn get_generic_table_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await;
 
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     let assignments = get_relations(authorizer, query.relations, &object)
         .await
@@ -2431,7 +2468,8 @@ async fn update_generic_table_assignments_by_id<C: CatalogStore, S: SecretStore>
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
@@ -2533,7 +2571,8 @@ async fn update_role_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await
     };
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
@@ -2581,7 +2620,8 @@ async fn update_tag_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let _ = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await

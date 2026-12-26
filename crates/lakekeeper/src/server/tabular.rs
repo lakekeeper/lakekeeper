@@ -13,9 +13,9 @@ use crate::{
         NamespaceHierarchy, NamespaceId, ResolvedWarehouse, State, TabularId, Transaction,
         WarehouseStatus,
         authz::{
-            AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, ObjectBelowWarehouse, RefusingDecisions, decided_together,
-            refusal_on,
+            AuthZError, Authorized, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps,
+            CatalogNamespaceAction, CatalogWarehouseAction, ObjectBelowWarehouse,
+            RefusingDecisions, decided_together, refusal_on,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
@@ -95,7 +95,8 @@ where
                 error,
             }
         });
-    let (_register_ctx, warehouse) = register_ctx.record_authorization_result(authz_result)?;
+    let (_register_ctx, warehouse) = register_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
     let namespace = async {
         let namespace = state
             .authz

@@ -18,12 +18,13 @@ use crate::{
         authz::{
             ActionDescriptor, AuthZError, AuthZProjectOps, AuthZServerOps,
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
-            Authorizer, CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
-            CatalogServerAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
-            CheckedAction, ChecksInWarehouse, DeterminingFactor, EventAction, MustUse,
-            PolicyEvaluationError, PrincipalChecks, RequireWarehouseActionError,
-            RoleAssignee as AuthZRoleAssignee, UserOrRole as AuthzUserOrRole, UserOrRoleId,
-            ViewCheck, answer_checks, objects_of_checks, push_missing, view_commit,
+            Authorized, Authorizer, CatalogGenericTableAction, CatalogNamespaceAction,
+            CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
+            CatalogWarehouseAction, CheckedAction, ChecksInWarehouse, DeterminingFactor,
+            EventAction, MustUse, PolicyEvaluationError, PrincipalChecks,
+            RequireWarehouseActionError, RoleAssignee as AuthZRoleAssignee,
+            UserOrRole as AuthzUserOrRole, UserOrRoleId, ViewCheck, answer_checks,
+            objects_of_checks, push_missing, view_commit,
         },
         events::{
             APIEventContext, Authorization,
@@ -927,8 +928,8 @@ pub async fn check_internal<A: Authorizer, C: CatalogStore, S: SecretStore>(
     // succeeded and checked nothing.
     event_ctx.set_authorizations(authorizations);
 
-    let (_event_ctx, BatchCheckResults { results, .. }) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let (_event_ctx, BatchCheckResults { results, .. }) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     Ok(CatalogActionsBatchCheckResponse { results })
 }

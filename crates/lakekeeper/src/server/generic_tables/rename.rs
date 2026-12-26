@@ -22,7 +22,7 @@ use crate::{
         GenericTableInfo, NamespaceHierarchy, SecretStore, State, TabularId, TabularListFlags,
         Transaction,
         authz::{
-            AuthZError, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
+            AuthZError, AuthZGenericTableOps, Authorized, Authorizer, AuthzNamespaceOps,
             CatalogGenericTableAction, CatalogNamespaceAction, refusal_on,
         },
         events::{
@@ -88,8 +88,10 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
     )
     .await;
 
-    let (event_ctx, (warehouse, destination_namespace, source_info)) =
-        event_ctx.record_decided_authorization(decided)?;
+    let (event_ctx, (warehouse, destination_namespace, source_info)) = event_ctx
+        .record_decided_authorization(
+            decided.map(|decided| decided.map(Authorized::decisions_not_carried)),
+        )?;
 
     let source_id = source_info.generic_table_id;
     let source_namespace_id = source_info.namespace_id;

@@ -15,7 +15,7 @@ use crate::{
     service::{
         CachePolicy, CatalogStore, CatalogWarehouseOps, SecretStore, State, Transaction,
         UserUpsertMode, UserWrite, WarehouseNameNotFound, WarehouseStatus,
-        authz::{AuthZError, Authorizer, AuthzWarehouseOps, CatalogWarehouseAction},
+        authz::{AuthZError, Authorized, Authorizer, AuthzWarehouseOps, CatalogWarehouseAction},
         events::APIEventContext,
         maintenance_mode::MAINTENANCE,
         request_project::parse_warehouse_arg,
@@ -108,7 +108,9 @@ impl<A: Authorizer + Clone, C: CatalogStore, S: SecretStore>
             &authz_result,
             Err(AuthZError::RequireWarehouseActionError(e)) if e.is_warehouse_hidden()
         );
-        let (_event_ctx, warehouse) = match event_ctx.record_authorization_result(authz_result) {
+        let (_event_ctx, warehouse) = match event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))
+        {
             Ok(checked) => checked,
             // record_authorization_result has already written the full-detail audit event.
             Err(masked) => {

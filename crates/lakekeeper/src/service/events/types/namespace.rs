@@ -12,7 +12,7 @@ use crate::{
     api::{ArcRequestMetadata, iceberg::v1::DataAccessMode},
     service::{
         ArcResolvedWarehouse, MovedNamespace, NamespaceId, NamespaceIdent, NamespaceWithParent,
-        authz::{CatalogNamespaceAction, CatalogWarehouseAction},
+        authz::{Authorized, CatalogNamespaceAction, CatalogWarehouseAction},
         events::{
             APIEventContext, AuthorizationFailureSource, EventDispatcher,
             context::{
@@ -166,7 +166,7 @@ impl<RW: ResolutionState, RN: ResolutionState>
 {
     pub fn record_authorization_result<T, E>(
         self,
-        result: Result<T, E>,
+        result: Result<Authorized<T>, E>,
     ) -> Result<(NamespaceOrWarehouseAPIContext<RW, RN, AuthzChecked>, T), ErrorModel>
     where
         E: AuthorizationFailureSource,

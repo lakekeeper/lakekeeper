@@ -16,7 +16,7 @@ use crate::{
     service::{
         CatalogIdempotencyOps, CatalogStore, CatalogTabularOps, NamedEntity, Result, SecretStore,
         State, TabularId, Transaction,
-        authz::{Authorizer, CatalogGenericTableAction},
+        authz::{Authorized, Authorizer, CatalogGenericTableAction},
         events::{APIEventContext, context::ResolvedGenericTable},
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
@@ -84,7 +84,8 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
         event_ctx.action().clone(),
     )
     .await;
-    let (event_ctx, (warehouse, info)) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (warehouse, info)) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
     if force && warehouse.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             authorizer,

@@ -27,9 +27,12 @@ use uuid::Uuid;
 use crate::{
     request_metadata::ArcRequestMetadata,
     server::namespace::require_namespace_by_name,
-    service::events::{
-        EventDispatcher,
-        context::{HandlerContextKey, InvokingOperation},
+    service::{
+        authz::Authorized,
+        events::{
+            EventDispatcher,
+            context::{HandlerContextKey, InvokingOperation},
+        },
     },
 };
 pub mod authorize_load;
@@ -278,8 +281,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let v1_state = state.v1_state.clone();
         let authorizer = state.v1_state.authz;
 
-        let (event_ctx, (batch, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (batch, namespace)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         let event_ctx = Arc::new(event_ctx.resolve(ResolvedNamespace {
             warehouse: namespace.warehouse().clone(),
@@ -447,8 +450,9 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 action.clone(),
             )
             .await;
-        let (event_ctx, namespace_scope) = event_ctx
-            .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
+        let (event_ctx, namespace_scope) = event_ctx.record_decided_authorization(Ok(
+            DecidedAuthorization::new(action, authz_result.map(Authorized::decisions_not_carried)),
+        ))?;
         let warehouse_scope = namespace_scope.to_warehouse_scope();
         let namespace = namespace_scope.namespace();
 
@@ -630,8 +634,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
         .await;
 
-        let (event_ctx, ((warehouse, _, tabular_info), storage_permissions)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ((warehouse, _, tabular_info), storage_permissions)) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         let event_ctx = event_ctx.resolve(ResolvedTable {
             warehouse,
@@ -799,7 +803,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
         let authorizer = state.v1_state.authz;
-        let (event_ctx, table_scope) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, table_scope) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
         if force && table_scope.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
@@ -953,7 +958,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             event_ctx.action().clone(),
         )
         .await;
-        let _ = event_ctx.record_authorization_result(authz_result)?;
+        let _ = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         Ok(())
     }
@@ -1161,7 +1167,8 @@ async fn authorize_register_overwrite<A: Authorizer, C: CatalogStore, S: SecretS
         Ok::<_, AuthZError>(previous_table)
     }
     .await;
-    let (event_ctx, previous_table) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, previous_table) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
     if skips_window {
         authorize_soft_deletion_skip(
             &state.authz,
@@ -1384,7 +1391,8 @@ pub async fn commit_tables_with_authz<C: CatalogStore, A: Authorizer + Clone, S:
         }
     );
     let idempotency_check = idempotency_check?;
-    let (event_ctx, authz_result) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, authz_result) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
     // If the idempotency check determined this is a replay, return early.
     if idempotency_check.is_replay() {

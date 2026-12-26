@@ -28,7 +28,7 @@ use crate::{
         },
         authn::{Actor, UserId},
         authz::{
-            ActionDescriptor, AuthZWarehouseActionForbidden, CatalogNamespaceAction,
+            ActionDescriptor, AuthZWarehouseActionForbidden, Authorized, CatalogNamespaceAction,
             CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
             CatalogWarehouseAction, DeterminingFactor, EventAction as _, GrantResource,
             PolicyEffect, PolicyEvaluationError, PolicyEvaluationErrorKind, ResourceType,
@@ -1987,7 +1987,9 @@ fn an_allowed_check_and_a_replay_are_written_before_the_call_returns() {
     };
     let records = emit_and_capture(|| async {
         let _checked = event_ctx()
-            .record_authorization_result(Ok::<_, crate::request_metadata::ProjectIdMissing>(()))
+            .record_authorization_result(Ok::<_, crate::request_metadata::ProjectIdMissing>(
+                Authorized::decisions_not_carried(()),
+            ))
             .expect("an allowed check");
         event_ctx().emit_idempotent_replay(
             IdempotencyKey::parse(FIXTURE_IDEMPOTENCY_KEY).expect("fixed test key"),

@@ -1436,20 +1436,18 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
 {
     /// Check authorization result and emit the corresponding event.
     ///
-    /// Consumes `self` and returns an `AuthzChecked` context on success,
-    /// ensuring this can only be called once per context.
+    /// The entries of the record carry the decisions of an allowed result, or those that
+    /// refused an error. Consumes `self` and returns an `AuthzChecked` context with the allowed
+    /// value on success, ensuring this can only be called once per context.
     pub fn record_authorization_result<T, E>(
         self,
-        result: Result<T, E>,
+        result: Result<Authorized<T>, E>,
     ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
     where
         E: AuthorizationFailureSource,
     {
         match result {
-            Ok(value) => {
-                // shortcut: no caller hands its decisions to the record yet; the result holds an
-                // `Authorized` once the callers do.
-                let authorized = Authorized::decisions_not_carried(value);
+            Ok(authorized) => {
                 let entities = Arc::new(self.user_provided_entity.event_entities());
                 let actions = Arc::new(self.action.event_actions());
                 let authorizations = Arc::new(self.authorizations(
@@ -1481,7 +1479,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     /// under the action the context was built with.
     pub fn record_decided_authorization<T, E>(
         mut self,
-        decided: Result<DecidedAuthorization<A, T, E>, E>,
+        decided: Result<DecidedAuthorization<A, Authorized<T>, E>, E>,
     ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
     where
         E: AuthorizationFailureSource,

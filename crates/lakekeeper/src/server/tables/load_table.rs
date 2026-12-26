@@ -26,7 +26,9 @@ use crate::{
         CatalogTableOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
         ResolvedWarehouse, State, TableId, TableIdentOrId, TabularIdentBorrowed, TabularListFlags,
         TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
-        authz::{AuthZTableOps as _, Authorizer, AuthzWarehouseOps, CatalogTableAction},
+        authz::{
+            AuthZTableOps as _, Authorized, Authorizer, AuthzWarehouseOps, CatalogTableAction,
+        },
         events::{
             APIEventContext,
             context::{
@@ -284,8 +286,8 @@ async fn authorize_table_load<C: CatalogStore, A: Authorizer + Clone, S: SecretS
             .await
     }
     .await;
-    let (event_ctx, (table_scope, storage_permissions)) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (table_scope, storage_permissions)) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
     let labels = match target_tags {
         TargetTags::Read => build_table_labels(&table_scope, &state.running_task_labels)
             .map_err(ErrorModel::from)?,

@@ -14,7 +14,7 @@ use crate::{
         Actor, ArcProjectId, CatalogStore, Result, SecretStore, ServerId, State, Transaction,
         UserUpsertMode,
         authz::{
-            Authorizer, GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
+            Authorized, Authorizer, GrantResource, InstanceAdminAction, InstanceAdminAuthorizer,
             RefusingDecisions, emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         events::{
@@ -344,7 +344,8 @@ async fn authorize_bootstrap<A: Authorizer, C: CatalogStore>(
         }
     }
     .await;
-    let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
     Ok(event_ctx)
 }
 
@@ -579,7 +580,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             state.v1_state.authz.server_id(),
         );
         let authz_result = InstanceAdminAuthorizer::require(event_ctx.request_metadata(), action);
-        event_ctx.record_authorization_result(authz_result)?;
+        event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // ------------------- Business Logic -------------------
         let mode = MAINTENANCE.set(request.mode).map_err(ErrorModel::from)?;

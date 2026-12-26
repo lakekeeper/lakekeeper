@@ -7,7 +7,9 @@ use crate::{
     service::{
         CachePolicy, CatalogStore, CatalogTabularOps, GenericTableId, GenericTabularInfo,
         SecretStore, State, TabularId, TabularListFlags, Transaction,
-        authz::{AuthZError, AuthZGenericTableOps, Authorizer, CatalogGenericTableAction},
+        authz::{
+            AuthZError, AuthZGenericTableOps, Authorized, Authorizer, CatalogGenericTableAction,
+        },
         events::APIEventContext,
         requested_objects::resolve_generic_table_by_id,
     },
@@ -47,7 +49,8 @@ where
             event_ctx.action().clone(),
         )
         .await;
-        let (_event_ctx, _info) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, _info) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         // ------------------- BUSINESS LOGIC -------------------
         let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
@@ -88,7 +91,8 @@ where
             event_ctx.action().clone(),
         )
         .await;
-        let (_event_ctx, info) = event_ctx.record_authorization_result(authz_result)?;
+        let (_event_ctx, info) = event_ctx
+            .record_authorization_result(authz_result.map(Authorized::decisions_not_carried))?;
 
         Ok(ProtectionResponse {
             protected: info.protected,

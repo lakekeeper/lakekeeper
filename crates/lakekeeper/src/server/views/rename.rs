@@ -21,8 +21,8 @@ use crate::{
         CatalogTabularOps, NamespaceHierarchy, Result, SecretStore, State, TabularId,
         TabularListFlags, Transaction, ViewInfo,
         authz::{
-            AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            CatalogViewAction, refusal_on,
+            AuthZError, AuthZViewOps, Authorized, Authorizer, AuthzNamespaceOps,
+            CatalogNamespaceAction, CatalogViewAction, refusal_on,
         },
         contract_verification::ContractVerification,
         events::{
@@ -84,8 +84,10 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     )
     .await;
     let authorizer = state.v1_state.authz;
-    let (event_ctx, (warehouse, destination_namespace, source_view_info)) =
-        event_ctx.record_decided_authorization(decided)?;
+    let (event_ctx, (warehouse, destination_namespace, source_view_info)) = event_ctx
+        .record_decided_authorization(
+            decided.map(|decided| decided.map(Authorized::decisions_not_carried)),
+        )?;
 
     let source_id = source_view_info.view_id();
     let source_namespace_id = source_view_info.namespace_id();
