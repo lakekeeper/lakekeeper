@@ -1,0 +1,9 @@
+services:
+  lakekeeper:
+    image: localhost/lakekeeper-local:latest
+    build:
+      context: ../..
+      dockerfile: docker/full.Dockerfile
+  migrate:
+    image: localhost/lakekeeper-local:latest
+    pull_policy: never

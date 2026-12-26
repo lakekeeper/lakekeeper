@@ -1,0 +1,173 @@
+services:
+  db:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: db
+
+  openfga-db:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: openfga-db
+
+  openfga-migrate:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: openfga-migrate
+
+  openfga:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: openfga
+    # Each check in the demo immediately follows a grant or revocation.
+    environment:
+      OPENFGA_CACHE_CONTROLLER_ENABLED: "false"
+      OPENFGA_CHECK_QUERY_CACHE_ENABLED: "false"
+      OPENFGA_CHECK_ITERATOR_CACHE_ENABLED: "false"
+
+  silo:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: silo
+
+  create-bucket:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: create-bucket
+
+  # Add a client for unattended logins by the two demo users.
+  prepare-realm:
+    image: python:3.12-slim
+    volumes:
+      - ../access-control-simple/keycloak/realm.json:/base.json:ro
+      - realm:/realm
+    command:
+      - python
+      - -c
+      - |
+        import json
+        from pathlib import Path
+        realm = json.loads(Path("/base.json").read_text())
+        realm["clients"].append({
+            "clientId": "pg-vexec",
+            "publicClient": True,
+            "directAccessGrantsEnabled": True,
+            "standardFlowEnabled": False,
+            "defaultClientScopes": ["basic", "profile", "lakekeeper"],
+        })
+        Path("/realm/iceberg-realm.json").write_text(json.dumps(realm))
+
+  keycloak:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: keycloak
+    depends_on:
+      prepare-realm:
+        condition: service_completed_successfully
+    volumes: !override
+      - realm:/opt/keycloak/data/import:ro
+    ports: !override
+      - "127.0.0.1:30080:8080"
+
+  migrate:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: migrate
+    pull_policy: missing
+
+  lakekeeper:
+    extends:
+      file: ../access-control-simple/docker-compose.yaml
+      service: lakekeeper
+    pull_policy: missing
+    environment:
+      RUST_LOG: warn,lakekeeper::audit=info
+      LAKEKEEPER__DEBUG__LOG_REQUEST_BODIES: "false"
+    ports: !override
+      - "127.0.0.1:8181:8181"
+    networks:
+      iceberg_net:
+        aliases: [pg-vexec]
+
+  pg-vexec:
+    image: ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-parquet
+    # The Iceberg REST client accepts plain HTTP only on loopback.
+    network_mode: service:lakekeeper
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    environment:
+      POSTGRES_DB: analytics
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - tokens:/tokens:ro
+    command:
+      - postgres
+      - -c
+      - vexec.mode=auto
+      - -c
+      - vexec_parquet.iceberg_catalog_url=http://127.0.0.1:8181/catalog/v1
+      - -c
+      - vexec_parquet.iceberg_catalog_name=demo
+      - -c
+      - vexec_parquet.iceberg_warehouse=s3://examples/initial-warehouse
+      - -c
+      - vexec_parquet.iceberg_token_directory=/tokens
+      - -c
+      - vexec_parquet.iceberg_vending=on
+      - -c
+      - vexec_parquet.s3_endpoint=http://silo:9000
+      - -c
+      - vexec_parquet.s3_region=local-01
+      - -c
+      - compute_query_id=on
+      - -c
+      - vexec_parquet.iceberg_audit=on
+      - -c
+      - vexec_parquet.lineage_namespace=postgres://pg-vexec:5432
+      - -c
+      - "log_line_prefix=%a %u [%p] "
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "analytics"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  token-provider:
+    build:
+      context: .
+      target: provider
+    depends_on:
+      pg-vexec:
+        condition: service_healthy
+    networks: [iceberg_net]
+    volumes:
+      - tokens:/tokens
+    healthcheck:
+      test: ["CMD", "python", "identities.py", "--healthcheck"]
+      interval: 2s
+      retries: 15
+
+  jupyter:
+    build: .
+    depends_on:
+      token-provider:
+        condition: service_healthy
+    networks: [iceberg_net]
+    ports:
+      - "127.0.0.1:8888:8888"
+    volumes:
+      - ../minimal/create-default-warehouse.json:/warehouse.json:ro
+
+networks:
+  iceberg_net:
+
+volumes:
+  realm:
+  # The postgres OS user in the pinned image has UID 999.
+  tokens:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=999,gid=999,mode=0700"
