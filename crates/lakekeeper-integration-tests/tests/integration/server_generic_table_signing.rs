@@ -1247,6 +1247,83 @@ mod s3_compat_integration_tests {
 
     const OBJECT: &[u8] = b"0123456789abcdef";
 
+    /// AWS SDK Java v2 sends `Expect: 100-continue` on `PutObject` and `UploadPart`, and a
+    /// proxy that answers `100 Continue` strips the header before the store sees it.
+    /// A signature that covered `expect` then fails with SignatureDoesNotMatch.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_put_signature_survives_expect_being_stripped(pool: PgPool) {
+        let (profile, cred) = s3_compatible_profile();
+        let (ctx, warehouse) = lakekeeper_integration_tests::setup_simple(
+            pool,
+            profile,
+            Some(cred),
+            AllowAllAuthorizer::default(),
+            TabularDeleteProfile::Hard {},
+            None,
+        )
+        .await;
+        let warehouse_id = warehouse.warehouse_id;
+        let namespace_name = uuid::Uuid::now_v7().to_string();
+        initialize_namespace(
+            ctx.v1_state.catalog.clone(),
+            warehouse_id,
+            &namespace(&namespace_name),
+            None,
+        )
+        .await;
+        let base_location =
+            create_generic_table(&ctx, &namespace_name, warehouse_id, GENERIC_TABLE).await;
+        let object = store_url(&base_location, "data/file.bin");
+
+        let put = sign(
+            &ctx,
+            warehouse_id,
+            Method::PUT,
+            object,
+            &[("Expect", "100-continue")],
+        )
+        .await;
+        assert!(
+            put.headers.iter().any(|(name, values)| {
+                name.eq_ignore_ascii_case("expect")
+                    && values.iter().any(|value| value == "100-continue")
+            }),
+            "the signer must echo Expect: 100-continue, got: {:?}",
+            put.headers
+        );
+        let authorization = put
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .flat_map(|(_, values)| values)
+            .next()
+            .expect("the signer must return an Authorization header");
+        let signed_headers = authorization
+            .split(',')
+            .find_map(|part| part.trim().strip_prefix("SignedHeaders="))
+            .unwrap_or_else(|| panic!("no SignedHeaders in {authorization}"));
+        assert!(
+            !signed_headers
+                .split(';')
+                .any(|name| name.eq_ignore_ascii_case("expect")),
+            "the signature covers expect: {authorization}"
+        );
+
+        let response = send_with_headers(
+            Method::PUT,
+            &put,
+            |name| !name.eq_ignore_ascii_case("expect"),
+            &[],
+            Some(OBJECT),
+        )
+        .await;
+        assert!(
+            response.status().is_success(),
+            "the store rejected the signature after Expect was stripped: {}",
+            response.text().await.unwrap()
+        );
+    }
+
     /// The store URL of `suffix` under the `s3://…` `base_location`.
     fn store_url(base_location: &str, suffix: &str) -> url::Url {
         let endpoint = std::env::var("LAKEKEEPER_TEST__S3_ENDPOINT").unwrap();
@@ -1292,8 +1369,23 @@ mod s3_compat_integration_tests {
         overrides: &[(&str, &str)],
         body: Option<&'static [u8]>,
     ) -> reqwest::Response {
+        send_with_headers(method, signed, |_| true, overrides, body).await
+    }
+
+    /// Sends a signed request with only the signed response headers that `keep`
+    /// accepts, such as a proxy that strips `Expect` after answering `100 Continue`.
+    async fn send_with_headers(
+        method: Method,
+        signed: &S3SignResponse,
+        keep: impl Fn(&str) -> bool,
+        overrides: &[(&str, &str)],
+        body: Option<&'static [u8]>,
+    ) -> reqwest::Response {
         let mut headers = http::HeaderMap::new();
         for (name, values) in &signed.headers {
+            if !keep(name) {
+                continue;
+            }
             for value in values {
                 headers.append(
                     http::HeaderName::try_from(name.as_str()).unwrap(),
