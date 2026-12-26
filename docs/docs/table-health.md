@@ -32,6 +32,8 @@ The findings compare the table with targets from these table properties. For a p
 - `commit.manifest.target-size-bytes`: the target size of manifests, by default 8 MiB.
 - `history.expire.max-snapshot-age-ms`, `history.expire.min-snapshots-to-keep` and `history.expire.max-ref-age-ms`: the retention of snapshots, branches and tags. By default, a snapshot is past retention after 5 days, and at least 1 snapshot stays. A retention below 24 hours counts as 24 hours, unless the table sets `lakekeeper.history.expire.disable-min-age-check=true`.
 
+In Lakekeeper Plus, a table that does not set these properties is judged by the Optimize and Expire Snapshots settings of its warehouse, also while these tasks are off.
+
 | Finding | Severity | What it means |
 |---|---|---|
 | `files-to-compact` | `info` | Data files are smaller than 75% or larger than 180% of the target file size. At least one partition has enough of them for a compaction to rewrite them. |
@@ -127,6 +129,6 @@ With Cedar<span class="lkp"></span>, `GetTableHealth` ([Table Actions](./authori
 
 Each Lakekeeper process runs 2 table health workers by default. Set [`LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS`](./configuration.md#task-queues) to change the number. With `0`, the process measures no tables. If no process has table health workers, the measurements wait and never run, so turn table health off as described in [Turn Table Health On or Off](#turn-table-health-on-or-off). A process with table health workers also runs one worker of the queue `table_health_enumeration`. This worker schedules the measurements of whole warehouses, for example after you turn the warehouse switch on or after an upgrade.
 
-Measurements read manifests and use CPU and memory. To keep this load off the API pods, run the measurements on headless workers (`LAKEKEEPER__SERVE_HTTP_API=false`), and set `LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS` to `0` on the API pods. If you start these workers only while tasks wait, for example with a KEDA ScaledJob (see [Task Workers on Kubernetes](./task-workers.md)), give the ScaledJob of `table_health` a second trigger for the demand of `table_health_enumeration`.
+Measurements read manifests and use CPU and memory. To keep this load off the API pods, run the measurements on headless workers (`LAKEKEEPER__SERVE_HTTP_API=false`), and set `LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS` to `0` on the API pods. If you start these workers only while tasks wait, for example with a KEDA ScaledJob (see [Task Workers on Kubernetes](./task-workers.md)), give the ScaledJob of `table_health` a second trigger for the demand of `table_health_enumeration`. In such a setup, the measurements after an upgrade that changes the measurement start about 1 hour after the first table health task falls due, for example after a commit or when you schedule a measurement.
 
 If a Lakekeeper process stops during a measurement, for example because it runs out of memory, the metric `lakekeeper_task_queue_timed_out_attempts_total` with `queue_name="table_health"` counts it. The next worker of the queue also writes the log line "Task attempt timed out" with the ID and the name of the table (see [Task Queue Metrics](./monitoring.md#task-queue-metrics)). If the same table stops the process again and again, set `lakekeeper.health.enabled=false` on that table.
