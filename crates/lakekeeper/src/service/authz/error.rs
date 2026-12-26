@@ -20,12 +20,12 @@ use crate::{
         TagTargetNotFound, TaskNotFoundError, UpdateRoleError, UpdateTagDefinitionError,
         authz::{
             AuthZCannotSeeAnonymousNamespace, AuthZCannotSeeGenericTable, AuthZCannotSeeNamespace,
-            AuthZCannotSeeTable, AuthZCannotSeeTableLocation, AuthZCannotSeeView,
-            AuthZCannotUseWarehouseId, AuthZTableActionForbidden, AuthZUserActionForbidden,
-            AuthZWarehouseActionForbidden, RequireGenericTableActionError,
-            RequireNamespaceActionError, RequireProjectActionError, RequireRoleActionError,
-            RequireServerActionError, RequireTableActionError, RequireTagActionError,
-            RequireViewActionError, RequireWarehouseActionError,
+            AuthZCannotSeeProject, AuthZCannotSeeTable, AuthZCannotSeeTableLocation,
+            AuthZCannotSeeView, AuthZCannotUseWarehouseId, AuthZTableActionForbidden,
+            AuthZUserActionForbidden, AuthZWarehouseActionForbidden,
+            RequireGenericTableActionError, RequireNamespaceActionError, RequireProjectActionError,
+            RequireRoleActionError, RequireServerActionError, RequireTableActionError,
+            RequireTagActionError, RequireViewActionError, RequireWarehouseActionError,
         },
         error_chain_fmt,
         events::{
@@ -633,6 +633,11 @@ impl From<AuthZCannotSeeNamespace> for AuthZError {
 impl From<AuthZCannotSeeAnonymousNamespace> for AuthZError {
     fn from(err: AuthZCannotSeeAnonymousNamespace) -> Self {
         Self::RequireNamespaceActionError(err.into())
+    }
+}
+impl From<AuthZCannotSeeProject> for AuthZError {
+    fn from(err: AuthZCannotSeeProject) -> Self {
+        Self::RequireProjectActionError(err.into())
     }
 }
 delegate_authorization_failure_source!(AuthZError => {

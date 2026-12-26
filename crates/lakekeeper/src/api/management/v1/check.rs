@@ -16,7 +16,7 @@ use crate::{
         GenericTableIdentOrId, GetRoleAcrossProjectsError, NamespaceId, NamespaceIdentOrId, RoleId,
         RoleIdNotFound, SecretStore, State, TableIdentOrId, UserId, ViewIdentOrId,
         authz::{
-            ActionDescriptor, AuthZError, AuthZProjectOps, AuthZServerOps,
+            ActionDescriptor, AuthZCannotSeeProject, AuthZError, AuthZProjectOps, AuthZServerOps,
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
             Authorizer, CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogServerAction, CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
@@ -36,7 +36,7 @@ use crate::{
                 FIELD_NAME_VIEW_ID, FIELD_NAME_WAREHOUSE_ID, IntrospectPermissions,
             },
         },
-        requested_objects::resolve_checked_objects,
+        requested_objects::{resolve_checked_objects, resolve_projects},
     },
 };
 
@@ -801,6 +801,27 @@ fn spawn_project_checks<A: Authorizer>(
     }
 }
 
+/// The earliest check in request order on a project missing from the catalog, with its
+/// "not found".
+fn first_missing_project(
+    project_checks: &ProjectChecksMap,
+    found_projects: &HashSet<ArcProjectId>,
+) -> Option<(usize, AuthZError)> {
+    project_checks
+        .iter()
+        .filter(|(project_id, _)| !found_projects.contains(*project_id))
+        .filter_map(|(project_id, by_principal)| {
+            let earliest = by_principal
+                .values()
+                .flatten()
+                .map(|(index, _)| *index)
+                .min()?;
+            let not_found = AuthZCannotSeeProject::new_not_found(project_id.clone());
+            Some((earliest, AuthZError::from(not_found)))
+        })
+        .min_by_key(|(index, _)| *index)
+}
+
 /// Collect authorization results and update the results array
 async fn collect_authz_results(
     authz_tasks: &mut AuthzTaskJoinSet,
@@ -982,7 +1003,7 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
     let (grouped, mut results) = group_checks(checks, metadata)?;
     let GroupedChecks {
         server: server_checks,
-        projects: project_checks,
+        projects: mut project_checks,
         warehouses: warehouse_checks,
     } = grouped;
 
@@ -994,17 +1015,17 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
         metadata,
         &roles,
     );
-    spawn_project_checks(
-        &mut authz_tasks,
-        project_checks,
-        &state.authz,
-        metadata,
-        &roles,
-    );
 
-    // The objects of each warehouse load at the same time as those of the other warehouses.
-    let warehouses = futures::future::try_join_all(warehouse_checks.into_iter().map(
-        |(warehouse_id, checks)| {
+    // The projects the checks name are read from the catalog, authoritative and without a
+    // cache, at the same time as the objects of each warehouse load. A project that is
+    // missing is never sent to the authorizer; its result stays denied.
+    let project_ids: HashSet<ProjectId> = project_checks
+        .keys()
+        .map(|project_id| (**project_id).clone())
+        .collect();
+    let resolve_warehouses = async {
+        // The objects of each warehouse load at the same time as those of the other warehouses.
+        futures::future::try_join_all(warehouse_checks.into_iter().map(|(warehouse_id, checks)| {
             let checks: Vec<PrincipalChecks> = checks
                 .into_iter()
                 .map(|(for_user, checks)| PrincipalChecks {
@@ -1018,10 +1039,36 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
                     resolve_checked_objects(state, warehouse_id, &namespaces, &tabulars).await?;
                 Ok::<_, AuthZError>(ChecksInWarehouse { objects, checks })
             }
+        }))
+        .await
+    };
+    let (found_projects, warehouses) = tokio::try_join!(
+        async {
+            resolve_projects(state, project_ids)
+                .await
+                .map_err(AuthZError::from)
         },
-    ))
+        resolve_warehouses,
+    )?;
+
+    let missing_project = first_missing_project(&project_checks, &found_projects);
+    project_checks.retain(|project_id, _| found_projects.contains(project_id));
+    spawn_project_checks(
+        &mut authz_tasks,
+        project_checks,
+        &state.authz,
+        metadata,
+        &roles,
+    );
+
+    let answers = answer_checks(
+        &state.authz,
+        metadata,
+        warehouses,
+        error_on_not_found,
+        missing_project,
+    )
     .await?;
-    let answers = answer_checks(&state.authz, metadata, warehouses, error_on_not_found).await?;
     record_decisions(&mut results, &mut HashSet::new(), answers.decisions);
 
     collect_authz_results(&mut authz_tasks, &mut results).await?;
@@ -1036,7 +1083,7 @@ async fn spawn_check_and_collect_results<A: Authorizer, C: CatalogStore, S: Secr
 mod tests {
     use super::{
         AuthorizationDecision, AuthzTaskJoinSet, CatalogActionsBatchCheckResult, DeterminingFactor,
-        MustUse, UserOrRole, collect_authz_results,
+        MustUse, ProjectChecksMap, UserOrRole, collect_authz_results, first_missing_project,
     };
     use crate::service::authz::PolicyEffect;
 
@@ -1197,5 +1244,68 @@ mod tests {
         assert_eq!(results[1].determined_by, vec![factor]);
         assert!(!results[0].allowed);
         assert!(results[0].determined_by.is_empty());
+    }
+
+    /// The earliest check in request order on a project missing from the catalog answers,
+    /// whatever order the map holds the projects, and all projects found answers nothing.
+    #[test]
+    fn first_missing_project_names_the_earliest_missing_check() {
+        use std::{
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use crate::service::{
+            ArcProjectId, ProjectId, UserId,
+            authz::CatalogProjectAction,
+            events::{AuthorizationFailureReason, AuthorizationFailureSource as _},
+        };
+
+        fn project_checks(
+            entries: &[(ArcProjectId, Option<UserOrRole>, usize)],
+        ) -> ProjectChecksMap {
+            let mut map: ProjectChecksMap = HashMap::new();
+            for (project_id, principal, index) in entries {
+                map.entry(project_id.clone())
+                    .or_default()
+                    .entry(principal.clone())
+                    .or_default()
+                    .push((*index, CatalogProjectAction::GetMetadata));
+            }
+            map
+        }
+
+        let alice = UserOrRole::User(UserId::new_unchecked("oidc", "alice"));
+        let found = Arc::new(ProjectId::new_random());
+        let missing_a = Arc::new(ProjectId::new_random());
+        let missing_b = Arc::new(ProjectId::new_random());
+        let found_projects = HashSet::from([found.clone()]);
+
+        let all_found = project_checks(&[(found.clone(), None, 0)]);
+        assert!(first_missing_project(&all_found, &found_projects).is_none());
+
+        let entries = [
+            (missing_a.clone(), Some(alice), 4),
+            (missing_a.clone(), None, 2),
+            (missing_b, None, 3),
+            (found, None, 0),
+        ];
+        let reversed: Vec<_> = entries.iter().rev().cloned().collect();
+        for entries in [&entries[..], &reversed[..]] {
+            let map = project_checks(entries);
+            let (index, error) = first_missing_project(&map, &found_projects).unwrap();
+            assert_eq!(index, 2);
+            assert_eq!(
+                error.to_failure_reason(),
+                AuthorizationFailureReason::ResourceNotFound
+            );
+            let model = error.into_error_model();
+            assert_eq!(model.code, 404);
+            assert_eq!(model.r#type, "ProjectNotFound");
+            assert_eq!(
+                model.message,
+                format!("Project with id {missing_a} not found.")
+            );
+        }
     }
 }

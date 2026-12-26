@@ -24,6 +24,7 @@ mod checked_objects;
 mod decision_scope;
 mod in_project;
 mod load_chain;
+mod project;
 mod tags;
 
 use std::collections::{HashMap, HashSet};
@@ -32,6 +33,7 @@ use iceberg_ext::catalog::rest::ErrorModel;
 
 #[cfg(test)]
 pub(crate) use self::decision_scope::test_objects;
+pub(crate) use self::project::resolve_projects;
 #[cfg(any(test, feature = "test-utils"))]
 pub use self::tags::count_tag_statements;
 pub use self::{
@@ -86,6 +88,7 @@ pub enum ResolveRequestedObjectsError {
     GetNamespace(CatalogGetNamespaceError),
     GetTabular(GetTabularInfoError),
     ReadTags(CatalogBackendError),
+    GetProject(ErrorModel),
 }
 
 impl From<ResolveRequestedObjectsError> for ErrorModel {
@@ -95,6 +98,7 @@ impl From<ResolveRequestedObjectsError> for ErrorModel {
             ResolveRequestedObjectsError::GetNamespace(e) => e.into(),
             ResolveRequestedObjectsError::GetTabular(e) => e.into(),
             ResolveRequestedObjectsError::ReadTags(e) => e.into(),
+            ResolveRequestedObjectsError::GetProject(e) => e,
         }
     }
 }

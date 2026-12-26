@@ -9,9 +9,9 @@ use std::{
 use iceberg::TableUpdate;
 use iceberg_ext::catalog::rest::{CommitTableRequest, ErrorModel};
 use lakekeeper::{
-    MatchedEngines, TrinoEngineConfig, TrustedEngine, WarehouseId,
+    MatchedEngines, ProjectId, TrinoEngineConfig, TrustedEngine, WarehouseId,
     api::{
-        ApiContext, RequestMetadata,
+        ApiContext, RequestMetadata, RequestMetadataTestBuilder,
         data::v1::generic_tables::{
             GenericTableParameters, GenericTableService as _, ListGenericTablesQuery,
         },
@@ -35,9 +35,9 @@ use lakekeeper::{
     service::{
         CatalogNamespaceOps, NamespaceIdent, State, UserId,
         authz::{
-            self, CatalogGenericTableAction, CatalogNamespaceAction, CatalogServerAction,
-            CatalogTableAction, CatalogViewAction, CatalogWarehouseAction, TableUpdateKind,
-            tests::HidingAuthorizer,
+            self, AllowAllAuthorizer, CatalogGenericTableAction, CatalogNamespaceAction,
+            CatalogProjectAction, CatalogServerAction, CatalogTableAction, CatalogViewAction,
+            CatalogWarehouseAction, TableUpdateKind, tests::HidingAuthorizer,
         },
     },
 };
@@ -826,6 +826,231 @@ async fn test_check_internal_error_on_not_found(pool: sqlx::PgPool) {
 
     let result = check_internal(api_context.clone(), metadata.clone(), request).await;
     assert!(result.is_err()); // Should return an error
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn test_check_internal_missing_project_is_denied_or_not_found(pool: sqlx::PgPool) {
+    use lakekeeper::service::events::{AuthorizationFailureReason, EventListener};
+    use lakekeeper_integration_tests::CapturingAuthzListener;
+
+    let authz = HidingAuthorizer::new();
+    let (api_context, _test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let listener = Arc::new(CapturingAuthzListener::default());
+    api_context
+        .v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let missing_project = ProjectId::new_random();
+    let check = || CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation: CatalogActionCheckOperation::Project {
+            action: CatalogProjectAction::GetMetadata,
+            project_id: Some(missing_project.clone()),
+        },
+    };
+
+    let response = check_internal(
+        api_context.clone(),
+        RequestMetadata::new_unauthenticated(),
+        CatalogActionsBatchCheckRequest {
+            checks: vec![check()],
+            error_on_not_found: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.results.len(), 1);
+    assert!(!response.results[0].allowed);
+    assert!(response.results[0].determined_by.is_empty());
+    assert_eq!(listener.settled_counts(1, 0).await, (1, 0));
+
+    let err = check_internal(
+        api_context.clone(),
+        RequestMetadata::new_unauthenticated(),
+        CatalogActionsBatchCheckRequest {
+            checks: vec![check()],
+            error_on_not_found: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, 404);
+    assert_eq!(err.r#type, "ProjectNotFound");
+    assert_eq!(
+        err.message,
+        format!("Project with id {missing_project} not found.")
+    );
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::ResourceNotFound]
+    );
+    assert_eq!(listener.failure_entity_types(), vec![None]);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn test_check_internal_existing_project_is_allowed_or_denied(pool: sqlx::PgPool) {
+    let authz = HidingAuthorizer::new();
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        authz.clone(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let project_id = test_warehouse.project_id;
+    let check = |identity: Option<UserOrRole>| CatalogActionCheckItem {
+        id: None,
+        identity,
+        operation: CatalogActionCheckOperation::Project {
+            action: CatalogProjectAction::GetMetadata,
+            project_id: Some((*project_id).clone()),
+        },
+    };
+    let decide = |identity: Option<UserOrRole>, error_on_not_found: bool| {
+        check_internal(
+            api_context.clone(),
+            RequestMetadata::new_unauthenticated(),
+            CatalogActionsBatchCheckRequest {
+                checks: vec![check(identity)],
+                error_on_not_found,
+            },
+        )
+    };
+
+    for error_on_not_found in [false, true] {
+        let response = decide(None, error_on_not_found).await.unwrap();
+        assert_eq!(response.results.len(), 1);
+        assert!(response.results[0].allowed);
+    }
+
+    authz.hide(&format!("project:{project_id}"));
+    let other_user = UserOrRole::User(UserId::new_unchecked("oidc", "other-user"));
+    for error_on_not_found in [false, true] {
+        for identity in [None, Some(other_user.clone())] {
+            let response = decide(identity, error_on_not_found).await.unwrap();
+            assert_eq!(response.results.len(), 1);
+            assert!(!response.results[0].allowed);
+            assert!(response.results[0].determined_by.is_empty());
+        }
+    }
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn test_check_internal_project_check_uses_request_metadata_project_id(pool: sqlx::PgPool) {
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        HidingAuthorizer::new(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let project_id = test_warehouse.project_id;
+    let metadata = RequestMetadataTestBuilder::builder()
+        .project_id(Some(project_id.clone()))
+        .build();
+    let check = || CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation: CatalogActionCheckOperation::Project {
+            action: CatalogProjectAction::GetMetadata,
+            project_id: None,
+        },
+    };
+    let decide = |metadata: RequestMetadata, error_on_not_found: bool| {
+        check_internal(
+            api_context.clone(),
+            metadata,
+            CatalogActionsBatchCheckRequest {
+                checks: vec![check()],
+                error_on_not_found,
+            },
+        )
+    };
+
+    for error_on_not_found in [false, true] {
+        let response = decide(metadata.clone(), error_on_not_found).await.unwrap();
+        assert_eq!(response.results.len(), 1);
+        assert!(response.results[0].allowed);
+    }
+
+    let missing_project = ProjectId::new_random();
+    let missing_metadata = RequestMetadataTestBuilder::builder()
+        .project_id(Some(Arc::new(missing_project.clone())))
+        .build();
+    let response = decide(missing_metadata.clone(), false).await.unwrap();
+    assert_eq!(response.results.len(), 1);
+    assert!(!response.results[0].allowed);
+    let err = decide(missing_metadata, true).await.unwrap_err();
+    assert_eq!(err.code, 404);
+    assert_eq!(err.r#type, "ProjectNotFound");
+    assert_eq!(
+        err.message,
+        format!("Project with id {missing_project} not found.")
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn test_check_internal_allow_all_resolves_projects(pool: sqlx::PgPool) {
+    let (api_context, test_warehouse) = lakekeeper_integration_tests::setup_simple(
+        pool,
+        lakekeeper_integration_tests::memory_io_profile(),
+        None,
+        AllowAllAuthorizer::default(),
+        TabularDeleteProfile::Hard {},
+        None,
+    )
+    .await;
+    let existing_project = test_warehouse.project_id;
+    let missing_project = ProjectId::new_random();
+    let check = |project_id: ProjectId| CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation: CatalogActionCheckOperation::Project {
+            action: CatalogProjectAction::GetMetadata,
+            project_id: Some(project_id),
+        },
+    };
+    let decide = |project_id: ProjectId, error_on_not_found: bool| {
+        check_internal(
+            api_context.clone(),
+            RequestMetadata::new_unauthenticated(),
+            CatalogActionsBatchCheckRequest {
+                checks: vec![check(project_id)],
+                error_on_not_found,
+            },
+        )
+    };
+
+    let response = decide(missing_project.clone(), false).await.unwrap();
+    assert_eq!(response.results.len(), 1);
+    assert!(!response.results[0].allowed);
+
+    let err = decide(missing_project, true).await.unwrap_err();
+    assert_eq!((err.code, err.r#type.as_str()), (404, "ProjectNotFound"));
+
+    for error_on_not_found in [false, true] {
+        let response = decide((*existing_project).clone(), error_on_not_found)
+            .await
+            .unwrap();
+        assert_eq!(response.results.len(), 1);
+        assert!(response.results[0].allowed);
+    }
 }
 
 #[lakekeeper_storage_postgres::db_test]
@@ -2619,6 +2844,14 @@ async fn with_error_on_not_found_the_first_missing_object_answers(pool: sqlx::Pg
         },
     };
     let missing_warehouse = WarehouseId::new_random();
+    let missing_project = || CatalogActionCheckItem {
+        id: None,
+        identity: None,
+        operation: CatalogActionCheckOperation::Project {
+            action: CatalogProjectAction::GetMetadata,
+            project_id: Some(ProjectId::new_random()),
+        },
+    };
     let cases = [
         (
             vec![missing_table(warehouse_id), missing_namespace.clone()],
@@ -2640,6 +2873,30 @@ async fn with_error_on_not_found_the_first_missing_object_answers(pool: sqlx::Pg
                 missing_table(missing_warehouse),
                 missing_table(warehouse_id),
             ],
+            "NoSuchWarehouseException",
+        ),
+        (
+            vec![missing_project(), missing_table(warehouse_id)],
+            "ProjectNotFound",
+        ),
+        (
+            vec![missing_table(warehouse_id), missing_project()],
+            "NoSuchTableException",
+        ),
+        (
+            vec![missing_project(), missing_namespace.clone()],
+            "ProjectNotFound",
+        ),
+        (
+            vec![missing_namespace.clone(), missing_project()],
+            "NoSuchNamespaceException",
+        ),
+        (
+            vec![missing_project(), missing_table(missing_warehouse)],
+            "ProjectNotFound",
+        ),
+        (
+            vec![missing_table(missing_warehouse), missing_project()],
             "NoSuchWarehouseException",
         ),
     ];

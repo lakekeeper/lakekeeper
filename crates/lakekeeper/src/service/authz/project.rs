@@ -48,6 +48,30 @@ pub enum ListProjectsResponse {
 
 // --------------------------- Errors ---------------------------
 #[derive(Debug, PartialEq, Eq)]
+pub struct AuthZCannotSeeProject {
+    project_id: ArcProjectId,
+}
+impl AuthZCannotSeeProject {
+    #[must_use]
+    pub fn new_not_found(project_id: ArcProjectId) -> Self {
+        Self { project_id }
+    }
+}
+impl AuthorizationFailureSource for AuthZCannotSeeProject {
+    fn into_error_model(self) -> ErrorModel {
+        let AuthZCannotSeeProject { project_id } = self;
+        ErrorModel::not_found(
+            format!("Project with id {project_id} not found."),
+            "ProjectNotFound",
+            None,
+        )
+    }
+    fn to_failure_reason(&self) -> AuthorizationFailureReason {
+        AuthorizationFailureReason::ResourceNotFound
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct AuthZProjectActionForbidden {
     project_id: ArcProjectId,
     action: String,
@@ -79,6 +103,7 @@ impl AuthorizationFailureSource for AuthZProjectActionForbidden {
 #[derive(Debug, derive_more::From)]
 pub enum RequireProjectActionError {
     AuthZProjectActionForbidden(AuthZProjectActionForbidden),
+    AuthZCannotSeeProject(AuthZCannotSeeProject),
     AuthorizationBackendUnavailable(AuthorizationBackendUnavailable),
     CannotInspectPermissions(CannotInspectPermissions),
     AuthorizationCountMismatch(AuthorizationCountMismatch),
@@ -106,6 +131,7 @@ impl From<IsAllowedActionError> for RequireProjectActionError {
 }
 delegate_authorization_failure_source!(RequireProjectActionError => {
     AuthZProjectActionForbidden,
+    AuthZCannotSeeProject,
     AuthorizationBackendUnavailable,
     CannotInspectPermissions,
     AuthorizationCountMismatch,
@@ -225,3 +251,31 @@ pub trait AuthZProjectOps: Authorizer {
 }
 
 impl<T> AuthZProjectOps for T where T: Authorizer {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::service::events::AuthorizationFailureReason;
+
+    #[test]
+    fn auth_z_cannot_see_project_is_a_resource_not_found() {
+        let project_id = Arc::new(ProjectId::new_random());
+        let err = AuthZCannotSeeProject::new_not_found(project_id.clone());
+
+        assert_eq!(
+            err.to_failure_reason(),
+            AuthorizationFailureReason::ResourceNotFound
+        );
+        assert_eq!(err.failure_entity_type(), None);
+
+        let model = err.into_error_model();
+        assert_eq!(model.code, 404);
+        assert_eq!(model.r#type, "ProjectNotFound");
+        assert_eq!(
+            model.message,
+            format!("Project with id {project_id} not found.")
+        );
+    }
+}
