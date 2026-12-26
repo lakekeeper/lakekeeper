@@ -27,11 +27,12 @@ mod grant {
                 },
                 management::v1::{
                     ApiServer,
-                    check::UserOrRole,
+                    check::{RoleAssignee, UserOrRole},
                     grant::{
                         ApplyGrantsRequest, GrantEntry, GrantResourceResponse, ListGrantsQuery,
                         Service as _,
                     },
+                    role::{CreateRoleRequest, Service as _},
                 },
             },
             server::CatalogServer,
@@ -50,7 +51,10 @@ mod grant {
         use lakekeeper_authz_openfga::{
             OpenFGAAuthorizer, new_authorizer_in_empty_store_from_default_config,
         };
-        use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
+        use lakekeeper_integration_tests::{
+            SetupTestCatalog, assumed_role_metadata, grant_on_namespace_to, memory_io_profile,
+            set_namespace_managed_access,
+        };
         use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
         use sqlx::PgPool;
 
@@ -1065,6 +1069,117 @@ mod grant {
                 assert_eq!(err.error.code, 501);
                 assert_eq!(err.error.r#type, "SubtreeGrantsNotImplemented");
             }
+        }
+
+        /// A role owner grants below the warehouse where a user owner can. Managed access
+        /// on the parent strips ownership-derived `manage_grants` from the role on the
+        /// child, as it does for a user, while a direct `manage_grants` assignment survives.
+        #[lakekeeper_storage_postgres::db_test]
+        async fn an_assumed_role_grants_below_the_warehouse(pool: PgPool) {
+            let (ctx, admin, project_id, warehouse_id) = setup(pool).await;
+            let admin_md = metadata(&admin, &project_id);
+
+            let role_grants = create_namespace(&ctx, &admin_md, warehouse_id, "role_grants").await;
+            let managed_parent =
+                create_namespace(&ctx, &admin_md, warehouse_id, "managed_parent").await;
+            set_namespace_managed_access(&ctx, &admin_md, managed_parent, true).await;
+            let child_ident =
+                NamespaceIdent::from_vec(vec!["managed_parent".to_string(), "child".to_string()])
+                    .unwrap();
+            CatalogServer::create_namespace(
+                Some(warehouse_id.to_string().into()),
+                CreateNamespaceRequest {
+                    namespace: child_ident.clone(),
+                    properties: None,
+                },
+                ctx.clone(),
+                admin_md.clone(),
+            )
+            .await
+            .unwrap();
+            let managed_child = PostgresBackend::get_namespace(
+                warehouse_id,
+                child_ident,
+                ctx.v1_state.catalog.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .namespace_id();
+
+            let role = Server::create_role(
+                CreateRoleRequest::builder().name("granters".into()).build(),
+                ctx.clone(),
+                admin_md.clone(),
+            )
+            .await
+            .unwrap()
+            .id;
+            for namespace in [role_grants, managed_child] {
+                grant_on_namespace_to(
+                    &ctx,
+                    &admin_md,
+                    warehouse_id,
+                    namespace,
+                    "ownership",
+                    UserOrRole::Role(RoleAssignee::from_role(role)),
+                )
+                .await;
+            }
+            let granter = UserId::new_unchecked("oidc", "granter");
+            let role_md = assumed_role_metadata(&granter, role, &project_id);
+            let alice = UserId::new_unchecked("oidc", "alice");
+            // Role ownership grants below the warehouse where a user owner can.
+            Server::apply_namespace_grants(
+                warehouse_id,
+                role_grants,
+                ctx.clone(),
+                role_md.clone(),
+                writes(vec![GrantEntry {
+                    privilege: "select".into(),
+                    principal: UserOrRole::User(alice.clone()),
+                }]),
+            )
+            .await
+            .expect("role ownership grants below the warehouse");
+            // Managed access on the parent applies to the role on the child:
+            // ownership-derived manage_grants is stripped, so the grant is refused.
+            let err = Server::apply_namespace_grants(
+                warehouse_id,
+                managed_child,
+                ctx.clone(),
+                role_md.clone(),
+                writes(vec![GrantEntry {
+                    privilege: "select".into(),
+                    principal: UserOrRole::User(alice.clone()),
+                }]),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error.code, 403);
+            assert_eq!(err.error.r#type, "GrantActionForbidden");
+            // A direct manage_grants assignment survives managed access.
+            grant_on_namespace_to(
+                &ctx,
+                &admin_md,
+                warehouse_id,
+                managed_child,
+                "manage_grants",
+                UserOrRole::Role(RoleAssignee::from_role(role)),
+            )
+            .await;
+            Server::apply_namespace_grants(
+                warehouse_id,
+                managed_child,
+                ctx.clone(),
+                role_md,
+                writes(vec![GrantEntry {
+                    privilege: "select".into(),
+                    principal: UserOrRole::User(alice),
+                }]),
+            )
+            .await
+            .expect("direct manage_grants survives managed access");
         }
 
         fn no_principal() -> lakekeeper::api::management::v1::grant::GetGrantAccessQuery {

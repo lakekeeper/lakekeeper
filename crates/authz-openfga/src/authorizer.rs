@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 use futures::future::try_join_all;
@@ -33,8 +33,8 @@ use lakekeeper::{
 use openfga_client::{
     client::{
         BasicOpenFgaClient, BatchCheckItem, CheckRequestTupleKey, ConsistencyPreference,
-        ReadRequestTupleKey, ReadResponse, Tuple, TupleKey, TupleKeyWithoutCondition, WriteOptions,
-        batch_check_single_result::CheckResult,
+        ContextualTupleKeys, ReadRequestTupleKey, ReadResponse, Tuple, TupleKey,
+        TupleKeyWithoutCondition, WriteOptions, batch_check_single_result::CheckResult,
     },
     tonic,
 };
@@ -54,6 +54,7 @@ use crate::{
         ReducedRelation, RoleRelation, ServerRelation, TableRelation, TagRelation, ViewRelation,
         WarehouseRelation,
     },
+    role_subject::rewrite_role_userset,
 };
 
 type AuthorizerResult<T> = std::result::Result<T, IcebergErrorResponse>;
@@ -1469,8 +1470,18 @@ impl OpenFGAAuthorizer {
         &self,
         tuple_key: impl Into<CheckRequestTupleKey>,
     ) -> Result<bool, OpenFGABackendUnavailable> {
+        let key = tuple_key.into();
+        let rewritten = rewrite_role_userset(&key.user);
         self.client
-            .check(tuple_key, None, None, false)
+            .check(
+                CheckRequestTupleKey {
+                    user: rewritten.user,
+                    ..key
+                },
+                rewritten.contextual_tuple.map(|t| vec![t]),
+                None,
+                false,
+            )
             .await
             .inspect_err(|e| {
                 tracing::error!("Failed to check with OpenFGA: {e}");
@@ -1495,15 +1506,10 @@ impl OpenFGAAuthorizer {
         // Collect objects for error reporting if guards fail
         let guard_objects: Vec<_> = guard_tuples.iter().map(|t| t.object.clone()).collect();
 
-        let refused: Vec<bool> = items.iter().map(is_refused_for_role).collect();
-
         // Append the permission guard checks
         items.extend(guard_tuples);
 
         let mut results = self.batch_check(items).await?;
-        for (result, refused) in results.iter_mut().zip(refused) {
-            *result &= !refused;
-        }
 
         // If we had guard checks, pop them and verify all passed
         if num_guards > 0 {
@@ -1532,11 +1538,20 @@ impl OpenFGAAuthorizer {
         let items: Vec<BatchCheckItem> = tuple_keys
             .into_iter()
             .enumerate()
-            .map(|(i, tuple_key)| BatchCheckItem {
-                tuple_key: Some(tuple_key.into()),
-                contextual_tuples: None,
-                context: None,
-                correlation_id: i.to_string(),
+            .map(|(i, tuple_key)| {
+                let key = tuple_key.into();
+                let rewritten = rewrite_role_userset(&key.user);
+                BatchCheckItem {
+                    tuple_key: Some(CheckRequestTupleKey {
+                        user: rewritten.user,
+                        ..key
+                    }),
+                    contextual_tuples: rewritten.contextual_tuple.map(|t| ContextualTupleKeys {
+                        tuple_keys: vec![t],
+                    }),
+                    context: None,
+                    correlation_id: i.to_string(),
+                }
             })
             .collect();
 
@@ -1768,8 +1783,15 @@ impl OpenFGAAuthorizer {
         user: impl Into<String>,
     ) -> Result<Vec<String>, OpenFGABackendUnavailable> {
         let user = user.into();
+        let rewritten = rewrite_role_userset(&user);
         self.client
-            .list_objects(r#type, relation, user, None, None)
+            .list_objects(
+                r#type,
+                relation,
+                rewritten.user,
+                rewritten.contextual_tuple.map(|t| vec![t]),
+                None,
+            )
             .await
             .map_err(Into::into)
             .map(|response| response.into_inner().objects)
@@ -1780,26 +1802,6 @@ impl OpenFGAAuthorizer {
 /// id-only [`UserOrRoleId`]. A tuple we wrote but can't read back is an internal
 /// invariant violation, so a parse failure is a [`MalformedRoleAssignment`] (500),
 /// not the backend-fault (503).
-/// Moves and accepting moved objects, checked for a role (`role:…#assignee`), are denied.
-///
-/// Managed access is stored as `user:*` and `role:*` wildcards, which a role's assignee
-/// userset does not match, so the model cannot tell whether such a subject is under managed
-/// access. The same reason refuses grants below the warehouse under an assumed role.
-fn is_refused_for_role(item: &CheckRequestTupleKey) -> bool {
-    static REFUSED: LazyLock<HashSet<String>> = LazyLock::new(|| {
-        HashSet::from([
-            TableRelation::CanMove.to_string(),
-            ViewRelation::CanMove.to_string(),
-            GenericTableRelation::CanMove.to_string(),
-            NamespaceRelation::CanMove.to_string(),
-            NamespaceRelation::CanAcceptMovedTabular.to_string(),
-            NamespaceRelation::CanAcceptMovedNamespace.to_string(),
-            WarehouseRelation::CanAcceptMovedNamespace.to_string(),
-        ])
-    });
-    item.user.starts_with("role:") && REFUSED.contains(&item.relation)
-}
-
 fn parse_role_subject(subject: &str) -> Result<UserOrRoleId, MalformedRoleAssignment> {
     use lakekeeper::api::management::v1::check::UserOrRole as ApiUserOrRole;
 
@@ -1841,6 +1843,7 @@ pub(crate) mod tests {
             tokio,
         };
         use openfga_client::client::ConsistencyPreference;
+        use uuid::Uuid;
 
         use super::super::*;
         use crate::{
@@ -4124,6 +4127,209 @@ pub(crate) mod tests {
                 subjects,
                 HashSet::from([UserOrRoleId::User(u1), UserOrRoleId::User(u2)])
             );
+        }
+
+        struct ManagedRoleNamespace {
+            authorizer: OpenFGAAuthorizer,
+            owner: UserId,
+            role_id: RoleId,
+            namespace_id: NamespaceId,
+            role_subject: String,
+        }
+
+        async fn managed_role_namespace() -> ManagedRoleNamespace {
+            let authorizer = new_authorizer_in_empty_store().await;
+            let owner = UserId::new_unchecked("oidc", "owner");
+            let role_id = RoleId::new(Uuid::now_v7());
+            let warehouse_id = WarehouseId::new_random();
+            let namespace_id = NamespaceId::new_random();
+            let actor_md = RequestMetadata::test_user_assumed_role(owner.clone(), role_id);
+            authorizer
+                .create_namespace(
+                    &actor_md,
+                    namespace_id,
+                    NamespaceParent::Warehouse(warehouse_id),
+                )
+                .await
+                .unwrap();
+            authorizer
+                .write(
+                    Some(vec![TupleKey {
+                        user: "user:*".to_string(),
+                        relation: "managed_access".to_string(),
+                        object: warehouse_id.to_openfga(),
+                        condition: None,
+                    }]),
+                    None,
+                )
+                .await
+                .unwrap();
+            let role_subject = format!("{}#assignee", role_id.to_openfga());
+            ManagedRoleNamespace {
+                authorizer,
+                owner,
+                role_id,
+                namespace_id,
+                role_subject,
+            }
+        }
+
+        #[tokio::test]
+        async fn role_subject_resolves_managed_access_inherited_from_the_warehouse() {
+            let ManagedRoleNamespace {
+                authorizer,
+                namespace_id,
+                role_subject,
+                ..
+            } = managed_role_namespace().await;
+            assert!(
+                authorizer
+                    .check(CheckRequestTupleKey {
+                        user: role_subject.clone(),
+                        relation: NamespaceRelation::ManagedAccessInheritance.to_string(),
+                        object: namespace_id.to_openfga(),
+                    })
+                    .await
+                    .unwrap(),
+                "role subject must see managed access inherited from the warehouse"
+            );
+            assert!(
+                !authorizer
+                    .check(CheckRequestTupleKey {
+                        user: role_subject,
+                        relation: NamespaceRelation::ManageGrants.to_string(),
+                        object: namespace_id.to_openfga(),
+                    })
+                    .await
+                    .unwrap(),
+                "managed access strips ownership-derived manage_grants from a role"
+            );
+        }
+
+        #[tokio::test]
+        async fn batch_check_gives_each_role_item_its_own_contextual_tuple() {
+            let authorizer = new_authorizer_in_empty_store().await;
+            let admin = UserId::new_unchecked("oidc", "admin");
+            let admin_md = RequestMetadata::test_user(admin);
+            let granted_role_id = RoleId::new(Uuid::now_v7());
+            let unrelated_role_id = RoleId::new(Uuid::now_v7());
+            let warehouse_id = WarehouseId::new_random();
+            let namespace_id = NamespaceId::new_random();
+            authorizer
+                .create_namespace(
+                    &admin_md,
+                    namespace_id,
+                    NamespaceParent::Warehouse(warehouse_id),
+                )
+                .await
+                .unwrap();
+            let role_a = format!("{}#assignee", granted_role_id.to_openfga());
+            let role_b = format!("{}#assignee", unrelated_role_id.to_openfga());
+            authorizer
+                .write(
+                    Some(vec![
+                        TupleKey {
+                            user: "user:*".to_string(),
+                            relation: "managed_access".to_string(),
+                            object: warehouse_id.to_openfga(),
+                            condition: None,
+                        },
+                        TupleKey {
+                            user: role_a.clone(),
+                            relation: NamespaceRelation::Ownership.to_string(),
+                            object: namespace_id.to_openfga(),
+                            condition: None,
+                        },
+                        TupleKey {
+                            user: role_a.clone(),
+                            relation: NamespaceRelation::Select.to_string(),
+                            object: namespace_id.to_openfga(),
+                            condition: None,
+                        },
+                    ]),
+                    None,
+                )
+                .await
+                .unwrap();
+            let results = authorizer
+                .batch_check(vec![
+                    CheckRequestTupleKey {
+                        user: role_a.clone(),
+                        relation: NamespaceRelation::ManagedAccessInheritance.to_string(),
+                        object: namespace_id.to_openfga(),
+                    },
+                    CheckRequestTupleKey {
+                        user: role_a.clone(),
+                        relation: NamespaceRelation::ManageGrants.to_string(),
+                        object: namespace_id.to_openfga(),
+                    },
+                    CheckRequestTupleKey {
+                        user: role_b,
+                        relation: NamespaceRelation::Select.to_string(),
+                        object: namespace_id.to_openfga(),
+                    },
+                    CheckRequestTupleKey {
+                        user: role_a,
+                        relation: NamespaceRelation::Select.to_string(),
+                        object: namespace_id.to_openfga(),
+                    },
+                ])
+                .await
+                .unwrap();
+            assert_eq!(results, vec![true, false, false, true]);
+        }
+
+        #[tokio::test]
+        async fn list_objects_for_a_role_omits_namespaces_whose_ownership_managed_access_strips() {
+            let ManagedRoleNamespace {
+                authorizer,
+                role_subject,
+                ..
+            } = managed_role_namespace().await;
+            let objects = authorizer
+                .list_objects(
+                    FgaType::Namespace.to_string(),
+                    NamespaceRelation::ManageGrants.to_string(),
+                    role_subject,
+                )
+                .await
+                .unwrap();
+            assert_eq!(objects, Vec::<String>::new());
+        }
+
+        #[tokio::test]
+        async fn a_role_actor_guard_check_sees_managed_access() {
+            let ManagedRoleNamespace {
+                authorizer,
+                owner,
+                role_id,
+                namespace_id,
+                role_subject,
+            } = managed_role_namespace().await;
+            let role = Arc::new(Role::new_random_with_id(role_id));
+            let actor = Actor::Role {
+                principal: owner,
+                assumed_role: role,
+            };
+            let result = authorizer
+                .check_actions_with_permission_guard(
+                    &actor,
+                    vec![CheckRequestTupleKey {
+                        user: "user:oidc~inspected".to_string(),
+                        relation: NamespaceRelation::CanGetMetadata.to_string(),
+                        object: namespace_id.to_openfga(),
+                    }],
+                    vec![CheckRequestTupleKey {
+                        user: role_subject,
+                        relation: NamespaceRelation::CanReadAssignments.to_string(),
+                        object: namespace_id.to_openfga(),
+                    }],
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Err(IsAllowedActionError::CannotInspectPermissions(_))
+            ));
         }
     }
 }

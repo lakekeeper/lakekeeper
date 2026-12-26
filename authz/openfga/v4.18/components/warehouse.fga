@@ -8,7 +8,7 @@ type warehouse
 
     # ------------------ Special roles ------------------
     define ownership: [user, role#assignee]
-    define managed_access: [user:*, role:*]
+    define managed_access: [user:*]
     define managed_access_inheritance: managed_access
 
     # ------------------ Assignable Privileges ------------------

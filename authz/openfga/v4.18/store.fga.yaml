@@ -92,9 +92,6 @@ tuples:
     relation: ownership
     object: namespace:namespace_2_1
   # warehouse_2 has managed access
-  - user: role:*
-    relation: managed_access
-    object: warehouse:warehouse_2
   - user: user:*
     relation: managed_access
     object: warehouse:warehouse_2
@@ -260,9 +257,6 @@ tuples:
   - user: user:*
     relation: managed_access
     object: namespace:namespace_1_3
-  - user: role:*
-    relation: managed_access
-    object: namespace:namespace_1_3
   # Accepting moved objects: `create` alone, and `create` with `manage_grants`.
   - user: user:namespace_1_3_create_only
     relation: create
@@ -292,23 +286,14 @@ tuples:
   - user: user:table_1_owner_creator
     relation: create
     object: namespace:namespace_1_3
-  # table_1_3 under managed-access namespace_1_3, owned by a role and by a user, both of
-  # which may create in namespace_1_3.
+  # table_1_3 under managed-access namespace_1_3, owned by a user who may create in
+  # namespace_1_3.
   - user: lakekeeper_table:warehouse_1/table_1_3
     relation: child
     object: namespace:namespace_1_3
   - user: namespace:namespace_1_3
     relation: parent
     object: lakekeeper_table:warehouse_1/table_1_3
-  - user: user:role_mover
-    relation: assignee
-    object: role:mover
-  - user: role:mover#assignee
-    relation: ownership
-    object: lakekeeper_table:warehouse_1/table_1_3
-  - user: role:mover#assignee
-    relation: create
-    object: namespace:namespace_1_3
   - user: user:table_1_3_owner
     relation: ownership
     object: lakekeeper_table:warehouse_1/table_1_3
@@ -2447,25 +2432,8 @@ tests:
         assertions:
           can_create_namespace: true
           can_accept_moved_namespace: true
-  - name: managed access does not apply to a role's assignees, so the server refuses moves under an assumed role
+  - name: managed access applies to the owner's grants
     check:
-      # Managed access is stored as `user:*` and `role:*`; a `role:…#assignee` userset
-      # matches neither, so for a role the model sees no managed access. The server
-      # therefore denies `can_move` and `can_accept_moved_*` for a role, and refuses
-      # grants and managed-access changes below the warehouse under an assumed role.
-      - user: role:mover#assignee
-        object: namespace:namespace_1_3
-        assertions:
-          managed_access_inheritance: false
-          can_create_table: true
-          can_accept_moved_tabular: true
-          can_accept_moved_namespace: true
-      - user: role:mover#assignee
-        object: lakekeeper_table:warehouse_1/table_1_3
-        assertions:
-          manage_grants: true
-          can_move: true
-      # The same grants held by a user: managed access applies.
       - user: user:table_1_3_owner
         object: namespace:namespace_1_3
         assertions:

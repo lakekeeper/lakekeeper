@@ -560,11 +560,11 @@ mod rename_tabular {
             assert!(can_load_table(&ctx, &owner_md, warehouse_id, "open", "tbl").await);
         }
 
-        /// Under an assumed role, managed access cannot be evaluated, so moving a table out
-        /// of or into a managed namespace and changing a namespace's managed access are
-        /// refused. A user holding the same grants acts as the model says.
+        /// Under an assumed role, moving a table into or out of a managed namespace and
+        /// changing a namespace's managed access follow the same model rules as for a user
+        /// holding the role's grants.
         #[lakekeeper_storage_postgres::db_test]
-        async fn an_assumed_role_cannot_move_tables_or_change_managed_access(pool: PgPool) {
+        async fn an_assumed_role_moves_tables_and_changes_managed_access_like_a_user(pool: PgPool) {
             let (ctx, admin, project_id, warehouse_id) = setup(pool).await;
             let admin_md = metadata(&admin, &project_id);
 
@@ -612,32 +612,113 @@ mod rename_tabular {
                 )
             };
 
-            // Both ends refuse a role; the moved table answers first.
-            for (from, to) in [("open", "managed"), ("managed", "open")] {
-                let err = move_table(&role_md, from, to).await.unwrap_err();
-                assert_eq!(err.error.code, 403, "{from} -> {to}: {err:?}");
-                assert_eq!(err.error.r#type, "TableActionForbidden", "{from} -> {to}");
-            }
-            let (status, body) = post_namespace_managed_access(&ctx, &role_md, open, true).await;
-            assert_eq!(status, 400, "{body}");
-            assert_eq!(
-                body["error"]["type"], "NotSupportedWithAssumedRole",
-                "{body}"
-            );
-            assert_eq!(
-                body["error"]["message"],
-                "Changing managed access of a namespace is not supported while acting under an \
-                 assumed role",
-                "{body}"
-            );
-
-            move_table(&user_md, "open", "managed")
+            move_table(&role_md, "open", "managed")
                 .await
                 .expect("manage_grants and create at the managed destination permit the move");
-            move_table(&user_md, "managed", "open")
+            move_table(&role_md, "managed", "open")
+                .await
+                .expect("manage_grants and modify inside the managed namespace permit the move");
+            let (status, body) = post_namespace_managed_access(&ctx, &role_md, open, true).await;
+            assert_eq!(status, 200, "{body}");
+
+            // The role moved both tables across, so create a fresh pair for the user
+            // comparison with identical grants.
+            create_table(&ctx, &admin_md, warehouse_id, "open", "out_user").await;
+            create_table(&ctx, &admin_md, warehouse_id, "managed", "in_user").await;
+            let move_user_table = |from: &'static str, to: &'static str| {
+                let name = if from == "open" {
+                    "out_user"
+                } else {
+                    "in_user"
+                };
+                CatalogServer::rename_table(
+                    Some(Prefix(warehouse_id.to_string())),
+                    rename((from, name), (to, name)),
+                    ctx.clone(),
+                    user_md.clone(),
+                )
+            };
+            move_user_table("open", "managed")
+                .await
+                .expect("manage_grants and create at the managed destination permit the move");
+            move_user_table("managed", "open")
                 .await
                 .expect("manage_grants and modify inside the managed namespace permit the move");
             set_namespace_managed_access(&ctx, &user_md, open, true).await;
+        }
+
+        /// Moving a table into a managed namespace requires `manage_grants` there, for a
+        /// role exactly as for a user.
+        #[lakekeeper_storage_postgres::db_test]
+        async fn an_assumed_role_needs_grant_authority_at_a_managed_destination(pool: PgPool) {
+            let (ctx, admin, project_id, warehouse_id) = setup(pool).await;
+            let admin_md = metadata(&admin, &project_id);
+
+            let before = create_namespace(&ctx, &admin_md, warehouse_id, "before").await;
+            let managed = create_namespace(&ctx, &admin_md, warehouse_id, "managed").await;
+            set_namespace_managed_access(&ctx, &admin_md, managed, true).await;
+            create_table(&ctx, &admin_md, warehouse_id, "before", "tbl").await;
+
+            let role = Server::create_role(
+                CreateRoleRequest::builder()
+                    .name("movers".to_string())
+                    .build(),
+                ctx.clone(),
+                admin_md.clone(),
+            )
+            .await
+            .unwrap()
+            .id;
+            let role_md =
+                assumed_role_metadata(&UserId::new_unchecked("oidc", "mover"), role, &project_id);
+            for privilege in ["describe", "create", "modify", "manage_grants"] {
+                grant_on_namespace_to(
+                    &ctx,
+                    &admin_md,
+                    warehouse_id,
+                    before,
+                    privilege,
+                    UserOrRole::Role(RoleAssignee::from_role(role)),
+                )
+                .await;
+            }
+            for privilege in ["describe", "create", "modify"] {
+                grant_on_namespace_to(
+                    &ctx,
+                    &admin_md,
+                    warehouse_id,
+                    managed,
+                    privilege,
+                    UserOrRole::Role(RoleAssignee::from_role(role)),
+                )
+                .await;
+            }
+            let move_table = || {
+                CatalogServer::rename_table(
+                    Some(Prefix(warehouse_id.to_string())),
+                    rename(("before", "tbl"), ("managed", "tbl")),
+                    ctx.clone(),
+                    role_md.clone(),
+                )
+            };
+
+            let err = move_table().await.unwrap_err();
+            assert_eq!(err.error.code, 403, "{err:?}");
+            assert_eq!(err.error.r#type, "NamespaceActionForbidden");
+
+            grant_on_namespace_to(
+                &ctx,
+                &admin_md,
+                warehouse_id,
+                managed,
+                "manage_grants",
+                UserOrRole::Role(RoleAssignee::from_role(role)),
+            )
+            .await;
+            move_table()
+                .await
+                .expect("manage_grants at the managed destination permits the move");
+            assert!(can_load_table(&ctx, &admin_md, warehouse_id, "managed", "tbl").await);
         }
 
         /// The action names `GET .../actions` reports as allowed for `md`.
