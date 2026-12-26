@@ -4,7 +4,7 @@ pub mod dispatch;
 pub mod publisher;
 pub mod types;
 
-pub use catalog::{CatalogStoreReader, EventCatalog};
+pub use catalog::{CatalogStoreReader, EventCatalog, RoleIdentity};
 pub use context::{APIEventContext, DecidedAuthorization};
 pub use dispatch::{EventDispatcher, EventListener};
 pub use publisher::{

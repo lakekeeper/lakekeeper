@@ -17,7 +17,7 @@ use lakekeeper::{
     service::{
         CatalogStore, Transaction, UserId, UserUpsertMode,
         authz::AllowAllAuthorizer,
-        user_cache::{UserCacheEventListener, UserEmail, user_emails},
+        user_cache::{UserCacheEventListener, UserEmail, user_emails, user_profiles},
     },
 };
 use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
@@ -56,13 +56,17 @@ async fn email_of(ctx: &Ctx, user_id: &UserId) -> UserEmail {
 /// Writes the row straight to the database, with no event: the cache cannot learn of it
 /// except by reading.
 async fn write_silently(ctx: &Ctx, user_id: &UserId, email: Option<&str>) {
+    write_silently_named(ctx, user_id, "Silent", email).await;
+}
+
+async fn write_silently_named(ctx: &Ctx, user_id: &UserId, name: &str, email: Option<&str>) {
     let mut t =
         <PostgresBackend as CatalogStore>::Transaction::begin_write(ctx.v1_state.catalog.clone())
             .await
             .unwrap();
     PostgresBackend::create_or_update_user(
         user_id,
-        "Silent",
+        name,
         email,
         UserLastUpdatedWith::CreateEndpoint,
         UserType::Application,
@@ -154,6 +158,33 @@ async fn lifecycle_events_replace_the_cached_answer(pool: PgPool) {
         .await
         .unwrap();
     eventually(&ctx, &user, UserEmail::NoUser).await;
+}
+
+/// A user profile carries the raw nullable stored name beside the email.
+#[lakekeeper_storage_postgres::db_test]
+async fn user_profiles_reads_raw_name_beside_email(pool: PgPool) {
+    let ctx = setup(pool.clone()).await;
+    let nameless = UserId::new_unchecked("oidc", "cache-profile-null-name");
+    let named = UserId::new_unchecked("oidc", "cache-profile-named");
+    write_silently(&ctx, &nameless, Some("nameless@example.com")).await;
+    sqlx::query("UPDATE users SET name = NULL WHERE id = $1")
+        .bind(nameless.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    write_silently_named(&ctx, &named, "Alice", Some("alice@example.com")).await;
+
+    let profiles =
+        user_profiles::<PostgresBackend>(&[&nameless, &named], ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        profiles[&nameless].email.as_deref(),
+        Some("nameless@example.com")
+    );
+    assert_eq!(profiles[&nameless].display_name, None);
+    assert_eq!(profiles[&named].email.as_deref(), Some("alice@example.com"));
+    assert_eq!(profiles[&named].display_name.as_deref(), Some("Alice"));
 }
 
 /// Several ids resolve in one call, each to its own answer, and the answers are cached.

@@ -131,18 +131,27 @@ pub(crate) fn replay<'a>(
     }
 }
 
-/// The request's actor, with its email from the token or, failing that, from `enrichment`.
+/// The request's actor, with its email and display name from the token or, failing that,
+/// from `enrichment`.
 pub(crate) fn actor(
     request_metadata: &RequestMetadata,
     enrichment: &Enrichment<'_>,
 ) -> ActorRecord {
-    let actor = ActorRecord::from_request(request_metadata);
-    match request_metadata.user_id() {
-        Some(user_id) if actor.lacks_email() => {
-            actor.with_email(enrichment.email(user_id).cloned())
+    let mut actor = ActorRecord::from_request(request_metadata);
+    if let Some(user_id) = request_metadata.user_id() {
+        if actor.lacks_email() {
+            actor = actor.with_email(enrichment.email(user_id).cloned());
         }
-        _ => actor,
+        if actor.lacks_display_name() {
+            actor = actor.with_display_name(enrichment.display_name(user_id).cloned());
+        }
     }
+    if let Some(assumed_role) = actor.assumed_role.as_mut()
+        && assumed_role.display_name.is_none()
+    {
+        assumed_role.display_name = enrichment.role_display_name(&assumed_role.role_id).cloned();
+    }
+    actor
 }
 
 /// A principal named as a target, with what `enrichment` knows about it.
@@ -150,24 +159,60 @@ pub(crate) fn subject<'a>(id: &'a UserOrRoleId, enrichment: &Enrichment<'_>) -> 
     enriched_subject(SubjectRecord::of(id), enrichment)
 }
 
-/// `subject` with what `enrichment` knows about it: a user's email, a role's provider and
-/// source.
+/// `subject` with what `enrichment` knows about it: a user's email and display name, a
+/// role's provider, source and display name. Fields the subject already carries are kept.
 fn enriched_subject<'a>(
     mut record: SubjectRecord<'a>,
     enrichment: &Enrichment<'_>,
 ) -> SubjectRecord<'a> {
     match &mut record {
         SubjectRecord::User(user) => {
-            user.email = enrichment.email(&user.user).cloned();
+            if user.provider_id.is_none() {
+                user.provider_id = user.user.idp_id().map(Arc::from);
+            }
+            if user.subject.is_none() {
+                user.subject = Some(Arc::from(user.user.subject_in_idp()));
+            }
+            if user.email.is_none() {
+                user.email = enrichment.email(&user.user).cloned();
+            }
+            if user.display_name.is_none() {
+                user.display_name = enrichment.display_name(&user.user).cloned();
+            }
         }
         SubjectRecord::Role(role) => {
             if let Some(ident) = enrichment.role(&role.role) {
                 role.provider_id = Some(Arc::clone(ident));
                 role.source_id = include_role_source_id().then(|| Arc::clone(ident));
             }
+            if role.display_name.is_none() {
+                role.display_name = enrichment.role_display_name(&role.role).cloned();
+            }
         }
     }
     record
+}
+
+/// Whether the actions or authorizations name grant or role-membership actions, for which
+/// the actor's assumed role is looked up so its display name appears on the record.
+pub(crate) fn names_assumed_role(
+    actions: &[ActionDescriptor],
+    authorizations: &[Authorization],
+) -> bool {
+    actions
+        .iter()
+        .chain(
+            authorizations
+                .iter()
+                .map(|authorization| &authorization.action),
+        )
+        .map(|descriptor| descriptor.action_name.text())
+        .any(|name| {
+            matches!(
+                name,
+                "apply_grants" | "revoke_subtree_grants" | "manage_role_assignments"
+            ) || (name.starts_with("update_") && name.ends_with("_assignments"))
+        })
 }
 
 /// Every emitter other than Lakekeeper whose vocabulary this record carries a name from.
@@ -348,5 +393,62 @@ fn handler_context<'a>(
                 .map(|(key, entry)| (*key, &entry.value))
                 .collect(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{
+        Actor, Role, RoleId, RoleIdent, authz::EventAction as _,
+        events::backends::audit::parts::RoleSubjectRecord,
+    };
+
+    fn test_role(name: &str) -> Role {
+        let mut role = Role::new_random_with_id(RoleId::new_random());
+        role.name = name.to_string();
+        role.ident = Arc::new(RoleIdent::new_unchecked("okta", "group-1"));
+        role
+    }
+
+    #[test]
+    fn actor_splits_principal_id_into_provider_and_subject() {
+        let actor =
+            ActorRecord::from_actor(&Actor::Principal(UserId::new_unchecked("oidc", "alice")));
+        assert_eq!(actor.provider_id.as_deref(), Some("oidc"));
+        assert_eq!(actor.subject.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn role_subject_from_role_carries_name_provider_and_source() {
+        let role = test_role("analyst");
+        let rec = RoleSubjectRecord::from_role(&role);
+        assert_eq!(rec.display_name.as_deref(), Some("analyst"));
+        assert!(rec.provider_id.is_some() && rec.source_id.is_some());
+    }
+
+    #[test]
+    fn only_grant_and_membership_actions_look_up_the_assumed_role() {
+        fn action_named(name: &'static str) -> ActionDescriptor {
+            ActionDescriptor::builder()
+                .action_name(crate::audit::AnyWireStr::from(crate::audit::Wire::<
+                    crate::service::events::context::ManagementAction,
+                >::new(name)))
+                .build()
+        }
+
+        assert!(names_assumed_role(&[action_named("apply_grants")], &[]));
+        assert!(names_assumed_role(
+            &[action_named("update_warehouse_assignments")],
+            &[]
+        ));
+        assert!(names_assumed_role(
+            &[action_named("manage_role_assignments")],
+            &[]
+        ));
+        assert!(!names_assumed_role(
+            &[crate::service::authz::CatalogTableAction::ReadData.action_descriptor()],
+            &[]
+        ));
     }
 }

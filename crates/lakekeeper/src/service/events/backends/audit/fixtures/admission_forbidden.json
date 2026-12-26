@@ -16,7 +16,9 @@
       "role_id": "019684ff-0000-7000-8000-000000000007",
       "provider_id": "lakekeeper",
       "source_id": "019684ff-0000-7000-8000-000000000007"
-    }
+    },
+    "provider_id": "oidc",
+    "subject": "alice"
   },
   "outcome": "forbidden",
   "context": {

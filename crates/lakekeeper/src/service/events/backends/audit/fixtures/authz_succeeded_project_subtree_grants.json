@@ -26,7 +26,9 @@
       "privilege_scope": "every",
       "narrowed_privileges": [],
       "principal": {
-        "user": "oidc~bob"
+        "user": "oidc~bob",
+        "provider_id": "oidc",
+        "subject": "bob"
       }
     }
   ],
@@ -38,7 +40,9 @@
   ],
   "actor": {
     "actor_type": "principal",
-    "principal": "oidc~alice"
+    "principal": "oidc~alice",
+    "provider_id": "oidc",
+    "subject": "alice"
   },
   "privilege_source": "authorizer",
   "user_agent": "Apache-Spark/3.5.1 (Scala/2.12)",
@@ -64,7 +68,9 @@
         "privilege_scope": "every",
         "narrowed_privileges": [],
         "principal": {
-          "user": "oidc~bob"
+          "user": "oidc~bob",
+          "provider_id": "oidc",
+          "subject": "bob"
         }
       },
       "entity": {

@@ -301,6 +301,9 @@ The same set is selected by `authorizations[].allowed == false`. Because one req
 | `principal`    | String | The authenticated principal. Present for `principal` and `assumed_role`.                           |
 | `assumed_role` | Object | The role being acted as, with `role_id`, `provider_id`, and `source_id` unless [role source ids](#audit-role-sources) are turned off. Present for `assumed_role`. |
 | `email`        | String | The principal's email, for `principal` and `assumed_role`. Only with [user emails](#audit-user-emails) enabled, and only when known. |
+| `provider_id`  | String | The identity provider from `principal`, the part before the `~` separator. Absent for principals without one. |
+| `subject`      | String | The principal's id within its provider, the part after the `~` separator. |
+| `display_name` | String | The principal's display name, for `principal` and `assumed_role`. Only with [user emails](#audit-user-emails) enabled, and only when known. |
 
 **Principal references.** Where a principal is the *target* rather than the caller (`authorizations[].for_principal`, and `context.principal` on grant records), it is an object with one key: `user` for a user, `role` for a role. For example `{"user": "oidc~alice"}` or `{"role": "<uuid>"}`. With [user emails](#audit-user-emails) enabled, the user form can also carry `email`: `{"user": "oidc~alice", "email": "alice@example.com"}`. The role form carries `provider_id` and `source_id` when they are known, `source_id` unless [role source ids](#audit-role-sources) are turned off: `{"role": "<uuid>", "provider_id": "corporate-ldap", "source_id": "engineering"}`.
 

@@ -12,7 +12,7 @@ use crate::{
     audit::{AnyWireStr, Wire, audit_part},
     request_metadata::RequestMetadata,
     service::{
-        ArcRoleIdent, RoleId, UserId,
+        ArcRoleIdent, Role, RoleId, UserId,
         authn::{Actor, InternalActor},
         authz::{GrantResource, ResourceType, UserOrRoleId},
         events::{
@@ -39,17 +39,31 @@ pub struct ActorRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub(crate) email: Option<Arc<str>>,
+    /// The identity provider from the principal id (`<provider_id>~<subject>`), when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub(crate) provider_id: Option<Arc<str>>,
+    /// The principal's id within its provider (the part after `~`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub(crate) subject: Option<Arc<str>>,
+    /// The principal's display name, gated by `include_user_email`, absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub(crate) display_name: Option<Arc<str>>,
 }
 
 impl ActorRecord {
     /// The request's resolved actor. The one way to put a request's caller on a record, so
     /// every record raised while serving it agrees on who the caller is.
     ///
-    /// With emails enabled, carries the email from the caller's token when it has one.
+    /// With emails enabled, carries the email and display name from the caller's token when
+    /// it has them.
     #[must_use]
     pub fn from_request(request_metadata: &RequestMetadata) -> Self {
         Self::from_internal_actor(request_metadata.internal_actor())
             .with_email(claims_email(request_metadata))
+            .with_display_name(claims_name(request_metadata))
     }
 
     /// This actor with `email` for its principal. Only a `principal` or `assumed_role` actor
@@ -66,19 +80,42 @@ impl ActorRecord {
         self
     }
 
+    /// This actor with `display_name` for its principal. Only a `principal` or
+    /// `assumed_role` actor carries one, and only with emails enabled; `None` keeps the
+    /// display name it has.
+    #[must_use]
+    pub(crate) fn with_display_name(mut self, display_name: Option<impl Into<Arc<str>>>) -> Self {
+        if let Some(display_name) = display_name
+            && self.principal.is_some()
+            && include_user_email()
+        {
+            self.display_name = Some(display_name.into());
+        }
+        self
+    }
+
     /// Whether this actor is a principal that has no email yet.
     pub(crate) fn lacks_email(&self) -> bool {
         self.principal.is_some() && self.email.is_none()
     }
 
+    /// Whether this actor is a principal that has no display name yet.
+    pub(crate) fn lacks_display_name(&self) -> bool {
+        self.principal.is_some() && self.display_name.is_none()
+    }
+
     /// A bare principal, for records raised without a request: role resolution, syncs.
     #[must_use]
     pub fn principal(id: &UserId) -> Self {
+        let (provider_id, subject) = user_id_parts(id);
         Self {
             actor_type: ActorType::Principal.as_wire(),
             principal: Some(id.to_string()),
             assumed_role: None,
             email: None,
+            provider_id,
+            subject,
+            display_name: None,
         }
     }
 
@@ -89,6 +126,9 @@ impl ActorRecord {
                 principal: None,
                 assumed_role: None,
                 email: None,
+                provider_id: None,
+                subject: None,
+                display_name: None,
             },
             InternalActor::External(actor) => Self::from_actor(actor),
         }
@@ -101,23 +141,47 @@ impl ActorRecord {
                 principal: None,
                 assumed_role: None,
                 email: None,
+                provider_id: None,
+                subject: None,
+                display_name: None,
             },
             Actor::Principal(user_id) => Self::principal(user_id),
             Actor::Role {
                 principal,
                 assumed_role,
-            } => Self {
-                actor_type: ActorType::AssumedRole.as_wire(),
-                principal: Some(principal.to_string()),
-                assumed_role: Some(AssumedRoleRecord {
-                    role_id: assumed_role.id,
-                    provider_id: Arc::clone(&assumed_role.ident),
-                    source_id: include_role_source_id().then(|| Arc::clone(&assumed_role.ident)),
-                }),
-                email: None,
-            },
+            } => {
+                let (provider_id, subject) = user_id_parts(principal);
+                Self {
+                    actor_type: ActorType::AssumedRole.as_wire(),
+                    principal: Some(principal.to_string()),
+                    assumed_role: Some(AssumedRoleRecord {
+                        role_id: assumed_role.id,
+                        provider_id: Arc::clone(&assumed_role.ident),
+                        source_id: include_role_source_id()
+                            .then(|| Arc::clone(&assumed_role.ident)),
+                        display_name: None,
+                    }),
+                    email: None,
+                    provider_id,
+                    subject,
+                    display_name: None,
+                }
+            }
         }
     }
+}
+
+/// The provider id and subject a user id is made of.
+fn user_id_parts(user_id: &UserId) -> (Option<Arc<str>>, Option<Arc<str>>) {
+    (
+        user_id.idp_id().map(Arc::from),
+        Some(Arc::from(user_id.subject_in_idp())),
+    )
+}
+
+/// Whether `name` is a present display name: not empty and not only whitespace.
+fn non_empty_name(name: &str) -> Option<Arc<str>> {
+    (!name.trim().is_empty()).then(|| Arc::from(name))
 }
 
 /// Whether audit records name a role's source id next to its id and provider.
@@ -171,6 +235,18 @@ pub(crate) fn claims_email(request_metadata: &RequestMetadata) -> Option<&str> {
         .principal_details()
         .email()
         .filter(|email| !email.is_empty())
+}
+
+/// The display name in the caller's token, with emails enabled. It belongs to the token's
+/// principal, `request_metadata.user_id()`. A blank name counts as absent.
+pub(crate) fn claims_name(request_metadata: &RequestMetadata) -> Option<&str> {
+    if !include_user_email() {
+        return None;
+    }
+    request_metadata
+        .principal_details()
+        .name()
+        .filter(|name| !name.trim().is_empty())
 }
 
 /// The `emitters` object: every product that contributed to a record, keyed by its name, with
@@ -323,6 +399,11 @@ pub struct AssumedRoleRecord {
     )]
     #[schemars(with = "Option<String>")]
     pub(crate) source_id: Option<ArcRoleIdent>,
+    /// The role's display name, wherever a role is loaded or looked up. Not gated by the
+    /// email switch: it is the catalog-managed role name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub(crate) display_name: Option<Arc<str>>,
 }
 
 // A role's provider and source id fields hold the role's shared ident, and write their part
@@ -365,7 +446,25 @@ pub enum SubjectRecord<'a> {
 impl SubjectRecord<'static> {
     /// The subject `id`, owning its id: for an action's context, which outlives the request.
     pub(crate) fn from_id(id: &UserOrRoleId) -> Self {
+        Self::from_user_or_role(id)
+    }
+
+    /// The subject `id`, owning its id: for an action's context, which outlives the request.
+    #[must_use]
+    pub fn from_user_or_role(id: &UserOrRoleId) -> Self {
         SubjectRecord::of(id).into_owned()
+    }
+
+    /// A user subject `user_id`, owning its id.
+    #[must_use]
+    pub fn from_user_id(user_id: &UserId) -> Self {
+        Self::User(UserSubjectRecord::from_user_id(user_id))
+    }
+
+    /// A role subject `role_id`, owning only its id.
+    #[must_use]
+    pub fn from_role(role_id: RoleId) -> Self {
+        Self::Role(RoleSubjectRecord::from_id(role_id))
     }
 }
 
@@ -373,15 +472,17 @@ impl<'a> SubjectRecord<'a> {
     /// The subject `id`, borrowing its id.
     pub(crate) fn of(id: &'a UserOrRoleId) -> Self {
         match id {
-            UserOrRoleId::User(user) => Self::User(UserSubjectRecord {
-                user: Cow::Borrowed(user),
-                email: None,
-            }),
-            UserOrRoleId::Role(role) => Self::Role(RoleSubjectRecord {
-                role: *role,
-                provider_id: None,
-                source_id: None,
-            }),
+            UserOrRoleId::User(user) => {
+                let (provider_id, subject) = user_id_parts(user);
+                Self::User(UserSubjectRecord {
+                    user: Cow::Borrowed(user),
+                    email: None,
+                    provider_id,
+                    subject,
+                    display_name: None,
+                })
+            }
+            UserOrRoleId::Role(role) => Self::Role(RoleSubjectRecord::from_id(*role)),
         }
     }
 
@@ -391,6 +492,9 @@ impl<'a> SubjectRecord<'a> {
             Self::User(user) => SubjectRecord::User(UserSubjectRecord {
                 user: Cow::Borrowed(&*user.user),
                 email: user.email.clone(),
+                provider_id: user.provider_id.clone(),
+                subject: user.subject.clone(),
+                display_name: user.display_name.clone(),
             }),
             Self::Role(role) => SubjectRecord::Role(role.clone()),
         }
@@ -401,6 +505,9 @@ impl<'a> SubjectRecord<'a> {
             Self::User(user) => SubjectRecord::User(UserSubjectRecord {
                 user: Cow::Owned(user.user.into_owned()),
                 email: user.email,
+                provider_id: user.provider_id,
+                subject: user.subject,
+                display_name: user.display_name,
             }),
             Self::Role(role) => SubjectRecord::Role(role),
         }
@@ -419,6 +526,33 @@ pub struct UserSubjectRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub(crate) email: Option<Arc<str>>,
+    /// The identity provider from the user id (`<provider_id>~<subject>`), when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub(crate) provider_id: Option<Arc<str>>,
+    /// The user's id within its provider (the part after `~`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub(crate) subject: Option<Arc<str>>,
+    /// The user's display name, gated by `include_user_email`, absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub(crate) display_name: Option<Arc<str>>,
+}
+
+impl UserSubjectRecord<'static> {
+    /// A user subject from `user_id`, owning its id. Carries no gated metadata.
+    #[must_use]
+    pub fn from_user_id(user_id: &UserId) -> Self {
+        let (provider_id, subject) = user_id_parts(user_id);
+        Self {
+            user: Cow::Owned(user_id.clone()),
+            email: None,
+            provider_id,
+            subject,
+            display_name: None,
+        }
+    }
 }
 
 /// A role named as a target.
@@ -444,6 +578,35 @@ pub struct RoleSubjectRecord {
     )]
     #[schemars(with = "Option<String>")]
     pub(crate) source_id: Option<ArcRoleIdent>,
+    /// The role's display name, wherever a role is loaded or looked up. Not gated by the
+    /// email switch: it is the catalog-managed role name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub(crate) display_name: Option<Arc<str>>,
+}
+
+impl RoleSubjectRecord {
+    /// A role subject from `role`, carrying its name, provider and gated source id.
+    #[must_use]
+    pub fn from_role(role: &Role) -> Self {
+        Self {
+            role: role.id,
+            provider_id: Some(Arc::clone(&role.ident)),
+            source_id: include_role_source_id().then(|| Arc::clone(&role.ident)),
+            display_name: non_empty_name(&role.name),
+        }
+    }
+
+    /// A role subject from only its `role_id`.
+    #[must_use]
+    pub fn from_id(role_id: RoleId) -> Self {
+        Self {
+            role: role_id,
+            provider_id: None,
+            source_id: None,
+            display_name: None,
+        }
+    }
 }
 
 /// One entry of `authorizations[]`: which action on which entity was evaluated, for whom,
@@ -654,5 +817,54 @@ impl<V: schemars::JsonSchema> schemars::JsonSchema for OrderedFields<V> {
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         let value = generator.subschema_for::<V>();
         schemars::json_schema!({ "type": "object", "additionalProperties": value })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::Role;
+
+    #[test]
+    fn principal_actor_and_user_subject_split_provider_and_subject() {
+        let user = UserId::new_unchecked("oidc", "alice");
+        let actor = ActorRecord::principal(&user);
+        assert_eq!(actor.provider_id.as_deref(), Some("oidc"));
+        assert_eq!(actor.subject.as_deref(), Some("alice"));
+        let subject = UserSubjectRecord::from_user_id(&user);
+        assert_eq!(subject.provider_id.as_deref(), Some("oidc"));
+        assert_eq!(subject.subject.as_deref(), Some("alice"));
+        assert_eq!(subject.email, None);
+        assert_eq!(subject.display_name, None);
+    }
+
+    #[test]
+    fn role_subject_from_id_has_only_its_id() {
+        let role = RoleId::new_random();
+        let rec = RoleSubjectRecord::from_id(role);
+        assert_eq!(rec.role, role);
+        assert!(rec.provider_id.is_none() && rec.source_id.is_none());
+        assert_eq!(rec.display_name, None);
+    }
+
+    #[test]
+    fn role_subject_from_blank_role_name_omits_display_name() {
+        let mut role = Role::new_random_with_id(RoleId::new_random());
+        role.name = "   ".to_string();
+        let rec = RoleSubjectRecord::from_role(&role);
+        assert!(rec.provider_id.is_some());
+        assert_eq!(rec.display_name, None);
+    }
+
+    #[test]
+    fn subject_reborrow_carries_the_new_fields() {
+        let user = UserId::new_unchecked("oidc", "alice");
+        let subject = SubjectRecord::from_user_or_role(&UserOrRoleId::User(user));
+        let borrowed = subject.reborrow();
+        let SubjectRecord::User(user) = borrowed else {
+            panic!("expected a user subject");
+        };
+        assert_eq!(user.provider_id.as_deref(), Some("oidc"));
+        assert_eq!(user.subject.as_deref(), Some("alice"));
     }
 }

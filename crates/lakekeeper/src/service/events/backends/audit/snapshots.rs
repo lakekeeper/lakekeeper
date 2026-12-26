@@ -340,6 +340,9 @@ impl IdentitySnapshotRecord<'_> {
             Self::User(user) => IdentitySnapshotRecord::User(UserSubjectRecord {
                 user: Cow::Borrowed(&*user.user),
                 email: user.email.clone(),
+                provider_id: user.provider_id.clone(),
+                subject: user.subject.clone(),
+                display_name: user.display_name.clone(),
             }),
         }
     }

@@ -42,6 +42,7 @@ use self::sink::AuditDispatch;
 use crate::{
     request_metadata::RequestMetadata,
     service::{
+        Actor, RoleId,
         authz::UserOrRoleId,
         events::{
             AuthorizationFailedEvent, AuthorizationSucceededEvent, EventCatalog, EventListener,
@@ -252,14 +253,28 @@ impl AuditEventListener {
         &self,
         request_metadata: &'a RequestMetadata,
         named: &'a assemble::NamedPrincipals<'a>,
+        include_assumed_role: bool,
     ) -> Enrichment<'a> {
+        let assumed_role = if include_assumed_role {
+            assumed_role_id(request_metadata)
+        } else {
+            None
+        };
         Enrichment::resolve(
             self.catalog.as_deref(),
             request_metadata,
             named.users.iter().copied(),
-            &named.roles,
+            named.roles.iter().chain(assumed_role),
         )
         .await
+    }
+}
+
+/// The id of the role the caller acts as, when the actor is an assumed role.
+fn assumed_role_id(request_metadata: &RequestMetadata) -> Option<&RoleId> {
+    match request_metadata.actor() {
+        Actor::Role { assumed_role, .. } => Some(&assumed_role.id),
+        _ => None,
     }
 }
 
@@ -321,7 +336,13 @@ impl EventListener for AuditEventListener {
             return Ok(());
         }
         let named = assemble::NamedPrincipals::of(&event.actions, &event.authorizations);
-        let enrichment = self.enrichment(&event.request_metadata, &named).await;
+        let enrichment = self
+            .enrichment(
+                &event.request_metadata,
+                &named,
+                assemble::names_assumed_role(&event.actions, &event.authorizations),
+            )
+            .await;
         let record = assemble::authorization_failed(&event, &enrichment);
         self.dispatch
             .deliver(record.into_fields(), "Authorization failed event");
@@ -366,7 +387,10 @@ impl EventListener for AuditEventListener {
                 Some(catalog.as_ref()),
                 &event.request_metadata,
                 named.users.iter().copied(),
-                &named.roles,
+                named
+                    .roles
+                    .iter()
+                    .chain(assumed_role_id(&event.request_metadata)),
             )
             .await;
             emit_grant_records(&dispatch, &event, &enrichment);
@@ -382,7 +406,13 @@ impl EventListener for AuditEventListener {
             return Ok(());
         }
         let named = assemble::NamedPrincipals::of(&event.actions, &event.authorizations);
-        let enrichment = self.enrichment(&event.request_metadata, &named).await;
+        let enrichment = self
+            .enrichment(
+                &event.request_metadata,
+                &named,
+                assemble::names_assumed_role(&event.actions, &event.authorizations),
+            )
+            .await;
         let record = assemble::authorization_succeeded(&event, &enrichment);
         self.dispatch
             .deliver(record.into_fields(), "Authorization succeeded event");
@@ -399,7 +429,9 @@ impl EventListener for AuditEventListener {
             return Ok(());
         }
         let named = assemble::NamedPrincipals::of(&event.actions, &[]);
-        let enrichment = self.enrichment(&event.request_metadata, &named).await;
+        let enrichment = self
+            .enrichment(&event.request_metadata, &named, false)
+            .await;
         let record = assemble::replay(&event, &enrichment);
         self.dispatch
             .deliver(record.into_fields(), "Idempotent replay served");

@@ -84,7 +84,7 @@ pub(super) struct UserRow {
 /// The columns a user lifecycle event reports a change of. `last_updated_with` moving
 /// on its own is no change.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct UserIdentity<'a> {
+pub(super) struct UserRowIdentity<'a> {
     pub(super) name: Option<&'a str>,
     pub(super) email: Option<&'a str>,
     pub(super) user_type: DbUserType,
@@ -92,8 +92,8 @@ pub(super) struct UserIdentity<'a> {
 }
 
 impl UserRow {
-    fn identity(&self, deleted: bool) -> UserIdentity<'_> {
-        UserIdentity {
+    fn identity(&self, deleted: bool) -> UserRowIdentity<'_> {
+        UserRowIdentity {
             name: self.name.as_deref(),
             email: self.email.as_deref(),
             user_type: self.user_type,
@@ -103,7 +103,7 @@ impl UserRow {
 }
 
 /// What a write did to one user row: `None` when it changed none of the columns
-/// [`UserIdentity`] compares. `before` is the row as locked before the write, with
+/// [`UserRowIdentity`] compares. `before` is the row as locked before the write, with
 /// whether it was deleted.
 pub(super) fn user_write(
     created: bool,

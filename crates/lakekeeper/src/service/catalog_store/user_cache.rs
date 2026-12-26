@@ -1,10 +1,11 @@
-//! The user cache: `UserId → the user's email`, read when audit records carry emails.
+//! The user cache: `UserId → the user's email and display name`, read when audit records
+//! carry user metadata.
 //!
 //! Unlike every other cache, this one keeps absence: a user without a row and a user
-//! without an email are cached like an email, with the same TTL. Audit records name
-//! the same principals over and over, and many of them have no row or no email,
-//! service accounts above all. Without negative entries each of their records would
-//! cost a database read. An email on an audit record is best-effort metadata, so an
+//! without an email or display name are cached like one with metadata, with the same TTL.
+//! Audit records name the same principals over and over, and many of them have no row or
+//! no metadata, service accounts above all. Without negative entries each of their records
+//! would cost a database read. User metadata on an audit record is best-effort, so an
 //! answer up to one TTL old is acceptable.
 //!
 //! The user lifecycle events keep this replica's entries current. Another replica's
@@ -62,21 +63,62 @@ impl UserEmail {
     }
 }
 
-pub(super) static USER_CACHE: LazyLock<CountedCache<UserId, UserEmail>> = LazyLock::new(|| {
-    CountedCache::new(
-        "user",
-        ("User", "user"),
-        CONFIG.cache.user.enabled,
-        Cache::builder()
-            .max_capacity(CONFIG.cache.user.capacity)
-            .initial_capacity(1_000)
-            .time_to_live(Duration::from_secs(CONFIG.cache.user.time_to_live_secs))
-            .expire_after(JitteredTtl::with_default_jitter(Duration::from_secs(
-                CONFIG.cache.user.time_to_live_secs,
-            )))
-            .build(),
-    )
-});
+/// What the catalog knows about a user's email and display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfile {
+    /// The user's email, when it has one.
+    pub email: Option<Arc<str>>,
+    /// The user's raw stored display name, when it is present. Never a rendered placeholder.
+    pub display_name: Option<Arc<str>>,
+}
+
+/// One cached user entry: the email state and the raw stored display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CachedUserProfile {
+    email: UserEmail,
+    display_name: Option<Arc<str>>,
+}
+
+impl CachedUserProfile {
+    /// The entry for a user without a row, or a deleted one.
+    fn no_user() -> Self {
+        Self {
+            email: UserEmail::NoUser,
+            display_name: None,
+        }
+    }
+
+    fn of(name: Option<&str>, email: Option<&str>) -> Self {
+        Self {
+            email: UserEmail::of(email.filter(|email| !email.trim().is_empty())),
+            display_name: name.filter(|name| !name.trim().is_empty()).map(Arc::from),
+        }
+    }
+
+    fn profile(&self) -> UserProfile {
+        UserProfile {
+            email: self.email.clone().into_email(),
+            display_name: self.display_name.clone(),
+        }
+    }
+}
+
+pub(super) static USER_CACHE: LazyLock<CountedCache<UserId, CachedUserProfile>> =
+    LazyLock::new(|| {
+        CountedCache::new(
+            "user",
+            ("User", "user"),
+            CONFIG.cache.user.enabled,
+            Cache::builder()
+                .max_capacity(CONFIG.cache.user.capacity)
+                .initial_capacity(1_000)
+                .time_to_live(Duration::from_secs(CONFIG.cache.user.time_to_live_secs))
+                .expire_after(JitteredTtl::with_default_jitter(Duration::from_secs(
+                    CONFIG.cache.user.time_to_live_secs,
+                )))
+                .build(),
+        )
+    });
 
 /// The users read in one statement.
 const LOAD_CHUNK: usize = 500;
@@ -91,6 +133,33 @@ pub async fn user_emails<'a, C: CatalogStore>(
     user_ids: &[&'a UserId],
     catalog_state: C::State,
 ) -> Result<HashMap<&'a UserId, UserEmail>, CatalogBackendError> {
+    Ok(cached_profiles::<C>(user_ids, catalog_state)
+        .await?
+        .into_iter()
+        .map(|(user_id, profile)| (user_id, profile.email))
+        .collect())
+}
+
+/// What the catalog knows about the email and display name of each of `user_ids`, from the
+/// cache and the read pool.
+///
+/// Reads through the same cache and statement as [`user_emails`].
+pub async fn user_profiles<'a, C: CatalogStore>(
+    user_ids: &[&'a UserId],
+    catalog_state: C::State,
+) -> Result<HashMap<&'a UserId, UserProfile>, CatalogBackendError> {
+    Ok(cached_profiles::<C>(user_ids, catalog_state)
+        .await?
+        .into_iter()
+        .map(|(user_id, profile)| (user_id, profile.profile()))
+        .collect())
+}
+
+/// The cached profiles of `user_ids`, loading misses from the read pool.
+async fn cached_profiles<'a, C: CatalogStore>(
+    user_ids: &[&'a UserId],
+    catalog_state: C::State,
+) -> Result<HashMap<&'a UserId, CachedUserProfile>, CatalogBackendError> {
     let mut seen = HashSet::new();
     let unique: Vec<&UserId> = user_ids
         .iter()
@@ -99,27 +168,29 @@ pub async fn user_emails<'a, C: CatalogStore>(
         .collect();
 
     if let [user_id] = unique.as_slice() {
-        let email = USER_CACHE
+        let profile = USER_CACHE
             .get_or_load(user_id, async {
                 let mut loaded = load::<C>(&[*user_id], catalog_state).await?;
-                Ok(loaded.remove(*user_id).unwrap_or(UserEmail::NoUser))
+                Ok(loaded
+                    .remove(*user_id)
+                    .unwrap_or_else(CachedUserProfile::no_user))
             })
             .await?;
-        return Ok(HashMap::from([(*user_id, email)]));
+        return Ok(HashMap::from([(*user_id, profile)]));
     }
 
-    let mut emails = HashMap::with_capacity(unique.len());
+    let mut profiles = HashMap::with_capacity(unique.len());
     let mut misses = Vec::new();
     for user_id in unique {
         match USER_CACHE.get(user_id).await {
-            Some(email) => {
-                emails.insert(user_id, email);
+            Some(profile) => {
+                profiles.insert(user_id, profile);
             }
             None => misses.push(user_id),
         }
     }
     if misses.is_empty() {
-        return Ok(emails);
+        return Ok(profiles);
     }
 
     // Each chunk is cached as soon as it is read, so a lookup cut short keeps what it read.
@@ -130,28 +201,30 @@ pub async fn user_emails<'a, C: CatalogStore>(
             .collect();
         let mut loaded = load::<C>(chunk, catalog_state.clone()).await?;
         for (user_id, count) in chunk.iter().zip(counts) {
-            let email = loaded.remove(*user_id).unwrap_or(UserEmail::NoUser);
+            let profile = loaded
+                .remove(*user_id)
+                .unwrap_or_else(CachedUserProfile::no_user);
             USER_CACHE
-                .put_unless_invalidated(user_id, email.clone(), count)
+                .put_unless_invalidated(user_id, profile.clone(), count)
                 .await;
-            emails.insert(*user_id, email);
+            profiles.insert(*user_id, profile);
         }
     }
-    Ok(emails)
+    Ok(profiles)
 }
 
 /// What the cache holds for `user_id`'s email, without reading the database: `None` on a
 /// miss.
 pub async fn cached_user_email(user_id: &UserId) -> Option<UserEmail> {
-    USER_CACHE.get(user_id).await
+    USER_CACHE.get(user_id).await.map(|profile| profile.email)
 }
 
-/// Read the emails of `user_ids`, at most [`LOAD_CHUNK`] of them, in one statement. A user
+/// Read the users of `user_ids`, at most [`LOAD_CHUNK`] of them, in one statement. A user
 /// the read does not return has no row or is deleted, and is left out.
 async fn load<C: CatalogStore>(
     user_ids: &[&UserId],
     catalog_state: C::State,
-) -> Result<HashMap<UserId, UserEmail>, CatalogBackendError> {
+) -> Result<HashMap<UserId, CachedUserProfile>, CatalogBackendError> {
     // The store reads owned ids. Only cache misses get here, each on its way to the database.
     let user_ids: Vec<UserId> = user_ids.iter().map(|&id| id.clone()).collect();
     let users = C::list_user_membership_entries(&user_ids, catalog_state)
@@ -159,16 +232,39 @@ async fn load<C: CatalogStore>(
         .map_err(|e| CatalogBackendError::new_unexpected(std::io::Error::other(e.error.message)))?;
     Ok(users
         .into_iter()
-        .map(|user| (user.user_id, UserEmail::of(user.email.as_deref())))
+        .map(|user| {
+            (
+                user.user_id,
+                CachedUserProfile::of(user.name.as_deref(), user.email.as_deref()),
+            )
+        })
         .collect())
 }
 
 #[cfg(feature = "router")]
-/// Write `email` for `user_id` after a committed user write. Fences any load that read
+/// Write `profile` for `user_id` after a committed user write. Fences any load that read
 /// before the write, so it cannot put the old answer back.
-async fn cache_user_write(user_id: &UserId, email: UserEmail) {
+pub(super) async fn cache_user_profile(user_id: &UserId, profile: UserProfile) {
+    let cached = CachedUserProfile {
+        email: profile.email.map_or(UserEmail::NoEmail, UserEmail::Email),
+        display_name: profile.display_name,
+    };
+    cache_cached_profile(user_id, cached).await;
+}
+
+#[cfg(feature = "router")]
+/// Write `profile` for `user_id` after a committed user write.
+async fn cache_cached_profile(user_id: &UserId, profile: CachedUserProfile) {
     let before = USER_CACHE.invalidations(user_id);
-    USER_CACHE.cache_after_commit(user_id, email, before).await;
+    USER_CACHE
+        .cache_after_commit(user_id, profile, before)
+        .await;
+}
+
+#[cfg(feature = "router")]
+/// Mark `user_id` as deleted after a committed delete.
+async fn cache_deleted_user(user_id: &UserId) {
+    cache_cached_profile(user_id, CachedUserProfile::no_user()).await;
 }
 
 /// Keeps the user cache current from the user lifecycle events of this replica.
@@ -187,17 +283,30 @@ impl std::fmt::Display for UserCacheEventListener {
 #[async_trait::async_trait]
 impl EventListener for UserCacheEventListener {
     async fn user_created(&self, event: events::UserCreatedEvent) -> anyhow::Result<()> {
-        cache_user_write(&event.user.id, UserEmail::of(event.user.email.as_deref())).await;
+        cache_user_profile(&event.user.id, user_profile_of(&event.user)).await;
         Ok(())
     }
 
     async fn user_updated(&self, event: events::UserUpdatedEvent) -> anyhow::Result<()> {
-        cache_user_write(&event.user.id, UserEmail::of(event.user.email.as_deref())).await;
+        cache_user_profile(&event.user.id, user_profile_of(&event.user)).await;
         Ok(())
     }
 
     async fn user_deleted(&self, event: events::UserDeletedEvent) -> anyhow::Result<()> {
-        cache_user_write(&event.user.id, UserEmail::NoUser).await;
+        cache_deleted_user(&event.user.id).await;
         Ok(())
+    }
+}
+
+#[cfg(feature = "router")]
+/// What a user lifecycle event's `User` says before the raw identity carrier exists.
+fn user_profile_of(user: &crate::api::management::v1::user::User) -> UserProfile {
+    UserProfile {
+        email: user
+            .email
+            .as_deref()
+            .filter(|email| !email.is_empty())
+            .map(Arc::from),
+        display_name: None,
     }
 }

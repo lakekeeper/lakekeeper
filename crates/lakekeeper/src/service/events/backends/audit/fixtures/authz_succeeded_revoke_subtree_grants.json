@@ -24,7 +24,9 @@
         "select"
       ],
       "principal": {
-        "user": "oidc~alice"
+        "user": "oidc~alice",
+        "provider_id": "oidc",
+        "subject": "alice"
       },
       "allow_partial": true,
       "privileges": [
@@ -43,7 +45,9 @@
   ],
   "actor": {
     "actor_type": "principal",
-    "principal": "oidc~alice"
+    "principal": "oidc~alice",
+    "provider_id": "oidc",
+    "subject": "alice"
   },
   "privilege_source": "authorizer",
   "user_agent": "Apache-Spark/3.5.1 (Scala/2.12)",
@@ -64,7 +68,9 @@
           "select"
         ],
         "principal": {
-          "user": "oidc~alice"
+          "user": "oidc~alice",
+          "provider_id": "oidc",
+          "subject": "alice"
         },
         "allow_partial": true,
         "privileges": [

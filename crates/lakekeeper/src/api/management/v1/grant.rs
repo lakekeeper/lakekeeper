@@ -3747,7 +3747,10 @@ mod tests {
             narrowed.contains(&("resource_types".to_string(), "[table]".to_string()))
                 && narrowed.contains(&("root_level".to_string(), "excluded".to_string()))
                 && narrowed.contains(&("principal_scope".to_string(), "one".to_string()))
-                && narrowed.contains(&("principal".to_string(), "{user: oidc~alice}".to_string())),
+                && narrowed.contains(&(
+                    "principal".to_string(),
+                    "{user: oidc~alice, provider_id: oidc, subject: alice}".to_string(),
+                )),
             "a narrowed request records exactly its narrowing: {narrowed:?}"
         );
         assert!(
@@ -3956,7 +3959,9 @@ mod tests {
             .collect();
         assert_eq!(
             context["principals"],
-            format!("[{{role: {role_id}}}, {{user: oidc~alice}}]")
+            format!(
+                "[{{role: {role_id}}}, {{user: oidc~alice, provider_id: oidc, subject: alice}}]"
+            )
         );
         // The privilege is shared by both entries, so dedup collapses it while the
         // counts still distinguish the grant from the revoke.
