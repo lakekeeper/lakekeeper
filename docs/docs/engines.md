@@ -1,5 +1,5 @@
 ---
-description: "Connect Spark, Trino, StarRocks, DuckDB, Athena, Flink, PyIceberg and other query engines, and ingestion tools such as OLake Go, to Lakekeeper's Iceberg REST Catalog with per-user permissions."
+description: "Connect Spark, Trino, StarRocks, DuckDB, PostgreSQL, Athena, Flink, PyIceberg and other query engines, and ingestion tools such as OLake Go, to Lakekeeper's Iceberg REST Catalog with per-user permissions."
 ---
 
 # Query Engines
@@ -101,6 +101,34 @@ duckdb.sql("""
 ```
 
 For a local or test storage that only serves plaintext HTTP, add `USE_SSL false` to the secret.
+
+## PostgreSQL (pg_vexec) { #postgresql }
+
+With [pg_vexec](https://github.com/igor-suhorukov/pg_vexec), you can join local PostgreSQL 19 tables with Iceberg tables in Lakekeeper. The [Docker Compose example](https://github.com/lakekeeper/lakekeeper/tree/main/examples/pg-vexec) shows how to calculate revenue by country and read a new Iceberg snapshot on the same connection.
+
+The example uses `ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-parquet`. This image preloads `vexec` and `vexec_parquet` when it initializes a new database cluster. The easiest way to enable automatic vectorization for all connections is to start PostgreSQL with `-c vexec.mode=auto`. Applications can run their queries without setting the mode in SQL.
+
+Configure the [Iceberg REST client](https://github.com/igor-suhorukov/pg_vexec/blob/v0.7.0/modules/vexec_parquet/README.md#iceberg-snapshots) on the PostgreSQL server. Set the catalog URL, warehouse name, allowed storage location and S3 region to match your deployment. For S3-compatible storage, also set the storage endpoint. Enable [vended credentials](storage.md#how-clients-access-data) so PostgreSQL reads the files directly with temporary credentials from Lakekeeper.
+
+```ini
+vexec_parquet.iceberg_catalog_url = 'https://lakekeeper.example.com/catalog/v1'
+vexec_parquet.iceberg_catalog_name = 'demo'
+vexec_parquet.iceberg_warehouse = 's3://examples/initial-warehouse'
+vexec_parquet.iceberg_vending = on
+vexec_parquet.s3_endpoint = 'https://s3.example.com'
+vexec_parquet.s3_region = 'us-east-1'
+```
+
+As a database administrator, enable the extensions in the analytics database and import the schema of an existing Iceberg table.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vexec;
+CREATE EXTENSION IF NOT EXISTS vexec_parquet;
+SELECT vexec_parquet.import_iceberg('sales.transactions', 'public', 'transactions');
+SELECT * FROM public.transactions LIMIT 5;
+```
+
+The imported table is read-only. PostgreSQL uses the snapshot it gets on the first access to the table in each transaction. The next transaction can read new data without importing the schema again.
 
 ## Trino { .engine data-icon="trino" }
 
