@@ -7,7 +7,8 @@ use super::{
     enrichment::Enrichment,
     parts::{
         ActionRecord, ActorRecord, DecisionRecord, Emitters, EntityFields, EntityRecord,
-        ErrorRecord, EventId, HandlerContext, RecordTime, SubjectRecord, include_role_source_id,
+        ErrorRecord, EventId, HandlerContext, RecordTime, RoleSubjectRecord, SubjectRecord,
+        UserSubjectRecord, include_role_source_id,
     },
     shapes::{AuthorizationRecord, ReplayRecord},
     snapshots::IdentitySnapshotRecord,
@@ -190,31 +191,41 @@ fn enriched_subject<'a>(
     enrichment: &Enrichment<'_>,
 ) -> SubjectRecord<'a> {
     match &mut record {
-        SubjectRecord::User(user) => {
-            if user.provider_id.is_none() {
-                user.provider_id = user.user.idp_id().map(Arc::from);
-            }
-            if user.subject.is_none() {
-                user.subject = Some(Arc::from(user.user.subject_in_idp()));
-            }
-            if user.email.is_none() {
-                user.email = enrichment.email(&user.user).cloned();
-            }
-            if user.display_name.is_none() {
-                user.display_name = enrichment.display_name(&user.user).cloned();
-            }
-        }
-        SubjectRecord::Role(role) => {
-            if let Some(ident) = enrichment.role(&role.role) {
-                role.provider_id = Some(Arc::clone(ident));
-                role.source_id = include_role_source_id().then(|| Arc::clone(ident));
-            }
-            if role.display_name.is_none() {
-                role.display_name = enrichment.role_display_name(&role.role).cloned();
-            }
-        }
+        SubjectRecord::User(user) => enrich_user_subject(user, enrichment),
+        SubjectRecord::Role(role) => enrich_role_subject(role, enrichment),
     }
     record
+}
+
+/// Fill missing user metadata from the id and `enrichment`, keeping what `user` already carries.
+fn enrich_user_subject(user: &mut UserSubjectRecord<'_>, enrichment: &Enrichment<'_>) {
+    if user.provider_id.is_none() {
+        user.provider_id = user.user.idp_id().map(Arc::from);
+    }
+    if user.subject.is_none() {
+        user.subject = Some(Arc::from(user.user.subject_in_idp()));
+    }
+    if user.email.is_none() {
+        user.email = enrichment.email(&user.user).cloned();
+    }
+    if user.display_name.is_none() {
+        user.display_name = enrichment.display_name(&user.user).cloned();
+    }
+}
+
+/// Fill missing role metadata from `enrichment`, keeping what `role` already carries.
+fn enrich_role_subject(role: &mut RoleSubjectRecord, enrichment: &Enrichment<'_>) {
+    if let Some(ident) = enrichment.role(&role.role) {
+        if role.provider_id.is_none() {
+            role.provider_id = Some(Arc::clone(ident));
+        }
+        if role.source_id.is_none() {
+            role.source_id = include_role_source_id().then(|| Arc::clone(ident));
+        }
+    }
+    if role.display_name.is_none() {
+        role.display_name = enrichment.role_display_name(&role.role).cloned();
+    }
 }
 
 /// Whether the actions or authorizations name grant or role-membership actions, for which
@@ -440,32 +451,11 @@ fn enriched_identity<'a>(
     match identity.reborrow() {
         IdentitySnapshotRecord::Resource(resource) => IdentitySnapshotRecord::Resource(resource),
         IdentitySnapshotRecord::Role(mut role) => {
-            if let Some(ident) = enrichment.role(&role.role) {
-                if role.provider_id.is_none() {
-                    role.provider_id = Some(Arc::clone(ident));
-                }
-                if role.source_id.is_none() {
-                    role.source_id = include_role_source_id().then(|| Arc::clone(ident));
-                }
-            }
-            if role.display_name.is_none() {
-                role.display_name = enrichment.role_display_name(&role.role).cloned();
-            }
+            enrich_role_subject(&mut role, enrichment);
             IdentitySnapshotRecord::Role(role)
         }
         IdentitySnapshotRecord::User(mut user) => {
-            if user.provider_id.is_none() {
-                user.provider_id = user.user.idp_id().map(Arc::from);
-            }
-            if user.subject.is_none() {
-                user.subject = Some(Arc::from(user.user.subject_in_idp()));
-            }
-            if user.email.is_none() {
-                user.email = enrichment.email(&user.user).cloned();
-            }
-            if user.display_name.is_none() {
-                user.display_name = enrichment.display_name(&user.user).cloned();
-            }
+            enrich_user_subject(&mut user, enrichment);
             IdentitySnapshotRecord::User(user)
         }
     }
@@ -492,13 +482,36 @@ fn handler_context<'a>(
 mod tests {
     use super::*;
     use crate::service::{
-        Actor, Role, RoleId, RoleIdent,
+        Actor, CatalogBackendError, Role, RoleId, RoleIdent,
         authz::EventAction as _,
-        events::backends::audit::{
-            parts::{RoleSubjectRecord, UserSubjectRecord},
-            snapshots::ResourceSnapshotRecord,
+        events::{
+            EventCatalog, RoleIdentity,
+            backends::audit::{
+                parts::{RoleSubjectRecord, UserSubjectRecord},
+                snapshots::ResourceSnapshotRecord,
+            },
         },
     };
+
+    #[derive(Debug)]
+    struct RoleCatalog {
+        role: RoleId,
+        identity: RoleIdentity,
+    }
+
+    #[async_trait::async_trait]
+    impl EventCatalog for RoleCatalog {
+        async fn role_identities(
+            &self,
+            role_ids: &[RoleId],
+        ) -> Result<std::collections::HashMap<RoleId, RoleIdentity>, CatalogBackendError> {
+            Ok(role_ids
+                .iter()
+                .filter(|id| **id == self.role)
+                .map(|id| (*id, self.identity.clone()))
+                .collect())
+        }
+    }
 
     fn test_role(name: &str) -> Role {
         let mut role = Role::new_random_with_id(RoleId::new_random());
@@ -563,5 +576,65 @@ mod tests {
 
         assert_eq!(named.users, vec![&user]);
         assert_eq!(named.roles, vec![role]);
+    }
+
+    #[tokio::test]
+    async fn subject_and_identity_enrichment_keep_supplied_role_metadata_and_fill_missing() {
+        let stored = test_role("analyst");
+        let role_id = stored.id;
+        let catalog_ident = Arc::new(RoleIdent::new_unchecked("ldap", "group-2"));
+        let catalog_display: Arc<str> = Arc::from("catalog-analyst");
+        let catalog = RoleCatalog {
+            role: role_id,
+            identity: RoleIdentity {
+                ident: Arc::clone(&catalog_ident),
+                display_name: Some(Arc::clone(&catalog_display)),
+            },
+        };
+        let caller = RequestMetadata::test_user(UserId::new_unchecked("oidc", "alice"));
+        let enrichment = Enrichment::resolve(
+            Some(&catalog),
+            &caller,
+            std::iter::empty(),
+            std::iter::once(&role_id),
+        )
+        .await;
+
+        let supplied = RoleSubjectRecord::from_role(&stored);
+        assert_eq!(
+            enriched_subject(SubjectRecord::Role(supplied.clone()), &enrichment),
+            SubjectRecord::Role(supplied.clone())
+        );
+        assert_eq!(
+            enriched_identity(&IdentitySnapshotRecord::Role(supplied.clone()), &enrichment),
+            IdentitySnapshotRecord::Role(supplied)
+        );
+
+        let expected = RoleSubjectRecord {
+            role: role_id,
+            provider_id: Some(Arc::clone(&catalog_ident)),
+            source_id: include_role_source_id().then(|| Arc::clone(&catalog_ident)),
+            display_name: Some(Arc::clone(&catalog_display)),
+        };
+        let bare = RoleSubjectRecord::from_id(role_id);
+        assert_eq!(
+            enriched_subject(SubjectRecord::Role(bare.clone()), &enrichment),
+            SubjectRecord::Role(expected.clone())
+        );
+        assert_eq!(
+            enriched_identity(&IdentitySnapshotRecord::Role(bare), &enrichment),
+            IdentitySnapshotRecord::Role(expected)
+        );
+
+        let user = UserId::new_unchecked("oidc", "alice");
+        let supplied = UserSubjectRecord::from_user_id(&user);
+        assert_eq!(
+            enriched_subject(SubjectRecord::User(supplied.clone()), &enrichment),
+            SubjectRecord::User(supplied.clone())
+        );
+        assert_eq!(
+            enriched_identity(&IdentitySnapshotRecord::User(supplied.clone()), &enrichment),
+            IdentitySnapshotRecord::User(supplied)
+        );
     }
 }
