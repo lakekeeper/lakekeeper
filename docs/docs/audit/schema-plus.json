@@ -3,7 +3,7 @@
   "title": "Audit records emitted by lakekeeper_plus",
   "x-audit-emitter": {
     "name": "lakekeeper_plus",
-    "format": "1.1"
+    "format": "1.2"
   },
   "$defs": {
     "AppliedPolicyContext": {
@@ -65,6 +65,99 @@
       "x-audit-descriptions": {
         "failed": "The write was attempted and failed.",
         "refused": "Validation refused the policies before anything was written."
+      }
+    },
+    "AsOfContext": {
+      "type": "object",
+      "properties": {
+        "as_of_kind": {
+          "$ref": "#/$defs/AsOfKind",
+          "description": "Whether the request names a capture, a restore point or a point in time."
+        },
+        "selection_id": {
+          "type": "string",
+          "description": "The backup selection of the capture. Absent for a point in time."
+        },
+        "capture_id": {
+          "type": "string",
+          "description": "The capture the tables are restored as of. For a restore point, it is also the capture that\nrecorded the restore point of each table. Absent for a point in time."
+        },
+        "time": {
+          "type": "string",
+          "format": "date-time",
+          "description": "The point in time. Absent for a capture or a restore point."
+        }
+      },
+      "required": [
+        "as_of_kind"
+      ],
+      "description": "The capture, restore point or time a restore request restores its tables to, as the request\nnames it: the value of `context.as_of`.",
+      "x-audit-kind": "part"
+    },
+    "AsOfKind": {
+      "type": "string",
+      "description": "Values of `as_of_kind`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "capture",
+        "restore_point",
+        "time"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "as_of_kind",
+      "x-audit-descriptions": {
+        "capture": "A capture of a backup selection.",
+        "restore_point": "The restore point of each table recorded at a capture of a backup selection.",
+        "time": "A point in time."
+      }
+    },
+    "BackupTableApiAction": {
+      "type": "string",
+      "description": "Values of `action_name`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "list_backup_table_restore_points"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "action_name",
+      "x-audit-descriptions": {
+        "list_backup_table_restore_points": "List a table's restore points."
+      }
+    },
+    "BackupWarehouseApiAction": {
+      "type": "string",
+      "description": "Values of `action_name`. A later release may add a value without a format change.",
+      "x-audit-values": [
+        "create_backup_selection",
+        "delete_backup_selection",
+        "get_backup_configuration",
+        "get_backup_setup_recipe",
+        "list_backup_uncovered",
+        "preview_backup_retention",
+        "restore_from_backup",
+        "set_backup_configuration",
+        "set_backup_credential",
+        "take_over_backup_location",
+        "trigger_backup_capture",
+        "unregister_backup_selection",
+        "update_backup_selection",
+        "validate_backup_configuration"
+      ],
+      "x-audit-kind": "enum",
+      "x-audit-field": "action_name",
+      "x-audit-descriptions": {
+        "create_backup_selection": "Create a backup selection.",
+        "delete_backup_selection": "Delete a backup selection.",
+        "get_backup_configuration": "Read a warehouse's backup configuration and its selections.",
+        "get_backup_setup_recipe": "Write out the storage settings that make a bucket a backup location.",
+        "list_backup_uncovered": "List a warehouse's tables, views and generic tables that no enabled backup selection covers.",
+        "preview_backup_retention": "Show which captures of a backup selection a retention keeps.",
+        "restore_from_backup": "Restore tables from their backups.",
+        "set_backup_configuration": "Set where a warehouse's backups are stored, and the credential.",
+        "set_backup_credential": "Replace the credential used to reach a warehouse's backup storage.",
+        "take_over_backup_location": "Take a warehouse's backup location over, so that backups into it resume after they\nstopped.",
+        "trigger_backup_capture": "Start a capture of a backup selection now.",
+        "unregister_backup_selection": "Remove a backup selection from this server, keeping its backups.",
+        "update_backup_selection": "Update a backup selection; settings the request leaves out stay as they are.",
+        "validate_backup_configuration": "Check a backup location and its credential without setting them."
       }
     },
     "CedarApiAction": {
@@ -182,7 +275,7 @@
         },
         "dry_run": {
           "type": "boolean",
-          "description": "Whether the call only reports what it would do, changing nothing. Present on every\npolicy apply."
+          "description": "Whether the call only reports what it would do, changing nothing. Present on every\npolicy apply and every restore request."
         },
         "apply_outcome": {
           "$ref": "#/$defs/ApplyOutcome",
@@ -191,6 +284,23 @@
         "apply_error": {
           "type": "string",
           "description": "Why a policy apply did not apply, as the caller was told. Present with `apply_outcome`."
+        },
+        "as_of": {
+          "$ref": "#/$defs/AsOfContext",
+          "description": "The capture, restore point or time a restore request restores its tables to. Present on\nevery restore request."
+        },
+        "unmodified_since": {
+          "type": "string",
+          "format": "date-time",
+          "description": "The restore request's `unmodified-since`: tables changed after this time, or up to 5\nseconds before it, are skipped. Absent when the request has none."
+        },
+        "restores_queued": {
+          "$ref": "#/$defs/RestoresQueuedContext",
+          "description": "The restore tasks a restore request queued. Absent when it queued none, as on every dry\nrun."
+        },
+        "selection_id": {
+          "type": "string",
+          "description": "The backup selection a request addresses. Present on a request to a route with\n`{selection_id}` in its path, and on a request that creates a selection, where it is the id\nthe selection gets if the create succeeds."
         }
       }
     },
@@ -333,6 +443,7 @@
       "description": "Values of `operation`. A later release may add a value without a format change.",
       "x-audit-values": [
         "admission_enforce_check",
+        "backup_restore",
         "cached_role_provider",
         "directory_resolve_roles",
         "ldap_resolve_roles",
@@ -342,6 +453,7 @@
       "x-audit-field": "operation",
       "x-audit-descriptions": {
         "admission_enforce_check": "An external enforce endpoint was asked whether a caller may use this instance.",
+        "backup_restore": "A backup restore task restored its table (`success`), or its last attempt copied files back\ninto the table's location and then failed for good, was stopped or was cancelled\n(`failed`).",
         "cached_role_provider": "A cached role provider answered from its cache, not from its upstream.",
         "directory_resolve_roles": "A directory role provider (LDAP, Entra ID or Okta) found no entry for the user it\nasked about. An LDAP provider also writes its own `ldap_resolve_roles` record.",
         "ldap_resolve_roles": "An LDAP provider resolved one user's roles.",
@@ -354,6 +466,7 @@
       "x-audit-values": [
         "ambiguous_user",
         "dn_no_match",
+        "failed",
         "no_provider_applicable",
         "no_roles",
         "role_withheld",
@@ -367,6 +480,7 @@
       "x-audit-descriptions": {
         "ambiguous_user": "An LDAP search matched more than one entry, so no principal could be resolved.",
         "dn_no_match": "A branching provider's DN pattern did not match, and it is configured to assign no\nroles in that case.",
+        "failed": "The operation did not complete.",
         "no_provider_applicable": "No provider in the chain handled this user; they receive no provider-assigned roles.",
         "no_roles": "The user was found and carries no group membership, so the role list is empty.",
         "role_withheld": "An enforce check did not grant its admission role. The request itself may still stand.",
@@ -416,6 +530,35 @@
       "description": "The policy changes a request asked for: the value of `context.changes`.\n\nThe list is capped in size; `truncated` says when fewer changes are listed than were\nasked for.",
       "x-audit-kind": "part"
     },
+    "QueuedRestore": {
+      "type": "object",
+      "properties": {
+        "table_id": {
+          "type": "string",
+          "description": "The table the task restores."
+        },
+        "capture_id": {
+          "type": "string",
+          "description": "The capture whose restore point the task restores the table to."
+        },
+        "as_of_capture_id": {
+          "type": "string",
+          "description": "The capture the task restores the table as of. It can be newer than `capture_id`: a later\ncapture keeps the earlier restore point while the table has not changed, and also while the\nbackup of the table's newer state is not complete. For a restore of a named restore point,\nit is `capture_id`."
+        },
+        "task_id": {
+          "type": "string",
+          "description": "The task, as the task API names it."
+        }
+      },
+      "required": [
+        "table_id",
+        "capture_id",
+        "as_of_capture_id",
+        "task_id"
+      ],
+      "description": "One restore task a restore request queued.",
+      "x-audit-kind": "part"
+    },
     "ResolveMode": {
       "type": "string",
       "description": "Values of `mode`. A later release may add a value without a format change.",
@@ -457,6 +600,101 @@
         "persisted": "Roles were read from a durable catalog-backed store with no TTL — e.g.\ntoken roles persisted on a previous login, served for a user who is not\nthe live caller (DEFINER views).",
         "stale_fallback": "The upstream source failed but stale cached roles were served as fallback."
       }
+    },
+    "RestoreContext": {
+      "type": "object",
+      "properties": {
+        "warehouse_id": {
+          "type": "string",
+          "description": "The warehouse of the table."
+        },
+        "table_id": {
+          "type": "string",
+          "description": "The table."
+        },
+        "task_id": {
+          "type": "string",
+          "description": "The restore task, as `context.restores_queued` of the request that queued it names it."
+        },
+        "capture_id": {
+          "type": "string",
+          "description": "The capture whose restore point the task restores the table to."
+        },
+        "as_of_capture_id": {
+          "type": "string",
+          "description": "The capture the task restores the table as of. It can be newer than `capture_id`: a later\ncapture keeps the earlier restore point while the table has not changed, and also while the\nbackup of the table's newer state is not complete. For a restore of a named restore point,\nit is `capture_id`."
+        },
+        "tags_capture_id": {
+          "type": "string",
+          "description": "The capture whose record of the table's governance tags the task used:\n`as_of_capture_id` if that capture recorded the table in the restored state, and\n`capture_id` otherwise. Absent on a `failed` record."
+        },
+        "files_copied_back_in_attempt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many files the attempt that ended the task copied back into the table's location from\nthe backup location, because they were missing there. The task API shows each attempt's\ncount, retried attempts included, as `files-copied-back` in its `execution-details`. For an\nattempt that was cancelled or whose server stopped, that count can miss the files it copied\nin its last seconds."
+        },
+        "column_tags_restored": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Of the column governance tags that `tags_capture_id` recorded, the number the task attached\nagain. The task attaches tags only to the columns it brought back: those of the restore\npoint that no schema of the table held any more. Absent on a `failed` record."
+        },
+        "column_tags_left_off": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Of the column governance tags that `tags_capture_id` recorded for the columns the task\nbrought back, the number the task did not attach, because the project has no matching tag\ndefinition, or the definition does not accept the tag. A tag recorded on another column\ncounts in neither field. Absent on a `failed` record."
+        },
+        "table_tags_left_off": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tag definition names, as `tags_capture_id` recorded them, of the governance tags it\nrecorded on the table that the table does not have. The table has a captured tag when it\nhas a tag of the same definition id, or of a definition whose name matches ignoring case.\nValues are not compared. A restore never attaches a governance tag to the table. Absent on\na `failed` record."
+        }
+      },
+      "required": [
+        "warehouse_id",
+        "table_id",
+        "task_id",
+        "capture_id",
+        "as_of_capture_id",
+        "files_copied_back_in_attempt"
+      ],
+      "description": "The restore one backup restore task ran: the value of `context.restore`.",
+      "x-audit-kind": "part"
+    },
+    "RestoreCtx": {
+      "type": "object",
+      "properties": {
+        "restore": {
+          "$ref": "#/$defs/RestoreContext",
+          "description": "The restore the task ran."
+        }
+      },
+      "required": [
+        "restore"
+      ],
+      "description": "The context of a `backup_restore` record.",
+      "x-audit-kind": "context"
+    },
+    "RestoresQueuedContext": {
+      "type": "object",
+      "properties": {
+        "restores": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QueuedRestore"
+          },
+          "description": "One entry per queued task, in the order of the request's tables. A table whose restore\ntask was already queued or running is not listed."
+        }
+      },
+      "required": [
+        "restores"
+      ],
+      "description": "The restore tasks one restore request queued: the value of `context.restores_queued`.",
+      "x-audit-kind": "part"
     },
     "RoleProviderId": {
       "type": "string",

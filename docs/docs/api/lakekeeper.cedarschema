@@ -67,6 +67,29 @@ namespace Lakekeeper {
   //              "my-project/lakekeeper~01943e3d-43c5-7a4e-b6dd-a88f0029acbd"
   //              "my-project/oidc~data-engineers"
   //
+  // NAMES
+  // -----
+  // Lakekeeper finds objects by name without regard to upper and lower case.
+  // Cedar sees names as they are stored, whatever spelling the request used:
+  // the `name` of warehouses, namespaces, tables, views, generic tables and
+  // tags, the `destination` of `MoveTable`, `MoveView` and `MoveGenericTable`,
+  // the `destination` of `MoveNamespace` except its last segment, and the
+  // `source` of `AcceptMovedNamespaceInWarehouse`,
+  // `AcceptMovedNamespaceInNamespace` and `AcceptMovedTabularInNamespace`.
+  //
+  // A new name has no stored spelling yet, so Cedar sees it as the request
+  // spells it, which is how Lakekeeper stores it. New names are the `*_name`
+  // values in the context of a create action, and the last segment of the
+  // `destination` of `MoveNamespace`. A rename or move of a namespace, table,
+  // view or generic table, and a register, are also authorized as the matching
+  // create action on the namespace or warehouse that the object lands in, with
+  // the new name in its context.
+  //
+  // Cedar compares strings exactly. In policies, write the names of existing
+  // objects as they are stored. A condition on a new name matches only the
+  // exact spelling in the policy: `context.table_name == "payroll"` does not
+  // match a create of a table named `Payroll`.
+  //
   // ============================================================================
   // ENTITY TYPE DEFINITIONS
   // ============================================================================
@@ -231,6 +254,9 @@ namespace Lakekeeper {
   //     `manage_tags` field. A server or project carries no tags of its own; a
   //     grant there appears in `inherited.manage_tags` on every project (server
   //     grant only), warehouse, namespace, table, view and generic table beneath.
+  //   - `restore_in_place` is grantable from the server down to a table, but
+  //     not on a view or a generic table, so `View.principal_privileges` and
+  //     `GenericTable.principal_privileges` have no `restore_in_place` field.
   //   - `read_policies` and `manage_policies` are grantable on a project and a
   //     warehouse. A project's only ancestor is the server, so both are always
   //     false in `Project.principal_privileges.inherited`; a warehouse inherits
@@ -258,6 +284,7 @@ namespace Lakekeeper {
     write: Bool,
     create: Bool,
     manage_tags: Bool,
+    restore_in_place: Bool,
     manage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
@@ -271,6 +298,7 @@ namespace Lakekeeper {
     write: Bool,
     create: Bool,
     manage_tags: Bool,
+    restore_in_place: Bool,
     manage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
@@ -286,6 +314,7 @@ namespace Lakekeeper {
     write: Bool,
     create: Bool,
     manage_tags: Bool,
+    restore_in_place: Bool,
     manage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
@@ -301,6 +330,7 @@ namespace Lakekeeper {
     write: Bool,
     create: Bool,
     manage_tags: Bool,
+    restore_in_place: Bool,
     manage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
@@ -313,6 +343,7 @@ namespace Lakekeeper {
     select: Bool,
     write: Bool,
     manage_tags: Bool,
+    restore_in_place: Bool,
     manage: Bool,
     read_grants: Bool,
     pass_grants: Bool,
@@ -627,8 +658,9 @@ namespace Lakekeeper {
   //                              or data-access credentials. It has no ladder and
   //                              no per-level parts.
   //
-  // One concrete action is also a group: `UpdateStorage` contains
-  // `UpdateStorageCredential`, see there.
+  // Two concrete actions are also groups: `UpdateStorage` contains
+  // `UpdateStorageCredential`, and `UpdateWarehouseBackupStorage` contains
+  // `UpdateWarehouseBackupStorageCredential`, see there.
   //
   // A `<Level>Actions` group covers what may be done to the object. Deciding who
   // else may act takes a grant-administration or a policy-administration group;
@@ -645,13 +677,16 @@ namespace Lakekeeper {
   //
   // The predefined `create` policies permit `<Level>CreateActions` without the
   // actions that show what is inside a container: `ListEverythingInWarehouse`,
-  // `ListEverythingInNamespace`, the tasks and the endpoint statistics.
+  // `ListEverythingInNamespace`, the tasks and the endpoint statistics; on a
+  // warehouse also without its backup configuration.
   //
   // `<Level>Actions` holds the whole ladder plus the level's tag action:
   // `ManageWarehouseTags`, `ManageNamespaceTags`, `ManageTableTags`,
   // `ManageViewTags`, `ManageGenericTableTags`, and `CreateTag` on a project.
   // No group below `<Level>Actions` holds a tag action, because tags can decide
-  // access.
+  // access. A restore can attach tags from the backup to the columns it brings
+  // back: see `RestoreFromBackupInWarehouse` and
+  // `RestoreTableFromBackupInPlace`.
   // On the server and on a tag, `<Level>Actions` holds the same as
   // `<Level>ManageActions`.
   //
@@ -819,9 +854,9 @@ namespace Lakekeeper {
       resource: [Project],
       context: {
         // True when the principal or one of its roles holds describe, select, write,
-        // create, manage or manage_tags as a direct grant on a live object strictly below
-        // the resource. read_grants, pass_grants, manage_grants, read_policies and
-        // manage_policies do not count.
+        // create, manage, manage_tags or restore_in_place as a direct grant on a
+        // live object strictly below the resource. read_grants, pass_grants,
+        // manage_grants, read_policies and manage_policies do not count.
         principal_has_privilege_below: Bool,
       }
     };
@@ -1037,16 +1072,17 @@ namespace Lakekeeper {
       resource: [Warehouse],
       context: {
         // True when the principal or one of its roles holds describe, select, write,
-        // create, manage or manage_tags as a direct grant on a live object strictly below
-        // the resource. read_grants, pass_grants, manage_grants, read_policies and
-        // manage_policies do not count.
+        // create, manage, manage_tags or restore_in_place as a direct grant on a
+        // live object strictly below the resource. read_grants, pass_grants,
+        // manage_grants, read_policies and manage_policies do not count.
         principal_has_privilege_below: Bool,
       }
     };
   //   ListEverythingInWarehouse — list everything in warehouse-wide listings
   //     without the per-item `IncludeXInList` check: top-level namespaces, the
   //     table and view search, soft-deleted tabulars and tasks. Listings inside a
-  //     namespace ask `ListEverythingInNamespace`.
+  //     namespace ask `ListEverythingInNamespace`. Listing the tables no backup
+  //     selection covers requires it, together with `ManageWarehouseBackups`.
   action ListDeletedTabulars, GetTaskQueueConfig, GetAllTasks,
          ListEverythingInWarehouse, GetWarehouseEndpointStatistics,
          ListWarehouseTableHealth, GetWarehouseTableHealthTotals in ["WarehouseDescribeActions"]
@@ -1054,10 +1090,12 @@ namespace Lakekeeper {
       principal: [User, Role],
       resource: [Warehouse]
     };
-  // `UpdateStorage` changes or validates the storage profile, or validates the
-  // storage the warehouse runs with. A profile change also replaces or clears
-  // the storage credential, so it and its validation ask
-  // `UpdateStorageCredential` too.
+  // `UpdateStorage` changes the storage profile, or validates the storage the
+  // warehouse runs with. A change of the profile's settings, such as token
+  // lifetimes or whether Lakekeeper vends credentials, keeps the storage
+  // credential and asks `GetWarehouseMetadata` too. Replacing the whole
+  // profile also replaces or clears the credential, so it and its validation
+  // ask `UpdateStorageCredential` too.
   //
   // `ModifySoftDeletion` changes the soft-deletion settings. Where soft-deletion
   // is configured, every call that deletes before the grace period ends asks
@@ -1085,8 +1123,9 @@ namespace Lakekeeper {
   // Replacing or clearing the storage credential, or validating a replacement,
   // with the storage profile left as it is. It sits inside `UpdateStorage`:
   // `action in [UpdateStorage]` covers both. `action == UpdateStorage` matches
-  // only `UpdateStorage`: such a permit allows no profile change, and such a
-  // forbid does not stop credential replacement.
+  // only `UpdateStorage`: such a permit, together with `GetWarehouseMetadata`,
+  // allows changes of the profile's settings but no profile replacement, and
+  // such a forbid does not stop credential replacement.
   action UpdateStorageCredential in ["UpdateStorage", "WarehouseManageActions"]
     appliesTo {
       principal: [User, Role],
@@ -1111,6 +1150,100 @@ namespace Lakekeeper {
     appliesTo {
       principal: [User, Role],
       resource: [Warehouse]
+    };
+  // Backups of the warehouse's tables.
+  //   GetWarehouseBackupConfiguration — see the warehouse's backup selections,
+  //     but not where backups are stored.
+  //   UpdateWarehouseBackupStorage — choose where backups are stored and change
+  //     the storage settings. The location (bucket and prefix) can be set only
+  //     once. The action is in `WarehouseManageActions`. Whoever chooses the
+  //     location decides where copies of the data go.
+  //   UpdateWarehouseBackupStorageCredential — replace the credential used to
+  //     reach the backup storage, with the storage settings left as they are.
+  //     It sits inside `UpdateWarehouseBackupStorage`:
+  //     `action in [UpdateWarehouseBackupStorage]` covers both. Setting up or
+  //     changing the storage asks for it too, because every such call carries
+  //     a credential. Seeing the storage settings needs it too.
+  //   TakeOverWarehouseBackupLocation — make this server the one that writes
+  //     into the stored backup location, so that backups resume after they
+  //     stopped: after Lakekeeper's database was restored from a database
+  //     backup, or when another server runs on a copy of it. If a server on a
+  //     copy of the database still writes into the location afterwards,
+  //     backups stop on both.
+  //     Setting up the storage does not ask for it. It does not change where
+  //     backups are stored or any storage setting, so it sits only in
+  //     `WarehouseManageActions`: `UpdateWarehouseBackupStorage` does not
+  //     contain it.
+  //   ManageWarehouseBackups — choose what is backed up and how long backups
+  //     are kept. This can remove backups: a shorter retention, a narrower or
+  //     disabled selection, or a deleted one lets captures expire. Listing the
+  //     tables that no backup selection covers needs `ManageWarehouseBackups`
+  //     and `ListEverythingInWarehouse`.
+  //   RestoreFromBackupInWarehouse — restore the warehouse's tables from their
+  //     backups, and list the restore points of every table. A restore
+  //     can attach tags from the backup to the columns it brings back. It also
+  //     needs `GetTableMetadata`, `CommitTable` and `GetTableTasks` on each
+  //     table it restores, and checks no tag action. A table's own restore, in
+  //     place and only from that table's backups, is
+  //     `RestoreTableFromBackupInPlace` on the table.
+  // Instance admins bypass every backup action on a warehouse, as they bypass
+  // every warehouse action.
+  action GetWarehouseBackupConfiguration in ["WarehouseDescribeActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse]
+    };
+  action ManageWarehouseBackups in ["WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse]
+    };
+  action RestoreFromBackupInWarehouse in ["WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse]
+    };
+  // The backup storage a request is about. The server takes both values from
+  // the request's storage profile, or from the stored one when the request
+  // carries none.
+  type BackupStorageContext = {
+    // Where backups are stored, as a URL. For bucket `backups` and prefix
+    // `lakekeeper`:
+    //   S3, S3-compatible, R2, STACKIT: s3://backups/lakekeeper
+    //   GCS:                            gs://backups/lakekeeper
+    // A bucket without a prefix is `s3://backups`. To allow the bucket with or
+    // without a prefix: `context.backup_location == "s3://backups" ||
+    // context.backup_location like "s3://backups/*"`. The S3 family shares one
+    // format, so tell its stores apart by `backup_storage_endpoint`.
+    backup_location: String,
+    // The custom endpoint of the backup storage, as the storage profile sets
+    // it. For example:
+    //   S3-compatible:             https://minio.example.com/
+    //   R2:                        https://myaccount.r2.cloudflarestorage.com/
+    //   STACKIT endpoint override: https://object.storage.example.com/
+    // Absent when the profile sets none, as is usual for S3 on AWS and for
+    // STACKIT's own endpoints, and always absent for GCS. A policy that limits
+    // `backup_location` should limit this too: the location stays fixed once
+    // set, but on S3, S3-compatible stores and R2 the endpoint may change.
+    backup_storage_endpoint?: String,
+  };
+  action UpdateWarehouseBackupStorage in ["WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse],
+      context: BackupStorageContext
+    };
+  action UpdateWarehouseBackupStorageCredential in ["UpdateWarehouseBackupStorage", "WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse],
+      context: BackupStorageContext
+    };
+  action TakeOverWarehouseBackupLocation in ["WarehouseManageActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Warehouse],
+      context: BackupStorageContext
     };
   action CreateNamespaceInWarehouse in ["WarehouseCreateActions"]
     appliesTo {
@@ -1163,9 +1296,9 @@ namespace Lakekeeper {
       resource: [Namespace],
       context: {
         // True when the principal or one of its roles holds describe, select, write,
-        // create, manage or manage_tags as a direct grant on a live object strictly below
-        // the resource. read_grants, pass_grants, manage_grants, read_policies and
-        // manage_policies do not count.
+        // create, manage, manage_tags or restore_in_place as a direct grant on a
+        // live object strictly below the resource. read_grants, pass_grants,
+        // manage_grants, read_policies and manage_policies do not count.
         principal_has_privilege_below: Bool,
       }
     };
@@ -1351,11 +1484,16 @@ namespace Lakekeeper {
   action "TableManageActions" in ["TableActions", "TableModifyActions"];
   // Deprecated; see "How action groups are named and nested".
   action "TableModifyActions" in ["TableActions"];
-  // An action is in `DataPlaneActions` exactly when it vends data access or
-  // data-access credentials: reading or writing table data, selecting a view.
-  // Metadata writes — commits included — are not data-plane. A single forbid
-  // on this group keeps a principal away from the data itself while leaving
-  // their metadata access untouched.
+  // `DataPlaneActions` holds the actions that read or write the data of
+  // tables, views and generic tables, including the ones that hand out
+  // credentials for that data. Metadata writes, commits included, are not in
+  // it, and neither is a table's own restore, which puts data back only where
+  // it was. So a principal can be given metadata access without these
+  // actions. The warehouse's backup actions are not in the group either: a
+  // principal that may choose where backups go decides where copies of the
+  // data go, whether or not it is given these actions. Every member applies
+  // to a table, a view or a generic table, so a policy on the group may read
+  // what all three carry, such as `resource.namespace`.
   action "DataPlaneActions";
   action GetTableMetadata, IncludeTableInList, GetTableTasks, GetTableHealth in ["TableDescribeActions"]
     appliesTo {
@@ -1392,8 +1530,22 @@ namespace Lakekeeper {
       resource: [Table]
     };
   // Attaching and removing tags on the table and its columns. In no group below
-  // `TableActions`: tags can decide access, so a `manage` grant does not tag.
+  // `TableActions`: tags can decide access, so a `manage` grant does not tag. A
+  // restore can attach tags from the backup to the columns it brings back.
   action ManageTableTags in ["TableActions", "TableModifyActions"]
+    appliesTo {
+      principal: [User, Role],
+      resource: [Table]
+    };
+  // Restoring the table in place from one of its own backups. In no group, so
+  // no policy on a group reaches it, and `manage` on a table or a namespace
+  // does not give it: the predefined policies confer it with a
+  // `restore_in_place` grant. `manage` on the warehouse or above restores
+  // every table of the warehouse through `RestoreFromBackupInWarehouse`, which
+  // covers every restore. A restore can attach tags from the backup to the
+  // columns it brings back. It also needs `GetTableMetadata`, `CommitTable`
+  // and `GetTableTasks` on the table, and checks no tag action.
+  action RestoreTableFromBackupInPlace
     appliesTo {
       principal: [User, Role],
       resource: [Table]
@@ -1742,21 +1894,21 @@ namespace Lakekeeper {
   // privilege a later release removed, so those rows stay revocable. No
   // principal holds it.
   entity ServerPrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_grants", "pass_grants", "manage_grants", "unknown"];
+    ["describe", "select", "write", "create", "manage_tags", "restore_in_place",
+     "manage", "read_grants", "pass_grants", "manage_grants", "unknown"];
   entity ProjectPrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_policies", "manage_policies", "read_grants", "pass_grants",
-     "manage_grants", "unknown"];
+    ["describe", "select", "write", "create", "manage_tags", "restore_in_place",
+     "manage", "read_policies", "manage_policies", "read_grants",
+     "pass_grants", "manage_grants", "unknown"];
   entity WarehousePrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_policies", "manage_policies", "read_grants", "pass_grants",
-     "manage_grants", "unknown"];
+    ["describe", "select", "write", "create", "manage_tags", "restore_in_place",
+     "manage", "read_policies", "manage_policies", "read_grants",
+     "pass_grants", "manage_grants", "unknown"];
   entity NamespacePrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_grants", "pass_grants", "manage_grants", "unknown"];
+    ["describe", "select", "write", "create", "manage_tags", "restore_in_place",
+     "manage", "read_grants", "pass_grants", "manage_grants", "unknown"];
   entity TablePrivilege enum
-    ["describe", "select", "write", "manage_tags", "manage",
+    ["describe", "select", "write", "manage_tags", "restore_in_place", "manage",
      "read_grants", "pass_grants", "manage_grants", "unknown"];
   entity ViewPrivilege enum
     ["describe", "select", "write", "manage_tags", "manage",
@@ -2103,9 +2255,9 @@ namespace Lakekeeper {
   // written. `unknown` is absent on purpose: the API refuses a call naming a
   // privilege outside this vocabulary, so it can never arrive.
   entity SubtreeGrantPrivilege enum
-    ["describe", "select", "write", "create", "manage_tags", "manage",
-     "read_policies", "manage_policies", "read_grants", "pass_grants",
-     "manage_grants"];
+    ["describe", "select", "write", "create", "manage_tags", "restore_in_place",
+     "manage", "read_policies", "manage_policies", "read_grants",
+     "pass_grants", "manage_grants"];
 
   // Whose grants a subtree operation covers: every principal holding one, or a
   // single named principal.
