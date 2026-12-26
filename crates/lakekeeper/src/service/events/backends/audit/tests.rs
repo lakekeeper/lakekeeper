@@ -137,6 +137,7 @@ fn succeeded_event(request_metadata: RequestMetadata) -> AuthorizationSucceededE
         actions,
         extra_context: Arc::new(std::collections::BTreeMap::new()),
         authorizations: Arc::new(vec![sample(Vec::new())]),
+        identities: Arc::new(Vec::new()),
     }
 }
 
@@ -468,6 +469,7 @@ fn fixture_succeeded_event(
         actions,
         extra_context,
         authorizations,
+        identities: Arc::new(Vec::new()),
     }
 }
 
@@ -818,6 +820,7 @@ fn fixture_authz_succeeded_plural_actions_plural_entities() {
                     fixture_namespace_entity(),
                 ),
             ]),
+            identities: Arc::new(Vec::new()),
         })
     });
 
@@ -1667,6 +1670,88 @@ fn assert_json_matches_log_line(json: &serde_json::Value, line: serde_json::Valu
     };
     assert_eq!(keys(json), keys(&logged));
     assert_eq!(json, &logged);
+}
+
+/// A catalog answering role identity lookups with one fixed role.
+#[derive(Debug)]
+struct FixedRoleCatalog {
+    role: crate::service::RoleId,
+    identity: crate::service::events::RoleIdentity,
+}
+
+#[async_trait::async_trait]
+impl crate::service::events::EventCatalog for FixedRoleCatalog {
+    async fn role_identities(
+        &self,
+        role_ids: &[crate::service::RoleId],
+    ) -> Result<
+        std::collections::HashMap<crate::service::RoleId, crate::service::events::RoleIdentity>,
+        crate::service::CatalogBackendError,
+    > {
+        Ok(role_ids
+            .iter()
+            .filter(|id| **id == self.role)
+            .map(|id| (*id, self.identity.clone()))
+            .collect())
+    }
+}
+
+/// A succeeded event without identities omits the key; with identities, the record carries
+/// them with what enrichment knows about the role.
+#[tokio::test]
+async fn identities_are_omitted_when_empty_and_rendered_when_present() {
+    let empty = emit_and_capture_one(|| {
+        LISTENER.authorization_succeeded(fixture_succeeded_event(
+            fixture_metadata(),
+            EventEntities::one(fixture_table_entity()),
+            vec![fixture_read_action()],
+            fixture_context(&[]),
+        ))
+    });
+    assert!(
+        !empty
+            .as_object()
+            .expect("a record is an object")
+            .contains_key("identities"),
+        "an event with no identities omits the key: {empty}"
+    );
+
+    let role = crate::service::RoleId::new_random();
+    let mut warehouse = crate::service::ResolvedWarehouse::new_random();
+    warehouse.name = "analytics".to_string();
+    let mut event = fixture_succeeded_event(
+        fixture_metadata(),
+        EventEntities::one(fixture_table_entity()),
+        vec![fixture_read_action()],
+        fixture_context(&[]),
+    );
+    event.identities = Arc::new(vec![
+        IdentitySnapshotRecord::Resource(ResourceSnapshotRecord::from_warehouse(&warehouse)),
+        IdentitySnapshotRecord::Role(RoleSubjectRecord::from_id(role)),
+    ]);
+    let listener = AuditEventListener::with_catalog(Arc::new(FixedRoleCatalog {
+        role,
+        identity: crate::service::events::RoleIdentity {
+            ident: Arc::new(crate::service::RoleIdent::new_unchecked("okta", "group-1")),
+            display_name: Some(Arc::from("analysts")),
+        },
+    }));
+
+    let record = emit_and_capture_one(|| listener.authorization_succeeded(event));
+    let identities = record["identities"]
+        .as_array()
+        .expect("the record carries an identities list");
+    assert_eq!(identities.len(), 2);
+    assert_eq!(identities[0]["resource_type"], "warehouse");
+    assert_eq!(
+        identities[0]["resource_id"],
+        warehouse.warehouse_id.to_string()
+    );
+    assert_eq!(identities[0]["full_name"], "analytics");
+    assert_eq!(identities[1]["role"], role.to_string());
+    assert_eq!(identities[1]["provider_id"], "okta");
+    assert_eq!(identities[1]["source_id"], "group-1");
+    assert_eq!(identities[1]["display_name"], "analysts");
 }
 
 /// A dispatch to the log sink alone.

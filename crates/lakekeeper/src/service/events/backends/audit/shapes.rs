@@ -20,6 +20,7 @@ use super::{
         HandlerContext, RecordTime,
     },
     render::AuditJson,
+    snapshots::IdentitySnapshotRecord,
 };
 use crate::{
     audit::{
@@ -56,6 +57,12 @@ pub struct AuthorizationRecord<'a> {
     pub(crate) actions: Vec<ActionRecord>,
     /// The entities they were evaluated against, always a list.
     pub(crate) entities: Vec<EntityRecord<'a>>,
+    /// Identity snapshots the handler supplied for this decision: objects the allowed decision
+    /// opened, plus the destination namespace snapshot for renames/moves, plus partial snapshots
+    /// permitted by the per-handler matrix. Absent when the handler supplied none (a denial; an
+    /// excluded path; a path that resolves nothing). A snapshot describes what was resolved while
+    /// deciding; it does not mean the operation ran.
+    pub(crate) identities: Option<Vec<IdentitySnapshotRecord<'a>>>,
     /// Who made the request, as authentication established it.
     pub(crate) actor: ActorRecord,
     /// Which authority answered: the authorizer, or a bypass.

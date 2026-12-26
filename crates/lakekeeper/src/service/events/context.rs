@@ -19,7 +19,7 @@ use crate::{
             tasks::{ControlTasksRequest, ListTasksRequest},
         },
     },
-    audit::{Wire, audit_part},
+    audit::{IdentitySnapshotRecord, Wire, audit_part},
     service::{
         ArcProjectId, ArcResolvedWarehouse, ArcRoleIdent, GenericTableIdentOrId, GenericTableInfo,
         NamespaceId, NamespaceIdentOrId, NamespaceWithParent, RoleId, ServerId, TableIdentOrId,
@@ -1494,7 +1494,8 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     /// Check authorization result and emit the corresponding event.
     ///
     /// Consumes `self` and returns an `AuthzChecked` context on success,
-    /// ensuring this can only be called once per context.
+    /// ensuring this can only be called once per context. Emits no identities; use
+    /// [`Self::record_authorization_result_with_identity`] when the decision opened objects.
     pub fn record_authorization_result<T, E>(
         self,
         result: Result<T, E>,
@@ -1502,8 +1503,25 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     where
         E: AuthorizationFailureSource,
     {
+        self.record_authorization_result_with_identity(result, |_| Vec::new())
+    }
+
+    /// Check authorization result and emit the corresponding event, with the identities
+    /// `identity` returns from an allowed result.
+    ///
+    /// `identity` runs only for an allowed result, before the succeeded event is built. A
+    /// denial emits no identities and never calls it.
+    pub fn record_authorization_result_with_identity<T, E>(
+        self,
+        result: Result<T, E>,
+        identity: impl FnOnce(&T) -> Vec<IdentitySnapshotRecord<'static>>,
+    ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
+    where
+        E: AuthorizationFailureSource,
+    {
         match result {
             Ok(value) => {
+                let identities = Arc::new(identity(&value));
                 let entities = Arc::new(self.user_provided_entity.event_entities());
                 let actions = Arc::new(self.action.event_actions());
                 let authorizations =
@@ -1522,6 +1540,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
                     actions,
                     extra_context: Arc::new(self.extra_context.clone()),
                     authorizations,
+                    identities,
                 };
                 let dispatcher = self.dispatcher.clone();
                 dispatch_inline_or_spawn(async move {
@@ -1537,8 +1556,22 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
     /// action it was decided on. The returned context holds that action. An `Err` is recorded
     /// under the action the context was built with.
     pub fn record_decided_authorization<T, E>(
+        self,
+        decided: Result<DecidedAuthorization<A, T, E>, E>,
+    ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
+    where
+        E: AuthorizationFailureSource,
+    {
+        self.record_decided_authorization_with_identity(decided, |_| Vec::new())
+    }
+
+    /// Records `decided` as [`Self::record_authorization_result_with_identity`] records a
+    /// result, under the action it was decided on. The returned context holds that action. An
+    /// `Err` is recorded under the action the context was built with and never calls `identity`.
+    pub fn record_decided_authorization_with_identity<T, E>(
         mut self,
         decided: Result<DecidedAuthorization<A, T, E>, E>,
+        identity: impl FnOnce(&T) -> Vec<IdentitySnapshotRecord<'static>>,
     ) -> Result<CheckedAPIEventContext<P, R, A, T>, ErrorModel>
     where
         E: AuthorizationFailureSource,
@@ -1550,7 +1583,7 @@ impl<R: ResolutionState, A: APIEventActions, P: UserProvidedEntity>
             }
             Err(error) => Err(error),
         };
-        self.record_authorization_result(result)
+        self.record_authorization_result_with_identity(result, identity)
     }
 
     /// Record that this request was answered from an idempotency record rather
@@ -1702,7 +1735,64 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fmt::{Display, Formatter},
+        sync::Mutex,
+    };
+
     use super::*;
+    use crate::{
+        audit::IdentitySnapshotRecord,
+        request_metadata::ProjectIdMissing,
+        service::{
+            authz::CatalogServerAction,
+            events::{AuthorizationFailedEvent, EventListener},
+        },
+    };
+
+    #[derive(Debug, Default)]
+    struct CapturingListener {
+        succeeded: Mutex<Vec<AuthorizationSucceededEvent>>,
+        failed: Mutex<Vec<AuthorizationFailedEvent>>,
+    }
+
+    impl Display for CapturingListener {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CapturingListener")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EventListener for CapturingListener {
+        async fn authorization_succeeded(
+            &self,
+            event: AuthorizationSucceededEvent,
+        ) -> anyhow::Result<()> {
+            self.succeeded.lock().unwrap().push(event);
+            Ok(())
+        }
+
+        async fn authorization_failed(
+            &self,
+            event: AuthorizationFailedEvent,
+        ) -> anyhow::Result<()> {
+            self.failed.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+
+    fn capturing_context(
+        listener: Arc<CapturingListener>,
+    ) -> APIEventContext<ServerId, Unresolved, CatalogServerAction, AuthzUnchecked> {
+        APIEventContext::for_server(
+            Arc::new(RequestMetadata::test_user(UserId::new_unchecked(
+                "oidc", "alice",
+            ))),
+            EventDispatcher::new(vec![listener]),
+            CatalogServerAction::ListUsers,
+            ServerId::new_random(),
+        )
+    }
 
     #[test]
     fn relations_context_value_is_the_wire_names() {
@@ -1715,6 +1805,72 @@ mod tests {
             key.value(),
             serde_json::json!(["pass_grants", "project_admin", "manage_tags"])
         );
+    }
+
+    #[test]
+    fn identity_extractor_runs_only_on_an_allowed_result() {
+        let listener = Arc::new(CapturingListener::default());
+        let Err(_) = capturing_context(listener.clone())
+            .record_authorization_result_with_identity(Err::<(), _>(ProjectIdMissing), |()| {
+                panic!("the identity extractor must not run on a denial")
+            })
+        else {
+            panic!("a denied result must return the error");
+        };
+        assert_eq!(listener.failed.lock().unwrap().len(), 1);
+        assert!(listener.succeeded.lock().unwrap().is_empty());
+
+        let server =
+            IdentitySnapshotRecord::Resource(crate::audit::ResourceSnapshotRecord::server());
+        let (_, ()) = capturing_context(listener.clone())
+            .record_authorization_result_with_identity(Ok::<(), ProjectIdMissing>(()), |()| {
+                vec![server.clone()]
+            })
+            .expect("an allowed result");
+        {
+            let succeeded = listener.succeeded.lock().unwrap();
+            assert_eq!(succeeded.len(), 1);
+            assert_eq!(succeeded[0].identities.len(), 1);
+            assert_eq!(succeeded[0].identities[0], server);
+        }
+
+        let (_, ()) = capturing_context(listener.clone())
+            .record_authorization_result(Ok::<(), ProjectIdMissing>(()))
+            .expect("an allowed result");
+        assert!(listener.succeeded.lock().unwrap()[1].identities.is_empty());
+    }
+
+    #[test]
+    fn decided_authorization_with_identity_applies_action_and_skips_extractor_on_error() {
+        let listener = Arc::new(CapturingListener::default());
+
+        let denied: Result<
+            DecidedAuthorization<CatalogServerAction, (), ProjectIdMissing>,
+            ProjectIdMissing,
+        > = Err(ProjectIdMissing);
+        let Err(_) = capturing_context(listener.clone())
+            .record_decided_authorization_with_identity(denied, |()| {
+                panic!("the identity extractor must not run on a denial")
+            })
+        else {
+            panic!("a denied decided result must return the error");
+        };
+        assert_eq!(listener.failed.lock().unwrap().len(), 1);
+        assert!(listener.succeeded.lock().unwrap().is_empty());
+
+        let server =
+            IdentitySnapshotRecord::Resource(crate::audit::ResourceSnapshotRecord::server());
+        let decided = DecidedAuthorization::new(
+            CatalogServerAction::ListUsers,
+            Ok::<(), ProjectIdMissing>(()),
+        );
+        let (_, ()) = capturing_context(listener.clone())
+            .record_decided_authorization_with_identity(Ok(decided), |()| vec![server.clone()])
+            .expect("an allowed decided result");
+        let succeeded = listener.succeeded.lock().unwrap();
+        assert_eq!(succeeded.len(), 1);
+        assert_eq!(succeeded[0].identities.len(), 1);
+        assert_eq!(succeeded[0].identities[0], server);
     }
 }
 

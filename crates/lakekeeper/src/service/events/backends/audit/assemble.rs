@@ -10,6 +10,7 @@ use super::{
         ErrorRecord, EventId, HandlerContext, RecordTime, SubjectRecord, include_role_source_id,
     },
     shapes::{AuthorizationRecord, ReplayRecord},
+    snapshots::IdentitySnapshotRecord,
 };
 use crate::{
     audit::EmitterStamp,
@@ -33,14 +34,16 @@ pub(crate) fn authorization_succeeded<'a>(
     enrichment: &Enrichment<'_>,
 ) -> AuthorizationRecord<'a> {
     authorization(
-        &event.request_metadata,
-        event.occurred_at,
-        &event.actions,
-        &event.entities,
-        &event.extra_context,
-        &event.authorizations,
-        Decision::Allowed,
-        None,
+        AuthorizationInput::builder()
+            .request_metadata(&event.request_metadata)
+            .occurred_at(event.occurred_at)
+            .actions(&event.actions)
+            .entities(&event.entities)
+            .identities(&event.identities)
+            .extra_context(&event.extra_context)
+            .authorizations(&event.authorizations)
+            .decision(Decision::Allowed)
+            .build(),
         enrichment,
     )
 }
@@ -50,38 +53,58 @@ pub(crate) fn authorization_failed<'a>(
     enrichment: &Enrichment<'_>,
 ) -> AuthorizationRecord<'a> {
     authorization(
-        &event.request_metadata,
-        event.occurred_at,
-        &event.actions,
-        &event.entities,
-        &event.extra_context,
-        &event.authorizations,
-        Decision::Denied,
-        Some((
-            &event.failure_reason,
-            event.failure_entity_type,
-            &event.error,
-        )),
+        AuthorizationInput::builder()
+            .request_metadata(&event.request_metadata)
+            .occurred_at(event.occurred_at)
+            .actions(&event.actions)
+            .entities(&event.entities)
+            .identities(&[])
+            .extra_context(&event.extra_context)
+            .authorizations(&event.authorizations)
+            .decision(Decision::Denied)
+            .failure(Some((
+                &event.failure_reason,
+                event.failure_entity_type,
+                &event.error,
+            )))
+            .build(),
         enrichment,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn authorization<'a>(
+#[derive(Clone, Copy, typed_builder::TypedBuilder)]
+struct AuthorizationInput<'a> {
     request_metadata: &'a RequestMetadata,
     occurred_at: chrono::DateTime<chrono::Utc>,
-    actions: &[ActionDescriptor],
+    actions: &'a [ActionDescriptor],
     entities: &'a EventEntities,
+    identities: &'a [IdentitySnapshotRecord<'static>],
     extra_context: &'a BTreeMap<&'static str, ContextEntry>,
     authorizations: &'a [Authorization],
     decision: Decision,
+    #[builder(default)]
     failure: Option<(
-        &AuthorizationFailureReason,
+        &'a AuthorizationFailureReason,
         Option<EntityType>,
         &'a AuthorizationError,
     )>,
+}
+
+fn authorization<'a>(
+    input: AuthorizationInput<'a>,
     enrichment: &Enrichment<'_>,
 ) -> AuthorizationRecord<'a> {
+    let AuthorizationInput {
+        request_metadata,
+        occurred_at,
+        actions,
+        entities,
+        identities,
+        extra_context,
+        authorizations,
+        decision,
+        failure,
+    } = input;
     let time = RecordTime::from(occurred_at);
     AuthorizationRecord {
         emitters: Emitters::of(
@@ -90,6 +113,7 @@ fn authorization<'a>(
         ),
         actions: self::actions(actions, enrichment),
         entities: self::entities(entities),
+        identities: identity_records(identities, enrichment),
         request_id: request_metadata.request_id().clone(),
         event_id: EventId::at(time),
         time,
@@ -349,6 +373,17 @@ impl<'a> NamedPrincipals<'a> {
         named
     }
 
+    /// Add the users and roles named by the handler's identity snapshots.
+    pub(crate) fn push_identities(&mut self, identities: &'a [IdentitySnapshotRecord<'static>]) {
+        for identity in identities {
+            match identity {
+                IdentitySnapshotRecord::User(user) => self.users.push(user.user.as_ref()),
+                IdentitySnapshotRecord::Role(role) => self.roles.push(role.role),
+                IdentitySnapshotRecord::Resource(_) => {}
+            }
+        }
+    }
+
     /// The principals of a record's decisions and actions: the subjects of its decisions,
     /// and the principals in its actions' `principals` and `principal`.
     pub(crate) fn of(actions: &'a [ActionDescriptor], authorizations: &'a [Authorization]) -> Self {
@@ -379,6 +414,63 @@ impl<'a> NamedPrincipals<'a> {
     }
 }
 
+/// The handler-supplied identity snapshots with what `enrichment` knows about their users and
+/// roles, or `None` when the handler supplied none.
+fn identity_records<'a>(
+    identities: &'a [IdentitySnapshotRecord<'static>],
+    enrichment: &Enrichment<'_>,
+) -> Option<Vec<IdentitySnapshotRecord<'a>>> {
+    if identities.is_empty() {
+        return None;
+    }
+    Some(
+        identities
+            .iter()
+            .map(|identity| enriched_identity(identity, enrichment))
+            .collect(),
+    )
+}
+
+/// `identity`, borrowing its user id and with what `enrichment` knows about its user or role.
+/// Handler-supplied fields are kept.
+fn enriched_identity<'a>(
+    identity: &'a IdentitySnapshotRecord<'static>,
+    enrichment: &Enrichment<'_>,
+) -> IdentitySnapshotRecord<'a> {
+    match identity.reborrow() {
+        IdentitySnapshotRecord::Resource(resource) => IdentitySnapshotRecord::Resource(resource),
+        IdentitySnapshotRecord::Role(mut role) => {
+            if let Some(ident) = enrichment.role(&role.role) {
+                if role.provider_id.is_none() {
+                    role.provider_id = Some(Arc::clone(ident));
+                }
+                if role.source_id.is_none() {
+                    role.source_id = include_role_source_id().then(|| Arc::clone(ident));
+                }
+            }
+            if role.display_name.is_none() {
+                role.display_name = enrichment.role_display_name(&role.role).cloned();
+            }
+            IdentitySnapshotRecord::Role(role)
+        }
+        IdentitySnapshotRecord::User(mut user) => {
+            if user.provider_id.is_none() {
+                user.provider_id = user.user.idp_id().map(Arc::from);
+            }
+            if user.subject.is_none() {
+                user.subject = Some(Arc::from(user.user.subject_in_idp()));
+            }
+            if user.email.is_none() {
+                user.email = enrichment.email(&user.user).cloned();
+            }
+            if user.display_name.is_none() {
+                user.display_name = enrichment.display_name(&user.user).cloned();
+            }
+            IdentitySnapshotRecord::User(user)
+        }
+    }
+}
+
 /// The handler-recorded `context`, or `None` when the handler recorded nothing, so the key is
 /// omitted, not written as an empty object.
 fn handler_context<'a>(
@@ -400,8 +492,12 @@ fn handler_context<'a>(
 mod tests {
     use super::*;
     use crate::service::{
-        Actor, Role, RoleId, RoleIdent, authz::EventAction as _,
-        events::backends::audit::parts::RoleSubjectRecord,
+        Actor, Role, RoleId, RoleIdent,
+        authz::EventAction as _,
+        events::backends::audit::{
+            parts::{RoleSubjectRecord, UserSubjectRecord},
+            snapshots::ResourceSnapshotRecord,
+        },
     };
 
     fn test_role(name: &str) -> Role {
@@ -450,5 +546,22 @@ mod tests {
             &[crate::service::authz::CatalogTableAction::ReadData.action_descriptor()],
             &[]
         ));
+    }
+
+    #[test]
+    fn named_principals_collect_users_and_roles_from_identities() {
+        let user = UserId::new_unchecked("oidc", "alice");
+        let role = RoleId::new_random();
+        let identities = vec![
+            IdentitySnapshotRecord::Resource(ResourceSnapshotRecord::server()),
+            IdentitySnapshotRecord::Role(RoleSubjectRecord::from_id(role)),
+            IdentitySnapshotRecord::User(UserSubjectRecord::from_user_id(&user)),
+        ];
+
+        let mut named = NamedPrincipals::of(&[], &[]);
+        named.push_identities(&identities);
+
+        assert_eq!(named.users, vec![&user]);
+        assert_eq!(named.roles, vec![role]);
     }
 }

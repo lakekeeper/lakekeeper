@@ -405,7 +405,8 @@ impl EventListener for AuditEventListener {
         if !enabled() {
             return Ok(());
         }
-        let named = assemble::NamedPrincipals::of(&event.actions, &event.authorizations);
+        let mut named = assemble::NamedPrincipals::of(&event.actions, &event.authorizations);
+        named.push_identities(&event.identities);
         let enrichment = self
             .enrichment(
                 &event.request_metadata,

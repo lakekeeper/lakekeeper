@@ -4,6 +4,7 @@ use iceberg_ext::catalog::rest::ErrorModel;
 
 use crate::{
     api::ArcRequestMetadata,
+    audit::IdentitySnapshotRecord,
     service::{
         authz::{ActionDescriptor, DeterminingFactor, UserOrRoleId},
         events::context::{EntityDescriptor, EntityType, EventEntities},
@@ -145,6 +146,9 @@ pub struct AuthorizationSucceededEvent {
     /// check for batch-style events. Empty for a request that named nothing to
     /// check, such as an empty batch.
     pub authorizations: Arc<Vec<Authorization>>,
+
+    /// Identity snapshots the handler supplied for this decision. Empty when it supplied none.
+    pub identities: Arc<Vec<IdentitySnapshotRecord<'static>>>,
 }
 
 // ===== Resource-Specific Authorization Failed Events =====
