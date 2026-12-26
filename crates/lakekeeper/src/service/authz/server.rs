@@ -8,7 +8,7 @@ use crate::{
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
             AuthorizationInternalError, Authorizer, AuthzBackendErrorOrBadRequest, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogServerAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            IsAllowedActionError, MustUse, RefusingDecisions, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
@@ -50,6 +50,10 @@ impl AuthZServerActionForbidden {
     }
 }
 impl AuthorizationFailureSource for AuthZServerActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZServerActionForbidden { server_id, action } = self;
         ErrorModel::forbidden(
@@ -76,6 +80,10 @@ impl AssumeRoleForbidden {
     }
 }
 impl AuthorizationFailureSource for AssumeRoleForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AssumeRoleForbidden { role } = self;
         ErrorModel::forbidden(

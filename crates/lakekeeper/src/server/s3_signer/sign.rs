@@ -882,7 +882,9 @@ fn hidden_at_location(
         | AuthorizationFailureReason::CannotSeeResource) => {
             let warehouse_id = warehouse.warehouse().warehouse_id;
             let answer = AuthZCannotSeeTableLocation::new_not_found(warehouse_id, location);
-            RefusalAnsweredAsNotFound::new(answer, reason, refusal.failure_entity_type()).into()
+            let failure_entity_type = refusal.failure_entity_type();
+            let refused_by = refusal.refusing_decisions().cloned();
+            RefusalAnsweredAsNotFound::new(answer, reason, failure_entity_type, refused_by).into()
         }
         _ => refusal,
     }

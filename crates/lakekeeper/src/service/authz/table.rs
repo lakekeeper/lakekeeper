@@ -23,7 +23,8 @@ use crate::{
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
             CatalogGenericTableAction, CatalogTableAction, CatalogViewAction,
-            CatalogWarehouseAction, IsAllowedActionError, MustUse, ReadsGrants, UserOrRole,
+            CatalogWarehouseAction, IsAllowedActionError, MustUse, ReadsGrants, RefusingDecisions,
+            UserOrRole,
             access_check::ActingPrincipal,
             answer_for_cancelled_task, answer_for_task,
             hiding_rules::Refusal,
@@ -188,6 +189,10 @@ impl AuthZCannotSeeTable {
 }
 
 impl AuthorizationFailureSource for AuthZCannotSeeTable {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotSeeTable {
             warehouse_id,
@@ -247,6 +252,10 @@ impl AuthZCannotSeeTableLocation {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeTableLocation {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotSeeTableLocation {
             warehouse_id,
@@ -291,6 +300,10 @@ impl AuthZTableActionForbidden {
     }
 }
 impl AuthorizationFailureSource for AuthZTableActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZTableActionForbidden {
             warehouse_id,
@@ -393,6 +406,10 @@ delegate_authorization_failure_source!(RequireTableActionError => {
 });
 
 impl AuthorizationFailureSource for TaskNotFoundError {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         self.into()
     }

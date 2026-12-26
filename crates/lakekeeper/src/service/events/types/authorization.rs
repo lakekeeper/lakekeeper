@@ -5,7 +5,10 @@ use iceberg_ext::catalog::rest::ErrorModel;
 use crate::{
     api::ArcRequestMetadata,
     service::{
-        authz::{ActionDescriptor, DeterminingFactor, PolicyEvaluationError, UserOrRoleId},
+        authz::{
+            ActionDescriptor, DeterminingFactor, PolicyEvaluationError, RefusingDecisions,
+            UserOrRoleId,
+        },
         events::context::{EntityDescriptor, EntityType, EventEntities},
     },
 };
@@ -34,14 +37,17 @@ pub struct Authorization {
     /// upstream error prevented this entry from producing a decision (e.g. a
     /// batch failed before the inner tuples were evaluated).
     pub allowed: Option<bool>,
-    /// Policies or rules that determined this decision. Empty when the
-    /// authorizer produces no per-decision diagnostics (`AllowAll`, OpenFGA),
-    /// for a default-deny where no policy matched, or for synthesised entries
-    /// whose call site did not capture a trace.
+    /// Policies or rules that determined this decision: those of the decisions handed to the
+    /// record call for this entry and, on an entry a handler gives with `set_authorizations`,
+    /// the handler's own. Each factor is listed once. Empty when the authorizer produces no
+    /// per-decision diagnostics (`AllowAll`, OpenFGA), for a default-deny where no policy
+    /// matched, or when no decision for this entry reached the record.
     pub determined_by: Vec<DeterminingFactor>,
-    /// Policies the authorizer skipped, because evaluating them failed, in its decisions on
-    /// this entry's action: on a denied entry only the decisions that denied it.
-    /// Empty when the authorizer reports none, and for synthesised entries.
+    /// Policies the authorizer skipped, because evaluating them failed, in the decisions handed
+    /// to the record call for this entry and, on an entry a handler gives with
+    /// `set_authorizations`, the handler's own: on a refusal only the decisions that refused.
+    /// Each error is listed once. Empty when the authorizer reports none, or when no decision
+    /// for this entry reached the record.
     pub evaluation_errors: Vec<PolicyEvaluationError>,
 }
 
@@ -55,6 +61,11 @@ pub trait AuthorizationFailureSource: Send + Sized {
     fn failure_entity_type(&self) -> Option<EntityType> {
         None
     }
+
+    /// The decisions that refused, which the record's entries carry. `None` for a failure
+    /// that no decision of the authorizer refused, such as a missing object or an authorizer
+    /// that could not answer.
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions>;
 
     fn into_error_model(self) -> ErrorModel;
 }
@@ -215,6 +226,13 @@ macro_rules! delegate_authorization_failure_source {
                     $(Self::$variant(e) => e.failure_entity_type(),)*
                 }
             }
+            fn refusing_decisions(
+                &self,
+            ) -> Option<&$crate::service::authz::RefusingDecisions> {
+                match self {
+                    $(Self::$variant(e) => e.refusing_decisions(),)*
+                }
+            }
         }
     };
 }
@@ -225,6 +243,9 @@ macro_rules! impl_authorization_failure_source {
         impl $crate::service::events::AuthorizationFailureSource for $error_type {
             fn to_failure_reason(&self) -> $crate::service::events::AuthorizationFailureReason {
                 $crate::service::events::AuthorizationFailureReason::$reason
+            }
+            fn refusing_decisions(&self) -> Option<&$crate::service::authz::RefusingDecisions> {
+                None
             }
             fn into_error_model(self) -> iceberg_ext::catalog::rest::ErrorModel {
                 iceberg_ext::catalog::rest::ErrorModel::from(self)

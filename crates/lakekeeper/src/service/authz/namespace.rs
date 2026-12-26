@@ -15,7 +15,7 @@ use crate::{
             AuthorizationDecision, AuthorizationInternalError, Authorizer, AuthzBadRequest,
             AuthzWarehouseOps, BackendUnavailableOrCountMismatch, CannotInspectPermissions,
             CatalogNamespaceAction, CatalogWarehouseAction, IsAllowedActionError, MustUse,
-            UserOrRole,
+            RefusingDecisions, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
             decided_together,
             hiding_rules::{ObjectAccessOutcome, ReadsGrants, conclude_require, require_asks},
@@ -136,6 +136,10 @@ impl From<NamespaceNotFound> for AuthZCannotSeeNamespace {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeNamespace {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         if self.internal_resource_not_found {
             AuthorizationFailureReason::ResourceNotFound
@@ -195,6 +199,10 @@ impl AuthZCannotSeeAnonymousNamespace {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeAnonymousNamespace {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         if self.internal_resource_not_found {
             AuthorizationFailureReason::ResourceNotFound
@@ -240,6 +248,10 @@ impl AuthZNamespaceActionForbidden {
 }
 
 impl AuthorizationFailureSource for AuthZNamespaceActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         AuthorizationFailureReason::ActionForbidden
     }
@@ -349,7 +361,7 @@ pub trait AuthzNamespaceOps: Authorizer {
             .iter()
             .map(|action| (namespace, action.clone()))
             .collect();
-        let allowed = are_allowed_actions_on_namespaces(
+        let decisions = are_allowed_actions_on_namespaces(
             self,
             metadata,
             None,
@@ -359,17 +371,17 @@ pub trait AuthzNamespaceOps: Authorizer {
             scope.tags(),
         )
         .await?
-        .into_allowed();
+        .into_inner();
         let warehouse_id = scope.warehouse().warehouse_id;
-        match conclude_require(asked.into_iter().zip(allowed), can_see_is_required) {
+        match conclude_require(asked.into_iter().zip(&decisions), can_see_is_required) {
             ObjectAccessOutcome::Allowed => Ok(scope),
-            ObjectAccessOutcome::Forbidden(action) => Err(AuthZNamespaceActionForbidden::new(
+            ObjectAccessOutcome::Forbidden(action, _) => Err(AuthZNamespaceActionForbidden::new(
                 warehouse_id,
                 scope.requested().clone(),
                 &action,
             )
             .into()),
-            ObjectAccessOutcome::Hidden => Err(AuthZCannotSeeNamespace::new_forbidden(
+            ObjectAccessOutcome::Hidden(_) => Err(AuthZCannotSeeNamespace::new_forbidden(
                 warehouse_id,
                 scope.requested().clone(),
             )

@@ -10,7 +10,7 @@ use crate::{
     api::management::v1::{DeleteWarehouseQuery, warehouse::TabularDeleteProfile},
     service::{
         ArcProjectId, CONCURRENT_UPDATE_ERROR_TYPE, DatabaseIntegrityError,
-        authz::CatalogWarehouseAction,
+        authz::{CatalogWarehouseAction, RefusingDecisions},
         cache_invalidation::CacheKey,
         catalog_store::{
             CatalogBackendError, define_transparent_error, impl_error_stack_methods,
@@ -777,6 +777,10 @@ impl From<WarehouseSpecLocked> for ErrorModel {
 }
 
 impl AuthorizationFailureSource for WarehouseSpecLocked {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         AuthorizationFailureReason::ActionForbidden
     }

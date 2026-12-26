@@ -56,6 +56,16 @@ impl AuthorizationDecision {
     }
 }
 
+/// Appends each of `items` that `list` does not hold yet, so that a factor or an error that
+/// two decisions share is listed once.
+pub(crate) fn push_missing<T: PartialEq>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>) {
+    for item in items {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+}
+
 impl PartialEq<bool> for AuthorizationDecision {
     /// A decision compares equal to a `bool` by its verdict (`allowed`),
     /// ignoring diagnostics. Convenient for asserting allow/deny outcomes,

@@ -29,7 +29,7 @@ use crate::{
     request_metadata::RequestMetadata,
     service::{
         UserId,
-        authz::{ActionDescriptor, EventAction},
+        authz::{ActionDescriptor, EventAction, RefusingDecisions},
         events::{AuthorizationFailureReason, AuthorizationFailureSource},
     },
 };
@@ -194,6 +194,10 @@ impl From<InstanceAdminForbidden> for ErrorModel {
 }
 
 impl AuthorizationFailureSource for InstanceAdminForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         AuthorizationFailureReason::ActionForbidden
     }

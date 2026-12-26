@@ -31,6 +31,8 @@ use crate::{
 
 mod access_check;
 pub use access_check::ActingPrincipal;
+mod authorized;
+pub use authorized::{Authorized, RefusingDecisions};
 mod batch_check;
 pub use batch_check::{
     CheckedAction, ChecksInWarehouse, PrincipalChecks, ViewCheck, objects_of_checks,

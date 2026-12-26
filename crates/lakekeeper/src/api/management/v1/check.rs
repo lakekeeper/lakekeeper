@@ -23,7 +23,7 @@ use crate::{
             CheckedAction, ChecksInWarehouse, DeterminingFactor, EventAction, MustUse,
             PolicyEvaluationError, PrincipalChecks, RequireWarehouseActionError,
             RoleAssignee as AuthZRoleAssignee, UserOrRole as AuthzUserOrRole, UserOrRoleId,
-            ViewCheck, answer_checks, objects_of_checks, view_commit,
+            ViewCheck, answer_checks, objects_of_checks, push_missing, view_commit,
         },
         events::{
             APIEventContext, Authorization,
@@ -866,15 +866,6 @@ fn record_decisions(
         }
         push_missing(&mut result.determined_by, decision.determined_by);
         push_missing(&mut result.evaluation_errors, decision.evaluation_errors);
-    }
-}
-
-/// Appends each of `items` that `list` does not hold yet.
-fn push_missing<T: PartialEq>(list: &mut Vec<T>, items: Vec<T>) {
-    for item in items {
-        if !list.contains(&item) {
-            list.push(item);
-        }
     }
 }
 

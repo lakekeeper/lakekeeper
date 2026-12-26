@@ -1460,7 +1460,7 @@ async fn check_control_tasks_authorization<
         if let Some(task_id) = missing {
             let reason = AuthorizationFailureReason::ResourceNotFound;
             let refusal =
-                RefusalAnsweredAsNotFound::task_not_found(*task_id, reason, EntityType::Task);
+                RefusalAnsweredAsNotFound::task_not_found(*task_id, reason, EntityType::Task, None);
             return Err(refusal.into());
         }
     } else {

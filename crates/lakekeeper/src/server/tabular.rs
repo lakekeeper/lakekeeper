@@ -14,7 +14,8 @@ use crate::{
         WarehouseStatus,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, AuthzWarehouseOps, CatalogNamespaceAction,
-            CatalogWarehouseAction, ObjectBelowWarehouse, decided_together, refusal_on,
+            CatalogWarehouseAction, ObjectBelowWarehouse, RefusingDecisions, decided_together,
+            refusal_on,
         },
         events::{
             APIEventContext, AuthorizationFailureReason, AuthorizationFailureSource,
@@ -86,9 +87,11 @@ where
         .map(|(warehouse, [])| warehouse)
         .map_err(|refusal| {
             let failure_reason = refusal.to_failure_reason();
+            let refused_by = refusal.refusing_decisions().cloned();
             let error = event_ctx.record_early_authorization_failure(refusal);
             RecordedFailure {
                 failure_reason,
+                refused_by,
                 error,
             }
         });
@@ -132,12 +135,17 @@ where
 /// A failure already recorded on one context, to record it on another.
 struct RecordedFailure {
     failure_reason: AuthorizationFailureReason,
+    refused_by: Option<RefusingDecisions>,
     error: ErrorModel,
 }
 
 impl AuthorizationFailureSource for RecordedFailure {
     fn to_failure_reason(&self) -> AuthorizationFailureReason {
         self.failure_reason.clone()
+    }
+
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        self.refused_by.as_ref()
     }
 
     fn into_error_model(self) -> ErrorModel {

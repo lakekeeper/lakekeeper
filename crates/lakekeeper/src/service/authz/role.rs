@@ -9,7 +9,7 @@ use crate::{
             AuthorizationBackendUnavailable, AuthorizationCountMismatch, AuthorizationDecision,
             AuthorizationInternalError, Authorizer, AuthzBadRequest,
             BackendUnavailableOrCountMismatch, CannotInspectPermissions, CatalogRoleAction,
-            IsAllowedActionError, MustUse, UserOrRole,
+            IsAllowedActionError, MustUse, RefusingDecisions, UserOrRole,
             access_check::{AccessCheckFacts, ActingPrincipal, are_allowed_actions},
         },
         events::{
@@ -77,6 +77,10 @@ impl From<RoleIdNotFoundInProject> for AuthZCannotSeeRole {
     }
 }
 impl AuthorizationFailureSource for AuthZCannotSeeRole {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZCannotSeeRole {
             project_id,
@@ -113,6 +117,10 @@ impl AuthZRoleActionForbidden {
     }
 }
 impl AuthorizationFailureSource for AuthZRoleActionForbidden {
+    fn refusing_decisions(&self) -> Option<&RefusingDecisions> {
+        None
+    }
+
     fn into_error_model(self) -> ErrorModel {
         let AuthZRoleActionForbidden { role_id, action } = self;
         ErrorModel::forbidden(
