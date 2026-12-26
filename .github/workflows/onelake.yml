@@ -49,7 +49,7 @@ jobs:
       # would replace `build.rustflags` from `.cargo/config.toml`, including the
       # `--cfg tracing_unstable` that `tracing::field::valuable` requires.
       - name: Setup Rust toolchain and cache
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           rustflags: ""
@@ -62,7 +62,7 @@ jobs:
           RUST_CACHE_KEY_OS: rust-${{ env.RUST_TOOLCHAIN }}-cache-ubuntu-24.04
 
       - name: Setup cargo nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
 
@@ -106,7 +106,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup cargo nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-nextest
 
@@ -134,7 +134,7 @@ jobs:
         with:
           name: onelake-tests
 
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.ONELAKE_CAPACITY_CLIENT_ID }}
           tenant-id: ${{ vars.LAKEKEEPER_TEST__ONELAKE_TENANT_ID }}
@@ -171,7 +171,7 @@ jobs:
       # A fresh token: the first may have expired during the suites.
       - name: Log in to Azure for suspend
         if: always()
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.ONELAKE_CAPACITY_CLIENT_ID }}
           tenant-id: ${{ vars.LAKEKEEPER_TEST__ONELAKE_TENANT_ID }}
@@ -203,7 +203,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
 
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.ONELAKE_CAPACITY_CLIENT_ID }}
           tenant-id: ${{ vars.LAKEKEEPER_TEST__ONELAKE_TENANT_ID }}
