@@ -116,10 +116,13 @@ pub mod audit {
     // another emitter supplies its own actor, vocabulary and context, and the shape assembles
     // the rest.
     pub use crate::service::events::backends::audit::{
-        AUDIT_TARGET, ActorRecord, AnyWireStr, AuditEmitter, AuditJson, AuditPart, EmitterStamp,
-        IdentitySnapshotRecord, Kind, OperationRecord, OperationValues, OutcomeValues,
-        RecordContextKey, RecordOrigin, Registration, ResourceSnapshotRecord, Vocabulary, Wire,
-        WireKey, WireName, enabled, is_emitter_name, is_major_minor, log_enabled, log_format,
+        AUDIT_TARGET, ActorRecord, AnyWireStr, AuditEmitter, AuditJson, AuditOperation,
+        AuditOutcome, AuditPart, EmitterStamp, IdentitySnapshotRecord, Kind, OperationRecord,
+        OperationValues, OutcomeValues, RecordContextKey, RecordOrigin, Registration,
+        ResourceChangeContextRecord, ResourceSnapshotRecord, RoleChangeContextRecord,
+        RoleMembershipContextRecord, RoleSubjectRecord, SubjectRecord, UserChangeContextRecord,
+        UserSubjectRecord, Vocabulary, Wire, WireKey, WireName, enabled, identity, is_emitter_name,
+        is_major_minor, log_enabled, log_format,
         parts::{Emitters, EventId, RecordTime, include_role_source_id},
         principal_with_known_email, warn_on_retired_audit_filter,
     };

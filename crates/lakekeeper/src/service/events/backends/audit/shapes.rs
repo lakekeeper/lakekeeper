@@ -155,6 +155,12 @@ impl RecordOrigin {
             request_id: Some(request.request_id().clone()),
         }
     }
+
+    /// The actor the record names.
+    #[cfg(test)]
+    pub(crate) fn actor_record(&self) -> &ActorRecord {
+        &self.actor
+    }
 }
 
 impl From<&RequestMetadata> for RecordOrigin {

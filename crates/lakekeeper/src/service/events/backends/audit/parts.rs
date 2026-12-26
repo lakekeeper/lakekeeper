@@ -7,7 +7,7 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use serde::ser::SerializeMap as _;
 
-use super::ActorType;
+use super::{ActorType, snapshots::ResourceSnapshotRecord};
 use crate::{
     audit::{AnyWireStr, Wire, audit_part},
     request_metadata::RequestMetadata,
@@ -739,6 +739,9 @@ pub struct GrantContextRecord<'a> {
     /// The containing warehouse, for warehouse-scoped resources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) warehouse_id: Option<String>,
+    /// The granted resource as a snapshot, beside the flat resource fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resource: Option<ResourceSnapshotRecord>,
 }
 
 impl<'a> GrantContextRecord<'a> {
@@ -753,8 +756,64 @@ impl<'a> GrantContextRecord<'a> {
             resource_type: resource.resource_type().as_wire(),
             resource_id: grant_resource_id(resource),
             warehouse_id: resource.warehouse_id().map(|id| id.to_string()),
+            resource: None,
         }
     }
+
+    /// This record with `resource` as the full snapshot of the granted resource.
+    #[must_use]
+    pub fn with_resource(mut self, resource: ResourceSnapshotRecord) -> Self {
+        self.resource = Some(resource);
+        self
+    }
+}
+
+/// Context of resource lifecycle and modification operations.
+#[audit_part(context)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceChangeContextRecord {
+    /// The resource as created, updated, renamed or moved; for a deletion, its identity before
+    /// deletion.
+    pub(crate) resource: ResourceSnapshotRecord,
+    /// The resource before a rename, move or identity-changing update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) previous: Option<ResourceSnapshotRecord>,
+    /// The requested destination of a rename or move: stable ids plus the destination
+    /// namespace components and object name as the request spelled them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) requested: Option<ResourceSnapshotRecord>,
+}
+
+/// Context of role lifecycle operations.
+#[audit_part(context)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleChangeContextRecord {
+    /// The role as created, updated or deleted; for a deletion, its identity before deletion.
+    pub(crate) role: RoleSubjectRecord,
+    /// The role before an update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) previous: Option<RoleSubjectRecord>,
+}
+
+/// Context of user lifecycle operations.
+#[audit_part(context)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserChangeContextRecord<'a> {
+    /// The user as created, updated or deleted; for a deletion, its identity before deletion.
+    pub(crate) user: UserSubjectRecord<'a>,
+    /// The user before an update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) previous: Option<UserSubjectRecord<'a>>,
+}
+
+/// Context of role membership operations.
+#[audit_part(context)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleMembershipContextRecord {
+    /// The role whose members changed.
+    pub(crate) role: RoleSubjectRecord,
+    /// The user or role added to or removed from the role.
+    pub(crate) member: SubjectRecord<'static>,
 }
 
 /// The id identifying the exact resource, or `None` for a server grant.

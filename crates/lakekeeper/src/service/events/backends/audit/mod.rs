@@ -5,6 +5,7 @@ use crate::audit::audit_part;
 pub mod assemble;
 pub mod emitter;
 pub mod enrichment;
+pub mod identity;
 pub mod part;
 pub mod parts;
 pub mod render;
@@ -29,8 +30,9 @@ pub use part::{
 use parts::include_user_email;
 pub use parts::{
     ActionRecord, ActorRecord, AssumedRoleRecord, DecisionRecord, EntityFields, EntityRecord,
-    ErrorRecord, GrantContextRecord, HandlerContext, RoleSubjectRecord, SubjectRecord,
-    UserSubjectRecord,
+    ErrorRecord, GrantContextRecord, HandlerContext, ResourceChangeContextRecord,
+    RoleChangeContextRecord, RoleMembershipContextRecord, RoleSubjectRecord, SubjectRecord,
+    UserChangeContextRecord, UserSubjectRecord,
 };
 pub use render::{AuditJson, log_format};
 pub use shapes::{
@@ -141,6 +143,88 @@ pub enum AuditOperation {
     AdmissionDecided,
     GrantCreated,
     GrantRevoked,
+    /// A user or role was added to a role's members.
+    RoleMemberAdded,
+    /// A user or role was removed from a role's members.
+    RoleMemberRemoved,
+    /// A project was created.
+    ProjectCreated,
+    /// A project was renamed.
+    ProjectRenamed,
+    /// A project was deleted.
+    ProjectDeleted,
+    /// A warehouse was created.
+    WarehouseCreated,
+    /// A warehouse was deleted.
+    WarehouseDeleted,
+    /// A warehouse was renamed.
+    WarehouseRenamed,
+    /// A warehouse was activated.
+    WarehouseActivated,
+    /// A warehouse was deactivated.
+    WarehouseDeactivated,
+    /// A warehouse's configuration was updated.
+    WarehouseUpdated,
+    /// A namespace was created.
+    NamespaceCreated,
+    /// A namespace was deleted.
+    NamespaceDeleted,
+    /// A namespace was moved.
+    NamespaceMoved,
+    /// A namespace's properties were updated.
+    NamespaceUpdated,
+    /// A table was created.
+    TableCreated,
+    /// A table was registered.
+    TableRegistered,
+    /// A table was dropped or deleted.
+    TableDeleted,
+    /// A table was renamed.
+    TableRenamed,
+    /// A table was moved.
+    TableMoved,
+    /// A table was restored from soft deletion.
+    TableRestored,
+    /// A view was created.
+    ViewCreated,
+    /// A view was registered.
+    ViewRegistered,
+    /// A view was deleted.
+    ViewDeleted,
+    /// A view was renamed.
+    ViewRenamed,
+    /// A view was moved.
+    ViewMoved,
+    /// A view was restored from soft deletion.
+    ViewRestored,
+    /// A generic table was created.
+    GenericTableCreated,
+    /// A generic table was deleted.
+    GenericTableDeleted,
+    /// A generic table was renamed.
+    GenericTableRenamed,
+    /// A generic table was moved.
+    GenericTableMoved,
+    /// A generic table was restored from soft deletion.
+    GenericTableRestored,
+    /// A tag definition was created.
+    TagDefinitionCreated,
+    /// A tag definition was updated.
+    TagDefinitionUpdated,
+    /// A tag definition was deleted.
+    TagDefinitionDeleted,
+    /// A role was created.
+    RoleCreated,
+    /// A role was updated.
+    RoleUpdated,
+    /// A role was deleted.
+    RoleDeleted,
+    /// A user was created.
+    UserCreated,
+    /// A user was updated.
+    UserUpdated,
+    /// A user was deleted.
+    UserDeleted,
 }
 
 /// The `outcome` value on the operational records this crate emits. Open to other crates in

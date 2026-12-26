@@ -186,7 +186,7 @@ pub(crate) fn subject<'a>(id: &'a UserOrRoleId, enrichment: &Enrichment<'_>) -> 
 
 /// `subject` with what `enrichment` knows about it: a user's email and display name, a
 /// role's provider, source and display name. Fields the subject already carries are kept.
-fn enriched_subject<'a>(
+pub(crate) fn enriched_subject<'a>(
     mut record: SubjectRecord<'a>,
     enrichment: &Enrichment<'_>,
 ) -> SubjectRecord<'a> {

@@ -2069,6 +2069,67 @@ fn fixture_grant_created_server() {
     assert_matches_fixture("grant_created_server", &contract_fields(created));
 }
 
+#[test]
+fn grant_context_serializes_resource_snapshot_beside_flat_fields() {
+    let id = crate::WarehouseId::new_random();
+    let ctx = GrantContextRecord::new(
+        SubjectRecord::from_role(crate::service::RoleId::new_random()),
+        "select",
+        &GrantResource::Warehouse(id),
+    )
+    .with_resource(
+        ResourceSnapshotRecord::new(ResourceType::Warehouse)
+            .with_resource_id(id.to_string())
+            .with_warehouse(id),
+    );
+    let v = serde_json::to_value(&ctx).unwrap();
+    assert_eq!(v["resource_type"], "warehouse");
+    assert_eq!(v["resource"]["resource_id"], id.to_string());
+    assert!(v.get("resource_id").is_some() && v.get("warehouse_id").is_some());
+}
+
+#[test]
+fn operation_contexts_omit_absent_optional_fields() {
+    let resource = ResourceChangeContextRecord {
+        resource: ResourceSnapshotRecord::new(ResourceType::Warehouse).with_resource_id("w1"),
+        previous: None,
+        requested: None,
+    };
+    let v = serde_json::to_value(&resource).unwrap();
+    assert_eq!(v["resource"]["resource_type"], "warehouse");
+    assert_eq!(v["resource"]["resource_id"], "w1");
+    assert!(v.get("previous").is_none() && v.get("requested").is_none());
+    assert!(!v.to_string().contains("null"));
+
+    let role_id = crate::service::RoleId::new_random();
+    let role = RoleChangeContextRecord {
+        role: RoleSubjectRecord::from_id(role_id),
+        previous: None,
+    };
+    let v = serde_json::to_value(&role).unwrap();
+    assert_eq!(v["role"]["role"], role_id.to_string());
+    assert!(v.get("previous").is_none());
+    assert!(!v.to_string().contains("null"));
+
+    let user_id = UserId::new_unchecked("oidc", "alice");
+    let user = UserChangeContextRecord {
+        user: UserSubjectRecord::from_user_id(&user_id),
+        previous: None,
+    };
+    let v = serde_json::to_value(&user).unwrap();
+    assert_eq!(v["user"]["user"], "oidc~alice");
+    assert!(v.get("previous").is_none());
+    assert!(!v.to_string().contains("null"));
+
+    let membership = RoleMembershipContextRecord {
+        role: RoleSubjectRecord::from_id(role_id),
+        member: SubjectRecord::from_user_id(&user_id),
+    };
+    let v = serde_json::to_value(&membership).unwrap();
+    assert_eq!(v["role"]["role"], role_id.to_string());
+    assert_eq!(v["member"]["user"], "oidc~alice");
+}
+
 /// Recursively collect every `.rs` file under `dir`.
 fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
