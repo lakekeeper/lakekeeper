@@ -73,11 +73,12 @@ use lakekeeper::{
     },
 };
 use openfga_client::client::{
-    BasicOpenFgaClient, ConsistencyPreference, TupleKey, TupleKeyWithoutCondition, WriteOptions,
+    ConsistencyPreference, TupleKey, TupleKeyWithoutCondition, WriteOptions,
 };
 
 use crate::{
     FgaType,
+    client::OpenFgaClient,
     entities::OpenFgaEntity,
     tuples::{
         hierarchy_tuples_for_generic_table, hierarchy_tuples_for_namespace,
@@ -170,7 +171,7 @@ pub type RebuildReport = ReconcileReport;
 /// * Catalog read or OpenFGA write fails.
 pub async fn rebuild_hierarchy_tuples_from_catalog<C>(
     catalog_state: C::State,
-    sink: &BasicOpenFgaClient,
+    sink: &OpenFgaClient,
     server_id: ServerId,
     dry_run: bool,
 ) -> anyhow::Result<ReconcileReport>
@@ -213,7 +214,7 @@ where
 pub async fn reconcile_hierarchy_tuples_from_catalog<C>(
     catalog_state: C::State,
     lock_guard: impl MaintenanceLockGuard,
-    sink: &BasicOpenFgaClient,
+    sink: &OpenFgaClient,
     server_id: ServerId,
     mode: ReconcileMode,
     dry_run: bool,
@@ -574,7 +575,7 @@ fn is_managed_structural(tuple: &TupleKey) -> bool {
 
 async fn write_missing_from_index(
     idx: &CatalogIndex,
-    sink: &BasicOpenFgaClient,
+    sink: &OpenFgaClient,
     report: &mut ReconcileReport,
     dry_run: bool,
 ) -> anyhow::Result<()> {
@@ -631,7 +632,7 @@ async fn write_missing_from_index(
 
 async fn diff_walk_and_delete(
     idx: &CatalogIndex,
-    sink: &BasicOpenFgaClient,
+    sink: &OpenFgaClient,
     report: &mut ReconcileReport,
     dry_run: bool,
 ) -> anyhow::Result<()> {
@@ -744,7 +745,7 @@ fn build_expected_set(idx: &CatalogIndex) -> HashSet<(String, String, String)> {
 }
 
 async fn flush_deletes(
-    sink: &BasicOpenFgaClient,
+    sink: &OpenFgaClient,
     chunk: Vec<TupleKeyWithoutCondition>,
     report: &mut ReconcileReport,
     dry_run: bool,
@@ -765,7 +766,7 @@ async fn flush_deletes(
 // ============================================================================
 
 struct BatchWriter<'a> {
-    sink: &'a BasicOpenFgaClient,
+    sink: &'a OpenFgaClient,
     buffer: Vec<TupleKey>,
     options: WriteOptions,
     report: &'a mut ReconcileReport,
@@ -773,7 +774,7 @@ struct BatchWriter<'a> {
 }
 
 impl<'a> BatchWriter<'a> {
-    fn new(sink: &'a BasicOpenFgaClient, report: &'a mut ReconcileReport, dry_run: bool) -> Self {
+    fn new(sink: &'a OpenFgaClient, report: &'a mut ReconcileReport, dry_run: bool) -> Self {
         Self {
             sink,
             buffer: Vec::with_capacity(WRITE_BATCH_SIZE),
@@ -878,14 +879,14 @@ mod openfga_integration_tests {
         CatalogState, PostgresAdvisoryLock, PostgresBackend, SecretsState,
     };
     use openfga_client::client::{
-        BasicOpenFgaClient, ConsistencyPreference, ReadRequestTupleKey, TupleKey,
-        TupleKeyWithoutCondition,
+        ConsistencyPreference, ReadRequestTupleKey, TupleKey, TupleKeyWithoutCondition,
     };
     use uuid::Uuid;
 
     use super::*;
     use crate::{
-        OpenFGAAuthorizer, migration::tests::authorizer_for_empty_store, relations::TableRelation,
+        OpenFGAAuthorizer, client::OpenFgaClient, migration::tests::authorizer_for_empty_store,
+        relations::TableRelation,
     };
 
     type TupleIdent = (String, String, String);
@@ -895,7 +896,7 @@ mod openfga_integration_tests {
         (t.user.clone(), t.relation.clone(), t.object.clone())
     }
 
-    async fn read_all_tuples(client: &BasicOpenFgaClient) -> HashSet<TupleIdent> {
+    async fn read_all_tuples(client: &OpenFgaClient) -> HashSet<TupleIdent> {
         client
             .read_all_pages(None::<ReadRequestTupleKey>, 100, 1000)
             .await
@@ -907,7 +908,7 @@ mod openfga_integration_tests {
             .collect()
     }
 
-    async fn empty_sink_store() -> BasicOpenFgaClient {
+    async fn empty_sink_store() -> OpenFgaClient {
         let (_client, authorizer) = authorizer_for_empty_store().await;
         authorizer
             .client

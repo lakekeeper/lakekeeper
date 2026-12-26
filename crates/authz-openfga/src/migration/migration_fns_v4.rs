@@ -9,15 +9,13 @@ use lakekeeper::{
     tokio,
     tokio::{sync::Semaphore, task::JoinSet},
 };
-use openfga_client::client::{
-    BasicOpenFgaClient, BasicOpenFgaServiceClient, ConsistencyPreference, ReadRequestTupleKey,
-    TupleKey,
-};
+use openfga_client::client::{ConsistencyPreference, ReadRequestTupleKey, TupleKey};
 use serde::Serialize;
 use strum::IntoEnumIterator;
 
 use crate::{
     MAX_TUPLES_PER_WRITE,
+    client::{OpenFgaClient, OpenFgaServiceClient},
     relations::{
         NamespaceRelation, ProjectRelation, TableRelation, ViewRelation, WarehouseRelation,
     },
@@ -75,7 +73,7 @@ static OPENFGA_REQ_PERMITS: LazyLock<Arc<Semaphore>> =
 #[tracing::instrument(skip(client), fields(store_name = %state.store_name, server_id = %state.server_id))]
 #[allow(clippy::used_underscore_binding, clippy::too_many_lines)]
 pub(crate) async fn v4_push_down_warehouse_id(
-    mut client: BasicOpenFgaServiceClient,
+    mut client: OpenFgaServiceClient,
     _prev_auth_model_id: Option<String>,
     curr_auth_model_id: Option<String>,
     state: MigrationState,
@@ -200,7 +198,7 @@ pub(crate) async fn v4_push_down_warehouse_id(
 }
 
 async fn get_all_projects(
-    client: &BasicOpenFgaClient,
+    client: &OpenFgaClient,
     server_id: ServerId,
 ) -> anyhow::Result<Vec<String>> {
     let request_key = ReadRequestTupleKey {
@@ -222,7 +220,7 @@ async fn get_all_projects(
 }
 
 async fn get_all_warehouses(
-    client: &BasicOpenFgaClient,
+    client: &OpenFgaClient,
     projects: Vec<String>,
 ) -> anyhow::Result<Vec<String>> {
     let mut all_warehouses = vec![];
@@ -264,7 +262,7 @@ async fn get_all_warehouses(
 }
 
 async fn get_all_namespaces(
-    client: &BasicOpenFgaClient,
+    client: &OpenFgaClient,
     warehouse: String,
 ) -> anyhow::Result<Vec<String>> {
     let mut namespaces = vec![];
@@ -334,7 +332,7 @@ impl TabularType {
 }
 
 async fn get_all_tabulars(
-    client: &BasicOpenFgaClient,
+    client: &OpenFgaClient,
     namespaces: &[String],
 ) -> anyhow::Result<Vec<String>> {
     let mut all_tabulars = vec![];
@@ -395,7 +393,7 @@ async fn get_all_tabulars(
 /// The returned result contains all tuples that have the provided `object` from all relations
 /// and all user types.
 async fn get_all_tuples_with_object(
-    client: &BasicOpenFgaClient,
+    client: &OpenFgaClient,
     object: String,
 ) -> anyhow::Result<Vec<TupleKey>> {
     let tuples = client
@@ -417,7 +415,7 @@ async fn get_all_tuples_with_object(
 /// The returned result contains all tuples that have the provided `user` from all relations
 /// and all object types.
 async fn get_all_tuples_with_user(
-    client: &BasicOpenFgaClient,
+    client: &OpenFgaClient,
     user: String,
 ) -> anyhow::Result<Vec<TupleKey>> {
     // Querying OpenFGA's `/read` endpoint with a `TupleKey` requires at least an object type.
@@ -516,7 +514,7 @@ mod openfga_integration_tests {
 
     /// Constructs a client for a store that has been initialized and migrated to v3.
     /// Returns the client, name of the store, and server id.
-    async fn v3_client_for_empty_store() -> anyhow::Result<(BasicOpenFgaClient, String, ServerId)> {
+    async fn v3_client_for_empty_store() -> anyhow::Result<(OpenFgaClient, String, ServerId)> {
         let mut client = new_client_from_default_config().await?;
         let server_id = ServerId::new_random();
         let test_uuid = uuid::Uuid::now_v7();
@@ -542,7 +540,7 @@ mod openfga_integration_tests {
             .get_authorization_model_id(*V3_MODEL_VERSION)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Auth model should be set after migration"))?;
-        let client = BasicOpenFgaClient::new(client, &store.id, &auth_model_id)
+        let client = OpenFgaClient::new(client, &store.id, &auth_model_id)
             .set_consistency(ConsistencyPreference::HigherConsistency);
         Ok((client, store_name, server_id))
     }
@@ -555,10 +553,10 @@ mod openfga_integration_tests {
     /// Migrates the `OpenFGA` store to v4, which will also execute the migration function.
     /// Returns a new client set to interact with the store's v4 authorization model.
     async fn migrate_to_v4(
-        client: BasicOpenFgaClient,
+        client: OpenFgaClient,
         store_name: String,
         server_id: ServerId,
-    ) -> anyhow::Result<BasicOpenFgaClient> {
+    ) -> anyhow::Result<OpenFgaClient> {
         // Migrate the store.
         let model_manager = TupleModelManager::new(
             client.client().clone(),
@@ -578,7 +576,7 @@ mod openfga_integration_tests {
             .get_authorization_model_id(*V4_0_MODEL_VERSION)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Auth model should be set after migration"))?;
-        let client_v4 = BasicOpenFgaClient::new(client.client(), store_id, &auth_model_id_v4)
+        let client_v4 = OpenFgaClient::new(client.client(), store_id, &auth_model_id_v4)
             .set_consistency(ConsistencyPreference::HigherConsistency);
         Ok(client_v4)
     }
