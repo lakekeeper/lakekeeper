@@ -17,11 +17,11 @@ use tokio::{sync::Notify, time::Instant};
 use crate::CancellationToken;
 
 /// Reference to [`TaskRunnerControl`] that can be cheaply cloned and shared.
-pub(crate) type ArcTaskRunnerControl = Arc<TaskRunnerControl>;
+pub type ArcTaskRunnerControl = Arc<TaskRunnerControl>;
 
 /// Shared by the workers of one runner and the drain.
 #[derive(Debug)]
-pub(crate) struct TaskRunnerControl {
+pub struct TaskRunnerControl {
     stop_picking: AtomicBool,
     /// Cancelled with the gate; see [`drain_token`].
     drain: CancellationToken,
@@ -213,7 +213,9 @@ impl TestTaskRunner {
 #[cfg(feature = "router")]
 mod stop;
 #[cfg(feature = "router")]
-pub(crate) use stop::{DrainSettings, stop_signals, wait_for_stop_and_drain};
+pub(crate) use stop::stop_signals;
+#[cfg(feature = "router")]
+pub use stop::{DrainSettings, StopReason, wait_for_stop_and_drain};
 
 #[cfg(all(test, any(feature = "router", feature = "test-utils")))]
 mod tests {
