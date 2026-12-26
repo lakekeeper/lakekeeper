@@ -131,17 +131,17 @@ Configuration parameters if a Vault KV version 2 (i.e. Hashicorp Vault) compatib
 
 ### Task Queues
 
-Lakekeeper uses task queues internally to remove soft-deleted tabulars and purge tabular files.
+Lakekeeper uses task queues internally to remove soft-deleted tabulars, purge tabular files and measure [table health](./table-health.md).
 
 Every Lakekeeper process runs the built-in task-queue workers by default, including instances that serve the HTTP API. You do not need dedicated worker pods to process background tasks.
 
 To scale workers independently of the API, run additional headless instances with `LAKEKEEPER__SERVE_HTTP_API=false` (see [General](#general)). They need the same configuration as the API pods, including `LAKEKEEPER__PG_ENCRYPTION_KEY`, and process tasks without serving the API. To start them only when tasks wait, see [Task Queue Demand](./monitoring.md#task-queue-demand).
 
-A task that fails is tried up to ten times in total; a try whose worker stops responding counts as failed. Each new try waits twice as long as the one before, starting at about 30 seconds and at most about an hour, so a task keeps being retried for about three hours.
+A task that fails is tried up to ten times in total; a try whose worker stops responding counts as failed. Each new try waits twice as long as the one before, starting at about 30 seconds and at most about an hour, so a task keeps being retried for about three hours. Table health measurements are tried again without a limit, see [Table Health](./table-health.md#when-lakekeeper-measures-a-table).
 
 Some jobs run on a fixed cadence, such as the cleanup of old task logs. Every Lakekeeper instance that serves the HTTP API queues these jobs when they are due, including instances that run no task-queue workers. Headless workers do not queue them. A job never runs twice at the same time: if its previous run has not finished when the next one is due, the next one starts once the previous run has finished. Runs that fall due in the meantime are combined into that one run.
 
-To stop an instance from running a queue's workers, set the corresponding `LAKEKEEPER__TASK_*_WORKERS` to `0`. To dedicate task processing entirely to headless workers, set all built-in worker counts to `0` on your API pods: `LAKEKEEPER__TASK_SOFT_DELETION_WORKERS`, `LAKEKEEPER__TASK_TABULAR_PURGE_WORKERS` and `LAKEKEEPER__TASK_LOG_CLEANUP_WORKERS`, and in Lakekeeper Plus also `LAKEKEEPER__TASK_EXPIRE_SNAPSHOTS_WORKERS`, `LAKEKEEPER__TASK_REMOVE_ORPHAN_FILES_WORKERS` and `LAKEKEEPER__TASK_OPTIMIZE_WORKERS` (0 by default).
+To stop an instance from running a queue's workers, set the corresponding `LAKEKEEPER__TASK_*_WORKERS` to `0`. To dedicate task processing entirely to headless workers, set all built-in worker counts to `0` on your API pods: `LAKEKEEPER__TASK_SOFT_DELETION_WORKERS`, `LAKEKEEPER__TASK_TABULAR_PURGE_WORKERS`, `LAKEKEEPER__TASK_LOG_CLEANUP_WORKERS` and `LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS`, and in Lakekeeper Plus also `LAKEKEEPER__TASK_EXPIRE_SNAPSHOTS_WORKERS`, `LAKEKEEPER__TASK_REMOVE_ORPHAN_FILES_WORKERS` and `LAKEKEEPER__TASK_OPTIMIZE_WORKERS` (0 by default).
 
 The following global configuration options are available:
 
@@ -151,6 +151,7 @@ The following global configuration options are available:
 | `LAKEKEEPER__TASK_SOFT_DELETION_WORKERS` | 2 | `2` | Number of workers spawned to finalize soft-deleted tables and views once their expiration elapses. |
 | `LAKEKEEPER__TASK_TABULAR_PURGE_WORKERS` | 2 | `2` | Number of workers spawned to purge table files after dropping a table with the purge option. |
 | `LAKEKEEPER__TASK_LOG_CLEANUP_WORKERS` | 2 | `2` | Number of workers spawned to delete task-log entries once they exceed their retention period. |
+| `LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS` | 2 | `2` | Number of workers that measure the health of tables. With `0`, this process measures no tables. See [Table Health](./table-health.md). |
 | `LAKEKEEPER__TASK_EXPIRE_SNAPSHOTS_WORKERS`<span class="lkp"></span> | 2 | `2` | Number of workers spawned that work on expire Snapshots tasks. See [Expire Snapshots Docs](./table-maintenance.md#expire-snapshots) for more information. |
 | `LAKEKEEPER__TASK_REMOVE_ORPHAN_FILES_WORKERS`<span class="lkp"></span> | 2 | `2` | Number of workers spawned that work on remove orphan files tasks. See [Remove Orphan Files](./table-maintenance.md#remove-orphan-files). |
 | `LAKEKEEPER__TASK_OPTIMIZE_WORKERS`<span class="lkp"></span> | 1 | `0` | Number of workers that run optimize tasks. With `0`, this process runs none. The workers of a process share its memory, cores and spill disk equally. See [Optimize Workers](./optimize-workers.md). |

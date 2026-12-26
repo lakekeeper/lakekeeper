@@ -47,6 +47,7 @@ nav:
           - Audit Log Schema: audit/schema.md
           - monitoring.md
           - opa.md
+          - table-health.md
           - table-maintenance.md
           - Optimize <span class="lkp"></span>: optimize.md
           - Optimize Workers <span class="lkp"></span>: optimize-workers.md

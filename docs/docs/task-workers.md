@@ -12,7 +12,7 @@ Lakekeeper runs background work in task-queue workers, for example purging the f
 2. A KEDA ScaledJob reads the demand and starts worker Jobs.
 3. Each Job runs Lakekeeper without the HTTP API (`LAKEKEEPER__SERVE_HTTP_API=false`). It takes tasks until it had no task for `LAKEKEEPER__TASK_IDLE_EXIT_AFTER`, and then exits with code 0, so the Job completes. See [Stopping Task Workers](./configuration.md#stopping-task-workers).
 
-We recommend one ScaledJob per queue. Set the queue's `LAKEKEEPER__TASK_*_WORKERS` to `0` on the API pods, and on the workers set the worker counts of all other queues to `0`.
+We recommend one ScaledJob per queue. The ScaledJob of `table_health` also needs a trigger for the demand of `table_health_enumeration` with `targetValue: "1"`, because each table health worker pod runs one worker of that queue (see [Workers](./table-health.md#workers)). Set the queue's `LAKEKEEPER__TASK_*_WORKERS` to `0` on the API pods, and on the workers set the worker counts of all other queues to `0`.
 
 The demand comes from the API pods. While none of them is available, KEDA starts no workers. We recommend at least two API pods and a PodDisruptionBudget, so that a node drain or an upgrade does not stop the workers from starting.
 
@@ -53,6 +53,8 @@ spec:
               - name: LAKEKEEPER__TASK_SOFT_DELETION_WORKERS
                 value: "0"
               - name: LAKEKEEPER__TASK_LOG_CLEANUP_WORKERS
+                value: "0"
+              - name: LAKEKEEPER__TASK_TABLE_HEALTH_WORKERS
                 value: "0"
               - name: LAKEKEEPER__TASK_EXPIRE_SNAPSHOTS_WORKERS
                 value: "0"
