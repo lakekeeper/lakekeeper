@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use lakekeeper::{
+    ProjectId,
     api::{
         RequestMetadata,
         management::v1::{
@@ -23,9 +24,16 @@ use lakekeeper::{
     },
     audit::omit_role_source_id_in_tests,
     service::{
-        UserId,
+        ArcRoleIdent, RoleIdent, UserId,
         authz::{AllowAllAuthorizer, CatalogServerAction},
-        events::{CatalogStoreReader, backends::audit::AuditEventListener},
+        events::{
+            CatalogStoreReader,
+            backends::audit::AuditEventListener,
+            context::{
+                FIELD_NAME_PROJECT_ID, FIELD_NAME_ROLE_PROVIDER_ID, FIELD_NAME_ROLE_SOURCE_ID,
+                UserProvidedEntity as _, UserProvidedRole,
+            },
+        },
     },
 };
 use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
@@ -89,6 +97,18 @@ fn assert_without_source_id(
     assert_eq!(value[id_key], role_id, "{place}: {value:#}");
     assert_eq!(value["provider_id"], provider_id, "{place}: {value:#}");
     assert!(value.get("source_id").is_none(), "{place}: {value:#}");
+}
+
+#[test]
+fn a_role_named_by_ident_has_no_source_id_in_entities_when_setting_is_off() {
+    omit_role_source_id_in_tests();
+    let project_id = ProjectId::new_random();
+    let ident: ArcRoleIdent = Arc::new(RoleIdent::new_unchecked("okta", "group-1"));
+    let entities = UserProvidedRole::Ident { project_id, ident }.event_entities();
+    let fields: Vec<_> = entities.entities[0].fields.iter().map(|f| f.key).collect();
+    assert!(fields.contains(&FIELD_NAME_PROJECT_ID));
+    assert!(fields.contains(&FIELD_NAME_ROLE_PROVIDER_ID));
+    assert!(!fields.contains(&FIELD_NAME_ROLE_SOURCE_ID));
 }
 
 #[lakekeeper_storage_postgres::db_test]

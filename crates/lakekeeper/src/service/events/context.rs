@@ -522,10 +522,16 @@ impl UserProvidedEntity for UserProvidedRole {
         let desc = EntityDescriptor::new(ENTITY_TYPE_ROLE);
         EventEntities::one(match self {
             UserProvidedRole::Id { role_id } => desc.field(FIELD_NAME_ROLE_ID, role_id),
-            UserProvidedRole::Ident { project_id, ident } => desc
-                .field(FIELD_NAME_PROJECT_ID, project_id)
-                .field(FIELD_NAME_ROLE_PROVIDER_ID, ident.provider_id())
-                .field(FIELD_NAME_ROLE_SOURCE_ID, ident.source_id()),
+            UserProvidedRole::Ident { project_id, ident } => {
+                let desc = desc
+                    .field(FIELD_NAME_PROJECT_ID, project_id)
+                    .field(FIELD_NAME_ROLE_PROVIDER_ID, ident.provider_id());
+                if crate::service::events::backends::audit::parts::include_role_source_id() {
+                    desc.field(FIELD_NAME_ROLE_SOURCE_ID, ident.source_id())
+                } else {
+                    desc
+                }
+            }
         })
     }
 }
