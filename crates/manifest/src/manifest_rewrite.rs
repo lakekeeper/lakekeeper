@@ -111,11 +111,11 @@ fn rewrite<L, E: From<ParseError>>(
     let writer = GenericDatumWriter::builder(&file.schema)
         .build()
         .map_err(|e| errors.of(e.to_string()))?;
-    let mut output = Vec::with_capacity(bytes.len());
+    let mut output = buffer_for(bytes.len());
     output.extend_from_slice(file.header);
     for block in file.blocks() {
         let block = block.map_err(|e| errors.of(e))?;
-        let mut data = Vec::with_capacity(block.data.len());
+        let mut data = buffer_for(block.data.len());
         for record in block.records(&reader) {
             let mut record = record.map_err(|e| errors.of(e))?;
             edit(&layout, &mut record)?;
@@ -127,6 +127,12 @@ fn rewrite<L, E: From<ParseError>>(
             .map_err(|e| errors.of(e))?;
     }
     Ok(output)
+}
+
+/// A buffer for the rewrite of `len` bytes, with room for edits that make values longer: a full
+/// buffer doubles when it grows.
+fn buffer_for(len: usize) -> Vec<u8> {
+    Vec::with_capacity(len + len / 8)
 }
 
 /// An entry of a manifest list, to read and change in [`rewrite_manifest_list`].
@@ -159,8 +165,8 @@ impl ManifestListEntryMut<'_> {
     ///
     /// # Errors
     /// Returns a [`ParseError`] if the entry has no size (then [`Self::manifest_length`] returns
-    /// `None`), or holds it as an Avro `int` and `length` does not fit in one.
-    pub fn set_manifest_length(&mut self, length: i64) -> Result<(), ParseError> {
+    /// `None`), or `length` does not fit in the Avro `int` or `long` the entry holds it in.
+    pub fn set_manifest_length(&mut self, length: u64) -> Result<(), ParseError> {
         set_integer(self.entry.manifest_length.as_deref_mut(), length)
             .map_err(|reason| self.errors.of(format!("field `manifest_length` {reason}")))
     }
@@ -234,8 +240,8 @@ impl ManifestEntryMut<'_> {
     ///
     /// # Errors
     /// Returns a [`ParseError`] if the entry has no size (then [`Self::file_size_in_bytes`]
-    /// returns `None`), or holds it as an Avro `int` and `size` does not fit in one.
-    pub fn set_file_size_in_bytes(&mut self, size: i64) -> Result<(), ParseError> {
+    /// returns `None`), or `size` does not fit in the Avro `int` or `long` the entry holds it in.
+    pub fn set_file_size_in_bytes(&mut self, size: u64) -> Result<(), ParseError> {
         set_integer(self.entry.file_size_in_bytes.as_deref_mut(), size).map_err(|reason| {
             self.errors
                 .of(format!("field `data_file.file_size_in_bytes` {reason}"))
@@ -330,10 +336,13 @@ fn not_a_string(errors: &ParseErrors<'_>, referenced_data_file: &Value) -> Parse
 }
 
 /// Sets `integer` to `value`, keeping its Avro type.
-fn set_integer(integer: Option<&mut Value>, value: i64) -> Result<(), String> {
+fn set_integer(integer: Option<&mut Value>, value: u64) -> Result<(), String> {
     let missing = || "holds no integer to change".to_string();
     match integer.ok_or_else(missing)? {
-        Value::Long(long) => *long = value,
+        Value::Long(long) => {
+            *long = i64::try_from(value)
+                .map_err(|_| format!("is a long, which cannot hold {value}"))?;
+        }
         Value::Int(int) => {
             *int = i32::try_from(value)
                 .map_err(|_| format!("is an int, which cannot hold {value}"))?;
