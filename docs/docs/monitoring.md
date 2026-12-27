@@ -165,9 +165,9 @@ When [webhook audit delivery](./logging.md#audit-webhook) is configured, Lakekee
 
 | Metric                                                                       | Type    | Labels    | Description |
 |------------------------------------------------------------------------------|---------|-----------|-------------|
-| <code class="selectable">lakekeeper_audit_<wbr>webhook_<wbr>records_total</code> | Counter | `outcome` | Audit records by webhook outcome: `delivered`, `failed` (all attempts failed or a non-retryable response), `dropped` (queue full or worker stopped) |
+| <code class="selectable">lakekeeper_audit_<wbr>webhook_<wbr>records_total</code> | Counter | `outcome` | Audit records by webhook outcome: `delivered`, `failed` (all attempts failed or a non-retryable response), `dropped` (queue full, sink shut down or worker stopped, or still unsent when the shutdown grace expires) |
 
-A rising `dropped` count means the webhook or queue cannot keep up with the audit record rate. A rising `failed` count means the endpoint is rejecting or missing records; check its availability and the response status in the server log.
+A rising `dropped` count means the webhook cannot keep up with the audit record rate, its sink has shut down or its worker has stopped, or records were still unsent when the shutdown grace expired. A rising `failed` count means the endpoint is rejecting or missing records; check its availability and the response status in the server log.
 
 ### Role Provider Metrics { .lkp }
 

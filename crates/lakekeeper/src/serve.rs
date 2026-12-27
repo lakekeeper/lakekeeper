@@ -31,7 +31,8 @@ use crate::{
             CloudEventsPublisherBackgroundTask, EventDispatcher,
             backends::audit::{
                 AuditEventListener, WebhookSink,
-                sink::{ArcAuditSink, activate_sinks},
+                sink::{ArcAuditSink, AuditDispatch, activate_sinks},
+                validate_audit_webhook,
             },
         },
         health::ServiceHealthProvider,
@@ -49,6 +50,12 @@ use crate::{
 struct StopService {
     id: tokio::task::Id,
     task_control: ArcTaskRunnerControl,
+}
+
+/// Handles shared between `serve_inner` and the shutdown after it returns.
+struct ServeShutdown {
+    stop_service: StopService,
+    audit_dispatch: Option<AuditDispatch>,
 }
 
 /// Type alias for a function that registers additional background services.
@@ -261,6 +268,10 @@ pub async fn serve<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authentica
     let (cloud_events_tx, cloud_events_rx) = tokio::sync::mpsc::channel(1000);
 
     // ------------- Serve -------------
+    let mut shutdown = ServeShutdown {
+        stop_service,
+        audit_dispatch: None,
+    };
     let serving_result = serve_inner(
         config,
         cancellation_token.clone(),
@@ -270,7 +281,7 @@ pub async fn serve<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authentica
         cloud_events_rx,
         endpoint_statistics_tracker_tx.clone(),
         endpoint_statistics_rx,
-        stop_service,
+        &mut shutdown,
     )
     .await;
 
@@ -291,11 +302,59 @@ pub async fn serve<C: CatalogStore, S: SecretStore, A: Authorizer, N: Authentica
     {
         tracing::debug!("Endpoint statistics tracker is not running, nothing to flush");
     }
-    cloud_events_tx.send(CloudEventsMessage::Shutdown).await?;
+    finish_serve(
+        &cloud_events_tx,
+        serving_result,
+        &mut service_futures,
+        &mut service_ids,
+        &mut shutdown.audit_dispatch,
+    )
+    .await
+}
 
-    wait_for_services_to_stop(&mut service_futures, &mut service_ids).await;
+/// Sends the shutdown messages, drains the background services, and shuts the audit sinks
+/// down.
+///
+/// Returns the original serving error when serving failed. Otherwise returns the cloud-events
+/// shutdown error when the cloud-events channel is closed.
+async fn finish_serve<H: std::hash::BuildHasher>(
+    cloud_events_tx: &tokio::sync::mpsc::Sender<CloudEventsMessage>,
+    serving_result: anyhow::Result<()>,
+    service_futures: &mut JoinSet<Result<(), anyhow::Error>>,
+    service_ids: &mut HashMap<tokio::task::Id, String, H>,
+    audit_dispatch: &mut Option<AuditDispatch>,
+) -> anyhow::Result<()> {
+    let cloud_events_shutdown = send_cloud_events_shutdown(cloud_events_tx, &serving_result).await;
 
-    serving_result
+    wait_for_services_to_stop(service_futures, service_ids).await;
+
+    if let Some(audit_dispatch) = audit_dispatch.take() {
+        audit_dispatch.shutdown().await;
+    }
+
+    serving_result?;
+    cloud_events_shutdown
+}
+
+/// Sends the cloud-events publisher its shutdown message.
+///
+/// Returns an error when the channel is closed and serving succeeded. When serving failed, a
+/// closed channel is logged at debug and ignored so the original service error is returned.
+async fn send_cloud_events_shutdown(
+    cloud_events_tx: &tokio::sync::mpsc::Sender<CloudEventsMessage>,
+    serving_result: &anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match cloud_events_tx.send(CloudEventsMessage::Shutdown).await {
+        Ok(()) => Ok(()),
+        Err(error) if serving_result.is_err() => {
+            tracing::debug!(
+                %error,
+                "Cloud-events publisher is not running; keeping the original service error"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Waits for the background services to finish after cancellation, at most 20 seconds, then
@@ -523,7 +582,7 @@ async fn serve_inner<
     cloud_events_rx: tokio::sync::mpsc::Receiver<CloudEventsMessage>,
     endpoint_statistics_tracker_tx: EndpointStatisticsTrackerTx,
     endpoint_statistics_rx: tokio::sync::mpsc::Receiver<EndpointStatisticsMessage>,
-    stop_service: StopService,
+    shutdown: &mut ServeShutdown,
 ) -> anyhow::Result<()> {
     let ServeConfiguration {
         bind_addr,
@@ -615,7 +674,8 @@ async fn serve_inner<
             "No cloud-event sinks configured, not registering the cloud-events publisher"
         );
     }
-    register_built_in_listeners::<C>(&dispatcher, &catalog_state).await?;
+    register_built_in_listeners::<C>(&dispatcher, &catalog_state, &mut shutdown.audit_dispatch)
+        .await?;
 
     // Task queues
     let task_queue_registry = TaskQueueRegistry::new();
@@ -768,7 +828,7 @@ async fn serve_inner<
     let task_runner = task_queue_registry
         .task_queues_runner(cancellation_token.clone())
         .await
-        .with_control(stop_service.task_control);
+        .with_control(Arc::clone(&shutdown.stop_service.task_control));
     if total_task_workers == 0 {
         // Queues can be registered with zero workers (every TASK_*_WORKERS=0) or
         // skipped entirely (read-only maintenance). `run_queue_workers` returns
@@ -802,7 +862,7 @@ async fn serve_inner<
         let msg = log_service_completion(&result, service_ids, false);
         match result {
             Ok((id, res)) => {
-                if id == stop_service.id || cancellation_token.is_cancelled() {
+                if id == shutdown.stop_service.id || cancellation_token.is_cancelled() {
                     Ok(())
                 } else {
                     match res {
@@ -841,6 +901,7 @@ fn serve_metrics<A: Authorizer, C: CatalogStore, S: SecretStore>(
 async fn register_built_in_listeners<C: CatalogStore>(
     dispatcher: &EventDispatcher,
     catalog_state: &C::State,
+    audit_dispatch_out: &mut Option<AuditDispatch>,
 ) -> anyhow::Result<()> {
     if CONFIG.cache.warehouse.enabled {
         tracing::info!("Warehouse cache is enabled, registering warehouse cache event listener");
@@ -882,12 +943,16 @@ async fn register_built_in_listeners<C: CatalogStore>(
     } else {
         tracing::info!("User cache is disabled");
     }
+    let webhook_headers = validate_audit_webhook(&CONFIG.audit)?;
     if CONFIG.audit.tracing.enabled {
         let mut audit_sinks: Vec<ArcAuditSink> = Vec::new();
-        if let Some(webhook) = &CONFIG.audit.webhook {
-            audit_sinks.push(Arc::new(WebhookSink::new(webhook)?));
+        if let (Some(webhook), Some(headers)) = (&CONFIG.audit.webhook, webhook_headers) {
+            audit_sinks.push(Arc::new(WebhookSink::with_validated_headers(
+                webhook, headers,
+            )?));
         }
         let audit_dispatch = activate_sinks(true, audit_sinks);
+        *audit_dispatch_out = Some(audit_dispatch.clone());
         tracing::info!(
             "Audit tracing is enabled, registering audit event listener; records go to: {}",
             audit_dispatch.sink_names().join(", ")
@@ -988,7 +1053,154 @@ fn validate_authenticator_idp_ids(
 
 #[cfg(test)]
 mod tests {
-    use super::ProcessService;
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use super::{
+        CloudEventsMessage, ProcessService, finish_serve, send_cloud_events_shutdown,
+        wait_for_services_to_stop,
+    };
+    use crate::service::events::backends::audit::sink::{
+        ArcAuditSink, AuditDelivery, AuditDispatch, AuditSink,
+    };
+
+    #[derive(Debug, Default)]
+    struct ShutdownCountingSink(AtomicUsize);
+
+    impl AuditSink for ShutdownCountingSink {
+        fn name(&self) -> &'static str {
+            "shutdown-counting"
+        }
+
+        fn deliver(&self, _delivery: &AuditDelivery) {}
+
+        fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_events_shutdown_sends_shutdown_message() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let serving_result: anyhow::Result<()> = Ok(());
+        send_cloud_events_shutdown(&tx, &serving_result)
+            .await
+            .expect("sends the shutdown message");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CloudEventsMessage::Shutdown)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cloud_events_shutdown_returns_send_error_when_serving_succeeded() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let serving_result: anyhow::Result<()> = Ok(());
+        let error = send_cloud_events_shutdown(&tx, &serving_result)
+            .await
+            .expect_err("a closed channel is an error when serving succeeded");
+        assert_eq!(error.to_string(), "channel closed");
+    }
+
+    #[tokio::test]
+    async fn cloud_events_shutdown_ignores_closed_channel_when_serving_failed() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let serving_result: anyhow::Result<()> = Err(anyhow::anyhow!("startup failed"));
+        let shutdown_sent = send_cloud_events_shutdown(&tx, &serving_result).await;
+        assert!(
+            shutdown_sent.is_ok(),
+            "a closed channel is ignored when serving failed"
+        );
+        let returned = match shutdown_sent {
+            Ok(()) => serving_result,
+            Err(error) => Err(error),
+        };
+        assert_eq!(returned.unwrap_err().to_string(), "startup failed");
+    }
+
+    #[tokio::test]
+    async fn wait_for_services_to_stop_returns_for_empty_or_finished_services() {
+        let mut service_futures = tokio::task::JoinSet::<anyhow::Result<()>>::new();
+        let mut service_ids = HashMap::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_services_to_stop(&mut service_futures, &mut service_ids),
+        )
+        .await
+        .expect("an empty JoinSet returns without waiting");
+
+        let handle = service_futures.spawn(async { Ok(()) });
+        service_ids.insert(handle.id(), "finished service".to_string());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_services_to_stop(&mut service_futures, &mut service_ids),
+        )
+        .await
+        .expect("a finished service returns without waiting");
+    }
+
+    #[tokio::test]
+    async fn finish_serve_runs_cleanup_before_reporting_cloud_events_error() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let sink = Arc::new(ShutdownCountingSink::default());
+        let sinks: Vec<ArcAuditSink> = vec![sink.clone()];
+        let mut audit_dispatch = Some(AuditDispatch::new(sinks));
+        let mut service_futures = tokio::task::JoinSet::<anyhow::Result<()>>::new();
+        let handle = service_futures.spawn(async { Ok(()) });
+        let mut service_ids = HashMap::from([(handle.id(), "finished service".to_string())]);
+
+        let error = finish_serve(
+            &tx,
+            Ok(()),
+            &mut service_futures,
+            &mut service_ids,
+            &mut audit_dispatch,
+        )
+        .await
+        .expect_err("closed cloud-events channel is reported when serving succeeded");
+
+        assert_eq!(error.to_string(), "channel closed");
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+        assert!(audit_dispatch.is_none());
+        assert!(service_futures.is_empty());
+        assert!(service_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn finish_serve_keeps_serving_error_and_runs_cleanup() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let sink = Arc::new(ShutdownCountingSink::default());
+        let sinks: Vec<ArcAuditSink> = vec![sink.clone()];
+        let mut audit_dispatch = Some(AuditDispatch::new(sinks));
+        let mut service_futures = tokio::task::JoinSet::<anyhow::Result<()>>::new();
+        let mut service_ids = HashMap::new();
+
+        let error = finish_serve(
+            &tx,
+            Err(anyhow::anyhow!("startup failed")),
+            &mut service_futures,
+            &mut service_ids,
+            &mut audit_dispatch,
+        )
+        .await
+        .expect_err("original serving error is returned");
+
+        assert_eq!(error.to_string(), "startup failed");
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+        assert!(audit_dispatch.is_none());
+    }
 
     #[test]
     fn headless_workers_start_no_process_services() {

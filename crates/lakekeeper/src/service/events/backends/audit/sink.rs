@@ -1,6 +1,10 @@
 //! Where audit records go: the sinks, and the list a record is handed to.
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+};
 
 use super::{
     AUDIT_FORMAT, AUDIT_TARGET, EVENT_SOURCE, RecordType,
@@ -34,6 +38,13 @@ pub trait AuditSink: Send + Sync + std::fmt::Debug {
     /// Called on the request path, so it must not block: take what you need out of
     /// `delivery`, such as a clone of its fields, then queue it.
     fn deliver(&self, delivery: &AuditDelivery);
+
+    /// Stop accepting records and finish the work already queued.
+    ///
+    /// The default does nothing. The returned future must not block the caller's runtime thread.
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// Reference to [`AuditSink`] that can be cheaply cloned and shared.
@@ -166,5 +177,11 @@ impl AuditDispatch {
     #[cfg(feature = "router")]
     pub(crate) fn sink_names(&self) -> Vec<&str> {
         self.sinks.iter().map(|sink| sink.name()).collect()
+    }
+
+    /// Shuts every sink down concurrently.
+    #[cfg(feature = "router")]
+    pub(crate) async fn shutdown(&self) {
+        futures::future::join_all(self.sinks.iter().map(|sink| sink.shutdown())).await;
     }
 }

@@ -2,9 +2,11 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -27,6 +29,7 @@ use crate::config::AuditWebhookConfig;
 
 const NAME: &str = "webhook";
 const DEFAULT_CONCURRENCY: usize = 16;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const METRIC_RECORDS_TOTAL: &str = "lakekeeper_audit_webhook_records_total";
 
 static METRICS_INITIALIZED: LazyLock<()> = LazyLock::new(|| {
@@ -36,9 +39,17 @@ static METRICS_INITIALIZED: LazyLock<()> = LazyLock::new(|| {
     );
 });
 
-fn record_outcome(outcome: &'static str) {
+fn record_outcomes(outcome: &'static str, count: usize) {
+    if count == 0 {
+        return;
+    }
     LazyLock::force(&METRICS_INITIALIZED);
-    metrics::counter!(METRIC_RECORDS_TOTAL, "outcome" => outcome).increment(1);
+    metrics::counter!(METRIC_RECORDS_TOTAL, "outcome" => outcome)
+        .increment(u64::try_from(count).unwrap_or(u64::MAX));
+}
+
+fn record_outcome(outcome: &'static str) {
+    record_outcomes(outcome, 1);
 }
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -50,14 +61,30 @@ fn system_now_secs() -> u64 {
         .as_secs()
 }
 
+/// Why a record did not enter the queue.
+enum DropReason {
+    ShutDown,
+    Full,
+    Closed,
+}
+
+/// What a shutdown left unsent.
+struct ShutdownOutcome {
+    lost: usize,
+    timed_out: bool,
+}
+
 /// Sends each audit record as one JSON POST to a configured URL.
 ///
-/// Records are queued in a bounded channel. When the queue is full, or the worker has stopped,
-/// the record is dropped and counted instead of delaying the request.
+/// Records are queued in a bounded channel. When the queue is full, the worker has stopped, or
+/// the sink is shut down, the record is dropped and counted without delaying the request.
 pub(crate) struct WebhookSink {
-    sender: mpsc::Sender<ArcAuditFields>,
+    sender: std::sync::Mutex<Option<mpsc::Sender<ArcAuditFields>>>,
+    workers: Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
+    pending: Arc<AtomicUsize>,
     last_drop_warning_secs: AtomicU64,
     now_secs: Clock,
+    shutdown_grace: Duration,
 }
 
 impl std::fmt::Debug for WebhookSink {
@@ -73,33 +100,61 @@ impl WebhookSink {
     ///
     /// Returns an error when the queue size or timeout is zero, a header is not valid HTTP, the
     /// HTTP client cannot be built, or there is no Tokio runtime to host the worker.
+    #[cfg(test)]
     pub(crate) fn new(config: &AuditWebhookConfig) -> anyhow::Result<Self> {
-        Self::with_concurrency(config, DEFAULT_CONCURRENCY)
+        let headers = validate_webhook_config(config)?;
+        Self::with_validated_headers(config, headers)
     }
 
-    fn with_concurrency(config: &AuditWebhookConfig, concurrency: usize) -> anyhow::Result<Self> {
-        Self::with_concurrency_and_clock(config, concurrency, Arc::new(system_now_secs))
+    /// Builds the sink from configuration whose headers came from [`validate_webhook_config`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the HTTP client cannot be built or there is no Tokio runtime to
+    /// host the worker.
+    pub(crate) fn with_validated_headers(
+        config: &AuditWebhookConfig,
+        headers: HeaderMap,
+    ) -> anyhow::Result<Self> {
+        Self::with_headers_and_clock(
+            config,
+            headers,
+            DEFAULT_CONCURRENCY,
+            Arc::new(system_now_secs),
+            SHUTDOWN_GRACE,
+        )
     }
 
+    #[cfg(test)]
     fn with_concurrency_and_clock(
         config: &AuditWebhookConfig,
         concurrency: usize,
         now_secs: Clock,
     ) -> anyhow::Result<Self> {
-        match config.url.scheme() {
-            "http" | "https" => {}
-            scheme => bail!("Audit webhook URL must use http or https, got `{scheme}`"),
-        }
-        if config.queue_size == 0 {
-            bail!("Audit webhook queue_size must be greater than 0");
-        }
-        if config.timeout.is_zero() {
-            bail!("Audit webhook timeout must be greater than 0");
-        }
+        Self::with_concurrency_clock_and_grace(config, concurrency, now_secs, SHUTDOWN_GRACE)
+    }
+
+    #[cfg(test)]
+    fn with_concurrency_clock_and_grace(
+        config: &AuditWebhookConfig,
+        concurrency: usize,
+        now_secs: Clock,
+        shutdown_grace: Duration,
+    ) -> anyhow::Result<Self> {
+        let headers = validate_webhook_config(config)?;
+        Self::with_headers_and_clock(config, headers, concurrency, now_secs, shutdown_grace)
+    }
+
+    fn with_headers_and_clock(
+        config: &AuditWebhookConfig,
+        headers: HeaderMap,
+        concurrency: usize,
+        now_secs: Clock,
+        shutdown_grace: Duration,
+    ) -> anyhow::Result<Self> {
         if concurrency == 0 {
             bail!("Audit webhook concurrency must be greater than 0");
         }
-        let headers = header_map(&config.headers)?;
         let client = reqwest::Client::builder()
             .connect_timeout(config.timeout)
             .timeout(config.timeout)
@@ -110,23 +165,29 @@ impl WebhookSink {
             .context("Audit webhook sink requires a Tokio runtime")?;
         let (sender, receiver) = mpsc::channel(config.queue_size);
         let receiver = Arc::new(Mutex::new(receiver));
+        let pending = Arc::new(AtomicUsize::new(0));
         let state = WebhookState {
             client,
             url: config.url.clone(),
             headers,
             max_retries: config.max_retries,
         };
+        let mut workers = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {
             let receiver = receiver.clone();
             let state = state.clone();
-            runtime.spawn(async move {
-                run_worker(receiver, state).await;
-            });
+            let pending = pending.clone();
+            workers.push(runtime.spawn(async move {
+                run_worker(receiver, state, pending).await;
+            }));
         }
         Ok(Self {
-            sender,
+            sender: std::sync::Mutex::new(Some(sender)),
+            workers: Mutex::new(Some(workers)),
+            pending,
             last_drop_warning_secs: AtomicU64::new(0),
             now_secs,
+            shutdown_grace,
         })
     }
 
@@ -142,6 +203,62 @@ impl WebhookSink {
             tracing::warn!("{message}");
         }
     }
+
+    fn try_enqueue(&self, fields: ArcAuditFields) -> Result<(), DropReason> {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sender) = sender.as_ref() else {
+            return Err(DropReason::ShutDown);
+        };
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        sender.try_send(fields).map_err(|error| {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            match error {
+                mpsc::error::TrySendError::Full(_) => DropReason::Full,
+                mpsc::error::TrySendError::Closed(_) => DropReason::Closed,
+            }
+        })
+    }
+
+    async fn shutdown_workers(&self) -> ShutdownOutcome {
+        {
+            let mut sender = self
+                .sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(sender.take());
+        }
+        let mut workers = self.workers.lock().await;
+        let Some(mut handles) = workers.take() else {
+            return ShutdownOutcome {
+                lost: 0,
+                timed_out: false,
+            };
+        };
+        let timed_out = tokio::time::timeout(self.shutdown_grace, async {
+            for handle in &mut handles {
+                if let Err(error) = handle.await
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!(%error, "Audit webhook worker exited with an error");
+                }
+            }
+        })
+        .await
+        .is_err();
+        if timed_out {
+            for handle in &handles {
+                handle.abort();
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
+        }
+        let lost = self.pending.swap(0, Ordering::SeqCst);
+        ShutdownOutcome { lost, timed_out }
+    }
 }
 
 impl AuditSink for WebhookSink {
@@ -150,18 +267,80 @@ impl AuditSink for WebhookSink {
     }
 
     fn deliver(&self, delivery: &AuditDelivery) {
-        if let Err(error) = self.sender.try_send(delivery.fields().clone()) {
+        if let Err(reason) = self.try_enqueue(delivery.fields().clone()) {
             record_outcome("dropped");
-            match error {
-                mpsc::error::TrySendError::Full(_) => {
+            match reason {
+                DropReason::ShutDown => {
+                    self.warn_dropped("Audit webhook sink is shut down; dropping record");
+                }
+                DropReason::Full => {
                     self.warn_dropped("Audit webhook queue is full; dropping record");
                 }
-                mpsc::error::TrySendError::Closed(_) => {
+                DropReason::Closed => {
                     self.warn_dropped("Audit webhook worker is not running; dropping record");
                 }
             }
         }
     }
+
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let outcome = self.shutdown_workers().await;
+            if outcome.lost == 0 {
+                return;
+            }
+            record_outcomes("dropped", outcome.lost);
+            if outcome.timed_out {
+                tracing::warn!(
+                    dropped = outcome.lost,
+                    grace = ?self.shutdown_grace,
+                    "Audit webhook shutdown grace expired; unsent records were dropped"
+                );
+            } else {
+                tracing::warn!(
+                    dropped = outcome.lost,
+                    "Audit webhook workers stopped; unsent records were dropped"
+                );
+            }
+        })
+    }
+}
+
+/// Checks the parts of a webhook configuration that need no Tokio runtime and returns its
+/// request headers.
+///
+/// # Errors
+///
+/// Returns an error when the URL is not `http` or `https`, the queue size or timeout is zero,
+/// or a configured header is not valid HTTP.
+pub(crate) fn validate_webhook_config(config: &AuditWebhookConfig) -> anyhow::Result<HeaderMap> {
+    match config.url.scheme() {
+        "http" | "https" => {}
+        scheme => bail!("Audit webhook URL must use http or https, got `{scheme}`"),
+    }
+    if config.queue_size == 0 {
+        bail!("Audit webhook queue_size must be greater than 0");
+    }
+    if config.timeout.is_zero() {
+        bail!("Audit webhook timeout must be greater than 0");
+    }
+    header_map(&config.headers)
+}
+
+/// Validates the configured audit webhook, whether or not audit tracing is enabled, and returns
+/// its request headers.
+///
+/// # Errors
+///
+/// Returns an error when the configured webhook fails [`validate_webhook_config`].
+pub(crate) fn validate_audit_webhook(
+    audit: &crate::config::AuditConfig,
+) -> anyhow::Result<Option<HeaderMap>> {
+    audit
+        .webhook
+        .as_ref()
+        .map(validate_webhook_config)
+        .transpose()
 }
 
 fn header_map(headers: &HashMap<String, String>) -> anyhow::Result<HeaderMap> {
@@ -187,7 +366,11 @@ struct WebhookState {
     max_retries: u32,
 }
 
-async fn run_worker(receiver: Arc<Mutex<mpsc::Receiver<ArcAuditFields>>>, state: WebhookState) {
+async fn run_worker(
+    receiver: Arc<Mutex<mpsc::Receiver<ArcAuditFields>>>,
+    state: WebhookState,
+    pending: Arc<AtomicUsize>,
+) {
     loop {
         let fields = {
             let mut receiver = receiver.lock().await;
@@ -197,6 +380,7 @@ async fn run_worker(receiver: Arc<Mutex<mpsc::Receiver<ArcAuditFields>>>, state:
             break;
         };
         send_record(&state, &fields).await;
+        pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -747,5 +931,780 @@ mod tests {
         let debug = format!("{sink:?}");
         assert!(!debug.contains("secret-token"));
         handle.abort();
+    }
+
+    fn audit_config(
+        enabled: bool,
+        webhook: Option<AuditWebhookConfig>,
+    ) -> crate::config::AuditConfig {
+        crate::config::AuditConfig {
+            tracing: crate::config::AuditTracingConfig {
+                enabled,
+                include_user_email: false,
+                include_role_source_id: false,
+                record_vended_credentials: false,
+            },
+            webhook,
+        }
+    }
+
+    #[test]
+    fn validate_webhook_config_accepts_valid_config_without_tokio_runtime() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "the test runs without a Tokio runtime"
+        );
+        let mut cfg = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        cfg.headers = HashMap::from([(
+            "Authorization".to_string(),
+            "Bearer secret-token".to_string(),
+        )]);
+
+        let headers = validate_webhook_config(&cfg).expect("valid config");
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer secret-token");
+        assert_eq!(headers.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn validate_webhook_config_rejects_unsupported_url_scheme() {
+        let cfg = config(Url::parse("ftp://audit.example.test/hook").expect("url"));
+        let error = validate_webhook_config(&cfg).expect_err("ftp must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Audit webhook URL must use http or https, got `ftp`"
+        );
+    }
+
+    #[test]
+    fn validate_webhook_config_rejects_zero_queue_size() {
+        let mut cfg = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        cfg.queue_size = 0;
+        let error = validate_webhook_config(&cfg).expect_err("zero queue size must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Audit webhook queue_size must be greater than 0"
+        );
+    }
+
+    #[test]
+    fn validate_webhook_config_rejects_zero_timeout() {
+        let mut cfg = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        cfg.timeout = Duration::ZERO;
+        let error = validate_webhook_config(&cfg).expect_err("zero timeout must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Audit webhook timeout must be greater than 0"
+        );
+    }
+
+    #[test]
+    fn validate_webhook_config_rejects_invalid_header_name() {
+        let mut cfg = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        cfg.headers = HashMap::from([("bad name".to_string(), "value".to_string())]);
+        let error =
+            validate_webhook_config(&cfg).expect_err("invalid header name must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Invalid audit webhook header name `bad name`"
+        );
+    }
+
+    #[test]
+    fn validate_webhook_config_rejects_invalid_header_value() {
+        let mut cfg = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        cfg.headers = HashMap::from([("X-Test".to_string(), "bad\nvalue".to_string())]);
+        let error =
+            validate_webhook_config(&cfg).expect_err("invalid header value must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Invalid audit webhook header value for `x-test`"
+        );
+    }
+
+    #[test]
+    fn disabled_audit_tracing_still_validates_configured_webhook() {
+        let valid = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        let valid_headers = validate_audit_webhook(&audit_config(false, Some(valid)))
+            .expect("valid webhook passes validation while tracing is disabled")
+            .expect("configured webhook returns headers");
+        assert_eq!(
+            valid_headers.get("content-type").unwrap(),
+            "application/json"
+        );
+
+        let mut zero_queue = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        zero_queue.queue_size = 0;
+        let mut bad_header = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        bad_header.headers = HashMap::from([("bad name".to_string(), "value".to_string())]);
+        let ftp = config(Url::parse("ftp://audit.example.test/hook").expect("url"));
+
+        for (webhook, expected) in [
+            (ftp, "Audit webhook URL must use http or https, got `ftp`"),
+            (
+                zero_queue,
+                "Audit webhook queue_size must be greater than 0",
+            ),
+            (bad_header, "Invalid audit webhook header name `bad name`"),
+        ] {
+            let error = validate_audit_webhook(&audit_config(false, Some(webhook)))
+                .expect_err("an invalid webhook must fail validation while tracing is disabled");
+            assert_eq!(error.to_string(), expected);
+        }
+
+        assert!(
+            validate_audit_webhook(&audit_config(false, None))
+                .expect("no webhook passes validation")
+                .is_none()
+        );
+    }
+
+    async fn recv_id(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
+        timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("record before timeout")
+            .expect("record id")
+    }
+
+    fn rendered_webhook_outcomes(
+        handle: &axum_prometheus::metrics_exporter_prometheus::PrometheusHandle,
+    ) -> Vec<String> {
+        let mut lines: Vec<String> = handle
+            .render()
+            .lines()
+            .filter(|line| line.starts_with(METRIC_RECORDS_TOTAL))
+            .map(str::to_string)
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    /// A live dispatcher that accepts `warn` events and writes nowhere.
+    ///
+    /// Holding two of these keeps `tracing` evaluating callsite interest across all live
+    /// dispatchers, so a callsite first registered on a thread without a subscriber is not
+    /// cached as `never` for the tests that do install one.
+    fn interest_keeping_dispatch() -> tracing::Dispatch {
+        tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(CapturedLogs::default())
+                .finish(),
+        )
+    }
+
+    fn outcomes_after<F, Fut>(scenario: F) -> Vec<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let recorder =
+            axum_prometheus::metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        let _keeper_one = interest_keeping_dispatch();
+        let _keeper_two = interest_keeping_dispatch();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(scenario());
+        });
+        rendered_webhook_outcomes(&recorder.handle())
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_queued_and_in_flight_records() {
+        let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<String>();
+        let release = Arc::new(Notify::new());
+        let app = Router::new()
+            .route(
+                "/audit",
+                post(
+                    |State(release): State<Arc<Notify>>, body: Bytes| async move {
+                        let id = serde_json::from_slice::<serde_json::Value>(&body)
+                            .expect("json body")["id"]
+                            .as_str()
+                            .expect("id")
+                            .to_string();
+                        let _ = arrived_tx.send(id.clone());
+                        if id == "first" {
+                            release.notified().await;
+                        }
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .with_state(release.clone());
+        let (url, handle) = spawn_app(app).await;
+
+        let sink = Arc::new(
+            WebhookSink::with_concurrency_clock_and_grace(
+                &config(url),
+                1,
+                Arc::new(system_now_secs),
+                Duration::from_secs(5),
+            )
+            .expect("construct sink"),
+        );
+        let dispatch = AuditDispatch::new(vec![sink.clone()]);
+        dispatch.deliver(fixture_fields("first"), "Replay");
+        assert_eq!(recv_id(&mut arrived_rx).await, "first");
+        dispatch.deliver(fixture_fields("second"), "Replay");
+
+        let shutdown_sink = sink.clone();
+        let mut shutdown = tokio::spawn(async move { shutdown_sink.shutdown_workers().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown must wait for the in-flight record"
+        );
+
+        release.notify_one();
+        let outcome = timeout(Duration::from_secs(5), &mut shutdown)
+            .await
+            .expect("shutdown finishes")
+            .expect("shutdown task");
+        assert_eq!((outcome.lost, outcome.timed_out), (0, false));
+        assert_eq!(recv_id(&mut arrived_rx).await, "second");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_times_out_and_counts_unfinished_records_as_dropped() {
+        let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<String>();
+        let release = Arc::new(Notify::new());
+        let app = Router::new().route(
+            "/audit",
+            post(move |body: Bytes| async move {
+                let id =
+                    serde_json::from_slice::<serde_json::Value>(&body).expect("json body")["id"]
+                        .as_str()
+                        .expect("id")
+                        .to_string();
+                let _ = arrived_tx.send(id);
+                release.notified().await;
+                StatusCode::NO_CONTENT
+            }),
+        );
+        let (url, handle) = spawn_app(app).await;
+
+        let mut cfg = config(url);
+        cfg.timeout = Duration::from_secs(10);
+        let sink = Arc::new(
+            WebhookSink::with_concurrency_clock_and_grace(
+                &cfg,
+                1,
+                Arc::new(system_now_secs),
+                Duration::from_millis(50),
+            )
+            .expect("construct sink"),
+        );
+        let dispatch = AuditDispatch::new(vec![sink.clone()]);
+        dispatch.deliver(fixture_fields("first"), "Replay");
+        assert_eq!(recv_id(&mut arrived_rx).await, "first");
+        dispatch.deliver(fixture_fields("second"), "Replay");
+
+        let outcome = timeout(Duration::from_secs(10), sink.shutdown_workers())
+            .await
+            .expect("shutdown respects its grace");
+        assert_eq!((outcome.lost, outcome.timed_out), (2, true));
+        assert!(
+            timeout(Duration::from_millis(100), arrived_rx.recv())
+                .await
+                .is_err(),
+            "only the in-flight request may reach the server"
+        );
+        handle.abort();
+    }
+
+    #[test]
+    fn shutdown_is_idempotent_and_counts_dropped_once() {
+        let recorder =
+            axum_prometheus::metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        // A second live dispatcher keeps `tracing` from evaluating this callsite's interest
+        // against another thread's absent default subscriber, which would cache it as `never`.
+        let _keeper = interest_keeping_dispatch();
+        let subscriber = tracing::Dispatch::new(subscriber);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+
+        runtime.block_on(async {
+            let _tracing = tracing::dispatcher::set_default(&subscriber);
+            let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<String>();
+            let release = Arc::new(Notify::new());
+            let app = Router::new().route(
+                "/audit",
+                post(move |body: Bytes| async move {
+                    let id = serde_json::from_slice::<serde_json::Value>(&body).expect("json body")
+                        ["id"]
+                        .as_str()
+                        .expect("id")
+                        .to_string();
+                    let _ = arrived_tx.send(id);
+                    release.notified().await;
+                    StatusCode::NO_CONTENT
+                }),
+            );
+            let (url, handle) = spawn_app(app).await;
+            let mut cfg = config(url);
+            cfg.timeout = Duration::from_secs(10);
+            let sink = Arc::new(
+                WebhookSink::with_concurrency_clock_and_grace(
+                    &cfg,
+                    1,
+                    Arc::new(system_now_secs),
+                    Duration::from_millis(50),
+                )
+                .expect("construct sink"),
+            );
+            let dispatch = AuditDispatch::new(vec![sink.clone()]);
+            dispatch.deliver(fixture_fields("first"), "Replay");
+            assert_eq!(recv_id(&mut arrived_rx).await, "first");
+            dispatch.deliver(fixture_fields("second"), "Replay");
+
+            timeout(Duration::from_secs(10), sink.shutdown())
+                .await
+                .expect("first shutdown finishes");
+            timeout(Duration::from_secs(10), sink.shutdown())
+                .await
+                .expect("second shutdown finishes");
+
+            assert_eq!(
+                rendered_webhook_outcomes(&recorder.handle()),
+                vec![r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 2"#]
+            );
+            let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
+            assert_eq!(
+                text.matches("Audit webhook shutdown grace expired").count(),
+                1,
+                "{text}"
+            );
+            handle.abort();
+        });
+    }
+
+    #[tokio::test]
+    async fn deliver_after_shutdown_is_counted_dropped() {
+        let recorder =
+            axum_prometheus::metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        let app = Router::new().route(
+            "/audit",
+            post(move || {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(());
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let (url, handle) = spawn_app(app).await;
+        let sink = Arc::new(
+            WebhookSink::with_concurrency_clock_and_grace(
+                &config(url),
+                1,
+                Arc::new(system_now_secs),
+                Duration::from_secs(1),
+            )
+            .expect("construct sink"),
+        );
+        let dispatch = AuditDispatch::new(vec![sink.clone()]);
+        timeout(Duration::from_secs(10), sink.shutdown())
+            .await
+            .expect("shutdown finishes");
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            dispatch.deliver(fixture_fields("after-shutdown"), "Replay");
+        });
+
+        assert!(
+            timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "no request may be sent after shutdown"
+        );
+        assert_eq!(
+            rendered_webhook_outcomes(&recorder.handle()),
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 1"#]
+        );
+        let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
+        assert!(
+            text.contains("Audit webhook sink is shut down; dropping record"),
+            "{text}"
+        );
+        handle.abort();
+    }
+
+    #[test]
+    fn deliver_while_shutdown_drains_is_counted_dropped_once() {
+        let outcomes = outcomes_after(|| async {
+            let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<String>();
+            let release = Arc::new(Notify::new());
+            let app = Router::new()
+                .route(
+                    "/audit",
+                    post(
+                        |State(release): State<Arc<Notify>>, body: Bytes| async move {
+                            let id = serde_json::from_slice::<serde_json::Value>(&body)
+                                .expect("json body")["id"]
+                                .as_str()
+                                .expect("id")
+                                .to_string();
+                            let _ = arrived_tx.send(id.clone());
+                            if id == "first" {
+                                release.notified().await;
+                            }
+                            StatusCode::NO_CONTENT
+                        },
+                    ),
+                )
+                .with_state(release.clone());
+            let (url, handle) = spawn_app(app).await;
+            let sink = Arc::new(
+                WebhookSink::with_concurrency_clock_and_grace(
+                    &config(url),
+                    1,
+                    Arc::new(system_now_secs),
+                    Duration::from_secs(5),
+                )
+                .expect("construct sink"),
+            );
+            let dispatch = AuditDispatch::new(vec![sink.clone()]);
+            dispatch.deliver(fixture_fields("first"), "Replay");
+            assert_eq!(recv_id(&mut arrived_rx).await, "first");
+
+            let mut shutdown = sink.shutdown();
+            std::future::poll_fn(|cx| {
+                assert!(
+                    std::future::Future::poll(shutdown.as_mut(), cx).is_pending(),
+                    "shutdown waits for the in-flight record"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+
+            dispatch.deliver(fixture_fields("second"), "Replay");
+            release.notify_one();
+            timeout(Duration::from_secs(10), shutdown)
+                .await
+                .expect("shutdown finishes");
+            handle.abort();
+        });
+        assert_eq!(
+            outcomes,
+            vec![
+                r#"lakekeeper_audit_webhook_records_total{outcome="delivered"} 1"#,
+                r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 1"#
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_empty_queue_returns_without_drops() {
+        let sink = Arc::new(
+            WebhookSink::with_concurrency_clock_and_grace(
+                &config(Url::parse("http://audit.example.test/hook").expect("url")),
+                2,
+                Arc::new(system_now_secs),
+                Duration::from_secs(5),
+            )
+            .expect("construct sink"),
+        );
+        let outcome = timeout(Duration::from_secs(10), sink.shutdown_workers())
+            .await
+            .expect("empty shutdown finishes");
+        assert_eq!((outcome.lost, outcome.timed_out), (0, false));
+    }
+
+    #[tokio::test]
+    async fn transport_errors_are_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let (connections_tx, mut connections_rx) = mpsc::unbounded_channel::<usize>();
+        let server = tokio::spawn(async move {
+            for connection in 1..=2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let _ = connections_tx.send(connection);
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                if connection == 2 {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let recorder =
+            axum_prometheus::metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let mut cfg = config(Url::parse(&format!("http://{addr}/audit")).expect("url"));
+        cfg.max_retries = 1;
+        let sink = Arc::new(WebhookSink::new(&cfg).expect("construct sink"));
+        let dispatch = AuditDispatch::new(vec![sink.clone()]);
+        dispatch.deliver(fixture_fields("retried"), "Replay");
+
+        assert_eq!(
+            timeout(Duration::from_secs(5), connections_rx.recv())
+                .await
+                .expect("first connection before timeout")
+                .expect("first connection"),
+            1
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), connections_rx.recv())
+                .await
+                .expect("second connection before timeout")
+                .expect("second connection"),
+            2
+        );
+        timeout(Duration::from_secs(5), sink.shutdown())
+            .await
+            .expect("shutdown finishes after delivery");
+        assert_eq!(
+            rendered_webhook_outcomes(&recorder.handle()),
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="delivered"} 1"#]
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn deliver_after_worker_stops_is_counted_dropped() {
+        let recorder =
+            axum_prometheus::metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let cfg = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        let clock = Arc::new(AtomicU64::new(100));
+        let sink = {
+            let _entered = runtime.enter();
+            WebhookSink::with_concurrency_and_clock(
+                &cfg,
+                1,
+                Arc::new(move || clock.load(Ordering::SeqCst)),
+            )
+            .expect("construct sink")
+        };
+        drop(runtime);
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let dispatch = AuditDispatch::new(vec![Arc::new(sink)]);
+            dispatch.deliver(fixture_fields("after-worker-stop"), "Replay");
+        });
+
+        assert_eq!(
+            rendered_webhook_outcomes(&recorder.handle()),
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 1"#]
+        );
+        let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
+        assert!(
+            text.contains("Audit webhook worker is not running; dropping record"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn metrics_count_delivered_records() {
+        let delivered = outcomes_after(|| async {
+            let app = Router::new().route("/audit", post(|| async { StatusCode::NO_CONTENT }));
+            let (url, handle) = spawn_app(app).await;
+            let sink = Arc::new(WebhookSink::new(&config(url)).expect("construct sink"));
+            let dispatch = AuditDispatch::new(vec![sink.clone()]);
+            dispatch.deliver(fixture_fields("delivered"), "Replay");
+            timeout(Duration::from_secs(5), sink.shutdown())
+                .await
+                .expect("shutdown finishes");
+            handle.abort();
+        });
+        assert_eq!(
+            delivered,
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="delivered"} 1"#]
+        );
+    }
+
+    #[test]
+    fn metrics_count_failed_records() {
+        let non_retryable = outcomes_after(|| async {
+            let app = Router::new().route("/audit", post(|| async { StatusCode::BAD_REQUEST }));
+            let (url, handle) = spawn_app(app).await;
+            let sink = Arc::new(WebhookSink::new(&config(url)).expect("construct sink"));
+            let dispatch = AuditDispatch::new(vec![sink.clone()]);
+            dispatch.deliver(fixture_fields("rejected"), "Replay");
+            timeout(Duration::from_secs(5), sink.shutdown())
+                .await
+                .expect("shutdown finishes");
+            handle.abort();
+        });
+        assert_eq!(
+            non_retryable,
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="failed"} 1"#]
+        );
+
+        let exhausted = outcomes_after(|| async {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/audit",
+                post({
+                    let attempts = attempts.clone();
+                    move || {
+                        let attempts = attempts.clone();
+                        async move {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    }
+                }),
+            );
+            let (url, handle) = spawn_app(app).await;
+            let mut cfg = config(url);
+            cfg.max_retries = 1;
+            let sink = Arc::new(WebhookSink::new(&cfg).expect("construct sink"));
+            let dispatch = AuditDispatch::new(vec![sink.clone()]);
+            dispatch.deliver(fixture_fields("exhausted"), "Replay");
+            timeout(Duration::from_secs(5), sink.shutdown())
+                .await
+                .expect("shutdown finishes");
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                2,
+                "max_retries = 1 attempts twice"
+            );
+            handle.abort();
+        });
+        assert_eq!(
+            exhausted,
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="failed"} 1"#]
+        );
+    }
+
+    #[test]
+    fn metrics_count_dropped_records_when_queue_is_full() {
+        let queue_full = outcomes_after(|| async {
+            let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<String>();
+            let release = Arc::new(Notify::new());
+            let app = Router::new()
+                .route(
+                    "/audit",
+                    post(
+                        |State(release): State<Arc<Notify>>, body: Bytes| async move {
+                            let id = serde_json::from_slice::<serde_json::Value>(&body)
+                                .expect("json body")["id"]
+                                .as_str()
+                                .expect("id")
+                                .to_string();
+                            let _ = arrived_tx.send(id.clone());
+                            if id == "first" {
+                                release.notified().await;
+                            }
+                            StatusCode::NO_CONTENT
+                        },
+                    ),
+                )
+                .with_state(release.clone());
+            let (url, handle) = spawn_app(app).await;
+            let mut cfg = config(url);
+            cfg.queue_size = 1;
+            let sink = Arc::new(
+                WebhookSink::with_concurrency_clock_and_grace(
+                    &cfg,
+                    1,
+                    Arc::new(system_now_secs),
+                    Duration::from_secs(5),
+                )
+                .expect("construct sink"),
+            );
+            let dispatch = AuditDispatch::new(vec![sink.clone()]);
+            dispatch.deliver(fixture_fields("first"), "Replay");
+            assert_eq!(recv_id(&mut arrived_rx).await, "first");
+            dispatch.deliver(fixture_fields("second"), "Replay");
+            dispatch.deliver(fixture_fields("third"), "Replay");
+            release.notify_one();
+            timeout(Duration::from_secs(5), sink.shutdown())
+                .await
+                .expect("shutdown finishes");
+            handle.abort();
+        });
+        assert_eq!(
+            queue_full,
+            vec![
+                r#"lakekeeper_audit_webhook_records_total{outcome="delivered"} 2"#,
+                r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 1"#
+            ]
+        );
+    }
+
+    #[test]
+    fn metrics_count_dropped_records_on_shutdown_timeout() {
+        let shutdown_timeout = outcomes_after(|| async {
+            let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<String>();
+            let release = Arc::new(Notify::new());
+            let app = Router::new()
+                .route(
+                    "/audit",
+                    post(
+                        |State(release): State<Arc<Notify>>, body: Bytes| async move {
+                            let id = serde_json::from_slice::<serde_json::Value>(&body)
+                                .expect("json body")["id"]
+                                .as_str()
+                                .expect("id")
+                                .to_string();
+                            let _ = arrived_tx.send(id);
+                            release.notified().await;
+                            StatusCode::NO_CONTENT
+                        },
+                    ),
+                )
+                .with_state(release.clone());
+            let (url, handle) = spawn_app(app).await;
+            let mut cfg = config(url);
+            cfg.timeout = Duration::from_secs(10);
+            let sink = Arc::new(
+                WebhookSink::with_concurrency_clock_and_grace(
+                    &cfg,
+                    1,
+                    Arc::new(system_now_secs),
+                    Duration::from_millis(50),
+                )
+                .expect("construct sink"),
+            );
+            let dispatch = AuditDispatch::new(vec![sink.clone()]);
+            dispatch.deliver(fixture_fields("first"), "Replay");
+            assert_eq!(recv_id(&mut arrived_rx).await, "first");
+            dispatch.deliver(fixture_fields("second"), "Replay");
+            timeout(Duration::from_secs(10), sink.shutdown())
+                .await
+                .expect("shutdown finishes");
+            handle.abort();
+        });
+        assert_eq!(
+            shutdown_timeout,
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 2"#]
+        );
     }
 }
