@@ -172,6 +172,8 @@ async fn create_update_and_delete_each_fire_one_event(pool: PgPool) {
     };
     assert_eq!(created.user.id, bob);
     assert_eq!(created.user.email.as_deref(), Some("bob@example.com"));
+    assert_eq!(created.identity.display_name.as_deref(), Some("Bob"));
+    assert_eq!(created.identity.email.as_deref(), Some("bob@example.com"));
     assert!(created.request_metadata.is_some());
     f.none().await;
 
@@ -182,8 +184,20 @@ async fn create_update_and_delete_each_fire_one_event(pool: PgPool) {
         panic!("expected an updated event")
     };
     assert_eq!(updated.user.email.as_deref(), Some("bob@new.example.com"));
+    assert_eq!(updated.identity.display_name.as_deref(), Some("Bob"));
+    assert_eq!(
+        updated.identity.email.as_deref(),
+        Some("bob@new.example.com")
+    );
     assert_eq!(
         updated.previous.as_ref().and_then(|p| p.email.as_deref()),
+        Some("bob@example.com")
+    );
+    assert_eq!(
+        updated
+            .previous_identity
+            .as_ref()
+            .and_then(|identity| identity.email.as_deref()),
         Some("bob@example.com")
     );
     f.none().await;
@@ -197,6 +211,11 @@ async fn create_update_and_delete_each_fire_one_event(pool: PgPool) {
     // The row as it was, not the scrubbed tombstone.
     assert_eq!(deleted.user.name, "Bob");
     assert_eq!(deleted.user.email.as_deref(), Some("bob@new.example.com"));
+    assert_eq!(deleted.identity.display_name.as_deref(), Some("Bob"));
+    assert_eq!(
+        deleted.identity.email.as_deref(),
+        Some("bob@new.example.com")
+    );
     f.none().await;
 }
 

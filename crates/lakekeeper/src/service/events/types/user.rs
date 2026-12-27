@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     api::{ArcRequestMetadata, management::v1::user::User},
-    service::UserWrite,
+    service::{UserIdentity, UserWrite},
 };
 
 // ===== User Events =====
@@ -16,6 +16,8 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct UserCreatedEvent {
     pub user: Arc<User>,
+    /// The raw stored identity of the new row.
+    pub identity: Arc<UserIdentity>,
     /// The request that made the write; `None` for a role-provider sync, which runs
     /// without one.
     pub request_metadata: Option<ArcRequestMetadata>,
@@ -25,9 +27,13 @@ pub struct UserCreatedEvent {
 #[derive(Clone, Debug)]
 pub struct UserUpdatedEvent {
     pub user: Arc<User>,
+    /// The raw stored identity after the write.
+    pub identity: Arc<UserIdentity>,
     /// The row as it was before the write; `None` only when another transaction created
     /// the user while this write ran.
     pub previous: Option<Arc<User>>,
+    /// The raw stored identity before the write; `None` only when `previous` is.
+    pub previous_identity: Option<Arc<UserIdentity>>,
     /// The request that made the write; `None` for a role-provider sync, which runs
     /// without one.
     pub request_metadata: Option<ArcRequestMetadata>,
@@ -38,6 +44,8 @@ pub struct UserUpdatedEvent {
 pub struct UserDeletedEvent {
     /// The row as it was before the delete cleared its name and email.
     pub user: Arc<User>,
+    /// The raw stored identity before the delete scrubbed it.
+    pub identity: Arc<UserIdentity>,
     pub request_metadata: ArcRequestMetadata,
 }
 
@@ -53,13 +61,21 @@ impl UserWrittenEvent {
     #[must_use]
     pub fn new(write: UserWrite, request_metadata: Option<ArcRequestMetadata>) -> Self {
         match write {
-            UserWrite::Created(user) => Self::Created(UserCreatedEvent {
+            UserWrite::Created { user, identity } => Self::Created(UserCreatedEvent {
                 user,
+                identity,
                 request_metadata,
             }),
-            UserWrite::Updated { user, previous } => Self::Updated(UserUpdatedEvent {
+            UserWrite::Updated {
                 user,
+                identity,
                 previous,
+                previous_identity,
+            } => Self::Updated(UserUpdatedEvent {
+                user,
+                identity,
+                previous,
+                previous_identity,
                 request_metadata,
             }),
         }

@@ -2,9 +2,48 @@ use std::sync::Arc;
 
 use super::{CatalogStore, WriteTransaction};
 use crate::{
-    api::management::v1::user::User,
+    api::management::v1::user::{User, UserType},
     service::{Result, RoleId, UserId, cache_invalidation::CacheKey},
 };
+
+/// The raw stored identity of a user, carried beside the rendered [`User`].
+///
+/// `display_name` is `users.name` verbatim: `None` when the column is `NULL` or blank,
+/// never the placeholder [`User::name`] renders for a nameless row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserIdentity {
+    /// The user's principal id.
+    pub user_id: UserId,
+    /// The raw `users.name` value, when present and not blank.
+    pub display_name: Option<String>,
+    /// The user's email, when present and not blank.
+    pub email: Option<String>,
+    /// The user's type.
+    pub user_type: UserType,
+}
+
+impl UserIdentity {
+    /// A [`UserIdentity`] from raw stored column values. Empty or whitespace-only values
+    /// become `None`; every present value is kept verbatim.
+    #[must_use]
+    pub fn from_raw(
+        user_id: UserId,
+        name: Option<&str>,
+        email: Option<&str>,
+        user_type: UserType,
+    ) -> Self {
+        Self {
+            user_id,
+            display_name: name
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_owned),
+            email: email
+                .filter(|email| !email.trim().is_empty())
+                .map(str::to_owned),
+            user_type,
+        }
+    }
+}
 
 /// What [`crate::service::CatalogStore::create_or_update_user`] did to the row.
 ///
@@ -13,10 +52,24 @@ use crate::{
 #[derive(Debug, Clone)]
 pub enum CreateOrUpdateUserResponse {
     /// No row existed; this is the new one.
-    Created(User),
+    Created {
+        /// The new user.
+        user: User,
+        /// The raw stored identity of the new row.
+        identity: UserIdentity,
+    },
     /// The row changed. `previous` is the row as it was before the write, `None` only
     /// when another transaction created the user while this write ran.
-    Updated { user: User, previous: Option<User> },
+    Updated {
+        /// The user after the write.
+        user: User,
+        /// The user before the write.
+        previous: Option<User>,
+        /// The raw stored identity after the write.
+        identity: UserIdentity,
+        /// The raw stored identity before the write.
+        previous_identity: Option<UserIdentity>,
+    },
     /// The write left the user as it was, or the upsert mode skipped it.
     Unchanged(User),
 }
@@ -26,7 +79,7 @@ impl CreateOrUpdateUserResponse {
     #[must_use]
     pub fn user(&self) -> &User {
         match self {
-            Self::Created(user) | Self::Updated { user, .. } | Self::Unchanged(user) => user,
+            Self::Created { user, .. } | Self::Updated { user, .. } | Self::Unchanged(user) => user,
         }
     }
 
@@ -34,7 +87,7 @@ impl CreateOrUpdateUserResponse {
     #[must_use]
     pub fn into_user(self) -> User {
         match self {
-            Self::Created(user) | Self::Updated { user, .. } | Self::Unchanged(user) => user,
+            Self::Created { user, .. } | Self::Updated { user, .. } | Self::Unchanged(user) => user,
         }
     }
 
@@ -42,10 +95,20 @@ impl CreateOrUpdateUserResponse {
     #[must_use]
     pub fn write(&self) -> Option<UserWrite> {
         match self {
-            Self::Created(user) => Some(UserWrite::Created(Arc::new(user.clone()))),
-            Self::Updated { user, previous } => Some(UserWrite::Updated {
+            Self::Created { user, identity } => Some(UserWrite::Created {
                 user: Arc::new(user.clone()),
+                identity: Arc::new(identity.clone()),
+            }),
+            Self::Updated {
+                user,
+                previous,
+                identity,
+                previous_identity,
+            } => Some(UserWrite::Updated {
+                user: Arc::new(user.clone()),
+                identity: Arc::new(identity.clone()),
                 previous: previous.clone().map(Arc::new),
+                previous_identity: previous_identity.clone().map(Arc::new),
             }),
             Self::Unchanged(_) => None,
         }
@@ -56,12 +119,23 @@ impl CreateOrUpdateUserResponse {
 #[derive(Debug, Clone)]
 pub enum UserWrite {
     /// The row did not exist before the write.
-    Created(Arc<User>),
+    Created {
+        /// The user as of the write.
+        user: Arc<User>,
+        /// The raw stored identity of the row.
+        identity: Arc<UserIdentity>,
+    },
     /// The row changed. `previous` is the row as it was before the write, `None` only
     /// when another transaction created the user while this write ran.
     Updated {
+        /// The user after the write.
         user: Arc<User>,
+        /// The raw stored identity after the write.
+        identity: Arc<UserIdentity>,
+        /// The user before the write.
         previous: Option<Arc<User>>,
+        /// The raw stored identity before the write.
+        previous_identity: Option<Arc<UserIdentity>>,
     },
 }
 
@@ -70,6 +144,8 @@ pub enum UserWrite {
 pub struct DeletedUser {
     /// The row as it was before the delete cleared its name and email.
     pub user: User,
+    /// The raw stored identity before the delete scrubbed it.
+    pub identity: UserIdentity,
     /// The roles the user was assigned to; the delete removed those assignments.
     pub affected_roles: Vec<RoleId>,
 }

@@ -12,7 +12,7 @@ use crate::{
     audit::{AnyWireStr, Wire, audit_part},
     request_metadata::RequestMetadata,
     service::{
-        ArcRoleIdent, Role, RoleId, UserId,
+        ArcRoleIdent, Role, RoleId, UserId, UserIdentity,
         authn::{Actor, InternalActor},
         authz::{GrantResource, ResourceType, UserOrRoleId},
         events::{
@@ -553,6 +553,30 @@ impl UserSubjectRecord<'static> {
             display_name: None,
         }
     }
+
+    /// A user subject from the raw stored `identity`, owning its id. Carries the raw
+    /// display name and email only when emails are enabled and they are non-empty; the
+    /// provider id and subject come from the user id.
+    #[must_use]
+    #[allow(dead_code)] // Consumed by the user lifecycle operation records.
+    pub(crate) fn from_identity(identity: &UserIdentity) -> Self {
+        let (provider_id, subject) = user_id_parts(&identity.user_id);
+        let (display_name, email) = if include_user_email() {
+            (
+                identity.display_name.as_deref().and_then(non_empty_name),
+                identity.email.as_deref().and_then(non_empty_name),
+            )
+        } else {
+            (None, None)
+        };
+        Self {
+            user: Cow::Owned(identity.user_id.clone()),
+            email,
+            provider_id,
+            subject,
+            display_name,
+        }
+    }
 }
 
 /// A role named as a target.
@@ -913,6 +937,21 @@ mod tests {
         let rec = RoleSubjectRecord::from_role(&role);
         assert!(rec.provider_id.is_some());
         assert_eq!(rec.display_name, None);
+    }
+
+    #[test]
+    fn user_subject_from_identity_emits_no_gated_fields_when_emails_are_off() {
+        let identity = UserIdentity {
+            user_id: UserId::new_unchecked("oidc", "alice"),
+            display_name: Some("Alice".into()),
+            email: Some("a@example.com".into()),
+            user_type: crate::api::management::v1::user::UserType::Human,
+        };
+        let subject = UserSubjectRecord::from_identity(&identity);
+        assert_eq!(subject.display_name, None);
+        assert_eq!(subject.email, None);
+        assert_eq!(subject.provider_id.as_deref(), Some("oidc"));
+        assert_eq!(subject.subject.as_deref(), Some("alice"));
     }
 
     #[test]

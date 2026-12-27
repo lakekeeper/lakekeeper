@@ -245,10 +245,7 @@ async fn load<C: CatalogStore>(
 /// Write `profile` for `user_id` after a committed user write. Fences any load that read
 /// before the write, so it cannot put the old answer back.
 pub(super) async fn cache_user_profile(user_id: &UserId, profile: UserProfile) {
-    let cached = CachedUserProfile {
-        email: profile.email.map_or(UserEmail::NoEmail, UserEmail::Email),
-        display_name: profile.display_name,
-    };
+    let cached = CachedUserProfile::of(profile.display_name.as_deref(), profile.email.as_deref());
     cache_cached_profile(user_id, cached).await;
 }
 
@@ -283,30 +280,31 @@ impl std::fmt::Display for UserCacheEventListener {
 #[async_trait::async_trait]
 impl EventListener for UserCacheEventListener {
     async fn user_created(&self, event: events::UserCreatedEvent) -> anyhow::Result<()> {
-        cache_user_profile(&event.user.id, user_profile_of(&event.user)).await;
+        cache_user_profile(
+            &event.identity.user_id,
+            profile_of_identity(&event.identity),
+        )
+        .await;
         Ok(())
     }
 
     async fn user_updated(&self, event: events::UserUpdatedEvent) -> anyhow::Result<()> {
-        cache_user_profile(&event.user.id, user_profile_of(&event.user)).await;
+        cache_user_profile(
+            &event.identity.user_id,
+            profile_of_identity(&event.identity),
+        )
+        .await;
         Ok(())
     }
 
     async fn user_deleted(&self, event: events::UserDeletedEvent) -> anyhow::Result<()> {
-        cache_deleted_user(&event.user.id).await;
+        cache_deleted_user(&event.identity.user_id).await;
         Ok(())
     }
 }
 
 #[cfg(feature = "router")]
-/// What a user lifecycle event's `User` says before the raw identity carrier exists.
-fn user_profile_of(user: &crate::api::management::v1::user::User) -> UserProfile {
-    UserProfile {
-        email: user
-            .email
-            .as_deref()
-            .filter(|email| !email.is_empty())
-            .map(Arc::from),
-        display_name: None,
-    }
+/// The cached profile an event's raw stored identity carries.
+fn profile_of_identity(identity: &crate::service::UserIdentity) -> UserProfile {
+    CachedUserProfile::of(identity.display_name.as_deref(), identity.email.as_deref()).profile()
 }

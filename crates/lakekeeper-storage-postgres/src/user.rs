@@ -10,7 +10,7 @@ use lakekeeper::{
     },
     service::{
         CreateOrUpdateUserResponse, DatabaseIntegrityError, DeletedUser, Result, RoleId, UserId,
-        UserUpsertMode, UserWrite,
+        UserIdentity, UserUpsertMode, UserWrite,
     },
 };
 
@@ -100,6 +100,30 @@ impl UserRow {
             deleted,
         }
     }
+
+    /// The raw stored identity, before [`User`] renders the name placeholder.
+    fn raw_identity(
+        &self,
+    ) -> std::result::Result<UserIdentity, lakekeeper::service::IcebergErrorResponse> {
+        let user_id = self.id.clone().try_into()?;
+        Ok(UserIdentity::from_raw(
+            user_id,
+            self.name.as_deref(),
+            self.email.as_deref(),
+            self.user_type.into(),
+        ))
+    }
+
+    /// The API user and its raw stored identity, with a malformed id reported as a
+    /// database integrity error.
+    fn into_user_with_identity(
+        self,
+    ) -> std::result::Result<(User, UserIdentity), DatabaseIntegrityError> {
+        let identity = self
+            .raw_identity()
+            .map_err(|e| DatabaseIntegrityError::new(e.error.message))?;
+        Ok((self.into_user()?, identity))
+    }
 }
 
 /// What a write did to one user row: `None` when it changed none of the columns
@@ -112,18 +136,30 @@ pub(super) fn user_write(
 ) -> std::result::Result<Option<UserWrite>, DatabaseIntegrityError> {
     let (after, after_deleted) = after;
     if created {
-        return Ok(Some(UserWrite::Created(Arc::new(after.into_user()?))));
+        let (user, identity) = after.into_user_with_identity()?;
+        return Ok(Some(UserWrite::Created {
+            user: Arc::new(user),
+            identity: Arc::new(identity),
+        }));
     }
     if let Some((previous, was_deleted)) = &before
         && previous.identity(*was_deleted) == after.identity(after_deleted)
     {
         return Ok(None);
     }
+    let (user, identity) = after.into_user_with_identity()?;
+    let previous = before
+        .map(|(previous, _)| previous.into_user_with_identity())
+        .transpose()?;
+    let (previous, previous_identity) = match previous {
+        Some((user, identity)) => (Some(Arc::new(user)), Some(Arc::new(identity))),
+        None => (None, None),
+    };
     Ok(Some(UserWrite::Updated {
-        user: Arc::new(after.into_user()?),
-        previous: before
-            .map(|(previous, _)| previous.into_user().map(Arc::new))
-            .transpose()?,
+        user: Arc::new(user),
+        identity: Arc::new(identity),
+        previous,
+        previous_identity,
     }))
 }
 
@@ -375,8 +411,10 @@ pub(crate) async fn delete_user(
     let (Some(_), Some(before)) = (deleted_user, before) else {
         return Ok(None);
     };
+    let identity = before.raw_identity()?;
     Ok(Some(DeletedUser {
         user: User::try_from(before)?,
+        identity,
         affected_roles: affected_roles.into_iter().map(RoleId::new).collect(),
     }))
 }
@@ -508,7 +546,11 @@ pub(crate) async fn create_or_update_user(
     };
 
     if created {
-        return Ok(CreateOrUpdateUserResponse::Created(User::try_from(user)?));
+        let identity = user.raw_identity()?;
+        return Ok(CreateOrUpdateUserResponse::Created {
+            user: User::try_from(user)?,
+            identity,
+        });
     }
     Ok(match before {
         Some((previous, was_deleted))
@@ -516,12 +558,26 @@ pub(crate) async fn create_or_update_user(
         {
             CreateOrUpdateUserResponse::Unchanged(User::try_from(user)?)
         }
-        before => CreateOrUpdateUserResponse::Updated {
-            user: User::try_from(user)?,
-            previous: before
-                .map(|(previous, _)| User::try_from(previous))
-                .transpose()?,
-        },
+        before => {
+            let identity = user.raw_identity()?;
+            let user = User::try_from(user)?;
+            let previous = before
+                .map(|(previous, _)| {
+                    let identity = previous.raw_identity()?;
+                    User::try_from(previous).map(|user| (user, identity))
+                })
+                .transpose()?;
+            let (previous, previous_identity) = match previous {
+                Some((user, identity)) => (Some(user), Some(identity)),
+                None => (None, None),
+            };
+            CreateOrUpdateUserResponse::Updated {
+                user,
+                previous,
+                identity,
+                previous_identity,
+            }
+        }
     })
 }
 
@@ -698,7 +754,9 @@ mod test {
             UserLastUpdatedWith::CreateEndpoint,
         )
         .await;
-        assert!(matches!(&created, CreateOrUpdateUserResponse::Created(u) if u.name == "Alice"));
+        assert!(
+            matches!(&created, CreateOrUpdateUserResponse::Created { user, .. } if user.name == "Alice")
+        );
 
         let unchanged = upsert(
             "Alice",
@@ -718,7 +776,7 @@ mod test {
             UserLastUpdatedWith::UpdateEndpoint,
         )
         .await;
-        let CreateOrUpdateUserResponse::Updated { user, previous } = updated else {
+        let CreateOrUpdateUserResponse::Updated { user, previous, .. } = updated else {
             panic!("expected an update, got {updated:?}");
         };
         assert_eq!(user.email.as_deref(), Some("alice@new.example.com"));
@@ -726,6 +784,148 @@ mod test {
             previous.and_then(|p| p.email).as_deref(),
             Some("alice@example.com")
         );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn writes_report_the_raw_identity_without_a_placeholder(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let user_id = UserId::new_unchecked("oidc", "raw-identity");
+        let created = create_or_update_user_committed(
+            &user_id,
+            "  ",
+            None,
+            UserLastUpdatedWith::CreateEndpoint,
+            UserType::Human,
+            UserUpsertMode::Overwrite,
+            &state,
+        )
+        .await;
+        let CreateOrUpdateUserResponse::Created { user, identity } = created else {
+            panic!("expected a create, got {created:?}");
+        };
+        assert_eq!(identity.user_id, user_id);
+        assert_eq!(identity.display_name, None);
+        assert_eq!(identity.email, None);
+        assert_eq!(identity.user_type, UserType::Human);
+        // `display_user_name` only renders NULL as the placeholder, so the blank stored
+        // name stays as the API user's name.
+        assert_eq!(user.name, "  ");
+
+        let updated = create_or_update_user_committed(
+            &user_id,
+            "Alice",
+            Some("a@example.com"),
+            UserLastUpdatedWith::UpdateEndpoint,
+            UserType::Human,
+            UserUpsertMode::Overwrite,
+            &state,
+        )
+        .await;
+        let CreateOrUpdateUserResponse::Updated {
+            identity,
+            previous_identity,
+            ..
+        } = updated
+        else {
+            panic!("expected an update, got {updated:?}");
+        };
+        assert_eq!(identity.display_name.as_deref(), Some("Alice"));
+        assert_eq!(identity.email.as_deref(), Some("a@example.com"));
+        let previous_identity = previous_identity.expect("the update reports the previous row");
+        assert_eq!(previous_identity.display_name, None);
+        assert_eq!(previous_identity.email, None);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn delete_reports_the_pre_delete_raw_identity(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let user_id = UserId::new_unchecked("oidc", "deleted-identity");
+        create_or_update_user_committed(
+            &user_id,
+            "Alice",
+            Some("alice@example.com"),
+            UserLastUpdatedWith::CreateEndpoint,
+            UserType::Human,
+            UserUpsertMode::Overwrite,
+            &state,
+        )
+        .await;
+        let deleted = delete_user_committed(&state, user_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(deleted.user.name, "Alice");
+        assert_eq!(deleted.identity.user_id, user_id);
+        assert_eq!(deleted.identity.display_name.as_deref(), Some("Alice"));
+        assert_eq!(deleted.identity.email.as_deref(), Some("alice@example.com"));
+
+        // A role-provider stub has a NULL stored name; the rendered user carries the
+        // placeholder, the raw identity does not.
+        let stub_id = UserId::new_unchecked("oidc", "null-stub");
+        sqlx::query(
+            r#"
+            INSERT INTO users (id, name, email, last_updated_with, user_type)
+            VALUES ($1, NULL, NULL, 'role-provider', 'human')
+            "#,
+        )
+        .bind(stub_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let deleted = delete_user_committed(&state, stub_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            deleted.user.name,
+            format!("Nameless User with id {stub_id}")
+        );
+        assert_eq!(deleted.identity.display_name, None);
+        assert_eq!(deleted.identity.email, None);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn blank_stored_name_is_absent(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let user_id = UserId::new_unchecked("oidc", "blank-name");
+        let created = create_or_update_user_committed(
+            &user_id,
+            "   ",
+            None,
+            UserLastUpdatedWith::CreateEndpoint,
+            UserType::Human,
+            UserUpsertMode::Overwrite,
+            &state,
+        )
+        .await;
+        let CreateOrUpdateUserResponse::Created { user, identity } = created else {
+            panic!("expected a create, got {created:?}");
+        };
+        assert_eq!(identity.display_name, None);
+        assert_eq!(identity.email, None);
+        assert_eq!(user.name, "   ");
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn stored_placeholder_like_name_is_copied_verbatim(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let user_id = UserId::new_unchecked("oidc", "placeholder-like");
+        let created = create_or_update_user_committed(
+            &user_id,
+            "Nameless App with ID 42",
+            None,
+            UserLastUpdatedWith::CreateEndpoint,
+            UserType::Human,
+            UserUpsertMode::Overwrite,
+            &state,
+        )
+        .await;
+        let CreateOrUpdateUserResponse::Created { user, identity } = created else {
+            panic!("expected a create, got {created:?}");
+        };
+        assert_eq!(
+            identity.display_name.as_deref(),
+            Some("Nameless App with ID 42")
+        );
+        assert_eq!(user.name, "Nameless App with ID 42");
     }
 
     /// The delete reports the row as it was, before it scrubbed the name and email.

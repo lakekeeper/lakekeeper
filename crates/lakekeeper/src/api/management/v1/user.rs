@@ -344,7 +344,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await?;
 
-        if !matches!(user, CreateOrUpdateUserResponse::Created(_)) && !update_if_exists {
+        if !matches!(user, CreateOrUpdateUserResponse::Created { .. }) && !update_if_exists {
             t.rollback().await?;
             return Err(ErrorModel::conflict(
                 format!("User with id {creation_user_id} already exists."),
@@ -511,7 +511,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await?;
 
-        if matches!(user, CreateOrUpdateUserResponse::Created(_)) {
+        if matches!(user, CreateOrUpdateUserResponse::Created { .. }) {
             t.rollback().await?;
             return Err(ErrorModel::not_found("User does not exist", "UserNotFound", None).into());
         }
@@ -574,6 +574,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             t.commit().await?;
             events.user_deleted_async(UserDeletedEvent {
                 user: Arc::new(deleted.user),
+                identity: Arc::new(deleted.identity),
                 request_metadata: Arc::clone(&request_metadata),
             });
             // One event, not one per grant: a user can hold an unbounded number.

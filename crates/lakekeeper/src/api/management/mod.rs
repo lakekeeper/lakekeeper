@@ -328,7 +328,9 @@ pub mod v1 {
         ApiServer::<C, A, S>::create_user(api_context, metadata, request)
             .await
             .map(|u| match u {
-                CreateOrUpdateUserResponse::Created(user) => (StatusCode::CREATED, Json(user)),
+                CreateOrUpdateUserResponse::Created { user, .. } => {
+                    (StatusCode::CREATED, Json(user))
+                }
                 CreateOrUpdateUserResponse::Updated { user, .. }
                 | CreateOrUpdateUserResponse::Unchanged(user) => (StatusCode::OK, Json(user)),
             })

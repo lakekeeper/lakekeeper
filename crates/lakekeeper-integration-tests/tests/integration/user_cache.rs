@@ -17,7 +17,7 @@ use lakekeeper::{
     service::{
         CatalogStore, Transaction, UserId, UserUpsertMode,
         authz::AllowAllAuthorizer,
-        user_cache::{UserCacheEventListener, UserEmail, user_emails, user_profiles},
+        user_cache::{UserCacheEventListener, UserEmail, UserProfile, user_emails, user_profiles},
     },
 };
 use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
@@ -47,6 +47,14 @@ async fn setup(pool: PgPool) -> Ctx {
 
 async fn email_of(ctx: &Ctx, user_id: &UserId) -> UserEmail {
     user_emails::<PostgresBackend>(&[user_id], ctx.v1_state.catalog.clone())
+        .await
+        .unwrap()
+        .remove(user_id)
+        .unwrap()
+}
+
+async fn profile_of(ctx: &Ctx, user_id: &UserId) -> UserProfile {
+    user_profiles::<PostgresBackend>(&[user_id], ctx.v1_state.catalog.clone())
         .await
         .unwrap()
         .remove(user_id)
@@ -86,6 +94,17 @@ fn admin() -> RequestMetadata {
 async fn eventually(ctx: &Ctx, user_id: &UserId, expected: UserEmail) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while email_of(ctx, user_id).await != expected {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the cache never showed {expected:?} for {user_id}"));
+}
+
+/// Events are dispatched on a spawned task; wait until the cached profile is `expected`.
+async fn eventually_profile(ctx: &Ctx, user_id: &UserId, expected: UserProfile) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while profile_of(ctx, user_id).await != expected {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -158,6 +177,73 @@ async fn lifecycle_events_replace_the_cached_answer(pool: PgPool) {
         .await
         .unwrap();
     eventually(&ctx, &user, UserEmail::NoUser).await;
+}
+
+/// The lifecycle events cache the raw stored display name beside the email; a blank
+/// stored name is absent, and a deleted user is cached as `NoUser`.
+#[lakekeeper_storage_postgres::db_test]
+async fn lifecycle_events_cache_the_raw_display_name(pool: PgPool) {
+    let ctx = setup(pool).await;
+    let user = UserId::new_unchecked("oidc", "cache-profile-lifecycle");
+    assert_eq!(email_of(&ctx, &user).await, UserEmail::NoUser);
+
+    Api::create_user(
+        ctx.clone(),
+        admin(),
+        CreateUserRequest {
+            update_if_exists: false,
+            name: Some("Erin".to_string()),
+            email: Some("erin@example.com".to_string()),
+            user_type: Some(UserType::Human),
+            id: Some(user.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    eventually_profile(
+        &ctx,
+        &user,
+        UserProfile {
+            email: Some(Arc::from("erin@example.com")),
+            display_name: Some(Arc::from("Erin")),
+        },
+    )
+    .await;
+
+    Api::update_user(
+        ctx.clone(),
+        admin(),
+        user.clone(),
+        UpdateUserRequest {
+            name: "  ".to_string(),
+            email: None,
+            user_type: UserType::Human,
+        },
+    )
+    .await
+    .unwrap();
+    eventually_profile(
+        &ctx,
+        &user,
+        UserProfile {
+            email: None,
+            display_name: None,
+        },
+    )
+    .await;
+    assert_eq!(email_of(&ctx, &user).await, UserEmail::NoEmail);
+
+    Api::delete_user(ctx.clone(), admin(), user.clone())
+        .await
+        .unwrap();
+    eventually(&ctx, &user, UserEmail::NoUser).await;
+    assert_eq!(
+        profile_of(&ctx, &user).await,
+        UserProfile {
+            email: None,
+            display_name: None,
+        }
+    );
 }
 
 /// A user profile carries the raw nullable stored name beside the email.
