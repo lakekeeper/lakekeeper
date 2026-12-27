@@ -224,6 +224,29 @@ mod s3_compat_integration_tests {
         assert_eq!(records[1]["context"]["from_cache"], true);
     }
 
+    /// A caller who may create a table and read its data but not write it gets read-only
+    /// credentials for it, and the record says so.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_create_by_a_read_only_caller_gets_a_record_of_read_credentials(pool: PgPool) {
+        let authorizer = HidingAuthorizer::new();
+        let fixture = Fixture::new(pool, authorizer.clone()).await;
+        authorizer.block_action(&format!("table:{:?}", CatalogTableAction::WriteData));
+
+        let created = CatalogServer::create_table(
+            fixture.namespace(),
+            create_table_request(Some("orders".to_string()), Some(false)),
+            vended_credentials(),
+            fixture.ctx.clone(),
+            random_request_metadata(),
+        )
+        .await
+        .expect("create table");
+        single_credential(created.storage_credentials);
+
+        let records = fixture.vend_records_exactly(1).await;
+        assert_eq!(route_of(&records[0]), ("create_table", "table", "read"));
+    }
+
     /// A create answers with credentials that refresh at the table as the request names it,
     /// here with the namespace in other upper and lower case than stored.
     #[lakekeeper_storage_postgres::db_test]

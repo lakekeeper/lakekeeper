@@ -89,7 +89,7 @@ impl<'a> TableFiles<'a> {
 ///
 /// Until [`commit`](Self::commit) or drop, it holds the transaction, a pooled connection and row
 /// locks. In between, the caller reads nothing from the catalog through the pool and keeps its
-/// work short, such as vending storage credentials.
+/// work short.
 #[must_use = "dropping it rolls the transaction back and leaves nothing behind"]
 pub struct InsertedTable<'a, C: CatalogStore> {
     new: NewTable<'a>,

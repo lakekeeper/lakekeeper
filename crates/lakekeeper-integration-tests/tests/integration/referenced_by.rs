@@ -24,7 +24,8 @@ use lakekeeper::{
         AuthZTableInfo as _, AuthZViewInfo as _, CatalogTabularOps as _, State, TabularListFlags,
         UserId,
         authz::{
-            AllowAllAuthorizer, AuthZCannotSeeTable, AuthZCannotSeeView, Authorizer, UserOrRole,
+            AllowAllAuthorizer, AuthZCannotSeeTable, AuthZCannotSeeView, Authorizer,
+            DecisionConsistency, UserOrRole,
             tests::{HidingAuthorizer, RecordedTabularCheck},
         },
         events::{
@@ -1271,6 +1272,7 @@ fn tabular_check(object: &str, action: &str, owner: Option<&str>) -> RecordedTab
         action: action.to_string(),
         user: owner.map(user),
         is_delegated_execution: owner.is_some(),
+        consistency: DecisionConsistency::Eventual,
     }
 }
 

@@ -2438,6 +2438,7 @@ async fn test_check_internal_view_in_definer_view_needs_an_owner(pool: sqlx::PgP
                 "oidc", "bob"
             ))),
             is_delegated_execution: false,
+            consistency: authz::DecisionConsistency::Eventual,
         }]]
     );
 
@@ -2532,6 +2533,7 @@ async fn test_check_internal_view_replace_of_another_users_definer_view(pool: sq
         action: action.to_string(),
         user: Some(authz::UserOrRole::User(alice.clone())),
         is_delegated_execution: false,
+        consistency: authz::DecisionConsistency::Eventual,
     };
     let commit = "Commit { updated_properties: {}, removed_properties: [] }";
     let all = || vec![check("bobs"), check("alices"), check("invoker")];

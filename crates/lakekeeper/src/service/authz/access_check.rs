@@ -21,13 +21,32 @@ use crate::{
     },
 };
 
-/// Who the actions of a decision are decided for.
+/// Which writes to the authorizer a decision must see. Only the decision methods for tables,
+/// views and generic tables receive it. The other decision methods receive only a user, so the
+/// authorizer answers them with its default consistency.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DecisionConsistency {
+    /// The authorizer may answer from data that lags behind its latest writes.
+    #[default]
+    Eventual,
+    /// The decision must see what this request wrote to the authorizer through its hooks before
+    /// the decision, such as the relations an authorizer writes in [`Authorizer::create_table`].
+    /// An authorizer whose reads can lag behind its writes answers from data that includes these
+    /// writes.
+    ///
+    /// [`Authorizer::create_table`]: crate::service::authz::Authorizer::create_table
+    ReadYourWrites,
+}
+
+/// Who the actions of a decision are decided for, and how the decision is made.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActingPrincipal {
     /// The principal whose rights decide; `None` for the caller.
     pub(super) user: Option<UserOrRole>,
     /// True for the owner of a DEFINER view, whose rights a load uses after that view.
     pub(super) is_delegated_execution: bool,
+    /// Which writes to the authorizer the decision must see.
+    consistency: DecisionConsistency,
 }
 
 impl ActingPrincipal {
@@ -42,7 +61,7 @@ impl ActingPrincipal {
     pub fn for_user(user: Option<&UserOrRole>) -> Self {
         Self {
             user: user.cloned(),
-            is_delegated_execution: false,
+            ..Self::default()
         }
     }
 
@@ -52,6 +71,16 @@ impl ActingPrincipal {
         Self {
             user: Some(owner),
             is_delegated_execution: true,
+            ..Self::default()
+        }
+    }
+
+    /// This principal, with the consistency its decisions need.
+    #[must_use]
+    pub fn with_consistency(self, consistency: DecisionConsistency) -> Self {
+        Self {
+            consistency,
+            ..self
         }
     }
 
@@ -66,6 +95,12 @@ impl ActingPrincipal {
     #[must_use]
     pub fn is_delegated_execution(&self) -> bool {
         self.is_delegated_execution
+    }
+
+    /// Which writes to the authorizer the decision must see.
+    #[must_use]
+    pub fn consistency(&self) -> DecisionConsistency {
+        self.consistency
     }
 }
 
@@ -240,19 +275,28 @@ mod tests {
             is_delegated_execution: true,
             ..own.clone()
         };
+        let reads_own_writes = |principal: ActingPrincipal| {
+            principal.with_consistency(DecisionConsistency::ReadYourWrites)
+        };
 
         // (principal, principal the authorizer is asked for)
         let cases = [
             (ActingPrincipal::caller(), ActingPrincipal::caller()),
-            (own, ActingPrincipal::caller()),
-            (other.clone(), other),
+            (own.clone(), ActingPrincipal::caller()),
+            (other.clone(), other.clone()),
             (
                 delegated_own,
                 ActingPrincipal {
                     user: None,
                     is_delegated_execution: true,
+                    ..ActingPrincipal::default()
                 },
             ),
+            (
+                reads_own_writes(own),
+                reads_own_writes(ActingPrincipal::caller()),
+            ),
+            (reads_own_writes(other.clone()), reads_own_writes(other)),
         ];
         for (principal, expected) in cases {
             let (result, asked) = run_access_check(
