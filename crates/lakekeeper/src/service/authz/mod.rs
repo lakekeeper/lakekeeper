@@ -733,6 +733,7 @@ pub enum CatalogRoleAction {
     },
     Update,
     /// Can add/remove members (user or role) of this role.
+    #[audit(carries = "principals")]
     ManageRoleAssignments,
     /// Can list members / parents / assignments of this role.
     ReadRoleAssignments,

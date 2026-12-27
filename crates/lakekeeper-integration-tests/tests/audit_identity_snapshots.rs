@@ -30,6 +30,7 @@ use lakekeeper::{
             check::{RoleAssignee, UserOrRole},
             grant::{ApplyGrantsRequest, GrantEntry, RevokeSubtreeGrantsRequest, Service as _},
             role::{CreateRoleRequest, Role, Service as _},
+            role_membership::{AddRoleMembersRequest, RoleMemberRef, RoleMemberType, Service as _},
             user::{UserLastUpdatedWith, UserType},
             warehouse::TabularDeleteProfile,
         },
@@ -84,13 +85,29 @@ impl CapturedLogs {
             .collect()
     }
 
-    /// The first `count` audit records; the listener writes on detached tasks.
+    /// The first `count` audit records; the listener writes on detached tasks. Each record is
+    /// validated against the committed schema.
     async fn wait_for(&self, count: usize) -> Vec<Value> {
+        let records = self.wait_for_count(count).await;
+        let schema = committed_schema();
+        for (index, record) in records.iter().enumerate() {
+            lakekeeper::audit::validate::assert_valid_record(
+                &schema,
+                record,
+                &format!("record {index}"),
+            );
+        }
+        records
+    }
+
+    /// The first `count` audit records; the listener writes on detached tasks. Each record is
+    /// validated against the schema generated from the audit registry.
+    async fn wait_for_count(&self, count: usize) -> Vec<Value> {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let records = self.records();
                 if records.len() >= count {
-                    let schema = committed_schema();
+                    let schema = lakekeeper::audit::schema::audit_schema_for("lakekeeper");
                     for (index, record) in records.iter().enumerate() {
                         lakekeeper::audit::validate::assert_valid_record(
                             &schema,
@@ -771,4 +788,252 @@ async fn subtree_revoke_records_full_removed_resources_and_tolerates_missing(poo
         fx.warehouse_id.to_string()
     );
     assert!(orphan_record["context"].get("resource").is_none());
+}
+
+fn role_snapshot(role: &Role) -> Value {
+    json!({
+        "role": role.id.to_string(),
+        "provider_id": role.provider_id.to_string(),
+        "source_id": role.source_id.to_string(),
+        "display_name": role.name,
+    })
+}
+
+fn user_member_snapshot(id: &UserId) -> Value {
+    let user = id.to_string();
+    let (provider_id, subject) = user
+        .split_once('~')
+        .expect("a user id has a provider separator");
+    json!({
+        "user": user,
+        "provider_id": provider_id,
+        "subject": subject,
+    })
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn add_role_members_emits_one_record_per_new_member_with_role_and_member(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let role = fx.create_role("analyst").await;
+    let member_role = fx.create_role("reviewer").await;
+    let alice = user("alice");
+    fx.user(&alice, "Alice").await;
+    fx.listen().await;
+
+    Server::add_role_members(
+        fx.ctx.clone(),
+        fx.caller(&user("adder")),
+        role.id,
+        AddRoleMembersRequest {
+            members: vec![
+                RoleMemberRef::User { id: alice.clone() },
+                RoleMemberRef::Role { id: member_role.id },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(3).await;
+    let authz = authz_record(&records, "manage_role_assignments");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([role_snapshot(&role)]));
+
+    let added = records_for(&records, |record| {
+        record["operation"] == "role_member_added"
+    });
+    assert_eq!(added.len(), 2);
+    assert_eq!(added[0]["record_type"], "operation");
+    assert_eq!(added[0]["outcome"], "success");
+    assert_eq!(added[0]["context"]["role"], role_snapshot(&role));
+    assert_eq!(added[0]["context"]["member"], user_member_snapshot(&alice));
+    assert!(
+        added[0]["context"]["member"].get("email").is_none(),
+        "default config carries no user email"
+    );
+    assert!(
+        added[0]["context"]["member"].get("display_name").is_none(),
+        "default config carries no user display name"
+    );
+    assert_eq!(added[1]["record_type"], "operation");
+    assert_eq!(added[1]["outcome"], "success");
+    assert_eq!(added[1]["context"]["role"], role_snapshot(&role));
+    assert_eq!(added[1]["context"]["member"], role_snapshot(&member_role));
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn readding_an_existing_member_emits_only_the_authorization_record(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let role = fx.create_role("analyst").await;
+    let alice = user("alice");
+    fx.user(&alice, "Alice").await;
+    fx.listen().await;
+
+    let request = || AddRoleMembersRequest {
+        members: vec![RoleMemberRef::User { id: alice.clone() }],
+    };
+    Server::add_role_members(
+        fx.ctx.clone(),
+        fx.caller(&user("adder")),
+        role.id,
+        request(),
+    )
+    .await
+    .unwrap();
+    let first = fx.logs.wait_for_count(2).await;
+    assert_eq!(
+        records_for(&first, |record| record["operation"] == "role_member_added").len(),
+        1
+    );
+
+    Server::add_role_members(
+        fx.ctx.clone(),
+        fx.caller(&user("adder")),
+        role.id,
+        request(),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(3).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        3,
+        "re-adding an existing member must emit only the authorization record: {records:#?}"
+    );
+    let authz = records_for(&records, |record| {
+        record["record_type"] == "authorization"
+            && record["actions"][0]["action_name"] == "manage_role_assignments"
+    });
+    assert_eq!(authz.len(), 2);
+    let added = records_for(&records, |record| {
+        record["operation"] == "role_member_added"
+    });
+    assert_eq!(added.len(), 1);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn remove_role_member_parses_before_authorizing_and_emits_removed(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let role = fx.create_role("analyst").await;
+    let alice = user("alice");
+    fx.user(&alice, "Alice").await;
+    fx.listen().await;
+    Server::add_role_members(
+        fx.ctx.clone(),
+        fx.caller(&user("adder")),
+        role.id,
+        AddRoleMembersRequest {
+            members: vec![RoleMemberRef::User { id: alice.clone() }],
+        },
+    )
+    .await
+    .unwrap();
+    let baseline = fx.logs.wait_for_count(2).await;
+
+    let err = Server::remove_role_member(
+        fx.ctx.clone(),
+        fx.caller(&user("remover")),
+        role.id,
+        RoleMemberType::Role,
+        "not-a-uuid".to_string(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, 400);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        fx.logs.records().len(),
+        baseline.len(),
+        "a malformed member id must emit no audit record: {:#?}",
+        fx.logs.records()
+    );
+
+    Server::remove_role_member(
+        fx.ctx.clone(),
+        fx.caller(&user("remover")),
+        role.id,
+        RoleMemberType::User,
+        alice.to_string(),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(baseline.len() + 2).await;
+    let removal_records = &records[baseline.len()..];
+    let authz = authz_record(removal_records, "manage_role_assignments");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["actions"][0]["principals"],
+        json!([user_member_snapshot(&alice)])
+    );
+    assert_eq!(authz["identities"], json!([role_snapshot(&role)]));
+
+    let removed = records_for(removal_records, |record| {
+        record["operation"] == "role_member_removed"
+    });
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["record_type"], "operation");
+    assert_eq!(removed[0]["outcome"], "success");
+    assert_eq!(removed[0]["context"]["role"], role_snapshot(&role));
+    assert_eq!(
+        removed[0]["context"]["member"],
+        user_member_snapshot(&alice)
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn role_membership_attempt_carries_principals_and_role_identity(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let role = fx.create_role("analyst").await;
+    let member_role = fx.create_role("reviewer").await;
+    let assumed_role = fx.create_role("operator").await;
+    let alice = user("alice");
+    fx.user(&alice, "Alice").await;
+    fx.listen().await;
+
+    let mut caller =
+        RequestMetadata::test_user_assumed_role(user("operator-user"), assumed_role.id);
+    caller.with_project_id(fx.project_id.clone());
+    Server::add_role_members(
+        fx.ctx.clone(),
+        caller,
+        role.id,
+        AddRoleMembersRequest {
+            members: vec![
+                RoleMemberRef::User { id: alice.clone() },
+                RoleMemberRef::Role { id: member_role.id },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(3).await;
+    let authz = authz_record(&records, "manage_role_assignments");
+    assert_eq!(
+        authz["actions"][0]["action_name"],
+        "manage_role_assignments"
+    );
+    assert_eq!(
+        authz["actions"][0]["principals"],
+        json!([user_member_snapshot(&alice), role_snapshot(&member_role),])
+    );
+    assert_eq!(
+        authz["identities"][0],
+        json!({
+            "role": role.id.to_string(),
+            "provider_id": role.provider_id.to_string(),
+            "source_id": role.source_id.to_string(),
+            "display_name": "analyst",
+        })
+    );
+    assert_eq!(authz["actor"]["actor_type"], "assumed_role");
+    assert_eq!(
+        authz["actor"]["assumed_role"]["role_id"],
+        assumed_role.id.to_string()
+    );
+    assert_eq!(authz["actor"]["assumed_role"]["display_name"], "operator");
 }

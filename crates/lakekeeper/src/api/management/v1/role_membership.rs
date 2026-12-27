@@ -72,20 +72,27 @@ use crate::{
         iceberg::{types::PageToken, v1::PaginationQuery},
         management::v1::ApiServer,
     },
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, RoleMembershipContextRecord, RoleSubjectRecord,
+        SubjectRecord,
+        identity::{actor_origin, emit_operation, resolve_principals},
+    },
     request_metadata::RequestMetadata,
     service::{
         ArcProjectId, ArcRole, ArcRoleIdent, CachePolicy, CatalogListRolesByIdFilter,
         CatalogRoleAssignmentOps, CatalogRoleMember, CatalogRoleOps, CatalogStore,
-        ManagedRoleImmutable, Result, RoleId, RoleMemberKind, RoleMembershipEntry, SecretStore,
-        State, SystemRoleMemberRolesNotSupported, SystemRoleMembershipRequiresInstanceAdmin,
-        UserId, UserMembershipEntry,
+        ManagedRoleImmutable, Result, Role, RoleId, RoleMemberKind, RoleMembershipEntry,
+        SecretStore, State, SystemRoleMemberRolesNotSupported,
+        SystemRoleMembershipRequiresInstanceAdmin, UserId, UserMembershipEntry,
         authz::{
-            AuthZError, AuthZProjectOps, AuthZRoleOps, AuthZUserOps, Authorizer,
+            ActionDescriptor, AuthZError, AuthZProjectOps, AuthZRoleOps, AuthZUserOps, Authorizer,
             CatalogProjectAction, CatalogRoleAction, CatalogUserAction, ManagesRoleAssignments,
             RoleAssignmentFilter, RoleAssignmentRow, UserOrRoleId,
         },
         events::{
-            APIEventContext, AuthorizationFailureSource, delegate_authorization_failure_source,
+            APIEventContext, AuthorizationFailureSource, CatalogStoreReader, EventDispatcher,
+            context::{APIEventActions, ActionContextKey},
+            delegate_authorization_failure_source,
         },
     },
 };
@@ -368,6 +375,112 @@ fn parse_member(r#type: RoleMemberType, id: &str) -> Result<UserOrRoleId> {
         RoleMemberType::User => UserOrRoleId::User(UserId::try_from(id.to_string())?),
         RoleMemberType::Role => UserOrRoleId::Role(RoleId::from_str_or_bad_request(id)?),
     })
+}
+
+/// Event action wrapper for role membership writes. It carries the wire name
+/// [`CatalogRoleAction::ManageRoleAssignments`] and the request's members as `principals`.
+#[derive(Debug)]
+pub(crate) struct RoleMembershipAction {
+    pub(crate) principals: Vec<UserOrRoleId>,
+}
+
+impl APIEventActions for RoleMembershipAction {
+    fn event_actions(&self) -> Vec<ActionDescriptor> {
+        vec![
+            ActionDescriptor::builder()
+                .action_name(CatalogRoleAction::ManageRoleAssignments.as_wire())
+                .context(ActionContextKey::Principals(
+                    self.principals
+                        .iter()
+                        .map(SubjectRecord::from_user_or_role)
+                        .collect(),
+                ))
+                .build(),
+        ]
+    }
+}
+
+/// Apply a role-membership add through the active membership backend and return the members
+/// that changed. The catalog arm reports the rows it added; the OpenFGA arm cannot report
+/// whether a member was already present and returns every requested member.
+async fn apply_add_role_members<A: Authorizer, C: CatalogStore>(
+    authorizer: &A,
+    request_metadata: &RequestMetadata,
+    project_id: &ArcProjectId,
+    role_id: RoleId,
+    subjects: &[UserOrRoleId],
+    catalog_state: C::State,
+) -> Result<Vec<UserOrRoleId>> {
+    match authorizer.role_assignments() {
+        None => {
+            let mut user_ids = Vec::new();
+            let mut role_ids = Vec::new();
+            for subject in subjects {
+                match subject {
+                    UserOrRoleId::User(user_id) => user_ids.push(user_id.clone()),
+                    UserOrRoleId::Role(role_id) => role_ids.push(*role_id),
+                }
+            }
+            let (user_result, role_result) = C::add_role_members_mixed_and_invalidate(
+                project_id,
+                role_id,
+                &user_ids,
+                &role_ids,
+                catalog_state,
+            )
+            .await?;
+            Ok(user_result
+                .added
+                .into_iter()
+                .map(UserOrRoleId::User)
+                .chain(role_result.added.into_iter().map(UserOrRoleId::Role))
+                .collect())
+        }
+        Some(capability) => {
+            // Id-only: no per-member role resolution (which would be N round-trips
+            // and would wrongly 404 an as-yet-unprovisioned role member — the
+            // managing-authorizer path tolerates that for users too).
+            let assignments: Vec<(UserOrRoleId, RoleId)> =
+                subjects.iter().map(|s| (s.clone(), role_id)).collect();
+            capability
+                .add_role_assignments(request_metadata, project_id.clone(), &assignments)
+                .await
+                .map_err(ErrorModel::from)?;
+            Ok(subjects.to_vec())
+        }
+    }
+}
+
+/// Emit one completed-operation record per changed member of `role`, resolving the member
+/// snapshots best-effort from the catalog.
+async fn emit_role_member_records<C: CatalogStore>(
+    request_metadata: &RequestMetadata,
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    role: &Role,
+    changed: &[UserOrRoleId],
+    operation: AuditOperation,
+    message: &'static str,
+) {
+    if changed.is_empty() || !crate::audit::enabled() {
+        return;
+    }
+    let reader = CatalogStoreReader::<C>::new(catalog_state);
+    let members = resolve_principals(Some(&reader), request_metadata, changed).await;
+    let role_snapshot = RoleSubjectRecord::from_role(role);
+    let origin = actor_origin(request_metadata, Some(&reader), true).await;
+    for member in members {
+        emit_operation(
+            dispatcher,
+            operation.as_wire(),
+            origin.clone(),
+            RoleMembershipContextRecord {
+                role: role_snapshot.clone(),
+                member,
+            },
+            message,
+        );
+    }
 }
 
 /// The rule `reject_system_role_membership` refused a write for. Carries the
@@ -817,25 +930,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<AddRoleMembersResponse> {
         let project_id = request_metadata.require_project_id(None)?;
         let authorizer = context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
-        let event_ctx = APIEventContext::for_role(
-            request_metadata.into(),
-            context.v1_state.events.clone(),
-            role_id,
-            CatalogRoleAction::ManageRoleAssignments,
-        );
-        let role = C::get_role_by_id_cache_aware(
-            &project_id,
-            role_id,
-            CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
-        )
-        .await;
         // Dedup on the typed identifier so a member named twice (the request is
         // already typed, so no string-spelling ambiguity remains) collapses to one
         // echoed row. Order preserved. Computed before the authorization decision
-        // because the system-role guard below needs it and is part of that decision
-        // — it reads only the request, so it performs no work the guards would not.
+        // because the action context, the system-role guard below and the OpenFGA
+        // write all use it — it reads only the request.
         let mut seen = std::collections::HashSet::new();
         let mut subjects: Vec<UserOrRoleId> = Vec::new();
         for member in &request.members {
@@ -847,6 +948,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let adds_role_member = subjects
             .iter()
             .any(|subject| matches!(subject, UserOrRoleId::Role(_)));
+
+        let event_ctx = APIEventContext::for_role(
+            request_metadata.into(),
+            context.v1_state.events.clone(),
+            role_id,
+            RoleMembershipAction {
+                principals: subjects.clone(),
+            },
+        );
+        let role = C::get_role_by_id_cache_aware(
+            &project_id,
+            role_id,
+            CachePolicy::Skip,
+            catalog_state.clone(),
+        )
+        .await;
 
         // Both membership guards are decided here rather than after the emit: they
         // are pure reads, and the authorizer having allowed the action makes them
@@ -867,46 +984,37 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             reject_provider_owned_membership::<_, ManagedRoleImmutable>(&authorizer, &role)?;
             reject_system_role_membership(&role, event_ctx.request_metadata(), adds_role_member)
                 .map_err(AuthZError::from)?;
-            Ok(())
+            Ok(role)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |role: &ArcRole| {
+                vec![IdentitySnapshotRecord::Role(RoleSubjectRecord::from_role(
+                    role,
+                ))]
+            },
+        )?;
 
-        match authorizer.role_assignments() {
-            None => {
-                let mut user_ids = Vec::new();
-                let mut role_ids = Vec::new();
-                for subject in &subjects {
-                    match subject {
-                        UserOrRoleId::User(user_id) => user_ids.push(user_id.clone()),
-                        UserOrRoleId::Role(role_id) => role_ids.push(*role_id),
-                    }
-                }
-                C::add_role_members_mixed_and_invalidate(
-                    &project_id,
-                    role_id,
-                    &user_ids,
-                    &role_ids,
-                    context.v1_state.catalog,
-                )
-                .await?;
-            }
-            Some(capability) => {
-                // Id-only: no per-member role resolution (which would be N round-trips
-                // and would wrongly 404 an as-yet-unprovisioned role member — the
-                // managing-authorizer path tolerates that for users too).
-                let assignments: Vec<(UserOrRoleId, RoleId)> =
-                    subjects.iter().map(|s| (s.clone(), role_id)).collect();
-                capability
-                    .add_role_assignments(
-                        event_ctx.request_metadata(),
-                        project_id.clone(),
-                        &assignments,
-                    )
-                    .await
-                    .map_err(ErrorModel::from)?;
-            }
-        }
+        let changed = apply_add_role_members::<A, C>(
+            &authorizer,
+            event_ctx.request_metadata(),
+            &project_id,
+            role_id,
+            &subjects,
+            catalog_state.clone(),
+        )
+        .await?;
+        emit_role_member_records::<C>(
+            event_ctx.request_metadata(),
+            event_ctx.dispatcher(),
+            catalog_state,
+            &role,
+            &changed,
+            AuditOperation::RoleMemberAdded,
+            "Role member added",
+        )
+        .await;
 
         Ok(AddRoleMembersResponse {
             members: subjects.into_iter().map(RoleMemberRef::from).collect(),
@@ -923,19 +1031,23 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         member_id: String,
     ) -> Result<()> {
         let project_id = request_metadata.require_project_id(None)?;
+        let subject = parse_member(member_type, &member_id)?;
         let authorizer = context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_role(
             request_metadata.into(),
             context.v1_state.events.clone(),
             role_id,
-            CatalogRoleAction::ManageRoleAssignments,
+            RoleMembershipAction {
+                principals: vec![subject.clone()],
+            },
         );
         let role = C::get_role_by_id_cache_aware(
             &project_id,
             role_id,
             CachePolicy::Skip,
-            context.v1_state.catalog.clone(),
+            catalog_state.clone(),
         )
         .await;
         // Both guards are part of the authorization decision — see `add_role_members`.
@@ -952,29 +1064,37 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             reject_provider_owned_membership::<_, ManagedRoleImmutable>(&authorizer, &role)?;
             reject_system_role_membership(&role, event_ctx.request_metadata(), false)
                 .map_err(AuthZError::from)?;
-            Ok(())
+            Ok(role)
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, role) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |role: &ArcRole| {
+                vec![IdentitySnapshotRecord::Role(RoleSubjectRecord::from_role(
+                    role,
+                ))]
+            },
+        )?;
 
-        let subject = parse_member(member_type, &member_id)?;
-        match authorizer.role_assignments() {
-            None => match subject {
+        let changed: Vec<UserOrRoleId> = match authorizer.role_assignments() {
+            None => match &subject {
                 UserOrRoleId::User(user_id) => {
-                    C::remove_user_role_assignments_and_invalidate(
+                    let result = C::remove_user_role_assignments_and_invalidate(
                         role_id,
-                        &[user_id],
-                        context.v1_state.catalog,
+                        std::slice::from_ref(user_id),
+                        catalog_state.clone(),
                     )
                     .await?;
+                    result.removed.into_iter().map(UserOrRoleId::User).collect()
                 }
                 UserOrRoleId::Role(member_role_id) => {
-                    C::remove_role_members_and_invalidate(
+                    let result = C::remove_role_members_and_invalidate(
                         role_id,
-                        &[member_role_id],
-                        context.v1_state.catalog,
+                        &[*member_role_id],
+                        catalog_state.clone(),
                     )
                     .await?;
+                    result.removed.into_iter().map(UserOrRoleId::Role).collect()
                 }
             },
             Some(capability) => {
@@ -986,12 +1106,23 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                     .remove_role_assignments(
                         event_ctx.request_metadata(),
                         project_id.clone(),
-                        &[(subject, role_id)],
+                        &[(subject.clone(), role_id)],
                     )
                     .await
                     .map_err(AuthorizationFailureSource::into_error_model)?;
+                vec![subject]
             }
-        }
+        };
+        emit_role_member_records::<C>(
+            event_ctx.request_metadata(),
+            event_ctx.dispatcher(),
+            catalog_state,
+            &role,
+            &changed,
+            AuditOperation::RoleMemberRemoved,
+            "Role member removed",
+        )
+        .await;
         Ok(())
     }
 
