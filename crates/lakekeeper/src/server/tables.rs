@@ -84,8 +84,8 @@ use crate::{
     service::{
         ArcResolvedWarehouse, AuthZTableInfo, CONCURRENT_UPDATE_ERROR_TYPE, CachePolicy,
         CatalogIdempotencyOps, CatalogStore, CatalogTableOps, CatalogTabularOps,
-        LoadTableResponse as CatalogLoadTableResult, NamedEntity, ResolvedWarehouse, State,
-        TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo, TabularId,
+        LoadTableResponse as CatalogLoadTableResult, NamedEntity, NamespaceId, ResolvedWarehouse,
+        State, TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo, TabularId,
         TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
@@ -98,11 +98,11 @@ use crate::{
             DecidedAuthorization,
             context::{ResolvedNamespace, ResolvedTable, authz_to_error_no_audit},
         },
-        idempotency::{IdempotencyCheck, IdempotencyInfo},
+        idempotency::{IdempotencyCheck, IdempotencyInfo, IdempotencyKey},
         requested_objects::{
-            RequestedLoadChain, TableDecisionScope, TargetTags, WarehouseDecisionScope,
-            resolve_created_table, resolve_found_tabular_in_warehouse, resolve_load_chain,
-            resolve_table_batch_by_name, resolve_table_by_name,
+            NamespaceDecisionScope, RequestedLoadChain, TableDecisionScope, TargetTags,
+            WarehouseDecisionScope, resolve_created_table, resolve_found_tabular_in_warehouse,
+            resolve_load_chain, resolve_table_batch_by_name, resolve_table_by_name,
         },
         secrets::SecretStore,
         tasks::{
@@ -231,6 +231,152 @@ pub(crate) async fn emit_table_operation<C: CatalogStore>(
     emit_operation(dispatcher, operation.as_wire(), origin, context, message);
 }
 
+/// Snapshot of the namespace a register decision opened.
+fn register_namespace_identity(
+    scope: &NamespaceDecisionScope,
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(
+        ResourceSnapshotRecord::from_namespace_hierarchy_arc(scope.warehouse(), scope.namespace()),
+    )]
+}
+
+/// Snapshot of the table a drop decision opened.
+fn table_drop_identity(scope: &TableDecisionScope) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(
+        ResourceSnapshotRecord::from_table(scope.warehouse(), scope.tabular()),
+    )]
+}
+
+/// Emit `table_registered` for the table a register committed.
+async fn emit_table_registered_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    resource: ResourceSnapshotRecord,
+) {
+    if !crate::audit::enabled() {
+        return;
+    }
+    emit_table_operation::<C>(
+        dispatcher,
+        catalog_state,
+        request_metadata,
+        AuditOperation::TableRegistered,
+        ResourceChangeContextRecord {
+            resource,
+            previous: None,
+            requested: None,
+        },
+        "Table registered",
+    )
+    .await;
+}
+
+/// Emit `table_deleted` for the table a drop deleted.
+async fn emit_table_deleted_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    resource: ResourceSnapshotRecord,
+) {
+    if !crate::audit::enabled() {
+        return;
+    }
+    emit_table_operation::<C>(
+        dispatcher,
+        catalog_state,
+        request_metadata,
+        AuditOperation::TableDeleted,
+        ResourceChangeContextRecord {
+            resource,
+            previous: None,
+            requested: None,
+        },
+        "Table deleted",
+    )
+    .await;
+}
+
+/// Log the table a register with overwrite replaced, keeping its metadata file findable.
+fn log_overwrite_replacement(
+    warehouse_id: WarehouseId,
+    table_ident: &TableIdent,
+    previous_table: &TableInfo,
+    table_id: TableId,
+    metadata_location: &Location,
+    table_location: &Location,
+) {
+    tracing::info!(
+        warehouse_id = %warehouse_id,
+        table = %table_ident,
+        previous_table_id = %previous_table.tabular_id,
+        previous_metadata_location = previous_table.metadata_location.as_ref().map(tracing::field::display),
+        previous_table_location = %previous_table.location,
+        table_id = %table_id,
+        metadata_location = %metadata_location,
+        table_location = %table_location,
+        "Register with overwrite replaced an existing table"
+    );
+}
+
+/// The idempotency record a register claims in its transaction.
+fn register_idempotency_info(key: IdempotencyKey) -> IdempotencyInfo {
+    IdempotencyInfo::builder()
+        .key(key)
+        .endpoint(EndpointFlat::CatalogV1RegisterTable)
+        .http_status(StatusCode::OK)
+        .build()
+}
+
+/// Creates the registered table in the authorizer and reports whether the overwritten table's
+/// authorizer entry must be removed after commit.
+async fn create_registered_table_in_authorizer<A: Authorizer>(
+    authorizer: &A,
+    request_metadata: &RequestMetadata,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    namespace_id: NamespaceId,
+    previous_table_to_drop: Option<&TableInfo>,
+) -> Result<bool> {
+    if previous_table_to_drop.is_some_and(|previous| previous.tabular_id == table_id) {
+        return Ok(false);
+    }
+    authorizer
+        .create_table(request_metadata, warehouse_id, table_id, namespace_id)
+        .await?;
+    Ok(previous_table_to_drop.is_some())
+}
+
+/// Validate the identifier a drop table request names.
+fn validate_drop_table_parameters(table: &TableIdent) -> Result<()> {
+    // Deny a "+" in in table name, since some clients (spark, trino) encode space as "+" in URLs and supporting
+    // space is more important. Other clients properly encode space as "%20".
+    if table.name.contains('+') {
+        return Err(ErrorModel::bad_request(
+            "Table name cannot contain '+' character.",
+            "InvalidTableName",
+            None,
+        )
+        .into());
+    }
+    validate_table_or_view_ident(table)
+}
+
+/// Best-effort authorizer cleanup for a hard-deleted table, after commit.
+async fn cleanup_hard_deleted_table<A: Authorizer>(
+    authorizer: &A,
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+) {
+    authorizer
+        .delete_table(warehouse_id, table_id)
+        .await
+        .inspect_err(|e| {
+            tracing::error!(?e, "Failed to delete table from authorizer: {}", e.error);
+        })
+        .ok();
+}
+
 #[async_trait::async_trait]
 impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     crate::api::iceberg::v1::tables::TablesService<State<A, C, S>> for CatalogServer<C, A, S>
@@ -338,7 +484,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     }
 
     /// Register a table in the given namespace using given metadata file location
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)] // Register stages share event context, transaction and response.
     async fn register_table(
         parameters: NamespaceParameters,
         request: RegisterTableRequest,
@@ -448,14 +594,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .await;
         let (event_ctx, namespace_scope) = event_ctx.record_decided_authorization_with_identity(
             Ok(DecidedAuthorization::new(action, authz_result)),
-            |scope| {
-                vec![IdentitySnapshotRecord::Resource(
-                    ResourceSnapshotRecord::from_namespace_hierarchy_arc(
-                        scope.warehouse(),
-                        scope.namespace(),
-                    ),
-                )]
-            },
+            register_namespace_identity,
         )?;
         let warehouse_scope = namespace_scope.to_warehouse_scope();
         let namespace = namespace_scope.namespace();
@@ -504,8 +643,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         } else {
             None
         };
-        let catalog_state = state.v1_state.catalog.clone();
-        let mut t_write = C::Transaction::begin_write(catalog_state.clone()).await?;
+        let mut t_write = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
         if let Some(previous_table_to_drop) = &previous_table_to_drop {
             // `force = false` even where the drop was authorized as forced: protection holds.
             let _previous_table_location = C::drop_tabular(
@@ -539,30 +677,19 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await?;
         // Insert idempotency key in the same transaction.
-        let idempotency = idempotency_key.map(|key| {
-            IdempotencyInfo::builder()
-                .key(key)
-                .endpoint(EndpointFlat::CatalogV1RegisterTable)
-                .http_status(StatusCode::OK)
-                .build()
-        });
+        let idempotency = idempotency_key.map(register_idempotency_info);
         let mut t_write =
             claim_idempotency_key::<C>(t_write, warehouse_id, idempotency.as_ref()).await?;
 
-        let mut auth_needs_delete = false;
-        // Delete the previous table from authorizer if it exists and differs from the new one
-        if let Some(previous_table_to_drop) = &previous_table_to_drop {
-            if previous_table_to_drop.tabular_id != tabular_id {
-                auth_needs_delete = true;
-                authorizer
-                    .create_table(request_metadata, warehouse_id, tabular_id, namespace_id)
-                    .await?;
-            }
-        } else {
-            authorizer
-                .create_table(request_metadata, warehouse_id, tabular_id, namespace_id)
-                .await?;
-        }
+        let auth_needs_delete = create_registered_table_in_authorizer(
+            &authorizer,
+            request_metadata,
+            warehouse_id,
+            tabular_id,
+            namespace_id,
+            previous_table_to_drop.as_ref(),
+        )
+        .await?;
 
         // Outside the branches above on purpose. Re-registering over a table that keeps
         // its id runs no create hook, and the drop above already took that table's grants
@@ -583,16 +710,13 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         // Keeps the replaced metadata file findable, so an operator can register it back.
         if let Some(previous_table) = &previous_table_to_drop {
-            tracing::info!(
-                warehouse_id = %warehouse_id,
-                table = %table_ident,
-                previous_table_id = %previous_table.tabular_id,
-                previous_metadata_location = previous_table.metadata_location.as_ref().map(tracing::field::display),
-                previous_table_location = %previous_table.location,
-                table_id = %tabular_id,
-                metadata_location = %metadata_location,
-                table_location = %table_location,
-                "Register with overwrite replaced an existing table"
+            log_overwrite_replacement(
+                warehouse_id,
+                &table_ident,
+                previous_table,
+                tabular_id,
+                &metadata_location,
+                &table_location,
             );
         }
 
@@ -637,21 +761,13 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             resource_snapshot.clone(),
         );
 
-        if crate::audit::enabled() {
-            emit_table_operation::<C>(
-                &grant_dispatcher,
-                catalog_state,
-                grant_request_metadata.as_ref(),
-                AuditOperation::TableRegistered,
-                ResourceChangeContextRecord {
-                    resource: resource_snapshot,
-                    previous: None,
-                    requested: None,
-                },
-                "Table registered",
-            )
-            .await;
-        }
+        emit_table_registered_operation::<C>(
+            &grant_dispatcher,
+            state.v1_state.catalog.clone(),
+            grant_request_metadata.as_ref(),
+            resource_snapshot,
+        )
+        .await;
 
         let table = resolve_created_table(
             &state.v1_state,
@@ -853,7 +969,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)] // Drop stages share resolution, delete-profile transaction and cleanup.
     /// Drop a table from the catalog
     async fn drop_table(
         parameters: TableParameters,
@@ -867,19 +983,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         // ------------------- VALIDATIONS -------------------
         let TableParameters { prefix, table } = &parameters;
         let warehouse_id = require_warehouse_id(prefix.as_ref())?;
-
-        // Deny a "+" in in table name, since some clients (spark, trino) encode space as "+" in URLs and supporting
-        // space is more important. Other clients properly encode space as "%20".
-        if table.name.contains('+') {
-            return Err(ErrorModel::bad_request(
-                "Table name cannot contain '+' character.",
-                "InvalidTableName",
-                None,
-            )
-            .into());
-        }
-
-        validate_table_or_view_ident(table)?;
+        validate_drop_table_parameters(table)?;
 
         // ------------------- AUDIT CONTEXT -------------------
         // Built before the idempotency check so a served replay can be audited.
@@ -920,14 +1024,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
         let authorizer = state.v1_state.authz;
-        let (event_ctx, table_scope) = event_ctx.record_authorization_result_with_identity(
-            authz_result,
-            |scope: &TableDecisionScope| {
-                vec![IdentitySnapshotRecord::Resource(
-                    ResourceSnapshotRecord::from_table(scope.warehouse(), scope.tabular()),
-                )]
-            },
-        )?;
+        let (event_ctx, table_scope) = event_ctx
+            .record_authorization_result_with_identity(authz_result, table_drop_identity)?;
         if force && table_scope.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
@@ -955,8 +1053,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .await?
             .into_result()?;
 
-        let catalog_state = state.v1_state.catalog.clone();
-        let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
+        let mut t = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
 
         let delete_profile = warehouse.tabular_delete_profile.for_drop(force);
         let project_id = &warehouse.project_id;
@@ -1038,32 +1135,16 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         // Post-commit: best-effort authz cleanup for hard deletes
         if matches!(delete_profile, TabularDeleteProfile::Hard {}) {
-            authorizer
-                .delete_table(warehouse_id, table_id)
-                .await
-                .inspect_err(|e| {
-                    tracing::error!(?e, "Failed to delete table from authorizer: {}", e.error);
-                })
-                .ok();
+            cleanup_hard_deleted_table(&authorizer, warehouse_id, table_id).await;
         }
 
-        let dispatcher = event_ctx.dispatcher().clone();
-        let request_metadata = event_ctx.request_metadata_arc();
-        if crate::audit::enabled() {
-            emit_table_operation::<C>(
-                &dispatcher,
-                catalog_state,
-                request_metadata.as_ref(),
-                AuditOperation::TableDeleted,
-                ResourceChangeContextRecord {
-                    resource: pre_delete_snapshot,
-                    previous: None,
-                    requested: None,
-                },
-                "Table deleted",
-            )
-            .await;
-        }
+        emit_table_deleted_operation::<C>(
+            event_ctx.dispatcher(),
+            state.v1_state.catalog.clone(),
+            event_ctx.request_metadata(),
+            pre_delete_snapshot,
+        )
+        .await;
 
         event_ctx.emit_table_dropped_async(DropParams {
             purge_requested,

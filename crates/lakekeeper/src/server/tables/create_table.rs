@@ -35,22 +35,93 @@ use crate::{
         tabular::{claim_idempotency_key, determine_tabular_location, file_io_if_empty},
     },
     service::{
-        AllowedFormatVersions, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogIdempotencyOps,
-        CatalogStore, CatalogTableOps, State, TableCreation, TableId, TabularId, TabularListFlags,
-        Transaction,
+        AllowedFormatVersions, ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy,
+        CatalogIdempotencyOps, CatalogStore, CatalogTableOps, NamespaceHierarchy,
+        ResolvedWarehouse, State, TableCreation, TableId, TabularId, TabularListFlags, Transaction,
         authz::{
             Authorizer, CatalogNamespaceAction, GrantResource, emit_bootstrap_grants_async,
             write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
-        events::{APIEventContext, context::ResolvedNamespace},
+        events::{APIEventContext, EventDispatcher, context::ResolvedNamespace},
         idempotency::{IdempotencyInfo, IdempotencyKey},
         requested_objects::NamespaceDecisionScope,
         secrets::SecretStore,
-        storage::{StoragePermissions, credential_revalidate_after_ms},
+        storage::{
+            StorageCredential, StoragePermissions, StorageProfile, credential_revalidate_after_ms,
+        },
         tasks::table_health_queue,
     },
 };
+
+/// Snapshot of the namespace a create-table decision opened.
+fn create_namespace_identity(
+    (warehouse, hierarchy): &(ArcResolvedWarehouse, NamespaceHierarchy),
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(
+        ResourceSnapshotRecord::from_namespace_hierarchy_arc(warehouse, hierarchy),
+    )]
+}
+
+/// Emit `table_created` for the table create committed.
+async fn emit_table_created_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    resource: ResourceSnapshotRecord,
+) {
+    if !crate::audit::enabled() {
+        return;
+    }
+    emit_table_operation::<C>(
+        dispatcher,
+        catalog_state,
+        request_metadata,
+        AuditOperation::TableCreated,
+        ResourceChangeContextRecord {
+            resource,
+            previous: None,
+            requested: None,
+        },
+        "Table created",
+    )
+    .await;
+}
+
+/// The metadata location a create writes, or `None` for a staged create.
+fn create_metadata_location(
+    storage_profile: &StorageProfile,
+    table_location: &Location,
+    request: &CreateTableRequest,
+) -> Result<Option<Location>> {
+    if request.stage_create.unwrap_or(false) {
+        return Ok(None);
+    }
+    let metadata_id = Uuid::now_v7();
+    Ok(Some(storage_profile.default_metadata_location(
+        table_location,
+        &CompressionCodec::try_from_maybe_properties(request.properties.as_ref())?,
+        metadata_id,
+        0,
+    )))
+}
+
+/// The warehouse storage secret a create uses, if one is configured.
+async fn table_storage_secret<C: CatalogStore, A: Authorizer, S: SecretStore>(
+    state: &State<A, C, S>,
+    warehouse: &ResolvedWarehouse,
+) -> Result<Option<Arc<StorageCredential>>> {
+    let Some(secret_id) = warehouse.storage_secret_id else {
+        return Ok(None);
+    };
+    Ok(Some(
+        state
+            .secrets
+            .require_storage_secret_by_id(secret_id)
+            .await?
+            .secret,
+    ))
+}
 
 /// Guard to ensure cleanup of resources if table creation fails
 struct TableCreationGuard<A: Authorizer> {
@@ -206,7 +277,7 @@ pub(super) async fn create_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
 }
 
 /// Inner function that performs the actual table creation logic
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)] // Create stages share authorization, commit and response config.
 async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     parameters: NamespaceParameters,
     request: CreateTableRequest,
@@ -265,11 +336,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
             )
             .await
             .map(NamespaceDecisionScope::into_parts),
-            |(warehouse, hierarchy)| {
-                vec![IdentitySnapshotRecord::Resource(
-                    ResourceSnapshotRecord::from_namespace_hierarchy_arc(warehouse, hierarchy),
-                )]
-            },
+            create_namespace_identity,
         )?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
@@ -292,18 +359,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         storage_profile,
     )?;
 
-    // If stage-create is true, we should not create the metadata file
-    let metadata_location = if request.stage_create.unwrap_or(false) {
-        None
-    } else {
-        let metadata_id = Uuid::now_v7();
-        Some(storage_profile.default_metadata_location(
-            &table_location,
-            &CompressionCodec::try_from_maybe_properties(request.properties.as_ref())?,
-            metadata_id,
-            0,
-        ))
-    };
+    let metadata_location = create_metadata_location(storage_profile, &table_location, &request)?;
 
     let table_metadata = create_table_request_into_table_metadata(
         table_id,
@@ -322,8 +378,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         .await?
         .into_result()?;
 
-    let catalog_state = state.v1_state.catalog.clone();
-    let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
+    let mut t = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
     let (table_info, staged_table_id) = C::create_table(
         TableCreation {
             warehouse_id: warehouse.warehouse_id,
@@ -338,17 +393,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
     let table_metadata = Arc::new(table_metadata);
 
     // We don't commit the transaction yet, first we need to write the metadata file.
-    let storage_secret = if let Some(secret_id) = warehouse.storage_secret_id {
-        let secret_state = state.v1_state.secrets;
-        Some(
-            secret_state
-                .require_storage_secret_by_id(secret_id)
-                .await?
-                .secret,
-        )
-    } else {
-        None
-    };
+    let storage_secret = table_storage_secret(&state.v1_state, warehouse).await?;
     let storage_secret_ref = storage_secret.as_deref();
 
     let file_io = file_io_if_empty(warehouse, storage_secret_ref, &table_location).await?;
@@ -496,21 +541,13 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         resource_snapshot.clone(),
     );
 
-    if crate::audit::enabled() {
-        emit_table_operation::<C>(
-            &grant_dispatcher,
-            catalog_state,
-            grant_request_metadata.as_ref(),
-            AuditOperation::TableCreated,
-            ResourceChangeContextRecord {
-                resource: resource_snapshot,
-                previous: None,
-                requested: None,
-            },
-            "Table created",
-        )
-        .await;
-    }
+    emit_table_created_operation::<C>(
+        &grant_dispatcher,
+        state.v1_state.catalog.clone(),
+        grant_request_metadata.as_ref(),
+        resource_snapshot,
+    )
+    .await;
 
     Ok(load_table_result)
 }
