@@ -15,7 +15,9 @@ use crate::{
         endpoints::EndpointFlat,
         iceberg::v1::namespace::NamespaceParameters,
     },
-    audit::ResourceSnapshotRecord,
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
+    },
     request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::{
         maybe_get_secret,
@@ -35,7 +37,7 @@ use crate::{
         },
         events::{APIEventContext, EventDispatcher, context::ResolvedNamespace},
         idempotency::IdempotencyInfo,
-        requested_objects::WarehouseDecisionScope,
+        requested_objects::{NamespaceDecisionScope, WarehouseDecisionScope},
     },
 };
 
@@ -91,6 +93,40 @@ fn validate_blob_size(field: &str, value: Option<&serde_json::Value>) -> Result<
         .into());
     }
     Ok(())
+}
+
+/// Snapshot of the namespace a create-generic-table decision opened.
+fn create_generic_table_namespace_identity(
+    scope: &NamespaceDecisionScope,
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(
+        ResourceSnapshotRecord::from_namespace_hierarchy_arc(scope.warehouse(), scope.namespace()),
+    )]
+}
+
+/// Emit `generic_table_created` for the generic table a create committed.
+async fn emit_generic_table_created_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    resource: ResourceSnapshotRecord,
+) {
+    if !crate::audit::enabled() {
+        return;
+    }
+    super::emit_generic_table_operation::<C>(
+        dispatcher,
+        catalog_state,
+        request_metadata,
+        AuditOperation::GenericTableCreated,
+        ResourceChangeContextRecord {
+            resource,
+            previous: None,
+            requested: None,
+        },
+        "Generic table created",
+    )
+    .await;
 }
 
 /// Guard to ensure cleanup of authorizer resources if generic table creation fails.
@@ -262,7 +298,7 @@ async fn authorize_location_with_files<C: CatalogStore, A: Authorizer, S: Secret
     Err(refusal.into())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)] // Create stages share authorization, authorizer writes, commit and response.
 async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     namespace: &iceberg::NamespaceIdent,
     request: &CreateGenericTableRequest,
@@ -299,7 +335,7 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
         action.clone(),
     );
 
-    let (event_ctx, namespace_scope) = event_ctx.record_authorization_result(
+    let (event_ctx, namespace_scope) = event_ctx.record_authorization_result_with_identity(
         require_namespace_by_name(
             &state.v1_state,
             &request_metadata,
@@ -309,6 +345,7 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
             action,
         )
         .await,
+        create_generic_table_namespace_identity,
     )?;
     let warehouse_scope = namespace_scope.to_warehouse_scope();
     let (warehouse, ns_hierarchy) = namespace_scope.into_parts();
@@ -416,10 +453,17 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
 
     emit_bootstrap_grants_async(
         &grant_dispatcher,
-        grant_request_metadata,
+        grant_request_metadata.clone(),
         bootstrap_grants,
-        resource_snapshot,
+        resource_snapshot.clone(),
     );
+    emit_generic_table_created_operation::<C>(
+        &grant_dispatcher,
+        state.v1_state.catalog.clone(),
+        grant_request_metadata.as_ref(),
+        resource_snapshot,
+    )
+    .await;
 
     Ok(response)
 }

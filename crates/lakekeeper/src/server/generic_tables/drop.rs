@@ -8,16 +8,20 @@ use crate::{
         iceberg::types::DropParams,
         management::v1::{DeleteKind, warehouse::TabularDeleteProfile},
     },
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
+    },
     request_metadata::RequestMetadata,
     server::{
         authorize_soft_deletion_skip, require_warehouse_id,
         tabular::claim_no_content_idempotency_key,
     },
     service::{
-        CatalogIdempotencyOps, CatalogStore, CatalogTabularOps, NamedEntity, Result, SecretStore,
-        State, TabularId, Transaction,
+        CatalogIdempotencyOps, CatalogStore, CatalogTabularOps, GenericTableInfo, NamedEntity,
+        Result, SecretStore, State, TabularId, Transaction,
         authz::{Authorizer, CatalogGenericTableAction},
-        events::{APIEventContext, context::ResolvedGenericTable},
+        events::{APIEventContext, EventDispatcher, context::ResolvedGenericTable},
+        requested_objects::WarehouseDecisionScope,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId,
             tabular_expiration_queue::{TabularExpirationPayload, TabularExpirationTask},
@@ -26,7 +30,41 @@ use crate::{
     },
 };
 
-#[allow(clippy::too_many_lines)]
+/// Snapshot of the generic table a drop decision opened.
+fn generic_table_drop_identity(
+    (warehouse, generic_table): &(WarehouseDecisionScope, GenericTableInfo),
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(
+        ResourceSnapshotRecord::from_generic_table(warehouse.warehouse(), generic_table),
+    )]
+}
+
+/// Emit `generic_table_deleted` for the generic table a drop deleted.
+async fn emit_generic_table_deleted_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    resource: ResourceSnapshotRecord,
+) {
+    if !crate::audit::enabled() {
+        return;
+    }
+    super::emit_generic_table_operation::<C>(
+        dispatcher,
+        catalog_state,
+        request_metadata,
+        AuditOperation::GenericTableDeleted,
+        ResourceChangeContextRecord {
+            resource,
+            previous: None,
+            requested: None,
+        },
+        "Generic table deleted",
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_lines)] // Drop stages share resolution, delete-profile transaction and cleanup.
 pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     parameters: GenericTableParameters,
     DropParams {
@@ -84,7 +122,8 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
         event_ctx.action().clone(),
     )
     .await;
-    let (event_ctx, (warehouse, info)) = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (warehouse, info)) = event_ctx
+        .record_authorization_result_with_identity(authz_result, generic_table_drop_identity)?;
     if force && warehouse.warehouse().tabular_delete_profile.is_soft() {
         authorize_soft_deletion_skip(
             authorizer,
@@ -96,6 +135,7 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
     }
     let warehouse = warehouse.into_warehouse();
     let generic_table_id = info.generic_table_id;
+    let pre_delete_snapshot = ResourceSnapshotRecord::from_generic_table(&warehouse, &info);
 
     let event_ctx = event_ctx.resolve(ResolvedGenericTable {
         warehouse: warehouse.clone(),
@@ -104,7 +144,8 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
     });
 
     // ------------------- DROP -------------------
-    let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
+    let catalog_state = state.v1_state.catalog.clone();
+    let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
 
     let delete_profile = warehouse.tabular_delete_profile.for_drop(force);
     let project_id = &warehouse.project_id;
@@ -206,6 +247,14 @@ pub(super) async fn drop_generic_table<C: CatalogStore, A: Authorizer + Clone, S
             })
             .ok();
     }
+
+    emit_generic_table_deleted_operation::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        pre_delete_snapshot,
+    )
+    .await;
 
     event_ctx.emit_generic_table_dropped_async(DropParams {
         purge_requested,

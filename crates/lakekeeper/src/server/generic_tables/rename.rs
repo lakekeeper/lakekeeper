@@ -7,6 +7,9 @@ use crate::{
         endpoints::EndpointFlat,
         iceberg::v1::{ApiContext, ErrorModel, Prefix, Result, TableIdent},
     },
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
+    },
     request_metadata::RequestMetadata,
     server::{
         require_warehouse_id,
@@ -19,19 +22,123 @@ use crate::{
     },
     service::{
         ArcResolvedWarehouse, CachePolicy, CatalogIdempotencyOps, CatalogStore, CatalogTabularOps,
-        GenericTableInfo, NamespaceHierarchy, SecretStore, State, TabularId, TabularListFlags,
-        Transaction,
+        GenericTableId, GenericTableInfo, GenericTabularInfo, NamespaceHierarchy, NamespaceId,
+        SecretStore, State, TabularId, TabularListFlags, Transaction,
         authz::{
             AuthZError, AuthZGenericTableOps, Authorizer, AuthzNamespaceOps,
             CatalogGenericTableAction, CatalogNamespaceAction, refusal_on,
         },
         events::{
-            APIEventContext, DecidedAuthorization,
+            APIEventContext, DecidedAuthorization, EventDispatcher,
             context::{EntityType, ResolvedGenericTable},
         },
+        idempotency::IdempotencyKey,
         requested_objects::{resolve_generic_table_by_name, resolve_namespace_by_name},
     },
 };
+
+/// The request and resolved ids a rename commits.
+struct RenameGenericTableRequestPlan<'a> {
+    warehouse: &'a ArcResolvedWarehouse,
+    warehouse_id: WarehouseId,
+    source_generic_table_id: GenericTableId,
+    source_namespace_id: NamespaceId,
+    destination_namespace_id: NamespaceId,
+    source: &'a TableIdent,
+    destination: &'a TableIdent,
+    move_destination: Option<&'a Arc<Vec<String>>>,
+    idempotency_key: Option<IdempotencyKey>,
+}
+
+/// The pre-change identity and requested destination details a rename record needs.
+struct RenameGenericTableOperationState {
+    previous: ResourceSnapshotRecord,
+    source_canonical_ident: TableIdent,
+    destination_namespace_levels: Vec<String>,
+    requested_name: String,
+    is_move: bool,
+}
+
+impl RenameGenericTableOperationState {
+    fn new(
+        warehouse: &ArcResolvedWarehouse,
+        destination_namespace: &NamespaceHierarchy,
+        source_generic_table: &GenericTableInfo,
+        requested_name: &str,
+        is_move: bool,
+    ) -> Self {
+        Self {
+            previous: ResourceSnapshotRecord::from_generic_table(warehouse, source_generic_table),
+            source_canonical_ident: source_generic_table.canonical_ident.clone(),
+            destination_namespace_levels: destination_namespace
+                .canonical_ident()
+                .iter()
+                .cloned()
+                .collect(),
+            requested_name: requested_name.to_owned(),
+            is_move,
+        }
+    }
+
+    /// Emit the rename or move record when the stored identity changed.
+    async fn emit<C: CatalogStore>(
+        self,
+        dispatcher: &EventDispatcher,
+        catalog_state: C::State,
+        request_metadata: &RequestMetadata,
+        warehouse: &ArcResolvedWarehouse,
+        renamed_generic_table: &GenericTabularInfo,
+    ) {
+        if self.source_canonical_ident == renamed_generic_table.canonical_ident
+            || !crate::audit::enabled()
+        {
+            return;
+        }
+        let resource = ResourceSnapshotRecord::from_generic_table(warehouse, renamed_generic_table);
+        let requested =
+            ResourceSnapshotRecord::from_generic_table(warehouse, renamed_generic_table)
+                .with_name(self.requested_name)
+                .with_namespace(self.destination_namespace_levels);
+        let (operation, message) = if self.is_move {
+            (AuditOperation::GenericTableMoved, "Generic table moved")
+        } else {
+            (AuditOperation::GenericTableRenamed, "Generic table renamed")
+        };
+        super::emit_generic_table_operation::<C>(
+            dispatcher,
+            catalog_state,
+            request_metadata,
+            operation,
+            ResourceChangeContextRecord {
+                resource,
+                previous: Some(self.previous),
+                requested: Some(requested),
+            },
+            message,
+        )
+        .await;
+    }
+}
+
+/// Snapshots of the source generic table and destination namespace a rename decision opened.
+fn rename_generic_table_identity(
+    (warehouse, destination_namespace, source_generic_table): &(
+        ArcResolvedWarehouse,
+        NamespaceHierarchy,
+        GenericTableInfo,
+    ),
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![
+        IdentitySnapshotRecord::Resource(ResourceSnapshotRecord::from_generic_table(
+            warehouse,
+            source_generic_table,
+        )),
+        IdentitySnapshotRecord::Resource(ResourceSnapshotRecord::from_namespace_hierarchy_arc(
+            warehouse,
+            destination_namespace,
+        )),
+    ]
+}
 
 pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     prefix: Option<Prefix>,
@@ -76,7 +183,7 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
         }
     }
 
-    let authorizer = &state.v1_state.authz;
+    let authorizer = state.v1_state.authz.clone();
 
     let decided = authorize_rename_generic_table(
         &request_metadata,
@@ -88,8 +195,16 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
     )
     .await;
 
-    let (event_ctx, (warehouse, destination_namespace, source_info)) =
-        event_ctx.record_decided_authorization(decided)?;
+    let (event_ctx, (warehouse, destination_namespace, source_info)) = event_ctx
+        .record_decided_authorization_with_identity(decided, rename_generic_table_identity)?;
+    let is_move = matches!(event_ctx.action(), CatalogGenericTableAction::Move { .. });
+    let operation = RenameGenericTableOperationState::new(
+        &warehouse,
+        &destination_namespace,
+        &source_info,
+        &destination.name,
+        is_move,
+    );
 
     let source_id = source_info.generic_table_id;
     let source_namespace_id = source_info.namespace_id;
@@ -104,33 +219,76 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
         return Ok(());
     }
 
-    ensure_rename_stays_in_namespace(
-        move_destination.as_ref(),
-        source_namespace_id,
-        destination_namespace_id,
-    )?;
-    let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
-    let renamed = C::rename_tabular(
+    let plan = RenameGenericTableRequestPlan {
+        warehouse: &warehouse,
         warehouse_id,
-        TabularId::GenericTable(source_id),
+        source_generic_table_id: source_id,
         source_namespace_id,
         destination_namespace_id,
-        &source,
-        &destination,
+        source: &source,
+        destination: &destination,
+        move_destination: move_destination.as_ref(),
+        idempotency_key,
+    };
+    let catalog_state = state.v1_state.catalog.clone();
+    rename_generic_table_and_commit::<C, A>(
+        &authorizer,
+        event_ctx.request_metadata(),
+        event_ctx.dispatcher(),
+        catalog_state,
+        &plan,
+        operation,
+    )
+    .await?;
+
+    event_ctx.emit_generic_table_renamed_async(destination_namespace.namespace, Arc::new(request));
+
+    Ok(())
+}
+
+/// Commit the rename `plan` describes and emit its operation record.
+async fn rename_generic_table_and_commit<C: CatalogStore, A: Authorizer>(
+    authorizer: &A,
+    request_metadata: &RequestMetadata,
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    plan: &RenameGenericTableRequestPlan<'_>,
+    operation: RenameGenericTableOperationState,
+) -> Result<()> {
+    ensure_rename_stays_in_namespace(
+        plan.move_destination,
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
+    )?;
+    let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
+    let renamed = C::rename_tabular(
+        plan.warehouse_id,
+        TabularId::GenericTable(plan.source_generic_table_id),
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
+        plan.source,
+        plan.destination,
         t.transaction(),
     )
     .await?;
     // The statement pins the destination to the id passed above, so this holds by
     // construction. Kept as the invariant it asserts: nothing may land the tabular in a
     // namespace the request was not authorized against.
-    ensure_authorized_destination(destination_namespace_id, renamed.namespace_id())?;
+    ensure_authorized_destination(plan.destination_namespace_id, renamed.namespace_id())?;
+    let renamed_generic_table = renamed.into_generic_table_info().ok_or_else(|| {
+        ErrorModel::internal(
+            "Renamed tabular is not a generic table",
+            "UnexpectedTabularInResponse",
+            None,
+        )
+    })?;
 
     // Claims the key in the same transaction as the rename, so a committed key
     // always implies a committed rename.
     let t = claim_no_content_idempotency_key::<C>(
         t,
-        warehouse_id,
-        idempotency_key,
+        plan.warehouse_id,
+        plan.idempotency_key,
         EndpointFlat::GenericTableV1RenameGenericTable,
     )
     .await?;
@@ -141,15 +299,23 @@ pub(super) async fn rename_generic_table<C: CatalogStore, A: Authorizer + Clone,
     commit_rename_with_reparent::<C, A>(
         t,
         authorizer,
-        event_ctx.request_metadata(),
-        warehouse_id,
-        TabularId::GenericTable(source_id),
-        source_namespace_id,
-        destination_namespace_id,
+        request_metadata,
+        plan.warehouse_id,
+        TabularId::GenericTable(plan.source_generic_table_id),
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
     )
     .await?;
 
-    event_ctx.emit_generic_table_renamed_async(destination_namespace.namespace, Arc::new(request));
+    operation
+        .emit::<C>(
+            dispatcher,
+            catalog_state,
+            request_metadata,
+            plan.warehouse,
+            &renamed_generic_table,
+        )
+        .await;
 
     Ok(())
 }

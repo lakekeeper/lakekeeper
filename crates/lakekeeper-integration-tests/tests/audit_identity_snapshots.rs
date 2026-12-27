@@ -20,6 +20,10 @@ use lakekeeper::{
     ProjectId, WarehouseId,
     api::{
         ApiContext, RequestMetadata,
+        data::v1::generic_tables::{
+            CreateGenericTableRequest, GenericTableParameters, GenericTableService as _,
+            RenameGenericTableRequest, RenameGenericTableTarget,
+        },
         iceberg::{
             types::Prefix,
             v1::{
@@ -49,8 +53,9 @@ use lakekeeper::{
     server::CatalogServer,
     service::{
         CatalogCreateWarehouseRequest, CatalogGrantOps, CatalogNamespaceOps, CatalogStore,
-        CatalogWarehouseOps, NamespaceId, State, TableId, TabularId, Transaction as _, UserId,
-        UserUpsertMode, ViewId, WriteTransaction,
+        CatalogTabularOps as _, CatalogWarehouseOps, GenericTableFormat, GenericTableId,
+        NamespaceId, State, TableId, TabularId, TabularIdentBorrowed, TabularListFlags,
+        Transaction as _, UserId, UserUpsertMode, ViewId, WriteTransaction,
         authz::{
             AllowAllAuthorizer, GrantResource, GrantSpec, UserOrRoleId, tests::HidingAuthorizer,
         },
@@ -333,6 +338,42 @@ impl Fixture {
 
     async fn create_view(&self, namespace: &[&str], name: &str) -> ViewId {
         self.create_view_with_metadata(namespace, name).await.0
+    }
+
+    async fn create_generic_table(&self, namespace: &[&str], name: &str) -> GenericTableId {
+        let namespace_ident = NamespaceIdent::from_strs(namespace).unwrap();
+        CatalogServer::create_generic_table(
+            NamespaceParameters {
+                namespace: namespace_ident.clone(),
+                prefix: Some(Prefix::from(self.warehouse_id.to_string())),
+            },
+            CreateGenericTableRequest {
+                name: name.to_string(),
+                format: GenericTableFormat::Unknown("lance".to_string()),
+                base_location: None,
+                doc: None,
+                properties: HashMap::default(),
+                schema: None,
+                statistics: None,
+            },
+            self.ctx.clone(),
+            self.caller(&user("resource-creator")),
+        )
+        .await
+        .unwrap();
+        let ident = TableIdent::new(namespace_ident, name.to_string());
+        PostgresBackend::get_tabular_infos_by_ident(
+            self.warehouse_id,
+            &[TabularIdentBorrowed::GenericTable(&ident)],
+            TabularListFlags::active(),
+            self.ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap()
+        .into_values()
+        .find_map(|info| info.into_generic_table_info())
+        .expect("the created generic table is resolvable")
+        .tabular_id
     }
 
     /// Seed grants directly through the store: no API record, real rows.
@@ -3269,4 +3310,288 @@ async fn undrop_view_emits_view_restored(pool: PgPool) {
         operation_message(&fx.logs, "view_restored"),
         "View restored"
     );
+}
+
+fn generic_table_snapshot(
+    warehouse_id: WarehouseId,
+    warehouse_name: &str,
+    generic_table_id: GenericTableId,
+    namespace_id: NamespaceId,
+    namespace: &[&str],
+    name: &str,
+) -> Value {
+    json!({
+        "resource_type": "generic-table",
+        "resource_id": generic_table_id.to_string(),
+        "warehouse_id": warehouse_id.to_string(),
+        "warehouse_name": warehouse_name,
+        "namespace": namespace,
+        "namespace_id": namespace_id.to_string(),
+        "name": name,
+        "full_name": format!("{}.{}.{}", warehouse_name, namespace.join("."), name),
+    })
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_generic_table_emits_full_generic_table_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    fx.listen().await;
+
+    let generic_table_id = fx.create_generic_table(&["sales"], "gt").await;
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let sales_snapshot =
+        namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]);
+    let authz = authz_record(&records, "create_generic_table");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([sales_snapshot]));
+
+    let created = operation_record(&records, "generic_table_created");
+    assert_eq!(created["record_type"], "operation");
+    assert_eq!(created["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "generic_table_created"),
+        "Generic table created"
+    );
+    assert_eq!(
+        created["context"]["resource"],
+        generic_table_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            generic_table_id,
+            sales_id,
+            &["sales"],
+            "gt",
+        )
+    );
+    assert!(created["context"].get("previous").is_none());
+    assert!(created["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn generic_table_rename_move_drop_and_restore_emit_records(pool: PgPool) {
+    let fx = Fixture::with_delete_profile(
+        pool,
+        TabularDeleteProfile::Soft {
+            expiration_seconds: chrono::Duration::seconds(3600),
+        },
+    )
+    .await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let archive_id = fx.create_namespace(&["archive"]).await;
+    let generic_table_id = fx.create_generic_table(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::rename_generic_table(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        RenameGenericTableRequest {
+            source: RenameGenericTableTarget {
+                namespace: vec!["sales".to_string()],
+                name: "orders".to_string(),
+            },
+            destination: RenameGenericTableTarget {
+                namespace: vec!["sales".to_string()],
+                name: "invoices".to_string(),
+            },
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("renamer")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "rename");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            generic_table_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                generic_table_id,
+                sales_id,
+                &["sales"],
+                "orders",
+            ),
+            namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]),
+        ])
+    );
+    let renamed = operation_record(&records, "generic_table_renamed");
+    assert_eq!(renamed["record_type"], "operation");
+    assert_eq!(renamed["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "generic_table_renamed"),
+        "Generic table renamed"
+    );
+    assert_eq!(
+        renamed["context"]["previous"],
+        generic_table_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            generic_table_id,
+            sales_id,
+            &["sales"],
+            "orders",
+        )
+    );
+    let renamed_snapshot = generic_table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        generic_table_id,
+        sales_id,
+        &["sales"],
+        "invoices",
+    );
+    assert_eq!(renamed["context"]["resource"], renamed_snapshot);
+    assert_eq!(renamed["context"]["requested"], renamed_snapshot);
+
+    CatalogServer::rename_generic_table(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        RenameGenericTableRequest {
+            source: RenameGenericTableTarget {
+                namespace: vec!["sales".to_string()],
+                name: "invoices".to_string(),
+            },
+            destination: RenameGenericTableTarget {
+                namespace: vec!["archive".to_string()],
+                name: "invoices".to_string(),
+            },
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("mover")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(4).await;
+    assert_eq!(records.len(), 4);
+    let move_records = &records[2..];
+    let authz = authz_record(move_records, "move");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            generic_table_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                generic_table_id,
+                sales_id,
+                &["sales"],
+                "invoices",
+            ),
+            namespace_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                archive_id,
+                &["archive"]
+            ),
+        ])
+    );
+    assert!(
+        records_for(move_records, |record| record["operation"]
+            == "generic_table_renamed")
+        .is_empty(),
+        "a move is not a rename: {move_records:#?}"
+    );
+    let moved = operation_record(move_records, "generic_table_moved");
+    assert_eq!(moved["record_type"], "operation");
+    assert_eq!(moved["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "generic_table_moved"),
+        "Generic table moved"
+    );
+    assert_eq!(
+        moved["context"]["previous"],
+        generic_table_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            generic_table_id,
+            sales_id,
+            &["sales"],
+            "invoices",
+        )
+    );
+    let moved_snapshot = generic_table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        generic_table_id,
+        archive_id,
+        &["archive"],
+        "invoices",
+    );
+    assert_eq!(moved["context"]["resource"], moved_snapshot);
+    assert_eq!(moved["context"]["requested"], moved_snapshot);
+
+    CatalogServer::drop_generic_table(
+        GenericTableParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            namespace: NamespaceIdent::from_strs(["archive"]).unwrap(),
+            table_name: "invoices".to_string(),
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("dropper")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(6).await;
+    assert_eq!(records.len(), 6);
+    let drop_records = &records[4..];
+    let snapshot = generic_table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        generic_table_id,
+        archive_id,
+        &["archive"],
+        "invoices",
+    );
+    let authz = authz_record(drop_records, "drop");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    let deleted = operation_record(drop_records, "generic_table_deleted");
+    assert_eq!(deleted["record_type"], "operation");
+    assert_eq!(deleted["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "generic_table_deleted"),
+        "Generic table deleted"
+    );
+    assert_eq!(deleted["context"]["resource"], snapshot);
+    assert!(deleted["context"].get("previous").is_none());
+    assert!(deleted["context"].get("requested").is_none());
+
+    Server::undrop_tabulars(
+        fx.warehouse_id,
+        fx.caller(&user("restorer")),
+        UndropTabularsRequest {
+            targets: vec![TabularId::GenericTable(generic_table_id)],
+        },
+        fx.ctx.clone(),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(8).await;
+    assert_eq!(records.len(), 8);
+    let undrop_records = &records[6..];
+    let authz = authz_record(undrop_records, "undrop");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    let restored = operation_record(undrop_records, "generic_table_restored");
+    assert_eq!(restored["record_type"], "operation");
+    assert_eq!(restored["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "generic_table_restored"),
+        "Generic table restored"
+    );
+    assert_eq!(restored["context"]["resource"], snapshot);
+    assert!(restored["context"].get("previous").is_none());
+    assert!(restored["context"].get("requested").is_none());
 }

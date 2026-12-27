@@ -23,6 +23,10 @@ use crate::{
             v1::{DataAccess, DataAccessMode, namespace::NamespaceParameters},
         },
     },
+    audit::{
+        AuditOperation, ResourceChangeContextRecord,
+        identity::{actor_origin, emit_operation},
+    },
     request_metadata::RequestMetadata,
     server::CatalogServer,
     service::{
@@ -33,11 +37,26 @@ use crate::{
             AuthZCannotSeeGenericTable, AuthZError, AuthZGenericTableOps, Authorizer,
             CatalogGenericTableAction, RequireGenericTableActionError,
         },
+        events::{CatalogStoreReader, EventDispatcher},
         requested_objects::{
             GenericTableDecisionScope, WarehouseDecisionScope, resolve_generic_table_by_name,
         },
     },
 };
+
+/// Dispatch one completed generic table operation record with `context`, off the caller's path.
+pub(crate) async fn emit_generic_table_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    operation: AuditOperation,
+    context: ResourceChangeContextRecord,
+    message: &'static str,
+) {
+    let reader = CatalogStoreReader::<C>::new(catalog_state);
+    let origin = actor_origin(request_metadata, Some(&reader), false).await;
+    emit_operation(dispatcher, operation.as_wire(), origin, context, message);
+}
 
 /// Requires `action` on the active generic table `table` and loads its full record.
 async fn require_generic_table_by_name<A: Authorizer, C: CatalogStore, S: SecretStore>(
