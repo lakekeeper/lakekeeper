@@ -68,9 +68,14 @@ enum DropReason {
     Closed,
 }
 
-/// What a shutdown left unsent.
+/// What a shutdown left behind.
 struct ShutdownOutcome {
+    /// Records counted as dropped: never submitted plus in flight when a worker stopped.
     lost: usize,
+    /// Records still queued in the channel, known never to have been submitted.
+    queued_dropped: usize,
+    /// Records a worker had taken when it stopped; the request may already have been accepted.
+    unconfirmed: usize,
     timed_out: bool,
 }
 
@@ -82,6 +87,7 @@ pub(crate) struct WebhookSink {
     sender: std::sync::Mutex<Option<mpsc::Sender<ArcAuditFields>>>,
     workers: Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
     pending: Arc<AtomicUsize>,
+    in_flight: Arc<AtomicUsize>,
     last_drop_warning_secs: AtomicU64,
     now_secs: Clock,
     shutdown_grace: Duration,
@@ -166,6 +172,7 @@ impl WebhookSink {
         let (sender, receiver) = mpsc::channel(config.queue_size);
         let receiver = Arc::new(Mutex::new(receiver));
         let pending = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let state = WebhookState {
             client,
             url: config.url.clone(),
@@ -177,14 +184,16 @@ impl WebhookSink {
             let receiver = receiver.clone();
             let state = state.clone();
             let pending = pending.clone();
+            let in_flight = in_flight.clone();
             workers.push(runtime.spawn(async move {
-                run_worker(receiver, state, pending).await;
+                run_worker(receiver, state, pending, in_flight).await;
             }));
         }
         Ok(Self {
             sender: std::sync::Mutex::new(Some(sender)),
             workers: Mutex::new(Some(workers)),
             pending,
+            in_flight,
             last_drop_warning_secs: AtomicU64::new(0),
             now_secs,
             shutdown_grace,
@@ -242,6 +251,8 @@ impl WebhookSink {
         let Some(mut handles) = workers.take() else {
             return ShutdownOutcome {
                 lost: 0,
+                queued_dropped: 0,
+                unconfirmed: 0,
                 timed_out: false,
             };
         };
@@ -265,7 +276,13 @@ impl WebhookSink {
             }
         }
         let lost = self.pending.swap(0, Ordering::SeqCst);
-        ShutdownOutcome { lost, timed_out }
+        let unconfirmed = self.in_flight.swap(0, Ordering::SeqCst);
+        ShutdownOutcome {
+            lost,
+            queued_dropped: lost.saturating_sub(unconfirmed),
+            unconfirmed,
+            timed_out,
+        }
     }
 }
 
@@ -301,13 +318,17 @@ impl AuditSink for WebhookSink {
             if outcome.timed_out {
                 tracing::warn!(
                     dropped = outcome.lost,
+                    queued_dropped = outcome.queued_dropped,
+                    unconfirmed = outcome.unconfirmed,
                     grace = ?self.shutdown_grace,
-                    "Audit webhook shutdown grace expired; unsent records were dropped"
+                    "Audit webhook shutdown grace expired; queued records were never submitted and in-flight records are unconfirmed"
                 );
             } else {
                 tracing::warn!(
                     dropped = outcome.lost,
-                    "Audit webhook workers stopped; unsent records were dropped"
+                    queued_dropped = outcome.queued_dropped,
+                    unconfirmed = outcome.unconfirmed,
+                    "Audit webhook workers stopped; queued records were never submitted and in-flight records are unconfirmed"
                 );
             }
         })
@@ -383,6 +404,7 @@ async fn run_worker(
     receiver: Arc<Mutex<mpsc::Receiver<ArcAuditFields>>>,
     state: WebhookState,
     pending: Arc<AtomicUsize>,
+    in_flight: Arc<AtomicUsize>,
 ) {
     loop {
         let fields = {
@@ -392,7 +414,9 @@ async fn run_worker(
         let Some(fields) = fields else {
             break;
         };
+        in_flight.fetch_add(1, Ordering::SeqCst);
         send_record(&state, &fields).await;
+        in_flight.fetch_sub(1, Ordering::SeqCst);
         pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -1218,7 +1242,15 @@ mod tests {
             .await
             .expect("shutdown finishes")
             .expect("shutdown task");
-        assert_eq!((outcome.lost, outcome.timed_out), (0, false));
+        assert_eq!(
+            (
+                outcome.lost,
+                outcome.queued_dropped,
+                outcome.unconfirmed,
+                outcome.timed_out
+            ),
+            (0, 0, 0, false)
+        );
         assert_eq!(recv_id(&mut arrived_rx).await, "second");
         handle.abort();
     }
@@ -1261,7 +1293,15 @@ mod tests {
         let outcome = timeout(Duration::from_secs(10), sink.shutdown_workers())
             .await
             .expect("shutdown respects its grace");
-        assert_eq!((outcome.lost, outcome.timed_out), (2, true));
+        assert_eq!(
+            (
+                outcome.lost,
+                outcome.queued_dropped,
+                outcome.unconfirmed,
+                outcome.timed_out
+            ),
+            (2, 1, 1, true)
+        );
         assert!(
             timeout(Duration::from_millis(100), arrived_rx.recv())
                 .await
@@ -1269,6 +1309,231 @@ mod tests {
             "only the in-flight request may reach the server"
         );
         handle.abort();
+    }
+
+    fn json_log_lines(logs: &CapturedLogs) -> Vec<serde_json::Value> {
+        String::from_utf8(logs.0.lock().expect("log buffer").clone())
+            .expect("utf8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json log line"))
+            .collect()
+    }
+
+    fn shutdown_warning_fields(logs: &CapturedLogs, message: &str) -> serde_json::Value {
+        json_log_lines(logs)
+            .into_iter()
+            .find(|line| line["fields"]["message"].as_str() == Some(message))
+            .unwrap_or_else(|| panic!("missing log message: {message}"))
+            .get("fields")
+            .cloned()
+            .expect("fields object")
+    }
+
+    #[test]
+    fn shutdown_grace_expiry_logs_unconfirmed_and_queued_drops() {
+        let recorder =
+            axum_prometheus::metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        let _keeper = interest_keeping_dispatch();
+        let subscriber = tracing::Dispatch::new(subscriber);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+
+        runtime.block_on(async {
+            let _tracing = tracing::dispatcher::set_default(&subscriber);
+            let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<String>();
+            let release = Arc::new(Notify::new());
+            let app = Router::new()
+                .route(
+                    "/audit",
+                    post(
+                        |State(release): State<Arc<Notify>>, body: Bytes| async move {
+                            let id = serde_json::from_slice::<serde_json::Value>(&body)
+                                .expect("json body")["id"]
+                                .as_str()
+                                .expect("id")
+                                .to_string();
+                            let _ = arrived_tx.send(id);
+                            release.notified().await;
+                            StatusCode::NO_CONTENT
+                        },
+                    ),
+                )
+                .with_state(release.clone());
+            let (url, handle) = spawn_app(app).await;
+            let mut cfg = config(url);
+            cfg.timeout = Duration::from_secs(10);
+            let sink = Arc::new(
+                WebhookSink::with_concurrency_clock_and_grace(
+                    &cfg,
+                    1,
+                    Arc::new(system_now_secs),
+                    Duration::from_millis(50),
+                )
+                .expect("construct sink"),
+            );
+            let dispatch = AuditDispatch::new(vec![sink.clone()]);
+            dispatch.deliver(fixture_fields("first"), "Replay");
+            assert_eq!(recv_id(&mut arrived_rx).await, "first");
+            dispatch.deliver(fixture_fields("second"), "Replay");
+            dispatch.deliver(fixture_fields("third"), "Replay");
+
+            timeout(Duration::from_secs(10), sink.shutdown())
+                .await
+                .expect("shutdown respects its grace");
+            handle.abort();
+        });
+
+        assert_eq!(
+            rendered_webhook_outcomes(&recorder.handle()),
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 3"#]
+        );
+        let fields = shutdown_warning_fields(
+            &logs,
+            "Audit webhook shutdown grace expired; queued records were never submitted and in-flight records are unconfirmed",
+        );
+        assert_eq!(fields["dropped"], json!(3));
+        assert_eq!(fields["queued_dropped"], json!(2));
+        assert_eq!(fields["unconfirmed"], json!(1));
+    }
+
+    fn queued_only_sink(ids: &[&str], grace: Duration) -> WebhookSink {
+        let (sender, _receiver) = mpsc::channel(ids.len().max(1));
+        let sink = WebhookSink {
+            sender: std::sync::Mutex::new(Some(sender)),
+            workers: tokio::sync::Mutex::new(Some(vec![
+                tokio::spawn(std::future::pending::<()>()),
+            ])),
+            pending: Arc::new(AtomicUsize::new(0)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            last_drop_warning_secs: AtomicU64::new(0),
+            now_secs: Arc::new(system_now_secs),
+            shutdown_grace: grace,
+        };
+        for id in ids {
+            assert!(
+                sink.try_enqueue(Arc::new(fixture_fields(id))).is_ok(),
+                "enqueue {id}"
+            );
+        }
+        sink
+    }
+
+    #[tokio::test]
+    async fn shutdown_grace_expiry_with_only_queued_records_reports_outcome() {
+        let sink = queued_only_sink(
+            &["queued-1", "queued-2", "queued-3"],
+            Duration::from_millis(50),
+        );
+        let outcome = timeout(Duration::from_secs(10), sink.shutdown_workers())
+            .await
+            .expect("shutdown respects its grace");
+        assert_eq!(
+            (
+                outcome.lost,
+                outcome.queued_dropped,
+                outcome.unconfirmed,
+                outcome.timed_out
+            ),
+            (3, 3, 0, true)
+        );
+    }
+
+    #[test]
+    fn shutdown_grace_expiry_with_only_queued_records_logs_unsubmitted_drops() {
+        let recorder =
+            axum_prometheus::metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        let _keeper = interest_keeping_dispatch();
+        let subscriber = tracing::Dispatch::new(subscriber);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+
+        runtime.block_on(async {
+            let _tracing = tracing::dispatcher::set_default(&subscriber);
+            let sink = queued_only_sink(
+                &["queued-1", "queued-2", "queued-3"],
+                Duration::from_millis(50),
+            );
+            timeout(Duration::from_secs(10), sink.shutdown())
+                .await
+                .expect("shutdown respects its grace");
+        });
+
+        assert_eq!(
+            rendered_webhook_outcomes(&recorder.handle()),
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 3"#]
+        );
+        let fields = shutdown_warning_fields(
+            &logs,
+            "Audit webhook shutdown grace expired; queued records were never submitted and in-flight records are unconfirmed",
+        );
+        assert_eq!(fields["dropped"], json!(3));
+        assert_eq!(fields["queued_dropped"], json!(3));
+        assert_eq!(fields["unconfirmed"], json!(0));
+    }
+
+    #[test]
+    fn shutdown_worker_stop_logs_unconfirmed_drops() {
+        let recorder =
+            axum_prometheus::metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        let _keeper = interest_keeping_dispatch();
+        let subscriber = tracing::Dispatch::new(subscriber);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+
+        runtime.block_on(async {
+            let _tracing = tracing::dispatcher::set_default(&subscriber);
+            let finished = tokio::spawn(async {});
+            tokio::task::yield_now().await;
+            let (sender, _receiver) = mpsc::channel(1);
+            let sink = WebhookSink {
+                sender: std::sync::Mutex::new(Some(sender)),
+                workers: tokio::sync::Mutex::new(Some(vec![finished])),
+                pending: Arc::new(AtomicUsize::new(1)),
+                in_flight: Arc::new(AtomicUsize::new(1)),
+                last_drop_warning_secs: AtomicU64::new(0),
+                now_secs: Arc::new(system_now_secs),
+                shutdown_grace: Duration::from_secs(5),
+            };
+            timeout(Duration::from_secs(10), sink.shutdown())
+                .await
+                .expect("shutdown finishes");
+        });
+
+        assert_eq!(
+            rendered_webhook_outcomes(&recorder.handle()),
+            vec![r#"lakekeeper_audit_webhook_records_total{outcome="dropped"} 1"#]
+        );
+        let fields = shutdown_warning_fields(
+            &logs,
+            "Audit webhook workers stopped; queued records were never submitted and in-flight records are unconfirmed",
+        );
+        assert_eq!(fields["dropped"], json!(1));
+        assert_eq!(fields["queued_dropped"], json!(0));
+        assert_eq!(fields["unconfirmed"], json!(1));
     }
 
     #[tokio::test]
@@ -1287,6 +1552,7 @@ mod tests {
                 sender: std::sync::Mutex::new(Some(sender)),
                 workers: tokio::sync::Mutex::new(Some(handles)),
                 pending: Arc::new(AtomicUsize::new(1)),
+                in_flight: Arc::new(AtomicUsize::new(1)),
                 last_drop_warning_secs: AtomicU64::new(0),
                 now_secs: Arc::new(system_now_secs),
                 shutdown_grace: Duration::from_millis(50),
@@ -1296,8 +1562,13 @@ mod tests {
                 .await
                 .expect("shutdown respects its grace");
             assert_eq!(
-                (outcome.lost, outcome.timed_out),
-                (1, true),
+                (
+                    outcome.lost,
+                    outcome.queued_dropped,
+                    outcome.unconfirmed,
+                    outcome.timed_out
+                ),
+                (1, 0, 1, true),
                 "blocked_first = {blocked_first}"
             );
         }
@@ -1513,7 +1784,15 @@ mod tests {
         let outcome = timeout(Duration::from_secs(10), sink.shutdown_workers())
             .await
             .expect("empty shutdown finishes");
-        assert_eq!((outcome.lost, outcome.timed_out), (0, false));
+        assert_eq!(
+            (
+                outcome.lost,
+                outcome.queued_dropped,
+                outcome.unconfirmed,
+                outcome.timed_out
+            ),
+            (0, 0, 0, false)
+        );
     }
 
     #[tokio::test]

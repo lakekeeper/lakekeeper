@@ -1390,6 +1390,8 @@ fn audit_webhook_queue_size_default() -> usize {
     1024
 }
 
+const WEBHOOK_HEADERS_SHAPE_ERROR: &str = "LAKEKEEPER__AUDIT__WEBHOOK__HEADERS must be a JSON object mapping header names to string values";
+
 fn deserialize_webhook_headers<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -1397,10 +1399,10 @@ where
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     let headers: HashMap<String, String> = match value {
         None | Some(serde_json::Value::Null) => HashMap::new(),
-        Some(serde_json::Value::String(raw)) => {
-            serde_json::from_str(&raw).map_err(serde::de::Error::custom)?
-        }
-        Some(other) => serde_json::from_value(other).map_err(serde::de::Error::custom)?,
+        Some(serde_json::Value::String(raw)) => serde_json::from_str(&raw)
+            .map_err(|_| serde::de::Error::custom(WEBHOOK_HEADERS_SHAPE_ERROR))?,
+        Some(other) => serde_json::from_value(other)
+            .map_err(|_| serde::de::Error::custom(WEBHOOK_HEADERS_SHAPE_ERROR))?,
     };
     let mut seen: HashMap<String, &str> = HashMap::with_capacity(headers.len());
     for name in headers.keys() {
@@ -3705,6 +3707,49 @@ mod test {
                 ("X-Api-Key".to_string(), "key-value".to_string()),
             ])
         );
+    }
+
+    #[test]
+    fn test_audit_webhook_headers_wrong_shape_errors_do_not_echo_values() {
+        const EXPECTED: &str = "LAKEKEEPER__AUDIT__WEBHOOK__HEADERS must be a JSON object mapping header names to string values";
+        let cases = [
+            // Serialized JSON string where the map is expected.
+            r#"{"headers":"\"Bearer secret-token\""}"#,
+            // Type mismatch inside the object: numeric value.
+            r#"{"headers":{"Authorization":987654321}}"#,
+            r#"{"headers":"{\"Authorization\":987654321}"}"#,
+            // Wrong top-level shapes.
+            r#"{"headers":["Bearer secret-token"]}"#,
+            r#"{"headers":"Bearer secret-token"}"#,
+        ];
+        for case in cases {
+            let err = parse_webhook_headers(case).expect_err("wrong shape must be rejected");
+            let message = err.to_string();
+            assert!(message.starts_with(EXPECTED), "case: {case}: {message}");
+            assert!(!message.contains("secret-token"), "case: {case}: {message}");
+            assert!(!message.contains("987654321"), "case: {case}: {message}");
+        }
+    }
+
+    #[test]
+    fn test_audit_webhook_headers_config_errors_do_not_echo_values() {
+        const EXPECTED: &str = "LAKEKEEPER__AUDIT__WEBHOOK__HEADERS must be a JSON object mapping header names to string values";
+        let cases = [
+            // Serialized JSON string where the map is expected.
+            r#"{"tracing":{"enabled":true},"webhook":{"url":"https://audit.example.test/hook","headers":"\"Bearer secret-token\""}}"#,
+            // Type mismatch inside the object: numeric value.
+            r#"{"tracing":{"enabled":true},"webhook":{"url":"https://audit.example.test/hook","headers":{"Authorization":987654321}}}"#,
+            // Wrong top-level shape.
+            r#"{"tracing":{"enabled":true},"webhook":{"url":"https://audit.example.test/hook","headers":["Bearer secret-token"]}}"#,
+        ];
+        for case in cases {
+            let err = serde_json::from_str::<AuditConfig>(case)
+                .expect_err("wrong headers shape must stop config loading");
+            let message = err.to_string();
+            assert!(message.starts_with(EXPECTED), "{case}: {message}");
+            assert!(!message.contains("secret-token"), "{case}: {message}");
+            assert!(!message.contains("987654321"), "{case}: {message}");
+        }
     }
 
     #[test]
