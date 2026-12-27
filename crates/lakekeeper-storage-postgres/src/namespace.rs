@@ -1858,15 +1858,7 @@ async fn read_soft_drop_info(
         .filter(|namespace| member_set.contains(&namespace.namespace_id()))
         .collect();
     namespaces.sort_by_key(NamespaceWithParent::namespace_id);
-    let root = namespaces
-        .iter()
-        .find(|namespace| namespace.namespace_id() == namespace_id)
-        .cloned()
-        .ok_or_else(|| {
-            CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(
-                "The root namespace of a soft drop is missing from its live subtree.",
-            ))
-        })?;
+    let root = find_soft_drop_root(&namespaces, warehouse_id, namespace_id)?;
     let root_parent_namespace_id = root.parent_namespaces_id();
 
     Ok(SoftDropInfo {
@@ -1880,6 +1872,18 @@ async fn read_soft_drop_info(
         child_namespace_count: row.child_namespace_count,
         total_tabular_count: row.total_tabular_count,
     })
+}
+
+fn find_soft_drop_root(
+    namespaces: &[NamespaceWithParent],
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+) -> std::result::Result<NamespaceWithParent, CatalogNamespaceDropError> {
+    namespaces
+        .iter()
+        .find(|namespace| namespace.namespace_id() == namespace_id)
+        .cloned()
+        .ok_or_else(|| NamespaceNotFound::new(warehouse_id, namespace_id).into())
 }
 
 fn refuse_soft_drop(
@@ -1978,7 +1982,11 @@ pub(crate) async fn soft_drop_namespace(
     })?;
 
     let deleted_at = warehouse.now_at;
-    let expires_at = deleted_at + expiration;
+    let expires_at = deleted_at.checked_add_signed(expiration).ok_or_else(|| {
+        CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+            "Warehouse {warehouse_id} expiration window of {seconds} seconds overflows the batch expiration time."
+        )))
+    })?;
     let batch_id = lakekeeper::service::NamespaceDeletionBatchId::new_random();
 
     sqlx::query!(
@@ -3477,6 +3485,17 @@ pub mod tests {
                 "running".to_string(),
                 *child_info.batch_id
             )
+        );
+    }
+
+    #[test]
+    fn find_soft_drop_root_returns_namespace_not_found_when_root_is_absent() {
+        let warehouse_id = WarehouseId::new_random();
+        let namespace_id = NamespaceId::new_random();
+        let error = find_soft_drop_root(&[], warehouse_id, namespace_id).unwrap_err();
+        assert!(
+            matches!(error, CatalogNamespaceDropError::NamespaceNotFound(_)),
+            "a vanished root must be reported as NamespaceNotFound, got {error:?}"
         );
     }
 
