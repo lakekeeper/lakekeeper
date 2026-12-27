@@ -1419,7 +1419,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `ActivateWarehouse` | `activate` | `WarehouseManageActions` | Activate a deactivated warehouse |
 | `RenameWarehouse` | `rename` | `WarehouseManageActions` | Change the warehouse's name |
 | `ModifySoftDeletion` | `modify_soft_deletion` | `WarehouseManageActions` | Configure soft-deletion settings, and [skip soft deletion](./concepts.md#skipping-soft-deletion) |
-| `RegisterTable` | `register_table` | `WarehouseManageActions` | Register a table from an existing metadata file, or create a generic table on a location that already holds files. Asked together with `CreateTable` or `CreateGenericTableInNamespace` on the namespace. For a registered table, the response includes the same storage credentials that loading the table would give |
+| `RegisterTable` | `register_table` | `WarehouseManageActions` | Register a table from an existing metadata file, or create a generic table on a location that already holds files. Asked together with `CreateTable` or `CreateGenericTableInNamespace` on the namespace |
 | `ModifyTaskQueueConfig` | `modify_task_queue_config` | `WarehouseManageActions` | Update task queue configuration |
 | `ControlAllTasks` | `control_all_tasks` | `WarehouseManageActions` | Manage all background tasks |
 | `SetWarehouseProtection` | `set_protection` | `WarehouseManageActions` | Enable or disable deletion protection |

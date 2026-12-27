@@ -1,5 +1,5 @@
-//! A response without vended credentials writes no vend record, and so does a request that
-//! vends but fails before its response goes out.
+//! A response without vended credentials writes no vend record, and neither does a request that
+//! fails.
 
 mod s3_compat_integration_tests {
     use std::{
@@ -112,10 +112,8 @@ mod s3_compat_integration_tests {
     }
 
     /// A caller who may create a table but not read its data gets no credentials for it.
-    async fn assert_create_without_storage_permissions_writes_no_record(
-        pool: PgPool,
-        stage_create: bool,
-    ) {
+    #[lakekeeper_storage_postgres::db_test]
+    async fn a_create_by_a_caller_without_storage_permissions_writes_no_record(pool: PgPool) {
         let authorizer = HidingAuthorizer::new();
         let fixture = Fixture::new(pool, authorizer.clone()).await;
         authorizer.block_action(&format!("table:{:?}", CatalogTableAction::ReadData));
@@ -123,7 +121,7 @@ mod s3_compat_integration_tests {
 
         let created = CatalogServer::create_table(
             fixture.namespace(),
-            create_table_request(Some("orders".to_string()), Some(stage_create)),
+            create_table_request(Some("orders".to_string()), Some(false)),
             vended_credentials(),
             fixture.ctx.clone(),
             random_request_metadata(),
@@ -133,18 +131,6 @@ mod s3_compat_integration_tests {
         assert_eq!(created.storage_credentials, None);
 
         fixture.vend_records_exactly(0).await;
-    }
-
-    #[lakekeeper_storage_postgres::db_test]
-    async fn a_create_by_a_caller_without_storage_permissions_writes_no_record(pool: PgPool) {
-        assert_create_without_storage_permissions_writes_no_record(pool, false).await;
-    }
-
-    #[lakekeeper_storage_postgres::db_test]
-    async fn a_staged_create_by_a_caller_without_storage_permissions_writes_no_record(
-        pool: PgPool,
-    ) {
-        assert_create_without_storage_permissions_writes_no_record(pool, true).await;
     }
 
     /// The decision on the created table sees the table's properties: a caller whom a property

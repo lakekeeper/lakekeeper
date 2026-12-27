@@ -32,8 +32,9 @@ use crate::{
     },
 };
 
-/// A route that creates a table and answers with its metadata, storage config and credentials,
-/// as a load of the table does. Its idempotent retry is answered by loading the table.
+/// A route that creates a table and answers with its metadata, and with the storage config and
+/// credentials that a load of the table would give. Its idempotent retry is answered by loading
+/// the table.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum CreatingRoute {
     /// The response holds metadata built from the request, and the credentials a load of the
@@ -174,8 +175,7 @@ pub(super) async fn created_table_result<A: Authorizer + Clone, C: CatalogStore,
         .and_then(TableConfig::credentials_expiration_ms)
         .map(credential_revalidate_after_ms);
     // The full snapshot list of the metadata file, tagged with the storage access the config
-    // was built for, so a later `loadTable` by the same caller matches it. A staged table has
-    // no metadata file and no tag.
+    // was built for, as a `loadTable` tags it. A staged table has no metadata file and no tag.
     let etag = tabular.metadata_location.as_ref().map(|metadata_location| {
         TableETag::new(
             warehouse.warehouse_id,
