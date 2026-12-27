@@ -36,6 +36,7 @@ impl std::fmt::Debug for SecretsState {
 
 // Serializes the startup secret re-encryption pass; do not reuse this key for another lock.
 const SECRET_REENCRYPT_LOCK_KEY: i64 = 0x6c6b_7372_6f74_0001;
+const SECRET_REENCRYPT_BATCH_SIZE: i64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReencryptReport {
@@ -167,6 +168,10 @@ impl SecretsState {
     /// not release advisory locks, because closing the client connection leaves
     /// the server session and its lock open.
     ///
+    /// The pass reads secrets in batches in separate statements and does not
+    /// hold one snapshot for the whole scan, so rows inserted while the pass
+    /// runs may be scanned or missed.
+    ///
     /// # Errors
     /// Database errors other than a failed decryption abort the pass.
     pub async fn reencrypt_secrets_with_previous_key(
@@ -187,64 +192,104 @@ impl SecretsState {
             return Ok(None);
         };
 
-        let rows = sqlx::query_as!(
-            EncryptedSecretRow,
-            r#"SELECT secret_id, secret FROM secret"#
-        )
-        .fetch_all(&self.write_pool())
-        .await
-        .context("failed to load secrets for re-encryption")?;
-
+        let batch_size = usize::try_from(SECRET_REENCRYPT_BATCH_SIZE)
+            .expect("secret re-encryption batch size fits in usize");
         let mut report = ReencryptReport::default();
-        for row in rows {
-            report.scanned += 1;
-            let plaintext = match decrypt_secret(&self.write_pool(), &row.secret, &self.current_key)
+        let mut after_secret_id: Option<uuid::Uuid> = None;
+        loop {
+            let rows = match after_secret_id {
+                None => sqlx::query_as!(
+                    EncryptedSecretRow,
+                    r#"
+                    SELECT secret_id, secret
+                    FROM secret
+                    ORDER BY secret_id
+                    LIMIT $1
+                    "#,
+                    SECRET_REENCRYPT_BATCH_SIZE,
+                )
+                .fetch_all(&self.write_pool())
                 .await
-            {
-                Ok(_) => continue,
-                Err(error) if is_pgcrypto_decryption_error(&error) => {
-                    match decrypt_secret(&self.write_pool(), &row.secret, previous_key).await {
-                        Ok(plaintext) => plaintext,
-                        Err(error) if is_pgcrypto_decryption_error(&error) => {
-                            report.unreadable += 1;
-                            tracing::warn!(
-                                secret_id = %row.secret_id,
-                                "Secret cannot be decrypted with the current or previous encryption key; skipping"
-                            );
-                            continue;
-                        }
-                        Err(error) => {
-                            return Err(anyhow::Error::new(error).context(format!(
-                                "failed to decrypt secret {} with the previous key",
-                                row.secret_id
-                            )));
+                .context("failed to load secrets for re-encryption")?,
+                Some(secret_id) => sqlx::query_as!(
+                    EncryptedSecretRow,
+                    r#"
+                    SELECT secret_id, secret
+                    FROM secret
+                    WHERE secret_id > $1
+                    ORDER BY secret_id
+                    LIMIT $2
+                    "#,
+                    secret_id,
+                    SECRET_REENCRYPT_BATCH_SIZE,
+                )
+                .fetch_all(&self.write_pool())
+                .await
+                .context("failed to load secrets for re-encryption")?,
+            };
+            let Some(last) = rows.last() else {
+                break;
+            };
+            after_secret_id = Some(last.secret_id);
+            let batch_len = rows.len();
+
+            for row in rows {
+                report.scanned += 1;
+                let plaintext = match decrypt_secret(
+                    &self.write_pool(),
+                    &row.secret,
+                    &self.current_key,
+                )
+                .await
+                {
+                    Ok(_) => continue,
+                    Err(error) if is_pgcrypto_decryption_error(&error) => {
+                        match decrypt_secret(&self.write_pool(), &row.secret, previous_key).await {
+                            Ok(plaintext) => plaintext,
+                            Err(error) if is_pgcrypto_decryption_error(&error) => {
+                                report.unreadable += 1;
+                                tracing::warn!(
+                                    secret_id = %row.secret_id,
+                                    "Secret cannot be decrypted with the current or previous encryption key; skipping"
+                                );
+                                continue;
+                            }
+                            Err(error) => {
+                                return Err(anyhow::Error::new(error).context(format!(
+                                    "failed to decrypt secret {} with the previous key",
+                                    row.secret_id
+                                )));
+                            }
                         }
                     }
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::new(error).context(format!(
-                        "failed to decrypt secret {} with the current key",
-                        row.secret_id
-                    )));
-                }
-            };
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error).context(format!(
+                            "failed to decrypt secret {} with the current key",
+                            row.secret_id
+                        )));
+                    }
+                };
 
-            let result = sqlx::query!(
-                r#"
-                UPDATE secret
-                SET secret = pgp_sym_encrypt($2, $3, 'cipher-algo=aes256')
-                WHERE secret_id = $1 AND secret = $4
-                "#,
-                row.secret_id,
-                plaintext,
-                &self.current_key,
-                row.secret,
-            )
-            .execute(&self.write_pool())
-            .await
-            .with_context(|| format!("failed to re-encrypt secret {}", row.secret_id))?;
-            if result.rows_affected() == 1 {
-                report.reencrypted += 1;
+                let result = sqlx::query!(
+                    r#"
+                    UPDATE secret
+                    SET secret = pgp_sym_encrypt($2, $3, 'cipher-algo=aes256')
+                    WHERE secret_id = $1 AND secret = $4
+                    "#,
+                    row.secret_id,
+                    plaintext,
+                    &self.current_key,
+                    row.secret,
+                )
+                .execute(&self.write_pool())
+                .await
+                .with_context(|| format!("failed to re-encrypt secret {}", row.secret_id))?;
+                if result.rows_affected() == 1 {
+                    report.reencrypted += 1;
+                }
+            }
+            if batch_len < batch_size {
+                break;
             }
         }
 
@@ -419,6 +464,61 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    async fn insert_encrypted_secrets(
+        pool: &sqlx::PgPool,
+        plaintext: &str,
+        key: &str,
+        count: i64,
+    ) -> Vec<SecretId> {
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "INSERT INTO secret (secret)
+             SELECT pgp_sym_encrypt($1, $2, 'cipher-algo=aes256')
+             FROM generate_series(1, $3)
+             RETURNING secret_id",
+        )
+        .bind(plaintext)
+        .bind(key)
+        .bind(count)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(SecretId::from)
+        .collect()
+    }
+
+    async fn insert_corrupt_secrets(pool: &sqlx::PgPool, count: i64) -> Vec<SecretId> {
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "INSERT INTO secret (secret)
+             SELECT $1::bytea
+             FROM generate_series(1, $2)
+             RETURNING secret_id",
+        )
+        .bind(b"not a pgp message".as_slice())
+        .bind(count)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(SecretId::from)
+        .collect()
+    }
+
+    async fn snapshot_secrets(
+        pool: &sqlx::PgPool,
+    ) -> std::collections::HashMap<uuid::Uuid, (Vec<u8>, Option<chrono::DateTime<chrono::Utc>>)>
+    {
+        sqlx::query_as::<_, (uuid::Uuid, Vec<u8>, Option<chrono::DateTime<chrono::Utc>>)>(
+            "SELECT secret_id, secret, updated_at FROM secret",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(secret_id, secret, updated_at)| (secret_id, (secret, updated_at)))
+        .collect()
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -908,6 +1008,65 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(read.secret, test_credential());
+        }
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_processes_all_rows_across_batches(pool: sqlx::PgPool) {
+        let credential = test_credential();
+        let plaintext = serde_json::to_string(&credential).unwrap();
+        let new_state = secrets_state(&pool, "new-key", Some("old-key"));
+
+        let mut old_ids = insert_encrypted_secrets(&pool, &plaintext, "old-key", 60).await;
+        let mut corrupt_ids = insert_corrupt_secrets(&pool, 1).await;
+        old_ids.extend(insert_encrypted_secrets(&pool, &plaintext, "old-key", 70).await);
+        corrupt_ids.extend(insert_corrupt_secrets(&pool, 1).await);
+        let current_ids = insert_encrypted_secrets(&pool, &plaintext, "new-key", 75).await;
+        let total = old_ids.len() + corrupt_ids.len() + current_ids.len();
+        assert_eq!(old_ids.len(), 130);
+        assert_eq!(corrupt_ids.len(), 2);
+        assert_eq!(current_ids.len(), 75);
+        assert_eq!(
+            total, 207,
+            "fixture must span three batches of {SECRET_REENCRYPT_BATCH_SIZE}"
+        );
+
+        let before = snapshot_secrets(&pool).await;
+        let report = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report,
+            ReencryptReport {
+                scanned: 207,
+                reencrypted: 130,
+                unreadable: 2
+            }
+        );
+
+        let after = snapshot_secrets(&pool).await;
+        for id in &old_ids {
+            let (ciphertext_before, updated_before) = &before[id.as_uuid()];
+            let (ciphertext_after, updated_after) = &after[id.as_uuid()];
+            assert_ne!(ciphertext_after, ciphertext_before);
+            assert_eq!(updated_before, &None);
+            assert!(updated_after.is_some());
+        }
+        for id in current_ids.iter().chain(corrupt_ids.iter()) {
+            assert_eq!(after[id.as_uuid()], before[id.as_uuid()]);
+        }
+
+        let new_only = secrets_state(&pool, "new-key", None);
+        for id in old_ids.iter().chain(current_ids.iter()) {
+            let read = new_only
+                .get_secret_by_id_impl::<StorageCredential>(*id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.secret_id, *id);
+            assert_eq!(read.secret, credential);
         }
     }
 

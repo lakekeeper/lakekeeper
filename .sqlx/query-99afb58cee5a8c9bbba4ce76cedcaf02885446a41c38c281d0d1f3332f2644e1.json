@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE secret\n                    SET secret = pgp_sym_encrypt($2, $3, 'cipher-algo=aes256')\n                    WHERE secret_id = $1 AND secret = $4\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "99afb58cee5a8c9bbba4ce76cedcaf02885446a41c38c281d0d1f3332f2644e1"
+}

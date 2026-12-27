@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT secret_id, secret FROM secret",
+  "query": "\n                    SELECT secret_id, secret\n                    FROM secret\n                    WHERE secret_id > $1\n                    ORDER BY secret_id\n                    LIMIT $2\n                    ",
   "describe": {
     "columns": [
       {
@@ -27,12 +27,15 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "500e543e36d974514ccc9efa86f7480ca93d4c4cdaaa3ae88d1092a67901cd1e"
+  "hash": "d9907dfc838c7eba45c6139c3ff425790372ff156b2ebb09a6ab57ea9e8422fb"
 }
