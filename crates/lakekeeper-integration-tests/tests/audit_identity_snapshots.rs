@@ -13,7 +13,8 @@ use iceberg::{
     spec::{FormatVersion, NestedField, PrimitiveType, Schema, Type, UnboundPartitionSpec},
 };
 use iceberg_ext::catalog::rest::{
-    CreateNamespaceRequest, CreateTableRequest, UpdateNamespacePropertiesRequest,
+    CommitTableRequest, CreateNamespaceRequest, CreateTableRequest, RegisterTableRequest,
+    RenameTableRequest, UpdateNamespacePropertiesRequest,
 };
 use lakekeeper::{
     ProjectId, WarehouseId,
@@ -39,7 +40,7 @@ use lakekeeper::{
             user::{UserLastUpdatedWith, UserType},
             warehouse::{
                 CreateWarehouseRequest, ManagedBy, RenameWarehouseRequest, Service as _,
-                SetWarehouseManagedByRequest, TabularDeleteProfile,
+                SetWarehouseManagedByRequest, TabularDeleteProfile, UndropTabularsRequest,
                 UpdateWarehouseDeleteProfileRequest, UpdateWarehouseFormatVersionPolicyRequest,
             },
         },
@@ -47,8 +48,8 @@ use lakekeeper::{
     server::CatalogServer,
     service::{
         CatalogCreateWarehouseRequest, CatalogGrantOps, CatalogNamespaceOps, CatalogStore,
-        CatalogWarehouseOps, NamespaceId, State, TableId, Transaction as _, UserId, UserUpsertMode,
-        WriteTransaction,
+        CatalogWarehouseOps, NamespaceId, State, TableId, TabularId, Transaction as _, UserId,
+        UserUpsertMode, WriteTransaction,
         authz::{
             AllowAllAuthorizer, GrantResource, GrantSpec, UserOrRoleId, tests::HidingAuthorizer,
         },
@@ -196,6 +197,9 @@ impl Fixture {
 
     /// Register the audit listener. Resource setup done before this emits no captured records.
     async fn listen(&self) {
+        // Setup handlers spawn their operation records; let them drain before the listener is
+        // attached so no setup record lands in the capture and shifts the counts below.
+        self.ctx.v1_state.events.wait_for_pending_dispatches().await;
         self.ctx
             .v1_state
             .events
@@ -267,7 +271,11 @@ impl Fixture {
             .namespace_id()
     }
 
-    async fn create_table(&self, namespace: &[&str], name: &str) -> TableId {
+    async fn create_table_with_metadata(
+        &self,
+        namespace: &[&str],
+        name: &str,
+    ) -> (TableId, String) {
         let schema = Schema::builder()
             .with_fields(vec![
                 NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
@@ -294,7 +302,16 @@ impl Fixture {
         )
         .await
         .unwrap();
-        created.metadata.uuid().into()
+        (
+            created.metadata.uuid().into(),
+            created
+                .metadata_location
+                .expect("a non-staged create returns its metadata location"),
+        )
+    }
+
+    async fn create_table(&self, namespace: &[&str], name: &str) -> TableId {
+        self.create_table_with_metadata(namespace, name).await.0
     }
 
     /// Seed grants directly through the store: no API record, real rows.
@@ -2209,4 +2226,607 @@ async fn namespace_updates_emit_only_on_change(pool: PgPool) {
     assert_eq!(updated_records[1]["context"]["resource"], snapshot);
     assert!(updated_records[1]["context"].get("previous").is_none());
     assert!(updated_records[1]["context"].get("requested").is_none());
+}
+
+fn table_snapshot(
+    warehouse_id: WarehouseId,
+    warehouse_name: &str,
+    table_id: TableId,
+    namespace_id: NamespaceId,
+    namespace: &[&str],
+    name: &str,
+) -> Value {
+    json!({
+        "resource_type": "table",
+        "resource_id": table_id.to_string(),
+        "warehouse_id": warehouse_id.to_string(),
+        "warehouse_name": warehouse_name,
+        "namespace": namespace,
+        "namespace_id": namespace_id.to_string(),
+        "name": name,
+        "full_name": format!("{}.{}.{}", warehouse_name, namespace.join("."), name),
+    })
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_and_register_table_emit_snapshots(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let (_, seed_metadata_location) = fx.create_table_with_metadata(&["sales"], "seed").await;
+    CatalogServer::drop_table(
+        TableParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            table: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "seed".to_string(),
+            ),
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("dropper")),
+    )
+    .await
+    .unwrap();
+    fx.listen().await;
+
+    let orders_id = fx.create_table(&["sales"], "orders").await;
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "create_table");
+    assert_eq!(authz["decision"], "allowed");
+    let sales_snapshot =
+        namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]);
+    assert_eq!(authz["identities"], json!([sales_snapshot]));
+
+    let created = operation_record(&records, "table_created");
+    assert_eq!(created["record_type"], "operation");
+    assert_eq!(created["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "table_created"),
+        "Table created"
+    );
+    assert_eq!(
+        created["context"]["resource"],
+        table_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            orders_id,
+            sales_id,
+            &["sales"],
+            "orders",
+        )
+    );
+    assert!(created["context"].get("previous").is_none());
+    assert!(created["context"].get("requested").is_none());
+
+    let registered = CatalogServer::register_table(
+        NamespaceParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            namespace: NamespaceIdent::from_strs(["sales"]).unwrap(),
+        },
+        RegisterTableRequest::builder()
+            .name("invoices".to_string())
+            .metadata_location(seed_metadata_location)
+            .build(),
+        DataAccess::not_specified(),
+        fx.ctx.clone(),
+        fx.caller(&user("registrar")),
+    )
+    .await
+    .unwrap();
+    let invoices_id: TableId = registered.metadata.uuid().into();
+
+    let records = fx.logs.wait_for_count(5).await;
+    assert_eq!(records.len(), 5);
+    let register_records = &records[2..];
+    let register_authz = register_records
+        .iter()
+        .find(|record| {
+            record["record_type"] == "authorization"
+                && record["actions"][0]["action_name"] == "create_table"
+        })
+        .unwrap_or_else(|| {
+            panic!("no `create_table` authorization record on register: {register_records:#?}")
+        });
+    assert_eq!(register_authz["decision"], "allowed");
+    assert_eq!(register_authz["identities"], json!([sales_snapshot]));
+
+    let registered_record = operation_record(register_records, "table_registered");
+    assert_eq!(registered_record["record_type"], "operation");
+    assert_eq!(registered_record["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "table_registered"),
+        "Table registered"
+    );
+    assert_eq!(
+        registered_record["context"]["resource"],
+        table_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            invoices_id,
+            sales_id,
+            &["sales"],
+            "invoices",
+        )
+    );
+    assert!(registered_record["context"].get("previous").is_none());
+    assert!(registered_record["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn rename_table_records_previous_resource_and_requested(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let orders_id = fx.create_table(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::rename_table(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        RenameTableRequest {
+            source: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+            destination: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "invoices".into(),
+            ),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("renamer")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "rename");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            table_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                orders_id,
+                sales_id,
+                &["sales"],
+                "orders",
+            ),
+            namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]),
+        ])
+    );
+
+    let renamed = operation_record(&records, "table_renamed");
+    assert_eq!(renamed["record_type"], "operation");
+    assert_eq!(renamed["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "table_renamed"),
+        "Table renamed"
+    );
+    assert_eq!(
+        renamed["context"]["previous"],
+        table_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            orders_id,
+            sales_id,
+            &["sales"],
+            "orders",
+        )
+    );
+    let renamed_snapshot = table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        orders_id,
+        sales_id,
+        &["sales"],
+        "invoices",
+    );
+    assert_eq!(renamed["context"]["resource"], renamed_snapshot);
+    assert_eq!(renamed["context"]["requested"], renamed_snapshot);
+    assert_eq!(renamed["context"]["requested"]["name"], "invoices");
+    assert_eq!(
+        renamed["context"]["requested"]["namespace"],
+        json!(["sales"])
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn rename_table_case_only_is_a_change(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let orders_id = fx.create_table(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::rename_table(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        RenameTableRequest {
+            source: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+            destination: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "Orders".into(),
+            ),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("renamer")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "rename");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            table_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                orders_id,
+                sales_id,
+                &["sales"],
+                "orders",
+            ),
+            namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]),
+        ])
+    );
+
+    let renamed = operation_record(&records, "table_renamed");
+    assert_eq!(renamed["record_type"], "operation");
+    assert_eq!(
+        renamed["context"]["previous"],
+        table_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            orders_id,
+            sales_id,
+            &["sales"],
+            "orders",
+        )
+    );
+    let renamed_snapshot = table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        orders_id,
+        sales_id,
+        &["sales"],
+        "Orders",
+    );
+    assert_eq!(renamed["context"]["resource"], renamed_snapshot);
+    assert_eq!(renamed["context"]["requested"], renamed_snapshot);
+    assert_eq!(renamed["context"]["previous"]["name"], "orders");
+    assert_eq!(renamed["context"]["resource"]["name"], "Orders");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn move_table_into_another_namespace_emits_table_moved(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let archive_id = fx.create_namespace(&["archive"]).await;
+    let orders_id = fx.create_table(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::rename_table(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        RenameTableRequest {
+            source: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+            destination: TableIdent::new(
+                NamespaceIdent::from_strs(["archive"]).unwrap(),
+                "orders".into(),
+            ),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("mover")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "move");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            table_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                orders_id,
+                sales_id,
+                &["sales"],
+                "orders",
+            ),
+            namespace_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                archive_id,
+                &["archive"]
+            ),
+        ])
+    );
+
+    assert!(
+        records_for(&records, |record| record["operation"] == "table_renamed").is_empty(),
+        "a move is not a rename: {records:#?}"
+    );
+    let moved = operation_record(&records, "table_moved");
+    assert_eq!(moved["record_type"], "operation");
+    assert_eq!(moved["outcome"], "success");
+    assert_eq!(operation_message(&fx.logs, "table_moved"), "Table moved");
+    assert_eq!(
+        moved["context"]["previous"],
+        table_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            orders_id,
+            sales_id,
+            &["sales"],
+            "orders",
+        )
+    );
+    let moved_snapshot = table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        orders_id,
+        archive_id,
+        &["archive"],
+        "orders",
+    );
+    assert_eq!(moved["context"]["resource"], moved_snapshot);
+    assert_eq!(moved["context"]["requested"], moved_snapshot);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn move_table_to_the_same_identity_emits_no_operation_record(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let orders_id = fx.create_table(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::rename_table(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        RenameTableRequest {
+            source: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+            destination: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("mover")),
+    )
+    .await
+    .unwrap();
+
+    fx.logs.wait_for_count(1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "a move to the identical namespace and name must emit only the authorization record: \
+         {records:#?}"
+    );
+    let authz = authz_record(&records, "rename");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            table_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                orders_id,
+                sales_id,
+                &["sales"],
+                "orders",
+            ),
+            namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]),
+        ])
+    );
+    assert!(
+        records_for(&records, |record| record["record_type"] == "operation").is_empty(),
+        "no operation record for a same-identity move: {records:#?}"
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn drop_table_records_the_pre_delete_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let orders_id = fx.create_table(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::drop_table(
+        TableParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            table: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("dropper")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let snapshot = table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        orders_id,
+        sales_id,
+        &["sales"],
+        "orders",
+    );
+    let authz = authz_record(&records, "drop");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([snapshot]));
+
+    let deleted = operation_record(&records, "table_deleted");
+    assert_eq!(deleted["record_type"], "operation");
+    assert_eq!(deleted["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "table_deleted"),
+        "Table deleted"
+    );
+    assert_eq!(deleted["context"]["resource"], snapshot);
+    assert!(deleted["context"].get("previous").is_none());
+    assert!(deleted["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn commit_table_keeps_request_entities_and_writes_no_operation(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    fx.create_namespace(&["sales"]).await;
+    fx.create_table(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::commit_table(
+        TableParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            table: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+        },
+        CommitTableRequest {
+            identifier: Some(TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            )),
+            requirements: vec![],
+            updates: vec![],
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("committer")),
+    )
+    .await
+    .unwrap();
+
+    fx.logs.wait_for_count(1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "a table commit must emit only its authorization record: {records:#?}"
+    );
+    let authz = authz_record(&records, "commit");
+    assert_eq!(authz["decision"], "allowed");
+    assert!(authz.get("identities").is_none());
+    assert_eq!(
+        authz["entities"],
+        json!([{
+            "entity_type": "table",
+            "warehouse_id": fx.warehouse_id.to_string(),
+            "namespace": "sales",
+            "table": "orders",
+        }])
+    );
+    assert!(
+        records_for(&records, |record| record["record_type"] == "operation").is_empty(),
+        "a table commit writes no operation record: {records:#?}"
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn batch_undrop_emits_one_record_per_tabular_in_request_order(pool: PgPool) {
+    let fx = Fixture::with_delete_profile(
+        pool,
+        TabularDeleteProfile::Soft {
+            expiration_seconds: chrono::Duration::seconds(3600),
+        },
+    )
+    .await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let a_id = fx.create_table(&["sales"], "a").await;
+    let b_id = fx.create_table(&["sales"], "b").await;
+    for name in ["a", "b"] {
+        CatalogServer::drop_table(
+            TableParameters {
+                prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+                table: TableIdent::new(
+                    NamespaceIdent::from_strs(["sales"]).unwrap(),
+                    name.to_string(),
+                ),
+            },
+            DropParams {
+                purge_requested: false,
+                force: false,
+            },
+            fx.ctx.clone(),
+            fx.caller(&user("dropper")),
+        )
+        .await
+        .unwrap();
+    }
+    fx.listen().await;
+
+    Server::undrop_tabulars(
+        fx.warehouse_id,
+        fx.caller(&user("restorer")),
+        UndropTabularsRequest {
+            targets: vec![TabularId::Table(b_id), TabularId::Table(a_id)],
+        },
+        fx.ctx.clone(),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(3).await;
+    assert_eq!(records.len(), 3);
+    let a_snapshot = table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        a_id,
+        sales_id,
+        &["sales"],
+        "a",
+    );
+    let b_snapshot = table_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        b_id,
+        sales_id,
+        &["sales"],
+        "b",
+    );
+    let authz = authz_record(&records, "undrop");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([b_snapshot, a_snapshot]));
+
+    let restored = records_for(&records, |record| record["operation"] == "table_restored");
+    assert_eq!(restored.len(), 2);
+    for record in &restored {
+        assert_eq!(record["record_type"], "operation");
+        assert_eq!(record["outcome"], "success");
+        assert!(record["context"].get("previous").is_none());
+        assert!(record["context"].get("requested").is_none());
+    }
+    assert_eq!(restored[0]["context"]["resource"], b_snapshot);
+    assert_eq!(restored[1]["context"]["resource"], a_snapshot);
+    assert_eq!(
+        operation_message(&fx.logs, "table_restored"),
+        "Table restored"
+    );
 }

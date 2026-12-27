@@ -2,14 +2,14 @@ use crate::{
     WarehouseId,
     request_metadata::RequestMetadata,
     service::{
-        ArcResolvedWarehouse, CachePolicy, CatalogStore, SecretStore, State, TabularId,
-        TabularListFlags, WarehouseStatus,
+        CachePolicy, CatalogStore, SecretStore, State, TabularId, TabularListFlags,
+        WarehouseStatus,
         authz::{
             AuthZError, AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
             CatalogTableAction, CatalogViewAction, CatalogWarehouseAction,
         },
         requested_objects::{
-            WarehouseDecisionScope, resolve_tabular_batch_by_id,
+            ObjectBatchDecisionScope, WarehouseDecisionScope, resolve_tabular_batch_by_id,
             resolve_tabular_batch_by_id_in_warehouse, resolve_warehouse_by_id,
         },
         tasks::TaskId,
@@ -35,7 +35,7 @@ pub(crate) async fn require_undrop_permissions<
     warehouse_id: WarehouseId,
     request: &[TabularId],
     request_metadata: &RequestMetadata,
-) -> Result<ArcResolvedWarehouse, AuthZError> {
+) -> Result<ObjectBatchDecisionScope, AuthZError> {
     let tabulars = resolve_tabular_batch_by_id(
         state,
         CachePolicy::Skip,
@@ -44,7 +44,7 @@ pub(crate) async fn require_undrop_permissions<
         UNDROP_FLAGS,
     )
     .await?;
-    let tabulars = state
+    state
         .authz
         .require_tabular_actions_in_usable_warehouse(
             request_metadata,
@@ -53,8 +53,7 @@ pub(crate) async fn require_undrop_permissions<
             CatalogViewAction::Undrop,
             CatalogGenericTableAction::Undrop,
         )
-        .await?;
-    Ok(tabulars.warehouse().clone())
+        .await
 }
 
 /// `Undrop` on the tabular of each soft-deletion task of `cancelled`, in the warehouse of

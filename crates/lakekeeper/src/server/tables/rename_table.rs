@@ -4,12 +4,18 @@ use crate::{
     WarehouseId,
     api::{
         endpoints::EndpointFlat,
-        iceberg::v1::{ApiContext, Prefix, RenameTableRequest, Result, TableIdent},
+        iceberg::v1::{ApiContext, ErrorModel, Prefix, RenameTableRequest, Result, TableIdent},
+    },
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
     },
     request_metadata::RequestMetadata,
     server::{
         require_warehouse_id,
-        tables::{validate_table_or_view_ident, validate_table_or_view_ident_creation},
+        tables::{
+            emit_table_operation, validate_table_or_view_ident,
+            validate_table_or_view_ident_creation,
+        },
         tabular::{
             TabularRenameEnds, authorize_tabular_move, claim_no_content_idempotency_key,
             commit_rename_with_reparent, ensure_authorized_destination,
@@ -18,21 +24,103 @@ use crate::{
     },
     service::{
         ArcResolvedWarehouse, AuthZTableInfo as _, CachePolicy, CatalogIdempotencyOps,
-        CatalogStore, CatalogTabularOps, NamespaceHierarchy, State, TableInfo, TabularId,
-        TabularListFlags, Transaction,
+        CatalogStore, CatalogTabularOps, NamespaceHierarchy, NamespaceId, State, TableId,
+        TableInfo, TabularId, TabularListFlags, Transaction,
         authz::{
             AuthZError, AuthZTableOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
             CatalogTableAction, refusal_on,
         },
         contract_verification::ContractVerification,
         events::{
-            APIEventContext, DecidedAuthorization,
+            APIEventContext, DecidedAuthorization, EventDispatcher,
             context::{EntityType, ResolvedTable},
         },
+        idempotency::IdempotencyKey,
         requested_objects::{resolve_namespace_by_name, resolve_table_by_name},
         secrets::SecretStore,
     },
 };
+
+/// The request and resolved ids a rename commits.
+struct RenameRequestPlan<'a> {
+    warehouse: &'a ArcResolvedWarehouse,
+    warehouse_id: WarehouseId,
+    source_table_id: TableId,
+    source_namespace_id: NamespaceId,
+    destination_namespace_id: NamespaceId,
+    source: &'a TableIdent,
+    destination: &'a TableIdent,
+    move_destination: Option<&'a Arc<Vec<String>>>,
+    idempotency_key: Option<IdempotencyKey>,
+}
+
+/// The pre-change identity and requested destination details a rename operation record needs.
+struct RenameOperationState {
+    previous: ResourceSnapshotRecord,
+    source_canonical_ident: TableIdent,
+    destination_namespace_levels: Vec<String>,
+    requested_name: String,
+    is_move: bool,
+}
+
+impl RenameOperationState {
+    fn new(
+        warehouse: &ArcResolvedWarehouse,
+        destination_namespace: &NamespaceHierarchy,
+        source_table: &TableInfo,
+        requested_name: &str,
+        is_move: bool,
+    ) -> Self {
+        Self {
+            previous: ResourceSnapshotRecord::from_table(warehouse, source_table),
+            source_canonical_ident: source_table.canonical_ident.clone(),
+            destination_namespace_levels: destination_namespace
+                .canonical_ident()
+                .iter()
+                .cloned()
+                .collect(),
+            requested_name: requested_name.to_owned(),
+            is_move,
+        }
+    }
+
+    /// Emit the rename or move record when the stored identity changed.
+    async fn emit<C: CatalogStore>(
+        self,
+        dispatcher: &EventDispatcher,
+        catalog_state: C::State,
+        request_metadata: &RequestMetadata,
+        warehouse: &ArcResolvedWarehouse,
+        renamed_table: &TableInfo,
+    ) {
+        if self.source_canonical_ident == renamed_table.canonical_ident || !crate::audit::enabled()
+        {
+            return;
+        }
+        let resource = ResourceSnapshotRecord::from_table(warehouse, renamed_table);
+        let requested = ResourceSnapshotRecord::from_table(warehouse, renamed_table)
+            .with_name(self.requested_name)
+            .with_namespace(self.destination_namespace_levels);
+        let (operation, message) = if self.is_move {
+            (AuditOperation::TableMoved, "Table moved")
+        } else {
+            (AuditOperation::TableRenamed, "Table renamed")
+        };
+        emit_table_operation::<C>(
+            dispatcher,
+            catalog_state,
+            request_metadata,
+            operation,
+            ResourceChangeContextRecord {
+                resource,
+                previous: Some(self.previous),
+                requested: Some(requested),
+            },
+            message,
+        )
+        .await;
+    }
+}
 
 /// Rename a table
 pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
@@ -85,11 +173,34 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
         &state.v1_state,
     )
     .await;
-    let authorizer = state.v1_state.authz;
+    let authorizer = state.v1_state.authz.clone();
 
-    let (event_ctx, (warehouse, destination_namespace, source_table_info)) =
-        event_ctx.record_decided_authorization(decided)?;
-
+    let (event_ctx, (warehouse, destination_namespace, source_table_info)) = event_ctx
+        .record_decided_authorization_with_identity(
+            decided,
+            |(warehouse, destination_namespace, source_table)| {
+                vec![
+                    IdentitySnapshotRecord::Resource(ResourceSnapshotRecord::from_table(
+                        warehouse,
+                        source_table,
+                    )),
+                    IdentitySnapshotRecord::Resource(
+                        ResourceSnapshotRecord::from_namespace_hierarchy_arc(
+                            warehouse,
+                            destination_namespace,
+                        ),
+                    ),
+                ]
+            },
+        )?;
+    let is_move = matches!(event_ctx.action(), CatalogTableAction::Move { .. });
+    let operation = RenameOperationState::new(
+        &warehouse,
+        &destination_namespace,
+        &source_table_info,
+        &destination.name,
+        is_move,
+    );
     let source_table_id = source_table_info.table_id();
     let source_namespace_id = source_table_info.namespace_id();
     let destination_namespace_id = destination_namespace.namespace_id();
@@ -104,31 +215,75 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
         return Ok(());
     }
 
-    ensure_rename_stays_in_namespace(
-        move_destination.as_ref(),
-        source_namespace_id,
-        destination_namespace_id,
-    )?;
-    let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
-    let renamed = C::rename_tabular(
+    let plan = RenameRequestPlan {
+        warehouse: &warehouse,
         warehouse_id,
         source_table_id,
         source_namespace_id,
         destination_namespace_id,
-        &source,
-        &destination,
+        source: &source,
+        destination: &destination,
+        move_destination: move_destination.as_ref(),
+        idempotency_key,
+    };
+    let catalog_state = state.v1_state.catalog.clone();
+    rename_and_commit(
+        &state.v1_state,
+        &authorizer,
+        event_ctx.request_metadata(),
+        event_ctx.dispatcher(),
+        catalog_state,
+        &plan,
+        operation,
+    )
+    .await?;
+
+    event_ctx.emit_table_renamed_async(destination_namespace.namespace, Arc::new(request));
+
+    Ok(())
+}
+
+/// Commit the rename `plan` describes and emit its operation record.
+async fn rename_and_commit<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+    state: &State<A, C, S>,
+    authorizer: &A,
+    request_metadata: &RequestMetadata,
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    plan: &RenameRequestPlan<'_>,
+    operation: RenameOperationState,
+) -> Result<()> {
+    ensure_rename_stays_in_namespace(
+        plan.move_destination,
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
+    )?;
+    let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
+    let renamed = C::rename_tabular(
+        plan.warehouse_id,
+        plan.source_table_id,
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
+        plan.source,
+        plan.destination,
         t.transaction(),
     )
     .await?;
     // The statement pins the destination to the id passed above, so this holds by
     // construction. Kept as the invariant it asserts: nothing may land the tabular in a
     // namespace the request was not authorized against.
-    ensure_authorized_destination(destination_namespace_id, renamed.namespace_id())?;
+    ensure_authorized_destination(plan.destination_namespace_id, renamed.namespace_id())?;
+    let renamed_table = renamed.into_table_info().ok_or_else(|| {
+        ErrorModel::internal(
+            "Renamed tabular is not a table",
+            "UnexpectedTabularInResponse",
+            None,
+        )
+    })?;
 
     state
-        .v1_state
         .contract_verifiers
-        .check_rename(source_table_id.into(), &destination)
+        .check_rename(plan.source_table_id.into(), plan.destination)
         .await?
         .into_result()?;
 
@@ -136,8 +291,8 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
     // always implies a committed rename.
     let t = claim_no_content_idempotency_key::<C>(
         t,
-        warehouse_id,
-        idempotency_key,
+        plan.warehouse_id,
+        plan.idempotency_key,
         EndpointFlat::CatalogV1RenameTable,
     )
     .await?;
@@ -147,16 +302,24 @@ pub(super) async fn rename_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
     // parent edge, and the ordering around the commit is what keeps that fail-closed.
     commit_rename_with_reparent::<C, A>(
         t,
-        &authorizer,
-        event_ctx.request_metadata(),
-        warehouse_id,
-        TabularId::Table(source_table_id),
-        source_namespace_id,
-        destination_namespace_id,
+        authorizer,
+        request_metadata,
+        plan.warehouse_id,
+        TabularId::Table(plan.source_table_id),
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
     )
     .await?;
 
-    event_ctx.emit_table_renamed_async(destination_namespace.namespace, Arc::new(request));
+    operation
+        .emit::<C>(
+            dispatcher,
+            catalog_state,
+            request_metadata,
+            plan.warehouse,
+            &renamed_table,
+        )
+        .await;
 
     Ok(())
 }

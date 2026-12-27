@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::{
     super::{io::write_file, require_warehouse_id},
+    emit_table_operation,
     etag::{StorageAccess, TableETag, TableResponseShape},
     load_response_config, validate_table_properties,
 };
@@ -23,7 +24,9 @@ use crate::{
             tables::{DataAccessMode, SnapshotsQuery},
         },
     },
-    audit::ResourceSnapshotRecord,
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
+    },
     request_metadata::RequestMetadata,
     server::{
         compression_codec::CompressionCodec,
@@ -250,18 +253,24 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         action.clone(),
     );
 
-    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx.record_authorization_result(
-        require_namespace_by_name(
-            &state.v1_state,
-            &request_metadata,
-            CachePolicy::Use,
-            warehouse_id,
-            &provided_ns,
-            action.clone(),
-        )
-        .await
-        .map(NamespaceDecisionScope::into_parts),
-    )?;
+    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx
+        .record_authorization_result_with_identity(
+            require_namespace_by_name(
+                &state.v1_state,
+                &request_metadata,
+                CachePolicy::Use,
+                warehouse_id,
+                &provided_ns,
+                action.clone(),
+            )
+            .await
+            .map(NamespaceDecisionScope::into_parts),
+            |(warehouse, hierarchy)| {
+                vec![IdentitySnapshotRecord::Resource(
+                    ResourceSnapshotRecord::from_namespace_hierarchy_arc(warehouse, hierarchy),
+                )]
+            },
+        )?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse,
@@ -313,7 +322,8 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         .await?
         .into_result()?;
 
-    let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
+    let catalog_state = state.v1_state.catalog.clone();
+    let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
     let (table_info, staged_table_id) = C::create_table(
         TableCreation {
             warehouse_id: warehouse.warehouse_id,
@@ -481,10 +491,26 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
 
     emit_bootstrap_grants_async(
         &grant_dispatcher,
-        grant_request_metadata,
+        grant_request_metadata.clone(),
         bootstrap_grants,
-        resource_snapshot,
+        resource_snapshot.clone(),
     );
+
+    if crate::audit::enabled() {
+        emit_table_operation::<C>(
+            &grant_dispatcher,
+            catalog_state,
+            grant_request_metadata.as_ref(),
+            AuditOperation::TableCreated,
+            ResourceChangeContextRecord {
+                resource: resource_snapshot,
+                previous: None,
+                requested: None,
+            },
+            "Table created",
+        )
+        .await;
+    }
 
     Ok(load_table_result)
 }

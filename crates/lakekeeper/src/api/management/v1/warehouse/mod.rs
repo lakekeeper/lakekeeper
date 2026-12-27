@@ -45,10 +45,10 @@ use crate::{
     service::{
         AllowedFormatVersions, ArcProjectId, ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE,
         CachePolicy, CatalogStore, CatalogTabularOps, CatalogTaskOps, CatalogWarehouseOps,
-        EnsureWarehouseSpecMutableError, NamespaceId, State, TabularId, TabularListFlags,
-        Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
-        WarehouseFormatVersionPolicy, WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked,
-        WriteTransaction,
+        EnsureWarehouseSpecMutableError, NamespaceId, ResolvedWarehouse, State, TabularId,
+        TabularListFlags, Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
+        ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseNotEmpty, WarehouseProtected,
+        WarehouseSpecLocked, WriteTransaction,
         authz::{
             AuthZCannotSeeNamespace, AuthZCannotUseWarehouseId, AuthZError, AuthZProjectOps,
             AuthZTableOps, Authorizer, AuthzWarehouseOps, CatalogGenericTableAction,
@@ -65,8 +65,8 @@ use crate::{
             },
         },
         requested_objects::{
-            resolve_listed_warehouses, resolve_namespace_by_id, resolve_parents_of_tabulars,
-            resolve_warehouse_by_id,
+            NamedTabular, ObjectBatchDecisionScope, resolve_listed_warehouses,
+            resolve_namespace_by_id, resolve_parents_of_tabulars, resolve_warehouse_by_id,
         },
         secrets::SecretStore,
         storage::validation::{
@@ -563,6 +563,89 @@ fn warehouse_identity(warehouse: &ArcResolvedWarehouse) -> Vec<IdentitySnapshotR
     vec![IdentitySnapshotRecord::Resource(
         ResourceSnapshotRecord::from_warehouse(warehouse.as_ref()),
     )]
+}
+
+/// Snapshot of a resolved tabular in `warehouse`.
+fn tabular_snapshot(
+    warehouse: &ResolvedWarehouse,
+    tabular: &ViewOrTableInfo,
+) -> ResourceSnapshotRecord {
+    match tabular {
+        ViewOrTableInfo::Table(table) => ResourceSnapshotRecord::from_table(warehouse, table),
+        ViewOrTableInfo::View(view) => ResourceSnapshotRecord::from_view(warehouse, view),
+        ViewOrTableInfo::GenericTable(generic_table) => {
+            ResourceSnapshotRecord::from_generic_table(warehouse, generic_table)
+        }
+    }
+}
+
+/// Identities of the resolved tabulars an undrop decision opened, in request order.
+fn undrop_identities(batch: &ObjectBatchDecisionScope) -> Vec<IdentitySnapshotRecord<'static>> {
+    let warehouse = batch.warehouse().as_ref();
+    batch
+        .named_tabulars()
+        .iter()
+        .filter_map(NamedTabular::found)
+        .map(|tabular| IdentitySnapshotRecord::Resource(tabular_snapshot(warehouse, &tabular)))
+        .collect()
+}
+
+/// Emit one restored-tabular operation record per restored tabular, in request order.
+async fn emit_tabular_restored_operations<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    warehouse: &ArcResolvedWarehouse,
+    target_order: &[TabularId],
+    restored: &[ViewOrTableInfo],
+) {
+    if !crate::audit::enabled() {
+        return;
+    }
+    let warehouse_ref = warehouse.as_ref();
+    let mut restored_by_id: std::collections::HashMap<TabularId, ViewOrTableInfo> = restored
+        .iter()
+        .cloned()
+        .map(|tabular| (tabular.tabular_id(), tabular))
+        .collect();
+    let records: Vec<(AuditOperation, &'static str, ResourceSnapshotRecord)> = target_order
+        .iter()
+        .filter_map(|target| {
+            restored_by_id.remove(target).map(|tabular| {
+                let (operation, message) = match &tabular {
+                    ViewOrTableInfo::Table(_) => (AuditOperation::TableRestored, "Table restored"),
+                    ViewOrTableInfo::View(_) => (AuditOperation::ViewRestored, "View restored"),
+                    ViewOrTableInfo::GenericTable(_) => (
+                        AuditOperation::GenericTableRestored,
+                        "Generic table restored",
+                    ),
+                };
+                (
+                    operation,
+                    message,
+                    tabular_snapshot(warehouse_ref, &tabular),
+                )
+            })
+        })
+        .collect();
+    if records.is_empty() {
+        return;
+    }
+    let reader = CatalogStoreReader::<C>::new(catalog_state);
+    let origin = actor_origin(request_metadata, Some(&reader), false).await;
+    for (operation, message, resource) in records {
+        emit_operation(
+            dispatcher,
+            operation.as_wire(),
+            origin.clone(),
+            ResourceChangeContextRecord {
+                resource,
+                previous: None,
+                requested: None,
+            },
+            message,
+        );
+    }
 }
 
 async fn emit_warehouse_operation<C: CatalogStore>(
@@ -2340,6 +2423,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         if request.targets.is_empty() {
             return Ok(());
         }
+        let target_order = request.targets.clone();
         // ------------------- AuthZ -------------------
         // Initial context on Warehouse level
         let request_metadata = Arc::new(request_metadata);
@@ -2362,7 +2446,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             event_ctx.request_metadata(),
         )
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, batch) =
+            event_ctx.record_authorization_result_with_identity(authz_result, undrop_identities)?;
+        let warehouse = batch.warehouse().clone();
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // ------------------- Business Logic -------------------
@@ -2392,16 +2478,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await?;
         transaction.commit().await?;
 
-        event_ctx.emit_tabular_undropped(
-            warehouse,
-            Arc::new(request),
-            Arc::new(
-                undrop_tabular_responses
-                    .into_iter()
-                    .map(ViewOrTableDeletionInfo::into_table_or_view_info)
-                    .collect(),
-            ),
-        );
+        let restored: Vec<ViewOrTableInfo> = undrop_tabular_responses
+            .into_iter()
+            .map(ViewOrTableDeletionInfo::into_table_or_view_info)
+            .collect();
+
+        emit_tabular_restored_operations::<C>(
+            event_ctx.dispatcher(),
+            catalog.clone(),
+            event_ctx.request_metadata(),
+            &warehouse,
+            &target_order,
+            &restored,
+        )
+        .await;
+
+        event_ctx.emit_tabular_undropped(warehouse, Arc::new(request), Arc::new(restored));
 
         Ok(())
     }

@@ -67,7 +67,11 @@ use crate::{
         },
         management::v1::{DeleteKind, warehouse::TabularDeleteProfile},
     },
-    audit::ResourceSnapshotRecord,
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord,
+        ResourceSnapshotRecord,
+        identity::{actor_origin, emit_operation},
+    },
     request_metadata::RequestMetadata,
     server::{
         self, authorize_soft_deletion_skip,
@@ -90,7 +94,8 @@ use crate::{
         },
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
-            APIEventCommitContext, APIEventContext, CommitTransactionEvent, DecidedAuthorization,
+            APIEventCommitContext, APIEventContext, CatalogStoreReader, CommitTransactionEvent,
+            DecidedAuthorization,
             context::{ResolvedNamespace, ResolvedTable, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyCheck, IdempotencyInfo},
@@ -210,6 +215,20 @@ async fn replay_commit_table<C: CatalogStore, A: Authorizer + Clone, S: SecretSt
         metadata: r.metadata,
         config: None,
     })
+}
+
+/// Dispatch one completed table or tabular operation record with `context`, off the caller's path.
+pub(crate) async fn emit_table_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    operation: AuditOperation,
+    context: ResourceChangeContextRecord,
+    message: &'static str,
+) {
+    let reader = CatalogStoreReader::<C>::new(catalog_state);
+    let origin = actor_origin(request_metadata, Some(&reader), false).await;
+    emit_operation(dispatcher, operation.as_wire(), origin, context, message);
 }
 
 #[async_trait::async_trait]
@@ -427,8 +446,17 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 action.clone(),
             )
             .await;
-        let (event_ctx, namespace_scope) = event_ctx
-            .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
+        let (event_ctx, namespace_scope) = event_ctx.record_decided_authorization_with_identity(
+            Ok(DecidedAuthorization::new(action, authz_result)),
+            |scope| {
+                vec![IdentitySnapshotRecord::Resource(
+                    ResourceSnapshotRecord::from_namespace_hierarchy_arc(
+                        scope.warehouse(),
+                        scope.namespace(),
+                    ),
+                )]
+            },
+        )?;
         let warehouse_scope = namespace_scope.to_warehouse_scope();
         let namespace = namespace_scope.namespace();
 
@@ -476,7 +504,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         } else {
             None
         };
-        let mut t_write = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
+        let catalog_state = state.v1_state.catalog.clone();
+        let mut t_write = C::Transaction::begin_write(catalog_state.clone()).await?;
         if let Some(previous_table_to_drop) = &previous_table_to_drop {
             // `force = false` even where the drop was authorized as forced: protection holds.
             let _previous_table_location = C::drop_tabular(
@@ -593,6 +622,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         // Fire hooks
         let metadata_location_str = metadata_location.to_string();
+        let resource_snapshot = ResourceSnapshotRecord::from_table(&warehouse, &table_info);
         event_ctx.emit_table_registered_async(
             Arc::new(request),
             table_metadata.clone(),
@@ -604,8 +634,24 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             &grant_dispatcher,
             grant_request_metadata.clone(),
             bootstrap_grants,
-            ResourceSnapshotRecord::from_table(&warehouse, &table_info),
+            resource_snapshot.clone(),
         );
+
+        if crate::audit::enabled() {
+            emit_table_operation::<C>(
+                &grant_dispatcher,
+                catalog_state,
+                grant_request_metadata.as_ref(),
+                AuditOperation::TableRegistered,
+                ResourceChangeContextRecord {
+                    resource: resource_snapshot,
+                    previous: None,
+                    requested: None,
+                },
+                "Table registered",
+            )
+            .await;
+        }
 
         let table = resolve_created_table(
             &state.v1_state,
@@ -874,7 +920,14 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
         let authorizer = state.v1_state.authz;
-        let (event_ctx, table_scope) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, table_scope) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |scope: &TableDecisionScope| {
+                vec![IdentitySnapshotRecord::Resource(
+                    ResourceSnapshotRecord::from_table(scope.warehouse(), scope.tabular()),
+                )]
+            },
+        )?;
         if force && table_scope.warehouse().tabular_delete_profile.is_soft() {
             authorize_soft_deletion_skip(
                 &authorizer,
@@ -885,6 +938,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .await?;
         }
         let (warehouse, _ns, table_info) = table_scope.into_parts();
+        let pre_delete_snapshot = ResourceSnapshotRecord::from_table(&warehouse, &table_info);
 
         let table_id = table_info.table_id();
         let event_ctx = event_ctx.resolve(ResolvedTable {
@@ -901,7 +955,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .await?
             .into_result()?;
 
-        let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
+        let catalog_state = state.v1_state.catalog.clone();
+        let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
 
         let delete_profile = warehouse.tabular_delete_profile.for_drop(force);
         let project_id = &warehouse.project_id;
@@ -990,6 +1045,24 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     tracing::error!(?e, "Failed to delete table from authorizer: {}", e.error);
                 })
                 .ok();
+        }
+
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
+        if crate::audit::enabled() {
+            emit_table_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::TableDeleted,
+                ResourceChangeContextRecord {
+                    resource: pre_delete_snapshot,
+                    previous: None,
+                    requested: None,
+                },
+                "Table deleted",
+            )
+            .await;
         }
 
         event_ctx.emit_table_dropped_async(DropParams {
