@@ -841,7 +841,7 @@ pub struct RoleMembershipContextRecord {
 }
 
 /// The id identifying the exact resource, or `None` for a server grant.
-fn grant_resource_id(resource: &GrantResource) -> Option<String> {
+pub(crate) fn grant_resource_id(resource: &GrantResource) -> Option<String> {
     match resource {
         GrantResource::Server => None,
         GrantResource::Project(project_id) => Some(project_id.to_string()),

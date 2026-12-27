@@ -30,13 +30,13 @@ pub use part::{
     Registration, Vocabulary, Wire, WireKey, WireName, enabled, log_enabled,
     warn_on_retired_audit_filter,
 };
-use parts::include_user_email;
 pub use parts::{
     ActionRecord, ActorRecord, AssumedRoleRecord, DecisionRecord, EntityFields, EntityRecord,
     ErrorRecord, GrantContextRecord, HandlerContext, ResourceChangeContextRecord,
     RoleChangeContextRecord, RoleMembershipContextRecord, RoleSubjectRecord, SubjectRecord,
     UserChangeContextRecord, UserSubjectRecord,
 };
+use parts::{grant_resource_id, include_user_email};
 pub use render::{AuditJson, log_format};
 pub use shapes::{
     ArcAuditFields, AuditFields, AuthorizationRecord, OperationRecord, RecordOrigin, ReplayRecord,
@@ -406,18 +406,7 @@ fn resource_snapshot_for<'a>(
     resource: &GrantResource,
 ) -> Option<&'a ResourceSnapshotRecord> {
     let resource_type = resource.resource_type();
-    let expected_id = match resource {
-        GrantResource::Server => None,
-        GrantResource::Project(project_id) => Some(project_id.to_string()),
-        GrantResource::Warehouse(warehouse_id) => Some(warehouse_id.to_string()),
-        GrantResource::Namespace { namespace_id, .. } => Some(namespace_id.to_string()),
-        GrantResource::Table { table_id, .. } => Some(table_id.to_string()),
-        GrantResource::View { view_id, .. } => Some(view_id.to_string()),
-        GrantResource::GenericTable {
-            generic_table_id, ..
-        } => Some(generic_table_id.to_string()),
-        GrantResource::Tag(tag_definition_id) => Some(tag_definition_id.to_string()),
-    };
+    let expected_id = grant_resource_id(resource);
     let expected_warehouse = resource.warehouse_id().map(|id| id.to_string());
     snapshots.iter().find(|snapshot| {
         ResourceType::parse(snapshot.resource_type.text()) == Some(resource_type)
