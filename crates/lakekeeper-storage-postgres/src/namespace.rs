@@ -2598,19 +2598,29 @@ async fn validate_undrop_batch_ancestor(
     let found_parent_id = if let Some(id) = restored_by_path.get(&parent_path) {
         Some(*id)
     } else {
+        let busy_namespace = NamespaceIdentOrId::Name(plan.root_ident.clone());
+        sqlx::query(SET_DROP_LOCK_TIMEOUT)
+            .execute(&mut **transaction)
+            .await
+            .map_err(DBErrorHandler::into_catalog_backend_error)?;
         let found: Option<Uuid> = sqlx::query_scalar!(
             r#"
             SELECT namespace_id
             FROM namespace
             WHERE warehouse_id = $1 AND namespace_name = $2 AND deleted_at IS NULL
             LIMIT 1
+            FOR SHARE
             "#,
             *warehouse_id,
             &parent_path,
         )
         .fetch_optional(&mut **transaction)
         .await
-        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+        .map_err(|e| map_undrop_lock_error(e, warehouse_id, busy_namespace))?;
+        sqlx::query("SET LOCAL statement_timeout = DEFAULT")
+            .execute(&mut **transaction)
+            .await
+            .map_err(DBErrorHandler::into_catalog_backend_error)?;
         found.map(NamespaceId::from)
     };
     if found_parent_id != Some(expected_parent_id) {
@@ -6319,6 +6329,125 @@ pub mod tests {
         );
         assert!(batch_row_exists(&pool, old_batch.batch_id).await);
         assert!(!batch_row_exists(&pool, new_batch.batch_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_locks_live_parent_and_revalidates_ancestor(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+
+        // A parent moved while undrop waits for its lock no longer matches the stored path.
+        let (parent_id, child_id, child_batch) = create_parent_and_soft_drop_child(
+            &pool,
+            &state,
+            warehouse_id,
+            &["parent_race"],
+            "child",
+        )
+        .await;
+        let child_task_id: Uuid =
+            sqlx::query_scalar("SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*child_batch.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM namespace WHERE namespace_id = $1 FOR UPDATE")
+            .bind(*parent_id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let undrop = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let mut transaction = pool.begin().await.unwrap();
+                let result = undrop_namespaces(warehouse_id, &[child_id], &mut transaction).await;
+                match result {
+                    Ok(info) => {
+                        transaction.commit().await.unwrap();
+                        Ok(info)
+                    }
+                    Err(error) => {
+                        transaction.rollback().await.unwrap();
+                        Err(error)
+                    }
+                }
+            }
+        });
+        crate::warehouse::test::wait_for_a_lock_wait(&pool).await;
+        let moved_path = vec!["parent_race_moved".to_string()];
+        sqlx::query("UPDATE namespace SET namespace_name = $1 WHERE namespace_id = $2")
+            .bind(moved_path.clone())
+            .bind(*parent_id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), undrop)
+            .await
+            .expect("undrop answers after the parent move commits")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, UndropNamespacesError::AncestorNotLive(_)),
+            "a moved parent must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+        assert!(task_row_exists(&pool, child_task_id.into()).await);
+        let moved_parent: Option<Uuid> = sqlx::query_scalar(
+            "SELECT namespace_id FROM namespace \
+             WHERE warehouse_id = $1 AND namespace_name = $2 AND deleted_at IS NULL",
+        )
+        .bind(*warehouse_id)
+        .bind(moved_path)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(moved_parent, Some(*parent_id));
+
+        // A parent lock held past the bounded wait answers NamespaceBusy.
+        let (locked_parent_id, locked_child_id, locked_child_batch) =
+            create_parent_and_soft_drop_child(
+                &pool,
+                &state,
+                warehouse_id,
+                &["parent_timeout"],
+                "child",
+            )
+            .await;
+        let mut locked_holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM namespace WHERE namespace_id = $1 FOR UPDATE")
+            .bind(*locked_parent_id)
+            .execute(&mut *locked_holder)
+            .await
+            .unwrap();
+        let mut transaction = pool.begin().await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            undrop_namespaces(warehouse_id, &[locked_child_id], &mut transaction),
+        )
+        .await
+        .expect("undrop gives up after its parent lock timeout");
+        transaction.rollback().await.unwrap();
+        let error = result.unwrap_err();
+        match &error {
+            UndropNamespacesError::Busy(_) => {}
+            other => panic!("a parent lock timeout must answer Busy, got {other:?}"),
+        }
+        locked_holder.rollback().await.unwrap();
+        assert_eq!(
+            namespace_deletion_markers(&pool, locked_child_id).await,
+            (
+                Some(locked_child_batch.deleted_at),
+                Some(locked_child_batch.batch_id)
+            )
+        );
+        assert!(batch_row_exists(&pool, locked_child_batch.batch_id).await);
     }
 
     #[lakekeeper_storage_postgres::db_test]
