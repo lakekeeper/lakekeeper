@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            project_id AS \"project_id!\",\n            tabular_expiration_seconds,\n            tabular_delete_mode::text AS \"tabular_delete_mode!\",\n            now() AS \"now_at!\"\n        FROM warehouse\n        WHERE warehouse_id = $1 AND status = 'active'\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "warehouse",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tabular_expiration_seconds",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "warehouse",
+            "name": "tabular_expiration_seconds"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "tabular_delete_mode!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "now_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "f65440324597c7aad54ecb4bf248ce551bf62c25ab34f7dc0af4f5f7e56ea8e9"
+}

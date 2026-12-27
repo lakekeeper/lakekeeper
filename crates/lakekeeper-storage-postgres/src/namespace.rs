@@ -7,7 +7,7 @@ use std::{
 use iceberg::TableIdent;
 use itertools::izip;
 use lakekeeper::{
-    CONFIG, WarehouseId,
+    CONFIG, ProjectId, WarehouseId,
     api::iceberg::v1::{PaginatedMapping, namespace::NamespaceDropFlags},
     server::namespace::MAX_NAMESPACE_DEPTH,
     service::{
@@ -15,14 +15,16 @@ use lakekeeper::{
         CatalogListNamespaceError, CatalogListNamespacesResponse, CatalogMoveNamespaceError,
         CatalogNamespaceDropError, CatalogSetNamespaceProtectedError,
         CatalogUpdateNamespacePropertiesError, ChildNamespaceProtected, ChildTabularProtected,
-        CreateNamespaceRequest, DroppedTabular, DroppedTabularState, InternalParseLocationError,
-        InvalidNamespaceIdentifier, ListNamespacesQuery, MovedNamespace, Namespace,
-        NamespaceAlreadyExists, NamespaceBusy, NamespaceCannotMoveIntoSelf, NamespaceDropInfo,
-        NamespaceHasChildren, NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent,
-        NamespaceNotEmpty, NamespaceNotFound, NamespacePropertiesSerializationError,
-        NamespaceProtected, NamespaceReconcileRow, NamespaceRowScope, NamespaceWithParent, Result,
-        SerializationError, TabularId, UpdatedNamespaceProperties, WarehouseIdNotFound,
-        storage::join_location, tasks::TaskId,
+        CreateNamespaceRequest, DatabaseIntegrityError, DroppedTabular, DroppedTabularState,
+        InternalParseLocationError, InvalidNamespaceIdentifier, ListNamespacesQuery,
+        MovedNamespace, Namespace, NamespaceAlreadyExists, NamespaceBusy,
+        NamespaceCannotMoveIntoSelf, NamespaceDropInfo, NamespaceHasChildren,
+        NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent, NamespaceNotEmpty,
+        NamespaceNotFound, NamespacePropertiesSerializationError, NamespaceProtected,
+        NamespaceReconcileRow, NamespaceRowScope, NamespaceWithParent, Result, SerializationError,
+        SoftDropNamespaceInfo, TabularId, UpdatedNamespaceProperties, WarehouseIdNotFound,
+        storage::join_location,
+        tasks::{ScheduleTaskMetadata, TaskEntity, TaskId, TaskInput, TaskQueueName},
     },
 };
 use lakekeeper_io::Location;
@@ -33,6 +35,7 @@ use super::dbutils::DBErrorHandler;
 use crate::{
     pagination::{PaginateToken, V1PaginateToken},
     tabular::TabularType,
+    tasks::queue_task_batch,
 };
 
 #[derive(Debug)]
@@ -1664,6 +1667,424 @@ async fn drop_locked_namespace(
     })
 }
 
+/// Locks the live subtree and its active tabulars so that nothing can be added to or start on
+/// what a soft drop then moves into one deletion batch.
+async fn lock_live_subtree_for_soft_drop(
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+    recursive: bool,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<(), CatalogNamespaceDropError> {
+    let busy = |e| map_drop_lock_error(e, warehouse_id, namespace_id);
+    sqlx::query(SET_DROP_LOCK_TIMEOUT)
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    // A statement does not see rows committed while it waits, so lock again until a round
+    // finds no new row; each new row lies below a locked one, so the depth limit ends the loop.
+    let mut locked: Vec<Uuid> = Vec::new();
+    loop {
+        let all = sqlx::query_scalar!(
+            r#"
+            SELECT n.namespace_id AS "namespace_id!"
+            FROM namespace root
+            JOIN namespace n ON n.warehouse_id = root.warehouse_id
+                AND n.deleted_at IS NULL
+                AND (n.namespace_id = root.namespace_id
+                    OR ($3 AND n.namespace_name[1:array_length(root.namespace_name, 1)] = root.namespace_name))
+            WHERE root.warehouse_id = $1
+                AND root.namespace_id = $2
+                AND root.deleted_at IS NULL
+            ORDER BY n.namespace_id
+            FOR UPDATE OF n
+            "#,
+            *warehouse_id,
+            *namespace_id,
+            recursive,
+        )
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(busy)?;
+        if all.len() == locked.len() {
+            break;
+        }
+        locked = all;
+    }
+
+    sqlx::query_scalar!(
+        r#"
+        SELECT tabular_id FROM tabular
+        WHERE warehouse_id = $1 AND namespace_id = ANY($2) AND deleted_at IS NULL
+        ORDER BY tabular_id
+        FOR UPDATE
+        "#,
+        *warehouse_id,
+        &locked,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(busy)?;
+
+    sqlx::query("SET LOCAL statement_timeout = DEFAULT")
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SoftDropInfoRow {
+    root_protected: bool,
+    member_ids: Vec<Uuid>,
+    active_tabular_ids: Vec<Uuid>,
+    has_protected_namespaces: bool,
+    has_protected_tabulars: bool,
+    child_namespace_count: i64,
+    total_tabular_count: i64,
+}
+
+#[derive(Debug)]
+struct SoftDropInfo {
+    root: NamespaceWithParent,
+    root_parent_namespace_id: Option<NamespaceId>,
+    namespaces: Vec<NamespaceWithParent>,
+    active_tabular_ids: Vec<Uuid>,
+    root_protected: bool,
+    has_protected_namespaces: bool,
+    has_protected_tabulars: bool,
+    child_namespace_count: i64,
+    total_tabular_count: i64,
+}
+
+#[derive(Debug)]
+struct SoftDropWarehouseRow {
+    project_id: String,
+    tabular_expiration_seconds: Option<i64>,
+    tabular_delete_mode: String,
+    now_at: chrono::DateTime<chrono::Utc>,
+}
+
+async fn read_soft_drop_info(
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+    recursive: bool,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<SoftDropInfo, CatalogNamespaceDropError> {
+    let row = sqlx::query_as!(
+        SoftDropInfoRow,
+        r#"
+        WITH root AS (
+            SELECT n.namespace_id, n.namespace_name, n.protected
+            FROM namespace n
+            INNER JOIN warehouse w ON w.warehouse_id = $1 AND w.status = 'active'
+            WHERE n.warehouse_id = $1 AND n.namespace_id = $2 AND n.deleted_at IS NULL
+        ),
+        members AS (
+            SELECT n.namespace_id, n.protected
+            FROM namespace n
+            CROSS JOIN root r
+            WHERE n.warehouse_id = $1
+              AND n.deleted_at IS NULL
+              AND (
+                  n.namespace_id = r.namespace_id
+                  OR ($3 AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name)
+              )
+        ),
+        active_tabulars AS (
+            SELECT t.tabular_id, t.protected
+            FROM tabular t
+            WHERE t.warehouse_id = $1
+              AND t.deleted_at IS NULL
+              AND t.namespace_id IN (SELECT namespace_id FROM members)
+        ),
+        member_tabulars AS (
+            SELECT t.tabular_id
+            FROM tabular t
+            WHERE t.warehouse_id = $1
+              AND t.namespace_id IN (SELECT namespace_id FROM members)
+        ),
+        child_namespaces AS (
+            SELECT n.namespace_id
+            FROM namespace n
+            CROSS JOIN root r
+            WHERE n.warehouse_id = $1
+              AND n.namespace_id <> r.namespace_id
+              AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
+        )
+        SELECT
+            r.protected AS "root_protected!",
+            ARRAY(SELECT namespace_id FROM members ORDER BY namespace_id) AS "member_ids!",
+            ARRAY(SELECT tabular_id FROM active_tabulars ORDER BY tabular_id) AS "active_tabular_ids!",
+            EXISTS (SELECT 1 FROM members WHERE protected) AS "has_protected_namespaces!",
+            EXISTS (SELECT 1 FROM active_tabulars WHERE protected) AS "has_protected_tabulars!",
+            (SELECT COUNT(*) FROM child_namespaces) AS "child_namespace_count!",
+            (SELECT COUNT(*) FROM member_tabulars) AS "total_tabular_count!"
+        FROM root r
+        "#,
+        *warehouse_id,
+        *namespace_id,
+        recursive,
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?
+    .ok_or_else(|| NamespaceNotFound::new(warehouse_id, namespace_id))?;
+
+    let member_ids: Vec<NamespaceId> = row.member_ids.into_iter().map(NamespaceId::from).collect();
+    let fetched = get_namespaces_by_id_in_scope(
+        warehouse_id,
+        &member_ids,
+        NamespaceRowScope::Live,
+        &mut **transaction,
+    )
+    .await
+    .map_err(|error| match error {
+        CatalogGetNamespaceError::CatalogBackendError(error) => {
+            CatalogNamespaceDropError::CatalogBackendError(error)
+        }
+        CatalogGetNamespaceError::InvalidNamespaceIdentifier(error) => {
+            CatalogNamespaceDropError::InvalidNamespaceIdentifier(error)
+        }
+        CatalogGetNamespaceError::SerializationError(error) => {
+            CatalogNamespaceDropError::CatalogBackendError(CatalogBackendError::new_unexpected(
+                error,
+            ))
+        }
+    })?;
+    let member_set: HashSet<NamespaceId> = member_ids.iter().copied().collect();
+    let mut namespaces: Vec<NamespaceWithParent> = fetched
+        .into_iter()
+        .filter(|namespace| member_set.contains(&namespace.namespace_id()))
+        .collect();
+    namespaces.sort_by_key(NamespaceWithParent::namespace_id);
+    let root = namespaces
+        .iter()
+        .find(|namespace| namespace.namespace_id() == namespace_id)
+        .cloned()
+        .ok_or_else(|| {
+            CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(
+                "The root namespace of a soft drop is missing from its live subtree.",
+            ))
+        })?;
+    let root_parent_namespace_id = root.parent_namespaces_id();
+
+    Ok(SoftDropInfo {
+        root,
+        root_parent_namespace_id,
+        namespaces,
+        active_tabular_ids: row.active_tabular_ids,
+        root_protected: row.root_protected,
+        has_protected_namespaces: row.has_protected_namespaces,
+        has_protected_tabulars: row.has_protected_tabulars,
+        child_namespace_count: row.child_namespace_count,
+        total_tabular_count: row.total_tabular_count,
+    })
+}
+
+fn refuse_soft_drop(
+    info: &SoftDropInfo,
+    warehouse_id: WarehouseId,
+    recursive: bool,
+) -> std::result::Result<(), CatalogNamespaceDropError> {
+    let namespace_ident = info.root.canonical_ident().clone();
+
+    if !recursive && (info.child_namespace_count > 0 || info.total_tabular_count > 0) {
+        let active_count = info.active_tabular_ids.len() as i64;
+        let soft_deleted_count = info.total_tabular_count - active_count;
+        return Err(NamespaceNotEmpty::new(warehouse_id, namespace_ident)
+            .append_detail(format!(
+                "Contains {active_count} tables/views/generic tables, {soft_deleted_count} soft-deleted tables/views/generic tables and {} child namespaces.",
+                info.child_namespace_count
+            ))
+            .append_detail("Use 'recursive' flag to delete all content.")
+            .into());
+    }
+
+    if info.root_protected {
+        return Err(NamespaceProtected::new(warehouse_id, namespace_ident).into());
+    }
+    if info.has_protected_namespaces {
+        return Err(ChildNamespaceProtected::new(warehouse_id, namespace_ident).into());
+    }
+    if info.has_protected_tabulars {
+        return Err(ChildTabularProtected::new(warehouse_id, namespace_ident).into());
+    }
+    Ok(())
+}
+
+/// Soft-deletes a live namespace and its live subtree as one deletion batch in the caller's
+/// transaction, scheduling the batch expiration task alongside the member updates.
+pub(crate) async fn soft_drop_namespace(
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+    flags: NamespaceDropFlags,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<SoftDropNamespaceInfo, CatalogNamespaceDropError> {
+    if flags.force {
+        return Err(
+            CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(
+                "A soft namespace drop cannot be forced.",
+            ))
+            .into(),
+        );
+    }
+
+    let pre_lock =
+        read_soft_drop_info(warehouse_id, namespace_id, flags.recursive, transaction).await?;
+    refuse_soft_drop(&pre_lock, warehouse_id, flags.recursive)?;
+
+    lock_live_subtree_for_soft_drop(warehouse_id, namespace_id, flags.recursive, transaction)
+        .await?;
+
+    let info =
+        read_soft_drop_info(warehouse_id, namespace_id, flags.recursive, transaction).await?;
+    refuse_soft_drop(&info, warehouse_id, flags.recursive)?;
+
+    let warehouse = sqlx::query_as!(
+        SoftDropWarehouseRow,
+        r#"
+        SELECT
+            project_id AS "project_id!",
+            tabular_expiration_seconds,
+            tabular_delete_mode::text AS "tabular_delete_mode!",
+            now() AS "now_at!"
+        FROM warehouse
+        WHERE warehouse_id = $1 AND status = 'active'
+        "#,
+        *warehouse_id,
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?
+    .ok_or_else(|| NamespaceNotFound::new(warehouse_id, namespace_id))?;
+    if warehouse.tabular_delete_mode != "soft" {
+        return Err(
+            CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+                "Warehouse {warehouse_id} does not use soft deletion."
+            )))
+            .into(),
+        );
+    }
+    let seconds = warehouse.tabular_expiration_seconds.ok_or_else(|| {
+        CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+            "Warehouse {warehouse_id} has no tabular expiration window."
+        )))
+    })?;
+    let expiration = chrono::Duration::try_seconds(seconds).ok_or_else(|| {
+        CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+            "Warehouse {warehouse_id} has an invalid tabular expiration window of {seconds} seconds."
+        )))
+    })?;
+
+    let deleted_at = warehouse.now_at;
+    let expires_at = deleted_at + expiration;
+    let batch_id = lakekeeper::service::NamespaceDeletionBatchId::new_random();
+
+    sqlx::query!(
+        r#"
+        INSERT INTO namespace_deletion_batch (
+            batch_id, warehouse_id, root_namespace_id, root_parent_namespace_id,
+            deleted_at, expires_at, purge, state
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
+        "#,
+        *batch_id,
+        *warehouse_id,
+        *namespace_id,
+        info.root_parent_namespace_id.map(|id| *id),
+        deleted_at,
+        expires_at,
+        flags.purge,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    let task_id = queue_task_batch(
+        transaction,
+        &TaskQueueName::new("namespace_expiration"),
+        vec![TaskInput {
+            task_metadata: ScheduleTaskMetadata {
+                resource_demand: None,
+                project_id: Arc::new(ProjectId::from_db_unchecked(warehouse.project_id)),
+                parent_task_id: None,
+                scheduled_for: Some(expires_at),
+                entity: TaskEntity::NamespaceDeletionBatch {
+                    warehouse_id,
+                    batch_id,
+                    root_namespace: None,
+                },
+            },
+            payload: serde_json::json!({"format_version": 1}),
+        }],
+    )
+    .await
+    .map_err(|error| CatalogBackendError::new_unexpected(error.error))?
+    .pop()
+    .map(|inserted| inserted.task_id)
+    .ok_or_else(|| {
+        CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(
+            "The namespace expiration task was not queued.",
+        ))
+    })?;
+
+    sqlx::query!(
+        "UPDATE namespace_deletion_batch SET task_id = $1 WHERE batch_id = $2",
+        *task_id,
+        *batch_id,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    let member_ids: Vec<Uuid> = info
+        .namespaces
+        .iter()
+        .map(|namespace| *namespace.namespace_id())
+        .collect();
+    sqlx::query!(
+        r#"
+        UPDATE namespace
+        SET deleted_at = $1, deletion_batch_id = $2
+        WHERE warehouse_id = $3 AND namespace_id = ANY($4) AND deleted_at IS NULL
+        "#,
+        deleted_at,
+        *batch_id,
+        *warehouse_id,
+        &member_ids,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    let tabular_count = info.active_tabular_ids.len() as u64;
+    sqlx::query!(
+        r#"
+        UPDATE tabular
+        SET deleted_at = $1, deletion_batch_id = $2
+        WHERE warehouse_id = $3 AND tabular_id = ANY($4) AND deleted_at IS NULL
+        "#,
+        deleted_at,
+        *batch_id,
+        *warehouse_id,
+        &info.active_tabular_ids,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    Ok(SoftDropNamespaceInfo {
+        batch_id,
+        root: info.root,
+        root_parent_namespace_id: info.root_parent_namespace_id,
+        deleted_at,
+        expires_at,
+        namespaces: info.namespaces,
+        tabular_count,
+    })
+}
+
 /// Parallel arrays of the drop query, one entry per child tabular.
 struct DroppedTabularColumns {
     ids: Vec<Uuid>,
@@ -2059,6 +2480,1004 @@ pub mod tests {
         .unwrap();
         transaction.commit().await.unwrap();
         batch_id
+    }
+
+    async fn set_soft_expiration(state: &CatalogState, warehouse_id: WarehouseId, seconds: i64) {
+        use lakekeeper::{
+            api::management::v1::warehouse::TabularDeleteProfile, service::CatalogWarehouseOps as _,
+        };
+
+        let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::set_warehouse_deletion_profile(
+            warehouse_id,
+            &TabularDeleteProfile::Soft {
+                expiration_seconds: chrono::Duration::seconds(seconds),
+            },
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+    }
+
+    async fn expect_soft_drop_error(
+        pool: &sqlx::PgPool,
+        state: &CatalogState,
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        flags: NamespaceDropFlags,
+    ) -> CatalogNamespaceDropError {
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let error =
+            soft_drop_namespace(warehouse_id, namespace_id, flags, transaction.transaction())
+                .await
+                .unwrap_err();
+        transaction.rollback().await.unwrap();
+
+        let batches: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM namespace_deletion_batch WHERE root_namespace_id = $1",
+        )
+        .bind(*namespace_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(batches, 0, "a refused soft drop must not create a batch");
+        let deleted_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT deleted_at FROM namespace WHERE namespace_id = $1")
+                .bind(*namespace_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert!(
+            deleted_at.is_none(),
+            "a refused soft drop must leave the namespace live"
+        );
+        error
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_soft_drop_creates_one_batch_for_recursive_subtree(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let parent_ident = ident(&["soft_parent"]);
+        let child_ident = ident(&["soft_parent", "child"]);
+        let skipped_ident = ident(&["soft_parent", "skipped"]);
+
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &parent_ident, None)
+            .await
+            .namespace_id();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+        let skipped_id = initialize_namespace(state.clone(), warehouse_id, &skipped_ident, None)
+            .await
+            .namespace_id();
+
+        let skipped_info = {
+            let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+                .await
+                .unwrap();
+            let info = PostgresBackend::soft_drop_namespace(
+                warehouse_id,
+                skipped_id,
+                NamespaceDropFlags {
+                    force: false,
+                    purge: false,
+                    recursive: false,
+                },
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            info
+        };
+        let skipped_batch_id = *skipped_info.batch_id;
+
+        let active_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident.clone()),
+            None,
+            None,
+        )
+        .await;
+        let individually_deleted_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident.clone()),
+            None,
+            Some("individually_deleted".to_string()),
+        )
+        .await;
+
+        let deleted_table_task_id = {
+            let mut transaction = pool.begin().await.unwrap();
+            let task_id = TabularExpirationTask::schedule_task::<PostgresBackend>(
+                ScheduleTaskMetadata {
+                    resource_demand: None,
+                    project_id: project_id.clone(),
+                    parent_task_id: None,
+                    scheduled_for: Some(chrono::Utc::now() + chrono::Duration::seconds(300)),
+                    entity: TaskEntity::EntityInWarehouse {
+                        warehouse_id,
+                        entity_id: WarehouseTaskEntityId::Table {
+                            table_id: individually_deleted_table.table_id,
+                        },
+                        entity_name: individually_deleted_table
+                            .table_ident
+                            .clone()
+                            .into_name_parts(),
+                    },
+                },
+                TabularExpirationPayload::new(DeleteKind::Default),
+                &mut transaction,
+            )
+            .await
+            .unwrap()
+            .inserted()
+            .unwrap();
+            mark_tabular_as_deleted(
+                warehouse_id,
+                individually_deleted_table.table_id.into(),
+                false,
+                None,
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            task_id
+        };
+
+        let info = {
+            let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+                .await
+                .unwrap();
+            let info = PostgresBackend::soft_drop_namespace(
+                warehouse_id,
+                parent_id,
+                NamespaceDropFlags {
+                    force: false,
+                    purge: false,
+                    recursive: true,
+                },
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            info
+        };
+        let batch_id = *info.batch_id;
+
+        assert_ne!(batch_id, skipped_batch_id);
+        assert_eq!(info.root.namespace_id(), parent_id);
+        assert_eq!(info.root.canonical_ident(), &parent_ident);
+        assert_eq!(info.root_parent_namespace_id, None);
+        assert_eq!(
+            info.namespaces
+                .iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<HashSet<_>>(),
+            HashSet::from([parent_id, child_id])
+        );
+        assert_eq!(info.tabular_count, 1);
+
+        let batch = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                Option<Uuid>,
+                chrono::DateTime<chrono::Utc>,
+                chrono::DateTime<chrono::Utc>,
+                bool,
+                String,
+                Option<Uuid>,
+            ),
+        >(
+            "SELECT batch_id, root_namespace_id, root_parent_namespace_id, deleted_at, \
+                    expires_at, purge, state, task_id \
+             FROM namespace_deletion_batch WHERE batch_id = $1",
+        )
+        .bind(batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(batch.0, batch_id);
+        assert_eq!(batch.1, *parent_id);
+        assert_eq!(batch.2, None);
+        assert_eq!(batch.3, info.deleted_at);
+        assert_eq!(batch.4, info.expires_at);
+        assert!(!batch.5);
+        assert_eq!(batch.6, "pending");
+        assert_eq!(batch.4, batch.3 + chrono::Duration::seconds(300));
+        let task_id = batch.7.expect("batch task id must be stored");
+
+        let task = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                Uuid,
+                Option<Vec<String>>,
+                chrono::DateTime<chrono::Utc>,
+                serde_json::Value,
+                String,
+            ),
+        >(
+            "SELECT queue_name, entity_type::text, entity_id, entity_name, scheduled_for, \
+                    task_data, status::text \
+             FROM task WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(task.0, "namespace_expiration");
+        assert_eq!(task.1, "namespace-deletion-batch");
+        assert_eq!(task.2, batch_id);
+        assert_eq!(task.3, None);
+        assert_eq!(task.4, info.expires_at);
+        assert_eq!(task.5, serde_json::json!({"format_version": 1}));
+        assert_eq!(task.6, "scheduled");
+
+        for namespace_id in [parent_id, child_id] {
+            let row: (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) = sqlx::query_as(
+                "SELECT deleted_at, deletion_batch_id FROM namespace WHERE namespace_id = $1",
+            )
+            .bind(*namespace_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row.0, Some(info.deleted_at));
+            assert_eq!(row.1, Some(batch_id));
+        }
+
+        let skipped_row: (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) = sqlx::query_as(
+            "SELECT deleted_at, deletion_batch_id FROM namespace WHERE namespace_id = $1",
+        )
+        .bind(*skipped_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(skipped_row.0, Some(skipped_info.deleted_at));
+        assert_eq!(skipped_row.1, Some(skipped_batch_id));
+
+        let active_table_row: (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) =
+            sqlx::query_as(
+                "SELECT deleted_at, deletion_batch_id FROM tabular WHERE tabular_id = $1",
+            )
+            .bind(*active_table.table_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(active_table_row.0, Some(info.deleted_at));
+        assert_eq!(active_table_row.1, Some(batch_id));
+
+        let deleted_table_row: (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) =
+            sqlx::query_as(
+                "SELECT deleted_at, deletion_batch_id FROM tabular WHERE tabular_id = $1",
+            )
+            .bind(*individually_deleted_table.table_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(deleted_table_row.0.is_some());
+        assert_eq!(deleted_table_row.1, None);
+        let deleted_table_task: (String, String) =
+            sqlx::query_as("SELECT queue_name, status::text FROM task WHERE task_id = $1")
+                .bind(*deleted_table_task_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            deleted_table_task,
+            ("soft_deletion".to_string(), "scheduled".to_string())
+        );
+
+        let by_name = PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            &parent_ident,
+            CachePolicy::Skip,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            by_name.is_none(),
+            "dropped namespace must not resolve by name"
+        );
+        let by_id = PostgresBackend::get_namespace_cache_aware(
+            warehouse_id,
+            parent_id,
+            CachePolicy::Skip,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(by_id.is_none(), "dropped namespace must not resolve by id");
+        let live = get_namespaces_by_id_in_scope(
+            warehouse_id,
+            &[parent_id, child_id, skipped_id],
+            lakekeeper::service::NamespaceRowScope::Live,
+            &state.read_pool(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            live.is_empty(),
+            "live scope must omit dropped and skipped namespaces: {live:?}"
+        );
+        let mut transaction = ReadTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let listed = PostgresBackend::list_namespaces(
+            warehouse_id,
+            &ListNamespacesQuery {
+                page_token: PageToken::NotSpecified,
+                page_size: None,
+                parent: None,
+                return_uuids: true,
+                return_protection_status: false,
+            },
+            transaction.committed_reads(),
+        )
+        .await
+        .unwrap()
+        .namespaces
+        .into_hashmap();
+        transaction.commit().await.unwrap();
+        assert!(
+            listed.is_empty(),
+            "live list must omit the dropped top-level namespace: {listed:?}"
+        );
+
+        let recreated =
+            initialize_namespace(state.clone(), warehouse_id, &parent_ident, None).await;
+        assert_ne!(recreated.namespace_id(), parent_id);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_soft_drop_empty_namespace_nonrecursive_creates_one_row_batch(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+
+        let namespace_ident = NamespaceIdent::from_vec(vec!["empty_soft".to_string()]).unwrap();
+        let namespace_id =
+            initialize_namespace(state.clone(), warehouse_id, &namespace_ident, None)
+                .await
+                .namespace_id();
+
+        let info = {
+            let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+                .await
+                .unwrap();
+            let info = PostgresBackend::soft_drop_namespace(
+                warehouse_id,
+                namespace_id,
+                NamespaceDropFlags {
+                    force: false,
+                    purge: true,
+                    recursive: false,
+                },
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            info
+        };
+        let batch_id = *info.batch_id;
+
+        assert_eq!(info.root.namespace_id(), namespace_id);
+        assert_eq!(info.root_parent_namespace_id, None);
+        assert_eq!(info.tabular_count, 0);
+        assert_eq!(
+            info.namespaces
+                .iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<Vec<_>>(),
+            vec![namespace_id]
+        );
+
+        let batch = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Option<Uuid>,
+                chrono::DateTime<chrono::Utc>,
+                chrono::DateTime<chrono::Utc>,
+                bool,
+                String,
+                Option<Uuid>,
+            ),
+        >(
+            "SELECT root_namespace_id, root_parent_namespace_id, deleted_at, expires_at, \
+                    purge, state, task_id \
+             FROM namespace_deletion_batch WHERE batch_id = $1",
+        )
+        .bind(batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(batch.0, *namespace_id);
+        assert_eq!(batch.1, None);
+        assert_eq!(batch.2, info.deleted_at);
+        assert_eq!(batch.3, info.expires_at);
+        assert_eq!(batch.3, batch.2 + chrono::Duration::seconds(300));
+        assert!(batch.4);
+        assert_eq!(batch.5, "pending");
+        let task_id = batch.6.expect("batch task id must be stored");
+
+        let task = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                Uuid,
+                chrono::DateTime<chrono::Utc>,
+                serde_json::Value,
+            ),
+        >(
+            "SELECT queue_name, entity_type::text, entity_id, scheduled_for, task_data \
+             FROM task WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(task.0, "namespace_expiration");
+        assert_eq!(task.1, "namespace-deletion-batch");
+        assert_eq!(task.2, batch_id);
+        assert_eq!(task.3, info.expires_at);
+        assert_eq!(task.4, serde_json::json!({"format_version": 1}));
+
+        let rows_in_batch: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM namespace WHERE deletion_batch_id = $1")
+                .bind(batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows_in_batch, 1);
+        let batch_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM namespace_deletion_batch WHERE warehouse_id = $1",
+        )
+        .bind(*warehouse_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(batch_count, 1);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_soft_drop_refuses_nonrecursive_with_children_or_soft_deleted_tabulars(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let nonrecursive = NamespaceDropFlags {
+            force: false,
+            purge: false,
+            recursive: false,
+        };
+
+        let with_live_child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_live_child"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_live_child", "child"]),
+            None,
+        )
+        .await;
+        let error = expect_soft_drop_error(
+            &pool,
+            &state,
+            warehouse_id,
+            with_live_child_id,
+            nonrecursive,
+        )
+        .await;
+        assert!(
+            matches!(error, CatalogNamespaceDropError::NamespaceNotEmpty(_)),
+            "live child must refuse non-recursive drop, got {error:?}"
+        );
+
+        let with_deleted_child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_deleted_child"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let deleted_child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_deleted_child", "child"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let now = chrono::Utc::now();
+        seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            deleted_child_id,
+            Some(with_deleted_child_id),
+            &[deleted_child_id],
+            now,
+            now + chrono::Duration::hours(1),
+        )
+        .await;
+        let error = expect_soft_drop_error(
+            &pool,
+            &state,
+            warehouse_id,
+            with_deleted_child_id,
+            nonrecursive,
+        )
+        .await;
+        assert!(
+            matches!(error, CatalogNamespaceDropError::NamespaceNotEmpty(_)),
+            "soft-deleted child must refuse non-recursive drop, got {error:?}"
+        );
+
+        let with_active_tabular_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_active_tabular"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(ident(&["nc_active_tabular"])),
+            None,
+            None,
+        )
+        .await;
+        let error = expect_soft_drop_error(
+            &pool,
+            &state,
+            warehouse_id,
+            with_active_tabular_id,
+            nonrecursive,
+        )
+        .await;
+        assert!(
+            matches!(error, CatalogNamespaceDropError::NamespaceNotEmpty(_)),
+            "active tabular must refuse non-recursive drop, got {error:?}"
+        );
+
+        let with_deleted_tabular_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_deleted_tabular"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let deleted_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(ident(&["nc_deleted_tabular"])),
+            None,
+            None,
+        )
+        .await;
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        mark_tabular_as_deleted(
+            warehouse_id,
+            deleted_table.table_id.into(),
+            false,
+            None,
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        let error = expect_soft_drop_error(
+            &pool,
+            &state,
+            warehouse_id,
+            with_deleted_tabular_id,
+            nonrecursive,
+        )
+        .await;
+        assert!(
+            matches!(error, CatalogNamespaceDropError::NamespaceNotEmpty(_)),
+            "soft-deleted tabular must refuse non-recursive drop, got {error:?}"
+        );
+
+        let protected_target_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["nc_protected"]), None)
+                .await
+                .namespace_id();
+        sqlx::query("UPDATE namespace SET protected = true WHERE namespace_id = $1")
+            .bind(*protected_target_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = expect_soft_drop_error(
+            &pool,
+            &state,
+            warehouse_id,
+            protected_target_id,
+            nonrecursive,
+        )
+        .await;
+        assert!(
+            matches!(error, CatalogNamespaceDropError::NamespaceProtected(_)),
+            "protected target must refuse soft drop, got {error:?}"
+        );
+
+        let protected_parent_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_protected_descendant"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let protected_child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_protected_descendant", "child"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        sqlx::query("UPDATE namespace SET protected = true WHERE namespace_id = $1")
+            .bind(*protected_child_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let recursive = NamespaceDropFlags {
+            force: false,
+            purge: false,
+            recursive: true,
+        };
+        let error =
+            expect_soft_drop_error(&pool, &state, warehouse_id, protected_parent_id, recursive)
+                .await;
+        assert!(
+            matches!(error, CatalogNamespaceDropError::ChildNamespaceProtected(_)),
+            "protected live descendant must refuse soft drop, got {error:?}"
+        );
+
+        let protected_table_parent_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["nc_protected_table"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let protected_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(ident(&["nc_protected_table"])),
+            None,
+            None,
+        )
+        .await;
+        sqlx::query("UPDATE tabular SET protected = true WHERE tabular_id = $1")
+            .bind(*protected_table.table_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = expect_soft_drop_error(
+            &pool,
+            &state,
+            warehouse_id,
+            protected_table_parent_id,
+            recursive,
+        )
+        .await;
+        assert!(
+            matches!(error, CatalogNamespaceDropError::ChildTabularProtected(_)),
+            "protected live tabular must refuse soft drop, got {error:?}"
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_soft_drop_captures_expiration_at_drop_time(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+
+        let first_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["expiration_first"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let first_info = {
+            let mut transaction = PostgresTransaction::begin_write(state.clone())
+                .await
+                .unwrap();
+            let info = soft_drop_namespace(
+                warehouse_id,
+                first_id,
+                NamespaceDropFlags {
+                    force: false,
+                    purge: false,
+                    recursive: false,
+                },
+                transaction.transaction(),
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            info
+        };
+        assert_eq!(
+            first_info.expires_at - first_info.deleted_at,
+            chrono::Duration::seconds(300)
+        );
+        let first_batch_before: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+            sqlx::query_as(
+                "SELECT deleted_at, expires_at FROM namespace_deletion_batch WHERE batch_id = $1",
+            )
+            .bind(*first_info.batch_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(first_batch_before.0, first_info.deleted_at);
+        assert_eq!(first_batch_before.1, first_info.expires_at);
+        let first_task_before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT scheduled_for FROM task WHERE task_id = \
+             (SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1)",
+        )
+        .bind(*first_info.batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(first_task_before, first_info.expires_at);
+
+        set_soft_expiration(&state, warehouse_id, 3600).await;
+        let outer_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["expiration_parent"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let nested_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["expiration_parent", "nested"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let nested_info = {
+            let mut transaction = PostgresTransaction::begin_write(state.clone())
+                .await
+                .unwrap();
+            let info = soft_drop_namespace(
+                warehouse_id,
+                nested_id,
+                NamespaceDropFlags {
+                    force: false,
+                    purge: false,
+                    recursive: true,
+                },
+                transaction.transaction(),
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            info
+        };
+        assert_eq!(
+            nested_info.expires_at - nested_info.deleted_at,
+            chrono::Duration::seconds(3600)
+        );
+        assert_eq!(nested_info.root_parent_namespace_id, Some(outer_id));
+        let nested_batch: (
+            Option<Uuid>,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        ) = sqlx::query_as(
+            "SELECT root_parent_namespace_id, deleted_at, expires_at \
+             FROM namespace_deletion_batch WHERE batch_id = $1",
+        )
+        .bind(*nested_info.batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(nested_batch.0, Some(*outer_id));
+        assert_eq!(nested_batch.1, nested_info.deleted_at);
+        assert_eq!(nested_batch.2, nested_info.expires_at);
+        assert_eq!(
+            nested_batch.2,
+            nested_batch.1 + chrono::Duration::seconds(3600)
+        );
+        let nested_task_scheduled: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT scheduled_for FROM task WHERE entity_id = $1")
+                .bind(*nested_info.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(nested_task_scheduled, nested_info.expires_at);
+
+        let first_batch_after: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+            sqlx::query_as(
+                "SELECT deleted_at, expires_at FROM namespace_deletion_batch WHERE batch_id = $1",
+            )
+            .bind(*first_info.batch_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(first_batch_after, first_batch_before);
+        let first_task_after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT scheduled_for FROM task WHERE task_id = \
+             (SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1)",
+        )
+        .bind(*first_info.batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(first_task_after, first_task_before);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_soft_drop_does_not_refuse_skipped_child_batch_with_running_task(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let parent_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["running_batch_parent"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["running_batch_parent", "child"]),
+            None,
+        )
+        .await
+        .namespace_id();
+
+        let child_info = {
+            let mut transaction = PostgresTransaction::begin_write(state.clone())
+                .await
+                .unwrap();
+            let info = soft_drop_namespace(
+                warehouse_id,
+                child_id,
+                NamespaceDropFlags {
+                    force: false,
+                    purge: false,
+                    recursive: false,
+                },
+                transaction.transaction(),
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            info
+        };
+        let child_task_id: Uuid =
+            sqlx::query_scalar("SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*child_info.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE task SET status = 'running', picked_up_at = now() WHERE task_id = $1")
+            .bind(child_task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let parent_info = {
+            let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+                .await
+                .unwrap();
+            let info = PostgresBackend::soft_drop_namespace(
+                warehouse_id,
+                parent_id,
+                NamespaceDropFlags {
+                    force: false,
+                    purge: false,
+                    recursive: true,
+                },
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            info
+        };
+        assert_eq!(
+            parent_info
+                .namespaces
+                .iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<Vec<_>>(),
+            vec![parent_id]
+        );
+
+        let child_row: (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) = sqlx::query_as(
+            "SELECT deleted_at, deletion_batch_id FROM namespace WHERE namespace_id = $1",
+        )
+        .bind(*child_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(child_row.0, Some(child_info.deleted_at));
+        assert_eq!(child_row.1, Some(*child_info.batch_id));
+
+        let child_batch_state: String =
+            sqlx::query_scalar("SELECT state FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*child_info.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(child_batch_state, "pending");
+
+        let child_task: (String, String, Uuid) = sqlx::query_as(
+            "SELECT queue_name, status::text, entity_id FROM task WHERE task_id = $1",
+        )
+        .bind(child_task_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            child_task,
+            (
+                "namespace_expiration".to_string(),
+                "running".to_string(),
+                *child_info.batch_id
+            )
+        );
     }
 
     #[lakekeeper_storage_postgres::db_test]
@@ -5676,8 +7095,9 @@ pub mod tests {
     }
 
     /// Every namespace write records the cache keys it changes: the namespace, and the path a
-    /// move left. A drop records only its root, also when it drops children; a move to the
-    /// current path records nothing.
+    /// move left. A hard drop records only its root, also when it drops children; a soft drop
+    /// records each dropped namespace's id and ident plus its root parent's id and ident path; a
+    /// move to the current path records nothing.
     #[lakekeeper_storage_postgres::db_test]
     async fn namespace_writes_record_their_cache_keys(pool: sqlx::PgPool) {
         use lakekeeper::service::cache_invalidation::CacheKey;
@@ -5701,6 +7121,9 @@ pub mod tests {
         let child = create(&["parent", "child"]).await;
         let other = create(&["other"]).await;
         create(&["other", "sub"]).await;
+        let soft_parent = create(&["soft_parent"]).await;
+        let soft_root = create(&["soft_parent", "root"]).await;
+        let soft_leaf = create(&["soft_parent", "root", "leaf"]).await;
         let begin = || WriteTransaction::<PostgresBackend>::begin(state.clone());
         let mut logged = Vec::new();
 
@@ -5761,11 +7184,47 @@ pub mod tests {
         .unwrap();
         logged.push(committed_changes(t, &pool).await);
 
+        let mut t = begin().await.unwrap();
+        PostgresBackend::soft_drop_namespace(
+            warehouse_id,
+            soft_root,
+            NamespaceDropFlags {
+                force: false,
+                purge: false,
+                recursive: true,
+            },
+            &mut t,
+        )
+        .await
+        .unwrap();
+        logged.push(committed_changes(t, &pool).await);
+
         let previous_child = CacheKey::NamespaceIdent {
             warehouse_id,
             ident: ident(&["parent", "child"]),
         }
         .encode();
+        let mut soft_drop_keys = vec![
+            CacheKey::Namespace(soft_root).encode(),
+            CacheKey::Namespace(soft_leaf).encode(),
+            CacheKey::Namespace(soft_parent).encode(),
+            CacheKey::NamespaceIdent {
+                warehouse_id,
+                ident: ident(&["soft_parent", "root"]),
+            }
+            .encode(),
+            CacheKey::NamespaceIdent {
+                warehouse_id,
+                ident: ident(&["soft_parent", "root", "leaf"]),
+            }
+            .encode(),
+            CacheKey::NamespaceIdent {
+                warehouse_id,
+                ident: ident(&["soft_parent"]),
+            }
+            .encode(),
+        ];
+        soft_drop_keys.sort();
         assert_eq!(
             logged,
             vec![
@@ -5774,6 +7233,7 @@ pub mod tests {
                 vec![change("namespace", &[&child.to_string(), &previous_child])],
                 vec![],
                 vec![change("namespace", &[&other.to_string()])],
+                vec![("namespace".to_string(), soft_drop_keys)],
             ]
         );
     }

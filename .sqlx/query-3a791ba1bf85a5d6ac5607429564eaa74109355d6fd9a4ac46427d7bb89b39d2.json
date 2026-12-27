@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO namespace_deletion_batch (\n            batch_id, warehouse_id, root_namespace_id, root_parent_namespace_id,\n            deleted_at, expires_at, purge, state\n        )\n        VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3a791ba1bf85a5d6ac5607429564eaa74109355d6fd9a4ac46427d7bb89b39d2"
+}

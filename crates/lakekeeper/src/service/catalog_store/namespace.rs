@@ -435,6 +435,18 @@ pub struct NamespaceDropInfo {
     pub namespace_locations: Vec<(NamespaceId, Location)>,
 }
 
+/// The deletion batch a soft namespace drop created and the rows it placed in it.
+#[derive(Debug)]
+pub struct SoftDropNamespaceInfo {
+    pub batch_id: NamespaceDeletionBatchId,
+    pub root: NamespaceWithParent,
+    pub root_parent_namespace_id: Option<NamespaceId>,
+    pub deleted_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub namespaces: Vec<NamespaceWithParent>,
+    pub tabular_count: u64,
+}
+
 /// A table, view or generic table dropped with its namespace.
 #[derive(Debug)]
 pub struct DroppedTabular {
@@ -1792,6 +1804,46 @@ where
                 .await?;
         transaction.record(CacheKey::Namespace(namespace_id));
         Ok(drop_info)
+    }
+
+    /// Soft-delete a namespace and its live subtree as one deletion batch.
+    ///
+    /// Records the cache keys of every dropped namespace and of the root's parent path.
+    async fn soft_drop_namespace(
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        flags: NamespaceDropFlags,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<SoftDropNamespaceInfo, CatalogNamespaceDropError> {
+        let info = Self::soft_drop_namespace_impl(
+            warehouse_id,
+            namespace_id,
+            flags,
+            transaction.transaction(),
+        )
+        .await?;
+        for namespace in &info.namespaces {
+            transaction
+                .record(CacheKey::Namespace(namespace.namespace_id()))
+                .record(CacheKey::NamespaceIdent {
+                    warehouse_id,
+                    ident: namespace.canonical_ident().clone(),
+                });
+        }
+        let root_ident = info.root.canonical_ident();
+        let parts: &[String] = root_ident.as_ref();
+        if parts.len() > 1 {
+            if let Some(parent_id) = info.root_parent_namespace_id {
+                transaction.record(CacheKey::Namespace(parent_id));
+            }
+            if let Ok(parent_ident) = NamespaceIdent::from_vec(parts[..parts.len() - 1].to_vec()) {
+                transaction.record(CacheKey::NamespaceIdent {
+                    warehouse_id,
+                    ident: parent_ident,
+                });
+            }
+        }
+        Ok(info)
     }
 
     /// Update the properties of a namespace.

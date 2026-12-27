@@ -54,8 +54,8 @@ use lakekeeper::{
         SearchRoleResponse, SearchRolesError, SearchTabularError, ServerId, ServerInfo,
         SetTabularProtectionError, SetWarehouseDeletionProfileError,
         SetWarehouseFormatVersionPolicyError, SetWarehouseManagedByError,
-        SetWarehouseProtectedError, SetWarehouseStatusError, StagedTableId, SyncFor,
-        SyncRoleMembersError, SyncRoleMembersResult, SyncUserRoleAssignmentsError,
+        SetWarehouseProtectedError, SetWarehouseStatusError, SoftDropNamespaceInfo, StagedTableId,
+        SyncFor, SyncRoleMembersError, SyncRoleMembersResult, SyncUserRoleAssignmentsError,
         SyncUserRoleAssignmentsResult, TableCommit, TableCreation, TableId, TableIdent, TableInfo,
         TabularId, TabularIdentBorrowed, TabularListFlags, Tag, TagAttachmentFilter, TagDefinition,
         TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, TagsToRead, TaskDetails,
@@ -131,7 +131,7 @@ use crate::{
     endpoint_statistics::list::list_statistics,
     namespace::{
         get_namespaces_by_id, get_namespaces_by_id_in_scope, get_namespaces_by_name,
-        list_namespaces_for_reconcile_snapshot, set_namespace_protected,
+        list_namespaces_for_reconcile_snapshot, set_namespace_protected, soft_drop_namespace,
     },
     role::{search_role, update_role_source_system},
     tabular::{
@@ -320,6 +320,15 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<NamespaceDropInfo, CatalogNamespaceDropError> {
         drop_namespace(warehouse_id, namespace_id, flags, transaction).await
+    }
+
+    async fn soft_drop_namespace_impl<'a>(
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        flags: NamespaceDropFlags,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<SoftDropNamespaceInfo, CatalogNamespaceDropError> {
+        soft_drop_namespace(warehouse_id, namespace_id, flags, transaction).await
     }
 
     async fn update_namespace_properties_impl<'a>(
