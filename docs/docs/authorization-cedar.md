@@ -279,7 +279,7 @@ A grant on an object reaches everything beneath it: server, project, warehouse, 
 | `describe` | Every level | Yes | `<Level>DescribeActions`: see the object and its metadata, and list what is in it. On a tag, `ReadTag`. |
 | `select` | Server down to table, view, generic table | Yes | `TableSelectActions`, `ViewSelectActions`, `GenericTableSelectActions`: read data and metadata. |
 | `write` | Server down to table, view, generic table | Yes | `TableWriteActions`, `ViewWriteActions`, `GenericTableWriteActions`: read and write data, and commit any change, such as a table's schema, partitioning and properties, expiring snapshots, or a view's definition. |
-| `create` | Server, project, warehouse, namespace | Yes | Part of `<Level>CreateActions`: create warehouses, namespaces, tables, views and generic tables inside the object, and see the object and the warehouses and namespaces inside it. It does not show the tables, views and generic tables inside, including the ones the holder creates, the tasks or the endpoint statistics; grant `describe` too where users need these. |
+| `create` | Server, project, warehouse, namespace | Yes | Part of `<Level>CreateActions`: create warehouses, namespaces, tables, views and generic tables inside the object, and see the object and the warehouses and namespaces inside it. It does not show the tables, views and generic tables inside, including the ones the holder creates, the tasks or the endpoint statistics; grant `describe` too where users need these. It also gives no storage credentials for the tables the holder creates; grant `select` or `write` for those. |
 | `manage` | Every level | Yes | `<Level>ManageActions`: full control of the object, including deleting it, and everything the weaker privileges allow. It does not attach or remove tags; that needs `manage_tags`. On a tag, full control of that tag. |
 | `manage_tags` | Server down to table, view, generic table | Yes | `Manage<Level>Tags` and `<Level>DescribeActions` on warehouses, namespaces, tables (column tags too), views and generic tables. No data access. |
 | `apply` | Tag | No | `TagApplyActions`: attach the tag, with any of its values, and remove it, and read the tag. |
@@ -1419,7 +1419,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `ActivateWarehouse` | `activate` | `WarehouseManageActions` | Activate a deactivated warehouse |
 | `RenameWarehouse` | `rename` | `WarehouseManageActions` | Change the warehouse's name |
 | `ModifySoftDeletion` | `modify_soft_deletion` | `WarehouseManageActions` | Configure soft-deletion settings, and [skip soft deletion](./concepts.md#skipping-soft-deletion) |
-| `RegisterTable` | `register_table` | `WarehouseManageActions` | Register a table from an existing metadata file, or create a generic table on a location that already holds files. Asked together with `CreateTable` or `CreateGenericTableInNamespace` on the namespace |
+| `RegisterTable` | `register_table` | `WarehouseManageActions` | Register a table from an existing metadata file, or create a generic table on a location that already holds files. Asked together with `CreateTable` or `CreateGenericTableInNamespace` on the namespace. For a registered table, the response includes the same storage credentials that loading the table would give |
 | `ModifyTaskQueueConfig` | `modify_task_queue_config` | `WarehouseManageActions` | Update task queue configuration |
 | `ControlAllTasks` | `control_all_tasks` | `WarehouseManageActions` | Manage all background tasks |
 | `SetWarehouseProtection` | `set_protection` | `WarehouseManageActions` | Enable or disable deletion protection |
@@ -1438,7 +1438,7 @@ Attaching or detaching a tag needs two permits: `ApplyTag` or `RemoveTag` on the
 | `ListViews` | `list_views` | `NamespaceDescribeActions` | List views in the namespace |
 | `ListGenericTables` | `list_generic_tables` | `NamespaceDescribeActions` | List generic tables in the namespace |
 | `ListNamespacesInNamespace` | `list_namespaces` | `NamespaceDescribeActions` | List child namespaces |
-| `CreateTable` | `create_table` | `NamespaceCreateActions` | Create a table in the namespace |
+| `CreateTable` | `create_table` | `NamespaceCreateActions` | Create a table in the namespace. The response includes the same storage credentials that loading the new table would give |
 | `CreateView` | `create_view` | `NamespaceCreateActions` | Create a view in the namespace |
 | `CreateGenericTableInNamespace` | `create_generic_table` | `NamespaceCreateActions` | Create a generic table in the namespace |
 | `CreateNamespaceInNamespace` | `create_namespace` | `NamespaceCreateActions` | Create a child namespace |

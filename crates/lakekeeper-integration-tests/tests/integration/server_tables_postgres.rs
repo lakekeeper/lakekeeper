@@ -54,7 +54,7 @@ use lakekeeper::{
         UserId, WarehouseStatus, WriteTransaction,
         authz::{
             AllowAllAuthorizer, Authorizer, CatalogTableAction, CatalogWarehouseAction,
-            ResourceType,
+            DecisionConsistency, ResourceType,
             tests::{HidingAuthorizer, RecordedTabularCheck, TableHook},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
@@ -4307,9 +4307,10 @@ async fn adopt_dropped_table(
     (registered, loaded, register_checks, table_object)
 }
 
-/// A register asks on the table it registered what `loadTable` asks, and vends what
-/// `loadTable` vends the same caller. Both responses are tagged with the storage access
-/// they carry, so equal tags mean equal access.
+/// A register asks on the table it registered what `loadTable` asks, in checks that must see
+/// what the commit wrote to the authorizer, and vends what `loadTable` vends the same caller.
+/// Both responses are tagged with the storage access they carry, so equal tags mean equal
+/// access.
 async fn assert_register_vends_as_load(pool: PgPool, blocked: &[CatalogTableAction]) {
     let (registered, loaded, register_checks, table_object) =
         adopt_dropped_table(pool, blocked).await;
@@ -4319,6 +4320,7 @@ async fn assert_register_vends_as_load(pool: PgPool, blocked: &[CatalogTableActi
         action: action.to_string(),
         user: None,
         is_delegated_execution: false,
+        consistency: DecisionConsistency::ReadYourWrites,
     };
     assert_eq!(
         register_checks,
@@ -4619,6 +4621,240 @@ async fn test_register_table_decides_on_the_registered_properties(pool: PgPool) 
     assert_eq!(load_err.error.code, err.error.code);
     assert_eq!(load_err.error.r#type, err.error.r#type);
     assert_eq!(load_err.error.message, err.error.message);
+}
+
+/// Creates the table `created`, staged if `stage_create` is true, with `blocked` refused.
+async fn create_with_blocked(
+    pool: PgPool,
+    blocked: &[CatalogTableAction],
+    stage_create: bool,
+) -> (
+    ApiContext<State<HidingAuthorizer, PostgresBackend, SecretsState>>,
+    HidingAuthorizer,
+    NamespaceParameters,
+    lakekeeper::api::Result<LoadTableResult>,
+) {
+    let authz = HidingAuthorizer::new();
+    let (ctx, _, ns_params, _) = table_test_setup_with(pool, authz.clone()).await;
+    for action in blocked {
+        authz.block_action(&format!("table:{action:?}"));
+    }
+    let created = CatalogServer::create_table(
+        ns_params.clone(),
+        create_request(Some("created".to_string()), Some(stage_create)),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await;
+    (ctx, authz, ns_params, created)
+}
+
+/// The checks of `GetMetadata`, `ReadData` and `WriteData` on the table `table_id` in one
+/// call, as a create asks them once it committed the table: they must see what the commit
+/// wrote to the authorizer.
+fn storage_checks_of_a_create(
+    ns_params: &NamespaceParameters,
+    table_id: Uuid,
+) -> Vec<Vec<RecordedTabularCheck>> {
+    let prefix = ns_params.prefix.as_ref().unwrap();
+    let check = |action: &str| RecordedTabularCheck {
+        object: format!("table:{}/{table_id}", prefix.as_str()),
+        action: action.to_string(),
+        user: None,
+        is_delegated_execution: false,
+        consistency: DecisionConsistency::ReadYourWrites,
+    };
+    vec![vec![
+        check("GetMetadata"),
+        check("ReadData"),
+        check("WriteData"),
+    ]]
+}
+
+/// Once it has committed the table, a create asks the authorizer what decides the storage
+/// permissions of `loadTable`, and vends to the caller what `loadTable` vends to the same
+/// caller. Both responses are tagged with the storage access they carry, so equal tags mean
+/// equal access.
+async fn assert_create_vends_as_load(pool: PgPool, blocked: &[CatalogTableAction]) {
+    let (ctx, authz, ns_params, created) = create_with_blocked(pool, blocked, false).await;
+    let created = created.expect("create_table is allowed");
+    assert_eq!(
+        authz.tabular_checks(),
+        storage_checks_of_a_create(&ns_params, created.metadata.uuid()),
+        "{blocked:?}"
+    );
+
+    let loaded = load_table(&ctx, &ns_params, "created").await;
+    assert!(created.etag.is_some(), "{blocked:?}");
+    assert_eq!(created.etag, loaded.etag, "{blocked:?}");
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_table_vends_read_write_delete_to_a_reader_and_writer(pool: PgPool) {
+    assert_create_vends_as_load(pool, &[]).await;
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_table_vends_read_only_to_a_reader(pool: PgPool) {
+    assert_create_vends_as_load(pool, &[CatalogTableAction::WriteData]).await;
+}
+
+/// Write credentials can read, so a caller who may write but not read gets none, as on load.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_table_vends_nothing_without_read(pool: PgPool) {
+    assert_create_vends_as_load(pool, &[CatalogTableAction::ReadData]).await;
+}
+
+/// A staged create asks what an unstaged create asks. A staged table has no metadata file, so
+/// its response carries no tag.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_staged_create_table_asks_what_decides_the_storage_permissions(pool: PgPool) {
+    let (_, authz, ns_params, created) = create_with_blocked(pool, &[], true).await;
+    let created = created.expect("create_table is allowed");
+    assert_eq!(
+        authz.tabular_checks(),
+        storage_checks_of_a_create(&ns_params, created.metadata.uuid())
+    );
+    assert_eq!(created.metadata_location, None);
+    assert_eq!(created.etag, None);
+}
+
+/// A caller who may create a table but not see it gets the metadata built from its request and
+/// no storage access, as a load by a caller who may see the table but not read its data.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_table_answers_a_caller_who_cannot_see_the_table(pool: PgPool) {
+    let (ctx, authz, ns_params, created) =
+        create_with_blocked(pool, &[CatalogTableAction::GetMetadata], false).await;
+    let created = created.expect("a create by a caller who cannot see the table succeeds");
+
+    let table_id = created.metadata.uuid();
+    assert_eq!(
+        authz.tabular_checks(),
+        storage_checks_of_a_create(&ns_params, table_id)
+    );
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let stored = stored_table(&ctx, warehouse_id, "ns1", "created")
+        .await
+        .expect("the table is created");
+    assert_eq!(*stored.tabular_id, table_id);
+    assert_eq!(
+        created.metadata_location,
+        stored
+            .metadata_location
+            .map(|location| location.to_string())
+    );
+
+    // The response tags carry the storage access, so equal tags show that the create carries
+    // none.
+    authz.unblock_action(&format!("table:{:?}", CatalogTableAction::GetMetadata));
+    authz.block_action(&format!("table:{:?}", CatalogTableAction::ReadData));
+    let loaded = load_table(&ctx, &ns_params, "created").await;
+    assert!(created.etag.is_some());
+    assert_eq!(created.etag, loaded.etag);
+}
+
+/// Captures the name and UUID of each table in a `table_created` event.
+#[derive(Debug, Default)]
+struct TableCreatedListener {
+    created: std::sync::Mutex<Vec<(String, Uuid)>>,
+}
+
+impl std::fmt::Display for TableCreatedListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TableCreatedListener")
+    }
+}
+
+#[lakekeeper::async_trait::async_trait]
+impl lakekeeper::service::events::EventListener for TableCreatedListener {
+    async fn table_created(
+        &self,
+        event: lakekeeper::service::events::CreateTableEvent,
+    ) -> anyhow::Result<()> {
+        self.created
+            .lock()
+            .unwrap()
+            .push((event.table_name, event.metadata.uuid()));
+        Ok(())
+    }
+}
+
+/// The storage permissions are decided after the commit, so a create whose decision fails
+/// leaves the table created and sends its `table_created` event. The failure is recorded on
+/// the table.
+#[lakekeeper_storage_postgres::db_test]
+async fn test_create_table_whose_storage_decision_fails_keeps_the_table(pool: PgPool) {
+    use lakekeeper::service::events::{
+        AuthorizationFailureReason, EventListener, context::EntityType,
+    };
+    use lakekeeper_integration_tests::{CapturingAuthzListener, RecordedAction};
+
+    let authz = HidingAuthorizer::new();
+    let (ctx, _, ns_params, _) = table_test_setup_with(pool, authz.clone()).await;
+    authz.fail_table_checks();
+    let listener = Arc::new(CapturingAuthzListener::default());
+    ctx.v1_state
+        .events
+        .append(listener.clone() as Arc<dyn EventListener>)
+        .await;
+    let created_listener = Arc::new(TableCreatedListener::default());
+    ctx.v1_state
+        .events
+        .append(created_listener.clone() as Arc<dyn EventListener>)
+        .await;
+
+    let err = CatalogServer::create_table(
+        ns_params.clone(),
+        create_request(Some("created".to_string()), Some(false)),
+        DataAccess::not_specified(),
+        ctx.clone(),
+        RequestMetadata::new_unauthenticated(),
+    )
+    .await
+    .expect_err("the decision on the created table fails");
+    assert_eq!(
+        err.error.code,
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        "{err:?}"
+    );
+    assert_eq!(err.error.r#type, "AuthorizationBackendError", "{err:?}");
+
+    let warehouse_id =
+        WarehouseId::from_str_or_internal(ns_params.prefix.as_ref().unwrap().as_str()).unwrap();
+    let stored = stored_table(&ctx, warehouse_id, "ns1", "created")
+        .await
+        .expect("the table is created");
+
+    lakekeeper_integration_tests::eventually("the table_created event", || {
+        let created_listener = created_listener.clone();
+        async move { !created_listener.created.lock().unwrap().is_empty() }
+    })
+    .await;
+    // The create was allowed and recorded; only the decision on the table failed. Waiting for
+    // the authorization record counts to settle gives a duplicate `table_created` event time
+    // to arrive, so the check for exactly one catches it.
+    assert_eq!(listener.settled_counts(1, 1).await, (1, 1));
+    assert_eq!(
+        *created_listener.created.lock().unwrap(),
+        [("created".to_string(), *stored.tabular_id)]
+    );
+    assert_eq!(
+        listener.failure_reasons(),
+        vec![AuthorizationFailureReason::InternalAuthorizationError]
+    );
+    assert_eq!(
+        listener.recorded_actions().1,
+        vec![vec![RecordedAction {
+            action_name: "get_metadata".to_string(),
+            context: vec![],
+        }]]
+    );
+    assert_eq!(
+        listener.failed_entity_types(),
+        vec![vec![EntityType::Table]]
+    );
 }
 
 /// Registers the metadata file at `metadata_location` as table `name`, without overwrite.

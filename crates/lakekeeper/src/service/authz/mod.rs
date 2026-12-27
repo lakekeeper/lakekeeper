@@ -30,7 +30,7 @@ use crate::{
 };
 
 mod access_check;
-pub use access_check::ActingPrincipal;
+pub use access_check::{ActingPrincipal, DecisionConsistency};
 mod batch_check;
 pub use batch_check::{
     CheckedAction, ChecksInWarehouse, PrincipalChecks, ViewCheck, objects_of_checks,
@@ -2935,6 +2935,11 @@ where
     /// `CannotInspectPermissions` if the caller may not know that principal's permissions,
     /// unless [`ActingPrincipal::is_delegated_execution`] is set.
     ///
+    /// [`ActingPrincipal::consistency`] says which writes the decisions must see. For
+    /// [`DecisionConsistency::ReadYourWrites`], an authorizer whose reads can lag behind its
+    /// writes decides from data that includes what this request wrote to it through its hooks,
+    /// such as [`Self::create_table`].
+    ///
     /// # Errors
     /// `CannotInspectPermissions` as above, or an error of the authorizer.
     async fn are_allowed_table_actions_impl<A: Into<Self::TableAction> + Send + Clone + Sync>(
@@ -4766,6 +4771,8 @@ pub mod tests {
         pub user: Option<UserOrRole>,
         /// Whether the check runs in a DEFINER owner's delegated context.
         pub is_delegated_execution: bool,
+        /// Which writes to the authorizer the check must see.
+        pub consistency: DecisionConsistency,
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -5539,6 +5546,7 @@ pub mod tests {
                         action: format!("{:?}", action.action.clone().into()),
                         user: principal.user().cloned(),
                         is_delegated_execution: principal.is_delegated_execution(),
+                        consistency: principal.consistency(),
                     })
                     .collect(),
             )?;
@@ -5621,6 +5629,7 @@ pub mod tests {
                         action: format!("{:?}", action.action.clone().into()),
                         user: principal.user().cloned(),
                         is_delegated_execution: principal.is_delegated_execution(),
+                        consistency: principal.consistency(),
                     })
                     .collect(),
             )?;
@@ -5688,6 +5697,7 @@ pub mod tests {
                         action: format!("{:?}", action.action.clone().into()),
                         user: principal.user().cloned(),
                         is_delegated_execution: principal.is_delegated_execution(),
+                        consistency: principal.consistency(),
                     })
                     .collect(),
             )?;

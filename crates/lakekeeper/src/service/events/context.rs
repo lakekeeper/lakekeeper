@@ -1667,6 +1667,6 @@ pub(crate) fn synthesise_authorizations(
 /// The per-entry `allowed` value when synthesising a default `authorizations[]` list for a
 /// failed event: `false` for a definitive denial, and `None` where the system never reached a
 /// verdict, so a backend failure is not recorded as an explicit deny.
-fn synthesised_allowed_for_failure(reason: &AuthorizationFailureReason) -> Option<bool> {
+pub(crate) fn synthesised_allowed_for_failure(reason: &AuthorizationFailureReason) -> Option<bool> {
     reason.is_definitive().then_some(false)
 }
