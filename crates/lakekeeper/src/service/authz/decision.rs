@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 /// diagnostics (`AllowAll`, OpenFGA) or for a default-deny where no policy
 /// matched. `evaluation_errors` lists the policies the authorizer skipped
 /// because evaluating them failed; it is empty for an authorizer that reports
-/// none.
+/// none. An authorizer that reports an evaluation error writes the full error
+/// message to its log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationDecision {
     pub allowed: bool,
@@ -185,56 +186,41 @@ pub enum PolicyEffect {
     Forbid,
 }
 
-/// A policy the authorizer skipped for one decision, because evaluating it failed.
+/// A policy the authorizer skipped while deciding the `action` of one entry, because evaluating
+/// it failed.
 ///
-/// A skipped `forbid` policy can let a request through, so a decision lists them beside its
-/// determining factors. It names the policy as a `policy` determining factor does, and what
-/// failed. It carries no error message: a message can hold entity ids, attribute and tag
-/// names, and raw values.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+/// A skipped `forbid` policy can let a request through. The element names the policy as a
+/// `policy` determining factor does, says what failed, and never carries the error message.
+// The error message is left out because it can hold entity ids, attribute and tag names, and
+// raw values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct PolicyEvaluationError {
     /// Stable, authorizer-assigned identifier of the policy. Always present.
     pub policy_id: String,
-    /// Human-facing name the author gave the policy. Absent when the author provided none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Human-facing name the author gave the policy. Not guaranteed unique; absent when the
+    /// author provided none.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Whether the policy permits or forbids.
     pub effect: PolicyEffect,
     /// Opaque origin of the policy. Absent when the authorizer cannot attribute a source.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// What failed while the policy was evaluated: `entity-does-not-exist`,
-    /// `attribute-does-not-exist`, `type-error`, `integer-overflow`, `extension-function-failed`,
-    /// `recursion-limit` or `other`. A later release may add a kind.
-    #[cfg_attr(feature = "open-api", schema(value_type = String))]
+    /// What failed while the policy was evaluated.
     pub kind: PolicyEvaluationErrorKind,
 }
 
-/// What failed while a policy was evaluated.
-///
-/// The values follow the spelling of the determining factors in the management API, hyphens
-/// included, so they are marked `external_values`. The set is open: a later release may add a
-/// kind.
-#[crate::audit::audit_part(field = "kind", external_values)]
-#[audit(rename_all = "kebab-case")]
+/// What failed while a policy was evaluated. The set is open: a later release may add a kind.
+#[crate::audit::audit_part(field = "kind")]
 #[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    schemars::JsonSchema,
-    strum_macros::VariantArray,
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema, strum_macros::VariantArray,
 )]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "snake_case")]
 pub enum PolicyEvaluationErrorKind {
     /// The policy referred to an entity that does not exist.
     EntityDoesNotExist,
-    /// The policy read an attribute that an entity or a record does not have.
+    /// The policy read an attribute that does not exist.
     AttributeDoesNotExist,
     /// An operation in the policy got a value of the wrong type.
     TypeError,
@@ -245,7 +231,5 @@ pub enum PolicyEvaluationErrorKind {
     /// Evaluating the policy reached the authorizer's recursion limit.
     RecursionLimit,
     /// Any other failure.
-    // A kind that a later release adds is read as this one.
-    #[serde(other)]
     Other,
 }

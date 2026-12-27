@@ -38,7 +38,8 @@
         "namespace": "sales",
         "table": "orders"
       },
-      "determined_by": []
+      "determined_by": [],
+      "evaluation_errors": []
     }
   ],
   "decision": "denied",

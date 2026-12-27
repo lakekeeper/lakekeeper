@@ -2744,8 +2744,8 @@ fn sample(determined_by: Vec<DeterminingFactor>) -> Authorization {
     }
 }
 
-/// An evaluation error reaches an entry as the policy it names and what failed, spelled as a
-/// determining factor is, and with no message.
+/// An evaluation error reaches an entry as the policy it names, under the keys of a determining
+/// factor, and what failed. It carries no message.
 #[test]
 fn an_evaluation_error_names_its_policy_and_kind_and_nothing_else() {
     let mut authorization = sample(Vec::new());
@@ -2768,7 +2768,7 @@ fn an_evaluation_error_names_its_policy_and_kind_and_nothing_else() {
             "name": "owner-may-read",
             "effect": "forbid",
             "source": "policy-store",
-            "kind": "attribute-does-not-exist",
+            "kind": "attribute_does_not_exist",
         }])
     );
 }

@@ -57,7 +57,7 @@
           "policy-id": "policy-7",
           "effect": "forbid",
           "source": "cedar",
-          "kind": "attribute-does-not-exist"
+          "kind": "attribute_does_not_exist"
         }
       ]
     }

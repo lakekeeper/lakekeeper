@@ -1318,7 +1318,7 @@
           "items": {
             "$ref": "#/$defs/PolicyEvaluationError"
           },
-          "description": "The policies the authorizer skipped, because evaluating them failed, in its decisions on\nthis entry's action: on a denied entry only the decisions that denied it. Each names the\npolicy as a determining factor does, and what failed. Empty when the authorizer reports\nnone."
+          "description": "The policies the authorizer skipped while deciding this entry's `action`, because\nevaluating them failed. Each names the policy as a determining factor does, and what\nfailed. Only the entries of `POST /management/v1/action/batch-check` can list them, `[]`\nwhen the authorizer reports none; every other entry carries `[]`."
         }
       },
       "required": [
@@ -1772,7 +1772,7 @@
         },
         "name": {
           "type": "string",
-          "description": "Human-facing name the author gave the policy. Absent when the author provided none."
+          "description": "Human-facing name the author gave the policy. Not guaranteed unique; absent when the\nauthor provided none."
         },
         "effect": {
           "$ref": "#/$defs/PolicyEffect",
@@ -1784,7 +1784,7 @@
         },
         "kind": {
           "$ref": "#/$defs/PolicyEvaluationErrorKind",
-          "description": "What failed while the policy was evaluated: `entity-does-not-exist`,\n`attribute-does-not-exist`, `type-error`, `integer-overflow`, `extension-function-failed`,\n`recursion-limit` or `other`. A later release may add a kind."
+          "description": "What failed while the policy was evaluated."
         }
       },
       "required": [
@@ -1792,31 +1792,31 @@
         "effect",
         "kind"
       ],
-      "description": "A policy the authorizer skipped for one decision, because evaluating it failed.\n\nA skipped `forbid` policy can let a request through, so a decision lists them beside its\ndetermining factors. It names the policy as a `policy` determining factor does, and what\nfailed. It carries no error message: a message can hold entity ids, attribute and tag\nnames, and raw values.",
+      "description": "A policy the authorizer skipped while deciding the `action` of one entry, because evaluating\nit failed.\n\nA skipped `forbid` policy can let a request through. The element names the policy as a\n`policy` determining factor does, says what failed, and never carries the error message.",
       "x-audit-kind": "part"
     },
     "PolicyEvaluationErrorKind": {
       "type": "string",
       "description": "Values of `kind`. A later release may add a value without a format change.",
       "x-audit-values": [
-        "attribute-does-not-exist",
-        "entity-does-not-exist",
-        "extension-function-failed",
-        "integer-overflow",
+        "attribute_does_not_exist",
+        "entity_does_not_exist",
+        "extension_function_failed",
+        "integer_overflow",
         "other",
-        "recursion-limit",
-        "type-error"
+        "recursion_limit",
+        "type_error"
       ],
       "x-audit-kind": "enum",
       "x-audit-field": "kind",
       "x-audit-descriptions": {
-        "attribute-does-not-exist": "The policy read an attribute that an entity or a record does not have.",
-        "entity-does-not-exist": "The policy referred to an entity that does not exist.",
-        "extension-function-failed": "An extension function the policy called could not be found, or failed.",
-        "integer-overflow": "An arithmetic operation in the policy overflowed.",
+        "attribute_does_not_exist": "The policy read an attribute that does not exist.",
+        "entity_does_not_exist": "The policy referred to an entity that does not exist.",
+        "extension_function_failed": "An extension function the policy called could not be found, or failed.",
+        "integer_overflow": "An arithmetic operation in the policy overflowed.",
         "other": "Any other failure.",
-        "recursion-limit": "Evaluating the policy reached the authorizer's recursion limit.",
-        "type-error": "An operation in the policy got a value of the wrong type."
+        "recursion_limit": "Evaluating the policy reached the authorizer's recursion limit.",
+        "type_error": "An operation in the policy got a value of the wrong type."
       }
     },
     "PrincipalScope": {
