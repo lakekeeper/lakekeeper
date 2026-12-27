@@ -1471,50 +1471,60 @@ async fn lock_subtree_for_hard_drop(
                   AND n.namespace_id = $2
                   AND n.deleted_at IS NULL
             ),
-            subtree AS (
+            live_subtree AS (
                 SELECT r.namespace_id FROM root r
                 UNION
                 SELECT n.namespace_id
                 FROM namespace n
                 CROSS JOIN root r
-                LEFT JOIN namespace_deletion_batch b
-                    ON b.batch_id = n.deletion_batch_id
-                   AND b.warehouse_id = $1
-                LEFT JOIN namespace batch_root
-                    ON batch_root.warehouse_id = $1
-                   AND batch_root.namespace_id = b.root_namespace_id
                 WHERE n.warehouse_id = $1
                   AND $3
+                  AND n.deleted_at IS NULL
                   AND array_length(n.namespace_name, 1) > array_length(r.namespace_name, 1)
                   AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
-                  AND (
-                      n.deleted_at IS NULL
-                      OR (
-                          batch_root.namespace_id IS NOT NULL
-                          AND array_length(batch_root.namespace_name, 1) > array_length(r.namespace_name, 1)
-                          AND batch_root.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
-                      )
-                  )
+            ),
+            included_batches AS (
+                WITH RECURSIVE walk AS (
+                    SELECT b.batch_id, 1 AS depth, r.namespace_name AS root_name
+                    FROM namespace_deletion_batch b
+                    INNER JOIN namespace batch_root
+                        ON batch_root.warehouse_id = $1
+                       AND batch_root.namespace_id = b.root_namespace_id
+                    CROSS JOIN root r
+                    WHERE $3
+                      AND b.warehouse_id = $1
+                      AND b.root_parent_namespace_id IN (SELECT namespace_id FROM live_subtree)
+                      AND array_length(batch_root.namespace_name, 1) > array_length(r.namespace_name, 1)
+                      AND batch_root.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
+                    UNION
+                    SELECT b.batch_id, walk.depth + 1, walk.root_name
+                    FROM walk
+                    INNER JOIN namespace parent
+                        ON parent.warehouse_id = $1
+                       AND parent.deletion_batch_id = walk.batch_id
+                    INNER JOIN namespace_deletion_batch b
+                        ON b.warehouse_id = $1
+                       AND b.root_parent_namespace_id = parent.namespace_id
+                    INNER JOIN namespace batch_root
+                        ON batch_root.warehouse_id = $1
+                       AND batch_root.namespace_id = b.root_namespace_id
+                    WHERE walk.depth < $4
+                      AND array_length(batch_root.namespace_name, 1) > array_length(walk.root_name, 1)
+                      AND batch_root.namespace_name[1:array_length(walk.root_name, 1)] = walk.root_name
+                )
+                SELECT DISTINCT batch_id FROM walk
             )
             SELECT b.batch_id AS "batch_id!"
             FROM namespace_deletion_batch b
             WHERE b.warehouse_id = $1
-              AND (
-                  b.root_namespace_id IN (SELECT namespace_id FROM subtree)
-                  OR b.batch_id IN (
-                      SELECT n.deletion_batch_id
-                      FROM namespace n
-                      WHERE n.warehouse_id = $1
-                        AND n.deletion_batch_id IS NOT NULL
-                        AND n.namespace_id IN (SELECT namespace_id FROM subtree)
-                  )
-              )
+              AND b.batch_id IN (SELECT batch_id FROM included_batches)
             ORDER BY b.batch_id
             FOR UPDATE
             "#,
             *warehouse_id,
             *namespace_id,
             recursive,
+            MAX_NAMESPACE_DEPTH,
         )
         .fetch_all(&mut **transaction)
         .await
@@ -1522,36 +1532,74 @@ async fn lock_subtree_for_hard_drop(
 
         let namespaces = sqlx::query_scalar!(
             r#"
+            WITH root AS (
+                SELECT n.namespace_id, n.namespace_name
+                FROM namespace n
+                WHERE n.warehouse_id = $1
+                  AND n.namespace_id = $2
+                  AND n.deleted_at IS NULL
+            ),
+            live_subtree AS (
+                SELECT r.namespace_id FROM root r
+                UNION
+                SELECT n.namespace_id
+                FROM namespace n
+                CROSS JOIN root r
+                WHERE n.warehouse_id = $1
+                  AND $3
+                  AND n.deleted_at IS NULL
+                  AND array_length(n.namespace_name, 1) > array_length(r.namespace_name, 1)
+                  AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
+            ),
+            included_batches AS (
+                WITH RECURSIVE walk AS (
+                    SELECT b.batch_id, 1 AS depth, r.namespace_name AS root_name
+                    FROM namespace_deletion_batch b
+                    INNER JOIN namespace batch_root
+                        ON batch_root.warehouse_id = $1
+                       AND batch_root.namespace_id = b.root_namespace_id
+                    CROSS JOIN root r
+                    WHERE $3
+                      AND b.warehouse_id = $1
+                      AND b.root_parent_namespace_id IN (SELECT namespace_id FROM live_subtree)
+                      AND array_length(batch_root.namespace_name, 1) > array_length(r.namespace_name, 1)
+                      AND batch_root.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
+                    UNION
+                    SELECT b.batch_id, walk.depth + 1, walk.root_name
+                    FROM walk
+                    INNER JOIN namespace parent
+                        ON parent.warehouse_id = $1
+                       AND parent.deletion_batch_id = walk.batch_id
+                    INNER JOIN namespace_deletion_batch b
+                        ON b.warehouse_id = $1
+                       AND b.root_parent_namespace_id = parent.namespace_id
+                    INNER JOIN namespace batch_root
+                        ON batch_root.warehouse_id = $1
+                       AND batch_root.namespace_id = b.root_namespace_id
+                    WHERE walk.depth < $4
+                      AND array_length(batch_root.namespace_name, 1) > array_length(walk.root_name, 1)
+                      AND batch_root.namespace_name[1:array_length(walk.root_name, 1)] = walk.root_name
+                )
+                SELECT DISTINCT batch_id FROM walk
+            )
             SELECT n.namespace_id AS "namespace_id!"
-            FROM namespace root
-            JOIN namespace n ON n.warehouse_id = root.warehouse_id
-                AND (n.namespace_id = root.namespace_id
-                    OR ($3
-                        AND array_length(n.namespace_name, 1) > array_length(root.namespace_name, 1)
-                        AND n.namespace_name[1:array_length(root.namespace_name, 1)] = root.namespace_name
-                        AND (
-                            n.deleted_at IS NULL
-                            OR EXISTS (
-                                SELECT 1
-                                FROM namespace_deletion_batch b
-                                JOIN namespace batch_root
-                                    ON batch_root.warehouse_id = root.warehouse_id
-                                   AND batch_root.namespace_id = b.root_namespace_id
-                                WHERE b.warehouse_id = root.warehouse_id
-                                  AND b.batch_id = n.deletion_batch_id
-                                  AND array_length(batch_root.namespace_name, 1) > array_length(root.namespace_name, 1)
-                                  AND batch_root.namespace_name[1:array_length(root.namespace_name, 1)] = root.namespace_name
-                            )
-                        )))
-            WHERE root.warehouse_id = $1
-                AND root.namespace_id = $2
-                AND root.deleted_at IS NULL
+            FROM namespace n
+            CROSS JOIN root r
+            WHERE n.warehouse_id = $1
+              AND (
+                  n.namespace_id = r.namespace_id
+                  OR ($3 AND (
+                      n.namespace_id IN (SELECT namespace_id FROM live_subtree)
+                      OR n.deletion_batch_id IN (SELECT batch_id FROM included_batches)
+                  ))
+              )
             ORDER BY array_length(n.namespace_name, 1), n.namespace_id
             FOR UPDATE OF n
             "#,
             *warehouse_id,
             *namespace_id,
             recursive,
+            MAX_NAMESPACE_DEPTH,
         )
         .fetch_all(&mut **transaction)
         .await
@@ -1652,53 +1700,73 @@ async fn read_drop_info(
     namespace_id: NamespaceId,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> std::result::Result<DropInfo, CatalogNamespaceDropError> {
-    // One `IN` over the subtree keeps the row estimate small. With an `OR`, the planner expects
-    // half the warehouse and JIT-compiles the read. Descendants are matched by strict path depth
-    // so an older soft-deleted generation at the root's own path is not part of the subtree.
+    // Descendants are matched by strict path depth and, for soft-deleted rows, by deletion batch
+    // lineage from the live root's live subtree, so an older soft-deleted generation at the same
+    // path is not part of the subtree.
     sqlx::query_as!(DropInfo, r#"
         WITH namespace_info AS (
             SELECT namespace_name, namespace_id, protected, namespace_properties->>'location' AS location
             FROM namespace
             WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL
         ),
+        live_subtree AS (
+            SELECT ni.namespace_id FROM namespace_info ni
+            UNION
+            SELECT n.namespace_id
+            FROM namespace n
+            CROSS JOIN namespace_info ni
+            WHERE n.warehouse_id = $1
+              AND n.deleted_at IS NULL
+              AND array_length(n.namespace_name, 1) > array_length(ni.namespace_name, 1)
+              AND n.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
+        ),
+        included_batches AS (
+            WITH RECURSIVE walk AS (
+                SELECT b.batch_id, 1 AS depth, ni.namespace_name AS root_name
+                FROM namespace_deletion_batch b
+                INNER JOIN namespace batch_root
+                    ON batch_root.warehouse_id = $1
+                   AND batch_root.namespace_id = b.root_namespace_id
+                CROSS JOIN namespace_info ni
+                WHERE b.warehouse_id = $1
+                  AND b.root_parent_namespace_id IN (SELECT namespace_id FROM live_subtree)
+                  AND array_length(batch_root.namespace_name, 1) > array_length(ni.namespace_name, 1)
+                  AND batch_root.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
+                UNION
+                SELECT b.batch_id, walk.depth + 1, walk.root_name
+                FROM walk
+                INNER JOIN namespace parent
+                    ON parent.warehouse_id = $1
+                   AND parent.deletion_batch_id = walk.batch_id
+                INNER JOIN namespace_deletion_batch b
+                    ON b.warehouse_id = $1
+                   AND b.root_parent_namespace_id = parent.namespace_id
+                INNER JOIN namespace batch_root
+                    ON batch_root.warehouse_id = $1
+                   AND batch_root.namespace_id = b.root_namespace_id
+                WHERE walk.depth < $3
+                  AND array_length(batch_root.namespace_name, 1) > array_length(walk.root_name, 1)
+                  AND batch_root.namespace_name[1:array_length(walk.root_name, 1)] = walk.root_name
+            )
+            SELECT DISTINCT batch_id FROM walk
+        ),
         child_namespaces AS (
             SELECT n.protected, n.namespace_id, n.namespace_name, n.namespace_properties->>'location' AS location
             FROM namespace n
-            INNER JOIN namespace_info ni ON n.warehouse_id = $1
-                AND array_length(n.namespace_name, 1) > array_length(ni.namespace_name, 1)
-                AND n.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
-            LEFT JOIN namespace_deletion_batch b
-                ON b.batch_id = n.deletion_batch_id
-               AND b.warehouse_id = $1
-            LEFT JOIN namespace batch_root
-                ON batch_root.warehouse_id = $1
-               AND batch_root.namespace_id = b.root_namespace_id
+            CROSS JOIN namespace_info ni
             WHERE n.warehouse_id = $1
+              AND n.namespace_id <> $2
               AND (
-                  n.deleted_at IS NULL
+                  n.namespace_id IN (SELECT namespace_id FROM live_subtree)
                   OR (
-                      batch_root.namespace_id IS NOT NULL
-                      AND array_length(batch_root.namespace_name, 1) > array_length(ni.namespace_name, 1)
-                      AND batch_root.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
+                      n.deletion_batch_id IN (SELECT batch_id FROM included_batches)
+                      AND array_length(n.namespace_name, 1) > array_length(ni.namespace_name, 1)
+                      AND n.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
                   )
               )
         ),
         subtree_batches AS (
-            SELECT b.batch_id
-            FROM namespace_deletion_batch b
-            WHERE b.warehouse_id = $1
-              AND (
-                  b.root_namespace_id = $2
-                  OR b.root_namespace_id IN (SELECT namespace_id FROM child_namespaces)
-                  OR b.batch_id IN (
-                      SELECT n.deletion_batch_id
-                      FROM namespace n
-                      WHERE n.warehouse_id = $1
-                        AND n.deletion_batch_id IS NOT NULL
-                        AND (n.namespace_id = $2
-                            OR n.namespace_id IN (SELECT namespace_id FROM child_namespaces))
-                  )
-              )
+            SELECT batch_id FROM included_batches
         ),
         dropped_namespace_locations AS (
             SELECT namespace_id, location FROM namespace_info WHERE location IS NOT NULL
@@ -1768,6 +1836,7 @@ async fn read_drop_info(
 "#,
         *warehouse_id,
         *namespace_id,
+        MAX_NAMESPACE_DEPTH,
     ).fetch_one(&mut **transaction).await.map_err(|e|
         if let sqlx::Error::RowNotFound = e {
             CatalogNamespaceDropError::from(NamespaceNotFound::new(warehouse_id, namespace_id))
@@ -8908,6 +8977,90 @@ pub mod tests {
     }
 
     #[lakekeeper_storage_postgres::db_test]
+    async fn test_force_drop_includes_nested_separately_batched_descendants(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["p"]), None)
+            .await
+            .namespace_id();
+        let child_ident = ident(&["p", "c"]);
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+        let grandchild_ident = ident(&["p", "c", "g"]);
+        let grandchild_id =
+            initialize_namespace(state.clone(), warehouse_id, &grandchild_ident, None)
+                .await
+                .namespace_id();
+        let table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(grandchild_ident),
+            None,
+            Some("nested_table".to_string()),
+        )
+        .await;
+        let grandchild_batch = soft_drop_for_test(&state, warehouse_id, grandchild_id, true).await;
+        let grandchild_task_id = batch_task_id(&pool, grandchild_batch.batch_id).await;
+        let child_batch = soft_drop_for_test(&state, warehouse_id, child_id, true).await;
+        let child_task_id = batch_task_id(&pool, child_batch.batch_id).await;
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let outcome = drop_namespace_with_batches(
+            warehouse_id,
+            parent_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: false,
+                recursive: true,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let mut dropped_tasks: Vec<Uuid> = outcome
+            .namespace_batch_tasks
+            .iter()
+            .map(|task_id| **task_id)
+            .collect();
+        dropped_tasks.sort_unstable();
+        let mut expected_tasks = vec![*child_task_id, *grandchild_task_id];
+        expected_tasks.sort_unstable();
+        assert_eq!(dropped_tasks, expected_tasks);
+        let mut dropped_namespaces = outcome.info.child_namespaces.clone();
+        dropped_namespaces.sort_unstable();
+        let mut expected_namespaces = vec![child_id, grandchild_id];
+        expected_namespaces.sort_unstable();
+        assert_eq!(dropped_namespaces, expected_namespaces);
+        assert_eq!(
+            outcome
+                .info
+                .child_tables
+                .iter()
+                .map(|child| child.tabular_id)
+                .collect::<Vec<_>>(),
+            vec![TabularId::Table(table.table_id)]
+        );
+        let (namespace_count, tabular_count, batch_count): (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+                (SELECT count(*) FROM namespace WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM tabular WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM namespace_deletion_batch WHERE warehouse_id = $1)",
+        )
+        .bind(*warehouse_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((namespace_count, tabular_count, batch_count), (0, 0, 0));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
     async fn test_force_drop_cancels_namespace_batch_tasks(pool: sqlx::PgPool) {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
@@ -9290,6 +9443,103 @@ pub mod tests {
         assert!(old_table_markers.1.is_some());
         assert!(batch_row_exists(&pool, old_batch.batch_id).await);
         assert!(task_row_exists(&pool, old_task_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_force_drop_does_not_touch_older_separately_batched_generation(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let root_ident = ident(&["x"]);
+        let child_ident = ident(&["x", "y"]);
+        let old_root_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
+            .await
+            .namespace_id();
+        let old_child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+        let old_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident),
+            None,
+            Some("old_table".to_string()),
+        )
+        .await;
+        let child_batch = soft_drop_for_test(&state, warehouse_id, old_child_id, true).await;
+        let child_task_id = batch_task_id(&pool, child_batch.batch_id).await;
+        let root_batch = soft_drop_for_test(&state, warehouse_id, old_root_id, true).await;
+        let root_task_id = batch_task_id(&pool, root_batch.batch_id).await;
+        assert_ne!(child_batch.batch_id, root_batch.batch_id);
+        let new_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
+            .await
+            .namespace_id();
+        assert_ne!(new_id, old_root_id);
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let outcome = drop_namespace_with_batches(
+            warehouse_id,
+            new_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: false,
+                recursive: true,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert!(outcome.namespace_batch_tasks.is_empty());
+        assert!(outcome.info.child_namespaces.is_empty());
+        assert!(outcome.info.child_tables.is_empty());
+        let mut remaining: Vec<Uuid> =
+            sqlx::query_scalar("SELECT namespace_id FROM namespace WHERE warehouse_id = $1")
+                .bind(*warehouse_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        remaining.sort_unstable();
+        let mut expected = vec![*old_root_id, *old_child_id];
+        expected.sort_unstable();
+        assert_eq!(remaining, expected);
+        let root_markers: (Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+            "SELECT deletion_batch_id, deleted_at FROM namespace WHERE namespace_id = $1",
+        )
+        .bind(*old_root_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(root_markers.0, Some(*root_batch.batch_id));
+        assert!(root_markers.1.is_some());
+        let child_markers: (Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+            "SELECT deletion_batch_id, deleted_at FROM namespace WHERE namespace_id = $1",
+        )
+        .bind(*old_child_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(child_markers.0, Some(*child_batch.batch_id));
+        assert!(child_markers.1.is_some());
+        let table_markers: (Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+            "SELECT deletion_batch_id, deleted_at FROM tabular WHERE tabular_id = $1",
+        )
+        .bind(*old_table.table_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(table_markers.0, Some(*child_batch.batch_id));
+        assert!(table_markers.1.is_some());
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+        assert!(batch_row_exists(&pool, root_batch.batch_id).await);
+        assert!(task_row_exists(&pool, child_task_id).await);
+        assert!(task_row_exists(&pool, root_task_id).await);
     }
 
     #[lakekeeper_storage_postgres::db_test]

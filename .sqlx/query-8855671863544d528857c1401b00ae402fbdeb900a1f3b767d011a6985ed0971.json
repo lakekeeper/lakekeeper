@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH root AS (\n                SELECT n.namespace_id, n.namespace_name\n                FROM namespace n\n                WHERE n.warehouse_id = $1\n                  AND n.namespace_id = $2\n                  AND n.deleted_at IS NULL\n            ),\n            live_subtree AS (\n                SELECT r.namespace_id FROM root r\n                UNION\n                SELECT n.namespace_id\n                FROM namespace n\n                CROSS JOIN root r\n                WHERE n.warehouse_id = $1\n                  AND $3\n                  AND n.deleted_at IS NULL\n                  AND array_length(n.namespace_name, 1) > array_length(r.namespace_name, 1)\n                  AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name\n            ),\n            included_batches AS (\n                WITH RECURSIVE walk AS (\n                    SELECT b.batch_id, 1 AS depth, r.namespace_name AS root_name\n                    FROM namespace_deletion_batch b\n                    INNER JOIN namespace batch_root\n                        ON batch_root.warehouse_id = $1\n                       AND batch_root.namespace_id = b.root_namespace_id\n                    CROSS JOIN root r\n                    WHERE $3\n                      AND b.warehouse_id = $1\n                      AND b.root_parent_namespace_id IN (SELECT namespace_id FROM live_subtree)\n                      AND array_length(batch_root.namespace_name, 1) > array_length(r.namespace_name, 1)\n                      AND batch_root.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name\n                    UNION\n                    SELECT b.batch_id, walk.depth + 1, walk.root_name\n                    FROM walk\n                    INNER JOIN namespace parent\n                        ON parent.warehouse_id = $1\n                       AND parent.deletion_batch_id = walk.batch_id\n                    INNER JOIN namespace_deletion_batch b\n                        ON b.warehouse_id = $1\n                       AND b.root_parent_namespace_id = parent.namespace_id\n                    INNER JOIN namespace batch_root\n                        ON batch_root.warehouse_id = $1\n                       AND batch_root.namespace_id = b.root_namespace_id\n                    WHERE walk.depth < $4\n                      AND array_length(batch_root.namespace_name, 1) > array_length(walk.root_name, 1)\n                      AND batch_root.namespace_name[1:array_length(walk.root_name, 1)] = walk.root_name\n                )\n                SELECT DISTINCT batch_id FROM walk\n            )\n            SELECT n.namespace_id AS \"namespace_id!\"\n            FROM namespace n\n            CROSS JOIN root r\n            WHERE n.warehouse_id = $1\n              AND (\n                  n.namespace_id = r.namespace_id\n                  OR ($3 AND (\n                      n.namespace_id IN (SELECT namespace_id FROM live_subtree)\n                      OR n.deletion_batch_id IN (SELECT batch_id FROM included_batches)\n                  ))\n              )\n            ORDER BY array_length(n.namespace_name, 1), n.namespace_id\n            FOR UPDATE OF n\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "namespace_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "namespace_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8855671863544d528857c1401b00ae402fbdeb900a1f3b767d011a6985ed0971"
+}
