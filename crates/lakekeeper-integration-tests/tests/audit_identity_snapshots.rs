@@ -1,0 +1,774 @@
+//! Identity snapshots in the audit records the Grants API handlers emit: the resource the
+//! allowed decision opened on authorization attempts, and the resolved resource and principal
+//! snapshots on `grant_created` / `grant_revoked` records.
+//!
+//! Runs under the default audit configuration (`include_user_email = false`,
+//! `include_role_source_id = true`). Capture is thread-local, so every test runs on the
+//! current-thread runtime `sqlx::test` provides.
+
+use std::{sync::Arc, time::Duration};
+
+use iceberg::{
+    NamespaceIdent, TableIdent,
+    spec::{NestedField, PrimitiveType, Schema, Type, UnboundPartitionSpec},
+};
+use iceberg_ext::catalog::rest::{CreateNamespaceRequest, CreateTableRequest};
+use lakekeeper::{
+    ProjectId, WarehouseId,
+    api::{
+        ApiContext, RequestMetadata,
+        iceberg::{
+            types::Prefix,
+            v1::{
+                DropParams, NamespaceParameters, TableParameters,
+                namespace::NamespaceService as _,
+                tables::{DataAccess, TablesService as _},
+            },
+        },
+        management::v1::{
+            ApiServer,
+            check::{RoleAssignee, UserOrRole},
+            grant::{ApplyGrantsRequest, GrantEntry, RevokeSubtreeGrantsRequest, Service as _},
+            role::{CreateRoleRequest, Role, Service as _},
+            user::{UserLastUpdatedWith, UserType},
+            warehouse::TabularDeleteProfile,
+        },
+    },
+    server::CatalogServer,
+    service::{
+        CatalogGrantOps, CatalogNamespaceOps, CatalogStore, NamespaceId, State, TableId,
+        Transaction as _, UserId, UserUpsertMode,
+        authz::{
+            AllowAllAuthorizer, GrantResource, GrantSpec, UserOrRoleId, tests::HidingAuthorizer,
+        },
+        events::{CatalogStoreReader, backends::audit::AuditEventListener},
+    },
+};
+use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
+use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+type Ctx = ApiContext<State<AllowAllAuthorizer, PostgresBackend, SecretsState>>;
+type Server = ApiServer<PostgresBackend, AllowAllAuthorizer, SecretsState>;
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer poisoned").extend(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
+    type Writer = Self;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl CapturedLogs {
+    fn records(&self) -> Vec<Value> {
+        let bytes = self.0.lock().expect("log buffer poisoned").clone();
+        String::from_utf8(bytes)
+            .expect("log output is utf-8")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|record| record["event_source"] == "audit")
+            .map(lakekeeper::audit::validate::contract_fields)
+            .collect()
+    }
+
+    /// The first `count` audit records; the listener writes on detached tasks.
+    async fn wait_for(&self, count: usize) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let records = self.records();
+                if records.len() >= count {
+                    let schema = committed_schema();
+                    for (index, record) in records.iter().enumerate() {
+                        lakekeeper::audit::validate::assert_valid_record(
+                            &schema,
+                            record,
+                            &format!("record {index}"),
+                        );
+                    }
+                    return records;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("fewer than {count} audit records: {:#?}", self.records()))
+    }
+}
+
+/// The published schema, which every record must satisfy.
+fn committed_schema() -> Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/docs/audit/schema.json"),
+        )
+        .expect("the committed audit schema; generate it with `just update-audit-schema`"),
+    )
+    .expect("the committed schema is JSON")
+}
+
+struct Fixture {
+    ctx: Ctx,
+    warehouse_id: WarehouseId,
+    warehouse_name: String,
+    project_id: ProjectId,
+    logs: CapturedLogs,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl Fixture {
+    async fn new(pool: PgPool) -> Self {
+        Self::with_delete_profile(pool, TabularDeleteProfile::Hard {}).await
+    }
+
+    async fn with_delete_profile(pool: PgPool, delete_profile: TabularDeleteProfile) -> Self {
+        let logs = CapturedLogs::default();
+        let guard = tracing::subscriber::set_default(
+            lakekeeper::audit::log_format(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
+        let (ctx, warehouse) = SetupTestCatalog::builder()
+            .pool(pool)
+            .storage_profile(memory_io_profile())
+            .authorizer(AllowAllAuthorizer::default())
+            .delete_profile(delete_profile)
+            .number_of_warehouses(1)
+            .build()
+            .setup()
+            .await;
+        Self {
+            ctx,
+            warehouse_id: warehouse.warehouse_id,
+            warehouse_name: warehouse.warehouse_name,
+            project_id: (*warehouse.project_id).clone(),
+            logs,
+            _guard: guard,
+        }
+    }
+
+    /// Register the audit listener. Resource setup done before this emits no captured records.
+    async fn listen(&self) {
+        self.ctx
+            .v1_state
+            .events
+            .append(Arc::new(AuditEventListener::with_catalog(Arc::new(
+                CatalogStoreReader::<PostgresBackend>::new(self.ctx.v1_state.catalog.clone()),
+            ))))
+            .await;
+    }
+
+    fn caller(&self, user_id: &UserId) -> RequestMetadata {
+        let mut metadata = RequestMetadata::test_user(user_id.clone());
+        metadata.with_project_id(self.project_id.clone());
+        metadata
+    }
+
+    async fn user(&self, id: &UserId, name: &str) {
+        let mut tx = <PostgresBackend as CatalogStore>::Transaction::begin_write(
+            self.ctx.v1_state.catalog.clone(),
+        )
+        .await
+        .unwrap();
+        PostgresBackend::create_or_update_user(
+            id,
+            name,
+            None,
+            UserLastUpdatedWith::CreateEndpoint,
+            UserType::Human,
+            UserUpsertMode::Overwrite,
+            tx.transaction(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn create_role(&self, name: &str) -> Role {
+        Server::create_role(
+            CreateRoleRequest {
+                name: name.to_string(),
+                description: None,
+                project_id: None,
+                provider_id: None,
+                source_id: None,
+            },
+            self.ctx.clone(),
+            self.caller(&user("role-creator")),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn create_namespace(&self, parts: &[&str]) -> NamespaceId {
+        let ident = NamespaceIdent::from_strs(parts).unwrap();
+        CatalogServer::create_namespace(
+            Some(Prefix::from(self.warehouse_id.to_string())),
+            CreateNamespaceRequest {
+                namespace: ident.clone(),
+                properties: None,
+            },
+            self.ctx.clone(),
+            self.caller(&user("resource-creator")),
+        )
+        .await
+        .unwrap();
+        PostgresBackend::get_namespace(self.warehouse_id, ident, self.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .namespace_id()
+    }
+
+    async fn create_table(&self, namespace: &[&str], name: &str) -> TableId {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let created = CatalogServer::create_table(
+            NamespaceParameters {
+                namespace: NamespaceIdent::from_strs(namespace).unwrap(),
+                prefix: Some(Prefix::from(self.warehouse_id.to_string())),
+            },
+            CreateTableRequest {
+                name: name.to_string(),
+                location: None,
+                schema,
+                partition_spec: Some(UnboundPartitionSpec::builder().build()),
+                write_order: None,
+                stage_create: Some(false),
+                properties: None,
+            },
+            DataAccess::not_specified(),
+            self.ctx.clone(),
+            self.caller(&user("resource-creator")),
+        )
+        .await
+        .unwrap();
+        created.metadata.uuid().into()
+    }
+
+    /// Seed grants directly through the store: no API record, real rows.
+    async fn seed_grants(&self, grants: Vec<(UserId, &str, GrantResource)>) {
+        let writes: Vec<GrantSpec> = grants
+            .into_iter()
+            .map(|(user_id, privilege, resource)| GrantSpec {
+                principal: UserOrRoleId::User(user_id),
+                resource,
+                privilege: privilege.to_string(),
+            })
+            .collect();
+        PostgresBackend::apply_grants(&writes, &[], self.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    }
+}
+
+fn user(name: &str) -> UserId {
+    UserId::new_unchecked("oidc", name)
+}
+
+fn entry(privilege: &str, principal: UserOrRole) -> GrantEntry {
+    GrantEntry {
+        privilege: privilege.to_string(),
+        principal,
+    }
+}
+
+/// Apply `writes` on `resource`, choosing the matching API handler.
+async fn apply_grants(
+    ctx: &Ctx,
+    caller: RequestMetadata,
+    resource: &GrantResource,
+    writes: Vec<GrantEntry>,
+) -> lakekeeper::api::Result<()> {
+    let request = ApplyGrantsRequest {
+        writes,
+        deletes: Vec::new(),
+    };
+    match resource {
+        GrantResource::Server => Server::apply_server_grants(ctx.clone(), caller, request).await,
+        GrantResource::Project(_) => {
+            Server::apply_project_grants(ctx.clone(), caller, request).await
+        }
+        GrantResource::Warehouse(warehouse_id) => {
+            Server::apply_warehouse_grants(*warehouse_id, ctx.clone(), caller, request).await
+        }
+        GrantResource::Namespace {
+            warehouse_id,
+            namespace_id,
+        } => {
+            Server::apply_namespace_grants(
+                *warehouse_id,
+                *namespace_id,
+                ctx.clone(),
+                caller,
+                request,
+            )
+            .await
+        }
+        GrantResource::Table {
+            warehouse_id,
+            table_id,
+        } => {
+            Server::apply_table_grants(*warehouse_id, *table_id, ctx.clone(), caller, request).await
+        }
+        other => panic!("apply_grants helper does not cover {other:?}"),
+    }
+}
+
+fn records_for(records: &[Value], filter: impl Fn(&Value) -> bool) -> Vec<&Value> {
+    records.iter().filter(|record| filter(record)).collect()
+}
+
+fn authz_record<'a>(records: &'a [Value], action_name: &str) -> &'a Value {
+    records
+        .iter()
+        .find(|record| {
+            record["record_type"] == "authorization"
+                && record["actions"][0]["action_name"] == action_name
+        })
+        .unwrap_or_else(|| panic!("no `{action_name}` authorization record in {records:#?}"))
+}
+
+fn operation_record<'a>(records: &'a [Value], operation: &str) -> &'a Value {
+    records
+        .iter()
+        .find(|record| record["operation"] == operation)
+        .unwrap_or_else(|| panic!("no `{operation}` operation record in {records:#?}"))
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn apply_warehouse_grants_records_full_resource_snapshot_on_attempt_and_grant_record(
+    pool: PgPool,
+) {
+    let fx = Fixture::new(pool).await;
+    let role = fx.create_role("analyst").await;
+    fx.listen().await;
+
+    apply_grants(
+        &fx.ctx,
+        fx.caller(&user("applier")),
+        &GrantResource::Warehouse(fx.warehouse_id),
+        vec![entry(
+            "get_metadata",
+            UserOrRole::Role(RoleAssignee::from_role(role.id)),
+        )],
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for(2).await;
+    let authz = authz_record(&records, "apply_grants");
+    assert_eq!(
+        authz["identities"][0],
+        json!({
+            "resource_type": "warehouse",
+            "resource_id": fx.warehouse_id.to_string(),
+            "warehouse_id": fx.warehouse_id.to_string(),
+            "warehouse_name": fx.warehouse_name,
+            "name": fx.warehouse_name,
+            "full_name": fx.warehouse_name,
+        })
+    );
+
+    let grant = operation_record(&records, "grant_created");
+    let resource = &grant["context"]["resource"];
+    assert_eq!(resource["resource_type"], "warehouse");
+    assert_eq!(resource["resource_id"], fx.warehouse_id.to_string());
+    assert_eq!(resource["warehouse_id"], fx.warehouse_id.to_string());
+    assert_eq!(resource["full_name"], fx.warehouse_name);
+    assert_eq!(grant["context"]["principal"]["role"], role.id.to_string());
+    assert_eq!(grant["context"]["principal"]["display_name"], "analyst");
+    assert!(grant["context"]["principal"].get("source_id").is_some());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn apply_project_grants_uses_the_partial_project_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let bob = user("bob");
+    fx.user(&bob, "Bob").await;
+    fx.listen().await;
+
+    let resource = GrantResource::Project(fx.project_id.clone());
+    apply_grants(
+        &fx.ctx,
+        fx.caller(&user("applier")),
+        &resource,
+        vec![entry("get_metadata", UserOrRole::User(bob))],
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for(2).await;
+    let expected = json!({
+        "resource_type": "project",
+        "resource_id": fx.project_id.to_string(),
+    });
+    let authz = authz_record(&records, "apply_grants");
+    assert_eq!(authz["identities"], json!([expected]));
+    assert_eq!(
+        authz["identities"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["resource_type", "resource_id"]
+    );
+
+    let grant = operation_record(&records, "grant_created");
+    assert_eq!(grant["context"]["resource"], expected);
+    assert_eq!(
+        grant["context"]["resource"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["resource_type", "resource_id"]
+    );
+    // No null placeholder anywhere in the partial snapshot.
+    assert!(!grant["context"].to_string().contains("null"));
+    assert!(!authz["identities"].to_string().contains("null"));
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn apply_server_grants_uses_the_type_only_server_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let bob = user("bob");
+    fx.user(&bob, "Bob").await;
+    fx.listen().await;
+
+    apply_grants(
+        &fx.ctx,
+        fx.caller(&user("applier")),
+        &GrantResource::Server,
+        vec![entry("provision_users", UserOrRole::User(bob))],
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for(2).await;
+    let authz = authz_record(&records, "apply_grants");
+    assert_eq!(authz["identities"], json!([{"resource_type": "server"}]));
+    assert_eq!(
+        authz["identities"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["resource_type"]
+    );
+
+    let grant = operation_record(&records, "grant_created");
+    assert_eq!(
+        grant["context"]["resource"],
+        json!({"resource_type": "server"})
+    );
+    assert_eq!(grant["context"]["resource_type"], "server");
+    assert!(grant["context"].get("resource_id").is_none());
+    assert!(grant["context"].get("warehouse_id").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn denied_apply_grants_has_no_identities(pool: PgPool) {
+    let logs = CapturedLogs::default();
+    let _guard = tracing::subscriber::set_default(
+        lakekeeper::audit::log_format(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let (ctx, warehouse) = SetupTestCatalog::builder()
+        .pool(pool)
+        .storage_profile(memory_io_profile())
+        .authorizer(HidingAuthorizer::new())
+        .number_of_warehouses(1)
+        .build()
+        .setup()
+        .await;
+    let warehouse_id = warehouse.warehouse_id;
+    let project_id = (*warehouse.project_id).clone();
+    ctx.v1_state
+        .events
+        .append(Arc::new(AuditEventListener::with_catalog(Arc::new(
+            CatalogStoreReader::<PostgresBackend>::new(ctx.v1_state.catalog.clone()),
+        ))))
+        .await;
+
+    let alice = user("alice");
+    let mut caller = RequestMetadata::test_user(alice.clone());
+    caller.with_project_id(project_id);
+    // A delete-only diff skips the write-vocabulary check, so the request reaches the
+    // authority gate, which the hiding authorizer denies because it confers no grants.
+    let err = ApiServer::<PostgresBackend, HidingAuthorizer, SecretsState>::apply_warehouse_grants(
+        warehouse_id,
+        ctx.clone(),
+        caller,
+        ApplyGrantsRequest {
+            writes: Vec::new(),
+            deletes: vec![entry("get_metadata", UserOrRole::User(alice))],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.error.code, 403);
+
+    let records = logs.wait_for(1).await;
+    assert_eq!(records.len(), 1);
+    let denied = &records[0];
+    assert_eq!(denied["record_type"], "authorization");
+    assert_eq!(denied["decision"], "denied");
+    assert!(denied.get("identities").is_none());
+    assert_eq!(denied["actions"][0]["action_name"], "apply_grants");
+    assert_eq!(
+        denied["entities"][0]["warehouse_id"],
+        warehouse_id.to_string()
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn subtree_revoke_dry_run_emits_no_operation_record(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let alice = user("alice");
+    fx.user(&alice, "Alice").await;
+    fx.seed_grants(vec![(
+        alice.clone(),
+        "get_metadata",
+        GrantResource::Warehouse(fx.warehouse_id),
+    )])
+    .await;
+    fx.listen().await;
+
+    let response = Server::revoke_warehouse_subtree_grants(
+        fx.warehouse_id,
+        fx.ctx.clone(),
+        fx.caller(&alice),
+        RevokeSubtreeGrantsRequest {
+            principal: None,
+            privilege: Vec::new(),
+            resource_type: Vec::new(),
+            created_before: None,
+            limit: None,
+            allow_partial: false,
+            include_root_level: true,
+            dry_run: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.revoked, 0);
+    assert_eq!(response.preview.as_ref().unwrap().len(), 1);
+
+    fx.logs.wait_for(1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = fx.logs.records();
+    let records = records_for(&settled, |record| record["record_type"] == "authorization");
+    assert_eq!(
+        settled.len(),
+        1,
+        "dry run must not emit an operation record"
+    );
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["record_type"], "authorization");
+    assert_eq!(
+        records[0]["actions"][0]["action_name"],
+        "revoke_subtree_grants"
+    );
+    assert_eq!(
+        records[0]["identities"][0]["resource_type"], "warehouse",
+        "the opened root is snapshotted on the attempt"
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn subtree_revoke_records_full_removed_resources_and_tolerates_missing(pool: PgPool) {
+    let fx = Fixture::with_delete_profile(
+        pool.clone(),
+        TabularDeleteProfile::Soft {
+            expiration_seconds: chrono::Duration::seconds(3600),
+        },
+    )
+    .await;
+    let alice = user("alice");
+    fx.user(&alice, "Alice").await;
+
+    let namespace_id = fx.create_namespace(&["sales"]).await;
+    let table_id = fx.create_table(&["sales"], "orders").await;
+    fx.seed_grants(vec![
+        (
+            alice.clone(),
+            "get_metadata",
+            GrantResource::Namespace {
+                warehouse_id: fx.warehouse_id,
+                namespace_id,
+            },
+        ),
+        (
+            alice.clone(),
+            "select",
+            GrantResource::Table {
+                warehouse_id: fx.warehouse_id,
+                table_id,
+            },
+        ),
+    ])
+    .await;
+
+    // Soft-delete the table: its grant stays and the snapshot must still resolve it.
+    CatalogServer::drop_table(
+        TableParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            table: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".to_string(),
+            ),
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&alice),
+    )
+    .await
+    .unwrap();
+
+    // A grant on a namespace whose row is gone: the candidate query still finds the grant
+    // row, and the snapshot resolution must tolerate the missing resource.
+    let orphan_namespace_id = NamespaceId::new_random();
+    sqlx::query(
+        "INSERT INTO namespace (warehouse_id, namespace_id, namespace_name, namespace_properties) \
+         VALUES ($1, $2, $3, '{}'::jsonb)",
+    )
+    .bind(*fx.warehouse_id)
+    .bind(*orphan_namespace_id)
+    .bind(vec!["orphan".to_string()])
+    .execute(&pool)
+    .await
+    .unwrap();
+    fx.seed_grants(vec![(
+        alice.clone(),
+        "get_metadata",
+        GrantResource::Namespace {
+            warehouse_id: fx.warehouse_id,
+            namespace_id: orphan_namespace_id,
+        },
+    )])
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM namespace WHERE warehouse_id = $1 AND namespace_id = $2")
+        .bind(*fx.warehouse_id)
+        .bind(*orphan_namespace_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    fx.listen().await;
+    let response = Server::revoke_warehouse_subtree_grants(
+        fx.warehouse_id,
+        fx.ctx.clone(),
+        fx.caller(&alice),
+        RevokeSubtreeGrantsRequest {
+            principal: None,
+            privilege: Vec::new(),
+            resource_type: Vec::new(),
+            created_before: None,
+            limit: None,
+            allow_partial: false,
+            include_root_level: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.revoked, 3);
+
+    let records = fx.logs.wait_for(4).await;
+    let authz = authz_record(&records, "revoke_subtree_grants");
+    assert_eq!(
+        authz["identities"][0],
+        json!({
+            "resource_type": "warehouse",
+            "resource_id": fx.warehouse_id.to_string(),
+            "warehouse_id": fx.warehouse_id.to_string(),
+            "warehouse_name": fx.warehouse_name,
+            "name": fx.warehouse_name,
+            "full_name": fx.warehouse_name,
+        })
+    );
+
+    let revoked = records_for(&records, |record| record["operation"] == "grant_revoked");
+    assert_eq!(revoked.len(), 3);
+
+    let namespace_id_string = namespace_id.to_string();
+    let namespace_record = revoked
+        .iter()
+        .find(|record| record["context"]["resource_id"] == namespace_id_string)
+        .expect("the namespace grant_revoked record");
+    assert_eq!(
+        namespace_record["context"]["resource"],
+        json!({
+            "resource_type": "namespace",
+            "resource_id": namespace_id_string,
+            "warehouse_id": fx.warehouse_id.to_string(),
+            "warehouse_name": fx.warehouse_name,
+            "namespace": ["sales"],
+            "namespace_id": namespace_id_string,
+            "full_name": format!("{}.sales", fx.warehouse_name),
+        })
+    );
+
+    let table_id_string = table_id.to_string();
+    let table_record = revoked
+        .iter()
+        .find(|record| record["context"]["resource_id"] == table_id_string)
+        .expect("the table grant_revoked record");
+    assert_eq!(
+        table_record["context"]["resource"],
+        json!({
+            "resource_type": "table",
+            "resource_id": table_id_string,
+            "warehouse_id": fx.warehouse_id.to_string(),
+            "warehouse_name": fx.warehouse_name,
+            "namespace": ["sales"],
+            "namespace_id": namespace_id_string,
+            "name": "orders",
+            "full_name": format!("{}.sales.orders", fx.warehouse_name),
+        })
+    );
+
+    let orphan_id_string = orphan_namespace_id.to_string();
+    let orphan_record = revoked
+        .iter()
+        .find(|record| record["context"]["resource_id"] == orphan_id_string)
+        .expect("the orphan namespace grant_revoked record");
+    assert_eq!(orphan_record["context"]["resource_type"], "namespace");
+    assert_eq!(orphan_record["context"]["resource_id"], orphan_id_string);
+    assert_eq!(
+        orphan_record["context"]["warehouse_id"],
+        fx.warehouse_id.to_string()
+    );
+    assert!(orphan_record["context"].get("resource").is_none());
+}

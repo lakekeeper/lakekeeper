@@ -59,10 +59,11 @@ use crate::{
         },
     },
     service::{
-        ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogRoleOps, CatalogStore,
-        CatalogTagOps, GenericTableId, GrantRevokeBatchTooLarge, ListGrantsStoreError,
-        ListRolesError, NamespaceId, ProjectId, RoleId, SecretStore, State, SubtreeGrantTooLarge,
-        TableId, TabularListFlags, TagDefinitionId, ViewId, WarehouseId, WarehouseStatus,
+        ArcProjectId, ArcRole, CachePolicy, CatalogGrantOps, CatalogNamespaceOps, CatalogRoleOps,
+        CatalogStore, CatalogTabularOps, CatalogTagOps, GenericTableId, GrantRevokeBatchTooLarge,
+        ListGrantsStoreError, ListRolesError, NamespaceId, ProjectId, ResolvedWarehouse, RoleId,
+        SecretStore, State, SubtreeGrantTooLarge, TableId, TabularListFlags, TagDefinitionId,
+        ViewId, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
             ActionDescriptor, AuthZCannotSeeTag, AuthZError, AuthZGenericTableOps,
@@ -72,16 +73,18 @@ use crate::{
             CatalogGenericTableAction, CatalogNamespaceAction, CatalogProjectAction,
             CatalogServerAction, CatalogTableAction, CatalogTagAction, CatalogViewAction,
             CatalogWarehouseAction, GrantAuthorityCheck, GrantFilter, GrantOp, GrantResource,
-            GrantRevokeCandidates, GrantRow, GrantSpec, PrivilegeDescriptor, RequestedGrantTarget,
-            RequestedSubtreeRoot, RequireTagActionError, ResourceType,
+            GrantRevokeCandidates, GrantRow, GrantSpec, OpenedSubtreeRoot, PrivilegeDescriptor,
+            RequestedGrantTarget, RequestedSubtreeRoot, RequireTagActionError, ResourceType,
             RoleAssignee as AuthzRoleAssignee, RootLevelGrants, SubtreeGrantFilter,
             SubtreeGrantPrincipal, SubtreeGrantPrivileges, SubtreeGrantRoot, SubtreeGrantScope,
             SubtreePrivilegeNames, SubtreeResourceTypes, UserOrRole as AuthzUserOrRole,
             UserOrRoleId,
         },
         events::{
-            APIEventContext, GrantsChangedEvent,
-            backends::audit::SubjectRecord,
+            APIEventContext, GrantsChangeIdentities, GrantsChangedEvent,
+            backends::audit::{
+                IdentitySnapshotRecord, ResourceSnapshotRecord, RoleSubjectRecord, SubjectRecord,
+            },
             context::{
                 APIEventActions, ActionContextKey, HandlerContextKey, IntrospectPermissions,
                 ManagementAction,
@@ -1078,7 +1081,7 @@ async fn require_grant_authority<A: Authorizer>(
     resource: &GrantResource,
     request: &ApplyGrantsRequest,
     grantee_roles: &HashMap<RoleId, ArcRole>,
-) -> std::result::Result<(), AuthZError> {
+) -> std::result::Result<ResourceSnapshotRecord, AuthZError> {
     // Materialized first so each check can borrow its grantee: the request carries the
     // API principal type, and resolving it allocates.
     let questions = authority_questions(request, grantee_roles);
@@ -1088,8 +1091,8 @@ async fn require_grant_authority<A: Authorizer>(
             GrantAuthorityCheck::entry(privilege, grantee.as_ref(), *op)
         })
         .collect();
-    let decisions = authorizer
-        .are_allowed_grants(metadata, None, target, &checks)
+    let (decisions, opened) = authorizer
+        .are_allowed_grants_opening(metadata, None, target, &checks)
         .await?;
     // Every refused privilege is named, matching the validation errors above: one round
     // trip should surface everything the caller must remove.
@@ -1097,7 +1100,7 @@ async fn require_grant_authority<A: Authorizer>(
     if !refused.is_empty() {
         return Err(AuthZGrantActionForbidden::new(resource, refused).into());
     }
-    Ok(())
+    Ok(ResourceSnapshotRecord::from_grant_target(&opened))
 }
 
 /// The vocabulary entries the principal may administer on `target`.
@@ -1146,6 +1149,15 @@ fn to_specs(entries: &[GrantEntry], resource: &GrantResource) -> Vec<GrantSpec> 
         .collect()
 }
 
+/// What an apply handler already holds to attach identity snapshots to the changed grants:
+/// the granted resource, its snapshot from the opened decision, and the grantee roles the
+/// authority check resolved.
+struct ApplyGrantEmission<'a> {
+    resource: &'a GrantResource,
+    snapshot: ResourceSnapshotRecord,
+    grantee_roles: &'a HashMap<RoleId, ArcRole>,
+}
+
 /// Persist the diff and emit one event per grant that actually changed.
 ///
 /// Runs after `record_authorization_result`: a storage failure here is a storage failure, not a
@@ -1155,11 +1167,11 @@ async fn apply_and_emit<A: Authorizer, C: CatalogStore>(
     catalog_state: C::State,
     events: &crate::service::events::EventDispatcher,
     request_metadata: ArcRequestMetadata,
-    resource: &GrantResource,
     request: &ApplyGrantsRequest,
+    emission: ApplyGrantEmission<'_>,
 ) -> Result<()> {
-    let writes = to_specs(&request.writes, resource);
-    let deletes = to_specs(&request.deletes, resource);
+    let writes = to_specs(&request.writes, emission.resource);
+    let deletes = to_specs(&request.deletes, emission.resource);
 
     let applied = if let Some(store) = authorizer.grants() {
         store
@@ -1172,9 +1184,156 @@ async fn apply_and_emit<A: Authorizer, C: CatalogStore>(
 
     let event = GrantsChangedEvent::new(applied.removed, applied.created, request_metadata);
     if !event.is_empty() {
+        let principals = emission
+            .grantee_roles
+            .values()
+            .map(|role| IdentitySnapshotRecord::Role(RoleSubjectRecord::from_role(role)))
+            .collect();
+        let event = event.with_identities(GrantsChangeIdentities {
+            resources: vec![emission.snapshot],
+            principals,
+        });
         events.grants_changed(event).await;
     }
     Ok(())
+}
+
+/// The warehouse a resource snapshot needs, read once per warehouse and kept only when the
+/// read succeeds.
+async fn snapshot_warehouse<C: CatalogStore>(
+    catalog_state: &C::State,
+    warehouses: &mut HashMap<WarehouseId, Option<ResolvedWarehouse>>,
+    warehouse_id: WarehouseId,
+) -> Option<ResolvedWarehouse> {
+    if let Some(cached) = warehouses.get(&warehouse_id) {
+        return cached.clone();
+    }
+    let resolved = C::get_warehouse_by_id_impl(warehouse_id, catalog_state.clone())
+        .await
+        .ok()
+        .flatten();
+    warehouses.insert(warehouse_id, resolved.clone());
+    resolved
+}
+
+/// The full snapshot of `resource`, best-effort; `None` when the read returns nothing or fails.
+async fn resolve_resource_snapshot<C: CatalogStore>(
+    catalog_state: &C::State,
+    warehouses: &mut HashMap<WarehouseId, Option<ResolvedWarehouse>>,
+    resource: &GrantResource,
+) -> Option<ResourceSnapshotRecord> {
+    match resource {
+        GrantResource::Warehouse(warehouse_id) => {
+            snapshot_warehouse::<C>(catalog_state, warehouses, *warehouse_id)
+                .await
+                .map(|warehouse| ResourceSnapshotRecord::from_warehouse(&warehouse))
+        }
+        GrantResource::Namespace {
+            warehouse_id,
+            namespace_id,
+        } => {
+            let warehouse =
+                snapshot_warehouse::<C>(catalog_state, warehouses, *warehouse_id).await?;
+            C::get_namespaces_by_id(*warehouse_id, &[*namespace_id], catalog_state.clone())
+                .await
+                .ok()
+                .and_then(|mut namespaces| namespaces.remove(namespace_id))
+                .map(|namespace| {
+                    ResourceSnapshotRecord::from_namespace_with_parent(&warehouse, &namespace)
+                })
+        }
+        GrantResource::Table {
+            warehouse_id,
+            table_id,
+        } => {
+            let warehouse =
+                snapshot_warehouse::<C>(catalog_state, warehouses, *warehouse_id).await?;
+            C::get_table_info(
+                *warehouse_id,
+                *table_id,
+                TABULAR_FLAGS,
+                catalog_state.clone(),
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|table| ResourceSnapshotRecord::from_table(&warehouse, &table))
+        }
+        GrantResource::View {
+            warehouse_id,
+            view_id,
+        } => {
+            let warehouse =
+                snapshot_warehouse::<C>(catalog_state, warehouses, *warehouse_id).await?;
+            C::get_view_info(
+                *warehouse_id,
+                *view_id,
+                TABULAR_FLAGS,
+                catalog_state.clone(),
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|view| ResourceSnapshotRecord::from_view(&warehouse, &view))
+        }
+        GrantResource::GenericTable {
+            warehouse_id,
+            generic_table_id,
+        } => {
+            let warehouse =
+                snapshot_warehouse::<C>(catalog_state, warehouses, *warehouse_id).await?;
+            C::get_generic_table_info(
+                *warehouse_id,
+                *generic_table_id,
+                TABULAR_FLAGS,
+                catalog_state.clone(),
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|table| ResourceSnapshotRecord::from_generic_table(&warehouse, &table))
+        }
+        // Tag grants are project-scoped and no subtree root covers them; the grant carries
+        // no project id to read the definition with.
+        GrantResource::Server | GrantResource::Project(_) | GrantResource::Tag(_) => None,
+    }
+}
+
+/// Resolve full snapshots for the distinct resources the removed grants name, starting with the
+/// subtree root's snapshot.
+///
+/// Best-effort only: a resource whose read returns nothing or fails is left out, while the
+/// grant's flat resource fields still name it. The reads run on `catalog_state`, outside the
+/// revoke transaction.
+async fn resolve_removed_resource_snapshots<C: CatalogStore>(
+    catalog_state: C::State,
+    root_snapshot: ResourceSnapshotRecord,
+    removed: &[GrantSpec],
+) -> Vec<ResourceSnapshotRecord> {
+    let mut snapshots = vec![root_snapshot];
+    let mut seen_resources: Vec<&GrantResource> = Vec::new();
+    let mut warehouses: HashMap<WarehouseId, Option<ResolvedWarehouse>> = HashMap::new();
+
+    for spec in removed {
+        if seen_resources.contains(&&spec.resource) {
+            continue;
+        }
+        seen_resources.push(&spec.resource);
+        let Some(snapshot) =
+            resolve_resource_snapshot::<C>(&catalog_state, &mut warehouses, &spec.resource).await
+        else {
+            continue;
+        };
+        let already_present = snapshots.iter().any(|existing| {
+            existing.resource_type.text() == snapshot.resource_type.text()
+                && existing.resource_id == snapshot.resource_id
+                && existing.warehouse_id == snapshot.warehouse_id
+        });
+        if !already_present {
+            snapshots.push(snapshot);
+        }
+    }
+    snapshots
 }
 
 /// Refuse a namespace root that spans more namespaces than the subtree read covers.
@@ -1395,6 +1554,7 @@ async fn revoke_and_emit<C: CatalogStore>(
     events: &crate::service::events::EventDispatcher,
     request_metadata: ArcRequestMetadata,
     root: SubtreeGrantRoot,
+    root_snapshot: ResourceSnapshotRecord,
     candidates: GrantRevokeCandidates,
     request: &RevokeSubtreeGrantsRequest,
 ) -> Result<RevokeSubtreeGrantsResponse> {
@@ -1409,11 +1569,20 @@ async fn revoke_and_emit<C: CatalogStore>(
         return Err(ErrorModel::from(GrantRevokeBatchTooLarge::new(revoke_limit(request))).into());
     }
 
-    let removed = C::revoke_grant_candidates(root, &candidates.candidates, catalog_state).await?;
+    let removed =
+        C::revoke_grant_candidates(root, &candidates.candidates, catalog_state.clone()).await?;
     let revoked = removed.len();
     let event = GrantsChangedEvent::new(removed, Vec::new(), request_metadata);
     if !event.is_empty() {
-        events.grants_changed(event).await;
+        let resources =
+            resolve_removed_resource_snapshots::<C>(catalog_state, root_snapshot, &event.removed)
+                .await;
+        events
+            .grants_changed(event.with_identities(GrantsChangeIdentities {
+                resources,
+                principals: Vec::new(),
+            }))
+            .await;
     }
     Ok(RevokeSubtreeGrantsResponse {
         revoked,
@@ -2020,8 +2189,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 namespace_id,
             )
             .await?;
-            authorizer
-                .require_subtree_revoke(
+            let opened_root = authorizer
+                .require_subtree_revoke_opening(
                     event_ctx.request_metadata(),
                     RequestedSubtreeRoot::Namespace(namespace),
                     &scope,
@@ -2043,19 +2212,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 catalog_state.clone(),
             )
             .await?;
-            Ok::<_, AuthZError>(candidates)
+            Ok::<_, AuthZError>((opened_root, candidates))
         }
         .await;
-        let (event_ctx, candidates) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (opened_root, candidates)) = event_ctx
+            .record_authorization_result_with_identity(
+                authz_result,
+                |(root, _): &(OpenedSubtreeRoot, GrantRevokeCandidates)| {
+                    vec![IdentitySnapshotRecord::Resource(root.snapshot())]
+                },
+            )?;
         if request.dry_run {
             return Ok(preview_response(&authorizer, candidates));
         }
 
+        let root_snapshot = opened_root.snapshot();
         revoke_and_emit::<C>(
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
             root,
+            root_snapshot,
             candidates,
             &request,
         )
@@ -2103,8 +2280,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 warehouse_id,
             )
             .await?;
-            authorizer
-                .require_subtree_revoke(
+            let opened_root = authorizer
+                .require_subtree_revoke_opening(
                     event_ctx.request_metadata(),
                     RequestedSubtreeRoot::Warehouse(warehouse),
                     &scope,
@@ -2123,19 +2300,27 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 catalog_state.clone(),
             )
             .await?;
-            Ok::<_, AuthZError>(candidates)
+            Ok::<_, AuthZError>((opened_root, candidates))
         }
         .await;
-        let (event_ctx, candidates) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (opened_root, candidates)) = event_ctx
+            .record_authorization_result_with_identity(
+                authz_result,
+                |(root, _): &(OpenedSubtreeRoot, GrantRevokeCandidates)| {
+                    vec![IdentitySnapshotRecord::Resource(root.snapshot())]
+                },
+            )?;
         if request.dry_run {
             return Ok(preview_response(&authorizer, candidates));
         }
 
+        let root_snapshot = opened_root.snapshot();
         revoke_and_emit::<C>(
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
             root,
+            root_snapshot,
             candidates,
             &request,
         )
@@ -2298,15 +2483,24 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &grantee_roles,
         )
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, snapshot) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |snapshot: &ResourceSnapshotRecord| {
+                vec![IdentitySnapshotRecord::Resource(snapshot.clone())]
+            },
+        )?;
 
         apply_and_emit::<A, C>(
             &authorizer,
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
-            &resource,
             &request,
+            ApplyGrantEmission {
+                resource: &resource,
+                snapshot,
+                grantee_roles: &grantee_roles,
+            },
         )
         .await
     }
@@ -2385,7 +2579,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &grantee_roles,
         )
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, snapshot) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |snapshot: &ResourceSnapshotRecord| {
+                vec![IdentitySnapshotRecord::Resource(snapshot.clone())]
+            },
+        )?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2397,8 +2596,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
-            &resource,
             &request,
+            ApplyGrantEmission {
+                resource: &resource,
+                snapshot,
+                grantee_roles: &grantee_roles,
+            },
         )
         .await
     }
@@ -2515,7 +2718,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, snapshot) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |snapshot: &ResourceSnapshotRecord| {
+                vec![IdentitySnapshotRecord::Resource(snapshot.clone())]
+            },
+        )?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2527,8 +2735,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
-            &resource,
             &request,
+            ApplyGrantEmission {
+                resource: &resource,
+                snapshot,
+                grantee_roles: &grantee_roles,
+            },
         )
         .await
     }
@@ -2651,7 +2863,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, snapshot) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |snapshot: &ResourceSnapshotRecord| {
+                vec![IdentitySnapshotRecord::Resource(snapshot.clone())]
+            },
+        )?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2663,8 +2880,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
-            &resource,
             &request,
+            ApplyGrantEmission {
+                resource: &resource,
+                snapshot,
+                grantee_roles: &grantee_roles,
+            },
         )
         .await
     }
@@ -2784,7 +3005,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, snapshot) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |snapshot: &ResourceSnapshotRecord| {
+                vec![IdentitySnapshotRecord::Resource(snapshot.clone())]
+            },
+        )?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2796,8 +3022,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
-            &resource,
             &request,
+            ApplyGrantEmission {
+                resource: &resource,
+                snapshot,
+                grantee_roles: &grantee_roles,
+            },
         )
         .await
     }
@@ -2915,7 +3145,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, snapshot) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |snapshot: &ResourceSnapshotRecord| {
+                vec![IdentitySnapshotRecord::Resource(snapshot.clone())]
+            },
+        )?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -2927,8 +3162,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
-            &resource,
             &request,
+            ApplyGrantEmission {
+                resource: &resource,
+                snapshot,
+                grantee_roles: &grantee_roles,
+            },
         )
         .await
     }
@@ -3046,7 +3285,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, snapshot) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |snapshot: &ResourceSnapshotRecord| {
+                vec![IdentitySnapshotRecord::Resource(snapshot.clone())]
+            },
+        )?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3058,8 +3302,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
-            &resource,
             &request,
+            ApplyGrantEmission {
+                resource: &resource,
+                snapshot,
+                grantee_roles: &grantee_roles,
+            },
         )
         .await
     }
@@ -3116,7 +3364,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             .await
         }
         .await;
-        let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, snapshot) = event_ctx.record_authorization_result_with_identity(
+            authz_result,
+            |snapshot: &ResourceSnapshotRecord| {
+                vec![IdentitySnapshotRecord::Resource(snapshot.clone())]
+            },
+        )?;
 
         // After the gate: before it, the role lookup let an unauthorized caller probe
         // which roles exist in a project, and a catalog failure swallowed the
@@ -3130,8 +3383,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             catalog_state,
             &events,
             event_ctx.request_metadata_arc(),
-            &resource,
             &request,
+            ApplyGrantEmission {
+                resource: &resource,
+                snapshot,
+                grantee_roles: &grantee_roles,
+            },
         )
         .await
     }
