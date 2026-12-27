@@ -60,6 +60,7 @@ pub(crate) async fn get_tabular_infos_by_s3_location(
                 AND ti.fs_location = ANY($2)
                 AND LENGTH(ti.fs_location) <= $3
                 AND w.status = 'active'
+                AND (ns.deleted_at IS NULL OR ti.deleted_at IS NOT NULL)
                 AND (ti.deleted_at IS NULL OR $4)
         ),
         selected_views AS (
@@ -190,4 +191,130 @@ pub(crate) async fn get_tabular_infos_by_s3_location(
     };
 
     Ok(Some(view_or_table_info))
+}
+
+#[cfg(test)]
+mod tests {
+    use lakekeeper::service::TabularListFlags;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{
+        CatalogState,
+        namespace::tests::initialize_namespace,
+        tabular::{CreateTabular, create_tabular},
+        warehouse::test::initialize_warehouse,
+    };
+
+    async fn seed_batch(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        namespace_id: lakekeeper::service::NamespaceId,
+        deleted_at: chrono::DateTime<chrono::Utc>,
+    ) -> Uuid {
+        let batch_id = Uuid::now_v7();
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO namespace_deletion_batch (batch_id, warehouse_id, root_namespace_id, \
+                    root_parent_namespace_id, deleted_at, expires_at, purge, state) \
+             VALUES ($1, $2, $3, NULL, $4, $5, false, 'pending')",
+        )
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .bind(deleted_at)
+        .bind(deleted_at + chrono::Duration::hours(1))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        batch_id
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_location_lookup_excludes_deleted_namespace(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace = iceberg::NamespaceIdent::from_vec(vec!["location_ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+
+        let location: Location = "s3://bkt/location-ns/table".parse().unwrap();
+        let metadata_location: Location = "s3://bkt/location-ns/table/metadata/v1.json"
+            .parse()
+            .unwrap();
+        let table_id = Uuid::now_v7();
+        let mut transaction = pool.begin().await.unwrap();
+        create_tabular(
+            CreateTabular {
+                id: table_id,
+                name: "location_table",
+                namespace_id: *namespace_id,
+                warehouse_id: *warehouse_id,
+                typ: TabularType::Table,
+                metadata_location: Some(&metadata_location),
+                location: &location,
+            },
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let lookup =
+            |flags| get_tabular_infos_by_s3_location(warehouse_id, &location, flags, state.clone());
+        assert!(
+            lookup(TabularListFlags::active()).await.unwrap().is_some(),
+            "baseline: live table under a live namespace is found"
+        );
+        assert!(
+            lookup(TabularListFlags::all()).await.unwrap().is_some(),
+            "baseline: live table under a live namespace is found with all flags"
+        );
+
+        let deleted_at = chrono::Utc::now();
+        let batch_id = seed_batch(&pool, warehouse_id, namespace_id, deleted_at).await;
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND namespace_id = $4",
+        )
+        .bind(deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            lookup(TabularListFlags::active()).await.unwrap().is_none(),
+            "live table under a deleted namespace must not be found with active flags"
+        );
+        assert!(
+            lookup(TabularListFlags::all()).await.unwrap().is_none(),
+            "live table under a deleted namespace must not be found with all flags"
+        );
+
+        sqlx::query(
+            "UPDATE tabular SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND tabular_id = $4",
+        )
+        .bind(deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(table_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            lookup(TabularListFlags::active()).await.unwrap().is_none(),
+            "deleted table must not be found with active flags"
+        );
+        assert!(
+            lookup(TabularListFlags::all()).await.unwrap().is_some(),
+            "a deleted table in a deleted namespace is listed when include_deleted is set"
+        );
+    }
 }
