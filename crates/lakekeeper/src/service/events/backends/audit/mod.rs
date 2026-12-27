@@ -1,4 +1,7 @@
-use std::fmt::Display;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Display,
+};
 
 use crate::audit::audit_part;
 
@@ -45,10 +48,11 @@ use crate::{
     request_metadata::RequestMetadata,
     service::{
         Actor, RoleId,
-        authz::UserOrRoleId,
+        authz::{GrantResource, ResourceType, UserOrRoleId},
         events::{
             AuthorizationFailedEvent, AuthorizationSucceededEvent, EventCatalog, EventListener,
-            GrantsChangedEvent, IdempotentReplayEvent, OperationRecordedEvent,
+            GrantsChangeIdentities, GrantsChangedEvent, IdempotentReplayEvent,
+            OperationRecordedEvent,
         },
     },
 };
@@ -374,6 +378,55 @@ impl Display for AuditEventListener {
     }
 }
 
+/// Principal overrides keyed by principal id: each is authoritative for its principal.
+fn grant_principal_overrides(
+    identities: &GrantsChangeIdentities,
+) -> HashMap<UserOrRoleId, SubjectRecord<'static>> {
+    identities
+        .principals
+        .iter()
+        .filter_map(|identity| match identity {
+            IdentitySnapshotRecord::User(user) => Some((
+                UserOrRoleId::User(user.user.as_ref().clone()),
+                SubjectRecord::User(user.clone()),
+            )),
+            IdentitySnapshotRecord::Role(role) => Some((
+                UserOrRoleId::Role(role.role),
+                SubjectRecord::Role(role.clone()),
+            )),
+            IdentitySnapshotRecord::Resource(_) => None,
+        })
+        .collect()
+}
+
+/// The first resource snapshot matching `resource` by type, id and warehouse id; the server
+/// matches by type only.
+fn resource_snapshot_for<'a>(
+    snapshots: &'a [ResourceSnapshotRecord],
+    resource: &GrantResource,
+) -> Option<&'a ResourceSnapshotRecord> {
+    let resource_type = resource.resource_type();
+    let expected_id = match resource {
+        GrantResource::Server => None,
+        GrantResource::Project(project_id) => Some(project_id.to_string()),
+        GrantResource::Warehouse(warehouse_id) => Some(warehouse_id.to_string()),
+        GrantResource::Namespace { namespace_id, .. } => Some(namespace_id.to_string()),
+        GrantResource::Table { table_id, .. } => Some(table_id.to_string()),
+        GrantResource::View { view_id, .. } => Some(view_id.to_string()),
+        GrantResource::GenericTable {
+            generic_table_id, ..
+        } => Some(generic_table_id.to_string()),
+        GrantResource::Tag(tag_definition_id) => Some(tag_definition_id.to_string()),
+    };
+    let expected_warehouse = resource.warehouse_id().map(|id| id.to_string());
+    snapshots.iter().find(|snapshot| {
+        ResourceType::parse(snapshot.resource_type.text()) == Some(resource_type)
+            && (resource_type == ResourceType::Server
+                || (snapshot.resource_id == expected_id
+                    && snapshot.warehouse_id == expected_warehouse))
+    })
+}
+
 /// One grant record per triple, not one per request: the batch is a dispatch optimisation,
 /// while the audit trail is answered per grant.
 fn emit_grant_records(
@@ -381,6 +434,7 @@ fn emit_grant_records(
     event: &GrantsChangedEvent,
     enrichment: &Enrichment<'_>,
 ) {
+    let overrides = grant_principal_overrides(&event.identities);
     let actor = || assemble::actor(&event.request_metadata, enrichment);
     for (specs, operation, message) in [
         (
@@ -395,16 +449,21 @@ fn emit_grant_records(
         ),
     ] {
         for spec in specs {
+            let principal = match overrides.get(&spec.principal) {
+                Some(subject) => subject.reborrow(),
+                None => assemble::subject(&spec.principal, enrichment),
+            };
+            let context = GrantContextRecord::new(principal, &spec.privilege, &spec.resource);
+            let context = match resource_snapshot_for(&event.identities.resources, &spec.resource) {
+                Some(snapshot) => context.with_resource(snapshot.clone()),
+                None => context,
+            };
             let record = OperationRecord::new(
                 operation.as_wire(),
                 RecordOrigin::of_request(&event.request_metadata, actor()),
                 AuditOutcome::Success.as_wire(),
             )
-            .context(GrantContextRecord::new(
-                assemble::subject(&spec.principal, enrichment),
-                &spec.privilege,
-                &spec.resource,
-            ))
+            .context(context)
             .message(message)
             .into_event();
             let (record, message) = shapes::OperationWire::from_event(record);
@@ -441,23 +500,39 @@ impl EventListener for AuditEventListener {
     /// record here is the only remaining evidence the access existed.
     ///
     /// The grant endpoints wait for this listener, so a record that needs a lookup moves,
-    /// with the lookup, to a task of its own: with emails enabled, or with a role among
-    /// the grants. The records of a deleted user's grants carry no
-    /// email for that user: the delete cleared it before they are written.
+    /// with the lookup, to a task of its own: with emails enabled and the actor lacking a
+    /// profile, for an uncovered user or role principal, or for an assumed-role actor.
+    /// Principals overridden by [`GrantsChangeIdentities`] are authoritative and never
+    /// looked up. The records of a deleted user's grants carry no email for that user: the
+    /// delete cleared it before they are written.
     async fn grants_changed(&self, event: GrantsChangedEvent) -> anyhow::Result<()> {
         if !enabled() {
             return Ok(());
         }
-        let names_a_role = event
-            .removed
-            .iter()
-            .chain(&event.created)
-            .any(|spec| matches!(spec.principal, UserOrRoleId::Role(_)));
-        let needs_lookup = include_user_email() || names_a_role;
+        let overrides = grant_principal_overrides(&event.identities);
+        let actor = ActorRecord::from_request(&event.request_metadata);
+        let grant_principals = || {
+            event
+                .removed
+                .iter()
+                .chain(&event.created)
+                .map(|spec| &spec.principal)
+        };
+        let needs_lookup = (include_user_email()
+            && (actor.lacks_email()
+                || actor.lacks_display_name()
+                || grant_principals().any(|principal| {
+                    matches!(principal, UserOrRoleId::User(_)) && !overrides.contains_key(principal)
+                })))
+            || grant_principals().any(|principal| {
+                matches!(principal, UserOrRoleId::Role(_)) && !overrides.contains_key(principal)
+            })
+            || assumed_role_id(&event.request_metadata).is_some();
         let Some(catalog) = self.catalog.clone().filter(|_| needs_lookup) else {
             emit_grant_records(&self.dispatch, &event, &Enrichment::default());
             return Ok(());
         };
+        let overridden: HashSet<UserOrRoleId> = overrides.into_keys().collect();
         let dispatch = self.dispatch.clone();
         tokio::spawn(async move {
             let named = assemble::NamedPrincipals::of_grants(
@@ -465,7 +540,8 @@ impl EventListener for AuditEventListener {
                     .removed
                     .iter()
                     .chain(&event.created)
-                    .map(|spec| &spec.principal),
+                    .map(|spec| &spec.principal)
+                    .filter(|principal| !overridden.contains(*principal)),
             );
             let enrichment = Enrichment::resolve(
                 Some(catalog.as_ref()),

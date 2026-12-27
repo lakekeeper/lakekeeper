@@ -102,12 +102,33 @@ where
         futures::executor::block_on(emit()).expect("emitting an audit event must not fail");
     });
 
+    captured_records(&logs)
+}
+
+fn captured_records(logs: &CapturedLogs) -> Vec<serde_json::Value> {
     let bytes = logs.0.lock().expect("log buffer poisoned").clone();
     let text = String::from_utf8(bytes).expect("log output must be utf-8");
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("log line must be valid json"))
         .collect()
+}
+
+async fn wait_for_records_async(logs: &CapturedLogs, expected: usize) -> Vec<serde_json::Value> {
+    for _ in 0..1000 {
+        let records = captured_records(logs);
+        if records.len() >= expected {
+            return records;
+        }
+        tokio::task::yield_now().await;
+    }
+    let records = captured_records(logs);
+    assert!(
+        records.len() >= expected,
+        "expected at least {expected} audit records, got {}: {records:?}",
+        records.len()
+    );
+    records
 }
 
 /// [`emit_and_capture`] for the case where exactly one record is expected.
@@ -2067,6 +2088,262 @@ fn fixture_grant_created_server() {
     let [created] = <[_; 1]>::try_from(records).expect("one record for one grant");
 
     assert_matches_fixture("grant_created_server", &contract_fields(created));
+}
+
+/// A catalog that must not be read.
+#[derive(Debug)]
+struct PanickingCatalog;
+
+#[async_trait::async_trait]
+impl crate::service::events::EventCatalog for PanickingCatalog {
+    async fn user_profiles<'a>(
+        &self,
+        _user_ids: &[&'a UserId],
+    ) -> Result<
+        std::collections::HashMap<&'a UserId, crate::service::user_cache::UserProfile>,
+        crate::service::CatalogBackendError,
+    > {
+        panic!("no user lookup may run for a covered principal");
+    }
+
+    async fn role_identities(
+        &self,
+        _role_ids: &[crate::service::RoleId],
+    ) -> Result<
+        std::collections::HashMap<crate::service::RoleId, crate::service::events::RoleIdentity>,
+        crate::service::CatalogBackendError,
+    > {
+        panic!("no role lookup may run for a covered principal");
+    }
+}
+
+/// A catalog whose role identity lookups fail.
+#[derive(Debug)]
+struct FailingRoleCatalog;
+
+#[async_trait::async_trait]
+impl crate::service::events::EventCatalog for FailingRoleCatalog {
+    async fn role_identities(
+        &self,
+        _role_ids: &[crate::service::RoleId],
+    ) -> Result<
+        std::collections::HashMap<crate::service::RoleId, crate::service::events::RoleIdentity>,
+        crate::service::CatalogBackendError,
+    > {
+        Err(crate::service::CatalogBackendError::new_unexpected(
+            std::io::Error::other("lookup failed"),
+        ))
+    }
+}
+
+#[test]
+fn an_override_principal_replaces_enrichment_and_is_never_looked_up() {
+    let role_id = crate::service::RoleId::new_random();
+    let mut role = crate::service::Role::new_random_with_id(role_id);
+    role.name = "Overridden Role".to_string();
+    role.ident = Arc::new(crate::service::RoleIdent::new_unchecked(
+        "ldap",
+        "group-override",
+    ));
+    let warehouse_id = crate::service::WarehouseId::new_random();
+    let table_id = crate::service::TableId::new_random();
+    let event = GrantsChangedEvent::new(
+        Vec::new(),
+        vec![crate::service::authz::GrantSpec {
+            principal: UserOrRoleId::Role(role_id),
+            resource: GrantResource::Table {
+                warehouse_id,
+                table_id,
+            },
+            privilege: "select".to_string(),
+        }],
+        Arc::new(fixture_metadata()),
+    )
+    .with_identities(GrantsChangeIdentities {
+        resources: Vec::new(),
+        principals: vec![IdentitySnapshotRecord::Role(RoleSubjectRecord::from_role(
+            &role,
+        ))],
+    });
+    let listener = AuditEventListener::with_catalog(Arc::new(PanickingCatalog));
+
+    let records = emit_and_capture(|| listener.grants_changed(event));
+
+    let [record] = <[_; 1]>::try_from(records).expect("one record for one created grant");
+    let principal = &record["context"]["principal"];
+    assert_eq!(principal["role"], role_id.to_string());
+    assert_eq!(principal["display_name"], "Overridden Role");
+    assert_eq!(principal["provider_id"], "ldap");
+    assert_eq!(principal["source_id"], "group-override");
+}
+
+#[tokio::test]
+async fn uncovered_principal_failure_keeps_the_record() {
+    let role_id = crate::service::RoleId::new_random();
+    let warehouse_id = crate::service::WarehouseId::new_random();
+    let table_id = crate::service::TableId::new_random();
+    let event = GrantsChangedEvent::new(
+        Vec::new(),
+        vec![crate::service::authz::GrantSpec {
+            principal: UserOrRoleId::Role(role_id),
+            resource: GrantResource::Table {
+                warehouse_id,
+                table_id,
+            },
+            privilege: "select".to_string(),
+        }],
+        Arc::new(fixture_metadata()),
+    );
+    let listener = AuditEventListener::with_catalog(Arc::new(FailingRoleCatalog));
+    let logs = CapturedLogs::default();
+    let subscriber = crate::audit::log_format(false)
+        .with_writer(logs.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    listener
+        .grants_changed(event)
+        .await
+        .expect("audit emission never fails the request");
+
+    let records = wait_for_records_async(&logs, 1).await;
+    let [record] = <[_; 1]>::try_from(records).expect("one record for one created grant");
+    assert_eq!(record["operation"], "grant_created");
+    assert_eq!(record["message"], "Grant created");
+    let principal = &record["context"]["principal"];
+    assert_eq!(principal["role"], role_id.to_string());
+    assert!(principal.get("display_name").is_none());
+    assert!(principal.get("provider_id").is_none());
+    assert!(principal.get("source_id").is_none());
+    assert!(record["context"].get("resource").is_none());
+}
+
+#[test]
+fn grant_record_carries_the_matching_resource_snapshot() {
+    let warehouse_id = crate::service::WarehouseId::new_random();
+    let table_id = crate::service::TableId::new_random();
+    let warehouse_snapshot = ResourceSnapshotRecord::new(ResourceType::Warehouse)
+        .with_resource_id(warehouse_id.to_string())
+        .with_warehouse(warehouse_id)
+        .with_warehouse_name("analytics")
+        .with_name("analytics");
+    let table_snapshot = ResourceSnapshotRecord::new(ResourceType::Table)
+        .with_resource_id(table_id.to_string())
+        .with_warehouse(warehouse_id)
+        .with_warehouse_name("analytics")
+        .with_namespace(vec!["sales".to_string()])
+        .with_name("orders");
+    let later_duplicate = ResourceSnapshotRecord::new(ResourceType::Table)
+        .with_resource_id(table_id.to_string())
+        .with_warehouse(warehouse_id)
+        .with_name("other");
+    let event = GrantsChangedEvent::new(
+        Vec::new(),
+        vec![crate::service::authz::GrantSpec {
+            principal: UserOrRoleId::User(UserId::new_unchecked("oidc", "alice")),
+            resource: GrantResource::Table {
+                warehouse_id,
+                table_id,
+            },
+            privilege: "select".to_string(),
+        }],
+        Arc::new(fixture_metadata()),
+    )
+    .with_identities(GrantsChangeIdentities {
+        resources: vec![warehouse_snapshot, table_snapshot, later_duplicate],
+        principals: Vec::new(),
+    });
+
+    let record = emit_and_capture_one(|| LISTENER.grants_changed(event));
+
+    assert_eq!(record["message"], "Grant created");
+    let context = &record["context"];
+    assert_eq!(context["resource_type"], "table");
+    assert_eq!(context["resource_id"], table_id.to_string());
+    assert_eq!(context["warehouse_id"], warehouse_id.to_string());
+    assert_eq!(context["resource"]["resource_type"], "table");
+    assert_eq!(context["resource"]["resource_id"], table_id.to_string());
+    assert_eq!(
+        context["resource"]["warehouse_id"],
+        warehouse_id.to_string()
+    );
+    assert_eq!(context["resource"]["name"], "orders");
+    assert_eq!(context["resource"]["full_name"], "analytics.sales.orders");
+}
+
+#[test]
+fn a_user_override_without_a_name_stays_without_one() {
+    let user_id = UserId::new_unchecked("oidc", "alice");
+    let event = GrantsChangedEvent::new(
+        Vec::new(),
+        vec![crate::service::authz::GrantSpec {
+            principal: UserOrRoleId::User(user_id.clone()),
+            resource: GrantResource::Server,
+            privilege: "admin".to_string(),
+        }],
+        Arc::new(fixture_metadata()),
+    )
+    .with_identities(GrantsChangeIdentities {
+        resources: Vec::new(),
+        principals: vec![IdentitySnapshotRecord::User(
+            UserSubjectRecord::from_user_id(&user_id),
+        )],
+    });
+    let listener = AuditEventListener::with_catalog(Arc::new(PanickingCatalog));
+
+    let record = emit_and_capture_one(|| listener.grants_changed(event));
+
+    let principal = &record["context"]["principal"];
+    assert_eq!(principal["user"], user_id.to_string());
+    assert_eq!(principal["provider_id"], "oidc");
+    assert_eq!(principal["subject"], "alice");
+    assert!(principal.get("display_name").is_none());
+    assert!(principal.get("email").is_none());
+}
+
+#[test]
+fn resource_snapshot_for_matches_by_type_id_and_warehouse() {
+    let warehouse_id = crate::service::WarehouseId::new_random();
+    let other_warehouse = crate::service::WarehouseId::new_random();
+    let table_id = crate::service::TableId::new_random();
+    let table = ResourceSnapshotRecord::new(ResourceType::Table)
+        .with_resource_id(table_id.to_string())
+        .with_warehouse(warehouse_id)
+        .with_name("orders");
+    let snapshots = vec![ResourceSnapshotRecord::server(), table];
+
+    assert_eq!(
+        resource_snapshot_for(
+            &snapshots,
+            &GrantResource::Table {
+                warehouse_id,
+                table_id,
+            },
+        )
+        .and_then(|snapshot| snapshot.name.as_deref()),
+        Some("orders")
+    );
+    assert!(
+        resource_snapshot_for(
+            &snapshots,
+            &GrantResource::Table {
+                warehouse_id: other_warehouse,
+                table_id,
+            },
+        )
+        .is_none()
+    );
+    assert!(resource_snapshot_for(&snapshots, &GrantResource::Server).is_some());
+
+    let server_with_id =
+        ResourceSnapshotRecord::new(ResourceType::Server).with_resource_id("ignored");
+    assert!(
+        resource_snapshot_for(
+            std::slice::from_ref(&server_with_id),
+            &GrantResource::Server
+        )
+        .is_some()
+    );
 }
 
 #[test]

@@ -1,6 +1,23 @@
-use crate::{api::ArcRequestMetadata, service::authz::GrantSpec};
+use crate::{
+    api::ArcRequestMetadata,
+    audit::{IdentitySnapshotRecord, ResourceSnapshotRecord},
+    service::authz::GrantSpec,
+};
 
 // ===== Grant Events =====
+
+/// Identity snapshots the emitter of a [`GrantsChangedEvent`] already holds for the resources
+/// and principals the grants name.
+#[derive(Default, Clone, Debug)]
+pub struct GrantsChangeIdentities {
+    /// Resource snapshots for the grants in this batch, matched to a grant's resource by
+    /// `(resource_type, resource_id, warehouse_id)`; the first match wins.
+    pub resources: Vec<ResourceSnapshotRecord>,
+    /// User or role snapshots known at event time. An entry whose principal id appears here
+    /// is authoritative: it replaces enrichment wholesale for that principal, and missing
+    /// fields in the override stay absent.
+    pub principals: Vec<IdentitySnapshotRecord<'static>>,
+}
 
 /// Event emitted when a request changed grants: everything it created and everything it
 /// removed, in one event.
@@ -31,6 +48,8 @@ pub struct GrantsChangedEvent {
     pub removed: Vec<GrantSpec>,
     pub created: Vec<GrantSpec>,
     pub request_metadata: ArcRequestMetadata,
+    /// Identity snapshots supplied by the emitter, empty when it holds none.
+    pub identities: GrantsChangeIdentities,
 }
 
 impl GrantsChangedEvent {
@@ -44,7 +63,15 @@ impl GrantsChangedEvent {
             removed,
             created,
             request_metadata,
+            identities: GrantsChangeIdentities::default(),
         }
+    }
+
+    /// This event with `identities` attached.
+    #[must_use]
+    pub fn with_identities(mut self, identities: GrantsChangeIdentities) -> Self {
+        self.identities = identities;
+        self
     }
 
     /// Nothing changed, so there is nothing to dispatch. Checked by the caller so an

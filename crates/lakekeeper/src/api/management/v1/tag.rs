@@ -14,6 +14,7 @@ use crate::{
         },
         management::v1::ApiServer,
     },
+    audit::ResourceSnapshotRecord,
     request_metadata::RequestMetadata,
     service::{
         ApplyTagError, ArcProjectId, CachePolicy, CatalogBackendError,
@@ -632,6 +633,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // Held across the create event below, which consumes the context.
         let grant_dispatcher = event_ctx.dispatcher().clone();
         let grant_request_metadata = event_ctx.request_metadata_arc();
+        let resource_snapshot =
+            ResourceSnapshotRecord::from_tag_definition(tag_definition.as_ref());
         let event_ctx = event_ctx.resolve(tag_definition);
         let mut result: TagDefinition = (**event_ctx.resolved()).clone().into();
         // Echo the validated allowed values, sorted, so create and get agree on order.
@@ -643,7 +646,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         }
         event_ctx.emit_tag_definition_created();
 
-        emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
+        emit_bootstrap_grants_async(
+            &grant_dispatcher,
+            grant_request_metadata,
+            bootstrap_grants,
+            resource_snapshot,
+        );
 
         Ok(result)
     }

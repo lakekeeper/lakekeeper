@@ -26,6 +26,7 @@ use crate::{
             },
         },
     },
+    audit::ResourceSnapshotRecord,
     request_metadata::RequestMetadata,
     service::{
         ArcProjectId, CachePolicy, CatalogProjectOps, CatalogStore, DefaultProjectDeletionDisabled,
@@ -179,7 +180,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         // Emit success event
         let () = event_ctx.emit_project_created(project_id.clone(), project_name.clone());
 
-        emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
+        emit_bootstrap_grants_async(
+            &grant_dispatcher,
+            grant_request_metadata,
+            bootstrap_grants,
+            ResourceSnapshotRecord::from_project(project_id.as_ref(), Some(project_name.as_str())),
+        );
 
         Ok(CreateProjectResponse { project_id })
     }

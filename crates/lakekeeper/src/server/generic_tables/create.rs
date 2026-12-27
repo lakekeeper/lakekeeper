@@ -15,6 +15,7 @@ use crate::{
         endpoints::EndpointFlat,
         iceberg::v1::namespace::NamespaceParameters,
     },
+    audit::ResourceSnapshotRecord,
     request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::{
         maybe_get_secret,
@@ -393,6 +394,7 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
     // Held across the create event below, which consumes the context.
     let grant_dispatcher = event_ctx.dispatcher().clone();
     let grant_request_metadata = event_ctx.request_metadata_arc();
+    let resource_snapshot = ResourceSnapshotRecord::from_generic_table(warehouse.as_ref(), &info);
 
     let info = Arc::new(info);
     let response = LoadGenericTableResponse {
@@ -412,7 +414,12 @@ async fn create_generic_table_inner<C: CatalogStore, A: Authorizer + Clone, S: S
 
     event_ctx.emit_generic_table_created_async(info, Arc::new(request.clone()));
 
-    emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
+    emit_bootstrap_grants_async(
+        &grant_dispatcher,
+        grant_request_metadata,
+        bootstrap_grants,
+        resource_snapshot,
+    );
 
     Ok(response)
 }

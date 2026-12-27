@@ -42,7 +42,7 @@ use crate::{
         TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId, WarehouseId,
         authn::Actor,
         events::{
-            EventDispatcher, GrantsChangedEvent,
+            EventDispatcher, GrantsChangeIdentities, GrantsChangedEvent,
             types::authorization::{AuthorizationFailureReason, AuthorizationFailureSource},
         },
         requested_objects::{
@@ -1373,15 +1373,24 @@ pub(crate) async fn write_bootstrap_grants<C: CatalogStore, A: Authorizer>(
 /// Announces no removals. That is exact for every create except re-registering a table
 /// that keeps its id, where the drop this write follows cascaded the old grants away
 /// unannounced — as any hard delete of a resource does.
+///
+/// `resource_snapshot` is the identity of the created resource, carried to the audit
+/// records for the grants it was born with.
 pub(crate) fn emit_bootstrap_grants_async(
     dispatcher: &EventDispatcher,
     request_metadata: ArcRequestMetadata,
     created: Vec<GrantSpec>,
+    resource_snapshot: ResourceSnapshotRecord,
 ) {
     if created.is_empty() {
         return;
     }
-    let event = GrantsChangedEvent::new(Vec::new(), created, request_metadata);
+    let event = GrantsChangedEvent::new(Vec::new(), created, request_metadata).with_identities(
+        GrantsChangeIdentities {
+            resources: vec![resource_snapshot],
+            principals: Vec::new(),
+        },
+    );
     let dispatcher = dispatcher.clone();
     tokio::spawn(async move {
         dispatcher.grants_changed(event).await;

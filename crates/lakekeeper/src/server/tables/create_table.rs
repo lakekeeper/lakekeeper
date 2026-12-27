@@ -23,6 +23,7 @@ use crate::{
             tables::{DataAccessMode, SnapshotsQuery},
         },
     },
+    audit::ResourceSnapshotRecord,
     request_metadata::RequestMetadata,
     server::{
         compression_codec::CompressionCodec,
@@ -464,6 +465,8 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
             .ok();
     }
 
+    let resource_snapshot = ResourceSnapshotRecord::from_table(warehouse.as_ref(), &table_info);
+
     // Emit success event using the event context
     event_ctx.emit_table_created_async(
         table_metadata.clone(),
@@ -476,7 +479,12 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         }),
     );
 
-    emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
+    emit_bootstrap_grants_async(
+        &grant_dispatcher,
+        grant_request_metadata,
+        bootstrap_grants,
+        resource_snapshot,
+    );
 
     Ok(load_table_result)
 }

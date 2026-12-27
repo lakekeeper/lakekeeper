@@ -24,6 +24,7 @@ use crate::{
         },
         management::v1::{DeleteKind, warehouse::TabularDeleteProfile},
     },
+    audit::ResourceSnapshotRecord,
     request_metadata::RequestMetadata,
     server::{self, authorize_soft_deletion_skip, io::cleanup_deadline},
     service::{
@@ -385,7 +386,12 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         event_ctx.emit_namespace_created_async(r.clone());
 
-        emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
+        emit_bootstrap_grants_async(
+            &grant_dispatcher,
+            grant_request_metadata,
+            bootstrap_grants,
+            ResourceSnapshotRecord::from_namespace(warehouse.as_ref(), r.namespace.as_ref()),
+        );
 
         let r_namespace = r.namespace.clone();
         let mut properties = r_namespace.properties.clone().unwrap_or_default();

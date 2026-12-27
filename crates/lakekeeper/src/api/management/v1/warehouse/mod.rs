@@ -35,6 +35,7 @@ use crate::{
             },
         },
     },
+    audit::ResourceSnapshotRecord,
     request_metadata::RequestMetadata,
     server::{UnfilteredPage, maybe_get_secret},
     service::{
@@ -760,7 +761,12 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         event_ctx.emit_warehouse_created(resolved_warehouse.clone());
 
-        emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
+        emit_bootstrap_grants_async(
+            &grant_dispatcher,
+            grant_request_metadata,
+            bootstrap_grants,
+            ResourceSnapshotRecord::from_warehouse(resolved_warehouse.as_ref()),
+        );
 
         let response =
             GetWarehouseResponse::from_resolved((*resolved_warehouse).clone(), credential_type);

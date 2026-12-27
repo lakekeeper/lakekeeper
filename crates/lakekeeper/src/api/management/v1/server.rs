@@ -9,6 +9,7 @@ use super::user::{CreateUserRequest, UserLastUpdatedWith, UserType, parse_create
 use crate::{
     CONFIG, DEFAULT_PROJECT_ID,
     api::{ApiContext, IcebergErrorResponse, management::v1::ApiServer},
+    audit::ResourceSnapshotRecord,
     request_metadata::RequestMetadata,
     service::{
         Actor, ArcProjectId, CatalogStore, Result, SecretStore, ServerId, State, Transaction,
@@ -359,9 +360,10 @@ async fn create_default_project<C: CatalogStore, A: Authorizer>(
     {
         return Ok(());
     }
+    let default_project_name = "Default Project";
     C::create_project(
         default_project_id,
-        "Default Project".to_string(),
+        default_project_name.to_string(),
         t.transaction(),
     )
     .await?;
@@ -384,7 +386,15 @@ async fn create_default_project<C: CatalogStore, A: Authorizer>(
     .await?;
     t.commit().await?;
 
-    emit_bootstrap_grants_async(events, request_metadata.clone(), bootstrap_grants);
+    emit_bootstrap_grants_async(
+        events,
+        request_metadata.clone(),
+        bootstrap_grants,
+        ResourceSnapshotRecord::from_project(
+            default_project_id.as_ref(),
+            Some(default_project_name),
+        ),
+    );
     Ok(())
 }
 
@@ -489,6 +499,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             &state.v1_state.events,
             request_metadata.clone(),
             server_grants,
+            ResourceSnapshotRecord::server(),
         );
 
         // If default project is specified, and the project does not exist, create it

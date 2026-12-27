@@ -9,6 +9,7 @@ use lakekeeper_io::Location;
 
 use crate::{
     api::{ApiContext, iceberg::v1::NamespaceParameters},
+    audit::ResourceSnapshotRecord,
     request_metadata::RequestMetadata,
     server::{
         compression_codec::CompressionCodec,
@@ -136,7 +137,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .into_result()?;
 
     let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
-    C::create_view(
+    let created_view = C::create_view(
         warehouse_id,
         ns_hierarchy.namespace_id(),
         &view,
@@ -190,7 +191,12 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         }),
     );
 
-    emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
+    emit_bootstrap_grants_async(
+        &grant_dispatcher,
+        grant_request_metadata,
+        bootstrap_grants,
+        ResourceSnapshotRecord::from_view(warehouse.as_ref(), &created_view),
+    );
 
     let load_view_result = LoadViewResult {
         metadata_location: metadata_location_str,

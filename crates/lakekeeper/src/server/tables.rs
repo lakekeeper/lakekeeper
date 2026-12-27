@@ -67,6 +67,7 @@ use crate::{
         },
         management::v1::{DeleteKind, warehouse::TabularDeleteProfile},
     },
+    audit::ResourceSnapshotRecord,
     request_metadata::RequestMetadata,
     server::{
         self, authorize_soft_deletion_skip,
@@ -603,6 +604,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             &grant_dispatcher,
             grant_request_metadata.clone(),
             bootstrap_grants,
+            ResourceSnapshotRecord::from_table(&warehouse, &table_info),
         );
 
         let table = resolve_created_table(

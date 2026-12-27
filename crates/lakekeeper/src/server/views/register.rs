@@ -14,6 +14,7 @@ use crate::{
             DataAccessMode, NamespaceParameters, ViewParameters, views::LoadViewRequest,
         },
     },
+    audit::ResourceSnapshotRecord,
     request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::{
         require_warehouse_id,
@@ -23,7 +24,7 @@ use crate::{
     },
     service::{
         ArcResolvedWarehouse, CatalogIdempotencyOps, CatalogStore, CatalogViewOps,
-        NamespaceHierarchy, NamespaceId, Result, SecretStore, State, Transaction, ViewId,
+        NamespaceHierarchy, NamespaceId, Result, SecretStore, State, Transaction, ViewId, ViewInfo,
         authz::{
             Authorizer, AuthzNamespaceOps, CatalogNamespaceAction, CatalogWarehouseAction,
             GrantSpec, emit_bootstrap_grants_async,
@@ -113,7 +114,7 @@ pub async fn register_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     });
 
     // ------------------- INSERT -------------------
-    let bootstrap_grants = insert_registered_view::<C, A>(
+    let (bootstrap_grants, created_view) = insert_registered_view::<C, A>(
         state.v1_state.catalog,
         &state.v1_state.authz,
         event_ctx.request_metadata(),
@@ -139,7 +140,12 @@ pub async fn register_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
         metadata.clone(),
         Arc::new(metadata_location),
     );
-    emit_bootstrap_grants_async(&grant_dispatcher, grant_request_metadata, bootstrap_grants);
+    emit_bootstrap_grants_async(
+        &grant_dispatcher,
+        grant_request_metadata,
+        bootstrap_grants,
+        ResourceSnapshotRecord::from_view(warehouse.as_ref(), &created_view),
+    );
 
     Ok(LoadViewResult {
         metadata_location: metadata_location_str,
@@ -169,7 +175,7 @@ async fn insert_registered_view<C: CatalogStore, A: Authorizer>(
     authorizer: &A,
     request_metadata: &RequestMetadata,
     registered: RegisteredView<'_>,
-) -> Result<Vec<GrantSpec>> {
+) -> Result<(Vec<GrantSpec>, ViewInfo)> {
     let RegisteredView {
         warehouse_id,
         namespace_id,
@@ -179,7 +185,7 @@ async fn insert_registered_view<C: CatalogStore, A: Authorizer>(
         idempotency_key,
     } = registered;
     let mut t = C::Transaction::begin_write(catalog).await?;
-    C::create_view(
+    let created_view = C::create_view(
         warehouse_id,
         namespace_id,
         view,
@@ -201,7 +207,9 @@ async fn insert_registered_view<C: CatalogStore, A: Authorizer>(
     authorizer
         .create_view(request_metadata, warehouse_id, view_id, namespace_id)
         .await?;
-    commit_created_view::<C, A>(authorizer, request_metadata, warehouse_id, view_id, t).await
+    let bootstrap_grants =
+        commit_created_view::<C, A>(authorizer, request_metadata, warehouse_id, view_id, t).await?;
+    Ok((bootstrap_grants, created_view))
 }
 
 /// The view a register call names, and the file it registers it from.
