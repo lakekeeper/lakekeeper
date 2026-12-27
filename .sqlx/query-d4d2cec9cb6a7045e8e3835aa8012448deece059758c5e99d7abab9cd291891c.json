@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM namespace\n        WHERE warehouse_id = $1\n            AND namespace_id = ANY($2)\n            AND warehouse_id IN (\n                SELECT warehouse_id FROM warehouse WHERE status = 'active'\n                AND warehouse_id = $1\n            )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d4d2cec9cb6a7045e8e3835aa8012448deece059758c5e99d7abab9cd291891c"
+}

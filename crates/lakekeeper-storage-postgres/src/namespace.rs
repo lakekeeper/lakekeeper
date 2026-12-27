@@ -20,7 +20,7 @@ use lakekeeper::{
         ListDeletedNamespacesError, ListNamespacesQuery, MovedNamespace, Namespace,
         NamespaceAlreadyExists, NamespaceAncestorNotLive, NamespaceBusy,
         NamespaceCannotMoveIntoSelf, NamespaceDeletionBatchId, NamespaceDeletionBatchState,
-        NamespaceDropInfo, NamespaceExpired, NamespaceHasChildren,
+        NamespaceDropInfo, NamespaceDropOutcome, NamespaceExpired, NamespaceHasChildren,
         NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent, NamespaceIdentOrId,
         NamespaceNameTaken, NamespaceNotEmpty, NamespaceNotFound,
         NamespacePropertiesSerializationError, NamespaceProtected, NamespaceReconcileRow,
@@ -1412,13 +1412,24 @@ pub(crate) async fn drop_namespace(
     flags: NamespaceDropFlags,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> std::result::Result<NamespaceDropInfo, CatalogNamespaceDropError> {
+    drop_namespace_with_batches(warehouse_id, namespace_id, flags, transaction)
+        .await
+        .map(|outcome| outcome.info)
+}
+
+pub(crate) async fn drop_namespace_with_batches(
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+    flags: NamespaceDropFlags,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<NamespaceDropOutcome, CatalogNamespaceDropError> {
     // A plain drop refuses a namespace that is not empty or is protected without waiting for
     // locks. A namespace that passes is read and checked again under the locks.
     if !flags.recursive {
         let info = read_drop_info(warehouse_id, namespace_id, transaction).await?;
         refuse_drop(&info, warehouse_id, namespace_id, flags)?;
     }
-    lock_namespace_for_drop(warehouse_id, namespace_id, flags.recursive, transaction).await?;
+    lock_subtree_for_hard_drop(warehouse_id, namespace_id, flags.recursive, transaction).await?;
     drop_locked_namespace(warehouse_id, namespace_id, flags, transaction).await
 }
 
@@ -1427,9 +1438,11 @@ pub(crate) async fn drop_namespace(
 /// creates finish, and a drop's at most eight lock statements stay under the 30 s request limit.
 const SET_DROP_LOCK_TIMEOUT: &str = "SET LOCAL statement_timeout = '3s'";
 
-/// Locks the namespace, its subtree if `recursive`, the tabulars in them and their soft-deletion
-/// tasks, so that nothing can be added to or start on what the drop then reads and deletes.
-async fn lock_namespace_for_drop(
+/// Locks the deletion batches of the subtree, the namespace rows in `(depth, namespace_id)`
+/// order, their tabulars in id order and their soft-deletion tasks, so that nothing can be added
+/// to or start on what the drop then reads and deletes. Batches are locked first, as undrop,
+/// expiry and task control lock them first.
+async fn lock_subtree_for_hard_drop(
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
     recursive: bool,
@@ -1442,19 +1455,68 @@ async fn lock_namespace_for_drop(
         .map_err(DBErrorHandler::into_catalog_backend_error)?;
 
     // A statement does not see rows committed while it waits, so lock again until a round
-    // finds no new row; each new row lies below a locked one, so the depth limit ends the loop.
-    // `FOR UPDATE`: only it conflicts with a create's key share lock.
-    let mut locked: Vec<Uuid> = Vec::new();
+    // finds no new batch or namespace row; each new row lies below a locked one, so the depth
+    // limit ends the loop. `FOR UPDATE`: only it conflicts with a create's key share lock.
+    let mut locked_batches: Vec<Uuid> = Vec::new();
+    let mut locked_namespaces: Vec<Uuid> = Vec::new();
     loop {
-        let all = sqlx::query_scalar!(
+        let batches = sqlx::query_scalar!(
+            r#"
+            WITH root AS (
+                SELECT n.namespace_id, n.namespace_name
+                FROM namespace n
+                WHERE n.warehouse_id = $1
+                  AND n.namespace_id = $2
+                  AND n.deleted_at IS NULL
+            ),
+            subtree AS (
+                SELECT r.namespace_id FROM root r
+                UNION
+                SELECT n.namespace_id
+                FROM namespace n
+                CROSS JOIN root r
+                WHERE n.warehouse_id = $1
+                  AND $3
+                  AND array_length(n.namespace_name, 1) > array_length(r.namespace_name, 1)
+                  AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
+            )
+            SELECT b.batch_id AS "batch_id!"
+            FROM namespace_deletion_batch b
+            WHERE b.warehouse_id = $1
+              AND (
+                  b.root_namespace_id IN (SELECT namespace_id FROM subtree)
+                  OR b.batch_id IN (
+                      SELECT n.deletion_batch_id
+                      FROM namespace n
+                      WHERE n.warehouse_id = $1
+                        AND n.deletion_batch_id IS NOT NULL
+                        AND n.namespace_id IN (SELECT namespace_id FROM subtree)
+                  )
+              )
+            ORDER BY b.batch_id
+            FOR UPDATE
+            "#,
+            *warehouse_id,
+            *namespace_id,
+            recursive,
+        )
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(busy)?;
+
+        let namespaces = sqlx::query_scalar!(
             r#"
             SELECT n.namespace_id AS "namespace_id!"
             FROM namespace root
             JOIN namespace n ON n.warehouse_id = root.warehouse_id
                 AND (n.namespace_id = root.namespace_id
-                    OR ($3 AND n.namespace_name[1:array_length(root.namespace_name, 1)] = root.namespace_name))
-            WHERE root.warehouse_id = $1 AND root.namespace_id = $2
-            ORDER BY n.namespace_id
+                    OR ($3
+                        AND array_length(n.namespace_name, 1) > array_length(root.namespace_name, 1)
+                        AND n.namespace_name[1:array_length(root.namespace_name, 1)] = root.namespace_name))
+            WHERE root.warehouse_id = $1
+                AND root.namespace_id = $2
+                AND root.deleted_at IS NULL
+            ORDER BY array_length(n.namespace_name, 1), n.namespace_id
             FOR UPDATE OF n
             "#,
             *warehouse_id,
@@ -1464,11 +1526,13 @@ async fn lock_namespace_for_drop(
         .fetch_all(&mut **transaction)
         .await
         .map_err(busy)?;
-        // Locked rows cannot leave the subtree, so the same count means the same rows.
-        if all.len() == locked.len() {
+
+        // Locked rows cannot leave the subtree, so the same rows mean the same set.
+        if batches == locked_batches && namespaces == locked_namespaces {
             break;
         }
-        locked = all;
+        locked_batches = batches;
+        locked_namespaces = namespaces;
     }
 
     // Also for a plain drop: a staged table that a commit makes active meanwhile would be deleted
@@ -1481,7 +1545,7 @@ async fn lock_namespace_for_drop(
         FOR UPDATE
         "#,
         *warehouse_id,
-        &locked,
+        &locked_namespaces,
     )
     .fetch_all(&mut **transaction)
     .await
@@ -1547,6 +1611,8 @@ struct DropInfo {
     child_tabulars_deleted: Vec<Uuid>,
     child_namespaces: Vec<Uuid>,
     child_tabular_task_id: Vec<Uuid>,
+    namespace_batch_task_ids: Vec<Uuid>,
+    batch_ids: Vec<Uuid>,
     dropped_ns_ids: Vec<Uuid>,
     dropped_ns_locations: Vec<String>,
 }
@@ -1557,18 +1623,38 @@ async fn read_drop_info(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> std::result::Result<DropInfo, CatalogNamespaceDropError> {
     // One `IN` over the subtree keeps the row estimate small. With an `OR`, the planner expects
-    // half the warehouse and JIT-compiles the read.
+    // half the warehouse and JIT-compiles the read. Descendants are matched by strict path depth
+    // so an older soft-deleted generation at the root's own path is not part of the subtree.
     sqlx::query_as!(DropInfo, r#"
         WITH namespace_info AS (
             SELECT namespace_name, namespace_id, protected, namespace_properties->>'location' AS location
             FROM namespace
-            WHERE warehouse_id = $1 AND namespace_id = $2
+            WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL
         ),
         child_namespaces AS (
             SELECT n.protected, n.namespace_id, n.namespace_name, n.namespace_properties->>'location' AS location
             FROM namespace n
-            INNER JOIN namespace_info ni ON n.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
-            WHERE n.warehouse_id = $1 AND n.namespace_id != $2
+            INNER JOIN namespace_info ni ON n.warehouse_id = $1
+                AND array_length(n.namespace_name, 1) > array_length(ni.namespace_name, 1)
+                AND n.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
+            WHERE n.warehouse_id = $1
+        ),
+        subtree_batches AS (
+            SELECT b.batch_id
+            FROM namespace_deletion_batch b
+            WHERE b.warehouse_id = $1
+              AND (
+                  b.root_namespace_id = $2
+                  OR b.root_namespace_id IN (SELECT namespace_id FROM child_namespaces)
+                  OR b.batch_id IN (
+                      SELECT n.deletion_batch_id
+                      FROM namespace n
+                      WHERE n.warehouse_id = $1
+                        AND n.deletion_batch_id IS NOT NULL
+                        AND (n.namespace_id = $2
+                            OR n.namespace_id IN (SELECT namespace_id FROM child_namespaces))
+                  )
+              )
         ),
         dropped_namespace_locations AS (
             SELECT namespace_id, location FROM namespace_info WHERE location IS NOT NULL
@@ -1576,27 +1662,42 @@ async fn read_drop_info(
             SELECT namespace_id, location FROM child_namespaces WHERE location IS NOT NULL
         ),
         tabulars AS (
-            SELECT ta.tabular_id, ta.name as table_name, COALESCE(ni.namespace_name, cn.namespace_name) as namespace_name, fs_location, fs_protocol, ta.typ, ta.protected, deleted_at,
-                COALESCE(
-                    (SELECT t.task_data FROM task t
-                     WHERE ta.deleted_at IS NOT NULL AND t.warehouse_id = $1 AND t.entity_id = ta.tabular_id
-                        AND t.entity_type IN ('table', 'view', 'generic-table') AND t.queue_name IN ('soft_deletion', 'tabular_expiration')
-                     ORDER BY t.created_at DESC LIMIT 1),
-                    -- A soft-deletion task that ended without dropping its tabular, e.g. one that
-                    -- failed for good, keeps the choice of the drop in the task log.
-                    (SELECT l.task_data FROM task_log l
-                     WHERE ta.deleted_at IS NOT NULL AND l.warehouse_id = $1 AND l.entity_id = ta.tabular_id
-                        AND l.entity_type IN ('table', 'view', 'generic-table') AND l.queue_name IN ('soft_deletion', 'tabular_expiration')
-                     ORDER BY l.task_created_at DESC, l.attempt DESC LIMIT 1)
-                ) AS soft_deletion_task_data
+            SELECT ta.tabular_id, ta.name as table_name, COALESCE(ni.namespace_name, cn.namespace_name) as namespace_name, ta.fs_location, ta.fs_protocol, ta.typ, ta.protected, ta.deleted_at,
+                CASE
+                    WHEN ta.deletion_batch_id IS NOT NULL THEN
+                        jsonb_build_object(
+                            'deletion_kind',
+                            CASE WHEN b.purge THEN 'purge' ELSE 'default' END
+                        )
+                    ELSE COALESCE(
+                        (SELECT t.task_data FROM task t
+                         WHERE ta.deleted_at IS NOT NULL AND t.warehouse_id = $1 AND t.entity_id = ta.tabular_id
+                            AND t.entity_type IN ('table', 'view', 'generic-table') AND t.queue_name IN ('soft_deletion', 'tabular_expiration')
+                         ORDER BY t.created_at DESC LIMIT 1),
+                        -- A soft-deletion task that ended without dropping its tabular, e.g. one that
+                        -- failed for good, keeps the choice of the drop in the task log.
+                        (SELECT l.task_data FROM task_log l
+                         WHERE ta.deleted_at IS NOT NULL AND l.warehouse_id = $1 AND l.entity_id = ta.tabular_id
+                            AND l.entity_type IN ('table', 'view', 'generic-table') AND l.queue_name IN ('soft_deletion', 'tabular_expiration')
+                         ORDER BY l.task_created_at DESC, l.attempt DESC LIMIT 1)
+                    )
+                END AS soft_deletion_task_data
             FROM tabular ta
             LEFT JOIN namespace_info ni ON ta.namespace_id = ni.namespace_id
             LEFT JOIN child_namespaces cn ON ta.namespace_id = cn.namespace_id
-            WHERE warehouse_id = $1 AND (metadata_location IS NOT NULL OR ta.typ = 'generic-table') AND ta.namespace_id IN (SELECT $2 UNION ALL SELECT namespace_id FROM child_namespaces)
+            LEFT JOIN namespace_deletion_batch b ON b.batch_id = ta.deletion_batch_id AND b.warehouse_id = $1
+            WHERE ta.warehouse_id = $1 AND (ta.metadata_location IS NOT NULL OR ta.typ = 'generic-table') AND ta.namespace_id IN (SELECT $2 UNION ALL SELECT namespace_id FROM child_namespaces)
         ),
         tasks AS (
-            SELECT t.task_id, t.queue_name, t.status as task_status from task t
-            WHERE t.entity_id = ANY (SELECT tabular_id FROM tabulars) AND t.warehouse_id = $1 AND t.entity_type in ('table', 'view', 'generic-table')
+            SELECT t.task_id, t.queue_name, t.status as task_status, t.entity_type::text as entity_type
+            FROM task t
+            WHERE t.warehouse_id = $1
+              AND (
+                  (t.entity_id = ANY (SELECT tabular_id FROM tabulars)
+                      AND t.entity_type IN ('table', 'view', 'generic-table'))
+                  OR (t.entity_id IN (SELECT batch_id FROM subtree_batches)
+                      AND t.entity_type = 'namespace-deletion-batch')
+              )
         )
         SELECT
             ni.protected AS "is_protected!",
@@ -1614,7 +1715,9 @@ async fn read_drop_info(
             ARRAY(SELECT soft_deletion_task_data FROM tabulars) AS "child_soft_deletion_data!: Vec<Option<serde_json::Value>>",
             ARRAY(SELECT tabular_id FROM tabulars where deleted_at is not NULL) AS "child_tabulars_deleted!",
             ARRAY(SELECT namespace_id FROM child_namespaces) AS "child_namespaces!",
-            ARRAY(SELECT task_id FROM tasks) AS "child_tabular_task_id!: Vec<Uuid>",
+            ARRAY(SELECT task_id FROM tasks WHERE entity_type <> 'namespace-deletion-batch') AS "child_tabular_task_id!: Vec<Uuid>",
+            ARRAY(SELECT task_id FROM tasks WHERE entity_type = 'namespace-deletion-batch' ORDER BY task_id) AS "namespace_batch_task_ids!: Vec<Uuid>",
+            ARRAY(SELECT batch_id FROM subtree_batches ORDER BY batch_id) AS "batch_ids!: Vec<Uuid>",
             ARRAY(SELECT namespace_id FROM dropped_namespace_locations ORDER BY namespace_id) AS "dropped_ns_ids!: Vec<Uuid>",
             ARRAY(SELECT location FROM dropped_namespace_locations ORDER BY namespace_id) AS "dropped_ns_locations!: Vec<String>"
         FROM namespace_info ni
@@ -1679,50 +1782,13 @@ fn refuse_drop(
     Ok(namespace_ident)
 }
 
-/// Reads and deletes a namespace whose rows [`lock_namespace_for_drop`] locked, so the read lists
-/// every row the delete removes, except staged tables.
-async fn drop_locked_namespace(
+fn map_drop_delete_error(
+    e: sqlx::Error,
     warehouse_id: WarehouseId,
     namespace_id: NamespaceId,
-    flags: NamespaceDropFlags,
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> std::result::Result<NamespaceDropInfo, CatalogNamespaceDropError> {
-    let info = read_drop_info(warehouse_id, namespace_id, transaction).await?;
-    let namespace_ident = refuse_drop(&info, warehouse_id, namespace_id, flags)?;
-
-    // Foreign-key triggers fire after the whole statement, when the tabulars and view defaults
-    // removed here are gone, so no non-cascading key on `namespace` still finds rows, whatever
-    // order Postgres fires the triggers in. The namespace and tabular rows are locked already,
-    // so the order of the CTEs and the main DELETE does not matter.
-    // A view elsewhere then loads with an empty default namespace, as when its default
-    // namespace does not exist. Not filtered by warehouse: older view versions may point at a
-    // namespace of another warehouse.
-    let record = sqlx::query!(
-        r#"
-        WITH dropped_tabulars AS (
-            DELETE FROM tabular
-            WHERE warehouse_id = $1 AND (namespace_id = any($2) or namespace_id = $3)
-        ),
-        cleared_view_defaults AS (
-            UPDATE view_version SET default_namespace_id = NULL
-            WHERE default_namespace_id = any($2) or default_namespace_id = $3
-        )
-        DELETE FROM namespace
-            WHERE warehouse_id = $1
-            -- If recursive is true, delete all child namespaces...
-            AND (namespace_id = any($2) or namespace_id = $3)
-            AND warehouse_id IN (
-                SELECT warehouse_id FROM warehouse WHERE status = 'active'
-                AND warehouse_id = $1
-            )
-        "#,
-        *warehouse_id,
-        &info.child_namespaces,
-        *namespace_id,
-    )
-    .execute(&mut **transaction)
-    .await
-    .map_err(|e| match &e {
+    namespace_ident: &NamespaceIdent,
+) -> CatalogNamespaceDropError {
+    match &e {
         sqlx::Error::Database(db_error) if db_error.is_foreign_key_violation() => {
             CatalogNamespaceDropError::from(NamespaceNotEmpty::new(
                 warehouse_id,
@@ -1735,7 +1801,67 @@ async fn drop_locked_namespace(
             e.into_catalog_backend_error().into()
         }
         _ => map_drop_lock_error(e, warehouse_id, namespace_id),
-    })?;
+    }
+}
+
+/// Reads and deletes a namespace whose rows [`lock_subtree_for_hard_drop`] locked, so the read
+/// lists every row the delete removes, except staged tables.
+async fn drop_locked_namespace(
+    warehouse_id: WarehouseId,
+    namespace_id: NamespaceId,
+    flags: NamespaceDropFlags,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<NamespaceDropOutcome, CatalogNamespaceDropError> {
+    let info = read_drop_info(warehouse_id, namespace_id, transaction).await?;
+    let namespace_ident = refuse_drop(&info, warehouse_id, namespace_id, flags)?;
+    let mut involved_namespaces = info.child_namespaces.clone();
+    involved_namespaces.push(*namespace_id);
+
+    // Clear view defaults before deleting namespaces. A view elsewhere then loads with an empty
+    // default namespace, as when its default namespace does not exist. Not filtered by
+    // warehouse: older view versions may point at a namespace of another warehouse.
+    sqlx::query!(
+        r#"
+        UPDATE view_version SET default_namespace_id = NULL
+        WHERE default_namespace_id = ANY($1)
+        "#,
+        &involved_namespaces,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| map_drop_delete_error(e, warehouse_id, namespace_id, &namespace_ident))?;
+
+    // Delete tabulars before namespaces so the path/ID foreign keys and every chosen purge
+    // choice are handled by the rows the drop reports. The namespace and tabular rows are locked
+    // already, so the order of the statements cannot race with another transaction.
+    sqlx::query!(
+        r#"
+        DELETE FROM tabular
+        WHERE warehouse_id = $1 AND namespace_id = ANY($2)
+        "#,
+        *warehouse_id,
+        &involved_namespaces,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| map_drop_delete_error(e, warehouse_id, namespace_id, &namespace_ident))?;
+
+    let record = sqlx::query!(
+        r#"
+        DELETE FROM namespace
+        WHERE warehouse_id = $1
+            AND namespace_id = ANY($2)
+            AND warehouse_id IN (
+                SELECT warehouse_id FROM warehouse WHERE status = 'active'
+                AND warehouse_id = $1
+            )
+        "#,
+        *warehouse_id,
+        &involved_namespaces,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| map_drop_delete_error(e, warehouse_id, namespace_id, &namespace_ident))?;
 
     tracing::debug!(
         "Deleted {deleted_count} namespaces while dropping namespace {namespace_ident} with id {namespace_id} in warehouse {warehouse_id}",
@@ -1746,38 +1872,58 @@ async fn drop_locked_namespace(
         return Err(NamespaceNotFound::new(warehouse_id, namespace_ident.clone()).into());
     }
 
-    Ok(NamespaceDropInfo {
-        child_namespaces: info.child_namespaces.into_iter().map(Into::into).collect(),
-        child_tables: DroppedTabularColumns {
-            ids: info.child_tabulars,
-            fs_protocols: info.child_tabular_fs_protocol,
-            fs_locations: info.child_tabular_fs_location,
-            types: info.child_tabular_typ,
-            namespace_names: info.child_tabulars_namespace_names,
-            table_names: info.child_tabulars_table_names,
-            soft_deleted: info.child_tabular_soft_deleted,
-            soft_deletion_task_data: info.child_soft_deletion_data,
-        }
-        .into_dropped_tabulars(warehouse_id)?,
-        open_tasks: info
-            .child_tabular_task_id
-            .into_iter()
-            .map(TaskId::from)
-            .collect(),
-        namespace_locations: info
-            .dropped_ns_ids
-            .into_iter()
-            .zip(info.dropped_ns_locations)
-            .filter_map(|(ns_id, loc)| match Location::from_str(&loc) {
-                Ok(location) => Some((NamespaceId::from(ns_id), location)),
-                Err(e) => {
-                    tracing::debug!(
-                        "Failed to parse location '{loc}' of dropped namespace {ns_id}, skipping its cleanup: {e}"
-                    );
-                    None
-                }
-            })
-            .collect(),
+    sqlx::query!(
+        r#"
+        DELETE FROM namespace_deletion_batch
+        WHERE warehouse_id = $1 AND batch_id = ANY($2)
+        "#,
+        *warehouse_id,
+        &info.batch_ids,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| map_drop_delete_error(e, warehouse_id, namespace_id, &namespace_ident))?;
+
+    let namespace_batch_tasks = info
+        .namespace_batch_task_ids
+        .into_iter()
+        .map(TaskId::from)
+        .collect();
+    Ok(NamespaceDropOutcome {
+        info: NamespaceDropInfo {
+            child_namespaces: info.child_namespaces.into_iter().map(Into::into).collect(),
+            child_tables: DroppedTabularColumns {
+                ids: info.child_tabulars,
+                fs_protocols: info.child_tabular_fs_protocol,
+                fs_locations: info.child_tabular_fs_location,
+                types: info.child_tabular_typ,
+                namespace_names: info.child_tabulars_namespace_names,
+                table_names: info.child_tabulars_table_names,
+                soft_deleted: info.child_tabular_soft_deleted,
+                soft_deletion_task_data: info.child_soft_deletion_data,
+            }
+            .into_dropped_tabulars(warehouse_id)?,
+            open_tasks: info
+                .child_tabular_task_id
+                .into_iter()
+                .map(TaskId::from)
+                .collect(),
+            namespace_locations: info
+                .dropped_ns_ids
+                .into_iter()
+                .zip(info.dropped_ns_locations)
+                .filter_map(|(ns_id, loc)| match Location::from_str(&loc) {
+                    Ok(location) => Some((NamespaceId::from(ns_id), location)),
+                    Err(e) => {
+                        tracing::debug!(
+                            "Failed to parse location '{loc}' of dropped namespace {ns_id}, skipping its cleanup: {e}"
+                        );
+                        None
+                    }
+                })
+                .collect(),
+        },
+        namespace_batch_tasks,
     })
 }
 
@@ -3490,6 +3636,61 @@ pub mod tests {
             .await
             .unwrap();
         count == 1
+    }
+
+    async fn batch_task_id(
+        pool: &sqlx::PgPool,
+        batch_id: lakekeeper::service::NamespaceDeletionBatchId,
+    ) -> TaskId {
+        let task_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*batch_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        TaskId::from(task_id.expect("batch task id must be stored"))
+    }
+
+    async fn soft_delete_tabular_with_task(
+        pool: &sqlx::PgPool,
+        project_id: lakekeeper::service::ArcProjectId,
+        warehouse_id: WarehouseId,
+        table: &crate::tabular::table::tests::InitializedTable,
+        deletion_kind: DeleteKind,
+    ) -> TaskId {
+        let mut transaction = pool.begin().await.unwrap();
+        let task_id = TabularExpirationTask::schedule_task::<PostgresBackend>(
+            ScheduleTaskMetadata {
+                resource_demand: None,
+                project_id,
+                parent_task_id: None,
+                scheduled_for: Some(chrono::Utc::now() + chrono::Duration::seconds(300)),
+                entity: TaskEntity::EntityInWarehouse {
+                    warehouse_id,
+                    entity_id: WarehouseTaskEntityId::Table {
+                        table_id: table.table_id,
+                    },
+                    entity_name: table.table_ident.clone().into_name_parts(),
+                },
+            },
+            TabularExpirationPayload::new(deletion_kind),
+            &mut transaction,
+        )
+        .await
+        .unwrap()
+        .inserted()
+        .unwrap();
+        mark_tabular_as_deleted(
+            warehouse_id,
+            TabularId::Table(table.table_id),
+            false,
+            None,
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        task_id
     }
 
     async fn batch_row_exists(
@@ -8511,6 +8712,493 @@ pub mod tests {
         assert_eq!(drop_info.open_tasks.len(), 0);
 
         transaction.commit().await.unwrap();
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_force_drop_includes_child_batches_and_purge_choices(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+
+        let parent_ident = ident(&["parent"]);
+        let child_ident = ident(&["parent", "child"]);
+        let kept_ident = ident(&["kept"]);
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &parent_ident, None)
+            .await
+            .namespace_id();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+        let kept_id = initialize_namespace(state.clone(), warehouse_id, &kept_ident, None)
+            .await
+            .namespace_id();
+
+        let batch_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident.clone()),
+            None,
+            Some("batch_table".to_string()),
+        )
+        .await;
+        let prior_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident.clone()),
+            None,
+            Some("prior_table".to_string()),
+        )
+        .await;
+        let prior_task_id = soft_delete_tabular_with_task(
+            &pool,
+            project_id.clone(),
+            warehouse_id,
+            &prior_table,
+            DeleteKind::Default,
+        )
+        .await;
+        let view_id =
+            create_view_with_default_namespace(&pool, warehouse_id, kept_id, "v", &child_ident)
+                .await;
+        assert_eq!(
+            stored_default_namespace_ids(&pool, view_id).await,
+            vec![Some(*child_id); 2]
+        );
+
+        let child_batch = {
+            let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+                .await
+                .unwrap();
+            let info = PostgresBackend::soft_drop_namespace(
+                warehouse_id,
+                child_id,
+                NamespaceDropFlags {
+                    force: false,
+                    purge: true,
+                    recursive: true,
+                },
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            info
+        };
+        let child_task_id = batch_task_id(&pool, child_batch.batch_id).await;
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let outcome = drop_namespace_with_batches(
+            warehouse_id,
+            parent_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: false,
+                recursive: true,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert_eq!(outcome.namespace_batch_tasks, vec![child_task_id]);
+        assert_eq!(outcome.info.child_namespaces, vec![child_id]);
+        assert_eq!(outcome.info.open_tasks, vec![prior_task_id]);
+
+        let batch_dropped = outcome
+            .info
+            .child_tables
+            .iter()
+            .find(|child| child.tabular_id == TabularId::Table(batch_table.table_id))
+            .expect("batch tabular must be listed in child_tables");
+        assert_eq!(batch_dropped.ident, batch_table.table_ident);
+        match &batch_dropped.state {
+            DroppedTabularState::SoftDeleted { task_data } => assert_eq!(
+                task_data.as_ref(),
+                Some(&serde_json::json!({"deletion_kind": "purge"}))
+            ),
+            other => panic!("expected the batch purge choice, got {other:?}"),
+        }
+
+        let prior_dropped = outcome
+            .info
+            .child_tables
+            .iter()
+            .find(|child| child.tabular_id == TabularId::Table(prior_table.table_id))
+            .expect("prior soft-deleted tabular must be listed in child_tables");
+        assert_eq!(prior_dropped.ident, prior_table.table_ident);
+        match &prior_dropped.state {
+            DroppedTabularState::SoftDeleted { task_data } => assert_eq!(
+                task_data.as_ref(),
+                Some(&serde_json::json!({"deletion_kind": "default"}))
+            ),
+            other => panic!("expected the tabular's own task payload, got {other:?}"),
+        }
+
+        let (namespace_count, tabular_count, batch_count): (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+                (SELECT count(*) FROM namespace WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM tabular WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM namespace_deletion_batch WHERE warehouse_id = $1)",
+        )
+        .bind(*warehouse_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (namespace_count, tabular_count, batch_count),
+            (1, 1, 0),
+            "only the kept namespace and its view remain; the child batch is gone"
+        );
+        assert_eq!(
+            stored_default_namespace_ids(&pool, view_id).await,
+            vec![None; 2]
+        );
+        assert!(task_row_exists(&pool, child_task_id).await);
+        assert!(task_row_exists(&pool, prior_task_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_force_drop_cancels_namespace_batch_tasks(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["p"]), None)
+            .await
+            .namespace_id();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["p", "c"]), None)
+            .await
+            .namespace_id();
+        let child_batch = soft_drop_for_test(&state, warehouse_id, child_id, false).await;
+        let child_task_id = batch_task_id(&pool, child_batch.batch_id).await;
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let outcome = drop_namespace_with_batches(
+            warehouse_id,
+            parent_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: false,
+                recursive: true,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert_eq!(outcome.namespace_batch_tasks, vec![child_task_id]);
+        assert_eq!(outcome.info.child_namespaces, vec![child_id]);
+        assert!(!batch_row_exists(&pool, child_batch.batch_id).await);
+        assert!(
+            task_row_exists(&pool, child_task_id).await,
+            "the storage drop returns the batch task ID and leaves cancelling it to the handler"
+        );
+        let namespace_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM namespace WHERE warehouse_id = $1")
+                .bind(*warehouse_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(namespace_count, 0);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_force_drop_waits_for_or_refuses_a_running_child_batch(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["p"]), None)
+            .await
+            .namespace_id();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["p", "c"]), None)
+            .await
+            .namespace_id();
+        let child_batch = soft_drop_for_test(&state, warehouse_id, child_id, false).await;
+        let child_task_id = batch_task_id(&pool, child_batch.batch_id).await;
+
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM namespace_deletion_batch WHERE batch_id = $1 FOR UPDATE")
+            .bind(*child_batch.batch_id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let mut transaction = pool.begin().await.unwrap();
+        let drop = drop_namespace_with_batches(
+            warehouse_id,
+            parent_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: false,
+                recursive: true,
+            },
+            &mut transaction,
+        );
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), drop)
+            .await
+            .expect("the drop gives up after its statement timeout")
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogNamespaceDropError::NamespaceBusy(_)),
+            "{err:?}"
+        );
+        transaction.rollback().await.unwrap();
+
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+        let namespace_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM namespace WHERE warehouse_id = $1 AND namespace_id = ANY($2)",
+        )
+        .bind(*warehouse_id)
+        .bind(vec![*parent_id, *child_id])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(namespace_count, 2);
+        holder.rollback().await.unwrap();
+
+        let mut transaction = pool.begin().await.unwrap();
+        let outcome = drop_namespace_with_batches(
+            warehouse_id,
+            parent_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: false,
+                recursive: true,
+            },
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert_eq!(outcome.namespace_batch_tasks, vec![child_task_id]);
+        assert!(!batch_row_exists(&pool, child_batch.batch_id).await);
+        let (namespace_count, tabular_count, batch_count): (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+                (SELECT count(*) FROM namespace WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM tabular WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM namespace_deletion_batch WHERE warehouse_id = $1)",
+        )
+        .bind(*warehouse_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((namespace_count, tabular_count, batch_count), (0, 0, 0));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_force_drop_hard_deletes_soft_deleted_tabular_with_prior_purge_choice(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace_ident = ident(&["ns"]);
+        let namespace_id =
+            initialize_namespace(state.clone(), warehouse_id, &namespace_ident, None)
+                .await
+                .namespace_id();
+        let table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(namespace_ident.clone()),
+            None,
+            Some("purged".to_string()),
+        )
+        .await;
+        let (protocol, fs_location): (String, String) =
+            sqlx::query_as("SELECT fs_protocol, fs_location FROM tabular WHERE tabular_id = $1")
+                .bind(*table.table_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let expected_location = join_location(&protocol, &fs_location).unwrap();
+        let task_id = soft_delete_tabular_with_task(
+            &pool,
+            project_id,
+            warehouse_id,
+            &table,
+            DeleteKind::Purge,
+        )
+        .await;
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let outcome = drop_namespace_with_batches(
+            warehouse_id,
+            namespace_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: false,
+                recursive: true,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert!(outcome.namespace_batch_tasks.is_empty());
+        assert_eq!(outcome.info.open_tasks, vec![task_id]);
+        assert_eq!(outcome.info.child_tables.len(), 1);
+        let dropped = &outcome.info.child_tables[0];
+        assert_eq!(dropped.tabular_id, TabularId::Table(table.table_id));
+        assert_eq!(dropped.ident, table.table_ident);
+        assert_eq!(dropped.location, expected_location);
+        match &dropped.state {
+            DroppedTabularState::SoftDeleted { task_data } => assert_eq!(
+                task_data.as_ref(),
+                Some(&serde_json::json!({"deletion_kind": "purge"}))
+            ),
+            other => panic!("expected the prior purge choice, got {other:?}"),
+        }
+        let (namespace_count, tabular_count): (i64, i64) = sqlx::query_as(
+            "SELECT \
+                (SELECT count(*) FROM namespace WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM tabular WHERE warehouse_id = $1)",
+        )
+        .bind(*warehouse_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((namespace_count, tabular_count), (0, 0));
+        assert!(task_row_exists(&pool, task_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_force_drop_of_hard_warehouse_is_unchanged(pool: sqlx::PgPool) {
+        use lakekeeper::{
+            api::management::v1::warehouse::TabularDeleteProfile, service::CatalogWarehouseOps as _,
+        };
+
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        PostgresBackend::set_warehouse_deletion_profile(
+            warehouse_id,
+            &TabularDeleteProfile::Hard {},
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let namespace_ident = ident(&["hard"]);
+        let namespace_id =
+            initialize_namespace(state.clone(), warehouse_id, &namespace_ident, None)
+                .await
+                .namespace_id();
+        let table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(namespace_ident),
+            None,
+            Some("t".to_string()),
+        )
+        .await;
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let outcome = drop_namespace_with_batches(
+            warehouse_id,
+            namespace_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: true,
+                recursive: true,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert!(outcome.namespace_batch_tasks.is_empty());
+        assert!(outcome.info.child_namespaces.is_empty());
+        assert!(outcome.info.open_tasks.is_empty());
+        assert_eq!(outcome.info.child_tables.len(), 1);
+        assert_eq!(
+            outcome.info.child_tables[0].tabular_id,
+            TabularId::Table(table.table_id)
+        );
+        assert!(matches!(
+            outcome.info.child_tables[0].state,
+            DroppedTabularState::Active
+        ));
+        let (namespace_count, tabular_count, batch_count): (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+                (SELECT count(*) FROM namespace WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM tabular WHERE warehouse_id = $1), \
+                (SELECT count(*) FROM namespace_deletion_batch WHERE warehouse_id = $1)",
+        )
+        .bind(*warehouse_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((namespace_count, tabular_count, batch_count), (0, 0, 0));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_force_drop_does_not_touch_older_deleted_generation_at_root_path(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let root_ident = ident(&["x"]);
+        let old_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
+            .await
+            .namespace_id();
+        let old_batch = soft_drop_for_test(&state, warehouse_id, old_id, false).await;
+        let old_task_id = batch_task_id(&pool, old_batch.batch_id).await;
+        let new_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
+            .await
+            .namespace_id();
+        assert_ne!(new_id, old_id);
+
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let outcome = drop_namespace_with_batches(
+            warehouse_id,
+            new_id,
+            NamespaceDropFlags {
+                force: true,
+                purge: false,
+                recursive: true,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert!(outcome.namespace_batch_tasks.is_empty());
+        assert!(outcome.info.child_namespaces.is_empty());
+        assert!(outcome.info.child_tables.is_empty());
+        let remaining: Vec<Uuid> =
+            sqlx::query_scalar("SELECT namespace_id FROM namespace WHERE warehouse_id = $1")
+                .bind(*warehouse_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec![*old_id]);
+        assert!(batch_row_exists(&pool, old_batch.batch_id).await);
+        assert!(task_row_exists(&pool, old_task_id).await);
     }
 
     #[lakekeeper_storage_postgres::db_test]

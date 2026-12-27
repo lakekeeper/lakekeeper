@@ -45,25 +45,26 @@ use lakekeeper::{
         ListTagAttachmentsError, ListTagAttachmentsResponse, ListTagDefinitionsError,
         ListTagDefinitionsResponse, ListUserRoleAssignmentsResult, LoadGenericTableError,
         LoadTableError, LoadTableResponse, LoadViewError, ManagedBy, MarkTabularAsDeletedError,
-        MovedNamespace, NamespaceDropInfo, NamespaceId, NamespaceReconcileRow, NamespaceRowScope,
-        NamespaceWithParent, ProjectId, ReboundRole, RemoveRoleMembersError,
-        RemoveRoleMembersResult, RemoveTagError, RemoveUserRoleAssignmentsError,
-        RemoveUserRoleAssignmentsResult, RenameTabularError, RenamedWarehouse, ResolveTasksError,
-        ResolvedTask, ResolvedWarehouse, Result, RevokeSubtreeGrantsStoreError, Role, RoleId,
-        RoleIdent, RoleMemberKind, RoleMembershipDirection, RoleMembershipEntry, RoleProviderId,
-        SearchRoleResponse, SearchRolesError, SearchTabularError, ServerId, ServerInfo,
-        SetTabularProtectionError, SetWarehouseDeletionProfileError,
-        SetWarehouseFormatVersionPolicyError, SetWarehouseManagedByError,
-        SetWarehouseProtectedError, SetWarehouseStatusError, SoftDropNamespaceInfo, StagedTableId,
-        SyncFor, SyncRoleMembersError, SyncRoleMembersResult, SyncUserRoleAssignmentsError,
-        SyncUserRoleAssignmentsResult, TableCommit, TableCreation, TableId, TableIdent, TableInfo,
-        TabularId, TabularIdentBorrowed, TabularListFlags, Tag, TagAttachmentFilter, TagDefinition,
-        TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, TagsToRead, TaskDetails,
-        TaskList, Transaction, UndropNamespacesError, UndropNamespacesInfo, UniqueMembers,
-        UniqueRoles, UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
-        UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
-        UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
-        ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
+        MovedNamespace, NamespaceDropInfo, NamespaceDropOutcome, NamespaceId,
+        NamespaceReconcileRow, NamespaceRowScope, NamespaceWithParent, ProjectId, ReboundRole,
+        RemoveRoleMembersError, RemoveRoleMembersResult, RemoveTagError,
+        RemoveUserRoleAssignmentsError, RemoveUserRoleAssignmentsResult, RenameTabularError,
+        RenamedWarehouse, ResolveTasksError, ResolvedTask, ResolvedWarehouse, Result,
+        RevokeSubtreeGrantsStoreError, Role, RoleId, RoleIdent, RoleMemberKind,
+        RoleMembershipDirection, RoleMembershipEntry, RoleProviderId, SearchRoleResponse,
+        SearchRolesError, SearchTabularError, ServerId, ServerInfo, SetTabularProtectionError,
+        SetWarehouseDeletionProfileError, SetWarehouseFormatVersionPolicyError,
+        SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
+        SoftDropNamespaceInfo, StagedTableId, SyncFor, SyncRoleMembersError, SyncRoleMembersResult,
+        SyncUserRoleAssignmentsError, SyncUserRoleAssignmentsResult, TableCommit, TableCreation,
+        TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags, Tag,
+        TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource, TagTarget,
+        TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UndropNamespacesError,
+        UndropNamespacesInfo, UniqueMembers, UniqueRoles, UpdateRoleError,
+        UpdateTagDefinitionError, UpdateTagDefinitionRequest, UpdateWarehouseStorageProfileError,
+        UpdatedNamespaceProperties, UpdatedWarehouseStorage, UserMembershipEntry, UserUpsertMode,
+        ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
+        WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
             AppliedGrants, GrantCandidate, GrantFilter, GrantResource, GrantRevokeCandidates,
@@ -104,8 +105,8 @@ use super::{
         select_subtree_grant_candidates,
     },
     namespace::{
-        create_namespace, drop_namespace, list_deleted_namespaces, list_namespaces, move_namespace,
-        repair_namespace_path_casing, update_namespace_properties,
+        create_namespace, drop_namespace, drop_namespace_with_batches, list_deleted_namespaces,
+        list_namespaces, move_namespace, repair_namespace_path_casing, update_namespace_properties,
     },
     pagination::to_token_precision,
     role::{
@@ -334,6 +335,15 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<NamespaceDropInfo, CatalogNamespaceDropError> {
         drop_namespace(warehouse_id, namespace_id, flags, transaction).await
+    }
+
+    async fn drop_namespace_with_batches_impl<'a>(
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        flags: NamespaceDropFlags,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<NamespaceDropOutcome, CatalogNamespaceDropError> {
+        drop_namespace_with_batches(warehouse_id, namespace_id, flags, transaction).await
     }
 
     async fn soft_drop_namespace_impl<'a>(

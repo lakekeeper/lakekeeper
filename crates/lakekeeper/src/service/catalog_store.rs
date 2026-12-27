@@ -816,6 +816,16 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<NamespaceDropInfo, CatalogNamespaceDropError>;
 
+    /// Drops the namespace and, if `recursive`, everything below it, including already
+    /// soft-deleted child deletion batches. The batch task IDs are returned for the caller to
+    /// cancel; their task rows remain until cancelled.
+    async fn drop_namespace_with_batches_impl<'a>(
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        flags: NamespaceDropFlags,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<NamespaceDropOutcome, CatalogNamespaceDropError>;
+
     /// Soft-deletes the namespace and its live subtree as one deletion batch, scheduling the
     /// batch's expiration task in the same transaction.
     async fn soft_drop_namespace_impl<'a>(

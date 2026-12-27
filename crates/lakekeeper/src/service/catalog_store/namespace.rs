@@ -435,6 +435,14 @@ pub struct NamespaceDropInfo {
     pub namespace_locations: Vec<(NamespaceId, Location)>,
 }
 
+/// The result of a hard or force namespace drop.
+#[derive(Debug)]
+pub struct NamespaceDropOutcome {
+    pub info: NamespaceDropInfo,
+    /// Namespace expiration tasks of the deletion batches hard-deleted with the subtree.
+    pub namespace_batch_tasks: Vec<TaskId>,
+}
+
 /// The deletion batch a soft namespace drop created and the rows it placed in it.
 #[derive(Debug)]
 pub struct SoftDropNamespaceInfo {
@@ -1881,11 +1889,31 @@ where
         flags: NamespaceDropFlags,
         transaction: &mut WriteTransaction<Self>,
     ) -> Result<NamespaceDropInfo, CatalogNamespaceDropError> {
-        let drop_info =
-            Self::drop_namespace_impl(warehouse_id, namespace_id, flags, transaction.transaction())
+        let outcome =
+            Self::drop_namespace_with_batches(warehouse_id, namespace_id, flags, transaction)
                 .await?;
+        Ok(outcome.info)
+    }
+
+    /// Drop a namespace and return the namespace batch task IDs that the drop removed.
+    ///
+    /// Only the dropped namespace is recorded as changed, because a cached child is not served
+    /// without its cached parents.
+    async fn drop_namespace_with_batches(
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        flags: NamespaceDropFlags,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<NamespaceDropOutcome, CatalogNamespaceDropError> {
+        let outcome = Self::drop_namespace_with_batches_impl(
+            warehouse_id,
+            namespace_id,
+            flags,
+            transaction.transaction(),
+        )
+        .await?;
         transaction.record(CacheKey::Namespace(namespace_id));
-        Ok(drop_info)
+        Ok(outcome)
     }
 
     /// Soft-delete a namespace and its live subtree as one deletion batch.

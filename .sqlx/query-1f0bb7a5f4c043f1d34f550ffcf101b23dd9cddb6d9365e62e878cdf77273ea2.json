@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH root AS (\n                SELECT n.namespace_id, n.namespace_name\n                FROM namespace n\n                WHERE n.warehouse_id = $1\n                  AND n.namespace_id = $2\n                  AND n.deleted_at IS NULL\n            ),\n            subtree AS (\n                SELECT r.namespace_id FROM root r\n                UNION\n                SELECT n.namespace_id\n                FROM namespace n\n                CROSS JOIN root r\n                WHERE n.warehouse_id = $1\n                  AND $3\n                  AND array_length(n.namespace_name, 1) > array_length(r.namespace_name, 1)\n                  AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name\n            )\n            SELECT b.batch_id AS \"batch_id!\"\n            FROM namespace_deletion_batch b\n            WHERE b.warehouse_id = $1\n              AND (\n                  b.root_namespace_id IN (SELECT namespace_id FROM subtree)\n                  OR b.batch_id IN (\n                      SELECT n.deletion_batch_id\n                      FROM namespace n\n                      WHERE n.warehouse_id = $1\n                        AND n.deletion_batch_id IS NOT NULL\n                        AND n.namespace_id IN (SELECT namespace_id FROM subtree)\n                  )\n              )\n            ORDER BY b.batch_id\n            FOR UPDATE\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "batch_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "namespace_deletion_batch",
+            "name": "batch_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1f0bb7a5f4c043f1d34f550ffcf101b23dd9cddb6d9365e62e878cdf77273ea2"
+}
