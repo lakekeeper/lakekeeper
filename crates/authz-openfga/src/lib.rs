@@ -32,6 +32,9 @@ use openfga_client::migration::AuthorizationModelVersion;
 mod api;
 // The audit emitter every audit type in this crate belongs to: Lakekeeper's own.
 use lakekeeper::audit_emitter;
+mod audit;
+#[cfg(any(test, feature = "test-utils"))]
+pub use audit::fixture_assignment_record;
 mod authorizer;
 mod check;
 mod client;

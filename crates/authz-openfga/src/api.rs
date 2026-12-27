@@ -16,6 +16,7 @@ use lakekeeper::{
             role_membership::reject_system_role_membership,
         },
     },
+    audit::SubjectRecord,
     axum::{
         Extension, Json, Router,
         extract::{Path, State as AxumState},
@@ -26,10 +27,12 @@ use lakekeeper::{
         Actor, CachePolicy, CatalogRoleOps, CatalogStore, GenericTableId,
         GetRoleAcrossProjectsError, NamespaceId, Result, RoleId, SecretStore, State, TableId,
         TagDefinitionId, ViewId,
-        authz::{ActionDescriptor, EventAction},
+        authz::{ActionDescriptor, EventAction, ResourceType, UserOrRoleId},
         events::{
             APIEventContext,
-            context::{APIEventActions, IntrospectPermissions, authz_to_error_no_audit},
+            context::{
+                APIEventActions, ActionContextKey, IntrospectPermissions, authz_to_error_no_audit,
+            },
         },
     },
 };
@@ -66,7 +69,12 @@ use super::{
 use crate::check::__path_check;
 use crate::{
     OpenFGAAuthorizer, OpenFGAError, OpenFGAResult,
-    entities::OpenFgaEntity,
+    audit::{
+        AssignmentChange, assignment_relation, emit_assignment_changes, namespace_target,
+        project_target, role_id_target, role_target, server_target, tabular_target, tag_target,
+        warehouse_target,
+    },
+    entities::{OpenFgaEntity, ParseOpenFgaEntity},
     relations::{
         OpenFGAGenericTableAction, OpenFGANamespaceAction, OpenFGAProjectAction, OpenFGARoleAction,
         OpenFGAServerAction, OpenFGATableAction, OpenFGAViewAction, OpenFGAWarehouseAction,
@@ -313,14 +321,32 @@ struct GetTagAssignmentsResponse {
 #[lakekeeper::audit::audit_part(field = "action_name")]
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum AssignmentAction {
+    /// Update assignments on a tag definition.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateTagAssignments,
+    /// Update assignments on the server.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateServerAssignments,
+    /// Update assignments on a project.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateProjectAssignments,
+    /// Update assignments on a warehouse.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateWarehouseAssignments,
+    /// Update assignments on a namespace.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateNamespaceAssignments,
+    /// Update assignments on a table.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateTableAssignments,
+    /// Update assignments on a view.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateViewAssignments,
+    /// Update assignments on a generic table.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateGenericTableAssignments,
+    /// Update assignments on a role.
+    #[audit(carries = "principals, relations, writes, deletes")]
     UpdateRoleAssignments,
 }
 
@@ -364,11 +390,11 @@ struct UpdateTagAssignmentsRequest {
 }
 impl APIEventActions for UpdateTagAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateTagAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateTagAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -383,11 +409,11 @@ struct UpdateServerAssignmentsRequest {
 }
 impl APIEventActions for UpdateServerAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateServerAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateServerAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -402,11 +428,11 @@ struct UpdateProjectAssignmentsRequest {
 }
 impl APIEventActions for UpdateProjectAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateProjectAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateProjectAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -421,11 +447,11 @@ struct UpdateWarehouseAssignmentsRequest {
 }
 impl APIEventActions for UpdateWarehouseAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateWarehouseAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateWarehouseAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -440,11 +466,11 @@ struct UpdateNamespaceAssignmentsRequest {
 }
 impl APIEventActions for UpdateNamespaceAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateNamespaceAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateNamespaceAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -459,11 +485,11 @@ struct UpdateTableAssignmentsRequest {
 }
 impl APIEventActions for UpdateTableAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateTableAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateTableAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -478,11 +504,11 @@ struct UpdateViewAssignmentsRequest {
 }
 impl APIEventActions for UpdateViewAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateViewAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateViewAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -497,11 +523,11 @@ struct UpdateGenericTableAssignmentsRequest {
 }
 impl APIEventActions for UpdateGenericTableAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateGenericTableAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateGenericTableAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -516,11 +542,11 @@ struct UpdateRoleAssignmentsRequest {
 }
 impl APIEventActions for UpdateRoleAssignmentsRequest {
     fn event_actions(&self) -> Vec<ActionDescriptor> {
-        vec![
-            ActionDescriptor::builder()
-                .action_name(AssignmentAction::UpdateRoleAssignments.as_wire())
-                .build(),
-        ]
+        assignment_event_action(
+            AssignmentAction::UpdateRoleAssignments,
+            &self.writes,
+            &self.deletes,
+        )
     }
 }
 
@@ -2042,11 +2068,13 @@ async fn update_server_assignments<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateServerAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
     let server_id = authorizer.openfga_server().clone();
+    let target = server_target();
 
     let event_ctx = APIEventContext::for_server(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         request.clone(),
         lakekeeper::service::authz::Authorizer::server_id(&authorizer),
     );
@@ -2058,11 +2086,26 @@ async fn update_server_assignments<C: CatalogStore, S: SecretStore>(
         &server_id,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &server_id)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2084,14 +2127,16 @@ async fn update_project_assignments<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateProjectAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
     let project_id = metadata
         .preferred_project_id()
         .ok_or(OpenFGAError::NoProjectId)
         .map_err(authz_to_error_no_audit)?;
+    let target = project_target(&project_id);
 
     let event_ctx = APIEventContext::for_project_arc(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         project_id,
         Arc::new(request.clone()),
     );
@@ -2104,11 +2149,26 @@ async fn update_project_assignments<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2133,10 +2193,12 @@ async fn update_project_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateProjectAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
+    let target = project_target(&project_id);
 
     let event_ctx = APIEventContext::for_project(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         project_id,
         request.clone(),
     );
@@ -2149,11 +2211,26 @@ async fn update_project_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2178,10 +2255,12 @@ async fn update_warehouse_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateWarehouseAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
+    let target = warehouse_target(warehouse_id);
 
     let event_ctx = APIEventContext::for_warehouse(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         warehouse_id,
         request.clone(),
     );
@@ -2194,11 +2273,26 @@ async fn update_warehouse_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2223,10 +2317,12 @@ async fn update_namespace_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateNamespaceAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
+    let target = namespace_target(namespace_id);
 
     let event_ctx = APIEventContext::for_namespace_only_id(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         namespace_id,
         request.clone(),
     );
@@ -2239,11 +2335,26 @@ async fn update_namespace_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2269,10 +2380,12 @@ async fn update_table_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateTableAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
+    let target = tabular_target(ResourceType::Table, &table_id, warehouse_id);
 
     let event_ctx = APIEventContext::for_table(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         warehouse_id,
         table_id,
         request.clone(),
@@ -2286,11 +2399,26 @@ async fn update_table_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2316,10 +2444,12 @@ async fn update_view_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateViewAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
+    let target = tabular_target(ResourceType::View, &view_id, warehouse_id);
 
     let event_ctx = APIEventContext::for_view(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         warehouse_id,
         view_id,
         request.clone(),
@@ -2333,11 +2463,26 @@ async fn update_view_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2414,10 +2559,12 @@ async fn update_generic_table_assignments_by_id<C: CatalogStore, S: SecretStore>
     Json(request): Json<UpdateGenericTableAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
+    let target = tabular_target(ResourceType::GenericTable, &generic_table_id, warehouse_id);
 
     let event_ctx = APIEventContext::for_generic_table(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         warehouse_id,
         generic_table_id,
         request.clone(),
@@ -2431,11 +2578,26 @@ async fn update_generic_table_assignments_by_id<C: CatalogStore, S: SecretStore>
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2460,10 +2622,11 @@ async fn update_role_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateRoleAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
 
     let event_ctx = APIEventContext::for_role(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         role_id,
         request.clone(),
     );
@@ -2489,7 +2652,7 @@ async fn update_role_assignments_by_id<C: CatalogStore, S: SecretStore>(
     let role = match C::get_role_by_id_across_projects_cache_aware(
         role_id,
         CachePolicy::Skip,
-        api_context.v1_state.catalog.clone(),
+        catalog_state.clone(),
     )
     .await
     {
@@ -2502,15 +2665,19 @@ async fn update_role_assignments_by_id<C: CatalogStore, S: SecretStore>(
         // by loading the pool — wave the write past the rule.
         Err(error) => return Err(error.into()),
     };
-    if let Some(role) = role {
+    if let Some(role) = &role {
         let adds_role_member = request.writes.iter().any(|assignment| {
             let (RoleAssignment::Assignee(subject) | RoleAssignment::Ownership(subject)) =
                 assignment;
             matches!(subject, UserOrRole::Role(_))
         });
-        reject_system_role_membership(&role, event_ctx.request_metadata(), adds_role_member)
+        reject_system_role_membership(role, event_ctx.request_metadata(), adds_role_member)
             .map_err(|violation| event_ctx.record_early_authorization_failure(violation))?;
     }
+    let target = match &role {
+        Some(role) => role_target(role),
+        None => role_id_target(role_id),
+    };
 
     let object = role_id.to_openfga();
 
@@ -2533,11 +2700,26 @@ async fn update_role_assignments_by_id<C: CatalogStore, S: SecretStore>(
         )
         .await
     };
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2562,10 +2744,12 @@ async fn update_tag_assignments_by_id<C: CatalogStore, S: SecretStore>(
     Json(request): Json<UpdateTagAssignmentsRequest>,
 ) -> Result<StatusCode> {
     let authorizer = api_context.v1_state.authz;
+    let catalog_state = api_context.v1_state.catalog.clone();
+    let target = tag_target(tag_definition_id);
 
     let event_ctx = APIEventContext::for_tag(
         Arc::new(metadata),
-        api_context.v1_state.events,
+        api_context.v1_state.events.clone(),
         tag_definition_id,
         request.clone(),
     );
@@ -2581,11 +2765,26 @@ async fn update_tag_assignments_by_id<C: CatalogStore, S: SecretStore>(
         &object,
     )
     .await;
-    let _ = event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, ()) = event_ctx
+        .record_authorization_result_with_identity(authz_result, |()| vec![target.clone()])?;
 
+    let changes = if lakekeeper::audit::enabled() {
+        assignment_changes(&request.writes, &request.deletes)
+    } else {
+        Vec::new()
+    };
     apply_assignment_writes(authorizer, request.writes, request.deletes, &object)
         .await
         .map_err(authz_to_error_no_audit)?;
+
+    emit_assignment_changes::<C>(
+        event_ctx.dispatcher(),
+        catalog_state,
+        event_ctx.request_metadata(),
+        target,
+        changes,
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2857,6 +3056,81 @@ async fn get_allowed_actions<A: ReducedRelation + IntoEnumIterator>(
     Ok(actions)
 }
 
+/// The principal an assignment names, parsed from its OpenFGA user form.
+fn assignment_principal<RA: Assignment>(assignment: &RA) -> UserOrRoleId {
+    let principal = UserOrRole::parse_from_openfga(&assignment.openfga_user())
+        .expect("an assignment principal is a user or a role");
+    UserOrRoleId::from(&principal)
+}
+
+/// The event action for an assignments request, from its write and delete lists.
+fn assignment_event_action<RA: Assignment>(
+    action: AssignmentAction,
+    writes: &[RA],
+    deletes: &[RA],
+) -> Vec<ActionDescriptor> {
+    // Ordered by kind, then id, so the list is the same however the request ordered it.
+    let mut principals: Vec<(String, UserOrRoleId)> = writes
+        .iter()
+        .chain(deletes.iter())
+        .map(|assignment| {
+            let id = assignment_principal(assignment);
+            let key = match &id {
+                UserOrRoleId::User(user_id) => format!("user:{user_id}"),
+                UserOrRoleId::Role(role_id) => format!("role:{role_id}"),
+            };
+            (key, id)
+        })
+        .collect();
+    principals.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    principals.dedup_by(|a, b| a.0 == b.0);
+    let principals = principals
+        .into_iter()
+        .map(|(_, id)| SubjectRecord::from_user_or_role(&id))
+        .collect();
+    let mut relations: Vec<String> = writes
+        .iter()
+        .chain(deletes.iter())
+        .map(|assignment| assignment.relation().to_openfga().to_string())
+        .collect();
+    relations.sort_unstable();
+    relations.dedup();
+    let relations = relations
+        .iter()
+        .map(|relation| assignment_relation(relation))
+        .collect();
+    vec![
+        ActionDescriptor::builder()
+            .action_name(action.as_wire())
+            .context(ActionContextKey::Principals(principals))
+            .context(ActionContextKey::Relations(relations))
+            .context(ActionContextKey::Writes(
+                i64::try_from(writes.len()).unwrap_or(i64::MAX),
+            ))
+            .context(ActionContextKey::Deletes(
+                i64::try_from(deletes.len()).unwrap_or(i64::MAX),
+            ))
+            .build(),
+    ]
+}
+
+/// The requested assignment changes, recorded after the write succeeds.
+fn assignment_changes<RA: Assignment>(writes: &[RA], deletes: &[RA]) -> Vec<AssignmentChange> {
+    writes
+        .iter()
+        .map(|assignment| AssignmentChange {
+            principal: assignment_principal(assignment),
+            relation: assignment_relation(&assignment.relation().to_openfga().to_string()),
+            created: true,
+        })
+        .chain(deletes.iter().map(|assignment| AssignmentChange {
+            principal: assignment_principal(assignment),
+            relation: assignment_relation(&assignment.relation().to_openfga().to_string()),
+            created: false,
+        }))
+        .collect()
+}
+
 /// Authorize an assignment update without applying it.
 ///
 /// Split out from the write so that callers can emit the authorization audit
@@ -3031,6 +3305,225 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    fn context_map(action: &ActionDescriptor) -> serde_json::Map<String, serde_json::Value> {
+        action
+            .context
+            .iter()
+            .map(|key| (key.as_str().to_string(), key.value()))
+            .collect()
+    }
+
+    #[test]
+    fn update_warehouse_assignments_event_actions_carry_principals_relations_writes_deletes() {
+        let a = UserOrRole::User(UserId::new_unchecked("oidc", "a"));
+        let b = UserOrRole::User(UserId::new_unchecked("oidc", "b"));
+        let role_id = RoleId::new_random();
+        let role = UserOrRole::Role(role_id.into_api_assignee());
+        let request = UpdateWarehouseAssignmentsRequest {
+            writes: vec![
+                WarehouseAssignment::Select(b.clone()),
+                WarehouseAssignment::Modify(a.clone()),
+                WarehouseAssignment::Select(role.clone()),
+            ],
+            deletes: vec![WarehouseAssignment::Select(role)],
+        };
+        let actions = request.event_actions();
+        let [action] = actions.as_slice() else {
+            panic!("an update request emits one action descriptor");
+        };
+        assert_eq!(action.action_name, "update_warehouse_assignments");
+        let ctx = context_map(action);
+        // Ordered by key string, so roles sort before users.
+        assert_eq!(
+            ctx["principals"],
+            serde_json::json!([
+                {"role": role_id.to_string()},
+                {"user": "oidc~a", "provider_id": "oidc", "subject": "a"},
+                {"user": "oidc~b", "provider_id": "oidc", "subject": "b"},
+            ])
+        );
+        assert_eq!(ctx["relations"], serde_json::json!(["modify", "select"]));
+        assert_eq!(ctx["writes"], 3);
+        assert_eq!(ctx["deletes"], 1);
+    }
+
+    fn assignment_request_cases(
+        user: &UserOrRole,
+    ) -> Vec<(Vec<ActionDescriptor>, &'static str, &'static str)> {
+        vec![
+            (
+                UpdateTagAssignmentsRequest {
+                    writes: vec![TagAssignment::Apply(user.clone())],
+                    deletes: vec![TagAssignment::Apply(user.clone())],
+                }
+                .event_actions(),
+                "update_tag_assignments",
+                "apply",
+            ),
+            (
+                UpdateServerAssignmentsRequest {
+                    writes: vec![ServerAssignment::Operator(user.clone())],
+                    deletes: vec![ServerAssignment::Operator(user.clone())],
+                }
+                .event_actions(),
+                "update_server_assignments",
+                "operator",
+            ),
+            (
+                UpdateProjectAssignmentsRequest {
+                    writes: vec![ProjectAssignment::Select(user.clone())],
+                    deletes: vec![ProjectAssignment::Select(user.clone())],
+                }
+                .event_actions(),
+                "update_project_assignments",
+                "select",
+            ),
+            (
+                UpdateWarehouseAssignmentsRequest {
+                    writes: vec![WarehouseAssignment::Select(user.clone())],
+                    deletes: vec![WarehouseAssignment::Select(user.clone())],
+                }
+                .event_actions(),
+                "update_warehouse_assignments",
+                "select",
+            ),
+            (
+                UpdateNamespaceAssignmentsRequest {
+                    writes: vec![NamespaceAssignment::Select(user.clone())],
+                    deletes: vec![NamespaceAssignment::Select(user.clone())],
+                }
+                .event_actions(),
+                "update_namespace_assignments",
+                "select",
+            ),
+            (
+                UpdateTableAssignmentsRequest {
+                    writes: vec![TableAssignment::Select(user.clone())],
+                    deletes: vec![TableAssignment::Select(user.clone())],
+                }
+                .event_actions(),
+                "update_table_assignments",
+                "select",
+            ),
+            (
+                UpdateViewAssignmentsRequest {
+                    writes: vec![ViewAssignment::Select(user.clone())],
+                    deletes: vec![ViewAssignment::Select(user.clone())],
+                }
+                .event_actions(),
+                "update_view_assignments",
+                "select",
+            ),
+            (
+                UpdateGenericTableAssignmentsRequest {
+                    writes: vec![GenericTableAssignment::Select(user.clone())],
+                    deletes: vec![GenericTableAssignment::Select(user.clone())],
+                }
+                .event_actions(),
+                "update_generic_table_assignments",
+                "select",
+            ),
+            (
+                UpdateRoleAssignmentsRequest {
+                    writes: vec![RoleAssignment::Assignee(user.clone())],
+                    deletes: vec![RoleAssignment::Assignee(user.clone())],
+                }
+                .event_actions(),
+                "update_role_assignments",
+                "assignee",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_update_request_builds_the_assignment_action_context() {
+        let user = UserOrRole::User(UserId::new_unchecked("oidc", "u"));
+        for (actions, name, relation) in assignment_request_cases(&user) {
+            let [action] = actions.as_slice() else {
+                panic!("{name} emits one action descriptor");
+            };
+            assert_eq!(action.action_name, name);
+            let ctx = context_map(action);
+            assert_eq!(ctx.len(), 4, "{name}: {ctx:?}");
+            assert_eq!(
+                ctx["principals"],
+                serde_json::json!([{
+                    "user": "oidc~u",
+                    "provider_id": "oidc",
+                    "subject": "u",
+                }]),
+                "{name}"
+            );
+            assert_eq!(ctx["relations"], serde_json::json!([relation]), "{name}");
+            assert_eq!(ctx["writes"], 1, "{name}");
+            assert_eq!(ctx["deletes"], 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_assignment_relation_maps_to_the_relation_vocabulary() {
+        fn check<R: ReducedRelation + strum::IntoEnumIterator>() {
+            let mut count = 0;
+            for relation in R::iter() {
+                let wire = relation.to_openfga().to_string();
+                assert_eq!(assignment_relation(&wire).text(), wire);
+                count += 1;
+            }
+            assert!(count > 0);
+        }
+        check::<ServerRelation>();
+        check::<ProjectRelation>();
+        check::<WarehouseRelation>();
+        check::<NamespaceRelation>();
+        check::<TableRelation>();
+        check::<ViewRelation>();
+        check::<GenericTableRelation>();
+        check::<TagRelation>();
+        check::<RoleRelation>();
+    }
+
+    #[test]
+    fn assignment_action_variants_declare_all_four_context_keys() {
+        let registration = lakekeeper::audit::Registration::for_emitter::<lakekeeper::Lakekeeper>()
+            .find(|reg| (reg.def_name)() == "AssignmentAction")
+            .expect("AssignmentAction is registered");
+        let lakekeeper::audit::Kind::Values { field, names, .. } = registration.kind else {
+            panic!("AssignmentAction is a value vocabulary");
+        };
+        assert_eq!(field, "action_name");
+        let mut texts: Vec<&str> = names.iter().map(|name| name.text).collect();
+        texts.sort_unstable();
+        assert_eq!(
+            texts,
+            vec![
+                "update_generic_table_assignments",
+                "update_namespace_assignments",
+                "update_project_assignments",
+                "update_role_assignments",
+                "update_server_assignments",
+                "update_table_assignments",
+                "update_tag_assignments",
+                "update_view_assignments",
+                "update_warehouse_assignments",
+            ]
+        );
+        for name in names {
+            assert_eq!(
+                name.carries,
+                ["principals", "relations", "writes", "deletes"],
+                "{}",
+                name.text
+            );
+            for key in name.carries {
+                assert!(
+                    ActionContextKey::WIRE_NAMES.contains(key),
+                    "{} carries undeclared context key `{key}`",
+                    name.text
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_namespace_manage_access_is_equal_to_warehouse_manage_access() {
