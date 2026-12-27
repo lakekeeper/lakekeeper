@@ -10,7 +10,7 @@ use std::{sync::Arc, time::Duration};
 
 use iceberg::{
     NamespaceIdent, TableIdent,
-    spec::{NestedField, PrimitiveType, Schema, Type, UnboundPartitionSpec},
+    spec::{FormatVersion, NestedField, PrimitiveType, Schema, Type, UnboundPartitionSpec},
 };
 use iceberg_ext::catalog::rest::{CreateNamespaceRequest, CreateTableRequest};
 use lakekeeper::{
@@ -26,7 +26,7 @@ use lakekeeper::{
             },
         },
         management::v1::{
-            ApiServer,
+            ApiServer, DeleteWarehouseQuery,
             check::{RoleAssignee, UserOrRole},
             grant::{ApplyGrantsRequest, GrantEntry, RevokeSubtreeGrantsRequest, Service as _},
             project::{CreateProjectRequest, RenameProjectRequest, Service as _},
@@ -34,13 +34,18 @@ use lakekeeper::{
             role_membership::{AddRoleMembersRequest, RoleMemberRef, RoleMemberType, Service as _},
             task_queue::SetTaskQueueConfigRequest,
             user::{UserLastUpdatedWith, UserType},
-            warehouse::TabularDeleteProfile,
+            warehouse::{
+                CreateWarehouseRequest, ManagedBy, RenameWarehouseRequest, Service as _,
+                SetWarehouseManagedByRequest, TabularDeleteProfile,
+                UpdateWarehouseDeleteProfileRequest, UpdateWarehouseFormatVersionPolicyRequest,
+            },
         },
     },
     server::CatalogServer,
     service::{
-        CatalogGrantOps, CatalogNamespaceOps, CatalogStore, NamespaceId, State, TableId,
-        Transaction as _, UserId, UserUpsertMode,
+        CatalogCreateWarehouseRequest, CatalogGrantOps, CatalogNamespaceOps, CatalogStore,
+        CatalogWarehouseOps, NamespaceId, State, TableId, Transaction as _, UserId, UserUpsertMode,
+        WriteTransaction,
         authz::{
             AllowAllAuthorizer, GrantResource, GrantSpec, UserOrRoleId, tests::HidingAuthorizer,
         },
@@ -1283,4 +1288,482 @@ async fn project_task_queue_config_update_emits_only_the_authorization_record(po
         "modify_task_queue_config"
     );
     assert!(records[0].get("identities").is_none());
+}
+
+async fn seed_warehouse(fx: &Fixture, name: &str) -> WarehouseId {
+    let mut transaction =
+        WriteTransaction::<PostgresBackend>::begin(fx.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap();
+    let warehouse = PostgresBackend::create_warehouse(
+        &fx.project_id,
+        CatalogCreateWarehouseRequest::builder()
+            .warehouse_name(name.to_string())
+            .storage_profile(memory_io_profile())
+            .delete_profile(TabularDeleteProfile::Hard {})
+            .build(),
+        &mut transaction,
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    warehouse.warehouse_id
+}
+
+fn warehouse_snapshot(warehouse_id: WarehouseId, name: &str) -> Value {
+    json!({
+        "resource_type": "warehouse",
+        "resource_id": warehouse_id.to_string(),
+        "warehouse_id": warehouse_id.to_string(),
+        "warehouse_name": name,
+        "name": name,
+        "full_name": name,
+    })
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_warehouse_emits_warehouse_created(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    fx.listen().await;
+
+    let created = Server::create_warehouse(
+        CreateWarehouseRequest::builder()
+            .warehouse_name("analytics".to_string())
+            .storage_profile(memory_io_profile())
+            .build(),
+        fx.ctx.clone(),
+        fx.caller(&user("creator")),
+    )
+    .await
+    .unwrap();
+    let warehouse_id = created.warehouse_id();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "create_warehouse");
+    assert_eq!(authz["decision"], "allowed");
+    assert!(authz.get("identities").is_none());
+
+    let created_record = operation_record(&records, "warehouse_created");
+    assert_eq!(created_record["record_type"], "operation");
+    assert_eq!(created_record["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "warehouse_created"),
+        "Warehouse created"
+    );
+    assert_eq!(
+        created_record["context"]["resource"],
+        warehouse_snapshot(warehouse_id, "analytics")
+    );
+    assert!(created_record["context"].get("previous").is_none());
+    assert!(created_record["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn rename_warehouse_records_previous_resource_and_requested(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let warehouse_id = seed_warehouse(&fx, "analytics").await;
+    fx.listen().await;
+
+    Server::rename_warehouse(
+        warehouse_id,
+        RenameWarehouseRequest {
+            new_name: "billing".to_string(),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("renamer")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "rename");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([warehouse_snapshot(warehouse_id, "analytics")])
+    );
+
+    let renamed = operation_record(&records, "warehouse_renamed");
+    assert_eq!(renamed["record_type"], "operation");
+    assert_eq!(renamed["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "warehouse_renamed"),
+        "Warehouse renamed"
+    );
+    assert_eq!(
+        renamed["context"]["previous"],
+        warehouse_snapshot(warehouse_id, "analytics")
+    );
+    assert_eq!(
+        renamed["context"]["resource"],
+        warehouse_snapshot(warehouse_id, "billing")
+    );
+    assert_eq!(
+        renamed["context"]["requested"],
+        warehouse_snapshot(warehouse_id, "billing")
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn rename_warehouse_to_the_same_name_is_a_noop(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let warehouse_id = seed_warehouse(&fx, "analytics").await;
+    fx.listen().await;
+
+    Server::rename_warehouse(
+        warehouse_id,
+        RenameWarehouseRequest {
+            new_name: "analytics".to_string(),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("renamer")),
+    )
+    .await
+    .unwrap();
+
+    fx.logs.wait_for_count(1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "a rename to the current name must emit only the authorization record: {records:#?}"
+    );
+    let authz = authz_record(&records, "rename");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([warehouse_snapshot(warehouse_id, "analytics")])
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn activate_already_active_and_deactivate_inactive_warehouses_emit_no_operation(
+    pool: PgPool,
+) {
+    let fx = Fixture::new(pool).await;
+    fx.listen().await;
+    let snapshot = warehouse_snapshot(fx.warehouse_id, &fx.warehouse_name);
+
+    Server::activate_warehouse(
+        fx.warehouse_id,
+        fx.ctx.clone(),
+        fx.caller(&user("activator")),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "activating an active warehouse must emit only the authorization record: {records:#?}"
+    );
+    let authz = authz_record(&records, "activate");
+    assert_eq!(authz["identities"], json!([snapshot]));
+
+    Server::deactivate_warehouse(
+        fx.warehouse_id,
+        fx.ctx.clone(),
+        fx.caller(&user("deactivator")),
+    )
+    .await
+    .unwrap();
+    let records = fx.logs.wait_for_count(3).await;
+    assert_eq!(records.len(), 3);
+    let authz = authz_record(&records, "deactivate");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    let deactivated = operation_record(&records, "warehouse_deactivated");
+    assert_eq!(deactivated["record_type"], "operation");
+    assert_eq!(deactivated["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "warehouse_deactivated"),
+        "Warehouse deactivated"
+    );
+    assert_eq!(deactivated["context"]["resource"], snapshot);
+    assert!(deactivated["context"].get("previous").is_none());
+    assert!(deactivated["context"].get("requested").is_none());
+
+    Server::deactivate_warehouse(
+        fx.warehouse_id,
+        fx.ctx.clone(),
+        fx.caller(&user("deactivator")),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(4).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        4,
+        "deactivating an inactive warehouse must emit only the authorization record: {records:#?}"
+    );
+
+    Server::activate_warehouse(
+        fx.warehouse_id,
+        fx.ctx.clone(),
+        fx.caller(&user("activator")),
+    )
+    .await
+    .unwrap();
+    let records = fx.logs.wait_for_count(6).await;
+    assert_eq!(records.len(), 6);
+    let activated = operation_record(&records, "warehouse_activated");
+    assert_eq!(activated["record_type"], "operation");
+    assert_eq!(activated["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "warehouse_activated"),
+        "Warehouse activated"
+    );
+    assert_eq!(activated["context"]["resource"], snapshot);
+    assert!(activated["context"].get("previous").is_none());
+    assert!(activated["context"].get("requested").is_none());
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_activated")
+        .len(),
+        1
+    );
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_deactivated")
+        .len(),
+        1
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn delete_warehouse_snapshots_pre_delete_identity(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let warehouse_id = seed_warehouse(&fx, "wh").await;
+    fx.listen().await;
+
+    Server::delete_warehouse(
+        warehouse_id,
+        DeleteWarehouseQuery::builder().build(),
+        fx.ctx.clone(),
+        fx.caller(&user("deleter")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "delete");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([warehouse_snapshot(warehouse_id, "wh")])
+    );
+
+    let deleted = operation_record(&records, "warehouse_deleted");
+    assert_eq!(deleted["record_type"], "operation");
+    assert_eq!(deleted["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "warehouse_deleted"),
+        "Warehouse deleted"
+    );
+    assert_eq!(
+        deleted["context"]["resource"],
+        warehouse_snapshot(warehouse_id, "wh")
+    );
+    assert_eq!(deleted["context"]["resource"]["warehouse_name"], "wh");
+    assert_eq!(deleted["context"]["resource"]["full_name"], "wh");
+    assert!(deleted["context"].get("previous").is_none());
+    assert!(deleted["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn warehouse_modifiers_emit_warehouse_updated_only_on_change(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    fx.listen().await;
+    let snapshot = warehouse_snapshot(fx.warehouse_id, &fx.warehouse_name);
+
+    Server::set_warehouse_protection(
+        fx.warehouse_id,
+        true,
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "set_protection");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    let updated = operation_record(&records, "warehouse_updated");
+    assert_eq!(updated["record_type"], "operation");
+    assert_eq!(updated["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "warehouse_updated"),
+        "Warehouse updated"
+    );
+    assert_eq!(updated["context"]["resource"], snapshot);
+    assert!(updated["context"].get("previous").is_none());
+    assert!(updated["context"].get("requested").is_none());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    Server::set_warehouse_protection(
+        fx.warehouse_id,
+        true,
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(3).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        3,
+        "repeating the current protection value must emit only the authorization record: \
+         {records:#?}"
+    );
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_updated")
+        .len(),
+        1
+    );
+
+    let soft = TabularDeleteProfile::Soft {
+        expiration_seconds: chrono::Duration::days(30),
+    };
+    Server::update_warehouse_delete_profile(
+        fx.warehouse_id,
+        UpdateWarehouseDeleteProfileRequest {
+            delete_profile: soft,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    let records = fx.logs.wait_for_count(5).await;
+    assert_eq!(records.len(), 5);
+    let authz = authz_record(&records, "modify_soft_deletion");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_updated")
+        .len(),
+        2
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    Server::update_warehouse_delete_profile(
+        fx.warehouse_id,
+        UpdateWarehouseDeleteProfileRequest {
+            delete_profile: soft,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(6).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        6,
+        "repeating the current delete profile must emit only the authorization record: \
+         {records:#?}"
+    );
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_updated")
+        .len(),
+        2
+    );
+
+    let policy = UpdateWarehouseFormatVersionPolicyRequest {
+        allowed_format_versions: vec![FormatVersion::V2, FormatVersion::V3],
+        default_format_version: Some(FormatVersion::V2),
+    };
+    Server::update_warehouse_format_version_policy(
+        fx.warehouse_id,
+        policy.clone(),
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    let records = fx.logs.wait_for_count(8).await;
+    assert_eq!(records.len(), 8);
+    let authz = authz_record(&records, "set_format_version_policy");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_updated")
+        .len(),
+        3
+    );
+
+    Server::update_warehouse_format_version_policy(
+        fx.warehouse_id,
+        policy,
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(9).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        9,
+        "repeating the current format version policy must emit only the authorization record: \
+         {records:#?}"
+    );
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_updated")
+        .len(),
+        3
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn set_warehouse_managed_by_has_no_attempt_identities_and_records_post_state(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    fx.listen().await;
+
+    let response = Server::set_warehouse_managed_by(
+        fx.warehouse_id,
+        SetWarehouseManagedByRequest {
+            managed_by: ManagedBy::InstanceAdmin,
+        },
+        fx.ctx.clone(),
+        RequestMetadata::test_instance_admin(user("admin")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.managed_by, ManagedBy::InstanceAdmin);
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "set_warehouse_managed_by");
+    assert_eq!(authz["decision"], "allowed");
+    assert!(authz.get("identities").is_none());
+
+    let updated = operation_record(&records, "warehouse_updated");
+    assert_eq!(updated["record_type"], "operation");
+    assert_eq!(updated["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "warehouse_updated"),
+        "Warehouse updated"
+    );
+    assert_eq!(
+        updated["context"]["resource"],
+        warehouse_snapshot(fx.warehouse_id, &fx.warehouse_name)
+    );
+    assert!(updated["context"].get("previous").is_none());
+    assert!(updated["context"].get("requested").is_none());
 }

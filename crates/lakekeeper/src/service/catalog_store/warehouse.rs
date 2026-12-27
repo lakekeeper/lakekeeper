@@ -889,23 +889,34 @@ where
         Ok(storage_secret_id)
     }
 
+    /// Rename a warehouse, returning the updated warehouse and its previous name.
+    async fn rename_warehouse_with_previous_name(
+        warehouse_id: WarehouseId,
+        new_name: &str,
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<RenamedWarehouse, CatalogRenameWarehouseError> {
+        let renamed =
+            Self::rename_warehouse_impl(warehouse_id, new_name, transaction.transaction()).await?;
+        transaction
+            .record(CacheKey::Warehouse(warehouse_id))
+            .record(CacheKey::WarehouseName {
+                project_id: renamed.warehouse.project_id.as_ref().clone(),
+                name: renamed.previous_name.clone(),
+            });
+        Ok(renamed)
+    }
+
     /// Rename a warehouse.
     async fn rename_warehouse(
         warehouse_id: WarehouseId,
         new_name: &str,
         transaction: &mut WriteTransaction<Self>,
     ) -> Result<ArcResolvedWarehouse, CatalogRenameWarehouseError> {
-        let RenamedWarehouse {
-            warehouse,
-            previous_name,
-        } = Self::rename_warehouse_impl(warehouse_id, new_name, transaction.transaction()).await?;
-        transaction
-            .record(CacheKey::Warehouse(warehouse_id))
-            .record(CacheKey::WarehouseName {
-                project_id: warehouse.project_id.as_ref().clone(),
-                name: previous_name,
-            });
-        Ok(Arc::new(warehouse))
+        Ok(Arc::new(
+            Self::rename_warehouse_with_previous_name(warehouse_id, new_name, transaction)
+                .await?
+                .warehouse,
+        ))
     }
 
     /// Return a list of all warehouse in a project

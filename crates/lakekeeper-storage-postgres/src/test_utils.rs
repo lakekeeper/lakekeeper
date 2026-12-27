@@ -236,6 +236,12 @@ pub async fn setup_with_registry<T: Authorizer>(
             warehouse_name.clone(),
         ));
     }
+    // Let detached event tasks started during setup finish before callers attach
+    // audit listeners: the dispatcher is shared, so a pending task would otherwise
+    // record into the caller's capture.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
     (
         api_context,
         TestWarehouseResponse {

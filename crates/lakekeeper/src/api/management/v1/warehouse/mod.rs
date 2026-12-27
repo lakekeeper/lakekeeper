@@ -35,14 +35,18 @@ use crate::{
             },
         },
     },
-    audit::ResourceSnapshotRecord,
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord,
+        ResourceSnapshotRecord,
+        identity::{actor_origin, emit_operation},
+    },
     request_metadata::RequestMetadata,
     server::{UnfilteredPage, maybe_get_secret},
     service::{
         AllowedFormatVersions, ArcProjectId, ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE,
         CachePolicy, CatalogStore, CatalogTabularOps, CatalogTaskOps, CatalogWarehouseOps,
-        EnsureWarehouseSpecMutableError, NamespaceId, State, TabularId, TabularListFlags,
-        Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
+        EnsureWarehouseSpecMutableError, NamespaceId, RenamedWarehouse, State, TabularId,
+        TabularListFlags, Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
         WarehouseFormatVersionPolicy, WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked,
         WriteTransaction,
         authz::{
@@ -54,7 +58,7 @@ use crate::{
             write_bootstrap_grants,
         },
         events::{
-            APIEventContext,
+            APIEventContext, CatalogStoreReader, EventDispatcher,
             context::{
                 APIEventActions, AuthzChecked, EntityType, ResolutionState, TabularAction,
                 UserProvidedEntity, authz_to_error_no_audit,
@@ -555,6 +559,25 @@ async fn clean_up_failed_warehouse_creation<A: Authorizer, S: SecretStore>(
     }
 }
 
+fn warehouse_identity(warehouse: &ArcResolvedWarehouse) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(
+        ResourceSnapshotRecord::from_warehouse(warehouse.as_ref()),
+    )]
+}
+
+async fn emit_warehouse_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    operation: AuditOperation,
+    context: ResourceChangeContextRecord,
+    message: &'static str,
+) {
+    let reader = CatalogStoreReader::<C>::new(catalog_state);
+    let origin = actor_origin(request_metadata, Some(&reader), false).await;
+    emit_operation(dispatcher, operation.as_wire(), origin, context, message);
+}
+
 #[async_trait::async_trait]
 pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     #[allow(clippy::too_many_lines)]
@@ -584,6 +607,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         // ------------------- AuthZ -------------------
         let authorizer = context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_project_arc(
             Arc::new(request_metadata),
@@ -763,10 +787,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         emit_bootstrap_grants_async(
             &grant_dispatcher,
-            grant_request_metadata,
+            grant_request_metadata.clone(),
             bootstrap_grants,
             ResourceSnapshotRecord::from_warehouse(resolved_warehouse.as_ref()),
         );
+
+        if crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &grant_dispatcher,
+                catalog_state,
+                grant_request_metadata.as_ref(),
+                AuditOperation::WarehouseCreated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_warehouse(resolved_warehouse.as_ref()),
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse created",
+            )
+            .await;
+        }
 
         let response =
             GetWarehouseResponse::from_resolved((*resolved_warehouse).clone(), credential_type);
@@ -1298,6 +1338,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<()> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1324,11 +1365,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(warehouse)?;
+        let (event_ctx, warehouse) =
+            event_ctx.record_authorization_result_with_identity(warehouse, warehouse_identity)?;
+        let pre_delete_snapshot = ResourceSnapshotRecord::from_warehouse(warehouse.as_ref());
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
-        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut transaction = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
         // Fail a non-empty warehouse before cancelling its tasks, which the failed delete would
         // roll back. A managed warehouse still reports its lock first, then protection. Locking the
         // warehouse row here is safe: this path returns without touching a task row.
@@ -1418,7 +1461,25 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 .ok();
         }
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx.emit_warehouse_deleted();
+
+        if crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseDeleted,
+                ResourceChangeContextRecord {
+                    resource: pre_delete_snapshot,
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse deleted",
+            )
+            .await;
+        }
 
         Ok(())
     }
@@ -1431,6 +1492,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<ProtectionResponse> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1457,11 +1519,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
+        let changed = warehouse.protected != protection;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
-        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut transaction = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
         tracing::debug!("Setting protection for warehouse {warehouse_id} to {protection}");
         C::ensure_warehouse_spec_mutable(
             warehouse_id,
@@ -1477,7 +1541,25 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             C::set_warehouse_protected(warehouse_id, protection, &mut transaction).await?;
         transaction.commit().await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx.emit_warehouse_protection_set(protection, resolved_warehouse.clone());
+
+        if changed && crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseUpdated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_warehouse(resolved_warehouse.as_ref()),
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse updated",
+            )
+            .await;
+        }
 
         Ok(ProtectionResponse {
             protected: resolved_warehouse.protected,
@@ -1512,14 +1594,33 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             InstanceAdminAction::SetWarehouseManagedBy,
         );
         let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let catalog_state = context.v1_state.catalog.clone();
 
         // ------------------- Business Logic -------------------
-        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut transaction = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
         let updated_warehouse =
             C::set_warehouse_managed_by(warehouse_id, request.managed_by, &mut transaction).await?;
         transaction.commit().await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx.emit_warehouse_managed_by_set(request.managed_by, updated_warehouse.clone());
+
+        if crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseUpdated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_warehouse(updated_warehouse.as_ref()),
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse updated",
+            )
+            .await;
+        }
 
         let credential_type =
             resolve_credential_type(&updated_warehouse, &context.v1_state.secrets).await;
@@ -1537,6 +1638,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<GetWarehouseResponse> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1563,12 +1665,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
         validate_warehouse_name(&request.new_name)?;
-        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut transaction = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
         C::ensure_warehouse_spec_mutable(
             warehouse_id,
             event_ctx.action(),
@@ -1580,12 +1683,43 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await
         .map_err(|e| spec_lock_to_error(&event_ctx, e))?;
 
-        let updated_warehouse =
-            C::rename_warehouse(warehouse_id, &request.new_name, &mut transaction).await?;
+        let RenamedWarehouse {
+            warehouse: updated_warehouse,
+            previous_name,
+        } = C::rename_warehouse_with_previous_name(
+            warehouse_id,
+            &request.new_name,
+            &mut transaction,
+        )
+        .await?;
+        let changed = previous_name != request.new_name;
+        let mut previous_warehouse = event_ctx.resolved().as_ref().clone();
+        previous_warehouse.name = previous_name;
+        let updated_warehouse = Arc::new(updated_warehouse);
 
         transaction.commit().await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx.emit_warehouse_renamed(Arc::new(request), updated_warehouse.clone());
+
+        if changed && crate::audit::enabled() {
+            let updated_snapshot =
+                ResourceSnapshotRecord::from_warehouse(updated_warehouse.as_ref());
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseRenamed,
+                ResourceChangeContextRecord {
+                    resource: updated_snapshot.clone(),
+                    previous: Some(ResourceSnapshotRecord::from_warehouse(&previous_warehouse)),
+                    requested: Some(updated_snapshot),
+                },
+                "Warehouse renamed",
+            )
+            .await;
+        }
 
         let credential_type =
             resolve_credential_type(&updated_warehouse, &context.v1_state.secrets).await;
@@ -1603,6 +1737,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<GetWarehouseResponse> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1629,11 +1764,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
+        let changed = warehouse.tabular_delete_profile != request.delete_profile;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
-        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut transaction = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
         C::ensure_warehouse_spec_mutable(
             warehouse_id,
             event_ctx.action(),
@@ -1652,8 +1789,26 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await?;
         transaction.commit().await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx
             .emit_warehouse_delete_profile_updated(Arc::new(request), updated_warehouse.clone());
+
+        if changed && crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseUpdated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_warehouse(updated_warehouse.as_ref()),
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse updated",
+            )
+            .await;
+        }
 
         let credential_type =
             resolve_credential_type(&updated_warehouse, &context.v1_state.secrets).await;
@@ -1676,6 +1831,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1702,11 +1858,14 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
+        let changed = warehouse.allowed_format_versions != policy.allowed_format_versions
+            || warehouse.default_format_version != policy.default_format_version;
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
-        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut transaction = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
         C::ensure_warehouse_spec_mutable(
             warehouse_id,
             event_ctx.action(),
@@ -1721,10 +1880,28 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             C::set_warehouse_format_version_policy(warehouse_id, &policy, &mut transaction).await?;
         transaction.commit().await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx.emit_warehouse_format_version_policy_updated(
             Arc::new(request),
             updated_warehouse.clone(),
         );
+
+        if changed && crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseUpdated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_warehouse(updated_warehouse.as_ref()),
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse updated",
+            )
+            .await;
+        }
 
         let credential_type =
             resolve_credential_type(&updated_warehouse, &context.v1_state.secrets).await;
@@ -1741,6 +1918,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<()> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1767,10 +1945,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, _) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
+        let changed = warehouse.status != WarehouseStatus::Inactive;
+        let snapshot = ResourceSnapshotRecord::from_warehouse(warehouse.as_ref());
 
         // ------------------- Business Logic -------------------
-        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut transaction = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
 
         C::ensure_warehouse_spec_mutable(
             warehouse_id,
@@ -1787,6 +1968,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         transaction.commit().await?;
 
+        if changed && crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                event_ctx.dispatcher(),
+                catalog_state,
+                event_ctx.request_metadata(),
+                AuditOperation::WarehouseDeactivated,
+                ResourceChangeContextRecord {
+                    resource: snapshot,
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse deactivated",
+            )
+            .await;
+        }
+
         Ok(())
     }
 
@@ -1797,6 +1994,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<()> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1823,10 +2021,13 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, _) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
+        let changed = warehouse.status != WarehouseStatus::Active;
+        let snapshot = ResourceSnapshotRecord::from_warehouse(warehouse.as_ref());
 
         // ------------------- Business Logic -------------------
-        let mut transaction = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut transaction = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
 
         C::ensure_warehouse_spec_mutable(
             warehouse_id,
@@ -1843,6 +2044,22 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
 
         transaction.commit().await?;
 
+        if changed && crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                event_ctx.dispatcher(),
+                catalog_state,
+                event_ctx.request_metadata(),
+                AuditOperation::WarehouseActivated,
+                ResourceChangeContextRecord {
+                    resource: snapshot,
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse activated",
+            )
+            .await;
+        }
+
         Ok(())
     }
 
@@ -1854,6 +2071,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<GetWarehouseResponse> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1880,7 +2098,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // ------------------- Business Logic -------------------
@@ -1935,10 +2154,30 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         } = C::update_storage_profile(warehouse_id, storage_profile, secret_id, &mut transaction)
             .await?;
         let updated_warehouse = Arc::new(updated_warehouse);
+        let changed = warehouse.storage_profile != updated_warehouse.storage_profile
+            || warehouse.storage_secret_id != updated_warehouse.storage_secret_id;
 
         transaction.commit().await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx.emit_warehouse_storage_updated(request_for_event, updated_warehouse.clone());
+
+        if changed && crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseUpdated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_warehouse(updated_warehouse.as_ref()),
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse updated",
+            )
+            .await;
+        }
 
         // Delete the old secret if it exists - never fail the request if the deletion fails
         if let Some(old_secret_id) = old_secret_id {
@@ -1967,6 +2206,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<GetWarehouseResponse> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
 
         let event_ctx = APIEventContext::for_warehouse(
             Arc::new(request_metadata),
@@ -1993,7 +2233,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
 
         // ------------------- Business Logic -------------------
@@ -2052,14 +2293,33 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         )
         .await?;
         let updated_warehouse = Arc::new(updated_warehouse);
+        let changed = warehouse.storage_secret_id != updated_warehouse.storage_secret_id;
 
         transaction.commit().await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx.emit_warehouse_storage_credential_updated(
             request_for_event,
             old_secret_id,
             updated_warehouse.clone(),
         );
+
+        if changed && crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseUpdated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_warehouse(updated_warehouse.as_ref()),
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse updated",
+            )
+            .await;
+        }
 
         // Delete the old secret if it exists - never fail the request if the deletion fails
         if let Some(old_secret_id) = old_secret_id {
@@ -2356,6 +2616,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
     ) -> Result<()> {
         // ------------------- AuthZ -------------------
         let authorizer = &context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
         let request = Arc::new(request);
 
         let event_ctx = APIEventContext::for_warehouse(
@@ -2383,21 +2644,62 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok::<_, AuthZError>(warehouse.into_warehouse())
         }
         .await;
-        let (event_ctx, warehouse) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, warehouse) = event_ctx
+            .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
         let event_ctx = event_ctx.resolve(warehouse.clone());
         let project_id = warehouse.project_id.clone();
 
         // ------------------- Business Logic -------------------
+        let resolved_queue =
+            require_configurable_queue(&context.v1_state.registered_task_queues, queue_name)
+                .await?;
+        let previous = C::get_task_queue_config(
+            &TaskQueueConfigFilter::WarehouseId { warehouse_id },
+            resolved_queue,
+            catalog_state.clone(),
+        )
+        .await?;
+        let empty_config = serde_json::json!({});
+        let previous_config = previous
+            .as_ref()
+            .map_or(&empty_config, |response| &response.queue_config.config);
+        let changed = previous_config != request.queue_config.as_json()
+            || request
+                .max_seconds_since_last_heartbeat
+                .is_some_and(|seconds| {
+                    previous
+                        .as_ref()
+                        .and_then(|response| response.max_seconds_since_last_heartbeat)
+                        != Some(seconds)
+                });
         set_task_queue_config_authorized(
             project_id,
             Some(warehouse_id),
-            queue_name,
+            resolved_queue,
             &request,
             context,
         )
         .await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
         event_ctx.emit_set_task_queue_config(queue_name.clone(), request);
+
+        if changed && crate::audit::enabled() {
+            emit_warehouse_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::WarehouseUpdated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_warehouse(warehouse.as_ref()),
+                    previous: None,
+                    requested: None,
+                },
+                "Warehouse updated",
+            )
+            .await;
+        }
 
         Ok(())
     }
