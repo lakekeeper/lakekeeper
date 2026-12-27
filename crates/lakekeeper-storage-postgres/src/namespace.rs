@@ -1435,7 +1435,9 @@ pub(crate) async fn drop_namespace_with_batches(
 
 /// Bounds each lock statement of a namespace drop. `lock_timeout` would not: it counts each wait
 /// separately, and new creates keep joining the key share lock the drop waits for. 3 s lets slow
-/// creates finish, and a drop's at most eight lock statements stay under the 30 s request limit.
+/// creates finish; a lock held longer fails that statement and the drop answers `NamespaceBusy`.
+/// Each retry round only reveals rows created at a deeper namespace level, so the loop is bounded
+/// by the namespace depth limit.
 const SET_DROP_LOCK_TIMEOUT: &str = "SET LOCAL statement_timeout = '3s'";
 
 /// Locks the deletion batches of the subtree, the namespace rows in `(depth, namespace_id)`
@@ -1475,10 +1477,24 @@ async fn lock_subtree_for_hard_drop(
                 SELECT n.namespace_id
                 FROM namespace n
                 CROSS JOIN root r
+                LEFT JOIN namespace_deletion_batch b
+                    ON b.batch_id = n.deletion_batch_id
+                   AND b.warehouse_id = $1
+                LEFT JOIN namespace batch_root
+                    ON batch_root.warehouse_id = $1
+                   AND batch_root.namespace_id = b.root_namespace_id
                 WHERE n.warehouse_id = $1
                   AND $3
                   AND array_length(n.namespace_name, 1) > array_length(r.namespace_name, 1)
                   AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
+                  AND (
+                      n.deleted_at IS NULL
+                      OR (
+                          batch_root.namespace_id IS NOT NULL
+                          AND array_length(batch_root.namespace_name, 1) > array_length(r.namespace_name, 1)
+                          AND batch_root.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
+                      )
+                  )
             )
             SELECT b.batch_id AS "batch_id!"
             FROM namespace_deletion_batch b
@@ -1512,7 +1528,21 @@ async fn lock_subtree_for_hard_drop(
                 AND (n.namespace_id = root.namespace_id
                     OR ($3
                         AND array_length(n.namespace_name, 1) > array_length(root.namespace_name, 1)
-                        AND n.namespace_name[1:array_length(root.namespace_name, 1)] = root.namespace_name))
+                        AND n.namespace_name[1:array_length(root.namespace_name, 1)] = root.namespace_name
+                        AND (
+                            n.deleted_at IS NULL
+                            OR EXISTS (
+                                SELECT 1
+                                FROM namespace_deletion_batch b
+                                JOIN namespace batch_root
+                                    ON batch_root.warehouse_id = root.warehouse_id
+                                   AND batch_root.namespace_id = b.root_namespace_id
+                                WHERE b.warehouse_id = root.warehouse_id
+                                  AND b.batch_id = n.deletion_batch_id
+                                  AND array_length(batch_root.namespace_name, 1) > array_length(root.namespace_name, 1)
+                                  AND batch_root.namespace_name[1:array_length(root.namespace_name, 1)] = root.namespace_name
+                            )
+                        )))
             WHERE root.warehouse_id = $1
                 AND root.namespace_id = $2
                 AND root.deleted_at IS NULL
@@ -1637,7 +1667,21 @@ async fn read_drop_info(
             INNER JOIN namespace_info ni ON n.warehouse_id = $1
                 AND array_length(n.namespace_name, 1) > array_length(ni.namespace_name, 1)
                 AND n.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
+            LEFT JOIN namespace_deletion_batch b
+                ON b.batch_id = n.deletion_batch_id
+               AND b.warehouse_id = $1
+            LEFT JOIN namespace batch_root
+                ON batch_root.warehouse_id = $1
+               AND batch_root.namespace_id = b.root_namespace_id
             WHERE n.warehouse_id = $1
+              AND (
+                  n.deleted_at IS NULL
+                  OR (
+                      batch_root.namespace_id IS NOT NULL
+                      AND array_length(batch_root.namespace_name, 1) > array_length(ni.namespace_name, 1)
+                      AND batch_root.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name
+                  )
+              )
         ),
         subtree_batches AS (
             SELECT b.batch_id
@@ -9160,10 +9204,23 @@ pub mod tests {
         let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
         set_soft_expiration(&state, warehouse_id, 300).await;
         let root_ident = ident(&["x"]);
+        let child_ident = ident(&["x", "y"]);
         let old_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
             .await
             .namespace_id();
-        let old_batch = soft_drop_for_test(&state, warehouse_id, old_id, false).await;
+        let old_child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+        let old_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident),
+            None,
+            Some("old_table".to_string()),
+        )
+        .await;
+        let old_batch = soft_drop_for_test(&state, warehouse_id, old_id, true).await;
         let old_task_id = batch_task_id(&pool, old_batch.batch_id).await;
         let new_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
             .await
@@ -9190,13 +9247,47 @@ pub mod tests {
         assert!(outcome.namespace_batch_tasks.is_empty());
         assert!(outcome.info.child_namespaces.is_empty());
         assert!(outcome.info.child_tables.is_empty());
-        let remaining: Vec<Uuid> =
+        let mut remaining: Vec<Uuid> =
             sqlx::query_scalar("SELECT namespace_id FROM namespace WHERE warehouse_id = $1")
                 .bind(*warehouse_id)
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(remaining, vec![*old_id]);
+        remaining.sort_unstable();
+        let mut expected = vec![*old_id, *old_child_id];
+        expected.sort_unstable();
+        assert_eq!(remaining, expected);
+        let old_markers: Vec<(Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>)> =
+            sqlx::query_as(
+                "SELECT deletion_batch_id, deleted_at FROM namespace \
+                 WHERE warehouse_id = $1 AND namespace_id = ANY($2) ORDER BY namespace_id",
+            )
+            .bind(*warehouse_id)
+            .bind(vec![*old_id, *old_child_id])
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(old_markers.len(), 2);
+        assert!(
+            old_markers
+                .iter()
+                .all(|(batch, deleted_at)| *batch == Some(*old_batch.batch_id)
+                    && deleted_at.is_some())
+        );
+        let old_table_markers: (Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as(
+                "SELECT deletion_batch_id, deleted_at FROM tabular WHERE tabular_id = $1",
+            )
+            .bind(*old_table.table_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            old_table_markers.0,
+            Some(*old_batch.batch_id),
+            "the old generation's tabular must stay in its batch"
+        );
+        assert!(old_table_markers.1.is_some());
         assert!(batch_row_exists(&pool, old_batch.batch_id).await);
         assert!(task_row_exists(&pool, old_task_id).await);
     }

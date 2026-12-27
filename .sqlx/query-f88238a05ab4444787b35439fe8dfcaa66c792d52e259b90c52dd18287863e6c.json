@@ -1,0 +1,185 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH namespace_info AS (\n            SELECT namespace_name, namespace_id, protected, namespace_properties->>'location' AS location\n            FROM namespace\n            WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL\n        ),\n        child_namespaces AS (\n            SELECT n.protected, n.namespace_id, n.namespace_name, n.namespace_properties->>'location' AS location\n            FROM namespace n\n            INNER JOIN namespace_info ni ON n.warehouse_id = $1\n                AND array_length(n.namespace_name, 1) > array_length(ni.namespace_name, 1)\n                AND n.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name\n            LEFT JOIN namespace_deletion_batch b\n                ON b.batch_id = n.deletion_batch_id\n               AND b.warehouse_id = $1\n            LEFT JOIN namespace batch_root\n                ON batch_root.warehouse_id = $1\n               AND batch_root.namespace_id = b.root_namespace_id\n            WHERE n.warehouse_id = $1\n              AND (\n                  n.deleted_at IS NULL\n                  OR (\n                      batch_root.namespace_id IS NOT NULL\n                      AND array_length(batch_root.namespace_name, 1) > array_length(ni.namespace_name, 1)\n                      AND batch_root.namespace_name[1:array_length(ni.namespace_name, 1)] = ni.namespace_name\n                  )\n              )\n        ),\n        subtree_batches AS (\n            SELECT b.batch_id\n            FROM namespace_deletion_batch b\n            WHERE b.warehouse_id = $1\n              AND (\n                  b.root_namespace_id = $2\n                  OR b.root_namespace_id IN (SELECT namespace_id FROM child_namespaces)\n                  OR b.batch_id IN (\n                      SELECT n.deletion_batch_id\n                      FROM namespace n\n                      WHERE n.warehouse_id = $1\n                        AND n.deletion_batch_id IS NOT NULL\n                        AND (n.namespace_id = $2\n                            OR n.namespace_id IN (SELECT namespace_id FROM child_namespaces))\n                  )\n              )\n        ),\n        dropped_namespace_locations AS (\n            SELECT namespace_id, location FROM namespace_info WHERE location IS NOT NULL\n            UNION ALL\n            SELECT namespace_id, location FROM child_namespaces WHERE location IS NOT NULL\n        ),\n        tabulars AS (\n            SELECT ta.tabular_id, ta.name as table_name, COALESCE(ni.namespace_name, cn.namespace_name) as namespace_name, ta.fs_location, ta.fs_protocol, ta.typ, ta.protected, ta.deleted_at,\n                CASE\n                    WHEN ta.deletion_batch_id IS NOT NULL THEN\n                        jsonb_build_object(\n                            'deletion_kind',\n                            CASE WHEN b.purge THEN 'purge' ELSE 'default' END\n                        )\n                    ELSE COALESCE(\n                        (SELECT t.task_data FROM task t\n                         WHERE ta.deleted_at IS NOT NULL AND t.warehouse_id = $1 AND t.entity_id = ta.tabular_id\n                            AND t.entity_type IN ('table', 'view', 'generic-table') AND t.queue_name IN ('soft_deletion', 'tabular_expiration')\n                         ORDER BY t.created_at DESC LIMIT 1),\n                        -- A soft-deletion task that ended without dropping its tabular, e.g. one that\n                        -- failed for good, keeps the choice of the drop in the task log.\n                        (SELECT l.task_data FROM task_log l\n                         WHERE ta.deleted_at IS NOT NULL AND l.warehouse_id = $1 AND l.entity_id = ta.tabular_id\n                            AND l.entity_type IN ('table', 'view', 'generic-table') AND l.queue_name IN ('soft_deletion', 'tabular_expiration')\n                         ORDER BY l.task_created_at DESC, l.attempt DESC LIMIT 1)\n                    )\n                END AS soft_deletion_task_data\n            FROM tabular ta\n            LEFT JOIN namespace_info ni ON ta.namespace_id = ni.namespace_id\n            LEFT JOIN child_namespaces cn ON ta.namespace_id = cn.namespace_id\n            LEFT JOIN namespace_deletion_batch b ON b.batch_id = ta.deletion_batch_id AND b.warehouse_id = $1\n            WHERE ta.warehouse_id = $1 AND (ta.metadata_location IS NOT NULL OR ta.typ = 'generic-table') AND ta.namespace_id IN (SELECT $2 UNION ALL SELECT namespace_id FROM child_namespaces)\n        ),\n        tasks AS (\n            SELECT t.task_id, t.queue_name, t.status as task_status, t.entity_type::text as entity_type\n            FROM task t\n            WHERE t.warehouse_id = $1\n              AND (\n                  (t.entity_id = ANY (SELECT tabular_id FROM tabulars)\n                      AND t.entity_type IN ('table', 'view', 'generic-table'))\n                  OR (t.entity_id IN (SELECT batch_id FROM subtree_batches)\n                      AND t.entity_type = 'namespace-deletion-batch')\n              )\n        )\n        SELECT\n            ni.protected AS \"is_protected!\",\n            ni.namespace_name AS \"namespace_name: Vec<String>\",\n            EXISTS (SELECT 1 FROM child_namespaces WHERE protected = true) AS \"has_protected_namespaces!\",\n            EXISTS (SELECT 1 FROM tabulars WHERE protected = true) AS \"has_protected_tabulars!\",\n            EXISTS (SELECT 1 FROM tasks WHERE task_status IN ('running', 'should-stop') AND queue_name IN ('soft_deletion', 'tabular_expiration')) AS \"has_running_expiration!\",\n            ARRAY(SELECT tabular_id FROM tabulars) AS \"child_tabulars!\",\n            ARRAY(SELECT to_jsonb(namespace_name) FROM tabulars) AS \"child_tabulars_namespace_names!: Vec<serde_json::Value>\",\n            ARRAY(SELECT table_name FROM tabulars) AS \"child_tabulars_table_names!\",\n            ARRAY(SELECT fs_protocol FROM tabulars) AS \"child_tabular_fs_protocol!\",\n            ARRAY(SELECT fs_location FROM tabulars) AS \"child_tabular_fs_location!\",\n            ARRAY(SELECT typ FROM tabulars) AS \"child_tabular_typ!: Vec<TabularType>\",\n            ARRAY(SELECT deleted_at IS NOT NULL FROM tabulars) AS \"child_tabular_soft_deleted!: Vec<bool>\",\n            ARRAY(SELECT soft_deletion_task_data FROM tabulars) AS \"child_soft_deletion_data!: Vec<Option<serde_json::Value>>\",\n            ARRAY(SELECT tabular_id FROM tabulars where deleted_at is not NULL) AS \"child_tabulars_deleted!\",\n            ARRAY(SELECT namespace_id FROM child_namespaces) AS \"child_namespaces!\",\n            ARRAY(SELECT task_id FROM tasks WHERE entity_type <> 'namespace-deletion-batch') AS \"child_tabular_task_id!: Vec<Uuid>\",\n            ARRAY(SELECT task_id FROM tasks WHERE entity_type = 'namespace-deletion-batch' ORDER BY task_id) AS \"namespace_batch_task_ids!: Vec<Uuid>\",\n            ARRAY(SELECT batch_id FROM subtree_batches ORDER BY batch_id) AS \"batch_ids!: Vec<Uuid>\",\n            ARRAY(SELECT namespace_id FROM dropped_namespace_locations ORDER BY namespace_id) AS \"dropped_ns_ids!: Vec<Uuid>\",\n            ARRAY(SELECT location FROM dropped_namespace_locations ORDER BY namespace_id) AS \"dropped_ns_locations!: Vec<String>\"\n        FROM namespace_info ni\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_protected!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "protected"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "namespace_name: Vec<String>",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "namespace_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "has_protected_namespaces!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "has_protected_tabulars!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "has_running_expiration!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "child_tabulars!",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "child_tabulars_namespace_names!: Vec<serde_json::Value>",
+        "type_info": "JsonbArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "child_tabulars_table_names!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "child_tabular_fs_protocol!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "child_tabular_fs_location!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "child_tabular_typ!: Vec<TabularType>",
+        "type_info": {
+          "Custom": {
+            "name": "tabular_type[]",
+            "kind": {
+              "Array": {
+                "Custom": {
+                  "name": "tabular_type",
+                  "kind": {
+                    "Enum": [
+                      "table",
+                      "view",
+                      "generic-table"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "child_tabular_soft_deleted!: Vec<bool>",
+        "type_info": "BoolArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "child_soft_deletion_data!: Vec<Option<serde_json::Value>>",
+        "type_info": "JsonbArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "child_tabulars_deleted!",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "child_namespaces!",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "child_tabular_task_id!: Vec<Uuid>",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "namespace_batch_task_ids!: Vec<Uuid>",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "batch_ids!: Vec<Uuid>",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "dropped_ns_ids!: Vec<Uuid>",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "dropped_ns_locations!: Vec<String>",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f88238a05ab4444787b35439fe8dfcaa66c792d52e259b90c52dd18287863e6c"
+}
