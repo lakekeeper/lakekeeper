@@ -36,6 +36,7 @@ use super::{
 };
 use crate::{
     api::{ArcRequestMetadata, RequestMetadata, iceberg::v1::PaginationQuery},
+    audit::ResourceSnapshotRecord,
     service::{
         ApplyGrantsStoreError, CatalogStore, GenericTableId, NamespaceId, ProjectId, TableId,
         TabularId, TagDefinition, TagDefinitionId, TagTarget, Transaction, ViewId, WarehouseId,
@@ -248,6 +249,34 @@ impl<'a> RequestedGrantTarget<'a> {
 pub enum RequestedSubtreeRoot {
     Warehouse(AwaitingAuthorization<WarehouseDecisionScope>),
     Namespace(AwaitingAuthorization<NamespaceDecisionScope>),
+}
+
+/// The root of a subtree grant operation after its authorization gate opened it.
+///
+/// [`AuthZGrantOps::require_subtree_revoke_opening`] returns this value only when the
+/// gate allowed the operation. Every error path drops the opened scope.
+#[derive(Debug, Clone)]
+pub enum OpenedSubtreeRoot {
+    /// A warehouse subtree root.
+    Warehouse(WarehouseDecisionScope),
+    /// A namespace subtree root.
+    Namespace(NamespaceDecisionScope),
+}
+
+impl OpenedSubtreeRoot {
+    /// The root's identity snapshot, built from the opened decision scope.
+    #[must_use]
+    pub fn snapshot(&self) -> ResourceSnapshotRecord {
+        match self {
+            Self::Warehouse(warehouse) => {
+                ResourceSnapshotRecord::from_warehouse(warehouse.warehouse())
+            }
+            Self::Namespace(namespace) => ResourceSnapshotRecord::from_namespace_hierarchy_arc(
+                namespace.warehouse(),
+                namespace.namespace(),
+            ),
+        }
+    }
 }
 
 /// A grant's resource together with the ancestry needed to decide authority on it.
@@ -1088,10 +1117,29 @@ pub trait AuthZGrantOps: Authorizer {
     async fn are_allowed_grants(
         &self,
         metadata: &RequestMetadata,
-        mut for_user: Option<&UserOrRole>,
+        for_user: Option<&UserOrRole>,
         target: RequestedGrantTarget<'_>,
         checks: &[GrantAuthorityCheck<'_>],
     ) -> std::result::Result<Vec<AuthorizationDecision>, AuthZError> {
+        self.are_allowed_grants_opening(metadata, for_user, target, checks)
+            .await
+            .map(|(decisions, _)| decisions)
+    }
+
+    /// May the actor (or `for_user`, when given) administer each of `checks` on `target`?
+    /// Returns exactly one decision per check, in order, together with the opened
+    /// [`GrantTarget`] when the check succeeds. Every error path drops the opened target,
+    /// so a missing or unreachable target never reaches the caller.
+    ///
+    /// A denied decision is returned as `Ok` in `decisions`; callers refuse on any `false`
+    /// decision before using the opened target.
+    async fn are_allowed_grants_opening<'a>(
+        &self,
+        metadata: &RequestMetadata,
+        mut for_user: Option<&UserOrRole>,
+        target: RequestedGrantTarget<'a>,
+        checks: &[GrantAuthorityCheck<'_>],
+    ) -> std::result::Result<(Vec<AuthorizationDecision>, GrantTarget<'a>), AuthZError> {
         let target = target.open()?;
         // Naming yourself asks the same question as naming nobody, so it must not trip
         // the read-assignments guard that answering for someone else requires.
@@ -1117,7 +1165,7 @@ pub trait AuthZGrantOps: Authorizer {
                 AuthorizationCountMismatch::new(checks.len(), decisions.len(), "grant").into(),
             );
         }
-        Ok(decisions)
+        Ok((decisions, target))
     }
 
     /// Gates a subtree revoke at its root, before any candidate is read. A missing root, or
@@ -1137,7 +1185,24 @@ pub trait AuthZGrantOps: Authorizer {
         root: RequestedSubtreeRoot,
         scope: &SubtreeGrantScope,
     ) -> std::result::Result<(), AuthZError> {
-        let (read, revoke, unreachable_root, resource) = match root {
+        self.require_subtree_revoke_opening(metadata, root, scope)
+            .await
+            .map(|_| ())
+    }
+
+    /// Gates a subtree revoke at its root and returns the opened root when the gate allows
+    /// it. Every error path drops the opened scope, so a missing or unreachable root never
+    /// reaches the caller.
+    ///
+    /// The same `ReadSubtreeGrants` and `RevokeSubtreeGrants` checks, answers and refusals
+    /// apply as [`Self::require_subtree_revoke`] describes.
+    async fn require_subtree_revoke_opening(
+        &self,
+        metadata: &RequestMetadata,
+        root: RequestedSubtreeRoot,
+        scope: &SubtreeGrantScope,
+    ) -> std::result::Result<OpenedSubtreeRoot, AuthZError> {
+        let (read, revoke, unreachable_root, resource, opened) = match root {
             RequestedSubtreeRoot::Warehouse(warehouse) => {
                 let warehouse = warehouse
                     .open_or(|missing| AuthZCannotUseWarehouseId::new_missing(&missing))?;
@@ -1163,6 +1228,7 @@ pub trait AuthZGrantOps: Authorizer {
                     revoke,
                     AuthZError::from(AuthZCannotUseWarehouseId::new_hidden(warehouse_id)),
                     GrantResource::Warehouse(warehouse_id),
+                    OpenedSubtreeRoot::Warehouse(warehouse),
                 )
             }
             RequestedSubtreeRoot::Namespace(namespace) => {
@@ -1196,6 +1262,7 @@ pub trait AuthZGrantOps: Authorizer {
                     unreachable!("a batch of two actions has two decisions");
                 };
                 let warehouse_id = namespace.warehouse().warehouse_id;
+                let namespace_id = info.namespace_id();
                 (
                     read,
                     revoke,
@@ -1206,8 +1273,9 @@ pub trait AuthZGrantOps: Authorizer {
                     .into(),
                     GrantResource::Namespace {
                         warehouse_id,
-                        namespace_id: info.namespace_id(),
+                        namespace_id,
                     },
+                    OpenedSubtreeRoot::Namespace(namespace),
                 )
             }
         };
@@ -1227,7 +1295,7 @@ pub trait AuthZGrantOps: Authorizer {
             let refused: Vec<(GrantOp, &str)> = Vec::new();
             return Err(AuthZGrantActionForbidden::new(&resource, refused).into());
         }
-        Ok(())
+        Ok(opened)
     }
 }
 
@@ -1322,7 +1390,171 @@ pub(crate) fn emit_bootstrap_grants_async(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::{
+        request_metadata::RequestMetadataTestBuilder,
+        service::{
+            NamespaceHierarchy, ResolvedWarehouse,
+            authn::UserId,
+            authz::{
+                RootLevelGrants, SubtreeGrantPrincipal, SubtreeGrantPrivileges,
+                SubtreeResourceTypes, tests::HidingAuthorizer,
+            },
+        },
+    };
+
+    fn metadata() -> RequestMetadata {
+        RequestMetadataTestBuilder::builder().build()
+    }
+
+    fn grant_scope(resource_types: &[ResourceType]) -> SubtreeGrantScope {
+        SubtreeGrantScope {
+            resource_types: SubtreeResourceTypes::new(resource_types.iter().copied().collect())
+                .expect("a subtree scope has at least one resource type"),
+            root_level: RootLevelGrants::Included,
+            privileges: SubtreeGrantPrivileges::Every {},
+            principal: SubtreeGrantPrincipal::Every {},
+            dry_run: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn are_allowed_grants_opening_returns_the_opened_target_on_success() {
+        let authorizer = HidingAuthorizer::new().with_grant_authority(&[GrantOp::Grant]);
+        let warehouse = Arc::new(ResolvedWarehouse::new_random());
+        let warehouse_id = warehouse.warehouse_id;
+        let alice = UserOrRole::User(UserId::new_unchecked("oidc", "alice"));
+        let checks = [
+            GrantAuthorityCheck::entry("select", Some(&alice), GrantOp::Grant),
+            GrantAuthorityCheck::grantable("modify"),
+        ];
+
+        let (decisions, opened) = authorizer
+            .are_allowed_grants_opening(
+                &metadata(),
+                None,
+                RequestedGrantTarget::Warehouse(
+                    WarehouseDecisionScope::new_for_tests(warehouse).into(),
+                ),
+                &checks,
+            )
+            .await
+            .expect("an allowed warehouse target opens");
+
+        assert_eq!(decisions.len(), checks.len());
+        assert_eq!(decisions, vec![true, true]);
+        assert_eq!(opened.resource_type(), ResourceType::Warehouse);
+        assert_eq!(opened.resource(), GrantResource::Warehouse(warehouse_id));
+        let GrantTarget::Warehouse(scope) = opened else {
+            panic!("a warehouse target opens as GrantTarget::Warehouse");
+        };
+        assert_eq!(scope.warehouse().warehouse_id, warehouse_id);
+    }
+
+    #[tokio::test]
+    async fn are_allowed_grants_opening_hides_the_target_on_error() {
+        let warehouse = Arc::new(ResolvedWarehouse::new_random());
+        let warehouse_id = warehouse.warehouse_id;
+        let checks = [GrantAuthorityCheck::grantable("select")];
+
+        // A missing target fails before the authorizer is asked; the opened target is never
+        // returned.
+        let missing = RequestedGrantTarget::Warehouse(AwaitingAuthorization::missing(
+            warehouse_id,
+            warehouse_id,
+        ));
+        let err = HidingAuthorizer::new()
+            .with_grant_authority(&[GrantOp::Grant])
+            .are_allowed_grants_opening(&metadata(), None, missing, &checks)
+            .await
+            .expect_err("a missing warehouse target never opens");
+        assert_eq!(err.into_error_model().code, 404);
+
+        // A target that opens and then fails its check drops the opened scope too: the
+        // actor may not inspect another principal's permissions.
+        let authorizer = HidingAuthorizer::new().with_grant_authority(&[GrantOp::Grant]);
+        authorizer.block_action("warehouse:ReadGrants");
+        let alice = UserId::new_unchecked("oidc", "alice");
+        let bob = UserOrRole::User(UserId::new_unchecked("oidc", "bob"));
+        let request_metadata = RequestMetadataTestBuilder::builder()
+            .actor(Actor::Principal(alice))
+            .build();
+        let err = authorizer
+            .are_allowed_grants_opening(
+                &request_metadata,
+                Some(&bob),
+                RequestedGrantTarget::Warehouse(
+                    WarehouseDecisionScope::new_for_tests(warehouse).into(),
+                ),
+                &checks,
+            )
+            .await
+            .expect_err("inspection of another principal's permissions is blocked");
+        assert_eq!(err.into_error_model().code, 403);
+    }
+
+    #[tokio::test]
+    async fn require_subtree_revoke_opening_returns_the_root_kind() {
+        let authorizer = HidingAuthorizer::new();
+        let warehouse = Arc::new(ResolvedWarehouse::new_random());
+        let warehouse_id = warehouse.warehouse_id;
+
+        let opened = authorizer
+            .require_subtree_revoke_opening(
+                &metadata(),
+                RequestedSubtreeRoot::Warehouse(
+                    WarehouseDecisionScope::new_for_tests(warehouse.clone()).into(),
+                ),
+                &grant_scope(&[
+                    ResourceType::Warehouse,
+                    ResourceType::Namespace,
+                    ResourceType::Table,
+                    ResourceType::View,
+                    ResourceType::GenericTable,
+                ]),
+            )
+            .await
+            .expect("an allowed warehouse root opens");
+        let OpenedSubtreeRoot::Warehouse(scope) = &opened else {
+            panic!("a warehouse root opens as OpenedSubtreeRoot::Warehouse");
+        };
+        assert_eq!(scope.warehouse().warehouse_id, warehouse_id);
+        let snapshot = opened.snapshot();
+        assert_eq!(snapshot.resource_type, ResourceType::Warehouse.as_wire());
+        assert_eq!(snapshot.resource_id, Some(warehouse_id.to_string()));
+        assert_eq!(snapshot.warehouse_id, Some(warehouse_id.to_string()));
+        assert_eq!(snapshot.name, Some(warehouse.name.clone()));
+
+        let namespace_id = NamespaceId::new_random();
+        let hierarchy = NamespaceHierarchy::new_with_id(warehouse_id, namespace_id);
+        let opened = authorizer
+            .require_subtree_revoke_opening(
+                &metadata(),
+                RequestedSubtreeRoot::Namespace(
+                    NamespaceDecisionScope::new_for_tests(warehouse, hierarchy).into(),
+                ),
+                &grant_scope(&[
+                    ResourceType::Namespace,
+                    ResourceType::Table,
+                    ResourceType::View,
+                    ResourceType::GenericTable,
+                ]),
+            )
+            .await
+            .expect("an allowed namespace root opens");
+        let OpenedSubtreeRoot::Namespace(scope) = &opened else {
+            panic!("a namespace root opens as OpenedSubtreeRoot::Namespace");
+        };
+        assert_eq!(scope.namespace().namespace_id(), namespace_id);
+        let snapshot = opened.snapshot();
+        assert_eq!(snapshot.resource_type, ResourceType::Namespace.as_wire());
+        assert_eq!(snapshot.resource_id, Some(namespace_id.to_string()));
+        assert_eq!(snapshot.namespace_id, Some(namespace_id.to_string()));
+        assert_eq!(snapshot.warehouse_id, Some(warehouse_id.to_string()));
+        assert_eq!(snapshot.namespace, Some(vec![format!("ns-{namespace_id}")]));
+    }
 
     /// The audit log and the management API declare their spellings separately; this test
     /// keeps them equal.
