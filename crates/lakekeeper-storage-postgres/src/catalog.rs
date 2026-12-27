@@ -1685,7 +1685,7 @@ impl CatalogStore for super::PostgresBackend {
         queue_name: &TaskQueueName,
         config: &SetTaskQueueConfigRequest,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         set_task_queue_config(transaction, queue_name, project_id, warehouse_id, config).await
     }
 

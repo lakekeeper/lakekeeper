@@ -479,7 +479,7 @@ where
         queue_name: &TaskQueueName,
         config: &SetTaskQueueConfigRequest,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         Self::set_task_queue_config_impl(project_id, warehouse_id, queue_name, config, transaction)
             .await
     }

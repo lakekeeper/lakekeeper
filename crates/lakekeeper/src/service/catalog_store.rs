@@ -1883,7 +1883,7 @@ where
         queue_name: &TaskQueueName,
         config: &SetTaskQueueConfigRequest,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     async fn get_task_queue_config_impl(
         filter: &TaskQueueConfigFilter,

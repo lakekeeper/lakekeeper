@@ -1,12 +1,16 @@
 use std::{
     fmt::{Debug, Display},
-    sync::Arc,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
 use axum_prometheus::metrics;
 use futures::FutureExt;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 use super::types;
 use crate::{api::ArcRequestMetadata, service::UserWrite};
@@ -114,8 +118,17 @@ pub(crate) fn dispatch_inline_or_spawn(dispatch: impl Future<Output = ()> + Send
 /// to both. This allows a sub-system (e.g. `CachedRoleProvider`) to receive a
 /// clone *before* the full listener set is assembled, and still dispatch to
 /// every listener that is registered later.
+#[derive(Clone, Default)]
+struct PendingDispatches {
+    count: Arc<AtomicUsize>,
+    idle: Arc<Notify>,
+}
+
 #[derive(Clone)]
-pub struct EventDispatcher(pub(crate) Arc<RwLock<Vec<Arc<dyn EventListener>>>>);
+pub struct EventDispatcher(
+    pub(crate) Arc<RwLock<Vec<Arc<dyn EventListener>>>>,
+    Arc<PendingDispatches>,
+);
 
 impl core::fmt::Debug for EventDispatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -129,7 +142,10 @@ impl core::fmt::Debug for EventDispatcher {
 impl EventDispatcher {
     #[must_use]
     pub fn new(listeners: Vec<Arc<dyn EventListener>>) -> Self {
-        Self(Arc::new(RwLock::new(listeners)))
+        Self(
+            Arc::new(RwLock::new(listeners)),
+            Arc::new(PendingDispatches::default()),
+        )
     }
 
     /// Register an additional listener.
@@ -138,6 +154,39 @@ impl EventDispatcher {
     /// clone of this dispatcher regardless of when the clone was made.
     pub async fn append(&self, listener: Arc<dyn EventListener>) {
         self.0.write().await.push(listener);
+    }
+
+    /// Dispatch `dispatch` on a spawned task tracked by the pending-dispatch barrier.
+    pub(crate) fn spawn_detached(&self, dispatch: impl Future<Output = ()> + Send + 'static) {
+        struct PendingGuard(Arc<PendingDispatches>);
+
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.0.idle.notify_one();
+                }
+            }
+        }
+
+        let pending = Arc::clone(&self.1);
+        pending.count.fetch_add(1, Ordering::AcqRel);
+        tokio::spawn(async move {
+            let _guard = PendingGuard(pending);
+            dispatch.await;
+        });
+    }
+
+    /// Wait until every dispatch spawned through [`Self::spawn_detached`] has finished.
+    ///
+    /// Test helper to establish a barrier before attaching a listener: the dispatcher is
+    /// shared by clones, so a task still pending when a listener is registered would
+    /// otherwise deliver an event recorded before the listener existed.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn wait_for_pending_dispatches(&self) {
+        while self.1.count.load(Ordering::Acquire) != 0 {
+            self.1.idle.notified().await;
+        }
+        self.1.idle.notify_one();
     }
 }
 

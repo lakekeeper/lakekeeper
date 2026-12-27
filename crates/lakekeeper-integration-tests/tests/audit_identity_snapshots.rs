@@ -50,7 +50,7 @@ use lakekeeper::{
             AllowAllAuthorizer, GrantResource, GrantSpec, UserOrRoleId, tests::HidingAuthorizer,
         },
         events::{CatalogStoreReader, backends::audit::AuditEventListener},
-        tasks::task_log_cleanup_queue,
+        tasks::{table_health_queue, task_log_cleanup_queue},
     },
 };
 use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
@@ -1727,6 +1727,59 @@ async fn warehouse_modifiers_emit_warehouse_updated_only_on_change(pool: PgPool)
             == "warehouse_updated")
         .len(),
         3
+    );
+
+    let queue_request: SetTaskQueueConfigRequest = serde_json::from_value(json!({
+        "queue-config": {"enable-table-health": false},
+    }))
+    .unwrap();
+    Server::set_task_queue_config(
+        fx.warehouse_id,
+        &table_health_queue::QUEUE_NAME,
+        queue_request,
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    let records = fx.logs.wait_for_count(11).await;
+    assert_eq!(records.len(), 11);
+    let authz = authz_record(&records, "modify_task_queue_config");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_updated")
+        .len(),
+        4
+    );
+
+    let queue_request: SetTaskQueueConfigRequest = serde_json::from_value(json!({
+        "queue-config": {"enable-table-health": false},
+    }))
+    .unwrap();
+    Server::set_task_queue_config(
+        fx.warehouse_id,
+        &table_health_queue::QUEUE_NAME,
+        queue_request,
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(12).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        12,
+        "repeating the current task queue config must emit only the authorization record: \
+         {records:#?}"
+    );
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "warehouse_updated")
+        .len(),
+        4
     );
 }
 

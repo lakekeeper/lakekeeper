@@ -1391,9 +1391,9 @@ pub(crate) fn emit_bootstrap_grants_async(
             principals: Vec::new(),
         },
     );
-    let dispatcher = dispatcher.clone();
-    tokio::spawn(async move {
-        dispatcher.grants_changed(event).await;
+    let target = dispatcher.clone();
+    dispatcher.spawn_detached(async move {
+        target.grants_changed(event).await;
     });
 }
 

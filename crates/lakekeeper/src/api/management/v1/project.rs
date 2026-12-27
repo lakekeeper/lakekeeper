@@ -569,7 +569,9 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
 
         // ------------------- Business Logic -------------------
-        set_task_queue_config_in_store(project_id, None, queue_name, &request, context).await
+        let _ =
+            set_task_queue_config_in_store(project_id, None, queue_name, &request, context).await?;
+        Ok(())
     }
 
     async fn get_project_task_queue_config(

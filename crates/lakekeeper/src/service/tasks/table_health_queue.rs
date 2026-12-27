@@ -405,7 +405,7 @@ pub(crate) async fn enable_for_new_warehouse<C: CatalogStore>(
         enable_table_health: true,
         ..TableHealthQueueConfig::default()
     };
-    C::set_task_queue_config(
+    let _ = C::set_task_queue_config(
         project_id,
         Some(warehouse_id),
         &QUEUE_NAME,
@@ -417,7 +417,8 @@ pub(crate) async fn enable_for_new_warehouse<C: CatalogStore>(
         },
         transaction,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]

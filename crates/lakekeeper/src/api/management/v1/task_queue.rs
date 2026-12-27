@@ -84,7 +84,7 @@ pub(crate) async fn set_task_queue_config<C: CatalogStore, A: Authorizer, S: Sec
     queue_name: &TaskQueueName,
     request: &SetTaskQueueConfigRequest,
     context: ApiContext<State<A, C, S>>,
-) -> Result<()> {
+) -> Result<bool> {
     let task_queues = context.v1_state.registered_task_queues;
 
     // Accept the queue's pre-rename name on the config path: resolve it to the
@@ -130,7 +130,7 @@ pub(crate) async fn set_task_queue_config<C: CatalogStore, A: Authorizer, S: Sec
         )
         .await?;
     }
-    C::set_task_queue_config(
+    let changed = C::set_task_queue_config(
         project_id.clone(),
         warehouse_id,
         queue_name,
@@ -147,7 +147,7 @@ pub(crate) async fn set_task_queue_config<C: CatalogStore, A: Authorizer, S: Sec
         .await?;
     }
     transaction.commit().await?;
-    Ok(())
+    Ok(changed)
 }
 
 /// Request body for scheduling a task.

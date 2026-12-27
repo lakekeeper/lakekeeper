@@ -45,8 +45,8 @@ use crate::{
     service::{
         AllowedFormatVersions, ArcProjectId, ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE,
         CachePolicy, CatalogStore, CatalogTabularOps, CatalogTaskOps, CatalogWarehouseOps,
-        EnsureWarehouseSpecMutableError, NamespaceId, RenamedWarehouse, State, TabularId,
-        TabularListFlags, Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
+        EnsureWarehouseSpecMutableError, NamespaceId, State, TabularId, TabularListFlags,
+        Transaction, UpdatedWarehouseStorage, ViewOrTableDeletionInfo,
         WarehouseFormatVersionPolicy, WarehouseNotEmpty, WarehouseProtected, WarehouseSpecLocked,
         WriteTransaction,
         authz::{
@@ -1667,6 +1667,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await;
         let (event_ctx, warehouse) = event_ctx
             .record_authorization_result_with_identity(authz_result, warehouse_identity)?;
+        let changed = warehouse.name != request.new_name;
+        let previous_snapshot = ResourceSnapshotRecord::from_warehouse(warehouse.as_ref());
         let event_ctx = event_ctx.resolve(warehouse);
 
         // ------------------- Business Logic -------------------
@@ -1683,19 +1685,8 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await
         .map_err(|e| spec_lock_to_error(&event_ctx, e))?;
 
-        let RenamedWarehouse {
-            warehouse: updated_warehouse,
-            previous_name,
-        } = C::rename_warehouse_with_previous_name(
-            warehouse_id,
-            &request.new_name,
-            &mut transaction,
-        )
-        .await?;
-        let changed = previous_name != request.new_name;
-        let mut previous_warehouse = event_ctx.resolved().as_ref().clone();
-        previous_warehouse.name = previous_name;
-        let updated_warehouse = Arc::new(updated_warehouse);
+        let updated_warehouse =
+            C::rename_warehouse(warehouse_id, &request.new_name, &mut transaction).await?;
 
         transaction.commit().await?;
 
@@ -1713,7 +1704,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 AuditOperation::WarehouseRenamed,
                 ResourceChangeContextRecord {
                     resource: updated_snapshot.clone(),
-                    previous: Some(ResourceSnapshotRecord::from_warehouse(&previous_warehouse)),
+                    previous: Some(previous_snapshot),
                     requested: Some(updated_snapshot),
                 },
                 "Warehouse renamed",
@@ -2650,32 +2641,10 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         let project_id = warehouse.project_id.clone();
 
         // ------------------- Business Logic -------------------
-        let resolved_queue =
-            require_configurable_queue(&context.v1_state.registered_task_queues, queue_name)
-                .await?;
-        let previous = C::get_task_queue_config(
-            &TaskQueueConfigFilter::WarehouseId { warehouse_id },
-            resolved_queue,
-            catalog_state.clone(),
-        )
-        .await?;
-        let empty_config = serde_json::json!({});
-        let previous_config = previous
-            .as_ref()
-            .map_or(&empty_config, |response| &response.queue_config.config);
-        let changed = previous_config != request.queue_config.as_json()
-            || request
-                .max_seconds_since_last_heartbeat
-                .is_some_and(|seconds| {
-                    previous
-                        .as_ref()
-                        .and_then(|response| response.max_seconds_since_last_heartbeat)
-                        != Some(seconds)
-                });
-        set_task_queue_config_authorized(
+        let changed = set_task_queue_config_authorized(
             project_id,
             Some(warehouse_id),
-            resolved_queue,
+            queue_name,
             &request,
             context,
         )

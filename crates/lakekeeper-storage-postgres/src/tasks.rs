@@ -1488,7 +1488,27 @@ pub(crate) async fn set_task_queue_config(
     project_id: ArcProjectId,
     warehouse_id: Option<WarehouseId>,
     config: &SetTaskQueueConfigRequest,
-) -> lakekeeper::api::Result<()> {
+) -> lakekeeper::api::Result<bool> {
+    let filter = match warehouse_id {
+        Some(warehouse_id) => TaskQueueConfigFilter::WarehouseId { warehouse_id },
+        None => TaskQueueConfigFilter::ProjectId {
+            project_id: project_id.clone(),
+        },
+    };
+    let previous = get_task_queue_config(&mut *transaction, &filter, queue_name).await?;
+    let empty_config = serde_json::json!({});
+    let previous_config = previous
+        .as_ref()
+        .map_or(&empty_config, |response| &response.queue_config.config);
+    let changed = previous_config != config.queue_config.as_json()
+        || config
+            .max_seconds_since_last_heartbeat
+            .is_some_and(|seconds| {
+                previous
+                    .as_ref()
+                    .and_then(|response| response.max_seconds_since_last_heartbeat)
+                    != Some(seconds)
+            });
     let serialized = config.queue_config.as_json();
     let max_time_since_last_heartbeat = config
         .max_seconds_since_last_heartbeat
@@ -1514,7 +1534,7 @@ pub(crate) async fn set_task_queue_config(
         e.into_error_model(format!("Failed to set task queue config for {queue_name}"))
     })?;
 
-    Ok(())
+    Ok(changed)
 }
 
 pub(crate) async fn request_tasks_stop(
@@ -5769,7 +5789,7 @@ mod test {
         project_id: ArcProjectId,
         warehouse_id: Option<WarehouseId>,
     ) -> lakekeeper::api::Result<()> {
-        set_task_queue_config(
+        let _ = set_task_queue_config(
             conn,
             queue_name,
             project_id,
@@ -5779,7 +5799,8 @@ mod test {
                 max_seconds_since_last_heartbeat: None,
             },
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     /// Test: Project-level tasks across different projects get picked correctly

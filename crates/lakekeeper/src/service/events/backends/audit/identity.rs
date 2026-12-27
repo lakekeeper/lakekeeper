@@ -97,8 +97,8 @@ pub fn emit_operation(
     if !crate::audit::enabled() {
         return;
     }
-    let events = events.clone();
-    tokio::spawn(async move {
+    let target = events.clone();
+    events.spawn_detached(async move {
         OperationRecord::<crate::Lakekeeper>::new(
             operation,
             origin,
@@ -106,7 +106,7 @@ pub fn emit_operation(
         )
         .context(context)
         .message(message)
-        .dispatch(&events)
+        .dispatch(&target)
         .await;
     });
 }
