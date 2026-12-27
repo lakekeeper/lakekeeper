@@ -14,7 +14,7 @@ use iceberg::{
 };
 use iceberg_ext::catalog::rest::{
     CommitTableRequest, CreateNamespaceRequest, CreateTableRequest, RegisterTableRequest,
-    RenameTableRequest, UpdateNamespacePropertiesRequest,
+    RegisterViewRequest, RenameTableRequest, UpdateNamespacePropertiesRequest,
 };
 use lakekeeper::{
     ProjectId, WarehouseId,
@@ -23,9 +23,10 @@ use lakekeeper::{
         iceberg::{
             types::Prefix,
             v1::{
-                DropParams, NamespaceParameters, TableParameters,
+                DropParams, NamespaceParameters, TableParameters, ViewParameters,
                 namespace::{NamespaceDropFlags, NamespaceService as _},
                 tables::{DataAccess, TablesService as _},
+                views::ViewService as _,
             },
         },
         management::v1::{
@@ -49,7 +50,7 @@ use lakekeeper::{
     service::{
         CatalogCreateWarehouseRequest, CatalogGrantOps, CatalogNamespaceOps, CatalogStore,
         CatalogWarehouseOps, NamespaceId, State, TableId, TabularId, Transaction as _, UserId,
-        UserUpsertMode, WriteTransaction,
+        UserUpsertMode, ViewId, WriteTransaction,
         authz::{
             AllowAllAuthorizer, GrantResource, GrantSpec, UserOrRoleId, tests::HidingAuthorizer,
         },
@@ -57,7 +58,7 @@ use lakekeeper::{
         tasks::{table_health_queue, task_log_cleanup_queue},
     },
 };
-use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
+use lakekeeper_integration_tests::{SetupTestCatalog, create_view_request, memory_io_profile};
 use lakekeeper_storage_postgres::{PostgresBackend, SecretsState};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -312,6 +313,26 @@ impl Fixture {
 
     async fn create_table(&self, namespace: &[&str], name: &str) -> TableId {
         self.create_table_with_metadata(namespace, name).await.0
+    }
+
+    async fn create_view_with_metadata(&self, namespace: &[&str], name: &str) -> (ViewId, String) {
+        let created = CatalogServer::create_view(
+            NamespaceParameters {
+                namespace: NamespaceIdent::from_strs(namespace).unwrap(),
+                prefix: Some(Prefix::from(self.warehouse_id.to_string())),
+            },
+            create_view_request(Some(name), None),
+            self.ctx.clone(),
+            DataAccess::not_specified(),
+            self.caller(&user("resource-creator")),
+        )
+        .await
+        .unwrap();
+        (created.metadata.uuid().into(), created.metadata_location)
+    }
+
+    async fn create_view(&self, namespace: &[&str], name: &str) -> ViewId {
+        self.create_view_with_metadata(namespace, name).await.0
     }
 
     /// Seed grants directly through the store: no API record, real rows.
@@ -2828,5 +2849,424 @@ async fn batch_undrop_emits_one_record_per_tabular_in_request_order(pool: PgPool
     assert_eq!(
         operation_message(&fx.logs, "table_restored"),
         "Table restored"
+    );
+}
+
+fn view_snapshot(
+    warehouse_id: WarehouseId,
+    warehouse_name: &str,
+    view_id: ViewId,
+    namespace_id: NamespaceId,
+    namespace: &[&str],
+    name: &str,
+) -> Value {
+    json!({
+        "resource_type": "view",
+        "resource_id": view_id.to_string(),
+        "warehouse_id": warehouse_id.to_string(),
+        "warehouse_name": warehouse_name,
+        "namespace": namespace,
+        "namespace_id": namespace_id.to_string(),
+        "name": name,
+        "full_name": format!("{}.{}.{}", warehouse_name, namespace.join("."), name),
+    })
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_view_emits_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    fx.listen().await;
+
+    let created = CatalogServer::create_view(
+        NamespaceParameters {
+            namespace: NamespaceIdent::from_strs(["sales"]).unwrap(),
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+        },
+        create_view_request(Some("v"), None),
+        fx.ctx.clone(),
+        DataAccess::not_specified(),
+        fx.caller(&user("creator")),
+    )
+    .await
+    .unwrap();
+    let view_id: ViewId = created.metadata.uuid().into();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let sales_snapshot =
+        namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]);
+    let authz = authz_record(&records, "create_view");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([sales_snapshot]));
+
+    let created_record = operation_record(&records, "view_created");
+    assert_eq!(created_record["record_type"], "operation");
+    assert_eq!(created_record["outcome"], "success");
+    assert_eq!(operation_message(&fx.logs, "view_created"), "View created");
+    assert_eq!(
+        created_record["context"]["resource"],
+        view_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            view_id,
+            sales_id,
+            &["sales"],
+            "v",
+        )
+    );
+    assert!(created_record["context"].get("previous").is_none());
+    assert!(created_record["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn register_view_emits_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let (_, seed_metadata_location) = fx.create_view_with_metadata(&["sales"], "seed").await;
+    CatalogServer::drop_view(
+        ViewParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            view: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "seed".to_string(),
+            ),
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("dropper")),
+    )
+    .await
+    .unwrap();
+    fx.listen().await;
+
+    let registered = CatalogServer::register_view(
+        NamespaceParameters {
+            namespace: NamespaceIdent::from_strs(["sales"]).unwrap(),
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+        },
+        RegisterViewRequest::builder()
+            .name("v".to_string())
+            .metadata_location(seed_metadata_location)
+            .build(),
+        fx.ctx.clone(),
+        DataAccess::not_specified(),
+        fx.caller(&user("registrar")),
+    )
+    .await
+    .unwrap();
+    let view_id: ViewId = registered.metadata.uuid().into();
+
+    let records = fx.logs.wait_for_count(3).await;
+    assert_eq!(records.len(), 3);
+    let sales_snapshot =
+        namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]);
+    let register_authz = records
+        .iter()
+        .find(|record| {
+            record["record_type"] == "authorization"
+                && record["actions"][0]["action_name"] == "create_view"
+        })
+        .unwrap_or_else(|| {
+            panic!("no `create_view` authorization record on register: {records:#?}")
+        });
+    assert_eq!(register_authz["decision"], "allowed");
+    assert_eq!(register_authz["identities"], json!([sales_snapshot]));
+
+    let registered_record = operation_record(&records, "view_registered");
+    assert_eq!(registered_record["record_type"], "operation");
+    assert_eq!(registered_record["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "view_registered"),
+        "View registered"
+    );
+    assert_eq!(
+        registered_record["context"]["resource"],
+        view_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            view_id,
+            sales_id,
+            &["sales"],
+            "v",
+        )
+    );
+    assert!(registered_record["context"].get("previous").is_none());
+    assert!(registered_record["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn drop_view_records_pre_delete_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let view_id = fx.create_view(&["sales"], "v").await;
+    fx.listen().await;
+
+    CatalogServer::drop_view(
+        ViewParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            view: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "v".to_string(),
+            ),
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("dropper")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let snapshot = view_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        view_id,
+        sales_id,
+        &["sales"],
+        "v",
+    );
+    let authz = authz_record(&records, "drop");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([snapshot]));
+
+    let deleted = operation_record(&records, "view_deleted");
+    assert_eq!(deleted["record_type"], "operation");
+    assert_eq!(deleted["outcome"], "success");
+    assert_eq!(operation_message(&fx.logs, "view_deleted"), "View deleted");
+    assert_eq!(deleted["context"]["resource"], snapshot);
+    assert!(deleted["context"].get("previous").is_none());
+    assert!(deleted["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn rename_view_records_previous_and_requested(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let view_id = fx.create_view(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::rename_view(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        RenameTableRequest {
+            source: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+            destination: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "invoices".into(),
+            ),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("renamer")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "rename");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            view_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                view_id,
+                sales_id,
+                &["sales"],
+                "orders",
+            ),
+            namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]),
+        ])
+    );
+
+    let renamed = operation_record(&records, "view_renamed");
+    assert_eq!(renamed["record_type"], "operation");
+    assert_eq!(renamed["outcome"], "success");
+    assert_eq!(operation_message(&fx.logs, "view_renamed"), "View renamed");
+    assert_eq!(
+        renamed["context"]["previous"],
+        view_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            view_id,
+            sales_id,
+            &["sales"],
+            "orders",
+        )
+    );
+    let renamed_snapshot = view_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        view_id,
+        sales_id,
+        &["sales"],
+        "invoices",
+    );
+    assert_eq!(renamed["context"]["resource"], renamed_snapshot);
+    assert_eq!(renamed["context"]["requested"], renamed_snapshot);
+    assert_eq!(renamed["context"]["requested"]["name"], "invoices");
+    assert_eq!(
+        renamed["context"]["requested"]["namespace"],
+        json!(["sales"])
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn move_view_into_another_namespace_emits_view_moved(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let archive_id = fx.create_namespace(&["archive"]).await;
+    let view_id = fx.create_view(&["sales"], "orders").await;
+    fx.listen().await;
+
+    CatalogServer::rename_view(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        RenameTableRequest {
+            source: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "orders".into(),
+            ),
+            destination: TableIdent::new(
+                NamespaceIdent::from_strs(["archive"]).unwrap(),
+                "orders".into(),
+            ),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("mover")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "move");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            view_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                view_id,
+                sales_id,
+                &["sales"],
+                "orders",
+            ),
+            namespace_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                archive_id,
+                &["archive"]
+            ),
+        ])
+    );
+
+    assert!(
+        records_for(&records, |record| record["operation"] == "view_renamed").is_empty(),
+        "a move is not a rename: {records:#?}"
+    );
+    let moved = operation_record(&records, "view_moved");
+    assert_eq!(moved["record_type"], "operation");
+    assert_eq!(moved["outcome"], "success");
+    assert_eq!(operation_message(&fx.logs, "view_moved"), "View moved");
+    assert_eq!(
+        moved["context"]["previous"],
+        view_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            view_id,
+            sales_id,
+            &["sales"],
+            "orders",
+        )
+    );
+    let moved_snapshot = view_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        view_id,
+        archive_id,
+        &["archive"],
+        "orders",
+    );
+    assert_eq!(moved["context"]["resource"], moved_snapshot);
+    assert_eq!(moved["context"]["requested"], moved_snapshot);
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn undrop_view_emits_view_restored(pool: PgPool) {
+    let fx = Fixture::with_delete_profile(
+        pool,
+        TabularDeleteProfile::Soft {
+            expiration_seconds: chrono::Duration::seconds(3600),
+        },
+    )
+    .await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    let view_id = fx.create_view(&["sales"], "v").await;
+    CatalogServer::drop_view(
+        ViewParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            view: TableIdent::new(
+                NamespaceIdent::from_strs(["sales"]).unwrap(),
+                "v".to_string(),
+            ),
+        },
+        DropParams {
+            purge_requested: false,
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("dropper")),
+    )
+    .await
+    .unwrap();
+    fx.listen().await;
+
+    Server::undrop_tabulars(
+        fx.warehouse_id,
+        fx.caller(&user("restorer")),
+        UndropTabularsRequest {
+            targets: vec![TabularId::View(view_id)],
+        },
+        fx.ctx.clone(),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let snapshot = view_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        view_id,
+        sales_id,
+        &["sales"],
+        "v",
+    );
+    let authz = authz_record(&records, "undrop");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([snapshot]));
+
+    let restored = records_for(&records, |record| record["operation"] == "view_restored");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0]["record_type"], "operation");
+    assert_eq!(restored[0]["outcome"], "success");
+    assert_eq!(restored[0]["context"]["resource"], snapshot);
+    assert!(restored[0]["context"].get("previous").is_none());
+    assert!(restored[0]["context"].get("requested").is_none());
+    assert_eq!(
+        operation_message(&fx.logs, "view_restored"),
+        "View restored"
     );
 }

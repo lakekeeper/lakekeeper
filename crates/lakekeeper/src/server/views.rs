@@ -21,10 +21,15 @@ use crate::{
             RenameTableRequest, Result, ViewParameters, views::LoadViewRequest,
         },
     },
+    audit::{
+        AuditOperation, ResourceChangeContextRecord,
+        identity::{actor_origin, emit_operation},
+    },
     request_metadata::RequestMetadata,
     service::{
         CachePolicy, CatalogStore, SecretStore, State, TableIdent, TabularListFlags, WarehouseId,
         authz::{AuthZError, AuthZViewOps, Authorizer, CatalogViewAction},
+        events::{CatalogStoreReader, EventDispatcher},
         requested_objects::{ViewDecisionScope, resolve_view_by_name},
     },
 };
@@ -124,6 +129,20 @@ where
     I: IntoIterator<Item = &'a String>,
 {
     validate_table_properties(properties)
+}
+
+/// Dispatch one completed view operation record with `context`, off the caller's path.
+pub(crate) async fn emit_view_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    operation: AuditOperation,
+    context: ResourceChangeContextRecord,
+    message: &'static str,
+) {
+    let reader = CatalogStoreReader::<C>::new(catalog_state);
+    let origin = actor_origin(request_metadata, Some(&reader), false).await;
+    emit_operation(dispatcher, operation.as_wire(), origin, context, message);
 }
 
 /// Requires `action` on the active view `view`.

@@ -14,13 +14,18 @@ use crate::{
             DataAccessMode, NamespaceParameters, ViewParameters, views::LoadViewRequest,
         },
     },
-    audit::ResourceSnapshotRecord,
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
+    },
     request_metadata::{ArcRequestMetadata, RequestMetadata},
     server::{
         require_warehouse_id,
         tables::{parse_location, require_active_warehouse, validate_table_or_view_ident_creation},
         tabular::{authorize_register, claim_idempotency_key, read_registered_metadata},
-        views::{create::commit_created_view, owner_property, validate_view_properties},
+        views::{
+            create::commit_created_view, emit_view_operation, owner_property,
+            validate_view_properties,
+        },
     },
     service::{
         ArcResolvedWarehouse, CatalogIdempotencyOps, CatalogStore, CatalogViewOps,
@@ -30,12 +35,60 @@ use crate::{
             GrantSpec, emit_bootstrap_grants_async,
         },
         events::{
-            APIEventContext, DecidedAuthorization,
+            APIEventContext, DecidedAuthorization, EventDispatcher,
             context::{AuthzChecked, ResolvedNamespace, Unresolved, UserProvidedNamespace},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
+        requested_objects::NamespaceDecisionScope,
     },
 };
+
+/// Snapshot of the namespace a register-view decision opened.
+fn register_view_namespace_identity(
+    scope: &NamespaceDecisionScope,
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(
+        ResourceSnapshotRecord::from_namespace_hierarchy_arc(scope.warehouse(), scope.namespace()),
+    )]
+}
+
+/// Emit `view_registered` for the view a register committed.
+async fn emit_view_registered_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    resource: ResourceSnapshotRecord,
+) {
+    if !crate::audit::enabled() {
+        return;
+    }
+    emit_view_operation::<C>(
+        dispatcher,
+        catalog_state,
+        request_metadata,
+        AuditOperation::ViewRegistered,
+        ResourceChangeContextRecord {
+            resource,
+            previous: None,
+            requested: None,
+        },
+        "View registered",
+    )
+    .await;
+}
+
+/// Validate that the metadata file of a registered view is allowed in its warehouse.
+fn validate_registered_view_file(
+    warehouse: &ArcResolvedWarehouse,
+    metadata: &ViewMetadata,
+) -> Result<()> {
+    let view_location = parse_location(metadata.location(), StatusCode::BAD_REQUEST)?;
+    validate_view_properties(metadata.properties().keys())?;
+    warehouse
+        .storage_profile
+        .require_allowed_location(&view_location)?;
+    Ok(())
+}
 
 /// Register a view in the given namespace from an existing view metadata file. The view is
 /// tracked at that file; no metadata file is written.
@@ -102,11 +155,7 @@ pub async fn register_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     .await?;
 
     // ------------------- VALIDATE THE FILE -------------------
-    let view_location = parse_location(metadata.location(), StatusCode::BAD_REQUEST)?;
-    validate_view_properties(metadata.properties().keys())?;
-    warehouse
-        .storage_profile
-        .require_allowed_location(&view_location)?;
+    validate_registered_view_file(&warehouse, &metadata)?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),
@@ -115,7 +164,7 @@ pub async fn register_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
 
     // ------------------- INSERT -------------------
     let (bootstrap_grants, created_view) = insert_registered_view::<C, A>(
-        state.v1_state.catalog,
+        state.v1_state.catalog.clone(),
         &state.v1_state.authz,
         event_ctx.request_metadata(),
         RegisteredView::builder()
@@ -135,6 +184,7 @@ pub async fn register_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
 
     let metadata = Arc::new(metadata);
     let metadata_location_str = metadata_location.to_string();
+    let resource_snapshot = ResourceSnapshotRecord::from_view(warehouse.as_ref(), &created_view);
     event_ctx.emit_view_registered_async(
         Arc::new(request),
         metadata.clone(),
@@ -142,10 +192,17 @@ pub async fn register_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     );
     emit_bootstrap_grants_async(
         &grant_dispatcher,
-        grant_request_metadata,
+        grant_request_metadata.clone(),
         bootstrap_grants,
-        ResourceSnapshotRecord::from_view(warehouse.as_ref(), &created_view),
+        resource_snapshot.clone(),
     );
+    emit_view_registered_operation::<C>(
+        &grant_dispatcher,
+        state.v1_state.catalog.clone(),
+        grant_request_metadata.as_ref(),
+        resource_snapshot,
+    )
+    .await;
 
     Ok(LoadViewResult {
         metadata_location: metadata_location_str,
@@ -294,8 +351,10 @@ async fn authorize_registration<C: CatalogStore, A: Authorizer + Clone, S: Secre
             action.clone(),
         )
         .await;
-    let (event_ctx, namespace) = event_ctx
-        .record_decided_authorization(Ok(DecidedAuthorization::new(action, authz_result)))?;
+    let (event_ctx, namespace) = event_ctx.record_decided_authorization_with_identity(
+        Ok(DecidedAuthorization::new(action, authz_result)),
+        register_view_namespace_identity,
+    )?;
     let (_, namespace) = namespace.into_parts();
 
     // Security: an engine owner property (e.g. `trino.run-as-owner`) names the user an engine

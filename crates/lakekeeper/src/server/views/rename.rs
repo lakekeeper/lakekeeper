@@ -5,7 +5,14 @@ use iceberg_ext::catalog::rest::RenameTableRequest;
 
 use crate::{
     WarehouseId,
-    api::{ApiContext, endpoints::EndpointFlat, iceberg::types::Prefix},
+    api::{
+        ApiContext,
+        endpoints::EndpointFlat,
+        iceberg::{types::Prefix, v1::ErrorModel},
+    },
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
+    },
     request_metadata::RequestMetadata,
     server::{
         require_warehouse_id,
@@ -15,23 +22,122 @@ use crate::{
             commit_rename_with_reparent, ensure_authorized_destination,
             ensure_rename_stays_in_namespace, tabular_move_destination,
         },
+        views::emit_view_operation,
     },
     service::{
         ArcResolvedWarehouse, AuthZViewInfo as _, CachePolicy, CatalogIdempotencyOps, CatalogStore,
-        CatalogTabularOps, NamespaceHierarchy, Result, SecretStore, State, TabularId,
-        TabularListFlags, Transaction, ViewInfo,
+        CatalogTabularOps, NamespaceHierarchy, NamespaceId, Result, SecretStore, State, TabularId,
+        TabularListFlags, Transaction, ViewId, ViewInfo,
         authz::{
             AuthZError, AuthZViewOps, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
             CatalogViewAction, refusal_on,
         },
         contract_verification::ContractVerification,
         events::{
-            APIEventContext, DecidedAuthorization,
+            APIEventContext, DecidedAuthorization, EventDispatcher,
             context::{EntityType, ResolvedView},
         },
+        idempotency::IdempotencyKey,
         requested_objects::{resolve_namespace_by_name, resolve_view_by_name},
     },
 };
+
+/// The request and resolved ids a rename commits.
+struct RenameViewRequestPlan<'a> {
+    warehouse: &'a ArcResolvedWarehouse,
+    warehouse_id: WarehouseId,
+    source_view_id: ViewId,
+    source_namespace_id: NamespaceId,
+    destination_namespace_id: NamespaceId,
+    source: &'a TableIdent,
+    destination: &'a TableIdent,
+    move_destination: Option<&'a Arc<Vec<String>>>,
+    idempotency_key: Option<IdempotencyKey>,
+}
+
+/// The pre-change identity and requested destination details a rename record needs.
+struct RenameViewOperationState {
+    previous: ResourceSnapshotRecord,
+    source_canonical_ident: TableIdent,
+    destination_namespace_levels: Vec<String>,
+    requested_name: String,
+    is_move: bool,
+}
+
+impl RenameViewOperationState {
+    fn new(
+        warehouse: &ArcResolvedWarehouse,
+        destination_namespace: &NamespaceHierarchy,
+        source_view: &ViewInfo,
+        requested_name: &str,
+        is_move: bool,
+    ) -> Self {
+        Self {
+            previous: ResourceSnapshotRecord::from_view(warehouse, source_view),
+            source_canonical_ident: source_view.canonical_ident.clone(),
+            destination_namespace_levels: destination_namespace
+                .canonical_ident()
+                .iter()
+                .cloned()
+                .collect(),
+            requested_name: requested_name.to_owned(),
+            is_move,
+        }
+    }
+
+    /// Emit the rename or move record when the stored identity changed.
+    async fn emit<C: CatalogStore>(
+        self,
+        dispatcher: &EventDispatcher,
+        catalog_state: C::State,
+        request_metadata: &RequestMetadata,
+        warehouse: &ArcResolvedWarehouse,
+        renamed_view: &ViewInfo,
+    ) {
+        if self.source_canonical_ident == renamed_view.canonical_ident || !crate::audit::enabled() {
+            return;
+        }
+        let resource = ResourceSnapshotRecord::from_view(warehouse, renamed_view);
+        let requested = ResourceSnapshotRecord::from_view(warehouse, renamed_view)
+            .with_name(self.requested_name)
+            .with_namespace(self.destination_namespace_levels);
+        let (operation, message) = if self.is_move {
+            (AuditOperation::ViewMoved, "View moved")
+        } else {
+            (AuditOperation::ViewRenamed, "View renamed")
+        };
+        emit_view_operation::<C>(
+            dispatcher,
+            catalog_state,
+            request_metadata,
+            operation,
+            ResourceChangeContextRecord {
+                resource,
+                previous: Some(self.previous),
+                requested: Some(requested),
+            },
+            message,
+        )
+        .await;
+    }
+}
+
+/// Snapshots of the source view and destination namespace a rename decision opened.
+fn rename_view_identity(
+    (warehouse, destination_namespace, source_view): &(
+        ArcResolvedWarehouse,
+        NamespaceHierarchy,
+        ViewInfo,
+    ),
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![
+        IdentitySnapshotRecord::Resource(ResourceSnapshotRecord::from_view(warehouse, source_view)),
+        IdentitySnapshotRecord::Resource(ResourceSnapshotRecord::from_namespace_hierarchy_arc(
+            warehouse,
+            destination_namespace,
+        )),
+    ]
+}
 
 pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     prefix: Option<Prefix>,
@@ -83,10 +189,17 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         &state.v1_state,
     )
     .await;
-    let authorizer = state.v1_state.authz;
+    let authorizer = state.v1_state.authz.clone();
     let (event_ctx, (warehouse, destination_namespace, source_view_info)) =
-        event_ctx.record_decided_authorization(decided)?;
-
+        event_ctx.record_decided_authorization_with_identity(decided, rename_view_identity)?;
+    let is_move = matches!(event_ctx.action(), CatalogViewAction::Move { .. });
+    let operation = RenameViewOperationState::new(
+        &warehouse,
+        &destination_namespace,
+        &source_view_info,
+        &destination.name,
+        is_move,
+    );
     let source_id = source_view_info.view_id();
     let source_namespace_id = source_view_info.namespace_id();
     let destination_namespace_id = destination_namespace.namespace_id();
@@ -100,30 +213,74 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         return Ok(());
     }
 
-    ensure_rename_stays_in_namespace(
-        move_destination.as_ref(),
-        source_namespace_id,
-        destination_namespace_id,
-    )?;
-    let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
-    let renamed = C::rename_tabular(
+    let plan = RenameViewRequestPlan {
+        warehouse: &warehouse,
         warehouse_id,
-        source_id,
+        source_view_id: source_id,
         source_namespace_id,
         destination_namespace_id,
-        &source,
-        &destination,
+        source: &source,
+        destination: &destination,
+        move_destination: move_destination.as_ref(),
+        idempotency_key,
+    };
+    let catalog_state = state.v1_state.catalog.clone();
+    rename_view_and_commit(
+        &state.v1_state,
+        &authorizer,
+        event_ctx.request_metadata(),
+        event_ctx.dispatcher(),
+        catalog_state,
+        &plan,
+        operation,
+    )
+    .await?;
+
+    event_ctx.emit_view_renamed_async(destination_namespace.namespace, Arc::new(request));
+
+    Ok(())
+}
+
+/// Commit the rename `plan` describes and emit its operation record.
+async fn rename_view_and_commit<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
+    state: &State<A, C, S>,
+    authorizer: &A,
+    request_metadata: &RequestMetadata,
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    plan: &RenameViewRequestPlan<'_>,
+    operation: RenameViewOperationState,
+) -> Result<()> {
+    ensure_rename_stays_in_namespace(
+        plan.move_destination,
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
+    )?;
+    let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
+    let renamed = C::rename_tabular(
+        plan.warehouse_id,
+        plan.source_view_id,
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
+        plan.source,
+        plan.destination,
         t.transaction(),
     )
     .await?;
     // The statement pins the destination to the id passed above, so this holds by
     // construction. Kept as the invariant it asserts: nothing may land the tabular in a
     // namespace the request was not authorized against.
-    ensure_authorized_destination(destination_namespace_id, renamed.namespace_id())?;
+    ensure_authorized_destination(plan.destination_namespace_id, renamed.namespace_id())?;
+    let renamed_view = renamed.into_view_info().ok_or_else(|| {
+        ErrorModel::internal(
+            "Renamed tabular is not a view",
+            "UnexpectedTabularInResponse",
+            None,
+        )
+    })?;
     state
-        .v1_state
         .contract_verifiers
-        .check_rename(TabularId::View(source_id), &destination)
+        .check_rename(TabularId::View(plan.source_view_id), plan.destination)
         .await?
         .into_result()?;
 
@@ -131,8 +288,8 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     // always implies a committed rename.
     let t = claim_no_content_idempotency_key::<C>(
         t,
-        warehouse_id,
-        idempotency_key,
+        plan.warehouse_id,
+        plan.idempotency_key,
         EndpointFlat::CatalogV1RenameView,
     )
     .await?;
@@ -141,16 +298,24 @@ pub async fn rename_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     // parent edge, and the ordering around the commit is what keeps that fail-closed.
     commit_rename_with_reparent::<C, A>(
         t,
-        &authorizer,
-        event_ctx.request_metadata(),
-        warehouse_id,
-        TabularId::View(source_id),
-        source_namespace_id,
-        destination_namespace_id,
+        authorizer,
+        request_metadata,
+        plan.warehouse_id,
+        TabularId::View(plan.source_view_id),
+        plan.source_namespace_id,
+        plan.destination_namespace_id,
     )
     .await?;
 
-    event_ctx.emit_view_renamed_async(destination_namespace.namespace, Arc::new(request));
+    operation
+        .emit::<C>(
+            dispatcher,
+            catalog_state,
+            request_metadata,
+            plan.warehouse,
+            &renamed_view,
+        )
+        .await;
 
     Ok(())
 }

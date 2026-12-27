@@ -9,7 +9,9 @@ use lakekeeper_io::Location;
 
 use crate::{
     api::{ApiContext, iceberg::v1::NamespaceParameters},
-    audit::ResourceSnapshotRecord,
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
+    },
     request_metadata::RequestMetadata,
     server::{
         compression_codec::CompressionCodec,
@@ -19,23 +21,73 @@ use crate::{
         require_warehouse_id,
         tables::{require_active_warehouse, validate_table_or_view_ident_creation},
         tabular::{determine_tabular_location, file_io_if_empty},
-        views::{owner_property, validate_view_properties},
+        views::{emit_view_operation, owner_property, validate_view_properties},
     },
     service::{
-        COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogStore, CatalogViewOps, Result,
-        SecretStore, State, TabularId, Transaction, ViewId, WarehouseId,
+        ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogStore,
+        CatalogViewOps, NamespaceHierarchy, Result, SecretStore, State, TabularId, Transaction,
+        ViewId, WarehouseId,
         authz::{
             Authorizer, CatalogNamespaceAction, GrantResource, GrantSpec,
             emit_bootstrap_grants_async, write_bootstrap_grants,
         },
         contract_verification::ContractVerification,
-        events::{APIEventContext, context::ResolvedNamespace},
+        events::{APIEventContext, EventDispatcher, context::ResolvedNamespace},
         requested_objects::NamespaceDecisionScope,
     },
 };
 
-// TODO: split up into smaller functions
-#[allow(clippy::too_many_lines)]
+/// Snapshot of the namespace a create-view decision opened.
+fn create_view_namespace_identity(
+    (warehouse, hierarchy): &(ArcResolvedWarehouse, NamespaceHierarchy),
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(
+        ResourceSnapshotRecord::from_namespace_hierarchy_arc(warehouse, hierarchy),
+    )]
+}
+
+/// Emit `view_created` for the view a create committed.
+async fn emit_view_created_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    resource: ResourceSnapshotRecord,
+) {
+    if !crate::audit::enabled() {
+        return;
+    }
+    emit_view_operation::<C>(
+        dispatcher,
+        catalog_state,
+        request_metadata,
+        AuditOperation::ViewCreated,
+        ResourceChangeContextRecord {
+            resource,
+            previous: None,
+            requested: None,
+        },
+        "View created",
+    )
+    .await;
+}
+
+/// Validate the view identifier, properties and representations of a create request.
+fn validate_create_view_request(view: &TableIdent, request: &CreateViewRequest) -> Result<()> {
+    validate_table_or_view_ident_creation(view)?;
+    validate_view_properties(request.properties.keys())?;
+
+    if request.view_version.representations().is_empty() {
+        return Err(ErrorModel::bad_request(
+            "View must have at least one representation.",
+            "EmptyView",
+            None,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)] // Create stages share authorization, file write and response.
 /// Create a view in the given namespace.
 pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     parameters: NamespaceParameters,
@@ -51,17 +103,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     let warehouse_id = require_warehouse_id(prefix.as_ref())?;
     let view = TableIdent::new(provided_ns.clone(), request.name.clone());
 
-    validate_table_or_view_ident_creation(&view)?;
-    validate_view_properties(request.properties.keys())?;
-
-    if request.view_version.representations().is_empty() {
-        return Err(ErrorModel::bad_request(
-            "View must have at least one representation.",
-            "EmptyView",
-            None,
-        )
-        .into());
-    }
+    validate_create_view_request(&view, &request)?;
 
     let action = CatalogNamespaceAction::CreateView {
         name: Some(request.name.clone()),
@@ -99,8 +141,8 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     .await
     .map(NamespaceDecisionScope::into_parts);
 
-    let (event_ctx, (warehouse, ns_hierarchy)) =
-        event_ctx.record_authorization_result(authz_result)?;
+    let (event_ctx, (warehouse, ns_hierarchy)) = event_ctx
+        .record_authorization_result_with_identity(authz_result, create_view_namespace_identity)?;
 
     let event_ctx = event_ctx.resolve(ResolvedNamespace {
         warehouse: warehouse.clone(),
@@ -136,7 +178,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await?
         .into_result()?;
 
-    let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
+    let mut t = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
     let created_view = C::create_view(
         warehouse_id,
         ns_hierarchy.namespace_id(),
@@ -179,6 +221,7 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
     let view_metadata = Arc::new(metadata);
     let metadata_location_str = metadata_location.to_string();
     let metadata_location = Arc::new(metadata_location);
+    let resource_snapshot = ResourceSnapshotRecord::from_view(warehouse.as_ref(), &created_view);
 
     // Emit success event using the event context
     event_ctx.emit_view_created_async(
@@ -193,10 +236,17 @@ pub async fn create_view<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
     emit_bootstrap_grants_async(
         &grant_dispatcher,
-        grant_request_metadata,
+        grant_request_metadata.clone(),
         bootstrap_grants,
-        ResourceSnapshotRecord::from_view(warehouse.as_ref(), &created_view),
+        resource_snapshot.clone(),
     );
+    emit_view_created_operation::<C>(
+        &grant_dispatcher,
+        state.v1_state.catalog.clone(),
+        grant_request_metadata.as_ref(),
+        resource_snapshot,
+    )
+    .await;
 
     let load_view_result = LoadViewResult {
         metadata_location: metadata_location_str,
