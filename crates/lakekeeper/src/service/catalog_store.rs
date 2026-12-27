@@ -793,6 +793,16 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Vec<NamespaceReconcileRow>, CatalogListNamespaceError>;
 
+    /// List soft-deleted namespaces whose deletion batch is pending and unexpired.
+    async fn list_deleted_namespaces_impl<'a>(
+        warehouse_id: WarehouseId,
+        pagination_query: PaginationQuery,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<
+        PaginatedMapping<NamespaceId, DeletedNamespace>,
+        CatalogListNamespaceError,
+    >;
+
     /// Drops the namespace and, if `recursive`, everything below it.
     ///
     /// `child_tables` lists every dropped tabular except staged tables. Soft-deleted ones carry

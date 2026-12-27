@@ -10,7 +10,7 @@ use lakekeeper_io::Location;
 
 use crate::{
     WarehouseId,
-    api::iceberg::v1::{PaginatedMapping, namespace::NamespaceDropFlags},
+    api::iceberg::v1::{PaginatedMapping, PaginationQuery, namespace::NamespaceDropFlags},
     service::{
         CachePolicy, CatalogBackendError, CatalogStore, CommittedReads, InternalParseLocationError,
         InvalidPaginationToken, ListNamespacesQuery, NamespaceDeletionBatchId, NamespaceId,
@@ -631,6 +631,27 @@ define_transparent_error! {
         InvalidNamespaceIdentifier,
         InvalidPaginationToken,
     ]
+}
+
+// --------------------------- List Deleted Namespaces Error ---------------------------
+define_transparent_error! {
+    pub enum ListDeletedNamespacesError,
+    stack_message: "Error listing deleted namespaces in catalog",
+    variants: [
+        CatalogBackendError,
+        InvalidNamespaceIdentifier,
+        InvalidPaginationToken,
+    ]
+}
+
+impl From<ListDeletedNamespacesError> for CatalogListNamespaceError {
+    fn from(err: ListDeletedNamespacesError) -> Self {
+        match err {
+            ListDeletedNamespacesError::CatalogBackendError(e) => Self::from(e),
+            ListDeletedNamespacesError::InvalidNamespaceIdentifier(e) => Self::from(e),
+            ListDeletedNamespacesError::InvalidPaginationToken(e) => Self::from(e),
+        }
+    }
 }
 
 // --------------------------- Create Error ---------------------------
@@ -1779,6 +1800,16 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<Vec<NamespaceReconcileRow>, CatalogListNamespaceError> {
         Self::list_namespaces_for_reconcile_snapshot_impl(warehouse_id, transaction).await
+    }
+
+    /// Soft-deleted namespaces of pending deletion batches that have not expired, ordered by
+    /// batch deletion time descending, then namespace ID descending.
+    async fn list_deleted_namespaces<'a>(
+        warehouse_id: WarehouseId,
+        pagination_query: PaginationQuery,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<PaginatedMapping<NamespaceId, DeletedNamespace>, CatalogListNamespaceError> {
+        Self::list_deleted_namespaces_impl(warehouse_id, pagination_query, transaction).await
     }
 
     async fn create_namespace<'a>(

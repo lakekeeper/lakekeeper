@@ -35,7 +35,7 @@ use lakekeeper::{
         CatalogView, ClearTabularDeletedAtError, CommitTableTransactionError, CommitViewError,
         CreateGenericTableError, CreateNamespaceRequest, CreateOrUpdateUserResponse,
         CreateRoleError, CreateTableError, CreateTagDefinitionError, CreateViewError,
-        DeleteRoleError, DeleteTagDefinitionError, DeletedUser, DeletedWarehouse,
+        DeleteRoleError, DeleteTagDefinitionError, DeletedNamespace, DeletedUser, DeletedWarehouse,
         DropGenericTableError, DropTabularError, EffectiveTagCandidate,
         EnsureWarehouseSpecMutableError, GenericTableCreation, GenericTableId, GenericTableInfo,
         GenericTableListEntry, GetProjectResponse, GetTabularInfoByLocationError,
@@ -104,7 +104,7 @@ use super::{
         select_subtree_grant_candidates,
     },
     namespace::{
-        create_namespace, drop_namespace, list_namespaces, move_namespace,
+        create_namespace, drop_namespace, list_deleted_namespaces, list_namespaces, move_namespace,
         repair_namespace_path_casing, update_namespace_properties,
     },
     pagination::to_token_precision,
@@ -217,6 +217,19 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> std::result::Result<CatalogListNamespacesResponse, CatalogListNamespaceError> {
         list_namespaces(warehouse_id, query, transaction).await
+    }
+
+    async fn list_deleted_namespaces_impl<'a>(
+        warehouse_id: WarehouseId,
+        pagination_query: PaginationQuery,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> std::result::Result<
+        PaginatedMapping<NamespaceId, DeletedNamespace>,
+        CatalogListNamespaceError,
+    > {
+        list_deleted_namespaces(warehouse_id, pagination_query, transaction)
+            .await
+            .map_err(Into::into)
     }
 
     async fn create_namespace_impl<'a>(

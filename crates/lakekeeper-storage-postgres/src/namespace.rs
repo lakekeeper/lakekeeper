@@ -8,17 +8,18 @@ use iceberg::TableIdent;
 use itertools::izip;
 use lakekeeper::{
     CONFIG, ProjectId, WarehouseId,
-    api::iceberg::v1::{PaginatedMapping, namespace::NamespaceDropFlags},
+    api::iceberg::v1::{PaginatedMapping, PaginationQuery, namespace::NamespaceDropFlags},
     server::namespace::MAX_NAMESPACE_DEPTH,
     service::{
         CatalogBackendError, CatalogCreateNamespaceError, CatalogGetNamespaceError,
         CatalogListNamespaceError, CatalogListNamespacesResponse, CatalogMoveNamespaceError,
         CatalogNamespaceDropError, CatalogSetNamespaceProtectedError,
         CatalogUpdateNamespacePropertiesError, ChildNamespaceProtected, ChildTabularProtected,
-        CreateNamespaceRequest, DatabaseIntegrityError, DroppedTabular, DroppedTabularState,
-        InternalParseLocationError, InvalidNamespaceIdentifier, ListNamespacesQuery,
-        MovedNamespace, Namespace, NamespaceAlreadyExists, NamespaceBusy,
-        NamespaceCannotMoveIntoSelf, NamespaceDropInfo, NamespaceHasChildren,
+        CreateNamespaceRequest, DatabaseIntegrityError, DeletedNamespace, DroppedTabular,
+        DroppedTabularState, InternalParseLocationError, InvalidNamespaceIdentifier,
+        ListDeletedNamespacesError, ListNamespacesQuery, MovedNamespace, Namespace,
+        NamespaceAlreadyExists, NamespaceBusy, NamespaceCannotMoveIntoSelf,
+        NamespaceDeletionBatchId, NamespaceDropInfo, NamespaceHasChildren,
         NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent, NamespaceNotEmpty,
         NamespaceNotFound, NamespacePropertiesSerializationError, NamespaceProtected,
         NamespaceReconcileRow, NamespaceRowScope, NamespaceWithParent, Result, SerializationError,
@@ -705,6 +706,116 @@ pub(crate) async fn list_namespaces(
     let namespace_map = list_rows_into_hierarchy(namespaces, warehouse_id)?;
 
     Ok(namespace_map)
+}
+
+#[derive(Debug)]
+struct DeletedNamespaceRow {
+    namespace_id: NamespaceId,
+    namespace_name: Vec<String>,
+    warehouse_id: WarehouseId,
+    protected: bool,
+    properties: Json<Option<HashMap<String, String>>>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    version: i64,
+    batch_id: NamespaceDeletionBatchId,
+    root_namespace_id: NamespaceId,
+    deleted_at: chrono::DateTime<chrono::Utc>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub(crate) async fn list_deleted_namespaces(
+    warehouse_id: WarehouseId,
+    pagination_query: PaginationQuery,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<PaginatedMapping<NamespaceId, DeletedNamespace>, ListDeletedNamespacesError>
+{
+    let page_size = CONFIG.page_size_or_pagination_max(pagination_query.page_size);
+    let token: Option<PaginateToken<Uuid>> = pagination_query
+        .page_token
+        .as_option()
+        .map(PaginateToken::try_from)
+        .transpose()?;
+
+    let (token_ts, token_id) = token
+        .as_ref()
+        .map(PaginateToken::v1_parts)
+        .transpose()?
+        .unzip();
+
+    let rows = sqlx::query_as!(
+        DeletedNamespaceRow,
+        r#"
+        SELECT
+            n.namespace_id,
+            n.namespace_name as "namespace_name: Vec<String>",
+            n.warehouse_id,
+            n.protected,
+            n.namespace_properties as "properties: Json<Option<HashMap<String, String>>>",
+            n.created_at,
+            n.updated_at,
+            n.version,
+            b.batch_id,
+            b.root_namespace_id,
+            b.deleted_at,
+            b.expires_at
+        FROM namespace n
+        INNER JOIN warehouse w ON w.warehouse_id = $1
+        INNER JOIN namespace_deletion_batch b ON b.batch_id = n.deletion_batch_id
+        WHERE n.warehouse_id = $1
+          AND w.status = 'active'
+          AND b.warehouse_id = $1
+          AND b.state = 'pending'
+          AND b.expires_at > now()
+          AND (
+            ($2::timestamptz IS NULL)
+            OR (b.deleted_at, n.namespace_id) < ($2, $3)
+          )
+        ORDER BY b.deleted_at DESC, n.namespace_id DESC
+        LIMIT $4
+        "#,
+        *warehouse_id,
+        token_ts,
+        token_id,
+        page_size,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    let mut deleted = PaginatedMapping::with_capacity(rows.len());
+    for row in rows {
+        let namespace = NamespaceRow {
+            namespace_id: row.namespace_id,
+            namespace_name: row.namespace_name,
+            warehouse_id: row.warehouse_id,
+            protected: row.protected,
+            properties: row.properties,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            version: row.version,
+        }
+        .into_namespace(warehouse_id)?;
+
+        let token = PaginateToken::V1(V1PaginateToken {
+            created_at: row.deleted_at,
+            id: *row.namespace_id,
+        })
+        .to_string();
+        deleted.insert(
+            row.namespace_id,
+            DeletedNamespace {
+                namespace,
+                batch_id: row.batch_id,
+                root_namespace_id: row.root_namespace_id,
+                deleted_at: row.deleted_at,
+                expires_at: row.expires_at,
+            },
+            token,
+        );
+    }
+
+    Ok(deleted)
 }
 
 #[derive(Debug)]
@@ -2371,7 +2482,10 @@ pub mod tests {
     use lakekeeper::{
         api::{
             ErrorModel,
-            iceberg::{types::PageToken, v1::tables::LoadTableFilters},
+            iceberg::{
+                types::PageToken,
+                v1::{PaginationQuery, tables::LoadTableFilters},
+            },
             management::v1::DeleteKind,
         },
         server::tables::create_table::create_table_request_into_table_metadata,
@@ -2545,6 +2659,265 @@ pub mod tests {
             "a refused soft drop must leave the namespace live"
         );
         error
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_list_deleted_namespaces_returns_pending_unexpired_rows(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+
+        let root_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["batch_one"]), None)
+                .await
+                .namespace_id();
+        let child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["batch_one", "child"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let later_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["batch_two"]), None)
+                .await
+                .namespace_id();
+        let expiring_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["expiring"]), None)
+                .await
+                .namespace_id();
+        let expired_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["expired"]), None)
+                .await
+                .namespace_id();
+
+        let now =
+            chrono::DateTime::from_timestamp_micros(chrono::Utc::now().timestamp_micros()).unwrap();
+        let first_deleted_at = now - chrono::Duration::seconds(30);
+        let first_expires_at = now + chrono::Duration::seconds(270);
+        let later_deleted_at = now - chrono::Duration::seconds(10);
+        let later_expires_at = now + chrono::Duration::seconds(290);
+
+        let first_batch = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            root_id,
+            None,
+            &[root_id, child_id],
+            first_deleted_at,
+            first_expires_at,
+        )
+        .await;
+        let second_batch = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            later_id,
+            None,
+            &[later_id],
+            later_deleted_at,
+            later_expires_at,
+        )
+        .await;
+        let expiring_batch = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            expiring_id,
+            None,
+            &[expiring_id],
+            now - chrono::Duration::seconds(40),
+            now + chrono::Duration::seconds(260),
+        )
+        .await;
+        seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            expired_id,
+            None,
+            &[expired_id],
+            now - chrono::Duration::seconds(600),
+            now - chrono::Duration::seconds(1),
+        )
+        .await;
+        sqlx::query("UPDATE namespace_deletion_batch SET state = 'expiring' WHERE batch_id = $1")
+            .bind(*expiring_batch)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut transaction = pool.begin().await.unwrap();
+        let page = list_deleted_namespaces(
+            warehouse_id,
+            PaginationQuery::new(PageToken::Empty, Some(10)),
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        transaction.rollback().await.unwrap();
+
+        let rows: Vec<(NamespaceId, DeletedNamespace)> = page.into_iter().collect();
+        assert_eq!(rows.len(), 3);
+        let (same_time_first, same_time_second) = if child_id > root_id {
+            (child_id, root_id)
+        } else {
+            (root_id, child_id)
+        };
+        assert_eq!(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![later_id, same_time_first, same_time_second]
+        );
+
+        let later = &rows[0].1;
+        assert_eq!(later.namespace.namespace_id, later_id);
+        assert_eq!(later.namespace.namespace_ident, ident(&["batch_two"]));
+        assert_eq!(later.namespace.warehouse_id, warehouse_id);
+        assert_eq!(later.batch_id, second_batch);
+        assert_eq!(later.root_namespace_id, later_id);
+        assert_eq!(later.deleted_at, later_deleted_at);
+        assert_eq!(later.expires_at, later_expires_at);
+
+        let first = &rows[1].1;
+        assert_eq!(first.batch_id, first_batch);
+        assert_eq!(first.root_namespace_id, root_id);
+        assert_eq!(first.deleted_at, first_deleted_at);
+        assert_eq!(first.expires_at, first_expires_at);
+        assert_eq!(rows[2].1.batch_id, first_batch);
+        assert_eq!(rows[2].1.root_namespace_id, root_id);
+        assert_eq!(rows[2].1.deleted_at, first_deleted_at);
+        assert_eq!(rows[2].1.expires_at, first_expires_at);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_list_deleted_namespaces_paginates_scan_position(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+
+        let newer_root =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["newer"]), None)
+                .await
+                .namespace_id();
+        let newer_child = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["newer", "child"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let older_root =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["older"]), None)
+                .await
+                .namespace_id();
+        let older_child_a = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["older", "child_a"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let older_child_b = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["older", "child_b"]),
+            None,
+        )
+        .await
+        .namespace_id();
+
+        let now =
+            chrono::DateTime::from_timestamp_micros(chrono::Utc::now().timestamp_micros()).unwrap();
+        seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            newer_root,
+            None,
+            &[newer_root, newer_child],
+            now - chrono::Duration::seconds(10),
+            now + chrono::Duration::seconds(290),
+        )
+        .await;
+        seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            older_root,
+            None,
+            &[older_root, older_child_a, older_child_b],
+            now - chrono::Duration::seconds(60),
+            now + chrono::Duration::seconds(240),
+        )
+        .await;
+
+        let mut pages: Vec<Vec<NamespaceId>> = Vec::new();
+        let mut tokens: Vec<Option<String>> = Vec::new();
+        let mut next_token = PageToken::Empty;
+        loop {
+            let mut transaction = pool.begin().await.unwrap();
+            let page = list_deleted_namespaces(
+                warehouse_id,
+                PaginationQuery::new(next_token.clone(), Some(2)),
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.rollback().await.unwrap();
+
+            let token = page.next_token().map(ToString::to_string);
+            let ids: Vec<NamespaceId> = page.into_iter().map(|(id, _)| id).collect();
+            if ids.is_empty() {
+                assert_eq!(token, None);
+                break;
+            }
+            pages.push(ids);
+            tokens.push(token.clone());
+            next_token = token.map_or(PageToken::Empty, PageToken::Present);
+        }
+
+        assert_eq!(
+            pages.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![2, 2, 1]
+        );
+        assert_eq!(tokens.len(), 3);
+        assert!(tokens.iter().all(Option::is_some));
+
+        // Replaying the first page's token returns the second page's rows and token again.
+        let replay = |token: String| {
+            let pool = pool.clone();
+            async move {
+                let mut transaction = pool.begin().await.unwrap();
+                let page = list_deleted_namespaces(
+                    warehouse_id,
+                    PaginationQuery::new(PageToken::Present(token), Some(2)),
+                    &mut transaction,
+                )
+                .await
+                .unwrap();
+                transaction.rollback().await.unwrap();
+                (
+                    page.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    page.next_token().map(ToString::to_string),
+                )
+            }
+        };
+        let first_replay = replay(tokens[0].clone().unwrap()).await;
+        let second_replay = replay(tokens[0].clone().unwrap()).await;
+        assert_eq!(first_replay.0, pages[1]);
+        assert_eq!(second_replay.0, first_replay.0);
+        assert_eq!(first_replay.1, tokens[1]);
+        assert_eq!(second_replay.1, first_replay.1);
+
+        let mut newer_ids = vec![newer_root, newer_child];
+        newer_ids.sort_unstable_by(|a, b| b.cmp(a));
+        let mut older_ids = vec![older_root, older_child_a, older_child_b];
+        older_ids.sort_unstable_by(|a, b| b.cmp(a));
+        let mut expected = newer_ids;
+        expected.extend(older_ids);
+        assert_eq!(pages.concat(), expected);
     }
 
     #[lakekeeper_storage_postgres::db_test]
