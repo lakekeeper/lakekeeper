@@ -2560,7 +2560,10 @@ mod tests {
     use crate::{
         CatalogState,
         migrations::{MigrationState, check_migration_status, migrate_core_only},
-        namespace::{drop_namespace, move_namespace, tests::initialize_namespace},
+        namespace::{
+            drop_namespace, move_namespace,
+            tests::{initialize_namespace, seed_namespace_before_soft_deletion},
+        },
         role::create_roles,
         tabular::{
             drop_tabular, rename_tabular,
@@ -4005,15 +4008,29 @@ mod tests {
     }
 
     async fn seed_path_world(pool: &PgPool) -> PathWorld {
+        seed_path_world_with(pool, false).await
+    }
+
+    /// Seeds `PathWorld` in a catalog migrated only up to `PATH_MIGRATION`, before the
+    /// namespace soft-deletion columns exist.
+    async fn seed_path_world_before_soft_deletion(pool: &PgPool) -> PathWorld {
+        seed_path_world_with(pool, true).await
+    }
+
+    async fn seed_path_world_with(pool: &PgPool, before_soft_deletion: bool) -> PathWorld {
         let state = CatalogState::from_pools(pool.clone(), pool.clone());
         let project = ProjectId::new_random();
         let (_, warehouse_id) =
             initialize_warehouse(state.clone(), None, Some(&project), None, true).await;
         let namespace = async |path: &[&str]| {
             let ident = NamespaceIdent::from_strs(path).unwrap();
-            initialize_namespace(state.clone(), warehouse_id, &ident, None)
-                .await
-                .namespace_id()
+            if before_soft_deletion {
+                seed_namespace_before_soft_deletion(pool, warehouse_id, &ident).await
+            } else {
+                initialize_namespace(state.clone(), warehouse_id, &ident, None)
+                    .await
+                    .namespace_id()
+            }
         };
         let hr = namespace(&["HR"]).await;
         let hr_salary = namespace(&["HR", "salary"]).await;
@@ -4345,7 +4362,7 @@ mod tests {
     async fn migrate_copies_the_paths_into_existing_grants(pool: PgPool) {
         assert!(sqlx::migrate!().iter().any(|m| m.version == PATH_MIGRATION));
         apply_migrations(&pool, |version| version < PATH_MIGRATION).await;
-        let w = seed_path_world(&pool).await;
+        let w = seed_path_world_before_soft_deletion(&pool).await;
         w.grant(&pool).await;
         assert!(!migration_complete(&pool).await);
 

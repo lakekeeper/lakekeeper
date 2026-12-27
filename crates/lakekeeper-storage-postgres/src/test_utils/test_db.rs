@@ -173,8 +173,12 @@ async fn drop_database(conn: &mut PgConnection, name: &str) {
 
 /// The Rust side of the migrations: a change to a hook changes the template without a new SQL
 /// migration.
-const MIGRATION_SOURCES: [(&str, &str); 6] = [
+const MIGRATION_SOURCES: [(&str, &str); 7] = [
     ("mod.rs", include_str!("../migrations/mod.rs")),
+    (
+        "namespace_soft_deletion.rs",
+        include_str!("../migrations/namespace_soft_deletion.rs"),
+    ),
     (
         "normalize_fs_location.rs",
         include_str!("../migrations/normalize_fs_location.rs"),

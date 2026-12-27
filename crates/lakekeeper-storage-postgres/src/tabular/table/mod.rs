@@ -876,7 +876,10 @@ pub mod tests {
     use super::*;
     use crate::{
         CatalogState, PostgresBackend,
-        namespace::{drop_namespace, tests::initialize_namespace},
+        namespace::{
+            drop_namespace,
+            tests::{initialize_namespace, seed_namespace_before_soft_deletion},
+        },
         tabular::{
             drop_tabular, get_tabular_infos_by_idents, get_tabular_infos_by_ids,
             get_tabular_infos_by_s3_location, list_tabulars, mark_tabular_as_deleted,
@@ -3286,20 +3289,39 @@ pub mod tests {
     impl SchemalessSnapshotTable {
         /// Two such tables in one new warehouse.
         async fn pair(pool: sqlx::PgPool) -> (Self, Self) {
+            Self::pair_with_schema(pool, false).await
+        }
+
+        /// Two such tables in a warehouse migrated only up to `KEY_MIGRATION`, before the
+        /// namespace soft-deletion columns exist.
+        async fn pair_before_soft_deletion(pool: sqlx::PgPool) -> (Self, Self) {
+            Self::pair_with_schema(pool, true).await
+        }
+
+        async fn pair_with_schema(pool: sqlx::PgPool, before_soft_deletion: bool) -> (Self, Self) {
             let state = CatalogState::from_pools(pool.clone(), pool.clone());
             let (_, warehouse_id) = initialize_warehouse(state, None, None, None, true).await;
             (
-                Self::create(pool.clone(), warehouse_id).await,
-                Self::create(pool, warehouse_id).await,
+                Self::create(pool.clone(), warehouse_id, before_soft_deletion).await,
+                Self::create(pool, warehouse_id, before_soft_deletion).await,
             )
         }
 
-        async fn create(pool: sqlx::PgPool, warehouse_id: WarehouseId) -> Self {
+        async fn create(
+            pool: sqlx::PgPool,
+            warehouse_id: WarehouseId,
+            before_soft_deletion: bool,
+        ) -> Self {
             let state = CatalogState::from_pools(pool.clone(), pool.clone());
             let namespace =
                 NamespaceIdent::from_vec(vec![format!("ns_{}", Uuid::now_v7())]).unwrap();
-            initialize_namespace(state.clone(), warehouse_id, &namespace, None).await;
-            let namespace_id = get_namespace_id(state, warehouse_id, &namespace).await;
+            let namespace_id = if before_soft_deletion {
+                seed_namespace_before_soft_deletion(&pool, warehouse_id, &namespace).await
+            } else {
+                initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+                    .await
+                    .namespace_id()
+            };
             let table_id: TableId = Uuid::now_v7().into();
             let location = format!("s3://my_bucket/{}", Uuid::now_v7());
             let base = create_table_request_into_table_metadata(
@@ -3518,7 +3540,7 @@ pub mod tests {
     #[sqlx::test(migrations = false)]
     async fn migrate_adds_the_key_the_migration_left_out(pool: sqlx::PgPool) {
         migrate_to_before_the_key(&pool).await;
-        let (table, other) = SchemalessSnapshotTable::pair(pool.clone()).await;
+        let (table, other) = SchemalessSnapshotTable::pair_before_soft_deletion(pool.clone()).await;
         hard_drop(&table).await;
         assert_eq!(table.snapshot_rows().await, (1, 1, 0, 0));
 
@@ -3567,7 +3589,7 @@ pub mod tests {
     #[sqlx::test(migrations = false)]
     async fn migrate_succeeds_while_other_sessions_keep_both_tables_busy(pool: sqlx::PgPool) {
         migrate_to_before_the_key(&pool).await;
-        let (table, other) = SchemalessSnapshotTable::pair(pool.clone()).await;
+        let (table, other) = SchemalessSnapshotTable::pair_before_soft_deletion(pool.clone()).await;
         hard_drop(&table).await;
         assert_eq!(table.snapshot_rows().await, (1, 1, 0, 0));
         apply_migrations(&pool, |version| version >= KEY_MIGRATION).await;

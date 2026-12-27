@@ -1970,6 +1970,29 @@ pub mod tests {
         },
     };
 
+    /// Inserts a namespace row using only columns that existed before the namespace
+    /// soft-deletion migration. Migration tests seed a catalog at an older migration version,
+    /// where the production namespace write cannot run because it selects `deleted_at`.
+    pub(crate) async fn seed_namespace_before_soft_deletion(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        namespace: &NamespaceIdent,
+    ) -> NamespaceId {
+        let namespace_id = NamespaceId::new_random();
+        sqlx::query(
+            "INSERT INTO namespace \
+                 (warehouse_id, namespace_id, namespace_name, namespace_properties) \
+             VALUES ($1, $2, $3, 'null'::jsonb)",
+        )
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .bind(&**namespace)
+        .execute(pool)
+        .await
+        .expect("seed namespace before soft deletion");
+        namespace_id
+    }
+
     pub async fn initialize_namespace(
         state: CatalogState,
         warehouse_id: WarehouseId,
