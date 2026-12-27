@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        WITH requested AS (\n            SELECT ARRAY(SELECT jsonb_array_elements_text(r))::text[] AS namespace_name\n            FROM UNNEST($2::jsonb[]) AS r\n        )\n        SELECT n.namespace_name AS \"namespace_name!\", n.namespace_id AS \"namespace_id!\"\n        FROM namespace n\n        INNER JOIN requested r ON r.namespace_name = n.namespace_name\n        WHERE n.warehouse_id = $1\n        ",
+  "query": "\n        WITH requested AS (\n            SELECT ARRAY(SELECT jsonb_array_elements_text(r))::text[] AS namespace_name\n            FROM UNNEST($2::jsonb[]) AS r\n        )\n        SELECT n.namespace_name AS \"namespace_name!\", n.namespace_id AS \"namespace_id!\"\n        FROM namespace n\n        INNER JOIN requested r ON r.namespace_name = n.namespace_name\n        WHERE n.warehouse_id = $1\n          AND n.deleted_at IS NULL\n        ",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       false
     ]
   },
-  "hash": "dfb8cd4882462dafefaf392847c074401414736bbaf1a2074ddc2ddc65e7bee0"
+  "hash": "5aabbba3127a0a8242bad259b7a2026d3aacff1222116900b2c836a4c68bf1c3"
 }

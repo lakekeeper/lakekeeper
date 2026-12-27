@@ -471,6 +471,7 @@ async fn resolve_namespace_paths(
         FROM namespace n
         INNER JOIN requested r ON r.namespace_name = n.namespace_name
         WHERE n.warehouse_id = $1
+          AND n.deleted_at IS NULL
         "#,
         *warehouse_id,
         &path_jsons,
@@ -1858,5 +1859,136 @@ pub mod tests {
             b_field_count, 0,
             "schema_field rows for schema B must be reaped"
         );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    #[cfg_attr(test, tracing_test::traced_test)]
+    async fn test_load_view_with_deleted_default_namespace_renders_empty(pool: PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let default_ns = NamespaceIdent::from_vec(vec!["default_ns".to_string()]).unwrap();
+        let default_ns_id = initialize_namespace(state.clone(), warehouse_id, &default_ns, None)
+            .await
+            .namespace_id();
+        let view_ns = NamespaceIdent::from_vec(vec!["view_ns".to_string()]).unwrap();
+        let view_ns_id = initialize_namespace(state.clone(), warehouse_id, &view_ns, None)
+            .await
+            .namespace_id();
+
+        let location = "s3://default-ns/view".parse::<Location>().unwrap();
+        let metadata_location = format!("s3://default-ns/view/metadata/{}.json", Uuid::now_v7())
+            .parse::<Location>()
+            .unwrap();
+        let mut request_json = serde_json::to_value(view_request(None, &location)).unwrap();
+        for version in request_json["versions"].as_array_mut().unwrap() {
+            version["default-namespace"] = json!(["default_ns"]);
+        }
+        let request: ViewMetadata = serde_json::from_value(request_json).unwrap();
+        let view_uuid = request.uuid();
+
+        let mut tx = pool.begin().await.unwrap();
+        super::create_view(
+            warehouse_id,
+            view_ns_id,
+            &metadata_location,
+            &mut tx,
+            "v",
+            &request,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let stored_ids = |pool: sqlx::PgPool| async move {
+            sqlx::query_scalar::<_, Option<Uuid>>(
+                "SELECT default_namespace_id FROM view_version \
+                 WHERE warehouse_id = $1 AND view_id = $2 ORDER BY version_id",
+            )
+            .bind(*warehouse_id)
+            .bind(view_uuid)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            stored_ids(pool.clone()).await,
+            vec![Some(*default_ns_id); 2]
+        );
+
+        let deleted_at = chrono::Utc::now();
+        let batch_id = Uuid::now_v7();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO namespace_deletion_batch (batch_id, warehouse_id, root_namespace_id, \
+                    root_parent_namespace_id, deleted_at, expires_at, purge, state) \
+             VALUES ($1, $2, $3, NULL, $4, $5, false, 'pending')",
+        )
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*default_ns_id)
+        .bind(deleted_at)
+        .bind(deleted_at + chrono::Duration::hours(1))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND namespace_id = $4",
+        )
+        .bind(deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*default_ns_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        let loaded = load_view(warehouse_id, view_uuid.into(), false, &mut tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            loaded
+                .metadata
+                .versions()
+                .map(|v| v.default_namespace().clone().inner())
+                .collect::<Vec<_>>(),
+            vec![Vec::<String>::new(); 2]
+        );
+        assert!(
+            !logs_contain("Default namespace id"),
+            "a deleted default namespace must not be logged as a missing row"
+        );
+        assert_eq!(
+            stored_ids(pool.clone()).await,
+            vec![Some(*default_ns_id); 2]
+        );
+
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = NULL, deletion_batch_id = NULL \
+             WHERE warehouse_id = $1 AND namespace_id = $2",
+        )
+        .bind(*warehouse_id)
+        .bind(*default_ns_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        let loaded = load_view(warehouse_id, view_uuid.into(), false, &mut tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            loaded
+                .metadata
+                .versions()
+                .map(|v| v.default_namespace().clone().inner())
+                .collect::<Vec<_>>(),
+            vec![vec!["default_ns".to_string()]; 2]
+        );
+        assert!(!logs_contain("Default namespace id"));
     }
 }

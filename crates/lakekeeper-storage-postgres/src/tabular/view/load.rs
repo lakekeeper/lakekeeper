@@ -388,16 +388,7 @@ async fn get_default_namespace_ident(
     };
 
     let namespace = PostgresBackend::get_namespace(warehouse_id, default_namespace, conn).await?;
-    let namespace_ident = namespace.map_or_else(
-        || {
-            tracing::warn!(
-                "Default namespace id '{default_namespace}' not found; returning empty default namespace."
-            );
-            NamespaceIdent::empty()
-        },
-        |n| n.canonical_ident().clone(),
-    );
-    Ok(namespace_ident)
+    Ok(namespace.map_or_else(NamespaceIdent::empty, |n| n.canonical_ident().clone()))
 }
 
 #[derive(FromRow)]

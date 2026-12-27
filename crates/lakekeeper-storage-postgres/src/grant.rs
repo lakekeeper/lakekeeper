@@ -1787,7 +1787,8 @@ where
             SELECT x.namespace_id, x.path FROM (
                 SELECT i.id AS namespace_id,
                        (SELECT n.namespace_name FROM namespace n
-                        WHERE n.namespace_id = i.id AND n.warehouse_id = $1) AS path
+                        WHERE n.namespace_id = i.id AND n.warehouse_id = $1
+                          AND n.deleted_at IS NULL) AS path
                 FROM unnest($2::uuid[]) AS i(id)
             ) x
             WHERE x.path IS NOT NULL
@@ -1926,11 +1927,12 @@ where
         WITH root AS (
             SELECT namespace_name AS path, array_length(namespace_name, 1) AS depth
             FROM namespace
-            WHERE warehouse_id = $1 AND namespace_id = $2
+            WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL
         )
         SELECT count(*) AS "count!"
         FROM namespace n, root r
         WHERE n.warehouse_id = $1
+          AND n.deleted_at IS NULL
           AND n.namespace_name >= r.path
           AND n.namespace_name[1:r.depth] = r.path
         "#,
@@ -2093,12 +2095,13 @@ where
         WITH root AS (
             SELECT namespace_name AS path, array_length(namespace_name, 1) AS depth
             FROM namespace
-            WHERE warehouse_id = $1 AND namespace_id = $2
+            WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL
         ),
         subtree AS (
             SELECT n.namespace_id
             FROM namespace n, root r
             WHERE n.warehouse_id = $1
+              AND n.deleted_at IS NULL
               -- Descendants are contiguous in `unique_namespace_per_warehouse`
               -- immediately after the root, so this bounds the scan; the slice equality
               -- below is the recheck that ends it.
@@ -2231,6 +2234,10 @@ where
                 ga.tabular_id, ga.tag_definition_id,
                 NULL::tabular_type AS tabular_typ, ga.created_at
             FROM grant_assignment ga
+            JOIN namespace n
+              ON n.warehouse_id = ga.warehouse_id
+             AND n.namespace_id = ga.namespace_id
+             AND n.deleted_at IS NULL
             WHERE $2::bool
               AND ga.warehouse_id = $1
               AND ga.resource_type = 'namespace'::grant_resource_type
@@ -2257,6 +2264,10 @@ where
             FROM grant_assignment ga
             JOIN tabular t
               ON t.warehouse_id = ga.warehouse_id AND t.tabular_id = ga.tabular_id
+            JOIN namespace n
+              ON n.warehouse_id = t.warehouse_id
+             AND n.namespace_id = t.namespace_id
+             AND n.deleted_at IS NULL
             WHERE $3::bool
               AND ga.warehouse_id = $1
               AND ga.resource_type = 'tabular'::grant_resource_type
@@ -2451,12 +2462,13 @@ pub(crate) async fn revoke_grant_candidates(
         WITH root AS (
             SELECT namespace_name AS path, array_length(namespace_name, 1) AS depth
             FROM namespace
-            WHERE warehouse_id = $2 AND namespace_id = $3
+            WHERE warehouse_id = $2 AND namespace_id = $3 AND deleted_at IS NULL
         ),
         subtree AS (
             SELECT n.namespace_id
             FROM namespace n, root r
             WHERE n.warehouse_id = $2
+              AND n.deleted_at IS NULL
               AND n.namespace_name >= r.path
               AND n.namespace_name[1:r.depth] = r.path
         ),
@@ -4618,5 +4630,250 @@ mod tests {
         .grants;
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].principal, specs[1].principal);
+    }
+
+    async fn soft_delete_namespace(
+        pool: &PgPool,
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        root_parent_namespace_id: Option<NamespaceId>,
+        deleted_at: DateTime<Utc>,
+    ) -> Uuid {
+        let batch_id = Uuid::now_v7();
+        let mut txn = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO namespace_deletion_batch (batch_id, warehouse_id, root_namespace_id, \
+                    root_parent_namespace_id, deleted_at, expires_at, purge, state) \
+             VALUES ($1, $2, $3, $4, $5, $6, false, 'pending')",
+        )
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .bind(root_parent_namespace_id.map(|id| *id))
+        .bind(deleted_at)
+        .bind(deleted_at + chrono::Duration::hours(1))
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND namespace_id = $4",
+        )
+        .bind(deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        batch_id
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_subtree_grant_queries_skip_deleted_namespaces(pool: PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let root_ns = NamespaceIdent::from_vec(vec!["root".to_string()]).unwrap();
+        let root_id = initialize_namespace(state.clone(), warehouse_id, &root_ns, None)
+            .await
+            .namespace_id();
+        let child_ns =
+            NamespaceIdent::from_vec(vec!["root".to_string(), "child".to_string()]).unwrap();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &child_ns, None)
+            .await
+            .namespace_id();
+
+        let user = seed_user(&pool, "oidc~subtree").await;
+        let child_resource = GrantResource::Namespace {
+            warehouse_id,
+            namespace_id: child_id,
+        };
+        let child_grant = user_spec(&user, child_resource.clone(), "describe");
+        let mut txn = pool.begin().await.unwrap();
+        insert_grants(std::slice::from_ref(&child_grant), &mut txn)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let root = SubtreeGrantRoot::Namespace {
+            warehouse_id,
+            namespace_id: root_id,
+        };
+        let warehouse_root = SubtreeGrantRoot::Warehouse { warehouse_id };
+        let filter = SubtreeGrantFilter::default();
+        let as_of = resolve_ceiling(None, &pool).await.unwrap();
+        let page_bounds = PageBounds {
+            created_at: None,
+            id: None,
+            page_size: 10,
+        };
+        assert_eq!(
+            list_grants_in_subtree(root, &filter, page_bounds, as_of, &pool)
+                .await
+                .unwrap()
+                .grants
+                .len(),
+            1,
+            "baseline: the child grant is inside the subtree"
+        );
+        let candidates_before = select_subtree_grant_candidates(root, &filter, 10, &pool)
+            .await
+            .unwrap();
+        assert_eq!(candidates_before.candidates.len(), 1);
+
+        soft_delete_namespace(&pool, warehouse_id, child_id, Some(root_id), Utc::now()).await;
+
+        assert_eq!(
+            count_subtree_namespaces(warehouse_id, root_id, &pool)
+                .await
+                .unwrap(),
+            1,
+            "only the live root remains in the subtree"
+        );
+        assert!(
+            list_grants_in_subtree(root, &filter, page_bounds, as_of, &pool)
+                .await
+                .unwrap()
+                .grants
+                .is_empty(),
+            "the listing rooted at a live namespace must omit a deleted child"
+        );
+        assert!(
+            select_subtree_grant_candidates(root, &filter, 10, &pool)
+                .await
+                .unwrap()
+                .candidates
+                .is_empty(),
+            "the revoke candidate read must omit a deleted child"
+        );
+        assert!(
+            list_grants_in_subtree(warehouse_root, &filter, page_bounds, as_of, &pool)
+                .await
+                .unwrap()
+                .grants
+                .is_empty(),
+            "the warehouse-rooted listing must omit a deleted namespace"
+        );
+        assert!(
+            select_subtree_grant_candidates(warehouse_root, &filter, 10, &pool)
+                .await
+                .unwrap()
+                .candidates
+                .is_empty(),
+            "the warehouse-rooted revoke candidate read must omit a deleted namespace"
+        );
+
+        let mut txn = pool.begin().await.unwrap();
+        let revoked = revoke_grant_candidates(root, &candidates_before.candidates, &mut txn)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        assert!(
+            revoked.is_empty(),
+            "re-deriving subtree membership must not revoke the retained child grant"
+        );
+
+        let principals = [UserOrRoleId::User(UserId::try_from(user.as_str()).unwrap())];
+        assert_eq!(
+            list_grants_on_resources(&principals, std::slice::from_ref(&child_resource), &pool)
+                .await
+                .unwrap(),
+            vec![user_spec(&user, child_resource, "describe")],
+            "the retained grant row stays addressable by the deleted namespace id"
+        );
+    }
+
+    /// The migration recreates the `active_tabulars` view to exclude deleted
+    /// namespaces as well as deleted tabulars. Pin that behavior against rows
+    /// written by the store's own create paths.
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_active_tabulars_view_excludes_deleted_namespace_and_tabular(pool: PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace = NamespaceIdent::from_vec(vec!["active_ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+
+        let table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(namespace.clone()),
+            None,
+            Some("active_table".to_string()),
+        )
+        .await;
+
+        let view_location: lakekeeper_io::Location = "s3://active-ns/view".parse().unwrap();
+        let metadata_location: lakekeeper_io::Location =
+            "s3://active-ns/view/metadata/v1.json".parse().unwrap();
+        let view_request = crate::tabular::view::tests::view_request(None, &view_location);
+        let view_uuid = view_request.uuid();
+        let mut txn = pool.begin().await.unwrap();
+        crate::tabular::view::create_view(
+            warehouse_id,
+            namespace_id,
+            &metadata_location,
+            &mut txn,
+            "active_view",
+            &view_request,
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        let counts = |pool: PgPool, namespace_id: NamespaceId| async move {
+            let active_tabulars: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM active_tabulars WHERE namespace_id = $1")
+                    .bind(*namespace_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let active_tables: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM active_tables WHERE namespace_id = $1")
+                    .bind(*namespace_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let active_views: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM active_views WHERE namespace_id = $1")
+                    .bind(*namespace_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            (active_tabulars, active_tables, active_views)
+        };
+        assert_eq!(
+            counts(pool.clone(), namespace_id).await,
+            (2, 1, 1),
+            "live table and view appear in all three views"
+        );
+
+        sqlx::query("UPDATE tabular SET deleted_at = now() WHERE tabular_id = $1")
+            .bind(*table.table_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            counts(pool.clone(), namespace_id).await,
+            (1, 0, 1),
+            "soft-deleted table leaves all three views"
+        );
+
+        soft_delete_namespace(&pool, warehouse_id, namespace_id, None, Utc::now()).await;
+        assert_eq!(
+            counts(pool.clone(), namespace_id).await,
+            (0, 0, 0),
+            "soft-deleting the namespace hides the remaining live view"
+        );
+        let stored_view_id: Uuid =
+            sqlx::query_scalar("SELECT view_id FROM view WHERE view_id = $1")
+                .bind(view_uuid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_view_id, view_uuid);
     }
 }

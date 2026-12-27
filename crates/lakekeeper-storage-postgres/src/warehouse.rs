@@ -2516,4 +2516,67 @@ pub mod test {
         assert_eq!(response.roles.len(), 1, "expected exactly one matching row");
         response.roles[0].clone()
     }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_warehouse_has_namespaces_counts_soft_deleted_namespaces(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let mut transaction = pool.begin().await.unwrap();
+        assert!(
+            !warehouse_has_namespaces(warehouse_id, &mut transaction)
+                .await
+                .unwrap(),
+            "an empty warehouse has no namespaces"
+        );
+        transaction.commit().await.unwrap();
+
+        let namespace_ident =
+            iceberg::NamespaceIdent::from_vec(vec!["soft_deleted".to_string()]).unwrap();
+        let namespace_id = crate::namespace::tests::initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &namespace_ident,
+            None,
+        )
+        .await
+        .namespace_id();
+
+        let deleted_at = chrono::Utc::now();
+        let batch_id = uuid::Uuid::now_v7();
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO namespace_deletion_batch (batch_id, warehouse_id, root_namespace_id, \
+                    root_parent_namespace_id, deleted_at, expires_at, purge, state) \
+             VALUES ($1, $2, $3, NULL, $4, $5, false, 'pending')",
+        )
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .bind(deleted_at)
+        .bind(deleted_at + chrono::Duration::hours(1))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND namespace_id = $4",
+        )
+        .bind(deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let mut transaction = pool.begin().await.unwrap();
+        assert!(
+            warehouse_has_namespaces(warehouse_id, &mut transaction)
+                .await
+                .unwrap(),
+            "a soft-deleted namespace still makes the warehouse non-empty"
+        );
+        transaction.commit().await.unwrap();
+    }
 }

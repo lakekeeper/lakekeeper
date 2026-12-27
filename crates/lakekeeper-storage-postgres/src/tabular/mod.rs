@@ -373,6 +373,7 @@ where
             INNER JOIN q ON t.warehouse_id = $1 AND t.tabular_id = q.id AND t.typ = q.typ
             INNER JOIN warehouse w ON w.warehouse_id = $1
             INNER JOIN namespace n ON n.namespace_id = t.namespace_id AND n.warehouse_id = $1
+                AND n.deleted_at IS NULL
             WHERE w.status = 'active'
                 AND (t.deleted_at is NULL OR $4)
                 AND (t.metadata_location is not NULL OR $5 OR t.typ = 'generic-table')
@@ -528,6 +529,7 @@ where
                 t.name = in_t.name AND t.typ = in_t.typ
             INNER JOIN namespace n ON n.warehouse_id = $1
                 AND t.namespace_id = n.namespace_id AND n.namespace_name = in_ns.name
+                AND n.deleted_at IS NULL
             INNER JOIN warehouse w ON w.warehouse_id = $1
             WHERE in_t.name IS NOT NULL AND in_ns.name IS NOT NULL
                 AND w.status = 'active'
@@ -1030,8 +1032,8 @@ where
                 t.updated_at,
                 t.created_at,
                 t.deleted_at,
-                tt.scheduled_for as deletion_scheduled_for,
-                tt.task_id as deletion_task_id,
+                COALESCE(b.expires_at, tt.scheduled_for) as deletion_scheduled_for,
+                COALESCE(b.task_id, tt.task_id) as deletion_task_id,
                 t.protected,
                 t.fs_location,
                 t.fs_protocol,
@@ -1040,6 +1042,7 @@ where
             FROM tabular t
             INNER JOIN warehouse w ON w.warehouse_id = $1
             INNER JOIN namespace n ON n.namespace_id = t.namespace_id AND n.warehouse_id = $1
+            LEFT JOIN namespace_deletion_batch b ON b.batch_id = t.deletion_batch_id
             LEFT JOIN task tt ON (t.tabular_id = tt.entity_id AND tt.entity_type in ('table', 'view', 'generic-table') AND tt.queue_name IN ('soft_deletion', 'tabular_expiration') AND tt.warehouse_id = $1 AND tt.project_id = w.project_id)
             -- Deliberately NOT filtering on tt.queue_name here. The predicate used to be:
             --     AND (tt.queue_name IN ('soft_deletion', 'tabular_expiration') OR tt.queue_name is NULL)
@@ -1051,6 +1054,7 @@ where
             WHERE t.warehouse_id = $1
                 AND (t.namespace_id = $2 OR $2 IS NULL)
                 AND w.status = 'active'
+                AND (n.deleted_at IS NULL OR t.deleted_at IS NOT NULL)
                 AND (t.typ = $3 OR $3 IS NULL)
                 -- active tabulars: not deleted AND (has metadata_location OR is generic-table)
                 AND (
@@ -1289,6 +1293,7 @@ pub(crate) async fn search_tabular<'e, 'c: 'e, E: sqlx::Executor<'c, Database = 
                 FROM tabular t
                 INNER JOIN warehouse w ON w.warehouse_id = t.warehouse_id
                 INNER JOIN namespace n ON n.namespace_id = t.namespace_id AND n.warehouse_id = t.warehouse_id
+                    AND n.deleted_at IS NULL
                 WHERE t.warehouse_id = $1
                     AND w.status = 'active'
                     AND t.deleted_at IS NULL
@@ -1376,6 +1381,7 @@ pub(crate) async fn search_tabular<'e, 'c: 'e, E: sqlx::Executor<'c, Database = 
                 FROM tabular t
                 INNER JOIN warehouse w ON w.warehouse_id = t.warehouse_id
                 INNER JOIN namespace n ON n.namespace_id = t.namespace_id AND n.warehouse_id = t.warehouse_id
+                    AND n.deleted_at IS NULL
                 WHERE t.warehouse_id = $1
                     AND w.status = 'active'
                     AND t.deleted_at IS NULL
@@ -1574,6 +1580,7 @@ pub(crate) async fn rename_tabular(
                 JOIN locked_tabular lt ON lt.namespace_id = n.namespace_id
                 WHERE n.warehouse_id = $4
                     AND n.namespace_name = $7
+                    AND n.deleted_at IS NULL
                 FOR UPDATE
             ),
             warehouse_check AS (
@@ -1694,6 +1701,7 @@ pub(crate) async fn rename_tabular(
                 SELECT namespace_id, namespace_name
                 FROM namespace
                 WHERE warehouse_id = $2 AND namespace_id = $8 AND namespace_name = $3
+                    AND deleted_at IS NULL
                 FOR UPDATE
             ),
             locked_source_namespace AS ( -- source namespace of the tabular
@@ -1701,6 +1709,7 @@ pub(crate) async fn rename_tabular(
                 FROM namespace n
                 JOIN locked_tabular lt ON lt.namespace_id = n.namespace_id
                 WHERE n.warehouse_id = $2
+                    AND n.deleted_at IS NULL
                 FOR UPDATE
             ),
             warehouse_check AS (
@@ -3331,5 +3340,254 @@ mod tests {
             .unwrap();
         transaction.commit().await.unwrap();
         assert_eq!(repaired, 0, "the repair must be idempotent");
+    }
+
+    async fn seed_deletion_batch(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        root_namespace_id: lakekeeper::service::NamespaceId,
+        deleted_at: chrono::DateTime<chrono::Utc>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> (Uuid, Uuid) {
+        let batch_id = Uuid::now_v7();
+        let task_id = Uuid::now_v7();
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO task (task_id, project_id, warehouse_id, entity_type, entity_id, \
+                    entity_name, queue_name, status, scheduled_for, task_data) \
+             SELECT $1, w.project_id, w.warehouse_id, 'namespace-deletion-batch'::entity_type, \
+                    $2, NULL, 'namespace_expiration', 'scheduled', $4, '{}'::jsonb \
+             FROM warehouse w WHERE w.warehouse_id = $3",
+        )
+        .bind(task_id)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(expires_at)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO namespace_deletion_batch (batch_id, warehouse_id, root_namespace_id, \
+                    root_parent_namespace_id, deleted_at, expires_at, purge, state, task_id) \
+             VALUES ($1, $2, $3, NULL, $4, $5, false, 'pending', $6)",
+        )
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*root_namespace_id)
+        .bind(deleted_at)
+        .bind(expires_at)
+        .bind(task_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        (batch_id, task_id)
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_list_and_search_tabular_exclude_deleted_namespace(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace =
+            iceberg_ext::NamespaceIdent::from_vec(vec!["deleted_ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+        let table_id =
+            plant_tabular(&pool, *warehouse_id, *namespace_id, "s3://bkt/deleted-ns/t").await;
+        let table_name: String =
+            sqlx::query_scalar("SELECT name FROM tabular WHERE tabular_id = $1")
+                .bind(table_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let active = list_tabulars(
+            warehouse_id,
+            Some(namespace_id),
+            lakekeeper::service::TabularListFlags::active(),
+            &pool,
+            None,
+            lakekeeper::api::iceberg::v1::PaginationQuery::empty(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(active.len(), 1, "baseline live tabular must be listed");
+        assert_eq!(
+            search_tabular(warehouse_id, &table_name, &pool)
+                .await
+                .unwrap()
+                .search_results
+                .len(),
+            1
+        );
+        assert_eq!(
+            search_tabular(warehouse_id, &table_id.to_string(), &pool)
+                .await
+                .unwrap()
+                .search_results
+                .len(),
+            1
+        );
+
+        let deleted_at = chrono::Utc::now();
+        let (batch_id, _task_id) = seed_deletion_batch(
+            &pool,
+            warehouse_id,
+            namespace_id,
+            deleted_at,
+            deleted_at + chrono::Duration::hours(1),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND namespace_id = $4",
+        )
+        .bind(deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for flags in [
+            lakekeeper::service::TabularListFlags::active(),
+            lakekeeper::service::TabularListFlags::all(),
+        ] {
+            let listed = list_tabulars(
+                warehouse_id,
+                Some(namespace_id),
+                flags,
+                &pool,
+                None,
+                lakekeeper::api::iceberg::v1::PaginationQuery::empty(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                listed.len(),
+                0,
+                "tabular in a deleted namespace must not be listed: {flags:?}"
+            );
+        }
+        assert!(
+            search_tabular(warehouse_id, &table_name, &pool)
+                .await
+                .unwrap()
+                .search_results
+                .is_empty(),
+            "name search must not find a tabular in a deleted namespace"
+        );
+        assert!(
+            search_tabular(warehouse_id, &table_id.to_string(), &pool)
+                .await
+                .unwrap()
+                .search_results
+                .is_empty(),
+            "uuid search must not find a tabular in a deleted namespace"
+        );
+
+        let flags = lakekeeper::service::TabularListFlags::all();
+        let by_ids = get_tabular_infos_by_ids(
+            warehouse_id,
+            &[TabularId::Table(table_id.into())],
+            flags,
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert!(by_ids.is_empty());
+        let ident = TableIdent {
+            namespace: namespace.clone(),
+            name: table_name,
+        };
+        let by_ident = get_tabular_infos_by_idents(
+            warehouse_id,
+            &[TabularIdentBorrowed::Table(&ident)],
+            flags,
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert!(by_ident.is_empty());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_deleted_tabular_listing_shows_batch_expiration_and_undrop_conflicts(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace =
+            iceberg_ext::NamespaceIdent::from_vec(vec!["batch_ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+        let table_id =
+            plant_tabular(&pool, *warehouse_id, *namespace_id, "s3://bkt/batch-ns/t").await;
+
+        let deleted_at = chrono::Utc::now();
+        let expires_at = deleted_at + chrono::Duration::hours(2);
+        let (batch_id, task_id) =
+            seed_deletion_batch(&pool, warehouse_id, namespace_id, deleted_at, expires_at).await;
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND namespace_id = $4",
+        )
+        .bind(deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE tabular SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND tabular_id = $4",
+        )
+        .bind(deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(table_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        let listed = list_tabulars(
+            warehouse_id,
+            Some(namespace_id),
+            lakekeeper::service::TabularListFlags::only_deleted(),
+            &pool,
+            None,
+            lakekeeper::api::iceberg::v1::PaginationQuery::empty(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        let (listed_id, info) = listed.into_iter().next().unwrap();
+        assert_eq!(listed_id, TabularId::Table(table_id.into()));
+        assert_eq!(info.deleted_at(), Some(deleted_at));
+        assert_eq!(
+            info.expiration_task(),
+            Some(&ExpirationTaskInfo {
+                task_id: task_id.into(),
+                expiration_date: expires_at,
+            })
+        );
+
+        let active = list_tabulars(
+            warehouse_id,
+            Some(namespace_id),
+            lakekeeper::service::TabularListFlags::active(),
+            &pool,
+            None,
+            lakekeeper::api::iceberg::v1::PaginationQuery::empty(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(active.len(), 0);
     }
 }

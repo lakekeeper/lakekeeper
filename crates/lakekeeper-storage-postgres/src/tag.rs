@@ -1302,7 +1302,8 @@ where
                 r#"
                 WITH anchor AS (
                     SELECT namespace_name AS path, array_length(namespace_name, 1) AS depth
-                    FROM namespace WHERE warehouse_id = $1 AND namespace_id = $2
+                    FROM namespace
+                    WHERE warehouse_id = $1 AND namespace_id = $2 AND deleted_at IS NULL
                 ),
                 prefixes AS (
                     SELECT DISTINCT path[1:generate_series(1, depth)] AS name FROM anchor
@@ -1312,6 +1313,7 @@ where
                     FROM namespace n
                     WHERE n.warehouse_id = $1
                       AND n.namespace_name IN (SELECT name FROM prefixes)
+                      AND n.deleted_at IS NULL
                 )
                 SELECT t.tag_id, t.tag_definition_id, td.name,
                        t.value, t.source AS "source: TagSource", t.created_at, t.updated_at,
@@ -1369,6 +1371,7 @@ where
                     SELECT ns.namespace_name AS path, array_length(ns.namespace_name, 1) AS depth
                     FROM tabular tb
                     JOIN namespace ns ON ns.namespace_id = tb.namespace_id
+                        AND ns.deleted_at IS NULL
                     WHERE tb.warehouse_id = $1 AND tb.tabular_id = $2
                 ),
                 prefixes AS (
@@ -1379,6 +1382,7 @@ where
                     FROM namespace n
                     WHERE n.warehouse_id = $1
                       AND n.namespace_name IN (SELECT name FROM prefixes)
+                      AND n.deleted_at IS NULL
                 )
                 SELECT t.tag_id, t.tag_definition_id, td.name,
                        t.value, t.source AS "source: TagSource", t.created_at, t.updated_at,
