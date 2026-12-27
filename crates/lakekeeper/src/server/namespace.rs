@@ -24,20 +24,25 @@ use crate::{
         },
         management::v1::{DeleteKind, warehouse::TabularDeleteProfile},
     },
-    audit::ResourceSnapshotRecord,
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord,
+        ResourceSnapshotRecord,
+        identity::{actor_origin, emit_operation},
+    },
     request_metadata::RequestMetadata,
     server::{self, authorize_soft_deletion_skip, io::cleanup_deadline},
     service::{
-        CachePolicy, CatalogIdempotencyOps, CatalogNamespaceOps, CatalogStore, CatalogTaskOps,
-        DroppedTabular, DroppedTabularState, NamedEntity, NamespaceHierarchy, NamespaceId,
-        ResolvedWarehouse, State, TabularId, Transaction, WriteTransaction,
+        ArcResolvedWarehouse, CachePolicy, CatalogIdempotencyOps, CatalogNamespaceOps,
+        CatalogStore, CatalogTaskOps, DroppedTabular, DroppedTabularState, NamedEntity,
+        NamespaceHierarchy, NamespaceId, ResolvedWarehouse, State, TabularId, Transaction,
+        WriteTransaction,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
             CatalogWarehouseAction, GrantResource, NamespaceParent, emit_bootstrap_grants_async,
             write_bootstrap_grants,
         },
         events::{
-            APIEventContext, EventDispatcher, NamespaceOrWarehouseAPIContext,
+            APIEventContext, CatalogStoreReader, EventDispatcher, NamespaceOrWarehouseAPIContext,
             context::{ResolvedNamespace, Unresolved, authz_to_error_no_audit},
         },
         idempotency::{IdempotencyInfo, IdempotencyKey},
@@ -60,6 +65,31 @@ pub const UNSUPPORTED_NAMESPACE_PROPERTIES: &[&str] = &[];
 pub const MAX_NAMESPACE_DEPTH: i32 = 5;
 pub const NAMESPACE_ID_PROPERTY: &str = "namespace_id";
 pub(crate) const MANAGED_ACCESS_PROPERTY: &str = "managed_access";
+
+/// Snapshot of the object a namespace-create decision opened: the warehouse for a root
+/// namespace, the parent namespace otherwise.
+fn namespace_create_identity(
+    (warehouse, parent): &(ArcResolvedWarehouse, Option<NamespaceHierarchy>),
+) -> Vec<IdentitySnapshotRecord<'static>> {
+    vec![IdentitySnapshotRecord::Resource(match parent {
+        Some(parent) => ResourceSnapshotRecord::from_namespace_hierarchy(warehouse, parent),
+        None => ResourceSnapshotRecord::from_warehouse(warehouse),
+    })]
+}
+
+/// Dispatch one completed namespace operation record with `context`, off the caller's path.
+pub(crate) async fn emit_namespace_operation<C: CatalogStore>(
+    dispatcher: &EventDispatcher,
+    catalog_state: C::State,
+    request_metadata: &RequestMetadata,
+    operation: AuditOperation,
+    context: ResourceChangeContextRecord,
+    message: &'static str,
+) {
+    let reader = CatalogStoreReader::<C>::new(catalog_state);
+    let origin = actor_origin(request_metadata, Some(&reader), false).await;
+    emit_operation(dispatcher, operation.as_wire(), origin, context, message);
+}
 
 #[async_trait::async_trait]
 impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
@@ -301,8 +331,22 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         )
         .await;
 
-        let (event_ctx, (warehouse, parent_namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, parent_namespace)) = match event_ctx {
+            NamespaceOrWarehouseAPIContext::Warehouse(ctx) => {
+                let (ctx, value) = ctx.record_authorization_result_with_identity(
+                    authz_result,
+                    namespace_create_identity,
+                )?;
+                (NamespaceOrWarehouseAPIContext::Warehouse(ctx), value)
+            }
+            NamespaceOrWarehouseAPIContext::Namespace(ctx) => {
+                let (ctx, value) = ctx.record_authorization_result_with_identity(
+                    authz_result,
+                    namespace_create_identity,
+                )?;
+                (NamespaceOrWarehouseAPIContext::Namespace(ctx), value)
+            }
+        };
 
         let event_ctx = match (&parent_namespace, event_ctx) {
             (Some(parent_namespace), NamespaceOrWarehouseAPIContext::Namespace(ctx)) => NamespaceOrWarehouseAPIContext::Namespace(ctx
@@ -333,7 +377,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let mut request = request;
         request.properties = Some(namespace_props.into());
 
-        let mut t = C::Transaction::begin_write(state.v1_state.catalog).await?;
+        let catalog_state = state.v1_state.catalog.clone();
+        let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
         let r = C::create_namespace(warehouse_id, namespace_id, request, t.transaction()).await?;
         // Insert idempotency key in the same transaction — atomic with the mutation.
         if let Some(ref key) = idempotency_key
@@ -381,14 +426,33 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         t.commit().await?;
 
         // Held across the create event below, which consumes the context.
-        let grant_dispatcher = event_ctx.dispatcher().clone();
-        let grant_request_metadata = event_ctx.request_metadata().clone();
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata().clone();
+
+        if crate::audit::enabled() {
+            emit_namespace_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::NamespaceCreated,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_namespace(
+                        warehouse.as_ref(),
+                        r.namespace.as_ref(),
+                    ),
+                    previous: None,
+                    requested: None,
+                },
+                "Namespace created",
+            )
+            .await;
+        }
 
         event_ctx.emit_namespace_created_async(r.clone());
 
         emit_bootstrap_grants_async(
-            &grant_dispatcher,
-            grant_request_metadata,
+            &dispatcher,
+            request_metadata,
             bootstrap_grants,
             ResourceSnapshotRecord::from_namespace(warehouse.as_ref(), r.namespace.as_ref()),
         );
@@ -563,7 +627,15 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             event_ctx.action().clone(),
         )
         .await;
-        let (event_ctx, namespace) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, namespace) =
+            event_ctx.record_authorization_result_with_identity(authz_result, |namespace| {
+                vec![IdentitySnapshotRecord::Resource(
+                    ResourceSnapshotRecord::from_namespace_hierarchy_arc(
+                        namespace.warehouse(),
+                        namespace.namespace(),
+                    ),
+                )]
+            })?;
         let authorizer = state.v1_state.authz;
         // Namespaces have no soft-deleted state, so a recursive delete hard-deletes every
         // tabular below, dropped ones included.
@@ -577,6 +649,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             .await?;
         }
         let (warehouse, namespace) = namespace.into_parts();
+        let pre_delete_snapshot =
+            ResourceSnapshotRecord::from_namespace_hierarchy_arc(&warehouse, &namespace);
 
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse: warehouse.clone(),
@@ -584,8 +658,9 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         });
 
         //  ------------------- BUSINESS LOGIC -------------------
+        let catalog_state = state.v1_state.catalog.clone();
         let namespace_id = namespace.namespace_id();
-        let t = WriteTransaction::<C>::begin(state.v1_state.catalog).await?;
+        let t = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
         let namespace_locations = if flags.recursive {
             // recursive drop commits its own transaction
             try_recursive_drop::<_, C>(
@@ -610,6 +685,23 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             )
             .await?
         };
+
+        let dispatcher = event_ctx.dispatcher().clone();
+        if crate::audit::enabled() {
+            emit_namespace_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::NamespaceDeleted,
+                ResourceChangeContextRecord {
+                    resource: pre_delete_snapshot,
+                    previous: None,
+                    requested: None,
+                },
+                "Namespace deleted",
+            )
+            .await;
+        }
 
         event_ctx.emit_namespace_dropped_async();
 
@@ -710,17 +802,25 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         .await
         .map(NamespaceDecisionScope::into_parts);
 
-        let (event_ctx, (warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) = event_ctx
+            .record_authorization_result_with_identity(
+                authz_result,
+                |(warehouse, namespace): &(ArcResolvedWarehouse, NamespaceHierarchy)| {
+                    vec![IdentitySnapshotRecord::Resource(
+                        ResourceSnapshotRecord::from_namespace_hierarchy_arc(warehouse, namespace),
+                    )]
+                },
+            )?;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,
         });
 
         //  ------------------- BUSINESS LOGIC -------------------
+        let catalog_state = state.v1_state.catalog.clone();
         let namespace_id = event_ctx.resolved().namespace.namespace_id();
 
-        let mut t = WriteTransaction::<C>::begin(state.v1_state.catalog).await?;
+        let mut t = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
         let outcome =
             C::update_namespace_properties(warehouse_id, namespace_id, &updates, &removals, &mut t)
                 .await?;
@@ -752,7 +852,30 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
 
         t.commit().await?;
 
+        let changed = !(r.updated.is_empty() && r.removed.is_empty());
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
+        let resource = ResourceSnapshotRecord::from_namespace(
+            event_ctx.resolved().warehouse.as_ref(),
+            outcome.namespace.namespace.as_ref(),
+        );
         event_ctx.emit_namespace_properties_updated_async(outcome.namespace, Arc::new(r.clone()));
+
+        if changed && crate::audit::enabled() {
+            emit_namespace_operation::<C>(
+                &dispatcher,
+                catalog_state,
+                request_metadata.as_ref(),
+                AuditOperation::NamespaceUpdated,
+                ResourceChangeContextRecord {
+                    resource,
+                    previous: None,
+                    requested: None,
+                },
+                "Namespace updated",
+            )
+            .await;
+        }
 
         Ok(r)
     }

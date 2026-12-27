@@ -7,8 +7,12 @@ use super::{ApiServer, ProtectionResponse};
 use crate::{
     WarehouseId,
     api::{ApiContext, RequestMetadata, Result},
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord, ResourceSnapshotRecord,
+    },
     server::{
-        namespace::validate_namespace_ident_creation, tabular::destination_namespace_changed,
+        namespace::{emit_namespace_operation, validate_namespace_ident_creation},
+        tabular::destination_namespace_changed,
     },
     service::{
         ArcResolvedWarehouse, COMMIT_STATE_UNKNOWN_ERROR_TYPE, CachePolicy, CatalogNamespaceOps,
@@ -16,7 +20,7 @@ use crate::{
         ResolvedWarehouse, SecretStore, State, WriteTransaction,
         authz::{
             AuthZError, Authorizer, AuthzNamespaceOps, CatalogNamespaceAction,
-            DecidedNamespaceDestination, NamespaceParent, require_namespace_move,
+            DecidedNamespaceDestination, NamespaceParent, ResourceType, require_namespace_move,
         },
         events::{APIEventContext, DecidedAuthorization, context::ResolvedNamespace},
         is_same_namespace_path_ignoring_ascii_case,
@@ -80,6 +84,21 @@ async fn authorize_namespace_move<A: Authorizer + Clone, C: CatalogStore, S: Sec
         let (warehouse, namespace) = namespace.into_parts();
         (warehouse, namespace, destination)
     }))
+}
+
+/// Requested destination snapshot for a namespace move: the path the request spelled, with the
+/// moved namespace's id and the destination warehouse.
+fn destination_snapshot(
+    warehouse: &ResolvedWarehouse,
+    namespace_id: NamespaceId,
+    destination: &NamespaceIdent,
+) -> ResourceSnapshotRecord {
+    ResourceSnapshotRecord::new(ResourceType::Namespace)
+        .with_resource_id(namespace_id.to_string())
+        .with_warehouse(warehouse.warehouse_id)
+        .with_warehouse_name(warehouse.name.clone())
+        .with_namespace(destination.as_ref().to_vec())
+        .with_namespace_id(namespace_id)
 }
 
 /// Fail a move that the store carried out from or into another place than the one it was
@@ -295,15 +314,23 @@ where
             Ok::<_, AuthZError>(namespace.into_parts())
         }
         .await;
-        let (event_ctx, (warehouse, namespace)) =
-            event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, (warehouse, namespace)) = event_ctx
+            .record_authorization_result_with_identity(
+                authz_result,
+                |(warehouse, namespace): &(ArcResolvedWarehouse, NamespaceHierarchy)| {
+                    vec![IdentitySnapshotRecord::Resource(
+                        ResourceSnapshotRecord::from_namespace_hierarchy_arc(warehouse, namespace),
+                    )]
+                },
+            )?;
+        let changed = namespace.namespace.is_protected() != protected_request;
         let event_ctx = event_ctx.resolve(ResolvedNamespace {
             warehouse,
             namespace: namespace.namespace,
         });
 
         // ------------------- BUSINESS LOGIC -------------------
-        let mut t = WriteTransaction::<C>::begin(state_catalog).await?;
+        let mut t = WriteTransaction::<C>::begin(state_catalog.clone()).await?;
         tracing::debug!(
             "Setting protection status for namespace: {:?} to {protected_request}",
             namespace_id
@@ -313,7 +340,29 @@ where
                 .await?;
         t.commit().await?;
 
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
+        let resource = ResourceSnapshotRecord::from_namespace(
+            event_ctx.resolved().warehouse.as_ref(),
+            status.namespace.as_ref(),
+        );
         event_ctx.emit_namespace_protection_set(protected_request, status.clone());
+
+        if changed && crate::audit::enabled() {
+            emit_namespace_operation::<C>(
+                &dispatcher,
+                state_catalog,
+                request_metadata.as_ref(),
+                AuditOperation::NamespaceUpdated,
+                ResourceChangeContextRecord {
+                    resource,
+                    previous: None,
+                    requested: None,
+                },
+                "Namespace updated",
+            )
+            .await;
+        }
 
         let protected = status.namespace.protected;
         let updated_at = status.namespace.updated_at;
@@ -406,8 +455,26 @@ where
             force,
         )
         .await;
-        let (event_ctx, (warehouse, namespace, decided_destination)) =
-            event_ctx.record_decided_authorization(decided)?;
+        let (event_ctx, (warehouse, namespace, decided_destination)) = event_ctx
+            .record_decided_authorization_with_identity(
+                decided,
+                |(warehouse, source, _dest): &(
+                    ArcResolvedWarehouse,
+                    NamespaceHierarchy,
+                    DecidedNamespaceDestination,
+                )| {
+                    vec![
+                        IdentitySnapshotRecord::Resource(
+                            ResourceSnapshotRecord::from_namespace_hierarchy_arc(warehouse, source),
+                        ),
+                        IdentitySnapshotRecord::Resource(destination_snapshot(
+                            warehouse.as_ref(),
+                            namespace_id,
+                            &destination,
+                        )),
+                    ]
+                },
+            )?;
 
         // ------------------- STORAGE LAYOUT -------------------
         // `canonical_ident`, not `requested_namespace_ident`: the latter carries the casing of
@@ -423,7 +490,7 @@ where
 
         // ------------------- BUSINESS LOGIC -------------------
         // Detach-then-commit-then-attach; see this method's docs for why that order.
-        let mut t = WriteTransaction::<C>::begin(state_catalog).await?;
+        let mut t = WriteTransaction::<C>::begin(state_catalog.clone()).await?;
         let moved =
             C::move_namespace(warehouse_id, namespace_id, &destination, force, &mut t).await?;
         ensure_moved_as_decided(&moved, namespace.canonical_ident(), &decided_destination)?;
@@ -499,6 +566,31 @@ where
                     tracing::error!(?e, "Failed to move namespace in authorizer: {}", e.error);
                 })
                 .ok();
+        }
+
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
+        if !moved.is_noop() && crate::audit::enabled() {
+            let warehouse = event_ctx.resolved().warehouse.as_ref();
+            let previous = ResourceSnapshotRecord::from_namespace_hierarchy(warehouse, &namespace);
+            let resource = ResourceSnapshotRecord::from_namespace(
+                warehouse,
+                moved.namespace.namespace.as_ref(),
+            );
+            let requested = destination_snapshot(warehouse, namespace_id, &destination);
+            emit_namespace_operation::<C>(
+                &dispatcher,
+                state_catalog,
+                request_metadata.as_ref(),
+                AuditOperation::NamespaceMoved,
+                ResourceChangeContextRecord {
+                    resource,
+                    previous: Some(previous),
+                    requested: Some(requested),
+                },
+                "Namespace moved",
+            )
+            .await;
         }
 
         // The commit evicted the pre-move path; listeners cache the moved namespace.

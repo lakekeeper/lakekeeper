@@ -6,13 +6,15 @@
 //! `include_role_source_id = true`). Capture is thread-local, so every test runs on the
 //! current-thread runtime `sqlx::test` provides.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use iceberg::{
     NamespaceIdent, TableIdent,
     spec::{FormatVersion, NestedField, PrimitiveType, Schema, Type, UnboundPartitionSpec},
 };
-use iceberg_ext::catalog::rest::{CreateNamespaceRequest, CreateTableRequest};
+use iceberg_ext::catalog::rest::{
+    CreateNamespaceRequest, CreateTableRequest, UpdateNamespacePropertiesRequest,
+};
 use lakekeeper::{
     ProjectId, WarehouseId,
     api::{
@@ -21,7 +23,7 @@ use lakekeeper::{
             types::Prefix,
             v1::{
                 DropParams, NamespaceParameters, TableParameters,
-                namespace::NamespaceService as _,
+                namespace::{NamespaceDropFlags, NamespaceService as _},
                 tables::{DataAccess, TablesService as _},
             },
         },
@@ -29,6 +31,7 @@ use lakekeeper::{
             ApiServer, DeleteWarehouseQuery,
             check::{RoleAssignee, UserOrRole},
             grant::{ApplyGrantsRequest, GrantEntry, RevokeSubtreeGrantsRequest, Service as _},
+            namespace::{MoveNamespaceRequest, NamespaceManagementService as _},
             project::{CreateProjectRequest, RenameProjectRequest, Service as _},
             role::{CreateRoleRequest, Role, Service as _},
             role_membership::{AddRoleMembersRequest, RoleMemberRef, RoleMemberType, Service as _},
@@ -1819,4 +1822,391 @@ async fn set_warehouse_managed_by_has_no_attempt_identities_and_records_post_sta
     );
     assert!(updated["context"].get("previous").is_none());
     assert!(updated["context"].get("requested").is_none());
+}
+
+fn namespace_snapshot(
+    warehouse_id: WarehouseId,
+    warehouse_name: &str,
+    namespace_id: NamespaceId,
+    namespace: &[&str],
+) -> Value {
+    json!({
+        "resource_type": "namespace",
+        "resource_id": namespace_id.to_string(),
+        "warehouse_id": warehouse_id.to_string(),
+        "warehouse_name": warehouse_name,
+        "namespace": namespace,
+        "namespace_id": namespace_id.to_string(),
+        "full_name": format!("{}.{}", warehouse_name, namespace.join(".")),
+    })
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_namespace_emits_namespace_created_with_components(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    fx.listen().await;
+
+    let root = NamespaceIdent::from_strs(["sales"]).unwrap();
+    CatalogServer::create_namespace(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        CreateNamespaceRequest {
+            namespace: root.clone(),
+            properties: None,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("creator")),
+    )
+    .await
+    .unwrap();
+    let root_id =
+        PostgresBackend::get_namespace(fx.warehouse_id, root, fx.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .namespace_id();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "create_namespace");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([warehouse_snapshot(fx.warehouse_id, &fx.warehouse_name)])
+    );
+
+    let created = operation_record(&records, "namespace_created");
+    assert_eq!(created["record_type"], "operation");
+    assert_eq!(created["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "namespace_created"),
+        "Namespace created"
+    );
+    let root_id_string = root_id.to_string();
+    assert_eq!(
+        created["context"]["resource"],
+        json!({
+            "resource_type": "namespace",
+            "resource_id": root_id_string,
+            "warehouse_id": fx.warehouse_id.to_string(),
+            "warehouse_name": fx.warehouse_name,
+            "namespace": ["sales"],
+            "namespace_id": root_id_string,
+            "full_name": format!("{}.sales", fx.warehouse_name),
+        })
+    );
+    assert!(created["context"]["resource"].get("name").is_none());
+    assert!(created["context"].get("previous").is_none());
+    assert!(created["context"].get("requested").is_none());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let child = NamespaceIdent::from_strs(["sales", "2026"]).unwrap();
+    CatalogServer::create_namespace(
+        Some(Prefix::from(fx.warehouse_id.to_string())),
+        CreateNamespaceRequest {
+            namespace: child.clone(),
+            properties: None,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("creator")),
+    )
+    .await
+    .unwrap();
+    let child_id =
+        PostgresBackend::get_namespace(fx.warehouse_id, child, fx.ctx.v1_state.catalog.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .namespace_id();
+
+    let records = fx.logs.wait_for_count(4).await;
+    assert_eq!(records.len(), 4);
+    let child_records = &records[2..];
+    let authz = authz_record(child_records, "create_namespace");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([namespace_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            root_id,
+            &["sales"],
+        )])
+    );
+
+    let created = operation_record(child_records, "namespace_created");
+    assert_eq!(created["record_type"], "operation");
+    assert_eq!(
+        created["context"]["resource"],
+        namespace_snapshot(
+            fx.warehouse_id,
+            &fx.warehouse_name,
+            child_id,
+            &["sales", "2026"],
+        )
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn move_namespace_records_previous_resource_and_requested(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    fx.create_namespace(&["archive"]).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    fx.listen().await;
+
+    Server::move_namespace(
+        sales_id,
+        fx.warehouse_id,
+        MoveNamespaceRequest {
+            destination: NamespaceIdent::from_strs(["archive", "sales"]).unwrap(),
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("mover")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "move");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([
+            namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"],),
+            namespace_snapshot(
+                fx.warehouse_id,
+                &fx.warehouse_name,
+                sales_id,
+                &["archive", "sales"],
+            ),
+        ])
+    );
+
+    let moved = operation_record(&records, "namespace_moved");
+    assert_eq!(moved["record_type"], "operation");
+    assert_eq!(moved["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "namespace_moved"),
+        "Namespace moved"
+    );
+    let previous = namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]);
+    let resource = namespace_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        sales_id,
+        &["archive", "sales"],
+    );
+    assert_eq!(moved["context"]["previous"], previous);
+    assert_eq!(moved["context"]["resource"], resource);
+    assert_eq!(moved["context"]["requested"], resource);
+    assert_eq!(
+        moved["context"]["requested"]["resource_id"],
+        sales_id.to_string()
+    );
+    assert_eq!(
+        moved["context"]["resource"]["full_name"],
+        format!("{}.archive.sales", fx.warehouse_name)
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn move_namespace_to_the_same_path_is_a_noop(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let sales_id = fx.create_namespace(&["sales"]).await;
+    fx.listen().await;
+
+    Server::move_namespace(
+        sales_id,
+        fx.warehouse_id,
+        MoveNamespaceRequest {
+            destination: NamespaceIdent::from_strs(["sales"]).unwrap(),
+            force: false,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("mover")),
+    )
+    .await
+    .unwrap();
+
+    fx.logs.wait_for_count(1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "a move to the current path must emit only the authorization record: {records:#?}"
+    );
+    let authz = authz_record(&records, "move");
+    assert_eq!(authz["decision"], "allowed");
+    let snapshot = namespace_snapshot(fx.warehouse_id, &fx.warehouse_name, sales_id, &["sales"]);
+    assert_eq!(authz["identities"], json!([snapshot.clone(), snapshot]));
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn drop_namespace_records_the_pre_delete_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let namespace_id = fx.create_namespace(&["sales"]).await;
+    fx.listen().await;
+
+    CatalogServer::drop_namespace(
+        NamespaceParameters {
+            prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+            namespace: NamespaceIdent::from_strs(["sales"]).unwrap(),
+        },
+        NamespaceDropFlags::default(),
+        fx.ctx.clone(),
+        fx.caller(&user("dropper")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let snapshot = namespace_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        namespace_id,
+        &["sales"],
+    );
+    let authz = authz_record(&records, "delete");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([snapshot]));
+
+    let deleted = operation_record(&records, "namespace_deleted");
+    assert_eq!(deleted["record_type"], "operation");
+    assert_eq!(deleted["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "namespace_deleted"),
+        "Namespace deleted"
+    );
+    assert_eq!(deleted["context"]["resource"], snapshot);
+    assert!(deleted["context"].get("previous").is_none());
+    assert!(deleted["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn namespace_updates_emit_only_on_change(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let namespace_id = fx.create_namespace(&["sales"]).await;
+    fx.listen().await;
+
+    let parameters = || NamespaceParameters {
+        prefix: Some(Prefix::from(fx.warehouse_id.to_string())),
+        namespace: NamespaceIdent::from_strs(["sales"]).unwrap(),
+    };
+    let update_request = || UpdateNamespacePropertiesRequest {
+        removals: None,
+        updates: Some(HashMap::from([("owner".to_string(), "data".to_string())])),
+    };
+    let snapshot = namespace_snapshot(
+        fx.warehouse_id,
+        &fx.warehouse_name,
+        namespace_id,
+        &["sales"],
+    );
+
+    let response = CatalogServer::update_namespace_properties(
+        parameters(),
+        update_request(),
+        fx.ctx.clone(),
+        fx.caller(&user("updater")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.updated, vec!["owner".to_string()]);
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "update_properties");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    assert_eq!(
+        authz["actions"][0]["updated_properties"],
+        json!({"owner": "data"})
+    );
+    assert_eq!(authz["actions"][0]["removed_properties"], json!([]));
+    let updated = operation_record(&records, "namespace_updated");
+    assert_eq!(updated["record_type"], "operation");
+    assert_eq!(updated["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "namespace_updated"),
+        "Namespace updated"
+    );
+    assert_eq!(updated["context"]["resource"], snapshot);
+    assert!(updated["context"].get("previous").is_none());
+    assert!(updated["context"].get("requested").is_none());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    CatalogServer::update_namespace_properties(
+        parameters(),
+        update_request(),
+        fx.ctx.clone(),
+        fx.caller(&user("updater")),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(3).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        3,
+        "repeating an unchanged property update must emit only the authorization record: \
+         {records:#?}"
+    );
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "namespace_updated")
+        .len(),
+        1
+    );
+
+    Server::set_namespace_protection(
+        namespace_id,
+        fx.warehouse_id,
+        false,
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    fx.logs.wait_for_count(4).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        4,
+        "repeating the current protection value must emit only the authorization record: \
+         {records:#?}"
+    );
+    assert_eq!(
+        records_for(&records, |record| record["operation"]
+            == "namespace_updated")
+        .len(),
+        1
+    );
+
+    Server::set_namespace_protection(
+        namespace_id,
+        fx.warehouse_id,
+        true,
+        fx.ctx.clone(),
+        fx.caller(&user("modifier")),
+    )
+    .await
+    .unwrap();
+    let records = fx.logs.wait_for_count(6).await;
+    assert_eq!(records.len(), 6);
+    let authz = authz_record(&records, "set_protection");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(authz["identities"], json!([snapshot]));
+    let updated_records = records_for(&records, |record| {
+        record["operation"] == "namespace_updated"
+    });
+    assert_eq!(updated_records.len(), 2);
+    assert_eq!(updated_records[1]["record_type"], "operation");
+    assert_eq!(updated_records[1]["outcome"], "success");
+    assert_eq!(updated_records[1]["context"]["resource"], snapshot);
+    assert!(updated_records[1]["context"].get("previous").is_none());
+    assert!(updated_records[1]["context"].get("requested").is_none());
 }
