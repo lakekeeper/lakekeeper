@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM tabular\n            WHERE warehouse_id = $1 AND tabular_id = ANY($2::uuid[])\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "41e3ede5672d534af92c9d5baa8acb507fae6e8ba83798a0f2ec8a0bdb693e4b"
+}

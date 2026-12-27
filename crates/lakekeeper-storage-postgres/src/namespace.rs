@@ -8,7 +8,10 @@ use iceberg::TableIdent;
 use itertools::izip;
 use lakekeeper::{
     CONFIG, ProjectId, WarehouseId,
-    api::iceberg::v1::{PaginatedMapping, PaginationQuery, namespace::NamespaceDropFlags},
+    api::{
+        iceberg::v1::{PaginatedMapping, PaginationQuery, namespace::NamespaceDropFlags},
+        management::v1::DeleteKind,
+    },
     server::namespace::MAX_NAMESPACE_DEPTH,
     service::{
         CatalogBackendError, CatalogCreateNamespaceError, CatalogGetNamespaceError,
@@ -18,15 +21,16 @@ use lakekeeper::{
         CreateNamespaceRequest, DatabaseIntegrityError, DeletedNamespace, DroppedTabular,
         DroppedTabularState, InternalParseLocationError, InvalidNamespaceIdentifier,
         ListDeletedNamespacesError, ListNamespacesQuery, MovedNamespace, Namespace,
-        NamespaceAlreadyExists, NamespaceAncestorNotLive, NamespaceBusy,
-        NamespaceCannotMoveIntoSelf, NamespaceDeletionBatchId, NamespaceDeletionBatchState,
-        NamespaceDropInfo, NamespaceDropOutcome, NamespaceExpired, NamespaceHasChildren,
+        NamespaceAlreadyExists, NamespaceAncestorNotLive, NamespaceBatchClaim, NamespaceBusy,
+        NamespaceCannotMoveIntoSelf, NamespaceDeletionBatch, NamespaceDeletionBatchId,
+        NamespaceDeletionBatchState, NamespaceDropInfo, NamespaceDropOutcome, NamespaceExpired,
+        NamespaceExpiryOutcome, NamespaceExpiryTargets, NamespaceHasChildren,
         NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent, NamespaceIdentOrId,
         NamespaceNameTaken, NamespaceNotEmpty, NamespaceNotFound,
-        NamespacePropertiesSerializationError, NamespaceProtected, NamespaceReconcileRow,
-        NamespaceRowScope, NamespaceWithParent, Result, SerializationError, SoftDropNamespaceInfo,
-        TabularId, UndropNamespacesError, UndropNamespacesInfo, UndroppedNamespaceBatch,
-        UpdatedNamespaceProperties, WarehouseIdNotFound,
+        NamespacePropertiesSerializationError, NamespaceProtected, NamespacePurgeJob,
+        NamespaceReconcileRow, NamespaceRowScope, NamespaceWithParent, Result, SerializationError,
+        SoftDropNamespaceInfo, TabularId, UndropNamespacesError, UndropNamespacesInfo,
+        UndroppedNamespaceBatch, UpdatedNamespaceProperties, WarehouseIdNotFound,
         storage::join_location,
         tasks::{ScheduleTaskMetadata, TaskEntity, TaskId, TaskInput, TaskQueueName},
     },
@@ -1433,12 +1437,12 @@ pub(crate) async fn drop_namespace_with_batches(
     drop_locked_namespace(warehouse_id, namespace_id, flags, transaction).await
 }
 
-/// Bounds each lock statement of a namespace drop. `lock_timeout` would not: it counts each wait
-/// separately, and new creates keep joining the key share lock the drop waits for. 3 s lets slow
-/// creates finish; a lock held longer fails that statement and the drop answers `NamespaceBusy`.
-/// Each retry round only reveals rows created at a deeper namespace level, so the loop is bounded
-/// by the namespace depth limit.
-const SET_DROP_LOCK_TIMEOUT: &str = "SET LOCAL statement_timeout = '3s'";
+/// Bounds each lock statement of a namespace drop, undrop, claim or expiry. `lock_timeout` would
+/// not: it counts each wait separately, and new creates keep joining the key share lock the drop
+/// waits for. 3 s lets slow creates finish; a lock held longer fails that statement and the
+/// operation fails for retry. Each retry round of a hard drop only reveals rows created at a
+/// deeper namespace level, so that loop is bounded by the namespace depth limit.
+const SET_NAMESPACE_LOCK_TIMEOUT: &str = "SET LOCAL statement_timeout = '3s'";
 
 /// Locks the deletion batches of the subtree, the namespace rows in `(depth, namespace_id)`
 /// order, their tabulars in id order and their soft-deletion tasks, so that nothing can be added
@@ -1451,7 +1455,7 @@ async fn lock_subtree_for_hard_drop(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> std::result::Result<(), CatalogNamespaceDropError> {
     let busy = |e| map_drop_lock_error(e, warehouse_id, namespace_id);
-    sqlx::query(SET_DROP_LOCK_TIMEOUT)
+    sqlx::query(SET_NAMESPACE_LOCK_TIMEOUT)
         .execute(&mut **transaction)
         .await
         .map_err(DBErrorHandler::into_catalog_backend_error)?;
@@ -2049,7 +2053,7 @@ async fn lock_live_subtree_for_soft_drop(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> std::result::Result<(), CatalogNamespaceDropError> {
     let busy = |e| map_drop_lock_error(e, warehouse_id, namespace_id);
-    sqlx::query(SET_DROP_LOCK_TIMEOUT)
+    sqlx::query(SET_NAMESPACE_LOCK_TIMEOUT)
         .execute(&mut **transaction)
         .await
         .map_err(DBErrorHandler::into_catalog_backend_error)?;
@@ -2589,7 +2593,7 @@ pub(crate) async fn lock_namespace_deletion_batches(
     }
     let busy_namespace = busy_namespace.into();
     let ids: Vec<Uuid> = batch_ids.iter().map(|id| **id).collect();
-    sqlx::query(SET_DROP_LOCK_TIMEOUT)
+    sqlx::query(SET_NAMESPACE_LOCK_TIMEOUT)
         .execute(&mut **transaction)
         .await
         .map_err(DBErrorHandler::into_catalog_backend_error)?;
@@ -2655,7 +2659,7 @@ pub(crate) async fn lock_undrop_members(
         return Ok(LockedUndropMembers::default());
     }
     let busy_namespace = NamespaceIdentOrId::Id(batches[0].root_namespace_id);
-    sqlx::query(SET_DROP_LOCK_TIMEOUT)
+    sqlx::query(SET_NAMESPACE_LOCK_TIMEOUT)
         .execute(&mut **transaction)
         .await
         .map_err(DBErrorHandler::into_catalog_backend_error)?;
@@ -2858,7 +2862,7 @@ async fn validate_undrop_batch_ancestor(
         Some(*id)
     } else {
         let busy_namespace = NamespaceIdentOrId::Name(plan.root_ident.clone());
-        sqlx::query(SET_DROP_LOCK_TIMEOUT)
+        sqlx::query(SET_NAMESPACE_LOCK_TIMEOUT)
             .execute(&mut **transaction)
             .await
             .map_err(DBErrorHandler::into_catalog_backend_error)?;
@@ -3184,6 +3188,644 @@ pub(crate) async fn undrop_namespaces(
     .await?;
     info.live_targets = live_targets;
     Ok(info)
+}
+
+#[derive(Debug)]
+struct NamespaceDeletionBatchRow {
+    batch_id: Uuid,
+    root_namespace_id: Uuid,
+    root_parent_namespace_id: Option<Uuid>,
+    deleted_at: chrono::DateTime<chrono::Utc>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    purge: bool,
+    state: String,
+    task_id: Option<Uuid>,
+    due: bool,
+}
+
+impl NamespaceDeletionBatchRow {
+    fn into_batch(
+        self,
+        warehouse_id: WarehouseId,
+    ) -> std::result::Result<NamespaceDeletionBatch, CatalogBackendError> {
+        let state = match self.state.as_str() {
+            "pending" => NamespaceDeletionBatchState::Pending,
+            "expiring" => NamespaceDeletionBatchState::Expiring,
+            other => {
+                return Err(CatalogBackendError::new_unexpected(
+                    DatabaseIntegrityError::new(format!(
+                        "Unknown namespace deletion batch state '{other}' for batch {}.",
+                        self.batch_id
+                    )),
+                ));
+            }
+        };
+        Ok(NamespaceDeletionBatch {
+            batch_id: self.batch_id.into(),
+            warehouse_id,
+            root_namespace_id: self.root_namespace_id.into(),
+            root_parent_namespace_id: self.root_parent_namespace_id.map(Into::into),
+            deleted_at: self.deleted_at,
+            expires_at: self.expires_at,
+            purge: self.purge,
+            state,
+            task_id: self.task_id.map(TaskId::from),
+        })
+    }
+}
+
+/// Maps a lock timeout SQLSTATE from an expiry statement to a backend error so the task fails
+/// and retries.
+fn map_expiry_lock_error(error: sqlx::Error) -> CatalogBackendError {
+    let lock_code = match &error {
+        sqlx::Error::Database(db) => match db.code().as_deref() {
+            Some(code @ ("57014" | "55P03" | "40P01")) => Some(code.to_string()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let catalog_error = error.into_catalog_backend_error();
+    match lock_code {
+        Some(code) => catalog_error.append_detail(format!("SQLSTATE {code}")),
+        None => catalog_error,
+    }
+}
+
+async fn reset_expiry_statement_timeout(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<(), CatalogBackendError> {
+    sqlx::query("SET LOCAL statement_timeout = DEFAULT")
+        .execute(&mut **transaction)
+        .await
+        .map_err(map_expiry_lock_error)?;
+    Ok(())
+}
+
+fn expiry_tabular_id(tabular_id: Uuid, typ: TabularType) -> TabularId {
+    match typ {
+        TabularType::Table => TabularId::Table(tabular_id.into()),
+        TabularType::View => TabularId::View(tabular_id.into()),
+        TabularType::GenericTable => TabularId::GenericTable(tabular_id.into()),
+    }
+}
+
+fn empty_expiry_outcome() -> NamespaceExpiryOutcome {
+    NamespaceExpiryOutcome {
+        finalized: false,
+        namespace_locations: Vec::new(),
+        purge_jobs: Vec::new(),
+    }
+}
+
+/// Moves a due pending namespace deletion batch to `expiring` and returns it.
+pub(crate) async fn claim_namespace_deletion_batch(
+    warehouse_id: WarehouseId,
+    batch_id: NamespaceDeletionBatchId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<NamespaceBatchClaim, CatalogBackendError> {
+    sqlx::query(SET_NAMESPACE_LOCK_TIMEOUT)
+        .execute(&mut **transaction)
+        .await
+        .map_err(map_expiry_lock_error)?;
+    loop {
+        let claimed = sqlx::query_as!(
+            NamespaceDeletionBatchRow,
+            r#"
+            UPDATE namespace_deletion_batch
+            SET state = 'expiring'
+            WHERE warehouse_id = $1 AND batch_id = $2
+                AND state = 'pending' AND expires_at <= now()
+            RETURNING
+                batch_id,
+                root_namespace_id,
+                root_parent_namespace_id,
+                deleted_at,
+                expires_at,
+                purge,
+                state,
+                task_id,
+                expires_at <= now() AS "due!"
+            "#,
+            *warehouse_id,
+            *batch_id,
+        )
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(map_expiry_lock_error)?;
+        if let Some(row) = claimed {
+            reset_expiry_statement_timeout(transaction).await?;
+            return Ok(NamespaceBatchClaim::Claimed(row.into_batch(warehouse_id)?));
+        }
+
+        let row = sqlx::query_as!(
+            NamespaceDeletionBatchRow,
+            r#"
+            SELECT
+                batch_id,
+                root_namespace_id,
+                root_parent_namespace_id,
+                deleted_at,
+                expires_at,
+                purge,
+                state,
+                task_id,
+                expires_at <= now() AS "due!"
+            FROM namespace_deletion_batch
+            WHERE warehouse_id = $1 AND batch_id = $2
+            "#,
+            *warehouse_id,
+            *batch_id,
+        )
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(map_expiry_lock_error)?;
+        let Some(row) = row else {
+            reset_expiry_statement_timeout(transaction).await?;
+            return Ok(NamespaceBatchClaim::Gone);
+        };
+        let due = row.due;
+        let batch = row.into_batch(warehouse_id)?;
+        match (batch.state, due) {
+            (NamespaceDeletionBatchState::Expiring, _) => {
+                reset_expiry_statement_timeout(transaction).await?;
+                return Ok(NamespaceBatchClaim::AlreadyExpiring);
+            }
+            (NamespaceDeletionBatchState::Pending, true) => {}
+            (NamespaceDeletionBatchState::Pending, false) => {
+                reset_expiry_statement_timeout(transaction).await?;
+                return Ok(NamespaceBatchClaim::NotDue);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ExpiryTabularIdRow {
+    tabular_id: Uuid,
+    typ: TabularType,
+}
+
+/// Reads the batch and the namespace and tabular rows its expiry tears down.
+pub(crate) async fn read_namespace_expiry_targets(
+    warehouse_id: WarehouseId,
+    batch_id: NamespaceDeletionBatchId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<Option<NamespaceExpiryTargets>, CatalogBackendError> {
+    let batch_row = sqlx::query_as!(
+        NamespaceDeletionBatchRow,
+        r#"
+        SELECT
+            batch_id,
+            root_namespace_id,
+            root_parent_namespace_id,
+            deleted_at,
+            expires_at,
+            purge,
+            state,
+            task_id,
+            expires_at <= now() AS "due!"
+        FROM namespace_deletion_batch
+        WHERE warehouse_id = $1 AND batch_id = $2
+        "#,
+        *warehouse_id,
+        *batch_id,
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    let Some(batch_row) = batch_row else {
+        return Ok(None);
+    };
+    let batch = batch_row.into_batch(warehouse_id)?;
+
+    let namespace_ids = sqlx::query_scalar!(
+        r#"
+        SELECT namespace_id
+        FROM namespace
+        WHERE warehouse_id = $1 AND deletion_batch_id = $2
+        ORDER BY array_length(namespace_name, 1), namespace_id
+        "#,
+        *warehouse_id,
+        *batch_id,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?
+    .into_iter()
+    .map(NamespaceId::from)
+    .collect::<Vec<_>>();
+
+    let batch_tabular_ids = sqlx::query_as!(
+        ExpiryTabularIdRow,
+        r#"
+        SELECT tabular_id, typ AS "typ: TabularType"
+        FROM tabular
+        WHERE warehouse_id = $1 AND deletion_batch_id = $2
+        ORDER BY tabular_id
+        "#,
+        *warehouse_id,
+        *batch_id,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?
+    .into_iter()
+    .map(|row| expiry_tabular_id(row.tabular_id, row.typ))
+    .collect::<Vec<_>>();
+
+    let namespace_uuids: Vec<Uuid> = namespace_ids.iter().map(|id| **id).collect();
+    let swept_tabular_ids = if namespace_uuids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as!(
+            ExpiryTabularIdRow,
+            r#"
+            SELECT tabular_id, typ AS "typ: TabularType"
+            FROM tabular
+            WHERE warehouse_id = $1
+                AND deletion_batch_id IS NULL
+                AND deleted_at IS NOT NULL
+                AND namespace_id = ANY($2::uuid[])
+            ORDER BY tabular_id
+            "#,
+            *warehouse_id,
+            &namespace_uuids,
+        )
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?
+        .into_iter()
+        .map(|row| expiry_tabular_id(row.tabular_id, row.typ))
+        .collect::<Vec<_>>()
+    };
+
+    Ok(Some(NamespaceExpiryTargets {
+        batch,
+        namespace_ids,
+        batch_tabular_ids,
+        swept_tabular_ids,
+    }))
+}
+
+#[derive(Debug)]
+struct ExpiryNamespaceRow {
+    namespace_id: Uuid,
+    location: Option<String>,
+}
+
+#[derive(Debug)]
+struct ExpiryTabularRow {
+    tabular_id: Uuid,
+    name: String,
+    namespace_name: Vec<String>,
+    fs_protocol: String,
+    fs_location: String,
+    typ: TabularType,
+    deletion_batch_id: Option<Uuid>,
+}
+
+#[derive(Debug)]
+struct SweptPayloadRow {
+    tabular_id: Uuid,
+    task_data: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SweptTabularDeletionPayload {
+    deletion_kind: DeleteKind,
+}
+
+/// A swept tabular's own task payload is the purge choice; a missing or unreadable one keeps
+/// the files.
+fn swept_payload_requests_purge(
+    payload: Option<&str>,
+    warehouse_id: WarehouseId,
+    batch_id: NamespaceDeletionBatchId,
+    tabular_id: Uuid,
+) -> bool {
+    let Some(payload) = payload else {
+        return false;
+    };
+    match serde_json::from_str::<SweptTabularDeletionPayload>(payload) {
+        Ok(parsed) => parsed.deletion_kind == DeleteKind::Purge,
+        Err(error) => {
+            tracing::debug!(
+                "Ignoring unreadable deletion payload for swept tabular {tabular_id} of namespace deletion batch {batch_id} in warehouse {warehouse_id}: {error}"
+            );
+            false
+        }
+    }
+}
+
+async fn lock_expiry_namespaces(
+    warehouse_id: WarehouseId,
+    batch_id: NamespaceDeletionBatchId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<Vec<ExpiryNamespaceRow>, CatalogBackendError> {
+    sqlx::query_as!(
+        ExpiryNamespaceRow,
+        r#"
+        SELECT
+            namespace_id,
+            namespace_properties->>'location' AS location
+        FROM namespace
+        WHERE warehouse_id = $1 AND deletion_batch_id = $2
+        ORDER BY array_length(namespace_name, 1), namespace_id
+        FOR UPDATE
+        "#,
+        *warehouse_id,
+        *batch_id,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(map_expiry_lock_error)
+}
+
+async fn lock_expiry_tabulars(
+    warehouse_id: WarehouseId,
+    batch_id: NamespaceDeletionBatchId,
+    namespace_ids: &[Uuid],
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<Vec<ExpiryTabularRow>, CatalogBackendError> {
+    sqlx::query_as!(
+        ExpiryTabularRow,
+        r#"
+        SELECT
+            t.tabular_id,
+            t.name,
+            n.namespace_name AS "namespace_name!: Vec<String>",
+            t.fs_protocol,
+            t.fs_location,
+            t.typ AS "typ: TabularType",
+            t.deletion_batch_id
+        FROM tabular t
+        INNER JOIN namespace n
+            ON n.warehouse_id = t.warehouse_id
+            AND n.namespace_id = t.namespace_id
+        WHERE t.warehouse_id = $1
+            AND (
+                t.deletion_batch_id = $2
+                OR (
+                    t.deletion_batch_id IS NULL
+                    AND t.deleted_at IS NOT NULL
+                    AND t.namespace_id = ANY($3::uuid[])
+                )
+            )
+        ORDER BY t.tabular_id
+        FOR UPDATE OF t
+        "#,
+        *warehouse_id,
+        *batch_id,
+        namespace_ids,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(map_expiry_lock_error)
+}
+
+async fn read_swept_tabular_payloads(
+    warehouse_id: WarehouseId,
+    swept_ids: &[Uuid],
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<HashMap<Uuid, Option<String>>, CatalogBackendError> {
+    if swept_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as!(
+        SweptPayloadRow,
+        r#"
+        WITH swept AS (
+            SELECT unnest($2::uuid[]) AS tabular_id
+        )
+        SELECT
+            s.tabular_id AS "tabular_id!",
+            COALESCE(
+                (SELECT t.task_data::text FROM task t
+                 WHERE t.warehouse_id = $1
+                    AND t.entity_id = s.tabular_id
+                    AND t.entity_type IN ('table', 'view', 'generic-table')
+                    AND t.queue_name IN ('soft_deletion', 'tabular_expiration')
+                 ORDER BY t.created_at DESC
+                 LIMIT 1),
+                (SELECT l.task_data::text FROM task_log l
+                 WHERE l.warehouse_id = $1
+                    AND l.entity_id = s.tabular_id
+                    AND l.entity_type IN ('table', 'view', 'generic-table')
+                    AND l.queue_name IN ('soft_deletion', 'tabular_expiration')
+                 ORDER BY l.task_created_at DESC, l.attempt DESC
+                 LIMIT 1)
+            ) AS "task_data: String"
+        FROM swept s
+        "#,
+        *warehouse_id,
+        swept_ids,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.tabular_id, row.task_data))
+        .collect())
+}
+
+fn build_namespace_purge_job(
+    row: &ExpiryTabularRow,
+    warehouse_id: WarehouseId,
+) -> std::result::Result<NamespacePurgeJob, CatalogBackendError> {
+    let namespace_ident =
+        parse_namespace_identifier_from_vec(&row.namespace_name, warehouse_id, None::<NamespaceId>)
+            .map_err(CatalogBackendError::new_unexpected)?;
+    let location = join_location(&row.fs_protocol, &row.fs_location)
+        .map_err(InternalParseLocationError::from)
+        .map_err(CatalogBackendError::new_unexpected)?;
+    Ok(NamespacePurgeJob {
+        tabular_id: expiry_tabular_id(row.tabular_id, row.typ),
+        warehouse_id,
+        ident: TableIdent::new(namespace_ident, row.name.clone()),
+        location,
+    })
+}
+
+fn build_expiry_purge_jobs(
+    batch: &NamespaceDeletionBatch,
+    batch_id: NamespaceDeletionBatchId,
+    tabulars: &[ExpiryTabularRow],
+    swept_payloads: &HashMap<Uuid, Option<String>>,
+    warehouse_id: WarehouseId,
+) -> std::result::Result<Vec<NamespacePurgeJob>, CatalogBackendError> {
+    let mut jobs = Vec::new();
+    for row in tabulars {
+        let purges = if row.deletion_batch_id == Some(*batch_id) {
+            batch.purge
+        } else {
+            swept_payload_requests_purge(
+                swept_payloads
+                    .get(&row.tabular_id)
+                    .and_then(Option::as_deref),
+                warehouse_id,
+                batch_id,
+                row.tabular_id,
+            )
+        };
+        if purges {
+            jobs.push(build_namespace_purge_job(row, warehouse_id)?);
+        }
+    }
+    Ok(jobs)
+}
+
+fn parse_expired_namespace_locations(rows: &[ExpiryNamespaceRow]) -> Vec<(NamespaceId, Location)> {
+    rows.iter()
+        .filter_map(|row| {
+            let location = row.location.as_deref()?;
+            match Location::from_str(location) {
+                Ok(location) => Some((NamespaceId::from(row.namespace_id), location)),
+                Err(error) => {
+                    tracing::debug!(
+                        "Failed to parse location '{location}' of expired namespace {}, skipping its cleanup: {error}",
+                        row.namespace_id
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// Deletes an expired namespace deletion batch and its member rows, sweeps previously
+/// soft-deleted tabulars in its namespaces, and returns the cleanup locations and purge jobs.
+pub(crate) async fn expire_namespace_deletion_batch(
+    warehouse_id: WarehouseId,
+    batch_id: NamespaceDeletionBatchId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<NamespaceExpiryOutcome, CatalogBackendError> {
+    sqlx::query(SET_NAMESPACE_LOCK_TIMEOUT)
+        .execute(&mut **transaction)
+        .await
+        .map_err(map_expiry_lock_error)?;
+
+    let batch_row = sqlx::query_as!(
+        NamespaceDeletionBatchRow,
+        r#"
+        SELECT
+            batch_id,
+            root_namespace_id,
+            root_parent_namespace_id,
+            deleted_at,
+            expires_at,
+            purge,
+            state,
+            task_id,
+            expires_at <= now() AS "due!"
+        FROM namespace_deletion_batch
+        WHERE warehouse_id = $1 AND batch_id = $2
+        FOR UPDATE
+        "#,
+        *warehouse_id,
+        *batch_id,
+    )
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(map_expiry_lock_error)?;
+    let Some(batch_row) = batch_row else {
+        reset_expiry_statement_timeout(transaction).await?;
+        return Ok(empty_expiry_outcome());
+    };
+    let due = batch_row.due;
+    let batch = batch_row.into_batch(warehouse_id)?;
+    if batch.state == NamespaceDeletionBatchState::Pending && !due {
+        reset_expiry_statement_timeout(transaction).await?;
+        return Ok(empty_expiry_outcome());
+    }
+
+    let namespaces = lock_expiry_namespaces(warehouse_id, batch_id, transaction).await?;
+    let member_ids: Vec<Uuid> = namespaces.iter().map(|row| row.namespace_id).collect();
+    let tabulars = lock_expiry_tabulars(warehouse_id, batch_id, &member_ids, transaction).await?;
+    reset_expiry_statement_timeout(transaction).await?;
+
+    let swept_ids: Vec<Uuid> = tabulars
+        .iter()
+        .filter(|row| row.deletion_batch_id.is_none())
+        .map(|row| row.tabular_id)
+        .collect();
+    let swept_payloads = read_swept_tabular_payloads(warehouse_id, &swept_ids, transaction).await?;
+    let purge_jobs =
+        build_expiry_purge_jobs(&batch, batch_id, &tabulars, &swept_payloads, warehouse_id)?;
+    let namespace_locations = parse_expired_namespace_locations(&namespaces);
+
+    if !swept_ids.is_empty() {
+        sqlx::query!(
+            r#"
+            DELETE FROM task
+            WHERE warehouse_id = $1
+                AND entity_id = ANY($2::uuid[])
+                AND entity_type IN ('table', 'view', 'generic-table')
+                AND queue_name IN ('soft_deletion', 'tabular_expiration')
+            "#,
+            *warehouse_id,
+            &swept_ids,
+        )
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    }
+    if !member_ids.is_empty() {
+        sqlx::query!(
+            r#"
+            UPDATE view_version SET default_namespace_id = NULL
+            WHERE default_namespace_id = ANY($1)
+            "#,
+            &member_ids,
+        )
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    }
+    let tabular_ids: Vec<Uuid> = tabulars.iter().map(|row| row.tabular_id).collect();
+    if !tabular_ids.is_empty() {
+        sqlx::query!(
+            r#"
+            DELETE FROM tabular
+            WHERE warehouse_id = $1 AND tabular_id = ANY($2::uuid[])
+            "#,
+            *warehouse_id,
+            &tabular_ids,
+        )
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    }
+    if !member_ids.is_empty() {
+        sqlx::query!(
+            r#"
+            DELETE FROM namespace
+            WHERE warehouse_id = $1 AND namespace_id = ANY($2::uuid[])
+            "#,
+            *warehouse_id,
+            &member_ids,
+        )
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    }
+    sqlx::query!(
+        r#"
+        DELETE FROM namespace_deletion_batch
+        WHERE warehouse_id = $1 AND batch_id = $2
+        "#,
+        *warehouse_id,
+        *batch_id,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    Ok(NamespaceExpiryOutcome {
+        finalized: true,
+        namespace_locations,
+        purge_jobs,
+    })
 }
 
 /// Parallel arrays of the drop query, one entry per child tabular.
@@ -3691,6 +4333,274 @@ pub mod tests {
         .unwrap();
         transaction.commit().await.unwrap();
         info
+    }
+
+    async fn soft_drop_for_test_with_purge(
+        state: &CatalogState,
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        recursive: bool,
+        purge: bool,
+    ) -> SoftDropNamespaceInfo {
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let info = soft_drop_namespace(
+            warehouse_id,
+            namespace_id,
+            NamespaceDropFlags {
+                force: false,
+                purge,
+                recursive,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        info
+    }
+
+    async fn force_namespace_deletion_batch_due(
+        pool: &sqlx::PgPool,
+        batch_id: lakekeeper::service::NamespaceDeletionBatchId,
+    ) {
+        sqlx::query(
+            "UPDATE namespace_deletion_batch \
+             SET deleted_at = now() - interval '1 hour', expires_at = now() - interval '1 second' \
+             WHERE batch_id = $1",
+        )
+        .bind(*batch_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn claim_namespace_deletion_batch_for_test(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        batch_id: lakekeeper::service::NamespaceDeletionBatchId,
+    ) -> NamespaceBatchClaim {
+        let mut transaction = pool.begin().await.unwrap();
+        let claim = claim_namespace_deletion_batch(warehouse_id, batch_id, &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        claim
+    }
+
+    async fn expire_namespace_deletion_batch_for_test(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        batch_id: lakekeeper::service::NamespaceDeletionBatchId,
+    ) -> NamespaceExpiryOutcome {
+        let mut transaction = pool.begin().await.unwrap();
+        let outcome = expire_namespace_deletion_batch(warehouse_id, batch_id, &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        outcome
+    }
+
+    async fn tabular_full_location_for_test(pool: &sqlx::PgPool, tabular_id: Uuid) -> Location {
+        let (protocol, fs_location): (String, String) =
+            sqlx::query_as("SELECT fs_protocol, fs_location FROM tabular WHERE tabular_id = $1")
+                .bind(tabular_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        Location::from_str(&format!("{protocol}://{fs_location}")).unwrap()
+    }
+
+    struct ExpireBatchFixture {
+        root_id: NamespaceId,
+        child_id: NamespaceId,
+        child_ident: NamespaceIdent,
+        root_location: Location,
+        child_location: Location,
+        batch_table_id: lakekeeper::service::TableId,
+        batch_table_ident: TableIdent,
+        batch_table_location: Location,
+        batch_view_id: ViewId,
+        batch_view_location: Location,
+        kept_view_id: ViewId,
+        swept_table_id: lakekeeper::service::TableId,
+        swept_table_ident: TableIdent,
+        swept_location: Location,
+        swept_task_id: TaskId,
+    }
+
+    async fn seed_expire_batch_fixture(
+        pool: &sqlx::PgPool,
+        state: &CatalogState,
+        project_id: lakekeeper::service::ArcProjectId,
+        warehouse_id: WarehouseId,
+    ) -> ExpireBatchFixture {
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let root_ident = ident(&["expire_root"]);
+        let child_ident = ident(&["expire_root", "child"]);
+        let kept_ident = ident(&["kept"]);
+        let root_location = Location::from_str("s3://bucket/expire_root").unwrap();
+        let child_location = Location::from_str("s3://bucket/expire_root/child").unwrap();
+        let root_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &root_ident,
+            Some(HashMap::from([(
+                "location".to_string(),
+                root_location.to_string(),
+            )])),
+        )
+        .await
+        .namespace_id();
+        let child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &child_ident,
+            Some(HashMap::from([(
+                "location".to_string(),
+                child_location.to_string(),
+            )])),
+        )
+        .await
+        .namespace_id();
+        let kept_id = initialize_namespace(state.clone(), warehouse_id, &kept_ident, None)
+            .await
+            .namespace_id();
+        let batch_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(root_ident),
+            None,
+            Some("batch_table".to_string()),
+        )
+        .await;
+        let batch_table_location =
+            tabular_full_location_for_test(pool, *batch_table.table_id).await;
+        let batch_view_id = {
+            let mut transaction = pool.begin().await.unwrap();
+            let view_id = create_view_in(&mut transaction, warehouse_id, child_id, "batch_view")
+                .await
+                .unwrap();
+            transaction.commit().await.unwrap();
+            view_id
+        };
+        let batch_view_location = tabular_full_location_for_test(pool, *batch_view_id).await;
+        let kept_view_id = create_view_with_default_namespace(
+            pool,
+            warehouse_id,
+            kept_id,
+            "kept_view",
+            &child_ident,
+        )
+        .await;
+        assert_eq!(
+            stored_default_namespace_ids(pool, kept_view_id).await,
+            vec![Some(*child_id); 2]
+        );
+        let swept_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident.clone()),
+            None,
+            Some("swept_table".to_string()),
+        )
+        .await;
+        let swept_task_id = soft_delete_tabular_with_task(
+            pool,
+            project_id,
+            warehouse_id,
+            &swept_table,
+            DeleteKind::Purge,
+        )
+        .await;
+        let swept_location = tabular_full_location_for_test(pool, *swept_table.table_id).await;
+        ExpireBatchFixture {
+            root_id,
+            child_id,
+            child_ident,
+            root_location,
+            child_location,
+            batch_table_id: batch_table.table_id,
+            batch_table_ident: batch_table.table_ident,
+            batch_table_location,
+            batch_view_id,
+            batch_view_location,
+            kept_view_id,
+            swept_table_id: swept_table.table_id,
+            swept_table_ident: swept_table.table_ident,
+            swept_location,
+            swept_task_id,
+        }
+    }
+
+    fn expected_sweep_jobs(
+        fixture: &ExpireBatchFixture,
+        warehouse_id: WarehouseId,
+    ) -> Vec<NamespacePurgeJob> {
+        vec![
+            NamespacePurgeJob {
+                tabular_id: TabularId::Table(fixture.batch_table_id),
+                warehouse_id,
+                ident: fixture.batch_table_ident.clone(),
+                location: fixture.batch_table_location.clone(),
+            },
+            NamespacePurgeJob {
+                tabular_id: TabularId::View(fixture.batch_view_id),
+                warehouse_id,
+                ident: TableIdent::new(fixture.child_ident.clone(), "batch_view".to_string()),
+                location: fixture.batch_view_location.clone(),
+            },
+            NamespacePurgeJob {
+                tabular_id: TabularId::Table(fixture.swept_table_id),
+                warehouse_id,
+                ident: fixture.swept_table_ident.clone(),
+                location: fixture.swept_location.clone(),
+            },
+        ]
+    }
+
+    fn assert_expire_targets(
+        targets: &NamespaceExpiryTargets,
+        batch: &SoftDropNamespaceInfo,
+        fixture: &ExpireBatchFixture,
+        warehouse_id: WarehouseId,
+        batch_task_id: TaskId,
+    ) {
+        assert_eq!(
+            targets.batch,
+            NamespaceDeletionBatch {
+                batch_id: batch.batch_id,
+                warehouse_id,
+                root_namespace_id: fixture.root_id,
+                root_parent_namespace_id: None,
+                deleted_at: batch.deleted_at,
+                expires_at: batch.expires_at,
+                purge: true,
+                state: NamespaceDeletionBatchState::Pending,
+                task_id: Some(batch_task_id),
+            }
+        );
+        assert_eq!(
+            targets.namespace_ids,
+            vec![fixture.root_id, fixture.child_id]
+        );
+        let mut expected_batch_tabular_ids = vec![
+            TabularId::Table(fixture.batch_table_id),
+            TabularId::View(fixture.batch_view_id),
+        ];
+        expected_batch_tabular_ids.sort_by_key(|id| *id.as_ref());
+        let mut actual_batch_tabular_ids = targets.batch_tabular_ids.clone();
+        actual_batch_tabular_ids.sort_by_key(|id| *id.as_ref());
+        assert_eq!(actual_batch_tabular_ids, expected_batch_tabular_ids);
+        assert_eq!(
+            targets.swept_tabular_ids,
+            vec![TabularId::Table(fixture.swept_table_id)]
+        );
     }
 
     async fn expect_undrop_error(
@@ -12033,5 +12943,555 @@ pub mod tests {
         .await
         .unwrap();
         assert!(at_a_version.is_none());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_claim_namespace_deletion_batch_moves_only_due_pending_batches(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+
+        let due_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["due"]), None)
+            .await
+            .namespace_id();
+        let future_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["future"]), None)
+                .await
+                .namespace_id();
+        let expiring_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["expiring"]), None)
+                .await
+                .namespace_id();
+
+        let now =
+            chrono::DateTime::from_timestamp_micros(chrono::Utc::now().timestamp_micros()).unwrap();
+        let deleted_at = now - chrono::Duration::seconds(600);
+        let due_expires_at = now - chrono::Duration::seconds(10);
+        let future_expires_at = now + chrono::Duration::seconds(300);
+
+        let due = seed_namespace_deletion_batch_with_task(
+            &pool,
+            warehouse_id,
+            due_id,
+            None,
+            &[due_id],
+            deleted_at,
+            due_expires_at,
+        )
+        .await;
+        sqlx::query("UPDATE namespace_deletion_batch SET purge = true WHERE batch_id = $1")
+            .bind(*due.batch_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let future = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            future_id,
+            None,
+            &[future_id],
+            deleted_at,
+            future_expires_at,
+        )
+        .await;
+        let expiring = seed_namespace_deletion_batch(
+            &pool,
+            warehouse_id,
+            expiring_id,
+            None,
+            &[expiring_id],
+            deleted_at,
+            future_expires_at,
+        )
+        .await;
+        sqlx::query("UPDATE namespace_deletion_batch SET state = 'expiring' WHERE batch_id = $1")
+            .bind(*expiring)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let missing = lakekeeper::service::NamespaceDeletionBatchId::new_random();
+
+        assert_eq!(
+            claim_namespace_deletion_batch_for_test(&pool, warehouse_id, missing).await,
+            NamespaceBatchClaim::Gone
+        );
+        assert_eq!(
+            claim_namespace_deletion_batch_for_test(&pool, warehouse_id, future).await,
+            NamespaceBatchClaim::NotDue
+        );
+        assert_eq!(
+            claim_namespace_deletion_batch_for_test(&pool, warehouse_id, expiring).await,
+            NamespaceBatchClaim::AlreadyExpiring
+        );
+        assert_eq!(
+            claim_namespace_deletion_batch_for_test(&pool, warehouse_id, due.batch_id).await,
+            NamespaceBatchClaim::Claimed(NamespaceDeletionBatch {
+                batch_id: due.batch_id,
+                warehouse_id,
+                root_namespace_id: due_id,
+                root_parent_namespace_id: None,
+                deleted_at,
+                expires_at: due_expires_at,
+                purge: true,
+                state: NamespaceDeletionBatchState::Expiring,
+                task_id: Some(due.task_id),
+            })
+        );
+        assert_eq!(
+            claim_namespace_deletion_batch_for_test(&pool, warehouse_id, due.batch_id).await,
+            NamespaceBatchClaim::AlreadyExpiring
+        );
+
+        let due_state: String =
+            sqlx::query_scalar("SELECT state FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*due.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let future_state: String =
+            sqlx::query_scalar("SELECT state FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*future)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let expiring_state: String =
+            sqlx::query_scalar("SELECT state FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*expiring)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(due_state, "expiring");
+        assert_eq!(future_state, "pending");
+        assert_eq!(expiring_state, "expiring");
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_expire_batch_deletes_members_sweeps_prior_soft_deleted_tabular_queues_purges_clears_view_defaults_cancels_swept_tasks(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let fixture = seed_expire_batch_fixture(&pool, &state, project_id, warehouse_id).await;
+
+        let batch =
+            soft_drop_for_test_with_purge(&state, warehouse_id, fixture.root_id, true, true).await;
+        assert_eq!(batch.tabular_count, 2);
+        let batch_task_id = batch_task_id(&pool, batch.batch_id).await;
+        let targets = {
+            let mut transaction = pool.begin().await.unwrap();
+            let targets =
+                read_namespace_expiry_targets(warehouse_id, batch.batch_id, &mut transaction)
+                    .await
+                    .unwrap()
+                    .expect("the batch exists");
+            transaction.rollback().await.unwrap();
+            targets
+        };
+        assert_expire_targets(&targets, &batch, &fixture, warehouse_id, batch_task_id);
+
+        force_namespace_deletion_batch_due(&pool, batch.batch_id).await;
+        assert!(matches!(
+            claim_namespace_deletion_batch_for_test(&pool, warehouse_id, batch.batch_id).await,
+            NamespaceBatchClaim::Claimed(_)
+        ));
+        let outcome =
+            expire_namespace_deletion_batch_for_test(&pool, warehouse_id, batch.batch_id).await;
+        assert!(outcome.finalized);
+        assert_eq!(
+            outcome.namespace_locations,
+            vec![
+                (fixture.root_id, fixture.root_location.clone()),
+                (fixture.child_id, fixture.child_location.clone())
+            ]
+        );
+        let mut expected_jobs = expected_sweep_jobs(&fixture, warehouse_id);
+        expected_jobs.sort_by_key(|job| *job.tabular_id.as_ref());
+        let mut actual_jobs = outcome.purge_jobs;
+        actual_jobs.sort_by_key(|job| *job.tabular_id.as_ref());
+        assert_eq!(actual_jobs, expected_jobs);
+
+        assert!(!batch_row_exists(&pool, batch.batch_id).await);
+        assert_eq!(count_rows(&pool, warehouse_id).await, (1, 1));
+        assert!(!task_row_exists(&pool, fixture.swept_task_id).await);
+        assert!(task_row_exists(&pool, batch_task_id).await);
+        assert_eq!(
+            stored_default_namespace_ids(&pool, fixture.kept_view_id).await,
+            vec![None, None]
+        );
+        let after_targets = {
+            let mut transaction = pool.begin().await.unwrap();
+            let targets =
+                read_namespace_expiry_targets(warehouse_id, batch.batch_id, &mut transaction)
+                    .await
+                    .unwrap();
+            transaction.rollback().await.unwrap();
+            targets
+        };
+        assert!(after_targets.is_none());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_expire_batch_keeps_files_for_keep_choices(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let root_ident = ident(&["keep_root"]);
+        let root_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
+            .await
+            .namespace_id();
+        let _batch_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(root_ident.clone()),
+            None,
+            Some("batch_table".to_string()),
+        )
+        .await;
+        let swept_default = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(root_ident.clone()),
+            None,
+            Some("swept_default".to_string()),
+        )
+        .await;
+        let swept_default_task = soft_delete_tabular_with_task(
+            &pool,
+            project_id,
+            warehouse_id,
+            &swept_default,
+            DeleteKind::Default,
+        )
+        .await;
+        let swept_no_task = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(root_ident.clone()),
+            None,
+            Some("swept_no_task".to_string()),
+        )
+        .await;
+        {
+            let mut transaction = pool.begin().await.unwrap();
+            mark_tabular_as_deleted(
+                warehouse_id,
+                TabularId::Table(swept_no_task.table_id),
+                false,
+                None,
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+        }
+
+        let batch = soft_drop_for_test_with_purge(&state, warehouse_id, root_id, true, false).await;
+        assert_eq!(batch.tabular_count, 1);
+        let batch_task_id = batch_task_id(&pool, batch.batch_id).await;
+        force_namespace_deletion_batch_due(&pool, batch.batch_id).await;
+        assert!(matches!(
+            claim_namespace_deletion_batch_for_test(&pool, warehouse_id, batch.batch_id).await,
+            NamespaceBatchClaim::Claimed(_)
+        ));
+        let outcome =
+            expire_namespace_deletion_batch_for_test(&pool, warehouse_id, batch.batch_id).await;
+        assert!(outcome.finalized);
+        assert!(outcome.purge_jobs.is_empty());
+        assert!(outcome.namespace_locations.is_empty());
+        assert!(!batch_row_exists(&pool, batch.batch_id).await);
+        assert_eq!(count_rows(&pool, warehouse_id).await, (0, 0));
+        assert!(!task_row_exists(&pool, swept_default_task).await);
+        assert!(task_row_exists(&pool, batch_task_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_expire_batch_is_idempotent_after_finalize_and_resumes_after_claim(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+
+        let direct_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["direct"]), None)
+                .await
+                .namespace_id();
+        let direct_batch = soft_drop_for_test(&state, warehouse_id, direct_id, false).await;
+        force_namespace_deletion_batch_due(&pool, direct_batch.batch_id).await;
+        let first =
+            expire_namespace_deletion_batch_for_test(&pool, warehouse_id, direct_batch.batch_id)
+                .await;
+        assert!(first.finalized);
+        assert!(!batch_row_exists(&pool, direct_batch.batch_id).await);
+        let second =
+            expire_namespace_deletion_batch_for_test(&pool, warehouse_id, direct_batch.batch_id)
+                .await;
+        assert!(!second.finalized);
+        assert!(second.namespace_locations.is_empty());
+        assert!(second.purge_jobs.is_empty());
+
+        let claimed_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["claimed"]), None)
+                .await
+                .namespace_id();
+        let claimed_batch = soft_drop_for_test(&state, warehouse_id, claimed_id, false).await;
+        force_namespace_deletion_batch_due(&pool, claimed_batch.batch_id).await;
+        assert!(matches!(
+            claim_namespace_deletion_batch_for_test(&pool, warehouse_id, claimed_batch.batch_id)
+                .await,
+            NamespaceBatchClaim::Claimed(_)
+        ));
+        let outcome =
+            expire_namespace_deletion_batch_for_test(&pool, warehouse_id, claimed_batch.batch_id)
+                .await;
+        assert!(outcome.finalized);
+        assert!(!batch_row_exists(&pool, claimed_batch.batch_id).await);
+        assert_eq!(count_rows(&pool, warehouse_id).await, (0, 0));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_expire_batch_does_not_sweep_child_batches(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let parent_ident = ident(&["parent"]);
+        let child_ident = ident(&["parent", "child"]);
+        let parent_location = Location::from_str("s3://bucket/parent").unwrap();
+        let child_location = Location::from_str("s3://bucket/parent/child").unwrap();
+        let parent_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &parent_ident,
+            Some(HashMap::from([(
+                "location".to_string(),
+                parent_location.to_string(),
+            )])),
+        )
+        .await
+        .namespace_id();
+        let child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &child_ident,
+            Some(HashMap::from([(
+                "location".to_string(),
+                child_location.to_string(),
+            )])),
+        )
+        .await
+        .namespace_id();
+        let parent_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(parent_ident.clone()),
+            None,
+            Some("parent_table".to_string()),
+        )
+        .await;
+        let parent_table_location =
+            tabular_full_location_for_test(&pool, *parent_table.table_id).await;
+        let child_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident.clone()),
+            None,
+            Some("child_table".to_string()),
+        )
+        .await;
+
+        let child_batch =
+            soft_drop_for_test_with_purge(&state, warehouse_id, child_id, true, false).await;
+        let child_task_id = batch_task_id(&pool, child_batch.batch_id).await;
+        let parent_batch =
+            soft_drop_for_test_with_purge(&state, warehouse_id, parent_id, true, true).await;
+        assert_eq!(parent_batch.tabular_count, 1);
+        assert_eq!(
+            parent_batch
+                .namespaces
+                .iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<Vec<_>>(),
+            vec![parent_id]
+        );
+        let parent_task_id = batch_task_id(&pool, parent_batch.batch_id).await;
+
+        force_namespace_deletion_batch_due(&pool, child_batch.batch_id).await;
+        force_namespace_deletion_batch_due(&pool, parent_batch.batch_id).await;
+        let outcome =
+            expire_namespace_deletion_batch_for_test(&pool, warehouse_id, parent_batch.batch_id)
+                .await;
+        assert!(outcome.finalized);
+        assert_eq!(
+            outcome.namespace_locations,
+            vec![(parent_id, parent_location)]
+        );
+        assert_eq!(
+            outcome.purge_jobs,
+            vec![NamespacePurgeJob {
+                tabular_id: TabularId::Table(parent_table.table_id),
+                warehouse_id,
+                ident: parent_table.table_ident.clone(),
+                location: parent_table_location,
+            }]
+        );
+        assert!(!batch_row_exists(&pool, parent_batch.batch_id).await);
+        assert!(task_row_exists(&pool, parent_task_id).await);
+
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+        let child_state: String =
+            sqlx::query_scalar("SELECT state FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*child_batch.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(child_state, "pending");
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+        assert_eq!(
+            tabular_deletion_markers(&pool, *child_table.table_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+        assert!(task_row_exists(&pool, child_task_id).await);
+        assert_eq!(count_rows(&pool, warehouse_id).await, (1, 1));
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_expire_batch_ignores_pending_not_due(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let root_ident = ident(&["not_due"]);
+        let kept_ident = ident(&["kept_not_due"]);
+        let root_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
+            .await
+            .namespace_id();
+        let kept_id = initialize_namespace(state.clone(), warehouse_id, &kept_ident, None)
+            .await
+            .namespace_id();
+        let active_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(root_ident.clone()),
+            None,
+            Some("active_table".to_string()),
+        )
+        .await;
+        let swept_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(root_ident.clone()),
+            None,
+            Some("swept_table".to_string()),
+        )
+        .await;
+        let swept_task_id = soft_delete_tabular_with_task(
+            &pool,
+            project_id,
+            warehouse_id,
+            &swept_table,
+            DeleteKind::Purge,
+        )
+        .await;
+        let swept_markers = tabular_deletion_markers(&pool, *swept_table.table_id).await;
+        let kept_view_id = create_view_with_default_namespace(
+            &pool,
+            warehouse_id,
+            kept_id,
+            "kept_view",
+            &root_ident,
+        )
+        .await;
+        assert_eq!(
+            stored_default_namespace_ids(&pool, kept_view_id).await,
+            vec![Some(*root_id); 2]
+        );
+
+        let batch = soft_drop_for_test_with_purge(&state, warehouse_id, root_id, true, true).await;
+        let batch_task_id = batch_task_id(&pool, batch.batch_id).await;
+        let before: (
+            String,
+            Option<Uuid>,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        ) = sqlx::query_as(
+            "SELECT state, task_id, expires_at, deleted_at \
+             FROM namespace_deletion_batch WHERE batch_id = $1",
+        )
+        .bind(*batch.batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let outcome =
+            expire_namespace_deletion_batch_for_test(&pool, warehouse_id, batch.batch_id).await;
+        assert!(!outcome.finalized);
+        assert!(outcome.namespace_locations.is_empty());
+        assert!(outcome.purge_jobs.is_empty());
+
+        let after: (
+            String,
+            Option<Uuid>,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        ) = sqlx::query_as(
+            "SELECT state, task_id, expires_at, deleted_at \
+             FROM namespace_deletion_batch WHERE batch_id = $1",
+        )
+        .bind(*batch.batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(before, after);
+        assert!(batch_row_exists(&pool, batch.batch_id).await);
+        assert_eq!(before.0, "pending");
+        assert_eq!(before.1, Some(*batch_task_id));
+        assert!(task_row_exists(&pool, batch_task_id).await);
+        assert_eq!(
+            namespace_deletion_markers(&pool, root_id).await,
+            (Some(batch.deleted_at), Some(batch.batch_id))
+        );
+        assert_eq!(
+            tabular_deletion_markers(&pool, *active_table.table_id).await,
+            (Some(batch.deleted_at), Some(batch.batch_id))
+        );
+        assert_eq!(
+            tabular_deletion_markers(&pool, *swept_table.table_id).await,
+            swept_markers
+        );
+        assert!(task_row_exists(&pool, swept_task_id).await);
+        assert_eq!(
+            stored_default_namespace_ids(&pool, kept_view_id).await,
+            vec![Some(*root_id); 2]
+        );
+        assert_eq!(count_rows(&pool, warehouse_id).await, (2, 3));
     }
 }

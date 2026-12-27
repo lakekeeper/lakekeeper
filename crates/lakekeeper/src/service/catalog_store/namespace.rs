@@ -209,7 +209,7 @@ pub enum NamespaceDeletionBatchState {
 }
 
 /// The row owning one namespace soft-deletion batch.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NamespaceDeletionBatch {
     pub batch_id: NamespaceDeletionBatchId,
     pub warehouse_id: WarehouseId,
@@ -220,6 +220,41 @@ pub struct NamespaceDeletionBatch {
     pub purge: bool,
     pub state: NamespaceDeletionBatchState,
     pub task_id: Option<TaskId>,
+}
+
+/// The outcome of trying to claim an expired namespace deletion batch for expiry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NamespaceBatchClaim {
+    Claimed(NamespaceDeletionBatch),
+    AlreadyExpiring,
+    NotDue,
+    Gone,
+}
+
+/// The rows an expiry claim of a namespace deletion batch must tear down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamespaceExpiryTargets {
+    pub batch: NamespaceDeletionBatch,
+    pub namespace_ids: Vec<NamespaceId>,
+    pub batch_tabular_ids: Vec<TabularId>,
+    pub swept_tabular_ids: Vec<TabularId>,
+}
+
+/// A tabular whose data must be purged after its namespace batch expires.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamespacePurgeJob {
+    pub tabular_id: TabularId,
+    pub warehouse_id: WarehouseId,
+    pub ident: TableIdent,
+    pub location: Location,
+}
+
+/// The result of finalizing the expiry of one namespace deletion batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamespaceExpiryOutcome {
+    pub finalized: bool,
+    pub namespace_locations: Vec<(NamespaceId, Location)>,
+    pub purge_jobs: Vec<NamespacePurgeJob>,
 }
 
 /// A soft-deleted namespace with the batch data that describes its recovery window.
@@ -1970,6 +2005,36 @@ where
                 .await?;
         record_undrop_cache_keys(warehouse_id, &info, transaction);
         Ok(info)
+    }
+
+    /// Move a due pending namespace deletion batch to `expiring` and return it. A batch that
+    /// is already expiring, not yet due, or gone is reported without changing it.
+    async fn claim_namespace_deletion_batch<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<NamespaceBatchClaim, CatalogBackendError> {
+        Self::claim_namespace_deletion_batch_impl(warehouse_id, batch_id, transaction).await
+    }
+
+    /// Read the batch and the namespace and tabular rows its expiry tears down.
+    async fn read_namespace_expiry_targets<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Option<NamespaceExpiryTargets>, CatalogBackendError> {
+        Self::read_namespace_expiry_targets_impl(warehouse_id, batch_id, transaction).await
+    }
+
+    /// Delete the rows of an expired namespace deletion batch, sweep previously soft-deleted
+    /// tabulars in its namespaces, and return the empty-directory cleanup locations and purge
+    /// jobs for the caller.
+    async fn expire_namespace_deletion_batch<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<NamespaceExpiryOutcome, CatalogBackendError> {
+        Self::expire_namespace_deletion_batch_impl(warehouse_id, batch_id, transaction).await
     }
 
     /// Update the properties of a namespace.

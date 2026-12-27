@@ -12,8 +12,8 @@ use moka::{
 use tracing::Instrument;
 
 use super::{
-    GenericTableId, NamespaceId, ProjectId, RoleId, RoleIdent, TableId, TagDefinitionId, TagId,
-    ViewId, WarehouseId, storage::StorageProfile,
+    GenericTableId, NamespaceDeletionBatchId, NamespaceId, ProjectId, RoleId, RoleIdent, TableId,
+    TagDefinitionId, TagId, ViewId, WarehouseId, storage::StorageProfile,
 };
 pub use crate::api::iceberg::v1::{
     CreateNamespaceRequest, CreateNamespaceResponse, ListNamespacesQuery, NamespaceIdent, Result,
@@ -841,6 +841,30 @@ where
         namespace_ids: &[NamespaceId],
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<UndropNamespacesInfo, UndropNamespacesError>;
+
+    /// Move a due pending namespace deletion batch to `expiring` and return it. A batch that
+    /// is already expiring, not yet due, or gone is reported without changing it.
+    async fn claim_namespace_deletion_batch_impl<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<NamespaceBatchClaim, CatalogBackendError>;
+
+    /// Read the batch and the namespace and tabular rows its expiry tears down.
+    async fn read_namespace_expiry_targets_impl<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<NamespaceExpiryTargets>, CatalogBackendError>;
+
+    /// Delete the rows of an expired namespace deletion batch, sweep previously soft-deleted
+    /// tabulars in its namespaces, and return the empty-directory cleanup locations and purge
+    /// jobs for the caller.
+    async fn expire_namespace_deletion_batch_impl<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<NamespaceExpiryOutcome, CatalogBackendError>;
 
     /// Remove `removals` from the stored properties of a namespace, then set `updates`.
     /// Other keys keep their stored value.

@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            t.tabular_id,\n            t.name,\n            n.namespace_name AS \"namespace_name!: Vec<String>\",\n            t.fs_protocol,\n            t.fs_location,\n            t.typ AS \"typ: TabularType\",\n            t.deletion_batch_id\n        FROM tabular t\n        INNER JOIN namespace n\n            ON n.warehouse_id = t.warehouse_id\n            AND n.namespace_id = t.namespace_id\n        WHERE t.warehouse_id = $1\n            AND (\n                t.deletion_batch_id = $2\n                OR (\n                    t.deletion_batch_id IS NULL\n                    AND t.deleted_at IS NOT NULL\n                    AND t.namespace_id = ANY($3::uuid[])\n                )\n            )\n        ORDER BY t.tabular_id\n        FOR UPDATE OF t\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tabular_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabular",
+            "name": "tabular_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabular",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "namespace_name!: Vec<String>",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "namespace_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "fs_protocol",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabular",
+            "name": "fs_protocol"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "fs_location",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabular",
+            "name": "fs_location"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "typ: TabularType",
+        "type_info": {
+          "Custom": {
+            "name": "tabular_type",
+            "kind": {
+              "Enum": [
+                "table",
+                "view",
+                "generic-table"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "tabular",
+            "name": "typ"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "deletion_batch_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabular",
+            "name": "deletion_batch_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "ef01fb3f32c91073ab8edfdfa80ddcd78b273cc9d330297565401af0f2fe5556"
+}

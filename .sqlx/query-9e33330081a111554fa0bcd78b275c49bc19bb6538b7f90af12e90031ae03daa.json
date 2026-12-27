@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM task\n            WHERE warehouse_id = $1\n                AND entity_id = ANY($2::uuid[])\n                AND entity_type IN ('table', 'view', 'generic-table')\n                AND queue_name IN ('soft_deletion', 'tabular_expiration')\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e33330081a111554fa0bcd78b275c49bc19bb6538b7f90af12e90031ae03daa"
+}

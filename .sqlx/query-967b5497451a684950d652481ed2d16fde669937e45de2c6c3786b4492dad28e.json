@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM namespace\n            WHERE warehouse_id = $1 AND namespace_id = ANY($2::uuid[])\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "967b5497451a684950d652481ed2d16fde669937e45de2c6c3786b4492dad28e"
+}

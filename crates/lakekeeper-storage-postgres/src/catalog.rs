@@ -45,7 +45,8 @@ use lakekeeper::{
         ListTagAttachmentsError, ListTagAttachmentsResponse, ListTagDefinitionsError,
         ListTagDefinitionsResponse, ListUserRoleAssignmentsResult, LoadGenericTableError,
         LoadTableError, LoadTableResponse, LoadViewError, ManagedBy, MarkTabularAsDeletedError,
-        MovedNamespace, NamespaceDropInfo, NamespaceDropOutcome, NamespaceId,
+        MovedNamespace, NamespaceBatchClaim, NamespaceDeletionBatchId, NamespaceDropInfo,
+        NamespaceDropOutcome, NamespaceExpiryOutcome, NamespaceExpiryTargets, NamespaceId,
         NamespaceReconcileRow, NamespaceRowScope, NamespaceWithParent, ProjectId, ReboundRole,
         RemoveRoleMembersError, RemoveRoleMembersResult, RemoveTagError,
         RemoveUserRoleAssignmentsError, RemoveUserRoleAssignmentsResult, RenameTabularError,
@@ -105,8 +106,10 @@ use super::{
         select_subtree_grant_candidates,
     },
     namespace::{
-        create_namespace, drop_namespace, drop_namespace_with_batches, list_deleted_namespaces,
-        list_namespaces, move_namespace, repair_namespace_path_casing, update_namespace_properties,
+        claim_namespace_deletion_batch, create_namespace, drop_namespace,
+        drop_namespace_with_batches, expire_namespace_deletion_batch, list_deleted_namespaces,
+        list_namespaces, move_namespace, read_namespace_expiry_targets,
+        repair_namespace_path_casing, update_namespace_properties,
     },
     pagination::to_token_precision,
     role::{
@@ -361,6 +364,30 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<UndropNamespacesInfo, UndropNamespacesError> {
         undrop_namespaces(warehouse_id, namespace_ids, transaction).await
+    }
+
+    async fn claim_namespace_deletion_batch_impl<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<NamespaceBatchClaim, CatalogBackendError> {
+        claim_namespace_deletion_batch(warehouse_id, batch_id, transaction).await
+    }
+
+    async fn read_namespace_expiry_targets_impl<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<Option<NamespaceExpiryTargets>, CatalogBackendError> {
+        read_namespace_expiry_targets(warehouse_id, batch_id, transaction).await
+    }
+
+    async fn expire_namespace_deletion_batch_impl<'a>(
+        warehouse_id: WarehouseId,
+        batch_id: NamespaceDeletionBatchId,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<NamespaceExpiryOutcome, CatalogBackendError> {
+        expire_namespace_deletion_batch(warehouse_id, batch_id, transaction).await
     }
 
     async fn update_namespace_properties_impl<'a>(

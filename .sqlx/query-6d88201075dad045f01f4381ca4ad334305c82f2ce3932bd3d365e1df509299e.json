@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH swept AS (\n            SELECT unnest($2::uuid[]) AS tabular_id\n        )\n        SELECT\n            s.tabular_id AS \"tabular_id!\",\n            COALESCE(\n                (SELECT t.task_data::text FROM task t\n                 WHERE t.warehouse_id = $1\n                    AND t.entity_id = s.tabular_id\n                    AND t.entity_type IN ('table', 'view', 'generic-table')\n                    AND t.queue_name IN ('soft_deletion', 'tabular_expiration')\n                 ORDER BY t.created_at DESC\n                 LIMIT 1),\n                (SELECT l.task_data::text FROM task_log l\n                 WHERE l.warehouse_id = $1\n                    AND l.entity_id = s.tabular_id\n                    AND l.entity_type IN ('table', 'view', 'generic-table')\n                    AND l.queue_name IN ('soft_deletion', 'tabular_expiration')\n                 ORDER BY l.task_created_at DESC, l.attempt DESC\n                 LIMIT 1)\n            ) AS \"task_data: String\"\n        FROM swept s\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tabular_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "task_data: String",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "6d88201075dad045f01f4381ca4ad334305c82f2ce3932bd3d365e1df509299e"
+}

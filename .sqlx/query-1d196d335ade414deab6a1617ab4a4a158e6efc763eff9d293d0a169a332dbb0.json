@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE view_version SET default_namespace_id = NULL\n            WHERE default_namespace_id = ANY($1)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1d196d335ade414deab6a1617ab4a4a158e6efc763eff9d293d0a169a332dbb0"
+}
