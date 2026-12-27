@@ -18,12 +18,15 @@ use lakekeeper::{
         CreateNamespaceRequest, DatabaseIntegrityError, DeletedNamespace, DroppedTabular,
         DroppedTabularState, InternalParseLocationError, InvalidNamespaceIdentifier,
         ListDeletedNamespacesError, ListNamespacesQuery, MovedNamespace, Namespace,
-        NamespaceAlreadyExists, NamespaceBusy, NamespaceCannotMoveIntoSelf,
-        NamespaceDeletionBatchId, NamespaceDropInfo, NamespaceHasChildren,
-        NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent, NamespaceNotEmpty,
-        NamespaceNotFound, NamespacePropertiesSerializationError, NamespaceProtected,
-        NamespaceReconcileRow, NamespaceRowScope, NamespaceWithParent, Result, SerializationError,
-        SoftDropNamespaceInfo, TabularId, UpdatedNamespaceProperties, WarehouseIdNotFound,
+        NamespaceAlreadyExists, NamespaceAncestorNotLive, NamespaceBusy,
+        NamespaceCannotMoveIntoSelf, NamespaceDeletionBatchId, NamespaceDeletionBatchState,
+        NamespaceDropInfo, NamespaceExpired, NamespaceHasChildren,
+        NamespaceHasRunningTabularExpirations, NamespaceId, NamespaceIdent, NamespaceIdentOrId,
+        NamespaceNameTaken, NamespaceNotEmpty, NamespaceNotFound,
+        NamespacePropertiesSerializationError, NamespaceProtected, NamespaceReconcileRow,
+        NamespaceRowScope, NamespaceWithParent, Result, SerializationError, SoftDropNamespaceInfo,
+        TabularId, UndropNamespacesError, UndropNamespacesInfo, UndroppedNamespaceBatch,
+        UpdatedNamespaceProperties, WarehouseIdNotFound,
         storage::join_location,
         tasks::{ScheduleTaskMetadata, TaskEntity, TaskId, TaskInput, TaskQueueName},
     },
@@ -1921,6 +1924,7 @@ async fn read_soft_drop_info(
             CROSS JOIN root r
             WHERE n.warehouse_id = $1
               AND n.namespace_id <> r.namespace_id
+              AND array_length(n.namespace_name, 1) > array_length(r.namespace_name, 1)
               AND n.namespace_name[1:array_length(r.namespace_name, 1)] = r.namespace_name
         )
         SELECT
@@ -2202,6 +2206,715 @@ pub(crate) async fn soft_drop_namespace(
         namespaces: info.namespaces,
         tabular_count,
     })
+}
+
+#[derive(Debug)]
+struct UndropTargetRow {
+    namespace_id: Uuid,
+    deletion_batch_id: Option<Uuid>,
+}
+
+async fn read_undrop_targets(
+    warehouse_id: WarehouseId,
+    namespace_ids: &[NamespaceId],
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<HashMap<NamespaceId, UndropTargetRow>, UndropNamespacesError> {
+    let ids: Vec<Uuid> = namespace_ids.iter().map(|id| **id).collect();
+    let rows = sqlx::query_as!(
+        UndropTargetRow,
+        r#"
+        SELECT n.namespace_id, n.deletion_batch_id
+        FROM namespace n
+        INNER JOIN warehouse w ON w.warehouse_id = $1 AND w.status = 'active'
+        WHERE n.warehouse_id = $1 AND n.namespace_id = ANY($2::uuid[])
+        ORDER BY array_position($2::uuid[], n.namespace_id)
+        "#,
+        *warehouse_id,
+        &ids,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (NamespaceId::from(row.namespace_id), row))
+        .collect())
+}
+
+#[derive(Debug)]
+struct UndropBatchRow {
+    batch_id: Uuid,
+    root_namespace_id: Uuid,
+    root_parent_namespace_id: Option<Uuid>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    state: String,
+    task_id: Option<Uuid>,
+}
+
+/// A namespace deletion batch whose row is locked by the current transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct LockedNamespaceDeletionBatch {
+    pub(crate) batch_id: NamespaceDeletionBatchId,
+    pub(crate) root_namespace_id: NamespaceId,
+    pub(crate) root_parent_namespace_id: Option<NamespaceId>,
+    pub(crate) expires_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) state: NamespaceDeletionBatchState,
+    pub(crate) task_id: Option<TaskId>,
+}
+
+fn lock_undrop_batch_row(
+    row: UndropBatchRow,
+) -> std::result::Result<LockedNamespaceDeletionBatch, UndropNamespacesError> {
+    let state = match row.state.as_str() {
+        "pending" => NamespaceDeletionBatchState::Pending,
+        "expiring" => NamespaceDeletionBatchState::Expiring,
+        other => {
+            return Err(
+                CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+                    "Unknown namespace deletion batch state '{other}' for batch {}.",
+                    row.batch_id
+                )))
+                .into(),
+            );
+        }
+    };
+    Ok(LockedNamespaceDeletionBatch {
+        batch_id: row.batch_id.into(),
+        root_namespace_id: row.root_namespace_id.into(),
+        root_parent_namespace_id: row.root_parent_namespace_id.map(Into::into),
+        expires_at: row.expires_at,
+        state,
+        task_id: row.task_id.map(TaskId::from),
+    })
+}
+
+fn map_undrop_lock_error(
+    e: sqlx::Error,
+    warehouse_id: WarehouseId,
+    namespace: impl Into<NamespaceIdentOrId>,
+) -> UndropNamespacesError {
+    if let sqlx::Error::Database(db) = &e
+        && let Some(code @ ("57014" | "55P03" | "40P01")) = db.code().as_deref()
+    {
+        return NamespaceBusy::new(warehouse_id, namespace)
+            .append_detail(format!("SQLSTATE {code}"))
+            .into();
+    }
+    e.into_catalog_backend_error().into()
+}
+
+fn map_undrop_restore_error(
+    e: sqlx::Error,
+    warehouse_id: WarehouseId,
+    namespace: impl Into<NamespaceIdentOrId>,
+) -> UndropNamespacesError {
+    let namespace = namespace.into();
+    if let sqlx::Error::Database(db) = &e
+        && db.code().as_deref() == Some("23505")
+        && db.constraint() == Some("namespace_live_name_uq")
+    {
+        return NamespaceNameTaken::new(warehouse_id, namespace).into();
+    }
+    map_undrop_lock_error(e, warehouse_id, namespace)
+}
+
+/// Locks the distinct batch rows `ORDER BY batch_id FOR UPDATE` and returns them.
+pub(crate) async fn lock_namespace_deletion_batches(
+    warehouse_id: WarehouseId,
+    batch_ids: &[NamespaceDeletionBatchId],
+    busy_namespace: impl Into<NamespaceIdentOrId>,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<Vec<LockedNamespaceDeletionBatch>, UndropNamespacesError> {
+    if batch_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let busy_namespace = busy_namespace.into();
+    let ids: Vec<Uuid> = batch_ids.iter().map(|id| **id).collect();
+    sqlx::query(SET_DROP_LOCK_TIMEOUT)
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    let rows = sqlx::query_as!(
+        UndropBatchRow,
+        r#"
+        SELECT
+            batch_id,
+            root_namespace_id,
+            root_parent_namespace_id,
+            expires_at,
+            state,
+            task_id
+        FROM namespace_deletion_batch
+        WHERE warehouse_id = $1 AND batch_id = ANY($2::uuid[])
+        ORDER BY batch_id
+        FOR UPDATE
+        "#,
+        *warehouse_id,
+        &ids,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|e| map_undrop_lock_error(e, warehouse_id, busy_namespace))?;
+    sqlx::query("SET LOCAL statement_timeout = DEFAULT")
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    rows.into_iter().map(lock_undrop_batch_row).collect()
+}
+
+#[derive(Debug)]
+struct LockedUndropTaskRow {
+    task_id: Uuid,
+    entity_type: String,
+    entity_id: Uuid,
+    queue_name: String,
+    status: String,
+}
+
+#[derive(Debug)]
+struct LockedUndropNamespaceRow {
+    namespace_id: Uuid,
+    namespace_name: Vec<String>,
+    deletion_batch_id: Option<Uuid>,
+}
+
+/// The task, member namespace and batch tabular rows locked for an undrop.
+#[derive(Debug, Default)]
+pub(crate) struct LockedUndropMembers {
+    tasks: HashMap<TaskId, LockedUndropTaskRow>,
+    namespaces: Vec<LockedUndropNamespaceRow>,
+}
+
+/// Locks the batch tasks, member namespaces ordered by `(depth, namespace_id)`, and batch
+/// tabular rows ordered by `tabular_id`.
+pub(crate) async fn lock_undrop_members(
+    warehouse_id: WarehouseId,
+    batches: &[LockedNamespaceDeletionBatch],
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<LockedUndropMembers, UndropNamespacesError> {
+    if batches.is_empty() {
+        return Ok(LockedUndropMembers::default());
+    }
+    let busy_namespace = NamespaceIdentOrId::Id(batches[0].root_namespace_id);
+    sqlx::query(SET_DROP_LOCK_TIMEOUT)
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    let task_ids: Vec<Uuid> = batches
+        .iter()
+        .filter_map(|batch| batch.task_id.map(|task_id| *task_id))
+        .collect();
+    let task_rows = if task_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as!(
+            LockedUndropTaskRow,
+            r#"
+            SELECT
+                task_id,
+                entity_type::text AS "entity_type!",
+                entity_id AS "entity_id!",
+                queue_name AS "queue_name!",
+                status::text AS "status!"
+            FROM task
+            WHERE warehouse_id = $1 AND task_id = ANY($2::uuid[])
+            ORDER BY task_id
+            FOR UPDATE
+            "#,
+            *warehouse_id,
+            &task_ids,
+        )
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|e| map_undrop_lock_error(e, warehouse_id, busy_namespace.clone()))?
+    };
+    let batch_ids: Vec<Uuid> = batches.iter().map(|batch| *batch.batch_id).collect();
+    let namespaces = sqlx::query_as!(
+        LockedUndropNamespaceRow,
+        r#"
+        SELECT
+            n.namespace_id,
+            n.namespace_name AS "namespace_name!: Vec<String>",
+            n.deletion_batch_id
+        FROM namespace n
+        WHERE n.warehouse_id = $1 AND n.deletion_batch_id = ANY($2::uuid[])
+        ORDER BY array_length(n.namespace_name, 1), n.namespace_id
+        FOR UPDATE
+        "#,
+        *warehouse_id,
+        &batch_ids,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|e| map_undrop_lock_error(e, warehouse_id, busy_namespace.clone()))?;
+    sqlx::query_scalar!(
+        r#"
+        SELECT tabular_id
+        FROM tabular
+        WHERE warehouse_id = $1 AND deletion_batch_id = ANY($2::uuid[])
+        ORDER BY tabular_id
+        FOR UPDATE
+        "#,
+        *warehouse_id,
+        &batch_ids,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|e| map_undrop_lock_error(e, warehouse_id, busy_namespace))?;
+    sqlx::query("SET LOCAL statement_timeout = DEFAULT")
+        .execute(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+
+    let tasks = task_rows
+        .into_iter()
+        .map(|row| (TaskId::from(row.task_id), row))
+        .collect();
+    Ok(LockedUndropMembers { tasks, namespaces })
+}
+
+#[derive(Debug)]
+struct UndropMemberPlan {
+    namespace_id: NamespaceId,
+    namespace_name: Vec<String>,
+    ident: NamespaceIdent,
+}
+
+#[derive(Debug)]
+struct UndropBatchPlan {
+    batch: LockedNamespaceDeletionBatch,
+    root_depth: usize,
+    root_ident: NamespaceIdent,
+    members: Vec<UndropMemberPlan>,
+}
+
+impl UndropBatchPlan {
+    fn batch_member_rows<'a>(
+        batch: &LockedNamespaceDeletionBatch,
+        members: &'a LockedUndropMembers,
+    ) -> Vec<&'a LockedUndropNamespaceRow> {
+        members
+            .namespaces
+            .iter()
+            .filter(|row| row.deletion_batch_id == Some(*batch.batch_id))
+            .collect()
+    }
+}
+
+fn build_undrop_batch_plan(
+    warehouse_id: WarehouseId,
+    batch: &LockedNamespaceDeletionBatch,
+    members: &LockedUndropMembers,
+) -> std::result::Result<UndropBatchPlan, UndropNamespacesError> {
+    let rows = UndropBatchPlan::batch_member_rows(batch, members);
+    let root_row = rows
+        .iter()
+        .find(|row| row.namespace_id == *batch.root_namespace_id)
+        .ok_or_else(|| {
+            CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+                "The root namespace {} of deletion batch {} does not belong to the batch.",
+                batch.root_namespace_id, batch.batch_id
+            )))
+        })?;
+    let root_depth = root_row.namespace_name.len();
+    let mut member_plans = Vec::with_capacity(rows.len());
+    let mut root_ident = None;
+    for row in rows {
+        let namespace_id = NamespaceId::from(row.namespace_id);
+        let ident = parse_namespace_identifier_from_vec(
+            &row.namespace_name,
+            warehouse_id,
+            Some(namespace_id),
+        )?;
+        if namespace_id == batch.root_namespace_id {
+            root_ident = Some(ident.clone());
+        }
+        member_plans.push(UndropMemberPlan {
+            namespace_id,
+            namespace_name: row.namespace_name.clone(),
+            ident,
+        });
+    }
+    member_plans.sort_by_key(|member| member.namespace_id);
+    let root_ident = root_ident.ok_or_else(|| {
+        CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+            "The root namespace {} of deletion batch {} has no row in the batch.",
+            batch.root_namespace_id, batch.batch_id
+        )))
+    })?;
+    Ok(UndropBatchPlan {
+        batch: batch.clone(),
+        root_depth,
+        root_ident,
+        members: member_plans,
+    })
+}
+
+fn validate_undrop_batch_preconditions(
+    warehouse_id: WarehouseId,
+    plan: &UndropBatchPlan,
+    members: &LockedUndropMembers,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::result::Result<(), UndropNamespacesError> {
+    let expired = || {
+        UndropNamespacesError::from(NamespaceExpired::new(warehouse_id, plan.root_ident.clone()))
+    };
+    if plan.batch.state != NamespaceDeletionBatchState::Pending || plan.batch.expires_at <= now {
+        return Err(expired());
+    }
+    let Some(task_id) = plan.batch.task_id else {
+        return Err(expired());
+    };
+    let Some(task) = members.tasks.get(&task_id) else {
+        return Err(expired());
+    };
+    let task_is_active = task.entity_type == "namespace-deletion-batch"
+        && NamespaceDeletionBatchId::from(task.entity_id) == plan.batch.batch_id
+        && task.queue_name == "namespace_expiration"
+        && matches!(
+            task.status.as_str(),
+            "scheduled" | "running" | "should-stop"
+        );
+    if !task_is_active {
+        return Err(expired());
+    }
+    Ok(())
+}
+
+async fn validate_undrop_batch_ancestor(
+    warehouse_id: WarehouseId,
+    plan: &UndropBatchPlan,
+    restored_by_path: &HashMap<Vec<String>, NamespaceId>,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<(), UndropNamespacesError> {
+    if plan.root_depth <= 1 {
+        return Ok(());
+    }
+    let root_path: &[String] = plan.root_ident.as_ref();
+    let parent_path = root_path[..root_path.len() - 1].to_vec();
+    let Some(expected_parent_id) = plan.batch.root_parent_namespace_id else {
+        return Err(NamespaceAncestorNotLive::new(warehouse_id, plan.root_ident.clone()).into());
+    };
+    let found_parent_id = if let Some(id) = restored_by_path.get(&parent_path) {
+        Some(*id)
+    } else {
+        let found: Option<Uuid> = sqlx::query_scalar!(
+            r#"
+            SELECT namespace_id
+            FROM namespace
+            WHERE warehouse_id = $1 AND namespace_name = $2 AND deleted_at IS NULL
+            LIMIT 1
+            "#,
+            *warehouse_id,
+            &parent_path,
+        )
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+        found.map(NamespaceId::from)
+    };
+    if found_parent_id != Some(expected_parent_id) {
+        return Err(NamespaceAncestorNotLive::new(warehouse_id, plan.root_ident.clone()).into());
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct LiveUndropNameRow {
+    namespace_id: Uuid,
+    namespace_name: Vec<String>,
+}
+
+async fn validate_undrop_batch_names(
+    warehouse_id: WarehouseId,
+    plan: &UndropBatchPlan,
+    restored_by_path: &HashMap<Vec<String>, NamespaceId>,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<(), UndropNamespacesError> {
+    let member_ids: HashSet<NamespaceId> = plan
+        .members
+        .iter()
+        .map(|member| member.namespace_id)
+        .collect();
+    let paths: Vec<serde_json::Value> = plan
+        .members
+        .iter()
+        .map(|member| serde_json::to_value(&member.ident))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(CatalogBackendError::new_unexpected)?;
+    let live_rows = sqlx::query_as!(
+        LiveUndropNameRow,
+        r#"
+        SELECT
+            n.namespace_id AS "namespace_id!",
+            n.namespace_name AS "namespace_name!: Vec<String>"
+        FROM namespace n
+        WHERE n.warehouse_id = $1
+          AND n.deleted_at IS NULL
+          AND n.namespace_name = ANY(
+              SELECT array(SELECT jsonb_array_elements_text(r))::text[]
+              FROM unnest($2::jsonb[]) AS r
+          )
+        "#,
+        *warehouse_id,
+        &paths,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    if let Some(live) = live_rows
+        .iter()
+        .find(|live| !member_ids.contains(&NamespaceId::from(live.namespace_id)))
+    {
+        let conflict = plan
+            .members
+            .iter()
+            .find(|member| member.namespace_name == live.namespace_name)
+            .unwrap_or(&plan.members[0]);
+        return Err(NamespaceNameTaken::new(warehouse_id, conflict.ident.clone()).into());
+    }
+    for member in &plan.members {
+        if let Some(prior_id) = restored_by_path.get(&member.namespace_name)
+            && *prior_id != member.namespace_id
+        {
+            return Err(NamespaceNameTaken::new(warehouse_id, member.ident.clone()).into());
+        }
+    }
+    Ok(())
+}
+
+async fn restore_undrop_batch(
+    warehouse_id: WarehouseId,
+    plan: &UndropBatchPlan,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<(), UndropNamespacesError> {
+    let namespace_error = || NamespaceIdentOrId::Name(plan.root_ident.clone());
+    sqlx::query!(
+        r#"
+        UPDATE namespace
+        SET deleted_at = NULL, deletion_batch_id = NULL
+        WHERE warehouse_id = $1 AND deletion_batch_id = $2
+        "#,
+        *warehouse_id,
+        *plan.batch.batch_id,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| map_undrop_restore_error(e, warehouse_id, namespace_error()))?;
+    sqlx::query!(
+        r#"
+        UPDATE tabular
+        SET deleted_at = NULL, deletion_batch_id = NULL
+        WHERE warehouse_id = $1 AND deletion_batch_id = $2
+        "#,
+        *warehouse_id,
+        *plan.batch.batch_id,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| map_undrop_restore_error(e, warehouse_id, namespace_error()))?;
+    if let Some(task_id) = plan.batch.task_id {
+        sqlx::query!(
+            "DELETE FROM task WHERE warehouse_id = $1 AND task_id = $2",
+            *warehouse_id,
+            *task_id,
+        )
+        .execute(&mut **transaction)
+        .await
+        .map_err(|e| map_undrop_lock_error(e, warehouse_id, namespace_error()))?;
+    }
+    sqlx::query!(
+        "DELETE FROM namespace_deletion_batch WHERE warehouse_id = $1 AND batch_id = $2",
+        *warehouse_id,
+        *plan.batch.batch_id,
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(|e| map_undrop_restore_error(e, warehouse_id, namespace_error()))?;
+    Ok(())
+}
+
+/// Validates the locked batches and their members, then restores the batches, deletes their
+/// tasks and returns the restored rows. The batch, task, member namespace and batch tabular
+/// rows must already be locked by `transaction`.
+pub(crate) async fn validate_and_restore_undrop_batches(
+    warehouse_id: WarehouseId,
+    batches: &[LockedNamespaceDeletionBatch],
+    members: &LockedUndropMembers,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<UndropNamespacesInfo, UndropNamespacesError> {
+    if batches.is_empty() {
+        return Ok(UndropNamespacesInfo {
+            restored_batches: Vec::new(),
+            restored_namespaces: Vec::new(),
+            live_targets: Vec::new(),
+        });
+    }
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar!(r#"SELECT now() AS "now!""#)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(DBErrorHandler::into_catalog_backend_error)?;
+    let mut plans = Vec::with_capacity(batches.len());
+    for batch in batches {
+        plans.push(build_undrop_batch_plan(warehouse_id, batch, members)?);
+    }
+    plans.sort_by_key(|plan| (plan.root_depth, plan.batch.batch_id));
+
+    let mut restored_by_path: HashMap<Vec<String>, NamespaceId> = HashMap::new();
+    for plan in &plans {
+        validate_undrop_batch_preconditions(warehouse_id, plan, members, now)?;
+        validate_undrop_batch_ancestor(warehouse_id, plan, &restored_by_path, transaction).await?;
+        validate_undrop_batch_names(warehouse_id, plan, &restored_by_path, transaction).await?;
+        for member in &plan.members {
+            restored_by_path.insert(member.namespace_name.clone(), member.namespace_id);
+        }
+    }
+
+    let mut restored_batches = Vec::with_capacity(plans.len());
+    let mut restored_member_ids = Vec::new();
+    for plan in &plans {
+        restore_undrop_batch(warehouse_id, plan, transaction).await?;
+        restored_batches.push(UndroppedNamespaceBatch {
+            batch_id: plan.batch.batch_id,
+            root_namespace_id: plan.batch.root_namespace_id,
+            root_namespace: plan.root_ident.clone(),
+        });
+        restored_member_ids.extend(plan.members.iter().map(|member| member.namespace_id));
+    }
+    restored_batches.sort_by_key(|batch| batch.batch_id);
+
+    let restored_member_set: HashSet<NamespaceId> = restored_member_ids.iter().copied().collect();
+    let fetched = get_namespaces_by_id_in_scope(
+        warehouse_id,
+        &restored_member_ids,
+        NamespaceRowScope::Live,
+        &mut **transaction,
+    )
+    .await
+    .map_err(|error| match error {
+        CatalogGetNamespaceError::CatalogBackendError(error) => {
+            UndropNamespacesError::CatalogBackendError(error)
+        }
+        CatalogGetNamespaceError::InvalidNamespaceIdentifier(error) => {
+            UndropNamespacesError::InvalidNamespaceIdentifier(error)
+        }
+        CatalogGetNamespaceError::SerializationError(error) => {
+            UndropNamespacesError::CatalogBackendError(CatalogBackendError::new_unexpected(error))
+        }
+    })?;
+    let mut restored_namespaces: Vec<NamespaceWithParent> = fetched
+        .into_iter()
+        .filter(|namespace| restored_member_set.contains(&namespace.namespace_id()))
+        .collect();
+    restored_namespaces.sort_by_key(NamespaceWithParent::namespace_id);
+    Ok(UndropNamespacesInfo {
+        restored_batches,
+        restored_namespaces,
+        live_targets: Vec::new(),
+    })
+}
+
+/// Atomically restores the deletion batches of `namespace_ids`. Live targets are no-ops, and
+/// unknown targets fail with `Missing`. The caller's transaction must be a write transaction.
+pub(crate) async fn undrop_namespaces(
+    warehouse_id: WarehouseId,
+    namespace_ids: &[NamespaceId],
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> std::result::Result<UndropNamespacesInfo, UndropNamespacesError> {
+    if namespace_ids.is_empty() {
+        return Ok(UndropNamespacesInfo {
+            restored_batches: Vec::new(),
+            restored_namespaces: Vec::new(),
+            live_targets: Vec::new(),
+        });
+    }
+    let initial_targets = read_undrop_targets(warehouse_id, namespace_ids, transaction).await?;
+    let mut deleted_batch_ids: Vec<NamespaceDeletionBatchId> = Vec::new();
+    let mut first_deleted_target: Option<NamespaceId> = None;
+    for namespace_id in namespace_ids {
+        let row = initial_targets
+            .get(namespace_id)
+            .ok_or_else(|| NamespaceNotFound::new(warehouse_id, *namespace_id))?;
+        if let Some(batch_id) = row.deletion_batch_id {
+            let batch_id = NamespaceDeletionBatchId::from(batch_id);
+            if !deleted_batch_ids.contains(&batch_id) {
+                deleted_batch_ids.push(batch_id);
+            }
+            if first_deleted_target.is_none() {
+                first_deleted_target = Some(*namespace_id);
+            }
+        }
+    }
+    if deleted_batch_ids.is_empty() {
+        let live_targets = namespace_ids
+            .iter()
+            .copied()
+            .fold(Vec::new(), |mut live, id| {
+                if !live.contains(&id) {
+                    live.push(id);
+                }
+                live
+            });
+        return Ok(UndropNamespacesInfo {
+            restored_batches: Vec::new(),
+            restored_namespaces: Vec::new(),
+            live_targets,
+        });
+    }
+    deleted_batch_ids.sort_unstable();
+    let all_locked_batches = lock_namespace_deletion_batches(
+        warehouse_id,
+        &deleted_batch_ids,
+        NamespaceIdentOrId::Id(first_deleted_target.unwrap_or(namespace_ids[0])),
+        transaction,
+    )
+    .await?;
+    let members = lock_undrop_members(warehouse_id, &all_locked_batches, transaction).await?;
+    let final_targets = read_undrop_targets(warehouse_id, namespace_ids, transaction).await?;
+    let locked_batch_ids: HashSet<NamespaceDeletionBatchId> = all_locked_batches
+        .iter()
+        .map(|batch| batch.batch_id)
+        .collect();
+    let mut batches_with_deleted_targets = Vec::new();
+    let mut restored_batch_ids = HashSet::new();
+    let mut live_targets = Vec::new();
+    for namespace_id in namespace_ids {
+        let row = final_targets
+            .get(namespace_id)
+            .ok_or_else(|| NamespaceNotFound::new(warehouse_id, *namespace_id))?;
+        if let Some(batch_id) = row.deletion_batch_id {
+            let batch_id = NamespaceDeletionBatchId::from(batch_id);
+            if !locked_batch_ids.contains(&batch_id) {
+                return Err(NamespaceBusy::new(warehouse_id, *namespace_id)
+                    .append_detail("The namespace changed while it was being restored.")
+                    .into());
+            }
+            if restored_batch_ids.insert(batch_id) {
+                let batch = all_locked_batches
+                    .iter()
+                    .find(|batch| batch.batch_id == batch_id)
+                    .ok_or_else(|| {
+                        CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+                            "Locked deletion batch {batch_id} is missing from the lock result."
+                        )))
+                    })?
+                    .clone();
+                batches_with_deleted_targets.push(batch);
+            }
+        } else if !live_targets.contains(namespace_id) {
+            live_targets.push(*namespace_id);
+        }
+    }
+    batches_with_deleted_targets.sort_by_key(|batch| batch.batch_id);
+    let mut info = validate_and_restore_undrop_batches(
+        warehouse_id,
+        &batches_with_deleted_targets,
+        &members,
+        transaction,
+    )
+    .await?;
+    info.live_targets = live_targets;
+    Ok(info)
 }
 
 /// Parallel arrays of the drop query, one entry per child tabular.
@@ -2622,6 +3335,215 @@ pub mod tests {
         .await
         .unwrap();
         transaction.commit().await.unwrap();
+    }
+
+    struct SeededDeletionBatchWithTask {
+        batch_id: lakekeeper::service::NamespaceDeletionBatchId,
+        task_id: TaskId,
+    }
+
+    async fn seed_namespace_deletion_batch_with_task(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        root_namespace_id: NamespaceId,
+        root_parent_namespace_id: Option<NamespaceId>,
+        namespace_ids: &[NamespaceId],
+        deleted_at: chrono::DateTime<chrono::Utc>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> SeededDeletionBatchWithTask {
+        let batch_id = lakekeeper::service::NamespaceDeletionBatchId::new_random();
+        let task_id = TaskId::from(Uuid::now_v7());
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO task (task_id, project_id, warehouse_id, entity_type, entity_id, \
+                    entity_name, queue_name, status, scheduled_for, task_data) \
+             SELECT $1, w.project_id, w.warehouse_id, 'namespace-deletion-batch'::entity_type, \
+                    $2, NULL, 'namespace_expiration', 'scheduled', $4, \
+                    '{\"format_version\": 1}'::jsonb \
+             FROM warehouse w WHERE w.warehouse_id = $3",
+        )
+        .bind(*task_id)
+        .bind(*batch_id)
+        .bind(*warehouse_id)
+        .bind(expires_at)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO namespace_deletion_batch (batch_id, warehouse_id, root_namespace_id, \
+                    root_parent_namespace_id, deleted_at, expires_at, purge, state, task_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, false, 'pending', $7)",
+        )
+        .bind(*batch_id)
+        .bind(*warehouse_id)
+        .bind(*root_namespace_id)
+        .bind(root_parent_namespace_id.map(|id| *id))
+        .bind(deleted_at)
+        .bind(expires_at)
+        .bind(*task_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND namespace_id = ANY($4)",
+        )
+        .bind(deleted_at)
+        .bind(*batch_id)
+        .bind(*warehouse_id)
+        .bind(namespace_ids.iter().map(|id| **id).collect::<Vec<_>>())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        SeededDeletionBatchWithTask { batch_id, task_id }
+    }
+
+    async fn soft_drop_for_test(
+        state: &CatalogState,
+        warehouse_id: WarehouseId,
+        namespace_id: NamespaceId,
+        recursive: bool,
+    ) -> SoftDropNamespaceInfo {
+        let mut transaction = PostgresTransaction::begin_write(state.clone())
+            .await
+            .unwrap();
+        let info = soft_drop_namespace(
+            warehouse_id,
+            namespace_id,
+            NamespaceDropFlags {
+                force: false,
+                purge: false,
+                recursive,
+            },
+            transaction.transaction(),
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+        info
+    }
+
+    async fn expect_undrop_error(
+        pool: &sqlx::PgPool,
+        warehouse_id: WarehouseId,
+        namespace_ids: &[NamespaceId],
+    ) -> UndropNamespacesError {
+        let mut transaction = pool.begin().await.unwrap();
+        let error = undrop_namespaces(warehouse_id, namespace_ids, &mut transaction)
+            .await
+            .unwrap_err();
+        transaction.rollback().await.unwrap();
+        error
+    }
+
+    async fn namespace_deletion_markers(
+        pool: &sqlx::PgPool,
+        namespace_id: NamespaceId,
+    ) -> (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<lakekeeper::service::NamespaceDeletionBatchId>,
+    ) {
+        let (deleted_at, batch_id): (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) =
+            sqlx::query_as(
+                "SELECT deleted_at, deletion_batch_id FROM namespace WHERE namespace_id = $1",
+            )
+            .bind(*namespace_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        (deleted_at, batch_id.map(Into::into))
+    }
+
+    async fn tabular_deletion_markers(
+        pool: &sqlx::PgPool,
+        tabular_id: Uuid,
+    ) -> (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<lakekeeper::service::NamespaceDeletionBatchId>,
+    ) {
+        let (deleted_at, batch_id): (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) =
+            sqlx::query_as(
+                "SELECT deleted_at, deletion_batch_id FROM tabular WHERE tabular_id = $1",
+            )
+            .bind(tabular_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        (deleted_at, batch_id.map(Into::into))
+    }
+
+    async fn task_row_exists(pool: &sqlx::PgPool, task_id: TaskId) -> bool {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE task_id = $1")
+            .bind(*task_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        count == 1
+    }
+
+    async fn batch_row_exists(
+        pool: &sqlx::PgPool,
+        batch_id: lakekeeper::service::NamespaceDeletionBatchId,
+    ) -> bool {
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*batch_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        count == 1
+    }
+
+    async fn create_parent_and_soft_drop_child(
+        _pool: &sqlx::PgPool,
+        state: &CatalogState,
+        warehouse_id: WarehouseId,
+        parent_path: &[&str],
+        child_name: &str,
+    ) -> (NamespaceId, NamespaceId, SoftDropNamespaceInfo) {
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let parent_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(parent_path), None)
+                .await
+                .namespace_id();
+        let mut child_parts: Vec<String> = parent_path.iter().map(ToString::to_string).collect();
+        child_parts.push(child_name.to_string());
+        let child_ident = NamespaceIdent::from_vec(child_parts).unwrap();
+        let child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+        let batch = soft_drop_for_test(state, warehouse_id, child_id, false).await;
+        (parent_id, child_id, batch)
+    }
+
+    async fn create_parent_and_soft_drop_child_batch(
+        pool: &sqlx::PgPool,
+        state: &CatalogState,
+        warehouse_id: WarehouseId,
+        parent_path: &[&str],
+        child_name: &str,
+    ) -> (
+        NamespaceId,
+        NamespaceId,
+        SoftDropNamespaceInfo,
+        SoftDropNamespaceInfo,
+    ) {
+        let (parent_id, child_id, child_batch) =
+            create_parent_and_soft_drop_child(pool, state, warehouse_id, parent_path, child_name)
+                .await;
+        let parent_batch = soft_drop_for_test(state, warehouse_id, parent_id, true).await;
+        assert_eq!(
+            parent_batch.root_parent_namespace_id, None,
+            "the test parent is top-level"
+        );
+        assert_ne!(
+            parent_batch.batch_id, child_batch.batch_id,
+            "parent and child must be in separate batches"
+        );
+        (parent_id, child_id, parent_batch, child_batch)
     }
 
     async fn expect_soft_drop_error(
@@ -4284,6 +5206,1119 @@ pub mod tests {
         assert!(deleted_child.is_none());
         assert!(NAMESPACE_CACHE.get(&child_id).await.is_none());
         assert!(NAMESPACE_CACHE.get(&parent_id).await.is_none());
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_restores_whole_batch_and_cancels_task(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+
+        for target_is_root in [true, false] {
+            let label = if target_is_root {
+                "undrop_root"
+            } else {
+                "undrop_child"
+            };
+            let root_ident = ident(&[label]);
+            let child_ident = ident(&[label, "child"]);
+            let skipped_ident = ident(&[label, "skipped"]);
+
+            let root_id = initialize_namespace(state.clone(), warehouse_id, &root_ident, None)
+                .await
+                .namespace_id();
+            let child_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+                .await
+                .namespace_id();
+            let skipped_id =
+                initialize_namespace(state.clone(), warehouse_id, &skipped_ident, None)
+                    .await
+                    .namespace_id();
+            let skipped_batch = soft_drop_for_test(&state, warehouse_id, skipped_id, false).await;
+
+            let active_table = initialize_table(
+                warehouse_id,
+                state.clone(),
+                false,
+                Some(child_ident.clone()),
+                None,
+                Some("active".to_string()),
+            )
+            .await;
+            let old_table = initialize_table(
+                warehouse_id,
+                state.clone(),
+                false,
+                Some(child_ident.clone()),
+                None,
+                Some("old".to_string()),
+            )
+            .await;
+            let old_task_id = {
+                let mut transaction = pool.begin().await.unwrap();
+                let task_id = TabularExpirationTask::schedule_task::<PostgresBackend>(
+                    ScheduleTaskMetadata {
+                        resource_demand: None,
+                        project_id: project_id.clone(),
+                        parent_task_id: None,
+                        scheduled_for: Some(chrono::Utc::now() + chrono::Duration::seconds(300)),
+                        entity: TaskEntity::EntityInWarehouse {
+                            warehouse_id,
+                            entity_id: WarehouseTaskEntityId::Table {
+                                table_id: old_table.table_id,
+                            },
+                            entity_name: old_table.table_ident.clone().into_name_parts(),
+                        },
+                    },
+                    TabularExpirationPayload::new(DeleteKind::Default),
+                    &mut transaction,
+                )
+                .await
+                .unwrap()
+                .inserted()
+                .unwrap();
+                mark_tabular_as_deleted(
+                    warehouse_id,
+                    old_table.table_id.into(),
+                    false,
+                    None,
+                    &mut transaction,
+                )
+                .await
+                .unwrap();
+                transaction.commit().await.unwrap();
+                task_id
+            };
+            let old_table_deleted_at = tabular_deletion_markers(&pool, *old_table.table_id)
+                .await
+                .0
+                .expect("pre-soft-deleted table must be deleted");
+
+            let batch = soft_drop_for_test(&state, warehouse_id, root_id, true).await;
+            assert_eq!(batch.tabular_count, 1);
+            let target_task_id: Uuid = sqlx::query_scalar(
+                "SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1",
+            )
+            .bind(*batch.batch_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+            let target_id = if target_is_root { root_id } else { child_id };
+            let mut transaction = pool.begin().await.unwrap();
+            let info = undrop_namespaces(warehouse_id, &[target_id], &mut transaction)
+                .await
+                .unwrap();
+            transaction.commit().await.unwrap();
+
+            assert_eq!(info.restored_batches.len(), 1);
+            let restored_batch = &info.restored_batches[0];
+            assert_eq!(restored_batch.batch_id, batch.batch_id);
+            assert_eq!(restored_batch.root_namespace_id, root_id);
+            assert_eq!(restored_batch.root_namespace, root_ident);
+            assert!(info.live_targets.is_empty());
+            assert_eq!(
+                info.restored_namespaces
+                    .iter()
+                    .map(NamespaceWithParent::namespace_id)
+                    .collect::<HashSet<_>>(),
+                HashSet::from([root_id, child_id])
+            );
+            let restored_root = info
+                .restored_namespaces
+                .iter()
+                .find(|ns| ns.namespace_id() == root_id)
+                .unwrap();
+            assert_eq!(restored_root.canonical_ident(), &root_ident);
+            assert_eq!(restored_root.parent_namespaces_id(), None);
+            let restored_child = info
+                .restored_namespaces
+                .iter()
+                .find(|ns| ns.namespace_id() == child_id)
+                .unwrap();
+            assert_eq!(restored_child.canonical_ident(), &child_ident);
+            assert_eq!(restored_child.parent_namespaces_id(), Some(root_id));
+
+            for id in [root_id, child_id] {
+                assert_eq!(namespace_deletion_markers(&pool, id).await, (None, None));
+            }
+            assert_eq!(
+                tabular_deletion_markers(&pool, *active_table.table_id).await,
+                (None, None)
+            );
+            assert_eq!(
+                tabular_deletion_markers(&pool, *old_table.table_id).await,
+                (Some(old_table_deleted_at), None),
+                "a tabular soft-deleted before the batch must stay deleted"
+            );
+            assert!(task_row_exists(&pool, old_task_id).await);
+            assert_eq!(
+                namespace_deletion_markers(&pool, skipped_id).await,
+                (Some(skipped_batch.deleted_at), Some(skipped_batch.batch_id))
+            );
+            assert!(batch_row_exists(&pool, skipped_batch.batch_id).await);
+            let skipped_task_id: Uuid = sqlx::query_scalar(
+                "SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1",
+            )
+            .bind(*skipped_batch.batch_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(task_row_exists(&pool, skipped_task_id.into()).await);
+            assert!(!batch_row_exists(&pool, batch.batch_id).await);
+            assert!(!task_row_exists(&pool, target_task_id.into()).await);
+        }
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_live_target_is_noop_and_unknown_is_not_found(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let live_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["still_live"]), None)
+                .await
+                .namespace_id();
+
+        let mut transaction = pool.begin().await.unwrap();
+        let info = undrop_namespaces(warehouse_id, &[live_id], &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        assert!(info.restored_batches.is_empty());
+        assert!(info.restored_namespaces.is_empty());
+        assert_eq!(info.live_targets, vec![live_id]);
+        assert_eq!(
+            namespace_deletion_markers(&pool, live_id).await,
+            (None, None)
+        );
+
+        let unknown_id = NamespaceId::new_random();
+        let error = expect_undrop_error(&pool, warehouse_id, &[unknown_id]).await;
+        match &error {
+            UndropNamespacesError::Missing(_) => {}
+            other => panic!("unknown namespace must be Missing, got {other:?}"),
+        }
+        let model = ErrorModel::from(error);
+        assert_eq!(
+            (model.code, model.r#type.as_str()),
+            (
+                http::StatusCode::NOT_FOUND.as_u16(),
+                "NoSuchNamespaceException"
+            )
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_mixed_live_and_deleted_targets(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let live_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["mixed_live"]), None)
+                .await
+                .namespace_id();
+        let deleted_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["mixed_deleted"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let batch = soft_drop_for_test(&state, warehouse_id, deleted_id, false).await;
+
+        let mut transaction = pool.begin().await.unwrap();
+        let info = undrop_namespaces(warehouse_id, &[live_id, deleted_id], &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert_eq!(
+            info.restored_batches
+                .iter()
+                .map(|batch| batch.batch_id)
+                .collect::<Vec<_>>(),
+            vec![batch.batch_id]
+        );
+        assert_eq!(
+            info.restored_namespaces
+                .iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<Vec<_>>(),
+            vec![deleted_id]
+        );
+        assert_eq!(info.live_targets, vec![live_id]);
+        assert_eq!(
+            namespace_deletion_markers(&pool, live_id).await,
+            (None, None)
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, deleted_id).await,
+            (None, None)
+        );
+        assert!(!batch_row_exists(&pool, batch.batch_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_conflicts_when_name_taken(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let namespace_ident = ident(&["taken_name"]);
+        let old_id = initialize_namespace(state.clone(), warehouse_id, &namespace_ident, None)
+            .await
+            .namespace_id();
+        let batch = soft_drop_for_test(&state, warehouse_id, old_id, false).await;
+        let task_id: Uuid =
+            sqlx::query_scalar("SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*batch.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let new_live =
+            initialize_namespace(state.clone(), warehouse_id, &namespace_ident, None).await;
+        assert_ne!(new_live.namespace_id(), old_id);
+
+        let error = expect_undrop_error(&pool, warehouse_id, &[old_id]).await;
+        match &error {
+            UndropNamespacesError::NameTaken(_) => {}
+            other => panic!("a taken name must conflict, got {other:?}"),
+        }
+        let model = ErrorModel::from(error);
+        assert_eq!(
+            (model.code, model.r#type.as_str()),
+            (http::StatusCode::CONFLICT.as_u16(), "NamespaceNameTaken")
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, old_id).await,
+            (Some(batch.deleted_at), Some(batch.batch_id))
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, new_live.namespace_id()).await,
+            (None, None)
+        );
+        assert!(batch_row_exists(&pool, batch.batch_id).await);
+        assert!(task_row_exists(&pool, task_id.into()).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_conflicts_when_parent_deleted_missing_moved_or_recreated(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+
+        // The original parent was deleted in another batch.
+        let (parent_id, child_id, child_batch) = create_parent_and_soft_drop_child(
+            &pool,
+            &state,
+            warehouse_id,
+            &["parent_deleted"],
+            "child",
+        )
+        .await;
+        let child_task_id: Uuid =
+            sqlx::query_scalar("SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*child_batch.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let _parent_batch = soft_drop_for_test(&state, warehouse_id, parent_id, true).await;
+        let error = expect_undrop_error(&pool, warehouse_id, &[child_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::AncestorNotLive(_)),
+            "deleted parent must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+        assert!(task_row_exists(&pool, child_task_id.into()).await);
+
+        // The original parent row was hard-deleted.
+        let (parent_id, child_id, child_batch) = create_parent_and_soft_drop_child(
+            &pool,
+            &state,
+            warehouse_id,
+            &["parent_missing"],
+            "child",
+        )
+        .await;
+        sqlx::query("DELETE FROM namespace WHERE namespace_id = $1")
+            .bind(*parent_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = expect_undrop_error(&pool, warehouse_id, &[child_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::AncestorNotLive(_)),
+            "missing parent must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+
+        // The original parent was moved to a different path.
+        let (parent_id, child_id, child_batch) = create_parent_and_soft_drop_child(
+            &pool,
+            &state,
+            warehouse_id,
+            &["parent_moved"],
+            "child",
+        )
+        .await;
+        let mut move_transaction = pool.begin().await.unwrap();
+        move_namespace(
+            warehouse_id,
+            parent_id,
+            &ident(&["parent_moved_away"]),
+            false,
+            &mut move_transaction,
+        )
+        .await
+        .unwrap();
+        move_transaction.commit().await.unwrap();
+        let error = expect_undrop_error(&pool, warehouse_id, &[child_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::AncestorNotLive(_)),
+            "moved parent must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+
+        // The parent path now names a different, recreated row.
+        let (parent_id, child_id, child_batch) = create_parent_and_soft_drop_child(
+            &pool,
+            &state,
+            warehouse_id,
+            &["parent_recreated"],
+            "child",
+        )
+        .await;
+        let _old_parent_batch = soft_drop_for_test(&state, warehouse_id, parent_id, true).await;
+        let recreated = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["parent_recreated"]),
+            None,
+        )
+        .await;
+        assert_ne!(recreated.namespace_id(), parent_id);
+        let error = expect_undrop_error(&pool, warehouse_id, &[child_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::AncestorNotLive(_)),
+            "recreated parent must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+
+        // A depth-1 root has no parent to compare and is exempt.
+        let top_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["top_exempt"]), None)
+                .await
+                .namespace_id();
+        let top_batch = soft_drop_for_test(&state, warehouse_id, top_id, false).await;
+        let mut transaction = pool.begin().await.unwrap();
+        let info = undrop_namespaces(warehouse_id, &[top_id], &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        assert_eq!(info.restored_batches.len(), 1);
+        assert_eq!(info.restored_batches[0].batch_id, top_batch.batch_id);
+        assert_eq!(
+            namespace_deletion_markers(&pool, top_id).await,
+            (None, None)
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_conflicts_when_batch_expired_or_expiring(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let now =
+            chrono::DateTime::from_timestamp_micros(chrono::Utc::now().timestamp_micros()).unwrap();
+
+        // Batch state is expiring.
+        let expiring_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["batch_expiring"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let expiring = seed_namespace_deletion_batch_with_task(
+            &pool,
+            warehouse_id,
+            expiring_id,
+            None,
+            &[expiring_id],
+            now - chrono::Duration::seconds(10),
+            now + chrono::Duration::hours(1),
+        )
+        .await;
+        sqlx::query("UPDATE namespace_deletion_batch SET state = 'expiring' WHERE batch_id = $1")
+            .bind(*expiring.batch_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = expect_undrop_error(&pool, warehouse_id, &[expiring_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::Expired(_)),
+            "expiring batch must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, expiring_id).await,
+            (
+                Some(now - chrono::Duration::seconds(10)),
+                Some(expiring.batch_id)
+            )
+        );
+        assert!(batch_row_exists(&pool, expiring.batch_id).await);
+        assert!(task_row_exists(&pool, expiring.task_id).await);
+
+        // Batch expiration time has passed.
+        let expired_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["batch_expired"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let expired = seed_namespace_deletion_batch_with_task(
+            &pool,
+            warehouse_id,
+            expired_id,
+            None,
+            &[expired_id],
+            now - chrono::Duration::hours(2),
+            now - chrono::Duration::hours(1),
+        )
+        .await;
+        let error = expect_undrop_error(&pool, warehouse_id, &[expired_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::Expired(_)),
+            "expired batch must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, expired_id).await,
+            (
+                Some(now - chrono::Duration::hours(2)),
+                Some(expired.batch_id)
+            )
+        );
+        assert!(batch_row_exists(&pool, expired.batch_id).await);
+
+        // The batch's expiration task is missing.
+        let missing_task_id_ns = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["batch_no_task"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let missing_task = seed_namespace_deletion_batch_with_task(
+            &pool,
+            warehouse_id,
+            missing_task_id_ns,
+            None,
+            &[missing_task_id_ns],
+            now - chrono::Duration::seconds(10),
+            now + chrono::Duration::hours(1),
+        )
+        .await;
+        sqlx::query("DELETE FROM task WHERE task_id = $1")
+            .bind(*missing_task.task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = expect_undrop_error(&pool, warehouse_id, &[missing_task_id_ns]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::Expired(_)),
+            "missing batch task must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, missing_task_id_ns).await,
+            (
+                Some(now - chrono::Duration::seconds(10)),
+                Some(missing_task.batch_id)
+            )
+        );
+        assert!(batch_row_exists(&pool, missing_task.batch_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_restores_parent_and_child_batches_only_with_original_parent(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+
+        let (parent_id, child_id, parent_batch, child_batch) =
+            create_parent_and_soft_drop_child_batch(
+                &pool,
+                &state,
+                warehouse_id,
+                &["batch_parent"],
+                "child",
+            )
+            .await;
+
+        // Restoring the child alone cannot restore its deleted parent batch.
+        let error = expect_undrop_error(&pool, warehouse_id, &[child_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::AncestorNotLive(_)),
+            "child batch without its parent batch must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+
+        // A child-first request is ordered ancestor-first and succeeds when IDs match.
+        let mut transaction = pool.begin().await.unwrap();
+        let info = undrop_namespaces(warehouse_id, &[child_id, parent_id], &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let mut restored_batch_ids: Vec<_> = info
+            .restored_batches
+            .iter()
+            .map(|batch| batch.batch_id)
+            .collect();
+        let mut expected_batch_ids = vec![parent_batch.batch_id, child_batch.batch_id];
+        restored_batch_ids.sort_unstable();
+        expected_batch_ids.sort_unstable();
+        assert_eq!(restored_batch_ids, expected_batch_ids);
+        assert_eq!(
+            info.restored_namespaces
+                .iter()
+                .map(NamespaceWithParent::namespace_id)
+                .collect::<HashSet<_>>(),
+            HashSet::from([parent_id, child_id])
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, parent_id).await,
+            (None, None)
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (None, None)
+        );
+        assert!(!batch_row_exists(&pool, parent_batch.batch_id).await);
+        assert!(!batch_row_exists(&pool, child_batch.batch_id).await);
+
+        // A child batch whose recorded parent ID differs restores neither batch.
+        let (parent_id, child_id, parent_batch, child_batch) =
+            create_parent_and_soft_drop_child_batch(
+                &pool,
+                &state,
+                warehouse_id,
+                &["batch_parent_mismatch"],
+                "child",
+            )
+            .await;
+        sqlx::query(
+            "UPDATE namespace_deletion_batch SET root_parent_namespace_id = $1 WHERE batch_id = $2",
+        )
+        .bind(*NamespaceId::new_random())
+        .bind(*child_batch.batch_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = expect_undrop_error(&pool, warehouse_id, &[parent_id, child_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::AncestorNotLive(_)),
+            "mismatched original parent must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, parent_id).await,
+            (Some(parent_batch.deleted_at), Some(parent_batch.batch_id))
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, child_id).await,
+            (Some(child_batch.deleted_at), Some(child_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, parent_batch.batch_id).await);
+        assert!(batch_row_exists(&pool, child_batch.batch_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_restores_nothing_when_any_target_conflicts(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let good_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["good"]), None)
+            .await
+            .namespace_id();
+        let good_batch = soft_drop_for_test(&state, warehouse_id, good_id, false).await;
+        let good_task_id: Uuid =
+            sqlx::query_scalar("SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*good_batch.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let bad_id = initialize_namespace(state.clone(), warehouse_id, &ident(&["bad"]), None)
+            .await
+            .namespace_id();
+        let bad_batch = soft_drop_for_test(&state, warehouse_id, bad_id, false).await;
+        let _bad_live =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["bad"]), None).await;
+
+        let error = expect_undrop_error(&pool, warehouse_id, &[good_id, bad_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::NameTaken(_)),
+            "one conflicting target must fail the request, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, good_id).await,
+            (Some(good_batch.deleted_at), Some(good_batch.batch_id))
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, bad_id).await,
+            (Some(bad_batch.deleted_at), Some(bad_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, good_batch.batch_id).await);
+        assert!(task_row_exists(&pool, good_task_id.into()).await);
+        assert!(batch_row_exists(&pool, bad_batch.batch_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_and_worker_claim_are_exclusive(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+
+        // Undrop acquires the batch row first: batch and task are deleted before the claim runs.
+        let undrop_first_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["claim_loss"]), None)
+                .await
+                .namespace_id();
+        let undrop_first_batch =
+            soft_drop_for_test(&state, warehouse_id, undrop_first_id, false).await;
+        let mut undrop_transaction = pool.begin().await.unwrap();
+        let info = undrop_namespaces(warehouse_id, &[undrop_first_id], &mut undrop_transaction)
+            .await
+            .unwrap();
+        assert_eq!(info.restored_batches.len(), 1);
+        let claim_batch_id = *undrop_first_batch.batch_id;
+        let claim = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let mut transaction = pool.begin().await.unwrap();
+                sqlx::query("SET LOCAL lock_timeout = '10s'")
+                    .execute(&mut *transaction)
+                    .await
+                    .unwrap();
+                let claimed: Option<Uuid> = sqlx::query_scalar(
+                    "UPDATE namespace_deletion_batch SET state = 'expiring' \
+                     WHERE batch_id = $1 AND state = 'pending' RETURNING batch_id",
+                )
+                .bind(claim_batch_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .unwrap();
+                transaction.commit().await.unwrap();
+                claimed
+            }
+        });
+        crate::warehouse::test::wait_for_a_lock_wait(&pool).await;
+        undrop_transaction.commit().await.unwrap();
+        let claimed = tokio::time::timeout(std::time::Duration::from_secs(10), claim)
+            .await
+            .expect("claim answers after undrop commits")
+            .unwrap();
+        assert_eq!(claimed, None, "an undropped batch cannot be claimed");
+        assert!(!batch_row_exists(&pool, undrop_first_batch.batch_id).await);
+
+        // The worker claims the batch row first: undrop sees the expiring state and conflicts.
+        let claim_first_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["claim_win"]), None)
+                .await
+                .namespace_id();
+        let claim_first_batch =
+            soft_drop_for_test(&state, warehouse_id, claim_first_id, false).await;
+        let claim_first_task_id: Uuid =
+            sqlx::query_scalar("SELECT task_id FROM namespace_deletion_batch WHERE batch_id = $1")
+                .bind(*claim_first_batch.batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut claim_transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE namespace_deletion_batch SET state = 'expiring' \
+             WHERE batch_id = $1 AND state = 'pending'",
+        )
+        .bind(*claim_first_batch.batch_id)
+        .execute(&mut *claim_transaction)
+        .await
+        .unwrap();
+        let undrop = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let mut transaction = pool.begin().await.unwrap();
+                let result =
+                    undrop_namespaces(warehouse_id, &[claim_first_id], &mut transaction).await;
+                match result {
+                    Ok(info) => {
+                        transaction.commit().await.unwrap();
+                        Ok(info)
+                    }
+                    Err(error) => {
+                        transaction.rollback().await.unwrap();
+                        Err(error)
+                    }
+                }
+            }
+        });
+        crate::warehouse::test::wait_for_a_lock_wait(&pool).await;
+        claim_transaction.commit().await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), undrop)
+            .await
+            .expect("undrop answers after the claim commits")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, UndropNamespacesError::Expired(_)),
+            "an expiring batch must reject undrop, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, claim_first_id).await,
+            (
+                Some(claim_first_batch.deleted_at),
+                Some(claim_first_batch.batch_id)
+            )
+        );
+        assert!(batch_row_exists(&pool, claim_first_batch.batch_id).await);
+        assert!(task_row_exists(&pool, claim_first_task_id.into()).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_does_not_restore_previously_soft_deleted_tabulars_or_child_batches(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (project_id, warehouse_id) =
+            initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let parent_ident = ident(&["keep_deleted"]);
+        let child_ident = ident(&["keep_deleted", "skipped"]);
+        let parent_id = initialize_namespace(state.clone(), warehouse_id, &parent_ident, None)
+            .await
+            .namespace_id();
+        let skipped_id = initialize_namespace(state.clone(), warehouse_id, &child_ident, None)
+            .await
+            .namespace_id();
+        let skipped_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(child_ident.clone()),
+            None,
+            None,
+        )
+        .await;
+        let skipped_batch = soft_drop_for_test(&state, warehouse_id, skipped_id, true).await;
+        let active_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(parent_ident.clone()),
+            None,
+            Some("active".to_string()),
+        )
+        .await;
+        let old_table = initialize_table(
+            warehouse_id,
+            state.clone(),
+            false,
+            Some(parent_ident.clone()),
+            None,
+            Some("old".to_string()),
+        )
+        .await;
+        let old_task_id = {
+            let mut transaction = pool.begin().await.unwrap();
+            let task_id = TabularExpirationTask::schedule_task::<PostgresBackend>(
+                ScheduleTaskMetadata {
+                    resource_demand: None,
+                    project_id: project_id.clone(),
+                    parent_task_id: None,
+                    scheduled_for: Some(chrono::Utc::now() + chrono::Duration::seconds(300)),
+                    entity: TaskEntity::EntityInWarehouse {
+                        warehouse_id,
+                        entity_id: WarehouseTaskEntityId::Table {
+                            table_id: old_table.table_id,
+                        },
+                        entity_name: old_table.table_ident.clone().into_name_parts(),
+                    },
+                },
+                TabularExpirationPayload::new(DeleteKind::Default),
+                &mut transaction,
+            )
+            .await
+            .unwrap()
+            .inserted()
+            .unwrap();
+            mark_tabular_as_deleted(
+                warehouse_id,
+                old_table.table_id.into(),
+                false,
+                None,
+                &mut transaction,
+            )
+            .await
+            .unwrap();
+            transaction.commit().await.unwrap();
+            task_id
+        };
+        let old_table_deleted_at = tabular_deletion_markers(&pool, *old_table.table_id)
+            .await
+            .0
+            .expect("individually deleted table must be deleted");
+
+        let parent_batch = soft_drop_for_test(&state, warehouse_id, parent_id, true).await;
+        assert_eq!(parent_batch.tabular_count, 1);
+        let mut transaction = pool.begin().await.unwrap();
+        undrop_namespaces(warehouse_id, &[parent_id], &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert_eq!(
+            namespace_deletion_markers(&pool, parent_id).await,
+            (None, None)
+        );
+        assert_eq!(
+            tabular_deletion_markers(&pool, *active_table.table_id).await,
+            (None, None)
+        );
+        assert_eq!(
+            tabular_deletion_markers(&pool, *old_table.table_id).await,
+            (Some(old_table_deleted_at), None)
+        );
+        assert!(task_row_exists(&pool, old_task_id).await);
+        assert_eq!(
+            namespace_deletion_markers(&pool, skipped_id).await,
+            (Some(skipped_batch.deleted_at), Some(skipped_batch.batch_id))
+        );
+        assert_eq!(
+            tabular_deletion_markers(&pool, *skipped_table.table_id).await,
+            (Some(skipped_batch.deleted_at), Some(skipped_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, skipped_batch.batch_id).await);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_records_cache_keys_for_all_restored_and_parent(pool: sqlx::PgPool) {
+        use lakekeeper::service::cache_invalidation::CacheKey;
+
+        use crate::test_utils::{change, committed_changes};
+
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let ident = |parts: &[&str]| {
+            NamespaceIdent::from_vec(parts.iter().map(ToString::to_string).collect()).unwrap()
+        };
+        let outer_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["cache_parent"]), None)
+                .await
+                .namespace_id();
+        let root_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["cache_parent", "root"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let child_id = initialize_namespace(
+            state.clone(),
+            warehouse_id,
+            &ident(&["cache_parent", "root", "child"]),
+            None,
+        )
+        .await
+        .namespace_id();
+        let live_target_id =
+            initialize_namespace(state.clone(), warehouse_id, &ident(&["cache_other"]), None)
+                .await
+                .namespace_id();
+        let batch = soft_drop_for_test(&state, warehouse_id, root_id, true).await;
+
+        let mut transaction = WriteTransaction::<PostgresBackend>::begin(state.clone())
+            .await
+            .unwrap();
+        let info = PostgresBackend::undrop_namespaces(
+            warehouse_id,
+            &[child_id, live_target_id],
+            &mut transaction,
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.restored_batches[0].batch_id, batch.batch_id);
+        assert_eq!(info.live_targets, vec![live_target_id]);
+        let logged = committed_changes(transaction, &pool).await;
+
+        let mut expected_keys = [
+            CacheKey::Namespace(root_id).encode(),
+            CacheKey::Namespace(child_id).encode(),
+            CacheKey::Namespace(outer_id).encode(),
+            CacheKey::NamespaceIdent {
+                warehouse_id,
+                ident: ident(&["cache_parent", "root"]),
+            }
+            .encode(),
+            CacheKey::NamespaceIdent {
+                warehouse_id,
+                ident: ident(&["cache_parent", "root", "child"]),
+            }
+            .encode(),
+            CacheKey::NamespaceIdent {
+                warehouse_id,
+                ident: ident(&["cache_parent"]),
+            }
+            .encode(),
+        ];
+        expected_keys.sort();
+        let expected_refs: Vec<&str> = expected_keys.iter().map(String::as_str).collect();
+        assert_eq!(
+            logged,
+            vec![change("namespace", &expected_refs)],
+            "undrop must record restored namespaces, their parent, and not live targets"
+        );
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_undrop_selects_repeated_path_generation_by_id(pool: sqlx::PgPool) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        set_soft_expiration(&state, warehouse_id, 300).await;
+        let seed_two_generations = |name: &'static str| {
+            let state = state.clone();
+            async move {
+                let namespace_ident = NamespaceIdent::from_vec(vec![name.to_string()]).unwrap();
+                let old_id =
+                    initialize_namespace(state.clone(), warehouse_id, &namespace_ident, None)
+                        .await
+                        .namespace_id();
+                let old_batch = soft_drop_for_test(&state, warehouse_id, old_id, false).await;
+                let new_id =
+                    initialize_namespace(state.clone(), warehouse_id, &namespace_ident, None)
+                        .await
+                        .namespace_id();
+                let new_batch = soft_drop_for_test(&state, warehouse_id, new_id, false).await;
+                (old_id, old_batch, new_id, new_batch)
+            }
+        };
+
+        let (old_id, old_batch, new_id, new_batch) = seed_two_generations("gen_both").await;
+        let error = expect_undrop_error(&pool, warehouse_id, &[old_id, new_id]).await;
+        assert!(
+            matches!(error, UndropNamespacesError::NameTaken(_)),
+            "two generations of one path must conflict, got {error:?}"
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, old_id).await,
+            (Some(old_batch.deleted_at), Some(old_batch.batch_id))
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, new_id).await,
+            (Some(new_batch.deleted_at), Some(new_batch.batch_id))
+        );
+        assert!(batch_row_exists(&pool, old_batch.batch_id).await);
+        assert!(batch_row_exists(&pool, new_batch.batch_id).await);
+
+        let (old_id, old_batch, new_id, new_batch) = seed_two_generations("gen_older").await;
+        let mut transaction = pool.begin().await.unwrap();
+        let info = undrop_namespaces(warehouse_id, &[old_id], &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        assert_eq!(
+            info.restored_batches
+                .iter()
+                .map(|batch| batch.batch_id)
+                .collect::<Vec<_>>(),
+            vec![old_batch.batch_id]
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, old_id).await,
+            (None, None)
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, new_id).await,
+            (Some(new_batch.deleted_at), Some(new_batch.batch_id))
+        );
+        assert!(!batch_row_exists(&pool, old_batch.batch_id).await);
+        assert!(batch_row_exists(&pool, new_batch.batch_id).await);
+
+        let (old_id, old_batch, new_id, new_batch) = seed_two_generations("gen_newer").await;
+        let mut transaction = pool.begin().await.unwrap();
+        let info = undrop_namespaces(warehouse_id, &[new_id], &mut transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        assert_eq!(
+            info.restored_batches
+                .iter()
+                .map(|batch| batch.batch_id)
+                .collect::<Vec<_>>(),
+            vec![new_batch.batch_id]
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, old_id).await,
+            (Some(old_batch.deleted_at), Some(old_batch.batch_id))
+        );
+        assert_eq!(
+            namespace_deletion_markers(&pool, new_id).await,
+            (None, None)
+        );
+        assert!(batch_row_exists(&pool, old_batch.batch_id).await);
+        assert!(!batch_row_exists(&pool, new_batch.batch_id).await);
     }
 
     #[lakekeeper_storage_postgres::db_test]

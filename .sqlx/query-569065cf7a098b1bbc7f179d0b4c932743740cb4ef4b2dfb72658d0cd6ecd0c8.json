@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM namespace_deletion_batch WHERE warehouse_id = $1 AND batch_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "569065cf7a098b1bbc7f179d0b4c932743740cb4ef4b2dfb72658d0cd6ecd0c8"
+}

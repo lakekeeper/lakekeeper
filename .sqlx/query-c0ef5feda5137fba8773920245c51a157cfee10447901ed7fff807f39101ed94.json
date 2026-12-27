@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            n.namespace_id AS \"namespace_id!\",\n            n.namespace_name AS \"namespace_name!: Vec<String>\"\n        FROM namespace n\n        WHERE n.warehouse_id = $1\n          AND n.deleted_at IS NULL\n          AND n.namespace_name = ANY(\n              SELECT array(SELECT jsonb_array_elements_text(r))::text[]\n              FROM unnest($2::jsonb[]) AS r\n          )\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "namespace_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "namespace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "namespace_name!: Vec<String>",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "namespace_name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "JsonbArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "c0ef5feda5137fba8773920245c51a157cfee10447901ed7fff807f39101ed94"
+}

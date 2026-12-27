@@ -12,14 +12,15 @@ use lakekeeper::{
     api::iceberg::v1::{PaginatedMapping, PaginationQuery},
     service::{
         CatalogBackendError, CatalogSearchTabularInfo, CatalogSearchTabularResponse,
-        ClearTabularDeletedAtError, ConcurrentUpdateError, CreateTabularError, DropTabularError,
-        ExpirationTaskInfo, GenericTableDeletionInfo, GenericTabularInfo, GetTabularInfoError,
-        InternalParseLocationError, InvalidNamespaceIdentifier, ListTabularsError,
-        LocationAlreadyTaken, MarkTabularAsDeletedError, NamespaceId, NamespaceNotFound,
+        ClearTabularDeletedAtError, ConcurrentUpdateError, CreateTabularError,
+        DatabaseIntegrityError, DropTabularError, ExpirationTaskInfo, GenericTableDeletionInfo,
+        GenericTabularInfo, GetTabularInfoError, InternalParseLocationError,
+        InvalidNamespaceIdentifier, ListTabularsError, LocationAlreadyTaken,
+        MarkTabularAsDeletedError, NamespaceId, NamespaceNotFound,
         ProtectedTabularDeletionWithoutForce, RenameTabularError, SearchTabularError,
         SerializationError, TableDeletionInfo, TableIdent, TableInfo, TabularAlreadyExists,
-        TabularHasRunningExpiration, TabularId, TabularIdentBorrowed, TabularNotFound,
-        ViewDeletionInfo, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
+        TabularHasRunningExpiration, TabularId, TabularIdentBorrowed, TabularNamespaceDeleted,
+        TabularNotFound, ViewDeletionInfo, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
         storage::join_location, tasks::TaskId,
     },
 };
@@ -1872,6 +1873,68 @@ pub(crate) async fn clear_tabular_deleted_at_for_tasks(
     clear_deleted_at(tabular_ids, Some(task_ids), warehouse_id, transaction).await
 }
 
+#[derive(Debug)]
+struct TabularUndropPrecheckRow {
+    tabular_id: Uuid,
+    typ: String,
+    namespace_deleted: bool,
+}
+
+/// Refuses to undrop a tabular individually while its namespace is deleted or while it belongs
+/// to a namespace deletion batch. The rows are locked for the caller's transaction.
+async fn ensure_tabulars_undroppable(
+    tabular_ids: &[TabularId],
+    warehouse_id: WarehouseId,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), ClearTabularDeletedAtError> {
+    if tabular_ids.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = tabular_ids.iter().map(|id| **id).collect();
+    let rows = sqlx::query_as!(
+        TabularUndropPrecheckRow,
+        r#"
+        SELECT
+            t.tabular_id,
+            t.typ::text AS "typ!",
+            (t.deletion_batch_id IS NOT NULL OR n.deleted_at IS NOT NULL)
+                AS "namespace_deleted!"
+        FROM tabular t
+        JOIN namespace n
+          ON n.namespace_id = t.namespace_id
+         AND n.warehouse_id = t.warehouse_id
+        WHERE t.warehouse_id = $1 AND t.tabular_id = ANY($2::uuid[])
+        ORDER BY t.tabular_id
+        FOR UPDATE OF t
+        "#,
+        *warehouse_id,
+        &ids,
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(super::dbutils::DBErrorHandler::into_catalog_backend_error)?;
+    for row in rows {
+        if row.namespace_deleted {
+            let tabular_id = match row.typ.as_str() {
+                "table" => TabularId::Table(row.tabular_id.into()),
+                "view" => TabularId::View(row.tabular_id.into()),
+                "generic-table" => TabularId::GenericTable(row.tabular_id.into()),
+                other => {
+                    return Err(
+                        CatalogBackendError::new_unexpected(DatabaseIntegrityError::new(format!(
+                            "Unknown tabular type '{other}' for tabular {}.",
+                            row.tabular_id
+                        )))
+                        .into(),
+                    );
+                }
+            };
+            return Err(TabularNamespaceDeleted::new(warehouse_id, tabular_id).into());
+        }
+    }
+    Ok(())
+}
+
 /// Clears `deleted_at` of `tabular_ids`. With `task_ids`, only of soft-deleted tabulars whose
 /// pending soft-deletion task is one of them.
 #[allow(clippy::too_many_lines)]
@@ -1881,6 +1944,7 @@ async fn clear_deleted_at(
     warehouse_id: WarehouseId,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<Vec<ViewOrTableDeletionInfo>, ClearTabularDeletedAtError> {
+    ensure_tabulars_undroppable(tabular_ids, warehouse_id, transaction).await?;
     let tabular_ids_uuid: Vec<Uuid> = tabular_ids.iter().map(|id| **id).collect();
     let task_ids_uuid: Option<Vec<Uuid>> = task_ids.map(|ids| ids.iter().map(|id| **id).collect());
     let undrop_tabular_informations = sqlx::query_as!(
@@ -2289,7 +2353,7 @@ fn prepare_properties(
 
 #[cfg(test)]
 mod tests {
-    use lakekeeper::service::AuthZTableInfo;
+    use lakekeeper::{api::ErrorModel, service::AuthZTableInfo};
     use lakekeeper_io::Location;
     use uuid::Uuid;
 
@@ -3589,5 +3653,132 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(active.len(), 0);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_tabular_undrop_of_batch_tabular_returns_namespace_deleted_conflict(
+        pool: sqlx::PgPool,
+    ) {
+        let state = CatalogState::from_pools(pool.clone(), pool.clone());
+        let (_, warehouse_id) = initialize_warehouse(state.clone(), None, None, None, true).await;
+        let namespace =
+            iceberg_ext::NamespaceIdent::from_vec(vec!["undrop_batch_ns".to_string()]).unwrap();
+        let namespace_id = initialize_namespace(state.clone(), warehouse_id, &namespace, None)
+            .await
+            .namespace_id();
+        let batch_table_id = plant_tabular(
+            &pool,
+            *warehouse_id,
+            *namespace_id,
+            "s3://bkt/undrop-batch/t",
+        )
+        .await;
+        let old_table_id = plant_tabular(
+            &pool,
+            *warehouse_id,
+            *namespace_id,
+            "s3://bkt/undrop-batch/old",
+        )
+        .await;
+
+        let expected_deleted_at =
+            chrono::DateTime::from_timestamp_micros(chrono::Utc::now().timestamp_micros()).unwrap();
+        let expires_at = expected_deleted_at + chrono::Duration::hours(2);
+        let (batch_id, _task_id) = seed_deletion_batch(
+            &pool,
+            warehouse_id,
+            namespace_id,
+            expected_deleted_at,
+            expires_at,
+        )
+        .await;
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE namespace SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND namespace_id = $4",
+        )
+        .bind(expected_deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(*namespace_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE tabular SET deleted_at = $1, deletion_batch_id = $2 \
+             WHERE warehouse_id = $3 AND tabular_id = $4",
+        )
+        .bind(expected_deleted_at)
+        .bind(batch_id)
+        .bind(*warehouse_id)
+        .bind(batch_table_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE tabular SET deleted_at = $1 WHERE warehouse_id = $2 AND tabular_id = $3",
+        )
+        .bind(expected_deleted_at)
+        .bind(*warehouse_id)
+        .bind(old_table_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+
+        for (table_id, why) in [
+            (batch_table_id, "a tabular in a namespace deletion batch"),
+            (
+                old_table_id,
+                "a previously soft-deleted tabular in a deleted namespace",
+            ),
+        ] {
+            let mut transaction = pool.begin().await.unwrap();
+            let error = clear_tabular_deleted_at(
+                &[TabularId::Table(table_id.into())],
+                warehouse_id,
+                &mut transaction,
+            )
+            .await
+            .unwrap_err();
+            transaction.rollback().await.unwrap();
+            match &error {
+                ClearTabularDeletedAtError::TabularNamespaceDeleted(_) => {}
+                other => panic!("{why} must conflict on undrop, got {other:?}"),
+            }
+            let model = ErrorModel::from(error);
+            assert_eq!(
+                (model.code, model.r#type.as_str()),
+                (
+                    http::StatusCode::CONFLICT.as_u16(),
+                    "TabularNamespaceDeleted"
+                )
+            );
+            assert!(
+                model.message.contains("namespace batch"),
+                "the message must name undropping the namespace batch: {}",
+                model.message
+            );
+            let (stored_deleted_at, deletion_batch_id): (
+                Option<chrono::DateTime<chrono::Utc>>,
+                Option<Uuid>,
+            ) = sqlx::query_as(
+                "SELECT deleted_at, deletion_batch_id FROM tabular WHERE tabular_id = $1",
+            )
+            .bind(table_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                stored_deleted_at,
+                Some(expected_deleted_at),
+                "{why} must stay deleted after the refused undrop"
+            );
+            if table_id == batch_table_id {
+                assert_eq!(deletion_batch_id, Some(batch_id));
+            } else {
+                assert_eq!(deletion_batch_id, None);
+            }
+        }
     }
 }

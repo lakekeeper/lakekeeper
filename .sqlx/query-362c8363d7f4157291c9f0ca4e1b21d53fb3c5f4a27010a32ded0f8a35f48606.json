@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT tabular_id\n        FROM tabular\n        WHERE warehouse_id = $1 AND deletion_batch_id = ANY($2::uuid[])\n        ORDER BY tabular_id\n        FOR UPDATE\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tabular_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabular",
+            "name": "tabular_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "362c8363d7f4157291c9f0ca4e1b21d53fb3c5f4a27010a32ded0f8a35f48606"
+}

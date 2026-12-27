@@ -447,6 +447,22 @@ pub struct SoftDropNamespaceInfo {
     pub tabular_count: u64,
 }
 
+/// A namespace deletion batch restored by an undrop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndroppedNamespaceBatch {
+    pub batch_id: NamespaceDeletionBatchId,
+    pub root_namespace_id: NamespaceId,
+    pub root_namespace: NamespaceIdent,
+}
+
+/// Outcome of a namespace undrop.
+#[derive(Debug)]
+pub struct UndropNamespacesInfo {
+    pub restored_batches: Vec<UndroppedNamespaceBatch>,
+    pub restored_namespaces: Vec<NamespaceWithParent>,
+    pub live_targets: Vec<NamespaceId>,
+}
+
 /// A table, view or generic table dropped with its namespace.
 #[derive(Debug)]
 pub struct DroppedTabular {
@@ -1438,6 +1454,41 @@ where
     }
 }
 
+/// Record the cache keys of every restored namespace and of each restored batch root's parent
+/// path. Live targets were not changed and are not recorded.
+pub(crate) fn record_undrop_cache_keys<C: CatalogStore>(
+    warehouse_id: WarehouseId,
+    info: &UndropNamespacesInfo,
+    transaction: &mut WriteTransaction<C>,
+) {
+    for namespace in &info.restored_namespaces {
+        transaction
+            .record(CacheKey::Namespace(namespace.namespace_id()))
+            .record(CacheKey::NamespaceIdent {
+                warehouse_id,
+                ident: namespace.canonical_ident().clone(),
+            });
+    }
+    for batch in &info.restored_batches {
+        let parts: &[String] = batch.root_namespace.as_ref();
+        if parts.len() > 1 {
+            let root = info
+                .restored_namespaces
+                .iter()
+                .find(|namespace| namespace.namespace_id() == batch.root_namespace_id);
+            if let Some(parent_id) = root.and_then(NamespaceWithParent::parent_namespaces_id) {
+                transaction.record(CacheKey::Namespace(parent_id));
+            }
+            if let Ok(parent_ident) = NamespaceIdent::from_vec(parts[..parts.len() - 1].to_vec()) {
+                transaction.record(CacheKey::NamespaceIdent {
+                    warehouse_id,
+                    ident: parent_ident,
+                });
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait CatalogNamespaceOps
 where
@@ -1874,6 +1925,22 @@ where
                 });
             }
         }
+        Ok(info)
+    }
+
+    /// Restore the deletion batches of `namespace_ids` atomically.
+    ///
+    /// Live targets are no-ops. Records the cache keys of every restored namespace and of each
+    /// restored batch root's parent path; live targets are not recorded.
+    async fn undrop_namespaces(
+        warehouse_id: WarehouseId,
+        namespace_ids: &[NamespaceId],
+        transaction: &mut WriteTransaction<Self>,
+    ) -> Result<UndropNamespacesInfo, UndropNamespacesError> {
+        let info =
+            Self::undrop_namespaces_impl(warehouse_id, namespace_ids, transaction.transaction())
+                .await?;
+        record_undrop_cache_keys(warehouse_id, &info, transaction);
         Ok(info)
     }
 

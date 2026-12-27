@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                task_id,\n                entity_type::text AS \"entity_type!\",\n                entity_id AS \"entity_id!\",\n                queue_name AS \"queue_name!\",\n                status::text AS \"status!\"\n            FROM task\n            WHERE warehouse_id = $1 AND task_id = ANY($2::uuid[])\n            ORDER BY task_id\n            FOR UPDATE\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "task",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "entity_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "entity_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "task",
+            "name": "entity_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "queue_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "task",
+            "name": "queue_name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "status!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "3ae3e646d353f4e1cf5d7ece4b7883c4577ac84eda98f89807b5e067a5edfcae"
+}

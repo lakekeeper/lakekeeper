@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT n.namespace_id, n.deletion_batch_id\n        FROM namespace n\n        INNER JOIN warehouse w ON w.warehouse_id = $1 AND w.status = 'active'\n        WHERE n.warehouse_id = $1 AND n.namespace_id = ANY($2::uuid[])\n        ORDER BY array_position($2::uuid[], n.namespace_id)\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "namespace_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "namespace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "deletion_batch_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "namespace",
+            "name": "deletion_batch_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "49913e4cc31c2a00a49ff900697bcb804b46daaba33fbe3f2fa6d96f4018bf78"
+}

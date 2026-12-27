@@ -825,6 +825,13 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<SoftDropNamespaceInfo, CatalogNamespaceDropError>;
 
+    /// Restore the deletion batches of `namespace_ids` atomically.
+    async fn undrop_namespaces_impl<'a>(
+        warehouse_id: WarehouseId,
+        namespace_ids: &[NamespaceId],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<UndropNamespacesInfo, UndropNamespacesError>;
+
     /// Remove `removals` from the stored properties of a namespace, then set `updates`.
     /// Other keys keep their stored value.
     ///

@@ -1460,7 +1460,8 @@ define_transparent_error! {
         InternalParseLocationError,
         TabularAlreadyExists,
         TabularNotFound,
-        TabularHasRunningExpiration
+        TabularHasRunningExpiration,
+        TabularNamespaceDeleted
     ]
 }
 
@@ -1473,6 +1474,21 @@ impl From<TabularHasRunningExpiration> for ErrorModel {
         ErrorModel::builder()
             .code(StatusCode::CONFLICT.as_u16())
             .r#type("TabularHasRunningExpiration")
+            .message(err.to_string())
+            .stack(err.stack)
+            .build()
+    }
+}
+
+define_simple_tabular_err!(
+    TabularNamespaceDeleted,
+    "Tabular {tabular} cannot be undropped individually because its namespace is deleted. Undrop the namespace batch instead."
+);
+impl From<TabularNamespaceDeleted> for ErrorModel {
+    fn from(err: TabularNamespaceDeleted) -> Self {
+        ErrorModel::builder()
+            .code(StatusCode::CONFLICT.as_u16())
+            .r#type("TabularNamespaceDeleted")
             .message(err.to_string())
             .stack(err.stack)
             .build()

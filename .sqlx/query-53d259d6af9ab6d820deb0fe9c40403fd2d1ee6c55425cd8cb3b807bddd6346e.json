@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE namespace\n        SET deleted_at = NULL, deletion_batch_id = NULL\n        WHERE warehouse_id = $1 AND deletion_batch_id = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "53d259d6af9ab6d820deb0fe9c40403fd2d1ee6c55425cd8cb3b807bddd6346e"
+}

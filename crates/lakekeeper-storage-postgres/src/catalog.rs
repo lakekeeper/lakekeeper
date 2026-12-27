@@ -59,11 +59,11 @@ use lakekeeper::{
         SyncUserRoleAssignmentsResult, TableCommit, TableCreation, TableId, TableIdent, TableInfo,
         TabularId, TabularIdentBorrowed, TabularListFlags, Tag, TagAttachmentFilter, TagDefinition,
         TagDefinitionId, TagId, TagSource, TagTarget, TagWithName, TagsToRead, TaskDetails,
-        TaskList, Transaction, UniqueMembers, UniqueRoles, UpdateRoleError,
-        UpdateTagDefinitionError, UpdateTagDefinitionRequest, UpdateWarehouseStorageProfileError,
-        UpdatedNamespaceProperties, UpdatedWarehouseStorage, UserMembershipEntry, UserUpsertMode,
-        ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo, ViewOrTableInfo,
-        WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
+        TaskList, Transaction, UndropNamespacesError, UndropNamespacesInfo, UniqueMembers,
+        UniqueRoles, UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
+        UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
+        UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
+        ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
         authn::UserId,
         authz::{
             AppliedGrants, GrantCandidate, GrantFilter, GrantResource, GrantRevokeCandidates,
@@ -132,6 +132,7 @@ use crate::{
     namespace::{
         get_namespaces_by_id, get_namespaces_by_id_in_scope, get_namespaces_by_name,
         list_namespaces_for_reconcile_snapshot, set_namespace_protected, soft_drop_namespace,
+        undrop_namespaces,
     },
     role::{search_role, update_role_source_system},
     tabular::{
@@ -342,6 +343,14 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<SoftDropNamespaceInfo, CatalogNamespaceDropError> {
         soft_drop_namespace(warehouse_id, namespace_id, flags, transaction).await
+    }
+
+    async fn undrop_namespaces_impl<'a>(
+        warehouse_id: WarehouseId,
+        namespace_ids: &[NamespaceId],
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> std::result::Result<UndropNamespacesInfo, UndropNamespacesError> {
+        undrop_namespaces(warehouse_id, namespace_ids, transaction).await
     }
 
     async fn update_namespace_properties_impl<'a>(
