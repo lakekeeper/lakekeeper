@@ -29,8 +29,10 @@ use lakekeeper::{
             ApiServer,
             check::{RoleAssignee, UserOrRole},
             grant::{ApplyGrantsRequest, GrantEntry, RevokeSubtreeGrantsRequest, Service as _},
+            project::{CreateProjectRequest, RenameProjectRequest, Service as _},
             role::{CreateRoleRequest, Role, Service as _},
             role_membership::{AddRoleMembersRequest, RoleMemberRef, RoleMemberType, Service as _},
+            task_queue::SetTaskQueueConfigRequest,
             user::{UserLastUpdatedWith, UserType},
             warehouse::TabularDeleteProfile,
         },
@@ -43,6 +45,7 @@ use lakekeeper::{
             AllowAllAuthorizer, GrantResource, GrantSpec, UserOrRoleId, tests::HidingAuthorizer,
         },
         events::{CatalogStoreReader, backends::audit::AuditEventListener},
+        tasks::task_log_cleanup_queue,
     },
 };
 use lakekeeper_integration_tests::{SetupTestCatalog, memory_io_profile};
@@ -74,13 +77,19 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLogs {
 }
 
 impl CapturedLogs {
-    fn records(&self) -> Vec<Value> {
+    fn raw_records(&self) -> Vec<Value> {
         let bytes = self.0.lock().expect("log buffer poisoned").clone();
         String::from_utf8(bytes)
             .expect("log output is utf-8")
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter(|record| record["event_source"] == "audit")
+            .collect()
+    }
+
+    fn records(&self) -> Vec<Value> {
+        self.raw_records()
+            .into_iter()
             .map(lakekeeper::audit::validate::contract_fields)
             .collect()
     }
@@ -1036,4 +1045,242 @@ async fn role_membership_attempt_carries_principals_and_role_identity(pool: PgPo
         assumed_role.id.to_string()
     );
     assert_eq!(authz["actor"]["assumed_role"]["display_name"], "operator");
+}
+
+async fn seed_project(fx: &Fixture, name: &str) -> ProjectId {
+    let project_id = ProjectId::new_random();
+    let mut tx = <PostgresBackend as CatalogStore>::Transaction::begin_write(
+        fx.ctx.v1_state.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    PostgresBackend::create_project(&project_id, name.to_string(), tx.transaction())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    project_id
+}
+
+fn operation_message(logs: &CapturedLogs, operation: &str) -> Value {
+    logs.raw_records()
+        .into_iter()
+        .find(|record| record["operation"] == operation)
+        .unwrap_or_else(|| panic!("no `{operation}` operation record"))["message"]
+        .clone()
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn create_project_emits_project_created_with_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    fx.listen().await;
+
+    let created = Server::create_project(
+        CreateProjectRequest {
+            project_name: "analytics".to_string(),
+            project_id: None,
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("creator")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "create_project");
+    assert_eq!(authz["decision"], "allowed");
+    assert!(authz.get("identities").is_none());
+
+    let created_record = operation_record(&records, "project_created");
+    assert_eq!(created_record["record_type"], "operation");
+    assert_eq!(created_record["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "project_created"),
+        "Project created"
+    );
+    assert_eq!(
+        created_record["context"]["resource"],
+        json!({
+            "resource_type": "project",
+            "resource_id": created.project_id.to_string(),
+            "name": "analytics",
+            "full_name": "analytics",
+        })
+    );
+    assert!(created_record["context"].get("previous").is_none());
+    assert!(created_record["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn rename_project_records_previous_resource_and_requested(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let project_id = seed_project(&fx, "analytics").await;
+    fx.listen().await;
+
+    Server::rename_project(
+        Some(project_id.clone()),
+        RenameProjectRequest {
+            new_name: "billing".to_string(),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("renamer")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "rename");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([{
+            "resource_type": "project",
+            "resource_id": project_id.to_string(),
+        }])
+    );
+
+    let renamed = operation_record(&records, "project_renamed");
+    assert_eq!(renamed["record_type"], "operation");
+    assert_eq!(
+        operation_message(&fx.logs, "project_renamed"),
+        "Project renamed"
+    );
+    assert_eq!(
+        renamed["context"]["previous"],
+        json!({
+            "resource_type": "project",
+            "resource_id": project_id.to_string(),
+            "name": "analytics",
+            "full_name": "analytics",
+        })
+    );
+    assert_eq!(
+        renamed["context"]["resource"],
+        json!({
+            "resource_type": "project",
+            "resource_id": project_id.to_string(),
+            "name": "billing",
+            "full_name": "billing",
+        })
+    );
+    assert_eq!(
+        renamed["context"]["requested"],
+        renamed["context"]["resource"]
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn rename_project_to_the_same_name_emits_no_operation_record(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let project_id = seed_project(&fx, "analytics").await;
+    fx.listen().await;
+
+    Server::rename_project(
+        Some(project_id.clone()),
+        RenameProjectRequest {
+            new_name: "analytics".to_string(),
+        },
+        fx.ctx.clone(),
+        fx.caller(&user("renamer")),
+    )
+    .await
+    .unwrap();
+
+    fx.logs.wait_for_count(1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "a rename to the current name must emit only the authorization record: {records:#?}"
+    );
+    let authz = authz_record(&records, "rename");
+    assert_eq!(
+        authz["identities"],
+        json!([{
+            "resource_type": "project",
+            "resource_id": project_id.to_string(),
+        }])
+    );
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn delete_project_emits_pre_delete_project_snapshot(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    let project_id = seed_project(&fx, "doomed").await;
+    fx.listen().await;
+
+    Server::delete_project(
+        Some(project_id.clone()),
+        fx.ctx.clone(),
+        fx.caller(&user("deleter")),
+    )
+    .await
+    .unwrap();
+
+    let records = fx.logs.wait_for_count(2).await;
+    assert_eq!(records.len(), 2);
+    let authz = authz_record(&records, "delete");
+    assert_eq!(authz["decision"], "allowed");
+    assert_eq!(
+        authz["identities"],
+        json!([{
+            "resource_type": "project",
+            "resource_id": project_id.to_string(),
+        }])
+    );
+
+    let deleted = operation_record(&records, "project_deleted");
+    assert_eq!(deleted["record_type"], "operation");
+    assert_eq!(deleted["outcome"], "success");
+    assert_eq!(
+        operation_message(&fx.logs, "project_deleted"),
+        "Project deleted"
+    );
+    assert_eq!(
+        deleted["context"]["resource"],
+        json!({
+            "resource_type": "project",
+            "resource_id": project_id.to_string(),
+            "name": "doomed",
+            "full_name": "doomed",
+        })
+    );
+    assert!(deleted["context"].get("previous").is_none());
+    assert!(deleted["context"].get("requested").is_none());
+}
+
+#[lakekeeper_storage_postgres::db_test]
+async fn project_task_queue_config_update_emits_only_the_authorization_record(pool: PgPool) {
+    let fx = Fixture::new(pool).await;
+    fx.listen().await;
+
+    let request: SetTaskQueueConfigRequest = serde_json::from_value(json!({
+        "queue-config": {"cleanup-period": "P7D", "retention-period": "P90D"},
+    }))
+    .unwrap();
+    Server::set_project_task_queue_config(
+        &task_log_cleanup_queue::QUEUE_NAME,
+        request,
+        fx.ctx.clone(),
+        fx.caller(&user("admin")),
+    )
+    .await
+    .unwrap();
+
+    fx.logs.wait_for_count(1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let records = fx.logs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "task queue config must emit only the authorization record: {records:#?}"
+    );
+    assert_eq!(records[0]["record_type"], "authorization");
+    assert_eq!(
+        records[0]["actions"][0]["action_name"],
+        "modify_task_queue_config"
+    );
+    assert!(records[0].get("identities").is_none());
 }

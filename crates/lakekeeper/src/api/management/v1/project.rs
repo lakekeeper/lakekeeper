@@ -26,7 +26,11 @@ use crate::{
             },
         },
     },
-    audit::ResourceSnapshotRecord,
+    audit::{
+        AuditOperation, IdentitySnapshotRecord, ResourceChangeContextRecord,
+        ResourceSnapshotRecord,
+        identity::{actor_origin, emit_operation},
+    },
     request_metadata::RequestMetadata,
     service::{
         ArcProjectId, CachePolicy, CatalogProjectOps, CatalogStore, DefaultProjectDeletionDisabled,
@@ -38,7 +42,7 @@ use crate::{
             write_bootstrap_grants,
         },
         events::{
-            APIEventContext,
+            APIEventContext, CatalogStoreReader,
             context::{ServerActionListProjects, authz_to_error_no_audit},
         },
         requested_objects::resolve_warehouse_by_id,
@@ -122,6 +126,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             project_id,
         } = request;
 
+        let catalog_state = context.v1_state.catalog.clone();
         // Create event context for tracking authorization and operation events
         let event_ctx = APIEventContext::for_server(
             Arc::new(request_metadata),
@@ -153,7 +158,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         .await;
         let (event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
         validate_project_name(&project_name)?;
-        let mut t = C::Transaction::begin_write(context.v1_state.catalog).await?;
+        let mut t = C::Transaction::begin_write(catalog_state.clone()).await?;
         let project_id = Arc::new(project_id.unwrap_or(ProjectId::from(uuid::Uuid::now_v7())));
         C::create_project(&project_id, project_name.clone(), t.transaction()).await?;
         authorizer
@@ -174,18 +179,37 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         t.commit().await?;
 
         // Held across the create event below, which consumes the context.
-        let grant_dispatcher = event_ctx.dispatcher().clone();
-        let grant_request_metadata = event_ctx.request_metadata_arc();
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
 
         // Emit success event
         let () = event_ctx.emit_project_created(project_id.clone(), project_name.clone());
 
         emit_bootstrap_grants_async(
-            &grant_dispatcher,
-            grant_request_metadata,
+            &dispatcher,
+            request_metadata.clone(),
             bootstrap_grants,
             ResourceSnapshotRecord::from_project(project_id.as_ref(), Some(project_name.as_str())),
         );
+
+        if crate::audit::enabled() {
+            let reader = CatalogStoreReader::<C>::new(catalog_state);
+            let origin = actor_origin(request_metadata.as_ref(), Some(&reader), false).await;
+            emit_operation(
+                &dispatcher,
+                AuditOperation::ProjectCreated.as_wire(),
+                origin,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_project(
+                        project_id.as_ref(),
+                        Some(project_name.as_str()),
+                    ),
+                    previous: None,
+                    requested: None,
+                },
+                "Project created",
+            );
+        }
 
         Ok(CreateProjectResponse { project_id })
     }
@@ -206,6 +230,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authorizer = context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
         let authz_result = authorizer
             .require_project_action(
                 event_ctx.request_metadata(),
@@ -213,13 +238,45 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 event_ctx.action().clone(),
             )
             .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) =
+            event_ctx.record_authorization_result_with_identity(authz_result, |_: &()| {
+                vec![IdentitySnapshotRecord::Resource(
+                    ResourceSnapshotRecord::from_project(&project_id, None),
+                )]
+            })?;
 
         // ------------------- Business Logic -------------------
         validate_project_name(&request.new_name)?;
-        let mut transaction = C::Transaction::begin_write(context.v1_state.catalog).await?;
+        let mut transaction = C::Transaction::begin_write(catalog_state.clone()).await?;
+        let previous = C::get_project(&project_id, transaction.transaction()).await?;
+        if previous
+            .as_ref()
+            .is_some_and(|p| p.name == request.new_name)
+        {
+            transaction.commit().await?;
+            return Ok(());
+        }
         C::rename_project(&project_id, &request.new_name, transaction.transaction()).await?;
         transaction.commit().await?;
+
+        if crate::audit::enabled() {
+            let reader = CatalogStoreReader::<C>::new(catalog_state);
+            let origin = actor_origin(event_ctx.request_metadata(), Some(&reader), false).await;
+            let resource =
+                ResourceSnapshotRecord::from_project(&project_id, Some(&request.new_name));
+            emit_operation(
+                event_ctx.dispatcher(),
+                AuditOperation::ProjectRenamed.as_wire(),
+                origin,
+                ResourceChangeContextRecord {
+                    resource: resource.clone(),
+                    previous: previous
+                        .map(|p| ResourceSnapshotRecord::from_project(&project_id, Some(&p.name))),
+                    requested: Some(resource),
+                },
+                "Project renamed",
+            );
+        }
 
         Ok(())
     }
@@ -282,6 +339,7 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
         );
 
         let authorizer = context.v1_state.authz;
+        let catalog_state = context.v1_state.catalog.clone();
         // The single-project guard is decided with the action, so a refusal is
         // recorded as the request's one denial.
         let authz_result: Result<(), AuthZError> = async {
@@ -300,10 +358,16 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
             Ok(())
         }
         .await;
-        let (_event_ctx, ()) = event_ctx.record_authorization_result(authz_result)?;
+        let (event_ctx, ()) =
+            event_ctx.record_authorization_result_with_identity(authz_result, |_: &()| {
+                vec![IdentitySnapshotRecord::Resource(
+                    ResourceSnapshotRecord::from_project(&project_id, None),
+                )]
+            })?;
 
         // ------------------- Business Logic -------------------
-        let mut t = WriteTransaction::<C>::begin(context.v1_state.catalog).await?;
+        let mut t = WriteTransaction::<C>::begin(catalog_state.clone()).await?;
+        let project = C::get_project(&project_id, t.transaction()).await?;
         C::delete_project(&project_id, &mut t).await?;
         t.commit().await?;
 
@@ -317,6 +381,25 @@ pub trait Service<C: CatalogStore, A: Authorizer, S: SecretStore> {
                 tracing::error!(?e, "Failed to delete project from authorizer: {}", e.error);
             })
             .ok();
+
+        if crate::audit::enabled() {
+            let reader = CatalogStoreReader::<C>::new(catalog_state);
+            let origin = actor_origin(request_metadata.as_ref(), Some(&reader), false).await;
+            emit_operation(
+                event_ctx.dispatcher(),
+                AuditOperation::ProjectDeleted.as_wire(),
+                origin,
+                ResourceChangeContextRecord {
+                    resource: ResourceSnapshotRecord::from_project(
+                        &project_id,
+                        project.as_ref().map(|p| p.name.as_str()),
+                    ),
+                    previous: None,
+                    requested: None,
+                },
+                "Project deleted",
+            );
+        }
 
         Ok(())
     }
