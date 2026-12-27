@@ -222,6 +222,14 @@ impl WebhookSink {
         })
     }
 
+    fn warn_on_worker_exit(result: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = result
+            && !error.is_cancelled()
+        {
+            tracing::warn!(%error, "Audit webhook worker exited with an error");
+        }
+    }
+
     async fn shutdown_workers(&self) -> ShutdownOutcome {
         {
             let mut sender = self
@@ -238,12 +246,12 @@ impl WebhookSink {
             };
         };
         let timed_out = tokio::time::timeout(self.shutdown_grace, async {
-            for handle in &mut handles {
-                if let Err(error) = handle.await
-                    && !error.is_cancelled()
-                {
-                    tracing::warn!(%error, "Audit webhook worker exited with an error");
-                }
+            while let Some(handle) = handles.last_mut() {
+                let result = handle.await;
+                // Remove each handle once its result is consumed so timeout cleanup only awaits
+                // handles not yet observed complete.
+                handles.pop();
+                Self::warn_on_worker_exit(result);
             }
         })
         .await
@@ -253,7 +261,7 @@ impl WebhookSink {
                 handle.abort();
             }
             for handle in handles {
-                let _ = handle.await;
+                Self::warn_on_worker_exit(handle.await);
             }
         }
         let lost = self.pending.swap(0, Ordering::SeqCst);
@@ -336,11 +344,16 @@ pub(crate) fn validate_webhook_config(config: &AuditWebhookConfig) -> anyhow::Re
 pub(crate) fn validate_audit_webhook(
     audit: &crate::config::AuditConfig,
 ) -> anyhow::Result<Option<HeaderMap>> {
-    audit
-        .webhook
-        .as_ref()
-        .map(validate_webhook_config)
-        .transpose()
+    let Some(webhook) = audit.webhook.as_ref() else {
+        return Ok(None);
+    };
+    let headers = validate_webhook_config(webhook)?;
+    if webhook.url.scheme() == "http" && !webhook.headers.is_empty() {
+        tracing::warn!(
+            "Audit webhook URL uses plaintext HTTP with static headers configured; configured headers are sent without transport encryption"
+        );
+    }
+    Ok(Some(headers))
 }
 
 fn header_map(headers: &HashMap<String, String>) -> anyhow::Result<HeaderMap> {
@@ -1058,6 +1071,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn validate_webhook_config_warns_for_http_with_static_headers() {
+        let encrypted = {
+            let mut cfg = config(Url::parse("https://audit.example.test/hook").expect("url"));
+            cfg.headers = HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer secret-token".to_string(),
+            )]);
+            cfg
+        };
+        let unauthenticated = config(Url::parse("http://audit.example.test/hook").expect("url"));
+        let plaintext = {
+            let mut cfg = config(Url::parse("http://audit.example.test/hook").expect("url"));
+            cfg.headers = HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer secret-token".to_string(),
+            )]);
+            cfg
+        };
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for cfg in [encrypted, unauthenticated, plaintext] {
+                validate_audit_webhook(&audit_config(false, Some(cfg)))
+                    .expect("valid webhook passes validation");
+            }
+        });
+
+        let text = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf8");
+        assert_eq!(
+            text.matches("Audit webhook URL uses plaintext HTTP with static headers configured")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("secret-token"));
+    }
+
     async fn recv_id(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
         timeout(Duration::from_secs(10), rx.recv())
             .await
@@ -1214,6 +1269,38 @@ mod tests {
             "only the in-flight request may reach the server"
         );
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_timeout_skips_completed_worker_handles() {
+        for blocked_first in [false, true] {
+            let finished = tokio::spawn(async {});
+            tokio::task::yield_now().await;
+            let blocked = tokio::spawn(std::future::pending::<()>());
+            let handles = if blocked_first {
+                vec![blocked, finished]
+            } else {
+                vec![finished, blocked]
+            };
+            let (sender, _receiver) = mpsc::channel(1);
+            let sink = WebhookSink {
+                sender: std::sync::Mutex::new(Some(sender)),
+                workers: tokio::sync::Mutex::new(Some(handles)),
+                pending: Arc::new(AtomicUsize::new(1)),
+                last_drop_warning_secs: AtomicU64::new(0),
+                now_secs: Arc::new(system_now_secs),
+                shutdown_grace: Duration::from_millis(50),
+            };
+
+            let outcome = timeout(Duration::from_secs(10), sink.shutdown_workers())
+                .await
+                .expect("shutdown respects its grace");
+            assert_eq!(
+                (outcome.lost, outcome.timed_out),
+                (1, true),
+                "blocked_first = {blocked_first}"
+            );
+        }
     }
 
     #[test]
