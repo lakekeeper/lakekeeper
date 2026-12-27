@@ -56,32 +56,42 @@ impl From<&str> for Refusal {
 }
 
 /// Builds the [`ParseError`]s of one file.
-#[derive(Debug)]
-pub(crate) struct ParseErrors<'a> {
+#[derive(Debug, Clone, Copy)]
+pub struct ParseErrors<'a> {
     target_type: &'static str,
     path: &'a str,
 }
 
 impl<'a> ParseErrors<'a> {
+    /// The errors of the file at `path`. `target_type` names the kind of file, such as
+    /// `Manifest List`.
+    #[must_use]
+    pub fn new(target_type: &'static str, path: &'a str) -> Self {
+        Self { target_type, path }
+    }
+
     pub(crate) fn manifest_list(path: &'a str) -> Self {
-        Self {
-            target_type: "Manifest List",
-            path,
-        }
+        Self::new("Manifest List", path)
     }
 
     pub(crate) fn manifest(path: &'a str) -> Self {
-        Self {
-            target_type: "Manifest (Avro)",
-            path,
-        }
+        Self::new("Manifest (Avro)", path)
     }
 
     pub(crate) fn position_delete_file(path: &'a str) -> Self {
-        Self {
-            target_type: "Position Delete File (Avro)",
-            path,
-        }
+        Self::new("Position Delete File (Avro)", path)
+    }
+
+    /// An error of kind [`ParseErrorKind::Invalid`].
+    #[must_use]
+    pub fn invalid(&self, reason: impl Into<String>) -> ParseError {
+        self.of(reason.into())
+    }
+
+    /// An error of kind [`ParseErrorKind::TooLarge`].
+    #[must_use]
+    pub fn too_large(&self, reason: impl Into<String>) -> ParseError {
+        self.of(Refusal::too_large(reason.into()))
     }
 
     pub(crate) fn of(&self, refusal: impl Into<Refusal>) -> ParseError {
