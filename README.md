@@ -15,7 +15,7 @@ Please visit [https://docs.lakekeeper.io](https://docs.lakekeeper.io) for Docume
 This is Lakekeeper: An Apache-Licensed, **secure**, **fast** and **easy-to-use**  implementation of the [Apache Iceberg](https://iceberg.apache.org/) REST Catalog specification based on [apache/iceberg-rust](https://github.com/apache/iceberg-rust). Define access control once, in the catalog, and enforce it across every compute engine — no rules duplicated per engine. Every request is checked against your policy before any data is read, and recorded. If you have questions, feature requests or just want a chat, we are hanging around in [Discord](https://discord.gg/jkAGG8p93B)!
 
 <p align="center">
-<img src="assets/lakekeeper-tour.webp" alt="Lakekeeper Console: add an S3 warehouse, create and query a table with SQL in the browser, inspect schema and snapshots, upload files to a dataset, grant a role access" width="800">
+<img src="https://vakamo.com/media/lakekeeper-tour.webp" alt="Lakekeeper Console: add an S3 warehouse, create and query a table with SQL in the browser, inspect schema and snapshots, upload files to a dataset, grant a role access" width="800">
 </p>
 <br/>
 <p align="center">
