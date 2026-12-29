@@ -18,6 +18,15 @@ use crate::{
 
 pub type ValidatorFn = Arc<dyn Fn(serde_json::Value) -> serde_json::Result<()> + Send + Sync>;
 
+/// Reads the payload of a manual schedule as the queue's registered payload type and returns the
+/// payload to store, see [`TaskData::into_stored_payload`](super::TaskData::into_stored_payload).
+/// A payload that does not read as that type is a `400`.
+pub type SchedulePayloadFn = Arc<
+    dyn Fn(serde_json::Value) -> Result<serde_json::Value, iceberg_ext::catalog::rest::ErrorModel>
+        + Send
+        + Sync,
+>;
+
 /// Whether a queue is exposed via the schedule endpoint, and whether the task control endpoints
 /// can move its tasks to a later time in the future. Under `open-api`, also what payload schema
 /// the schedule request body uses.
@@ -149,12 +158,11 @@ struct RegisteredQueue {
     /// Pre-check called by the schedule endpoint. Wraps
     /// `T::check_schedule_eligibility` into a type-erased dispatch.
     schedule_eligibility_fn: ScheduleEligibilityFn,
-    /// Structural validator for the queue's task payload — deserialises the
-    /// caller-supplied JSON against the queue's `TaskData` type. The schedule
-    /// endpoint runs this before enqueueing so a malformed payload fails
-    /// fast with `400` instead of producing a task the worker can't decode
-    /// at pickup. Built from the `D` generic at `register_queue` time.
-    payload_validator_fn: ValidatorFn,
+    /// Reads the caller-supplied JSON as the queue's `TaskData` type and
+    /// returns the payload to store. The schedule endpoint runs this before
+    /// enqueueing, so a malformed payload fails with `400` and never reaches a
+    /// worker. Built from the `D` generic at `register_queue` time.
+    schedule_payload_fn: SchedulePayloadFn,
     /// Names this queue was known by before a rename. The config endpoints
     /// resolve these to the queue's current name so requests against an old
     /// `task-queue/{name}/config` path keep working. From
@@ -178,7 +186,7 @@ impl std::fmt::Debug for RegisteredQueue {
             .field("config_check_fn", &"Fn(...)")
             .field("effective_config_fn", &"Fn(...)")
             .field("schedule_eligibility_fn", &"Fn(...)")
-            .field("payload_validator_fn", &"Fn(...)")
+            .field("schedule_payload_fn", &"Fn(...)")
             .field("legacy_names", &self.legacy_names)
             .field("on_warehouse_delete", &self.on_warehouse_delete)
             .field("running_label", &self.running_label)
@@ -343,17 +351,18 @@ impl RegisteredTaskQueues {
         v
     }
 
-    /// Structural payload validator for the schedule endpoint. Returns
-    /// `None` if the queue is not registered. Deserialises the
-    /// caller-supplied JSON against the queue's `TaskData` type; fails the
-    /// schedule request with `400` before enqueue if the shape is wrong.
+    /// The function that returns the payload a manual schedule stores, see
+    /// [`SchedulePayloadFn`]. Returns `None` if the queue is not registered.
     #[must_use]
-    pub async fn payload_validator_fn(&self, queue_name: &TaskQueueName) -> Option<ValidatorFn> {
+    pub async fn schedule_payload_fn(
+        &self,
+        queue_name: &TaskQueueName,
+    ) -> Option<SchedulePayloadFn> {
         self.queues
             .read()
             .await
             .get(queue_name)
-            .map(|q| Arc::clone(&q.payload_validator_fn))
+            .map(|q| Arc::clone(&q.schedule_payload_fn))
     }
 
     /// Eligibility pre-check for the schedule endpoint. Returns `None` if
@@ -633,12 +642,33 @@ impl TaskQueueRegistry {
         } = task_queue;
         let schema_validator_fn = |v| serde_json::from_value::<T>(v).map(|_| ());
         let schema_validator_fn = Arc::new(schema_validator_fn) as ValidatorFn;
-        // Structural payload validator: deserialises caller-supplied JSON
-        // against the queue's `TaskData` type. Fails fast at the schedule
-        // endpoint instead of letting a malformed payload land on the
-        // worker and fail at pickup.
-        let payload_validator_fn = |v| serde_json::from_value::<D>(v).map(|_| ());
-        let payload_validator_fn = Arc::new(payload_validator_fn) as ValidatorFn;
+        // Reads caller-supplied JSON as the queue's `TaskData` type, which
+        // decides the payload to store. A malformed payload fails at the
+        // schedule endpoint and never reaches a worker.
+        let schedule_payload_fn: SchedulePayloadFn = Arc::new(move |v: serde_json::Value| {
+            serde_json::from_value::<D>(v.clone())
+                .map_err(|e| {
+                    iceberg_ext::catalog::rest::ErrorModel::bad_request(
+                        format!(
+                            "Payload does not match queue '{queue_name}' schema. \
+                             The schedulable queues today take no payload; omit the field \
+                             unless the queue documents a specific shape. Underlying error: {e}"
+                        ),
+                        "InvalidTaskPayload",
+                        Some(Box::new(e)),
+                    )
+                })?
+                .into_stored_payload(v)
+                .map_err(|e| {
+                    iceberg_ext::catalog::rest::ErrorModel::internal(
+                        format!(
+                            "Failed to serialize the payload to store for queue '{queue_name}'."
+                        ),
+                        "TaskPayloadSerializationError",
+                        Some(Box::new(e)),
+                    )
+                })
+        });
         let config_check_fn: ConfigCheckFn =
             Arc::new(|raw_config| T::check_config(&parse_queue_config::<T>(raw_config)?));
         let effective_config_fn: EffectiveConfigFn = |raw_config| {
@@ -675,7 +705,7 @@ impl TaskQueueRegistry {
                 config_check_fn,
                 effective_config_fn,
                 schedule_eligibility_fn,
-                payload_validator_fn,
+                schedule_payload_fn,
                 legacy_names: T::legacy_queue_names(),
                 on_warehouse_delete: T::on_warehouse_delete(),
                 running_label: T::running_label(),
@@ -755,8 +785,8 @@ impl TaskQueueRegistry {
         poll_interval: Duration,
     ) -> &Self {
         use super::{
-            table_health_enumeration_queue, table_health_queue, tabular_expiration_queue,
-            tabular_purge_queue, task_log_cleanup_queue,
+            table_health_queue, tabular_expiration_queue, tabular_purge_queue,
+            task_log_cleanup_queue,
         };
 
         let catalog_state_clone_for_tabular_expiration = catalog_state.clone();
@@ -840,8 +870,6 @@ impl TaskQueueRegistry {
         })
         .await;
 
-        table_health_enumeration_queue::register::<C>(self, catalog_state.clone(), poll_interval)
-            .await;
         table_health_queue::register::<C, S>(
             self,
             catalog_state,
@@ -1552,7 +1580,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_payload_validator_dispatches_through_registry() {
+    async fn test_schedule_payload_dispatches_through_registry() {
         static EMPTY_QN: LazyLock<TaskQueueName> = LazyLock::new(|| "empty-payload".into());
         static REQUIRED_FIELD_QN: LazyLock<TaskQueueName> =
             LazyLock::new(|| "required-field-payload".into());
@@ -1615,29 +1643,42 @@ mod test {
             })
             .await;
 
-        let empty_validator = queues
-            .payload_validator_fn(&EMPTY_QN)
+        let empty_payload = queues
+            .schedule_payload_fn(&EMPTY_QN)
             .await
             .expect("empty queue registered");
         // Empty queue accepts the canonical `{}` the endpoint defaults to.
-        assert!(empty_validator(serde_json::json!({})).is_ok());
+        assert_eq!(
+            empty_payload(serde_json::json!({})).unwrap(),
+            serde_json::json!({})
+        );
+        // A payload type that keeps the default stores the request payload unchanged.
+        assert_eq!(
+            empty_payload(serde_json::json!({"extra": 1})).unwrap(),
+            serde_json::json!({"extra": 1})
+        );
 
-        let required_validator = queues
-            .payload_validator_fn(&REQUIRED_FIELD_QN)
+        let required_payload = queues
+            .schedule_payload_fn(&REQUIRED_FIELD_QN)
             .await
             .expect("required-field queue registered");
         // Required-field queue rejects `{}` (the endpoint's default) when the
-        // payload type has a non-optional field — proving an empty-default
-        // payload doesn't silently slip past validation for queues that
-        // actually need shape.
-        assert!(
-            required_validator(serde_json::json!({})).is_err(),
-            "required-field payload must reject empty `{{}}`"
+        // payload type has a non-optional field.
+        let error = required_payload(serde_json::json!({}))
+            .expect_err("required-field payload must reject empty `{}`");
+        assert_eq!(
+            (error.code, error.r#type.as_str(), error.message.as_str()),
+            (
+                400,
+                "InvalidTaskPayload",
+                "Payload does not match queue 'required-field-payload' schema. The schedulable \
+                 queues today take no payload; omit the field unless the queue documents a \
+                 specific shape. Underlying error: missing field `must_have`"
+            )
         );
-        // Correct shape passes.
-        assert!(
-            required_validator(serde_json::json!({"must_have": "yes"})).is_ok(),
-            "valid shape must pass"
+        assert_eq!(
+            required_payload(serde_json::json!({"must_have": "yes"})).unwrap(),
+            serde_json::json!({"must_have": "yes"})
         );
     }
 

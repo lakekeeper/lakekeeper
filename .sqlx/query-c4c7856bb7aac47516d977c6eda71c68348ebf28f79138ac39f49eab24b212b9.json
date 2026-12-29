@@ -1,10 +1,21 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT t.tabular_namespace_name AS namespace,\n               t.name,\n               h.status AS \"status: DbHealthStatus\",\n               h.max_severity,\n               h.finding_count,\n               h.live_data_bytes,\n               h.live_delete_bytes,\n               h.live_metadata_bytes,\n               h.measured_at,\n               h.measurement_version,\n               h.next_not_before,\n               h.result AS \"result: Json<StoredResult>\"\n        FROM health_iceberg_table h\n        JOIN tabular t ON t.warehouse_id = h.warehouse_id AND t.tabular_id = h.table_id\n        WHERE h.warehouse_id = $1 AND h.table_id = $2\n        ",
+  "query": "\n                SELECT h.table_id,\n                       t.tabular_namespace_name AS namespace,\n                       t.name,\n                       h.status AS \"status: DbHealthStatus\",\n                       h.max_severity,\n                       h.finding_count,\n                       h.live_data_bytes,\n                       h.live_delete_bytes,\n                       h.live_metadata_bytes,\n                       CASE WHEN h.status = 'evaluation-failed'\n                           THEN h.result -> 'failure-reason' END\n                           AS \"failure_reason: Json<TableHealthFailureReason>\",\n                       h.evaluated_at,\n                       h.evaluation_version,\n                       coalesce(h.live_data_bytes, -1) AS \"rank_bytes!\"\n                FROM health_iceberg_table h\n                JOIN tabular t ON t.warehouse_id = h.warehouse_id AND t.tabular_id = h.table_id\n                WHERE h.warehouse_id = $1\n                  AND t.typ = 'table'\n                  AND ($2 OR t.deleted_at IS NULL)\n                  AND (h.max_severity, coalesce(h.live_data_bytes, -1), h.table_id)\n                      < ($3, $4, $5)\n                ORDER BY h.max_severity DESC,\n                         coalesce(h.live_data_bytes, -1) DESC,\n                         h.table_id DESC\n                LIMIT $6\n                ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
+        "name": "table_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "health_iceberg_table",
+            "name": "table_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
         "name": "namespace",
         "type_info": "TextArray",
         "origin": {
@@ -15,7 +26,7 @@
         }
       },
       {
-        "ordinal": 1,
+        "ordinal": 2,
         "name": "name",
         "type_info": "Text",
         "origin": {
@@ -26,15 +37,15 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "status: DbHealthStatus",
         "type_info": {
           "Custom": {
             "name": "health_status",
             "kind": {
               "Enum": [
-                "measured",
-                "not-measurable"
+                "evaluated",
+                "evaluation-failed"
               ]
             }
           }
@@ -47,7 +58,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "max_severity",
         "type_info": "Int2",
         "origin": {
@@ -58,7 +69,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "finding_count",
         "type_info": "Int4",
         "origin": {
@@ -69,7 +80,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "live_data_bytes",
         "type_info": "Int8",
         "origin": {
@@ -80,7 +91,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "live_delete_bytes",
         "type_info": "Int8",
         "origin": {
@@ -91,7 +102,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "live_metadata_bytes",
         "type_info": "Int8",
         "origin": {
@@ -102,54 +113,48 @@
         }
       },
       {
-        "ordinal": 8,
-        "name": "measured_at",
-        "type_info": "Timestamptz",
-        "origin": {
-          "Table": {
-            "table": "health_iceberg_table",
-            "name": "measured_at"
-          }
-        }
-      },
-      {
         "ordinal": 9,
-        "name": "measurement_version",
-        "type_info": "Int4",
-        "origin": {
-          "Table": {
-            "table": "health_iceberg_table",
-            "name": "measurement_version"
-          }
-        }
+        "name": "failure_reason: Json<TableHealthFailureReason>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
       },
       {
         "ordinal": 10,
-        "name": "next_not_before",
+        "name": "evaluated_at",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
             "table": "health_iceberg_table",
-            "name": "next_not_before"
+            "name": "evaluated_at"
           }
         }
       },
       {
         "ordinal": 11,
-        "name": "result: Json<StoredResult>",
-        "type_info": "Jsonb",
+        "name": "evaluation_version",
+        "type_info": "Int4",
         "origin": {
           "Table": {
             "table": "health_iceberg_table",
-            "name": "result"
+            "name": "evaluation_version"
           }
         }
+      },
+      {
+        "ordinal": 12,
+        "name": "rank_bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Bool",
+        "Int2",
+        "Int8",
+        "Uuid",
+        "Int8"
       ]
     },
     "nullable": [
@@ -158,14 +163,15 @@
       false,
       false,
       false,
+      false,
       true,
       true,
       true,
+      null,
       false,
       false,
-      false,
-      false
+      null
     ]
   },
-  "hash": "c57e21720021bfa55201ff1379ef8140fc700ce6c3d8b99ed5ef90cf7b96605a"
+  "hash": "c4c7856bb7aac47516d977c6eda71c68348ebf28f79138ac39f49eab24b212b9"
 }

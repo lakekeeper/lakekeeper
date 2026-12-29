@@ -78,25 +78,26 @@ impl ListTableHealthQuery {
     }
 }
 
-/// Whether the last run measured the table.
+/// Outcome of the table's last evaluation, or `not-evaluated` if it has none. A task error that the
+/// queue retries leaves the status unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum TableHealthStatus {
-    /// The table was measured. Sizes and findings are set.
-    Measured,
-    /// The table cannot be measured. `not-measurable-reason` says why. Sizes are not set.
-    NotMeasurable,
+    /// The table was evaluated. Sizes and findings are set.
+    Evaluated,
+    /// The evaluation of the table failed. `failure-reason` says why. Sizes are not set.
+    EvaluationFailed,
     /// The table has no result yet. Only the table health detail returns this status.
-    NotMeasured,
+    NotEvaluated,
 }
 
-/// Why a table cannot be measured. An open object: new reasons and their keys are added without a
-/// schema change, so clients must accept a `reason` and keys they don't know.
+/// Why the evaluation of a table failed. An open object: new reasons and their keys are added
+/// without a schema change, so clients must accept a `reason` and keys they don't know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub struct TableHealthNotMeasurableReason {
+pub struct TableHealthFailureReason {
     /// `encrypted`, `time-limit`, `missing-file-size`, `metadata-unreadable`,
     /// `metadata-too-large` or `metadata-missing`
     pub reason: String,
@@ -130,26 +131,26 @@ pub struct TableHealthSummary {
     pub namespace: Vec<String>,
     /// Name of the table
     pub name: String,
-    /// `measured` or `not-measurable`
+    /// `evaluated` or `evaluation-failed`
     pub status: TableHealthStatus,
-    /// Set if `status` is `not-measurable`
-    pub not_measurable_reason: Option<TableHealthNotMeasurableReason>,
+    /// Set if `status` is `evaluation-failed`
+    pub failure_reason: Option<TableHealthFailureReason>,
     /// Highest severity of the table's findings. Not set if the table has no findings, or if
-    /// `status` is not `measured`.
+    /// `status` is not `evaluated`.
     pub max_severity: Option<TableHealthFindingSeverity>,
     pub finding_count: i32,
-    /// Bytes of the data files of the current snapshot. Not set if `status` is `not-measurable`.
+    /// Bytes of the data files of the current snapshot. Not set if `status` is `evaluation-failed`.
     pub live_data_bytes: Option<i64>,
     /// Bytes of the delete files of the current snapshot. Not set if `status` is
-    /// `not-measurable`.
+    /// `evaluation-failed`.
     pub live_delete_bytes: Option<i64>,
     /// Bytes of the metadata files of the current snapshot. Not set if `status` is
-    /// `not-measurable`.
+    /// `evaluation-failed`.
     pub live_metadata_bytes: Option<i64>,
     /// End of the last run
-    pub measured_at: DateTime<Utc>,
-    /// Version of the measurement code that produced these values
-    pub measurement_version: i32,
+    pub evaluated_at: DateTime<Utc>,
+    /// Version of the evaluation code that produced these values
+    pub evaluation_version: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,36 +221,36 @@ pub struct GetTableHealthResponse {
     /// Name of the table
     pub name: String,
     pub status: TableHealthStatus,
-    /// Set if `status` is `not-measurable`
-    pub not_measurable_reason: Option<TableHealthNotMeasurableReason>,
+    /// Set if `status` is `evaluation-failed`
+    pub failure_reason: Option<TableHealthFailureReason>,
     /// Highest severity of the table's findings. Not set if the table has no findings, or if
-    /// `status` is not `measured`.
+    /// `status` is not `evaluated`.
     pub max_severity: Option<TableHealthFindingSeverity>,
     pub finding_count: i32,
-    /// Bytes of the data files of the current snapshot. Set if `status` is `measured`.
+    /// Bytes of the data files of the current snapshot. Set if `status` is `evaluated`.
     pub live_data_bytes: Option<i64>,
-    /// Bytes of the delete files of the current snapshot. Set if `status` is `measured`.
+    /// Bytes of the delete files of the current snapshot. Set if `status` is `evaluated`.
     pub live_delete_bytes: Option<i64>,
-    /// Bytes of the metadata files of the current snapshot. Set if `status` is `measured`.
+    /// Bytes of the metadata files of the current snapshot. Set if `status` is `evaluated`.
     pub live_metadata_bytes: Option<i64>,
-    /// End of the last run. Not set if `status` is `not-measured`.
-    pub measured_at: Option<DateTime<Utc>>,
-    /// Version of the measurement code that produced these values. Not set if `status` is
-    /// `not-measured`.
-    pub measurement_version: Option<i32>,
+    /// End of the last run. Not set if `status` is `not-evaluated`.
+    pub evaluated_at: Option<DateTime<Utc>>,
+    /// Version of the evaluation code that produced these values. Not set if `status` is
+    /// `not-evaluated`.
+    pub evaluation_version: Option<i32>,
     pub findings: Vec<TableHealthFinding>,
     /// Duration of the last run
-    pub scan_duration_ms: Option<i64>,
-    /// Metadata file that was measured
+    pub run_duration_ms: Option<i64>,
+    /// Metadata file that was evaluated
     pub metadata_location: Option<String>,
-    /// Current snapshot that was measured. Not set for a table without a snapshot or a table
-    /// that cannot be measured.
+    /// Current snapshot that was evaluated. Not set for a table without a snapshot or if the
+    /// evaluation failed.
     pub snapshot_id: Option<i64>,
-    /// Number of manifests read. Set if `status` is `measured`.
+    /// Number of manifests read. Set if `status` is `evaluated`.
     pub manifests_read: Option<i64>,
     /// Earliest time of a run that an ordinary commit schedules. A commit that replaces files or
     /// removes snapshots, or a manual run, can start one earlier. Not set if `status` is
-    /// `not-measured`.
+    /// `not-evaluated`.
     pub next_not_before: Option<DateTime<Utc>>,
     /// Only set if the caller may see the table's tasks
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,22 +259,22 @@ pub struct GetTableHealthResponse {
 
 impl GetTableHealthResponse {
     /// The response for a table without a result.
-    fn not_measured(table: &TableInfo) -> Self {
+    fn not_evaluated(table: &TableInfo) -> Self {
         Self {
             table_id: table.tabular_id,
             namespace: table.canonical_ident.namespace.clone().inner(),
             name: table.canonical_ident.name.clone(),
-            status: TableHealthStatus::NotMeasured,
-            not_measurable_reason: None,
+            status: TableHealthStatus::NotEvaluated,
+            failure_reason: None,
             max_severity: None,
             finding_count: 0,
             live_data_bytes: None,
             live_delete_bytes: None,
             live_metadata_bytes: None,
-            measured_at: None,
-            measurement_version: None,
+            evaluated_at: None,
+            evaluation_version: None,
             findings: vec![],
-            scan_duration_ms: None,
+            run_duration_ms: None,
             metadata_location: None,
             snapshot_id: None,
             manifests_read: None,
@@ -298,7 +299,7 @@ pub struct TableHealthSoftDeletedTotals {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub struct TableHealthMeasurementVersionCount {
+pub struct TableHealthEvaluationVersionCount {
     pub version: i32,
     pub tables: i64,
 }
@@ -310,22 +311,22 @@ pub struct TableHealthMeasurementVersionCount {
 pub struct GetTableHealthTotalsResponse {
     /// Number of Iceberg tables, soft-deleted tables included
     pub tables: i64,
-    pub tables_measured: i64,
-    pub tables_not_measurable: i64,
-    /// Tables never measured or not measurable
+    pub tables_evaluated: i64,
+    pub tables_evaluation_failed: i64,
+    /// Tables never evaluated or whose evaluation failed
     pub tables_without_value: i64,
-    /// Sum over the measured tables
+    /// Sum over the evaluated tables
     pub live_data_bytes: i64,
-    /// Sum over the measured tables
+    /// Sum over the evaluated tables
     pub live_delete_bytes: i64,
-    /// Sum over the measured tables
+    /// Sum over the evaluated tables
     pub live_metadata_bytes: i64,
     /// The part of the counts and sums that comes from soft-deleted tables
     pub soft_deleted: TableHealthSoftDeletedTotals,
-    /// Measurement versions in use, with the number of tables measured by each
-    pub measurement_versions: Vec<TableHealthMeasurementVersionCount>,
+    /// Evaluation versions in use, with the number of tables evaluated by each
+    pub evaluation_versions: Vec<TableHealthEvaluationVersionCount>,
     /// The warehouse switch `enable-table-health` of the `table_health` queue config. A table
-    /// with the property `lakekeeper.health.enabled=true` is measured even if it is off.
+    /// with the property `lakekeeper.health.enabled=true` is evaluated even if it is off.
     pub enabled: bool,
 }
 
@@ -454,7 +455,7 @@ where
 
         // ------------------- Business Logic -------------------
         let health = C::get_table_health(warehouse_id, table_id, catalog.clone()).await?;
-        let mut response = health.unwrap_or_else(|| GetTableHealthResponse::not_measured(&table));
+        let mut response = health.unwrap_or_else(|| GetTableHealthResponse::not_evaluated(&table));
         if can_see_tasks {
             let filter = TaskFilter::WarehouseId {
                 warehouse_id,
@@ -648,7 +649,7 @@ async fn authorize_get_table_health<A: Authorizer + Clone, C: CatalogStore, S: S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::table_health::{NotMeasurableReason, Severity};
+    use crate::service::table_health::{FailureReason, Severity};
 
     /// Every reason a run stores reads back with its name and path. A renamed reason fails here.
     #[test]
@@ -656,31 +657,31 @@ mod tests {
         let path = || "s3://b/f".to_string();
         for (reason, expected) in [
             (
-                NotMeasurableReason::Encrypted,
+                FailureReason::Encrypted,
                 serde_json::json!({"reason": "encrypted"}),
             ),
             (
-                NotMeasurableReason::TimeLimit,
+                FailureReason::TimeLimit,
                 serde_json::json!({"reason": "time-limit"}),
             ),
             (
-                NotMeasurableReason::MissingFileSize { path: path() },
+                FailureReason::MissingFileSize { path: path() },
                 serde_json::json!({"reason": "missing-file-size", "path": "s3://b/f"}),
             ),
             (
-                NotMeasurableReason::MetadataUnreadable { path: path() },
+                FailureReason::MetadataUnreadable { path: path() },
                 serde_json::json!({"reason": "metadata-unreadable", "path": "s3://b/f"}),
             ),
             (
-                NotMeasurableReason::MetadataTooLarge { path: path() },
+                FailureReason::MetadataTooLarge { path: path() },
                 serde_json::json!({"reason": "metadata-too-large", "path": "s3://b/f"}),
             ),
             (
-                NotMeasurableReason::MetadataMissing { path: path() },
+                FailureReason::MetadataMissing { path: path() },
                 serde_json::json!({"reason": "metadata-missing", "path": "s3://b/f"}),
             ),
         ] {
-            let read: TableHealthNotMeasurableReason =
+            let read: TableHealthFailureReason =
                 serde_json::from_value(serde_json::to_value(&reason).unwrap()).unwrap();
             assert_eq!(serde_json::to_value(read).unwrap(), expected);
         }

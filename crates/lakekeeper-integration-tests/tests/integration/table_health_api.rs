@@ -17,7 +17,7 @@ use lakekeeper::{
             ApiServer,
             table_health::{
                 GetTableHealthResponse, GetTableHealthTotalsResponse, ListTableHealthQuery,
-                TableHealthMeasurementVersionCount, TableHealthOrderBy, TableHealthService as _,
+                TableHealthEvaluationVersionCount, TableHealthOrderBy, TableHealthService as _,
                 TableHealthSoftDeletedTotals, TableHealthStatus, TableHealthTask,
             },
             tasks::TaskStatus,
@@ -88,7 +88,7 @@ async fn create_table(setup: &Setup, name: &str) -> TableId {
     TableId::from(table.metadata.uuid())
 }
 
-/// Commits a property change to the table, which schedules a measurement.
+/// Commits a property change to the table, which schedules an evaluation.
 async fn commit(setup: &Setup, name: &str) {
     CatalogServer::commit_transaction(
         setup.ns_params.prefix.clone(),
@@ -111,8 +111,8 @@ async fn commit(setup: &Setup, name: &str) {
     .unwrap();
 }
 
-/// Stores a health row as a run of measurement version 1 would. `sizes` are the live data,
-/// delete and metadata bytes, `None` for a table that can't be measured.
+/// Stores a health row as a run of evaluation version 1 would. `sizes` are the live data,
+/// delete and metadata bytes, `None` for a table whose evaluation failed.
 async fn insert_health(
     pool: &PgPool,
     warehouse_id: WarehouseId,
@@ -121,19 +121,19 @@ async fn insert_health(
 ) {
     let (status, max_severity, result) = match sizes {
         Some(_) => (
-            "measured",
+            "evaluated",
             0_i16,
-            json!({"not-measurable": null, "findings": []}),
+            json!({"failure-reason": null, "findings": []}),
         ),
         None => (
-            "not-measurable",
+            "evaluation-failed",
             2,
-            json!({"not-measurable": {"reason": "encrypted"}, "findings": []}),
+            json!({"failure-reason": {"reason": "encrypted"}, "findings": []}),
         ),
     };
     sqlx::query(
-        "INSERT INTO health_iceberg_table (warehouse_id, table_id, measurement_version, status, \
-         measured_at, next_not_before, max_severity, finding_count, result, live_data_bytes, \
+        "INSERT INTO health_iceberg_table (warehouse_id, table_id, evaluation_version, status, \
+         evaluated_at, next_not_before, max_severity, finding_count, result, live_data_bytes, \
          live_delete_bytes, live_metadata_bytes) \
          VALUES ($1, $2, 1, $3::health_status, now(), now(), $4, 0, $5, $6, $7, $8)",
     )
@@ -229,7 +229,7 @@ async fn test_ranking_needs_list_table_health(pool: PgPool) {
     assert_eq!(error.error.code, 403);
 }
 
-/// A table without a result shows `not-measured` and its waiting task. After the run, it shows
+/// A table without a result shows `not-evaluated` and its waiting task. After the run, it shows
 /// the result and the task's outcome, and then the next task together with that outcome. Without
 /// the right to see tasks, there is no task.
 #[lakekeeper_storage_postgres::db_test]
@@ -259,7 +259,7 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
             waiting.task
         ),
         (
-            TableHealthStatus::NotMeasured,
+            TableHealthStatus::NotEvaluated,
             vec!["ns".to_string()],
             "t".to_string(),
             waiting_task.clone()
@@ -291,9 +291,9 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
         cancellation_token.clone(),
     )
     .await;
-    let mut measured = detail(&setup, table_id).await;
+    let mut evaluated = detail(&setup, table_id).await;
     for _ in 0..300 {
-        if measured
+        if evaluated
             .task
             .as_ref()
             .and_then(|task| task.last_outcome)
@@ -302,28 +302,28 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-        measured = detail(&setup, table_id).await;
+        evaluated = detail(&setup, table_id).await;
     }
     cancellation_token.cancel();
 
     // The table has no snapshot, so only metadata.json counts.
     assert_eq!(
-        measured.live_metadata_bytes,
-        Some(memory_file_length(measured.metadata_location.as_deref().unwrap()).await)
+        evaluated.live_metadata_bytes,
+        Some(memory_file_length(evaluated.metadata_location.as_deref().unwrap()).await)
     );
     assert_eq!(
         (
-            measured.status,
-            (measured.live_data_bytes, measured.live_delete_bytes),
-            measured.measurement_version,
-            measured.manifests_read,
-            measured.findings,
-            measured.task,
+            evaluated.status,
+            (evaluated.live_data_bytes, evaluated.live_delete_bytes),
+            evaluated.evaluation_version,
+            evaluated.manifests_read,
+            evaluated.findings,
+            evaluated.task,
         ),
         (
-            TableHealthStatus::Measured,
+            TableHealthStatus::Evaluated,
             (Some(0), Some(0)),
-            Some(lakekeeper::service::table_health::MEASUREMENT_VERSION),
+            Some(lakekeeper::service::table_health::EVALUATION_VERSION),
             Some(0),
             vec![],
             Some(TableHealthTask {
@@ -382,33 +382,33 @@ async fn test_detail_shows_the_result_and_the_task(pool: PgPool) {
     assert_eq!(error.error.code, 404);
 }
 
-/// Sums include soft-deleted tables, and break them out. A table without a row and a
-/// not-measurable table have no value. `enabled` is the warehouse switch. An inactive warehouse
+/// Sums include soft-deleted tables, and break them out. A table without a row and a table
+/// whose evaluation failed have no value. `enabled` is the warehouse switch. An inactive warehouse
 /// has totals too, and they need `GetTableHealthTotals` on the warehouse.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_totals_sum_the_sizes(pool: PgPool) {
     let setup = setup(pool.clone()).await;
-    let measured = create_table(&setup, "measured").await;
+    let evaluated = create_table(&setup, "evaluated").await;
     let deleted = create_table(&setup, "deleted").await;
-    let not_measurable = create_table(&setup, "not_measurable").await;
-    create_table(&setup, "not_measured").await;
-    insert_health(&pool, setup.warehouse_id, measured, Some((100, 20, 3))).await;
+    let failed = create_table(&setup, "evaluation_failed").await;
+    create_table(&setup, "not_evaluated").await;
+    insert_health(&pool, setup.warehouse_id, evaluated, Some((100, 20, 3))).await;
     insert_health(&pool, setup.warehouse_id, deleted, Some((10, 0, 5))).await;
-    insert_health(&pool, setup.warehouse_id, not_measurable, None).await;
+    insert_health(&pool, setup.warehouse_id, failed, None).await;
     sqlx::query("UPDATE tabular SET deleted_at = now() WHERE tabular_id = $1")
         .bind(*deleted)
         .execute(&pool)
         .await
         .unwrap();
 
-    let measured_totals = totals(&setup).await.unwrap();
+    let evaluated_totals = totals(&setup).await.unwrap();
 
     assert_eq!(
-        measured_totals,
+        evaluated_totals,
         GetTableHealthTotalsResponse {
             tables: 4,
-            tables_measured: 2,
-            tables_not_measurable: 1,
+            tables_evaluated: 2,
+            tables_evaluation_failed: 1,
             tables_without_value: 2,
             live_data_bytes: 110,
             live_delete_bytes: 20,
@@ -419,7 +419,7 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
                 live_delete_bytes: 0,
                 live_metadata_bytes: 5,
             },
-            measurement_versions: vec![TableHealthMeasurementVersionCount {
+            evaluation_versions: vec![TableHealthEvaluationVersionCount {
                 version: 1,
                 tables: 3
             }],
@@ -435,11 +435,11 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let measured_totals = GetTableHealthTotalsResponse {
+    let evaluated_totals = GetTableHealthTotalsResponse {
         enabled: false,
-        ..measured_totals
+        ..evaluated_totals
     };
-    assert_eq!(totals(&setup).await.unwrap(), measured_totals);
+    assert_eq!(totals(&setup).await.unwrap(), evaluated_totals);
 
     // An inactive warehouse still holds its data.
     Api::deactivate_warehouse(
@@ -452,17 +452,17 @@ async fn test_totals_sum_the_sizes(pool: PgPool) {
     // The detail sees only active warehouses, so this shows the warehouse is inactive.
     let error = Api::get_table_health(
         setup.warehouse_id,
-        measured,
+        evaluated,
         setup.ctx.clone(),
         RequestMetadata::new_unauthenticated(),
     )
     .await
     .unwrap_err();
     assert_eq!(error.error.code, 404);
-    assert_eq!(totals(&setup).await.unwrap(), measured_totals);
+    assert_eq!(totals(&setup).await.unwrap(), evaluated_totals);
 
     setup.authz.block_action("warehouse:GetMetadata");
-    assert_eq!(totals(&setup).await.unwrap(), measured_totals);
+    assert_eq!(totals(&setup).await.unwrap(), evaluated_totals);
     // The sums cover every table.
     setup.authz.block_action("warehouse:ListEverything");
     assert_eq!(totals(&setup).await.unwrap_err().error.code, 403);
