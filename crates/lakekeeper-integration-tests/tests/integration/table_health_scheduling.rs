@@ -1210,7 +1210,9 @@ async fn test_missing_metadata_after_a_commit_is_not_stored(pool: PgPool) {
 }
 
 /// The active `schedule-evaluations` tasks: id, due time and payload.
-async fn pass_tasks(pool: &PgPool) -> Vec<(Uuid, DateTime<Utc>, serde_json::Value)> {
+async fn schedule_evaluations_tasks(
+    pool: &PgPool,
+) -> Vec<(Uuid, DateTime<Utc>, serde_json::Value)> {
     sqlx::query_as::<_, (Uuid, DateTime<Utc>, serde_json::Value)>(
         "SELECT task_id, scheduled_for, task_data FROM task \
          WHERE queue_name = 'table_health' AND entity_type = 'warehouse'",
@@ -1317,7 +1319,7 @@ async fn test_schedule_evaluations_schedules_the_tables_to_evaluate(pool: PgPool
     let waiting_task = schedule_evaluation_at(&setup, waiting, "waiting", Some(not_before)).await;
 
     let task_id = schedule_warehouse_evaluations_now(&setup).await;
-    let [(_, _, payload)] = pass_tasks(&pool).await.try_into().unwrap();
+    let [(_, _, payload)] = schedule_evaluations_tasks(&pool).await.try_into().unwrap();
     assert_eq!(
         payload,
         serde_json::json!({ "kind": "schedule-evaluations" })
@@ -1362,7 +1364,7 @@ async fn test_schedule_evaluations_schedules_the_tables_to_evaluate(pool: PgPool
         assert!(task.scheduled_for >= before);
         assert!(task.scheduled_for <= after + chrono::TimeDelta::hours(1));
     }
-    assert_eq!(pass_tasks(&pool).await, vec![]);
+    assert_eq!(schedule_evaluations_tasks(&pool).await, vec![]);
 }
 
 /// Where the warehouse is off, a `schedule-evaluations` task schedules evaluations only of the
@@ -1390,7 +1392,7 @@ async fn test_schedule_evaluations_follows_the_switches(pool: PgPool) {
     );
 }
 
-/// A pass reads the tables page by page: a warehouse with more tables than one page holds gets
+/// A `schedule-evaluations` task reads the tables page by page: a warehouse with more tables than one page holds gets
 /// an evaluation of each.
 #[lakekeeper_storage_postgres::db_test]
 async fn test_schedule_evaluations_reads_every_page(pool: PgPool) {
@@ -1445,10 +1447,10 @@ async fn test_schedule_evaluations_reads_every_page(pool: PgPool) {
 async fn test_turning_health_on_enqueues_schedule_evaluations(pool: PgPool) {
     let setup = setup(pool.clone()).await;
     set_health_config(&setup, serde_json::json!({})).await;
-    assert_eq!(pass_tasks(&pool).await, vec![]);
+    assert_eq!(schedule_evaluations_tasks(&pool).await, vec![]);
 
     set_health_config(&setup, serde_json::json!({ "enable-table-health": true })).await;
-    let [(task_id, due, payload)] = pass_tasks(&pool).await.try_into().unwrap();
+    let [(task_id, due, payload)] = schedule_evaluations_tasks(&pool).await.try_into().unwrap();
     assert_eq!(
         payload,
         serde_json::json!({ "kind": "schedule-evaluations" })

@@ -206,8 +206,9 @@ pub enum HealthRunReason {
 /// Each kind runs on its own entity type, `evaluate-table` on a table and `schedule-evaluations` on
 /// a warehouse, as the queue allows one active task per entity. A server that does not know a
 /// task's `kind` fails the attempt, and the queue retries it.
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
 pub enum HealthQueuePayload {
     /// Evaluate the task's table.
     EvaluateTable { reason: HealthRunReason },
@@ -217,16 +218,6 @@ pub enum HealthQueuePayload {
 }
 
 impl TaskData for HealthQueuePayload {}
-
-impl HealthQueuePayload {
-    /// The task's `kind`.
-    fn kind(self) -> &'static str {
-        match self {
-            Self::EvaluateTable { .. } => "evaluate-table",
-            Self::ScheduleEvaluations => "schedule-evaluations",
-        }
-    }
-}
 
 /// The payload a manual schedule accepts: none. It deserializes only from an empty JSON object.
 /// The schedule stores an evaluation of the table with reason [`HealthRunReason::Manual`].
@@ -574,10 +565,10 @@ async fn run<C: CatalogStore, S: SecretStore>(
             evaluate_task::<C, S>(catalog_state.clone(), secret_state, queues, task).await
         }
         HealthQueuePayload::ScheduleEvaluations => {
-            schedule_evaluations::run_pass::<C>(catalog_state.clone(), task).await
+            schedule_evaluations::run::<C>(catalog_state.clone(), task).await
         }
     };
-    let kind = task.data.kind();
+    let kind: &'static str = task.data.into();
     let warehouse_id = task
         .task_metadata
         .warehouse_id()
@@ -819,11 +810,11 @@ fn unexpected_task_scope(payload: HealthQueuePayload) -> IcebergErrorResponse {
         HealthQueuePayload::EvaluateTable { .. } => "table",
         HealthQueuePayload::ScheduleEvaluations => "warehouse",
     };
+    let kind: &'static str = payload.into();
     ErrorModel::internal(
         format!(
-            "Unexpected task scope for kind `{}` of `{QN_STR}`: the task must have a {scope} \
-             scope.",
-            payload.kind()
+            "Unexpected task scope for kind `{kind}` of `{QN_STR}`: the task must have a {scope} \
+             scope."
         ),
         "UnexpectedTaskScopeForTableHealth",
         None,

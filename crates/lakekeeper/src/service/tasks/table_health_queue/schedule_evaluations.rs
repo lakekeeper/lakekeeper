@@ -16,9 +16,9 @@ use crate::{
     },
 };
 
-/// A pass spreads the evaluations it schedules over this time.
+/// A `schedule-evaluations` task spreads the evaluations it schedules over this time.
 const EVALUATION_SPREAD: chrono::TimeDelta = chrono::TimeDelta::hours(1);
-/// Tables a pass reads and schedules per transaction.
+/// Tables a `schedule-evaluations` task reads and schedules per transaction.
 const PAGE_SIZE: i64 = 1000;
 
 /// Schedule a `schedule-evaluations` task on the warehouse, due at once. A warehouse has at most
@@ -48,7 +48,7 @@ pub async fn schedule_warehouse_evaluations<C: CatalogStore>(
 /// Schedule an evaluation of each table of the task's warehouse where health is on that has no
 /// stored result or one of an older evaluation version, spread over [`EVALUATION_SPREAD`]. A
 /// waiting evaluation keeps its time.
-pub(super) async fn run_pass<C: CatalogStore>(
+pub(super) async fn run<C: CatalogStore>(
     catalog_state: C::State,
     task: &TableHealthTask,
 ) -> Result<RunEnd> {
